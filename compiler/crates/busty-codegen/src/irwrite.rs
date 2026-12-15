@@ -46,7 +46,11 @@ pub(crate) fn ty(out: &mut String, item: &CodegenItem<'_>, ty: Ty) {
         Ty::Float(busty_store::FloatTy::F32) => out.push_str("float"),
         Ty::Float(busty_store::FloatTy::F64) => out.push_str("double"),
         Ty::Unit | Ty::Never => out.push_str("void"),
-        Ty::Ref { .. } => out.push_str("ptr"),
+        // A reference to a type with no size is rustc's two-word pointer: the
+        // data word beside the pointee's length, exactly the pair
+        // [`busty_store::size_of`] measures at 16. Every other reference is one
+        // word — which is what a `&T` of a sized `T` has always been.
+        Ty::Ref { .. } => out.push_str(fat_ref(item, ty).then_some("{ ptr, i64 }").unwrap_or("ptr")),
         Ty::Array { elem, len } => {
             out.push('[');
             dec(out, len);
@@ -58,7 +62,9 @@ pub(crate) fn ty(out: &mut String, item: &CodegenItem<'_>, ty: Ty) {
             value_ty(out, item, elem_ty(item, elem));
             out.push(']');
         }
-        Ty::Slice { .. } | Ty::Str | Ty::StrMut | Ty::BoxSlice { .. } | Ty::BoxStr => out.push_str("{ ptr, i64 }"),
+        Ty::Slice { .. } | Ty::Str | Ty::StrMut | Ty::BoxSlice { .. } | Ty::BoxStr | Ty::BoxUnsized(_) => {
+            out.push_str("{ ptr, i64 }")
+        }
         // `str` and `dyn Trait` are unsized: they are never values, so no LLVM
         // type describes either, and a body that reaches here is a refusal the
         // checker should have made.
@@ -72,7 +78,9 @@ pub(crate) fn ty(out: &mut String, item: &CodegenItem<'_>, ty: Ty) {
         }
         Ty::FnPtr(_) | Ty::FnItem(_) | Ty::Ptr(_) | Ty::Box(_) => out.push_str("ptr"),
         Ty::RefTo { .. } => out.push_str("ptr"),
-        Ty::RawPtr { .. } | Ty::PrimRef { .. } => out.push_str("ptr"),
+        // The raw pointer beside it: `*const CStr` is the same pair.
+        Ty::RawPtr { .. } => out.push_str(fat_ref(item, ty).then_some("{ ptr, i64 }").unwrap_or("ptr")),
+        Ty::PrimRef { .. } => out.push_str("ptr"),
         Ty::OptRef { .. } => out.push_str("{ i1, ptr }"),
         Ty::Closure(_) => out.push_str("{ ptr, ptr }"),
         Ty::Dyn { .. } => out.push_str("{ ptr, ptr }"),
@@ -121,6 +129,19 @@ pub(crate) fn value_ty(out: &mut String, item: &CodegenItem<'_>, ty: Ty) {
         out.push_str("{}");
     } else {
         self::ty(out, item, ty);
+    }
+}
+
+/// Whether a reference-like type is the two-word pair: a reference, or a raw
+/// pointer, to a value with no size. rustc's `&CStr` is `{ ptr, i64 }` — the
+/// data word beside the length — where every reference to a sized value is one
+/// `ptr`. `Ty::OptRef` is not asked: its `{ i1, ptr }` spelling is the same
+/// 16 bytes `Option<&CStr>` measures, and nothing builds one from a fat pair.
+pub(crate) fn fat_ref(item: &CodegenItem<'_>, ty: Ty) -> bool {
+    match ty {
+        Ty::Ref { def, .. } => busty_store::no_size(Ty::Adt(def), item.layouts),
+        Ty::RawPtr { elem, .. } => elem.inline().is_some_and(|pointee| busty_store::no_size(pointee, item.layouts)),
+        _ => false,
     }
 }
 

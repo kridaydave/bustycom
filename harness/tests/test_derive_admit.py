@@ -1,0 +1,142 @@
+"""When a red `selftest` is the writer's own input, and when it is not.
+
+`derive.yml` used to refuse every tree whose `selftest` concluded `failure`, on the rule
+that nothing the writer publishes may describe a tree known to be broken. Since `--gate`
+refuses a record that is not the corpus, that rule refused every tree there is: the
+record drifts, `selftest` goes red on the drift, and the only job that can re-record sits
+behind it. `derive_admit.py` is the question in between, and the messages it decides on
+are built here from `scripts/conformance.py` itself — a rule reworded on that side has
+to fail here rather than turn into a silent refusal.
+"""
+
+import importlib.util
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+sys.path.insert(0, os.path.join(ROOT, "scripts"))
+
+import conformance  # noqa: E402
+import derive_admit  # noqa: E402
+
+
+def refused(*problems):
+    return {"ok": False, "problems": list(problems)}
+
+
+class TheTwoRulesTheWriterClearsTest(unittest.TestCase):
+
+    def record_count_problem(self):
+        """`record_covers_corpus`'s own words, from the module that refuses with them."""
+        artifact = {"cases": [{"case": "a"}, {"case": "b"}]}
+        committed = {"cases": [{"case": "a"}]}
+        problems = conformance.record_covers_corpus(artifact, committed,
+                                                    corpus=os.path.join(ROOT, "conformance", "corpus"))
+        self.assertEqual(len(problems), 1, problems)
+        return problems[0]
+
+    def rustc_problem(self):
+        artifact = {"compilers": {"rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)"},
+                    "cases": []}
+        committed = {"compilers": {"rustc": "rustc 1.99.0 (b940084d7 2026-09-28)"}, "cases": []}
+        problems = conformance.reference_problems(artifact, committed)
+        self.assertEqual(len(problems), 1, problems)
+        return problems[0]
+
+    def test_a_corpus_that_outgrew_its_record_is_the_writer_s_to_clear(self):
+        admitted, problems = derive_admit.admit(refused(self.record_count_problem()))
+        self.assertTrue(admitted, problems)
+
+    def test_a_record_of_a_different_rustc_is_the_writer_s_to_clear(self):
+        admitted, problems = derive_admit.admit(refused(self.rustc_problem()))
+        self.assertTrue(admitted, problems)
+
+    def test_both_at_once_is_still_the_writer_s(self):
+        admitted, problems = derive_admit.admit(refused(self.record_count_problem(),
+                                                       self.rustc_problem()))
+        self.assertTrue(admitted, problems)
+        self.assertEqual(len(problems), 2, "an admitted reason is dropped from the record it admits")
+
+
+class EverythingElseIsRefusedTest(unittest.TestCase):
+
+    def test_a_case_that_stopped_passing_is_refused_by_name(self):
+        problem = "conformance/corpus/slice/exit_three.rs failed: stdout differs"
+        admitted, problems = derive_admit.admit(refused(problem))
+        self.assertFalse(admitted)
+        self.assertEqual(problems, [problem], "the refusal does not name the row that broke")
+
+    def test_one_real_failure_beside_the_drift_is_still_refused(self):
+        drift, row = "the corpus at conformance/corpus holds 1927 cases", "a rung fell"
+        admitted, problems = derive_admit.admit(refused(drift, row))
+        self.assertFalse(admitted, "a drifting record buys a broken row a measurement")
+        self.assertEqual(problems, [row])
+
+    def test_a_lane_that_passed_is_not_this_rule(self):
+        admitted, problems = derive_admit.admit({"ok": True, "problems": []})
+        self.assertFalse(admitted)
+        self.assertIn("conformance lane passed", problems[0])
+
+    def test_a_record_that_names_no_problem_explains_nothing(self):
+        admitted, problems = derive_admit.admit({"ok": False, "problems": []})
+        self.assertFalse(admitted)
+        self.assertIn("holds no problem", problems[0])
+
+    def test_a_record_with_no_problem_list_explains_nothing(self):
+        admitted, problems = derive_admit.admit({"ok": False})
+        self.assertFalse(admitted)
+        self.assertIn("holds no problem", problems[0])
+
+
+class TheRecordItReadsTest(unittest.TestCase):
+
+    def setUp(self):
+        self.tree = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tree.cleanup)
+
+    def write(self, text):
+        path = os.path.join(self.tree.name, "conformance-run.json")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(text)
+        return path
+
+    def run_main(self, path):
+        return derive_admit.main(["--record", path])
+
+    def test_a_record_that_did_not_arrive_is_not_a_record(self):
+        document, problems = derive_admit.load(os.path.join(self.tree.name, "absent.json"))
+        self.assertIsNone(document)
+        self.assertIn("no conformance record at", problems[0])
+        self.assertEqual(self.run_main(os.path.join(self.tree.name, "absent.json")), 2)
+
+    def test_a_record_that_is_not_json_is_refused(self):
+        self.assertEqual(self.run_main(self.write("not json")), 2)
+
+    def test_a_record_that_is_a_list_is_refused(self):
+        self.assertEqual(self.run_main(self.write("[1, 2]")), 2)
+
+    def test_an_admitted_record_exits_zero(self):
+        record = {"ok": False, "problems": ["the corpus at conformance/corpus holds 2 cases"]}
+        self.assertEqual(self.run_main(self.write(json.dumps(record))), 0)
+
+    def test_a_refused_record_exits_two_and_says_why_on_stdout(self):
+        record = {"ok": False, "problems": ["conformance/corpus/x.rs failed"]}
+        path = self.write(json.dumps(record))
+        done = subprocess.run([sys.executable, os.path.join(ROOT, "scripts", "derive_admit.py"),
+                               "--record", path, "--text"],
+                              capture_output=True, text=True)
+        self.assertEqual(done.returncode, 2, done.stdout + done.stderr)
+        self.assertIn("conformance/corpus/x.rs failed", done.stdout)
+        self.assertIn("refused on:", done.stdout)
+
+    def test_the_json_answer_carries_the_problems_it_admitted_on(self):
+        record = {"ok": False, "problems": ["the reference compiler here is 'x'"]}
+        path = self.write(json.dumps(record))
+        document, _ = derive_admit.load(path)
+        admitted, problems = derive_admit.admit(document)
+        self.assertTrue(admitted)
+        self.assertEqual(problems, ["the reference compiler here is 'x'"])

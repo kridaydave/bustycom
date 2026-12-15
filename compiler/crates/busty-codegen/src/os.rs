@@ -92,10 +92,13 @@ pub fn declarations(intrinsic: Intrinsic) -> &'static [&'static str] {
         Intrinsic::FsRemoveFile => &["unlink", "llvm.memcpy", "llvm.umin"],
         Intrinsic::FsWrite => &["open", "write", "close", "llvm.memcpy", "llvm.umin"],
         Intrinsic::FsReadDir => &["opendir", "llvm.memcpy", "llvm.umin"],
+        Intrinsic::ReadDirClose => &["closedir"],
         Intrinsic::FileOpen | Intrinsic::FileCreate => &["open", "llvm.memcpy", "llvm.umin"],
         Intrinsic::FileRead => &["read"],
         Intrinsic::FileWrite => &["write"],
         Intrinsic::FileSeek => &["lseek"],
+        // The one call a `File`'s destructor makes.
+        Intrinsic::FileClose => &["close"],
         Intrinsic::MetadataLen | Intrinsic::MetadataIsFile | Intrinsic::MetadataIsDir => &[],
         Intrinsic::DirEntryFileName => &["strlen"],
         Intrinsic::ReadDirNext => &["readdir", "llvm.memcpy", "strlen", "__errno_location"],
@@ -116,9 +119,13 @@ pub fn declarations(intrinsic: Intrinsic) -> &'static [&'static str] {
         | Intrinsic::CommandArg
         | Intrinsic::CommandArgs
         | Intrinsic::CommandEnv => &["malloc", "llvm.memcpy"],
+        // The description's block, the program's copy and every word appended to
+        // it, given back one `free` at a time.
+        Intrinsic::CommandDrop => &["free"],
         Intrinsic::CommandOutput => &[
             "malloc",
             "realloc",
+            "free",
             "llvm.memcpy",
             "open",
             "pipe",
@@ -142,6 +149,7 @@ pub fn declarations(intrinsic: Intrinsic) -> &'static [&'static str] {
         Intrinsic::CommandStdin | Intrinsic::CommandStdout | Intrinsic::CommandStderr | Intrinsic::CommandEnvRemove => &[],
         Intrinsic::CommandStatus => &[
             "malloc",
+            "free",
             "llvm.memcpy",
             "open",
             "fork",
@@ -519,6 +527,13 @@ pub fn emit(
             store_raw(item, dest, dest_ty, &result, ir);
             Ok(())
         }
+        Intrinsic::ReadDirClose => {
+            let (handle, _) = value_of(item, &args[0].clone(), temps, ir)?;
+            let dir = temps.next();
+            ir.push_str(&format!("  %{dir} = inttoptr i64 {handle} to ptr\n"));
+            ir.push_str(&format!("  call i32 @closedir(ptr %{dir})\n"));
+            Ok(())
+        }
         Intrinsic::FileOpen | Intrinsic::FileCreate => {
             let (path, _) = c_path(item, args, 0, temps, ir)?;
             let flags = match intrinsic {
@@ -544,6 +559,17 @@ pub fn emit(
             let count = temps.next();
             ir.push_str(&format!("  %{count} = call i64 @{call}(i32 {fd}, ptr {data}, i64 {len})\n"));
             store_raw(item, dest, dest_ty, &count, ir);
+            Ok(())
+        }
+        // `close(fd)`: the descriptor a `File` owns, given back. The argument is
+        // the field itself and not a receiver — the value's glue is the only
+        // caller, and it sits outside the borrow the last `read` or `write` held —
+        // so the number is narrowed here rather than loaded off a `&mut self`.
+        Intrinsic::FileClose => {
+            let (fd, _) = value_of(item, &args.first().cloned().unwrap_or(Operand::Unit), temps, ir)?;
+            let narrow = temps.next();
+            ir.push_str(&format!("  %{narrow} = trunc i64 {fd} to i32\n"));
+            ir.push_str(&format!("  call i32 @close(i32 %{narrow})\n"));
             Ok(())
         }
         Intrinsic::FileSeek => {
@@ -1698,6 +1724,22 @@ pub fn emit(
             let base = pointer_arg(item, args, 0, temps, ir)?;
             emit_command_output(ir, temps, item, output_ty, &output, &base, dest)
         }
+        // `Command`'s description given back, word by word: the program's own copy,
+        // every argument's copy, every environment key and value, and then the
+        // block the description lives in. The value's destructor is the only
+        // caller, so the pointer arrives as an argument rather than being loaded
+        // out of a receiver the glue still holds.
+        Intrinsic::CommandDrop => {
+            let (spec, _) = value_of(item, &args.first().cloned().unwrap_or(Operand::Unit), temps, ir)?;
+            let program = load_word(ir, temps, &spec, SPEC_PROGRAM, "ptr");
+            ir.push_str(&format!("  call void @free(ptr {program})\n"));
+            // An argument record is `{ ptr, i64 }` and an environment record is
+            // `{ ptr, i64, ptr, i64 }` — the key and, for a removal, a null value.
+            free_command_list(ir, temps, &spec, SPEC_ARGS_COUNT, 16, SPEC_ARGS, &[0]);
+            free_command_list(ir, temps, &spec, SPEC_ENV_COUNT, 32, SPEC_ENV, &[0, 16]);
+            ir.push_str(&format!("  call void @free(ptr {spec})\n"));
+            Ok(())
+        }
         // `Path::exists`, `is_dir` and `is_file`: one `stat`, then the answer
         // rustc's `Metadata` reads off it. A failed `stat` is `false` in all three,
         // which is rustc's answer for a path that is not there.
@@ -2528,9 +2570,52 @@ fn push_command_pair(
     Ok(())
 }
 
-/// One argument into the description's argument list, if it has room.
-fn push_command_slot(
+/// Give back every word one of the description's lists holds: the count it
+/// records, then one `free` per copied word in every record before it. A word that
+/// is null is a removal — `env_remove` records a null value against a live key —
+/// and `free(null)` is no allocation at all, so the removal's own key still goes
+/// back and nothing else is asked for.
+fn free_command_list(
     ir: &mut String,
+    temps: &mut TempCounter,
+    spec: &str,
+    count_at: i64,
+    stride: i64,
+    first_at: i64,
+    words: &[i64],
+) {
+    let count = load_word(ir, temps, spec, count_at, "i64");
+    let index = temps.slot("i64");
+    ir.push_str(&format!("  store i64 0, ptr %{index}\n"));
+    let (head, body, join) = (temps.label(), temps.label(), temps.label());
+    ir.push_str(&format!("  br label %{head}\n"));
+    ir.push_str(&format!("{head}:\n"));
+    let at = temps.next();
+    ir.push_str(&format!("  %{at} = load i64, ptr %{index}\n"));
+    let past = temps.next();
+    ir.push_str(&format!("  %{past} = icmp uge i64 %{at}, {count}\n"));
+    ir.push_str(&format!("  br i1 %{past}, label %{join}, label %{body}\n"));
+    ir.push_str(&format!("{body}:\n"));
+    let offset = temps.next();
+    ir.push_str(&format!("  %{offset} = mul i64 %{at}, {stride}\n"));
+    let record = temps.next();
+    ir.push_str(&format!("  %{record} = getelementptr i8, ptr {spec}, i64 %{offset}\n"));
+    for word in words {
+        let word_at = temps.next();
+        ir.push_str(&format!("  %{word_at} = getelementptr i8, ptr %{record}, i64 {}\n", first_at + word));
+        let held = temps.next();
+        ir.push_str(&format!("  %{held} = load ptr, ptr %{word_at}\n"));
+        ir.push_str(&format!("  call void @free(ptr %{held})\n"));
+    }
+    let advanced = temps.next();
+    ir.push_str(&format!("  %{advanced} = add i64 %{at}, 1\n"));
+    ir.push_str(&format!("  store i64 %{advanced}, ptr %{index}\n"));
+    ir.push_str(&format!("  br label %{head}\n"));
+    ir.push_str(&format!("{join}:\n"));
+}
+
+/// One argument into the description's argument list, if it has room.
+fn push_command_slot(    ir: &mut String,
     temps: &mut TempCounter,
     base: &str,
     data: &str,
@@ -2780,6 +2865,9 @@ fn emit_command_status(
     ir.push_str(&format!("  br i1 %{no_child}, label %{fail}, label %{forked}\n"));
 
     ir.push_str(&format!("{fail}:\n"));
+    // The vector was built before the fork, so a fork that failed hands it back
+    // here as well as on the parent's own path.
+    ir.push_str(&format!("  call void @free(ptr {argv})\n"));
     store_raw(item, dest, Ty::Int(IntTy::I64), "-1", ir);
     ir.push_str(&format!("  br label %{end}\n"));
 
@@ -2805,6 +2893,10 @@ fn emit_command_status(
     let raw_at = temps.next();
     ir.push_str(&format!("  %{raw_at} = getelementptr inbounds {{ i32 }}, ptr {status}, i32 0, i32 0\n"));
     ir.push_str(&format!("  store i32 %{reported}, ptr %{raw_at}\n"));
+    // The vector `execvp` was handed is the parent's own block: the child's copy
+    // went with the image it replaced, and this one is nobody's once the child is
+    // reaped. Without this every `status` call leaked the vector it built.
+    ir.push_str(&format!("  call void @free(ptr {argv})\n"));
     store_raw(item, dest, Ty::Int(IntTy::I64), "0", ir);
     ir.push_str(&format!("  br label %{end}\n"));
     ir.push_str(&format!("{end}:\n"));
@@ -2882,6 +2974,9 @@ fn emit_command_output(
     ir.push_str(&format!("  br i1 %{no_pipes}, label %{fail}, label %{forking}\n"));
 
     ir.push_str(&format!("{fail}:\n"));
+    // The vector was built before the fork, so a fork that failed hands it back
+    // here as well as on the parent's own path.
+    ir.push_str(&format!("  call void @free(ptr {argv})\n"));
     store_raw(item, dest, Ty::Int(IntTy::I64), "-1", ir);
     ir.push_str(&format!("  br label %{end}\n"));
 
@@ -3003,6 +3098,9 @@ fn emit_command_output(
     ir.push_str(&format!("  call i32 @close(i32 {err_read})\n"));
     let status = temps.slot("i32");
     ir.push_str(&format!("  call i32 @waitpid(i32 %{pid}, ptr %{status}, i32 0)\n"));
+    // The vector `execvp` was handed belongs to this process; the child's copy
+    // went with the image it replaced. It is nobody's once the child is reaped.
+    ir.push_str(&format!("  call void @free(ptr {argv})\n"));
     let reported = temps.next();
     ir.push_str(&format!("  %{reported} = load i32, ptr %{status}\n"));
     let exit_at = field_pointer(item, output_ty, 0, output, temps, ir)?;
