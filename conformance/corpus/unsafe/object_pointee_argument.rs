@@ -1,5 +1,5 @@
 // kind = "pass"
-// stdout = "16 16 7\n"
+// stdout = "16 8 7\n"
 // exit = 0
 //
 // The dyn-erasure idiom: a `#[repr(transparent)]` wrapper over `NonNull<T>` whose
@@ -8,9 +8,9 @@
 // error type nameable at all — the object type has no size, so a pointer to one
 // is the fat pair and a thin word would read a vtable slot as a length.
 //
-// The sizes are the contract: a wrapper over the object and a wrapper over an
-// `i64` are both two words, and the read through the object's own pointer is the
-// value behind it.
+// The sizes are the contract: a wrapper over the object is two words where one
+// over an `i64` is one — the `?Sized` argument is what makes the difference — and
+// the read through the object's own pointer is the value behind it.
 // ---
 use core::marker::PhantomData;
 use core::mem::size_of;
