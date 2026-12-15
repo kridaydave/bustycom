@@ -195,6 +195,7 @@ fn every_corpus_body_parses_the_same_both_ways() {
 
     let mut bodies = 0usize;
     let mut matched = 0usize;
+    let mut declined = 0usize;
     let mut passing_bodies = 0usize;
     let mut failures: Vec<(String, String)> = Vec::new();
     let mut gaps: Vec<(String, String)> = Vec::new();
@@ -220,13 +221,27 @@ fn every_corpus_body_parses_the_same_both_ways() {
                         failures.push((format!("{rel} @ {lo}"), first_diff(&want, &got)));
                     }
                 }
-                Err(refusal) => gaps.push((format!("{rel} @ {lo}"), refusal.message)),
+                Err(refusal) => {
+                    // The zero-`syn` parser hands a body it cannot judge back to the
+                    // `syn` front end rather than building a node whose message it would
+                    // have to write — the attribute refusal names what the source wrote,
+                    // and one front end names it. So a refusal is a gap only where the
+                    // reference tree is not itself a refusal: on a case that must
+                    // compile any refusal is a defect, and on one that must not, both
+                    // trees have to decline the same body.
+                    let reference_declines = fingerprint(&expected, true).contains("Unsupported(<msg>)");
+                    if loose && reference_declines {
+                        declined += 1;
+                    } else {
+                        gaps.push((format!("{rel} @ {lo}"), refusal.message));
+                    }
+                }
             }
         }
     }
 
     eprintln!(
-        "fast body diff: {bodies} bodies ({passing_bodies} in passing cases), {matched} matched, {} mismatched, {} refused",
+        "fast body diff: {bodies} bodies ({passing_bodies} in passing cases), {matched} matched, {declined} declined by both trees, {} mismatched, {} refused",
         failures.len(),
         gaps.len()
     );
@@ -247,7 +262,7 @@ fn every_corpus_body_parses_the_same_both_ways() {
         }
         panic!("{report}");
     }
-    assert_eq!(matched, bodies, "every corpus body must match");
+    assert_eq!(matched + declined, bodies, "every corpus body must match, or be declined by both trees");
 }
 
 /// The first line where two structured `Debug` fingerprints differ, with context.

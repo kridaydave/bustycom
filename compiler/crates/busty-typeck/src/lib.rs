@@ -577,32 +577,32 @@ pub enum TExprKind {
     /// `for var in start..end { body }`: the counter is a local, incremented at
     /// the head so a `continue` still steps it. `reversed` is `(start..end).rev()`:
     /// the counter starts at the last value and steps down to `start`.
-    ForRange { var: LocalId, start: Box<TExpr>, end: Box<TExpr>, inclusive: bool, reversed: bool, body: TBlock },
+    ForRange { var: LocalId, start: Box<TExpr>, end: Box<TExpr>, inclusive: bool, reversed: bool, label: Option<String>, body: TBlock },
     /// `for var in slice { body }`. `by_ref` says `var` is a pointer to each
     /// element (a struct's binding, as rustc's is) rather than a copy of it (a
     /// scalar's, which a copy reads the same and which this build has no `&T` for).
-    ForSlice { var: LocalId, slice: Box<TExpr>, by_ref: bool, body: TBlock },
+    ForSlice { var: LocalId, slice: Box<TExpr>, by_ref: bool, label: Option<String>, body: TBlock },
     /// `for var in read_dir(…)`. A directory is not a value with an `impl
     /// Iterator` here, so it is a `for` shape of its own: the loop reads one entry
     /// per turn through the `ReadDirNext` intrinsic and ends when it reports the
     /// directory is finished. `result` is the `Result<DirEntry, Error>` the
     /// binding holds, which the checker built because the backend cannot
     /// instantiate a type.
-    ForReadDir { var: LocalId, iter: Box<TExpr>, result: Ty, ok: u32, err: u32, body: TBlock },
+    ForReadDir { var: LocalId, iter: Box<TExpr>, result: Ty, ok: u32, err: u32, label: Option<String>, body: TBlock },
     /// `for part in text.split(c)`: each turn's `Split::next`, answered as the
     /// `Option<&str>` it is and bound as a `&str`.
-    ForSplit { var: LocalId, split: Box<TExpr>, body: TBlock },
+    ForSplit { var: LocalId, split: Box<TExpr>, label: Option<String>, body: TBlock },
     /// `for c in s.chars()`: the Unicode scalar values of a `&str`, decoded one at
     /// a time. There is no adapter chain here, so `chars` is a `for` shape of its
     /// own rather than a value: a `chars()` outside
     /// a `for` head is refused by name. The decode is the backend's, because it is
     /// the one place a scalar is assembled from several bytes.
-    ForChars { var: LocalId, string: Box<TExpr>, body: TBlock },
+    ForChars { var: LocalId, string: Box<TExpr>, label: Option<String>, body: TBlock },
     /// `for (i, c) in s.char_indices()`: the same decode as [`ForChars`], with the
     /// byte offset the scalar starts at bound beside it. rustc's item is the pair
     /// `(usize, char)`, and this build binds the two halves as two names rather
     /// than building a tuple the loop body would have to destructure.
-    ForCharIndices { index_var: LocalId, char_var: LocalId, string: Box<TExpr>, body: TBlock },
+    ForCharIndices { index_var: LocalId, char_var: LocalId, string: Box<TExpr>, label: Option<String>, body: TBlock },
     /// A `Vec` where one is made: `Vec::new()` allocates nothing, and
     /// `Vec::with_capacity(n)` allocates room for exactly `n` elements. The element
     /// type is the annotation's, because neither form carries one of its own —
@@ -770,7 +770,7 @@ pub enum TExprKind {
     /// `d.iter()`: a borrow of the ring, which a `for` loop walks front to back.
     DequeIter { deque: TPlace, deque_ty: Ty },
     /// `for v in &deque { body }`: one turn per element, front to back.
-    ForDeque { var: LocalId, deque: Box<TExpr>, body: TBlock },
+    ForDeque { var: LocalId, deque: Box<TExpr>, label: Option<String>, body: TBlock },
     /// `s.insert(v)`: `true` when the value was not there.
     BTreeSetInsert { set: TPlace, set_ty: Ty, elem: Box<TExpr> },
     /// `s.contains(&v)`.
@@ -786,7 +786,7 @@ pub enum TExprKind {
     /// an absent one is the table's own start or end.
     BTreeSetRange { set: TPlace, set_ty: Ty, from: Option<Box<TExpr>>, to: Option<Box<TExpr>>, inclusive: bool },
     /// `for v in &set` / `set.iter()`: one turn per value, in key order.
-    ForBTreeSet { var: LocalId, set: Box<TExpr>, body: TBlock },
+    ForBTreeSet { var: LocalId, set: Box<TExpr>, label: Option<String>, body: TBlock },
     /// `HashSet::new()`: the element type comes from the annotation, and the
     /// table is `HashMap`'s runtime at value width 0.
     HashSetNew { elem: Ty },
@@ -859,7 +859,7 @@ pub enum TExprKind {
     OptionOrd { left: Box<TExpr>, right: Box<TExpr>, op: BinOp },
     /// `for var in vec { body }`, by value: each element moves into the binding and
     /// the buffer goes back to the allocator when the loop ends.
-    ForVec { var: LocalId, vec: Box<TExpr>, body: TBlock },
+    ForVec { var: LocalId, vec: Box<TExpr>, label: Option<String>, body: TBlock },
     /// `HashMap::new()`. Neither the key's nor the value's type is written on the
     /// constructor, so both come from the annotation — rustc's E0282 otherwise.
     MapNew { key: Ty, value: Ty },
@@ -881,14 +881,14 @@ pub enum TExprKind {
     MapOrInsert { entry: Box<TExpr>, value: Box<TExpr> },
     /// `for (k, v) in &map { body }`: one turn per full slot, in the table's own
     /// order — which is not rustc's, and is why no program may depend on it.
-    ForMap { key_var: LocalId, value_var: LocalId, map: Box<TExpr>, body: TBlock },
+    ForMap { key_var: LocalId, value_var: LocalId, map: Box<TExpr>, label: Option<String>, body: TBlock },
     /// `for (k, v) in &btree` / `btree.iter()`: the same pair bindings as
     /// `ForMap`, walked in key order over the runtime's sorted array.
-    ForBTree { key_var: LocalId, value_var: LocalId, map: Box<TExpr>, body: TBlock },
+    ForBTree { key_var: LocalId, value_var: LocalId, map: Box<TExpr>, label: Option<String>, body: TBlock },
     /// `for item in &list`: one turn per node, front to back. The iterable is the
     /// borrow the loop reads through, and the item is `&T` — the value where the
     /// node holds it, never a copy.
-    ForList { var: LocalId, list: Box<TExpr>, body: TBlock },
+    ForList { var: LocalId, list: Box<TExpr>, label: Option<String>, body: TBlock },
     /// `list.pop_front()` / `list.pop_back()`: the value at that end and the node
     /// it came from, or `None` when the list is empty. The checker builds this
     /// rather than a declared body, because an `Option` of a type parameter is not
@@ -921,12 +921,16 @@ pub enum TExprKind {
     Match { scrutinee: Box<TExpr>, arms: Vec<TArm> },
     Assign { place: TPlace, value: Box<TExpr> },
     If { cond: Box<TExpr>, then: TBlock, otherwise: Option<Box<TExpr>> },
-    While { cond: Box<TExpr>, body: TBlock },
-    Loop { body: TBlock },
+    While { label: Option<String>, cond: Box<TExpr>, body: TBlock },
+    Loop { label: Option<String>, body: TBlock },
     Block(TBlock),
     Return(Option<Box<TExpr>>),
-    Break,
-    Continue,
+    /// `break` / `break 'a`: the label names the loop this leaves. The check
+    /// resolves it against the loops it is inside, and a name no loop carries is
+    /// refused — a `break` that cannot reach its target never falls back to the
+    /// innermost loop, which would leave the wrong one and still compile.
+    Break { label: Option<String> },
+    Continue { label: Option<String> },
     /// A function item used as a value: `let f = add;`. Its type is the function's
     /// own ([`Ty::FnItem`]) and the value is its address, so passing it does not
     /// copy the code.
@@ -1121,6 +1125,10 @@ pub enum IntMethod {
     NextPowerOfTwo,
     CheckedNextPowerOfTwo,
     SwapBytes,
+    ToLe,
+    ToBe,
+    FromLe,
+    FromBe,
     ToLeBytes,
     ToBeBytes,
     FromLeBytes,
@@ -1159,6 +1167,8 @@ impl IntMethod {
     /// them out of `of` is what makes this build refuse the method spelling.
     pub fn associated(name: &str) -> Option<IntMethod> {
         Some(match name {
+            "from_le" => IntMethod::FromLe,
+            "from_be" => IntMethod::FromBe,
             "from_le_bytes" => IntMethod::FromLeBytes,
             "from_be_bytes" => IntMethod::FromBeBytes,
             _ => return None,
@@ -1202,6 +1212,8 @@ impl IntMethod {
             "next_power_of_two" => IntMethod::NextPowerOfTwo,
             "checked_next_power_of_two" => IntMethod::CheckedNextPowerOfTwo,
             "swap_bytes" => IntMethod::SwapBytes,
+            "to_le" => IntMethod::ToLe,
+            "to_be" => IntMethod::ToBe,
             "to_le_bytes" => IntMethod::ToLeBytes,
             "to_be_bytes" => IntMethod::ToBeBytes,
             "wrapping_div" => IntMethod::WrappingDiv,
@@ -1248,6 +1260,8 @@ impl IntMethod {
             | IntMethod::NextPowerOfTwo
             | IntMethod::CheckedNextPowerOfTwo
             | IntMethod::SwapBytes
+            | IntMethod::ToLe
+            | IntMethod::ToBe
             | IntMethod::ToLeBytes
             | IntMethod::ToBeBytes
             | IntMethod::WrappingAbs
@@ -1411,6 +1425,9 @@ pub enum TPat {
     /// The whole scrutinee bound to a local (`x => …`).
     Bind(LocalId),
     Bool(bool),
+    /// A `&str` literal pattern. The text is never covering: a string has no
+    /// value set this build could enumerate, so a `match` over one needs a `_`.
+    Str(String),
     /// A literal pattern. The span is carried so a scrutinee that was still an
     /// inference variable at check time can be range-checked once it resolves.
     Int { value: i128, span: Span },
@@ -1775,6 +1792,9 @@ fn note_cover(covered: &mut Vec<Cover>, pattern: &TPat) {
         // this build cannot enumerate an integer's range: the `_` arm is what
         // makes such a match exhaustive.
         TPat::Int { .. } => {}
+        // A `&str` literal covers one text out of the values a `&str` can hold, and
+        // those cannot be enumerated: `_` is what makes such a match exhaustive.
+        TPat::Str(_) => {}
         // A range covers a span of an integer or a `char`, and neither range can
         // be enumerated: `_` is what makes such a match exhaustive.
         TPat::IntRange { .. } => {}
@@ -2112,11 +2132,11 @@ fn shift_expr(expr: &mut TExpr) {
                 shift_expr(otherwise);
             }
         }
-        TExprKind::While { cond, body } => {
+        TExprKind::While { label: _, cond, body } => {
             shift_expr(cond);
             shift_block(body);
         }
-        TExprKind::Loop { body } => shift_block(body),
+        TExprKind::Loop { label: _, body } => shift_block(body),
         TExprKind::Block(block) => shift_block(block),
         TExprKind::Return(value) => {
             if let Some(value) = value.as_mut() {
@@ -2260,12 +2280,12 @@ fn shift_expr(expr: &mut TExpr) {
             shift_expr(slice);
             shift_block(body);
         }
-        TExprKind::ForChars { var, string, body } => {
+        TExprKind::ForChars { label: _, var, string, body } => {
             shift_local(var);
             shift_expr(string);
             shift_block(body);
         }
-        TExprKind::ForCharIndices { index_var, char_var, string, body } => {
+        TExprKind::ForCharIndices { label: _, index_var, char_var, string, body } => {
             shift_local(index_var);
             shift_local(char_var);
             shift_expr(string);
@@ -2357,7 +2377,7 @@ fn shift_expr(expr: &mut TExpr) {
             shift_expr(left);
             shift_expr(right);
         }
-        TExprKind::ForVec { var, vec, body } => {
+        TExprKind::ForVec { label: _, var, vec, body } => {
             shift_local(var);
             shift_expr(vec);
             shift_block(body);
@@ -2382,19 +2402,19 @@ fn shift_expr(expr: &mut TExpr) {
             shift_expr(value);
         }
         TExprKind::MapIter { map, .. } => shift_place(map),
-        TExprKind::ForMap { key_var, value_var, map, body } => {
+        TExprKind::ForMap { label: _, key_var, value_var, map, body } => {
             shift_local(key_var);
             shift_local(value_var);
             shift_expr(map);
             shift_block(body);
         }
-        TExprKind::ForBTree { key_var, value_var, map, body } => {
+        TExprKind::ForBTree { label: _, key_var, value_var, map, body } => {
             shift_local(key_var);
             shift_local(value_var);
             shift_expr(map);
             shift_block(body);
         }
-        TExprKind::ForList { var, list, body } => {
+        TExprKind::ForList { label: _, var, list, body } => {
             shift_local(var);
             shift_expr(list);
             shift_block(body);
@@ -2415,7 +2435,7 @@ fn shift_expr(expr: &mut TExpr) {
             shift_expr(additional);
         }
         TExprKind::DequeIter { deque, .. } => shift_place(deque),
-        TExprKind::ForDeque { var, deque, body } => {
+        TExprKind::ForDeque { label: _, var, deque, body } => {
             shift_local(var);
             shift_expr(deque);
             shift_block(body);
@@ -2513,7 +2533,7 @@ fn shift_expr(expr: &mut TExpr) {
                 shift_expr(end);
             }
         }
-        TExprKind::ForBTreeSet { var, set, body } => {
+        TExprKind::ForBTreeSet { label: _, var, set, body } => {
             shift_local(var);
             shift_expr(set);
             shift_block(body);
@@ -2538,8 +2558,8 @@ fn shift_expr(expr: &mut TExpr) {
         | TExprKind::Char(_)
         | TExprKind::None { .. }
         | TExprKind::FnItem(_)
-        | TExprKind::Break
-        | TExprKind::Continue => {}
+        | TExprKind::Break { .. }
+        | TExprKind::Continue { .. } => {}
     }
 }
 
@@ -2583,7 +2603,7 @@ fn shift_pat(pattern: &mut TPat) {
                 shift_local(local);
             }
         }
-        TPat::Wild | TPat::OptionNone | TPat::Bool(_) | TPat::Int { .. } | TPat::IntRange { .. } => {}
+        TPat::Wild | TPat::OptionNone | TPat::Bool(_) | TPat::Str(_) | TPat::Int { .. } | TPat::IntRange { .. } => {}
     }
 }
 
@@ -2681,7 +2701,7 @@ fn retarget_locals(pattern: &mut TPat, map: &[(LocalId, LocalId)]) {
                 retarget_locals(alternative, map);
             }
         }
-        TPat::Wild | TPat::OptionNone | TPat::Bool(_) | TPat::Int { .. } | TPat::IntRange { .. } => {}
+        TPat::Wild | TPat::OptionNone | TPat::Bool(_) | TPat::Str(_) | TPat::Int { .. } | TPat::IntRange { .. } => {}
     }
 }
 
@@ -2741,7 +2761,7 @@ pub fn pattern_locals(pattern: &TPat) -> Vec<LocalId> {
                 }
             }
         }
-        TPat::Wild | TPat::OptionNone | TPat::Bool(_) | TPat::Int { .. } | TPat::IntRange { .. } => {}
+        TPat::Wild | TPat::OptionNone | TPat::Bool(_) | TPat::Str(_) | TPat::Int { .. } | TPat::IntRange { .. } => {}
     }
     out
 }
@@ -3227,6 +3247,9 @@ struct VarCell {
 }
 
 struct LoopInfo {
+    /// The name `'a:` wrote, if this loop has one. A `break 'a` reaches the
+    /// nearest loop carrying it.
+    label: Option<String>,
     broken: bool,
     /// The move flags on every path that leaves through `break`, OR'd together:
     /// a `break` continues at the code after the loop, so a value it moved is
@@ -3345,6 +3368,10 @@ struct Checker<'a> {
     /// expect, so the E0282 a body that never settles one gets names `None`'s
     /// payload rather than an undetermined call argument.
     deferred_none: Vec<u32>,
+    /// The subset of [`Self::generic`] opened by a `Vec::new()` written with
+    /// nothing to expect, so the E0282 a body that never settles one gets names the
+    /// element the vector is waiting for rather than an undetermined call argument.
+    deferred_vec: Vec<u32>,
     vars: Vec<VarCell>,
     locals: Vec<LocalDecl>,
     /// Whether a borrow of a literal (`&0`) is admitted here. rustc gives a
@@ -3353,6 +3380,12 @@ struct Checker<'a> {
     /// reference cannot outlive it (`unwrap_or(&0)`). Everywhere else the borrow of
     /// a temporary is refused by name, as it always was.
     temp_ref_ok: bool,
+    /// Whether the object expectation being handed to the expression was read
+    /// from a branch of it rather than written at the position itself. A branch
+    /// asks each arm to become the object; it does not promise the object the
+    /// temporary-borrow hatch belongs to, so a `&Ctor(..)` inside an arm is the
+    /// temporary it is without the hatch.
+    dyn_branch: bool,
     /// Whether a call's candidates are being tried against its arguments. A
     /// coercion is not part of that question — rustc selects the impl by the
     /// argument's own type — so `reborrows_shared` answers `false` here.
@@ -3715,6 +3748,13 @@ pub fn check_body(
     // A template's signature is checked under the instantiation this body is the
     // clone of: every parameter becomes its argument, and every type that names a
     // generic struct becomes the instantiation the caller asked for.
+    // Unreachable from a program. The shapes that reached it — a parameter, a
+    // return type or an annotation naming a type whose declaration has no layout,
+    // `&mut vec::IntoIter<&dyn E>` and `Wrap<&dyn E>` among them — were answered
+    // `None` with no diagnostic by resolution, so a signature was never registered
+    // and this said the two phases disagreed. Resolution refuses the written type
+    // now (`report_instantiation_failure`), so this stays as the guard that notices
+    // if a future path leaves a def without a signature and without a sentence.
     let Some(template_sig) = res.sig(row.owner).cloned() else {
         diags.error(
             Code::NOT_BUILT,
@@ -3727,6 +3767,9 @@ pub fn check_body(
     for param in &template_sig.params {
         match res.subst_ty(store, *param, subst) {
             Some(ty) => sig.params.push(ty),
+            // Unreachable from a program: `subst_ty` answers `None` only for an
+            // instance row whose argument list disagrees with the template's, and
+            // `instantiate` mints those lists from the template's own parameters.
             None => {
                 diags.error(
                     Code::NOT_BUILT,
@@ -3845,7 +3888,7 @@ pub fn check_body(
         match checker.res.instantiate(&mut *checker.store, template, &[error]) {
             Some(instance) => report = Some(instance),
             None => {
-                busty_resolve::report_instantiation_failure(checker.store, checker.res, template, item_span, checker.diags);
+                busty_resolve::report_instantiation_failure(checker.store, checker.res, template, &[error], item_span, checker.diags);
                 return None;
             }
         }
@@ -3863,6 +3906,7 @@ pub fn check_body(
     let vars = checker.vars.clone();
     let generic = std::mem::take(&mut checker.generic);
     let deferred_none = std::mem::take(&mut checker.deferred_none);
+    let deferred_vec = std::mem::take(&mut checker.deferred_vec);
     let mut checked = CheckedBody {
         closure: None,
         statics: std::mem::take(&mut checker.statics),
@@ -3899,12 +3943,12 @@ pub fn check_body(
                 None => break,
             }
         }
-        if !finalize_closure_body(&mut closure.body, &merged, &generic, &deferred_none, store, res, diags, lints) {
+        if !finalize_closure_body(&mut closure.body, &merged, &generic, &deferred_none, &deferred_vec, store, res, diags, lints) {
             return None;
         }
     }
     checked.closures = pending.into_iter().map(|closure| closure.body).collect();
-    if !finalize_body(&mut checked, &vars, &generic, &deferred_none, store, res, diags, lints) {
+    if !finalize_body(&mut checked, &vars, &generic, &deferred_none, &deferred_vec, store, res, diags, lints) {
         return None;
     }
     Some(checked)
@@ -3920,6 +3964,7 @@ fn finalize_closure_body(
     vars: &[VarCell],
     generic: &[(Option<Ty>, Span)],
     deferred_none: &[u32],
+    deferred_vec: &[u32],
     store: &mut Store,
     res: &mut Resolution,
     diags: &mut Diags,
@@ -3932,7 +3977,7 @@ fn finalize_closure_body(
     while merged.len() < body.generic.len() {
         merged.push(body.generic[merged.len()]);
     }
-    if !finalize_body(body, vars, &merged, deferred_none, store, res, diags, lints) {
+    if !finalize_body(body, vars, &merged, deferred_none, deferred_vec, store, res, diags, lints) {
         return false;
     }
     // The shim's signature is the one the body settled: a return type nothing
@@ -3956,7 +4001,7 @@ fn finalize_closure_body(
         }
     }
     for inner in body.closures.iter_mut() {
-        if !finalize_closure_body(inner, vars, &merged, deferred_none, store, res, diags, lints) {
+        if !finalize_closure_body(inner, vars, &merged, deferred_none, deferred_vec, store, res, diags, lints) {
             return false;
         }
     }
@@ -4132,6 +4177,7 @@ impl<'a> Checker<'a> {
             unsafe_depth: 0,
             opaque_needed: false,
             temp_ref_ok: false,
+            dyn_branch: false,
             probing_candidates: false,
             bytes_view_param: false,
             const_cycle: false,
@@ -4141,6 +4187,7 @@ impl<'a> Checker<'a> {
             use_scopes: Vec::new(),
             item_views: Vec::new(),
             deferred_none: Vec::new(),
+            deferred_vec: Vec::new(),
         }
     }
 
@@ -4710,7 +4757,64 @@ impl<'a> Checker<'a> {
                 Some(bound) => self.representative(bound),
                 None => ty,
             },
+            // A container whose slot is a variable stands for the container of what
+            // the slot settled on: `Vec<?0>` is a `Vec<u8>` for every question asked
+            // after the `push` that made it one — a method lookup, an index read, a
+            // comparison — and the slot is what the `let` could not name.
+            Ty::Vec { elem } => match self.slot_now(elem) {
+                Some(elem) => Ty::Vec { elem },
+                None => ty,
+            },
+            Ty::Slice { elem, mutable } => match self.slot_now(elem) {
+                Some(elem) => Ty::Slice { elem, mutable },
+                None => ty,
+            },
+            Ty::Array { elem, len } => match self.slot_now(elem) {
+                Some(elem) => Ty::Array { elem, len },
+                None => ty,
+            },
+            Ty::PrimRef { elem, mutable } => match self.slot_now(elem) {
+                Some(elem) => Ty::PrimRef { elem, mutable },
+                None => ty,
+            },
+            Ty::OptRef { elem, mutable } => match self.slot_now(elem) {
+                Some(elem) => Ty::OptRef { elem, mutable },
+                None => ty,
+            },
+            Ty::Option { elem } => match self.slot_now(elem) {
+                Some(elem) => Ty::Option { elem },
+                None => ty,
+            },
             other => other,
+        }
+    }
+
+    /// The element a variable slot settled on, when the type alone can name it.
+    /// `depth` ends the walk on a slot bound to a container of itself — a shape only
+    /// a body that moves a vector into itself is written in, and one the borrow
+    /// check refuses — so that no reader recurses on it. A slot bound to a container
+    /// is `None` here: an element that is a container is a row in the store, which a
+    /// shape question does not have, and `generic_elem` is the reader with it.
+    fn slot_now(&self, elem: ElemTy) -> Option<ElemTy> {
+        self.slot_within(elem, 0)
+    }
+
+    fn slot_within(&self, elem: ElemTy, depth: usize) -> Option<ElemTy> {
+        if depth > 16 {
+            return None;
+        }
+        let ElemTy::GenVar(index) = elem else { return None };
+        let bound = self.generic.get(index as usize).and_then(|(bound, _)| *bound)?;
+        // A variable bound to another follows the chain to the type at its end,
+        // counting the steps: a slot bound to a container *of itself* is the shape
+        // moving a vector into itself writes, and it answers nothing rather than
+        // recursing on a type that names itself.
+        if let Ty::GenVar(next) = bound {
+            return self.slot_within(ElemTy::GenVar(next), depth + 1);
+        }
+        match ElemTy::inline_of(bound) {
+            Some(settled) if !settled.is_open() => Some(settled),
+            _ => None,
         }
     }
 
@@ -6529,7 +6633,7 @@ impl<'a> Checker<'a> {
                 Some(clone)
             }
             None => {
-                busty_resolve::report_instantiation_failure(self.store, self.res, template, span, self.diags);
+                busty_resolve::report_instantiation_failure(self.store, self.res, template, args, span, self.diags);
                 None
             }
         }
@@ -7417,9 +7521,33 @@ self.is_place(base)
         }
     }
 
+    /// The loop a `break` or a `continue` reaches: the innermost one when the
+    /// jump names no label, and otherwise the nearest enclosing loop carrying
+    /// that name. A name no enclosing loop has is a refusal — falling back to the
+    /// innermost loop would leave a loop the program did not name, which is a
+    /// different program that still compiles.
+    fn loop_target(&mut self, label: Option<&str>, span: Span, jump: &str) -> Option<usize> {
+        match label {
+            None => match self.loops.len().checked_sub(1) {
+                Some(innermost) => Some(innermost),
+                None => {
+                    self.diags.error(Code::BREAK_OUTSIDE_LOOP, span, format!("`{jump}` outside of a loop"));
+                    None
+                }
+            },
+            Some(name) => match self.loops.iter().rposition(|info| info.label.as_deref() == Some(name)) {
+                Some(target) => Some(target),
+                None => {
+                    self.diags.error(Code::UNDECLARED_LABEL, span, format!("use of undeclared label `'{name}`"));
+                    None
+                }
+            },
+        }
+    }
+
     fn expr_diverges(&self, expr: &TExpr) -> bool {
         match &expr.kind {
-            TExprKind::Return(_) | TExprKind::Break | TExprKind::Continue => true,
+            TExprKind::Return(_) | TExprKind::Break { .. } | TExprKind::Continue { .. } => true,
             TExprKind::Block(block) => block.diverges,
             TExprKind::If { then, otherwise, .. } => {
                 then.diverges && otherwise.as_ref().is_some_and(|branch| self.expr_diverges(branch))
@@ -7435,6 +7563,11 @@ self.is_place(base)
         match &stmt.form {
             // A block's `use` is resolved when the block opens, so this is only
             // reachable from a body position this build does not read as a block.
+            // No program reaches this: every block that is opened — a body, an
+            // `if`, a `while`, a `for`, a `match` arm, a closure, and a `use`
+            // written after `return` — resolves its imports as it opens, so no
+            // `Use` statement survives into the tree. Kept because the arm has to
+            // say something rather than lower a statement it does not understand.
             StmtForm::Use(_) => {
                 self.diags.error(
                     Code::NOT_BUILT,
@@ -9699,6 +9832,39 @@ self.is_place(base)
         Ok(made)
     }
 
+    /// A `{:?}` of a list or an option whose *element* is a `dyn` object.
+    ///
+    /// An object's own `Debug` is a slot in the table it carries, and this build's
+    /// element printer writes scalars and structs — it has no arm for an object, so
+    /// the backend answered `BUSTY001` on a program a user can write. The two
+    /// directions are told apart here, in the checker, where both are sentences:
+    /// an object with no `Debug` in its table is rustc's E0277, and one that has
+    /// it is a printer this build does not have, refused by name under the code
+    /// for a surface it does not have.
+    fn object_element_fmt(&mut self, elem: ElemTy, whole: Ty, span: Span) -> Result<(), ()> {
+        let ElemTy::Dyn { def: object, .. } = elem else { return Ok(()) };
+        let debug = self.res.builtins.debug;
+        if let Some(debug) = debug {
+            if self.res.vtable_slot_of(object, debug, "fmt").is_some() {
+                refusal(
+                    self.diags,
+                    span,
+                    &format!(
+                        "formatting a `{}` with `{{:?}}` (an object's own `Debug` is written for a bare `&dyn` argument, not for an element this printer walks)",
+                        self.ty_text(whole)
+                    ),
+                );
+                return Err(());
+            }
+        }
+        self.diags.error(
+            Code::TRAIT_NOT_IMPLEMENTED,
+            span,
+            format!("`dyn {}` doesn't implement `Debug`", self.res.trait_name(self.store, object)),
+        );
+        Err(())
+    }
+
     /// The parts one formatting argument becomes. A tuple is several: its
     /// parentheses and one part per element, which is what rustc's builtin
     /// `Debug` for a tuple writes.
@@ -9742,6 +9908,25 @@ self.is_place(base)
         let pointee = self.representative(pointee);
         let deref = TExpr { ty: pointee, span, kind: TExprKind::Deref(Box::new(arg)) };
         return self.fmt_parts(deref, pointee, debug, span);
+    }
+    // `Box<str>` formats as the text it owns, the same forwarding a `Box<T>` does
+    // one arm up: the box's two words are the text view's, so the value is read as
+    // the `str` where it sits and `{:?}` writes it quoted exactly as `str`'s own
+    // leaf does.
+    if matches!(ty, Ty::BoxStr) {
+        match self.text_view(span, arg.clone()) {
+            Some(view) => {
+                out.push(match debug {
+                    true => TFmtPart::StrDebug(Box::new(view)),
+                    false => TFmtPart::Str(Box::new(view)),
+                });
+                return Ok(out);
+            }
+            None => {
+                refusal(self.diags, span, "formatting a `Box<str>` whose text no place holds");
+                return Err(());
+            }
+        }
     }
     // A reference formats as its pointee (`&&str` is a `&str`): read through
     // it and format the value, the way rustc's `Display for &T` forwards.
@@ -9989,11 +10174,13 @@ self.is_place(base)
                 }
                 other => other,
             };
+            self.object_element_fmt(elem, ty, arg.span)?;
             return Ok(vec![TFmtPart::OptionDbg { expr: Box::new(arg), elem }]);
         }
         // `Vec<T>` Debug: `[a, b, c]` with each element through Debug. Display
         // on a `Vec` has no rustc meaning and falls through to the refusal.
         Ty::Vec { elem } if debug => {
+            self.object_element_fmt(elem, ty, arg.span)?;
             return Ok(vec![TFmtPart::VecDbg { expr: Box::new(arg), elem }]);
         }
         Ty::RawPtr { .. } if debug => TFmtPart::Ptr(Box::new(arg)),
@@ -11041,7 +11228,9 @@ self.is_place(base)
         let unified = match (op, left_ty, right_ty) {
             // A shift's count is any integer type, so the two sides need not agree:
             // `x << 3u32` on a `u8` is ordinary Rust. An open literal on either
-            // side settles on the fallback, because codegen needs a width.
+            // side stays open: a shift says nothing about what width its operand
+            // should be, and settling it on the fallback here decided a width the
+            // rest of the body had not been read for yet.
             (BinOp::Shl | BinOp::Shr, _, _) => {
                 if !left_ty.is_integral() || !right_ty.is_integral() {
                     if let Some(message) = self.unlowered_operator(op, left_ty) {
@@ -11060,23 +11249,31 @@ self.is_place(base)
                     );
                     return Err(());
                 }
-                // An open literal on the left settles on what the position asks
-                // for — `n < 1 << 83` on a `u128` shifts a `u128` — and on the
-                // fallback only when nothing asked.
-                let fallback = match expected.map(|ty| self.representative(ty)) {
-                    Some(Ty::Int(int)) => Ty::Int(int),
-                    _ => Ty::Int(IntTy::I32),
+                // An open literal on the left takes the width the *position* asks
+                // for — `n < 1 << 83` on a `u128` shifts a `u128` — and, when the
+                // position asks for nothing, stays open for the body's own
+                // evidence. `let mut idx = 0; let _ = idx >> 2; d[idx]` is a
+                // `usize` index under rustc: the shift is not one of the uses that
+                // decides `idx`'s width, so deciding it here refused the index that
+                // followed. The body's fallback settles what nothing else named.
+                let asked = match expected.map(|ty| self.representative(ty)) {
+                    Some(Ty::Int(int)) => Some(Ty::Int(int)),
+                    _ => None,
                 };
                 let settled = match left_ty {
-                    Ty::IntVar(_) => {
-                        self.unify(left.ty, fallback);
-                        fallback
-                    }
+                    Ty::IntVar(_) => match asked {
+                        Some(ty) => {
+                            self.unify(left.ty, ty);
+                            ty
+                        }
+                        None => left_ty,
+                    },
                     other => other,
                 };
-                if matches!(right_ty, Ty::IntVar(_)) {
-                    self.unify(right.ty, fallback);
-                }
+                // The count is a width of its own and the position says nothing
+                // about it: `let x: u8 = 3 >> n` is a `u8` shift whose count rustc
+                // still infers from `n`'s own uses, and painting it the position's
+                // width refused `let y: i32 = n;` after it.
                 settled
             }
             (BinOp::And | BinOp::Or, Ty::Bool, Ty::Bool) => Ty::Bool,
@@ -13256,6 +13453,23 @@ self.is_place(base)
                     _ => None,
                 }
             }
+            // A `Box<str>`'s text is the pair it owns: the place retyped as the
+            // `str` view, since the box's two words *are* the view's — the same
+            // coercion a `&Box<str>` written where a `&str` is wanted takes, one
+            // deref on. A value with no place of its own (`Box::from(&s[..])`'s
+            // result) is materialised into the view by the same leaf the `String`
+            // arm uses.
+            Ty::BoxStr => match place_of(&found) {
+                Some(mut place) => {
+                    place.projections.push(TProjection::Deref);
+                    Some(TExpr { ty: Ty::Str, span, kind: TExprKind::Read { place } })
+                }
+                None => Some(TExpr {
+                    ty: Ty::Str,
+                    span,
+                    kind: TExprKind::StrViewOf { value: Box::new(found), field: None },
+                }),
+            },
             Ty::Adt(def) if self.is_text_def(def) => match place_of(&found) {
                 Some(mut place) => {
                     place.projections.push(TProjection::Field(0));
@@ -16157,6 +16371,10 @@ self.is_place(base)
         // them and no trait provides them.
         match base_ty {
             Ty::Vec { elem } => {
+                // The slot as the bindings made it: a vector whose element a
+                // constraining use settled answers its methods with that element,
+                // and one nothing has settled yet answers with the open slot.
+                let elem = self.generic_elem(elem);
                 // `v.copy_from_slice(src)`: rustc reaches the slice's own copy
                 // through the same deref `get` and `first` take, so the vector's
                 // buffer is written where it is.
@@ -18101,6 +18319,30 @@ self.is_place(base)
             // `vtable_methods`, which is the same order the backend emits, so the
             // slot number is the whole contract.
             Ty::Dyn { def: trait_def, mutable, owned, .. } => {
+                // `&dyn` written by hand *is* the two-word object, but a view of
+                // one is a pointer to the pair: `v[0]` read through an address and
+                // the `for x in &v` binding are both `&(&dyn Trait)`, and the
+                // dispatch reads the value's address and its table out of the pair
+                // the pointer names. Handing the pointer itself to the table load
+                // read the slot's address as the object's two words.
+                //
+                // A shared pointer writes nothing through it, whatever the object
+                // in the pair was allowed to be: `for x in &w` over a
+                // `Vec<&mut dyn Trait>` binds `&(&mut dyn Trait)`, and a `&mut
+                // self` method on it is rustc's E0596 — the write permission is
+                // the *view's*, so a `&` layer takes it back.
+                let (receiver_expr, mutable) = match self.representative(receiver_expr.ty) {
+                    Ty::PrimRef { elem, mutable: view } if matches!(elem, ElemTy::Dyn { .. }) => {
+                        let pointee = elem.ty(self.store);
+                        let receiver = TExpr {
+                            ty: pointee,
+                            span: receiver_expr.span,
+                            kind: TExprKind::Deref(Box::new(receiver_expr)),
+                        };
+                        (receiver, mutable && view)
+                    }
+                    _ => (receiver_expr, mutable),
+                };
                 return self.check_dyn_call(trait_def, mutable, owned, receiver_expr, receiver, receiver_local, name, name_span, args, span);
             }
             // The same table, reached as the *pointee*: a `Deref` whose `Target`
@@ -18931,8 +19173,8 @@ self.is_place(base)
                 ty: Ty::Unit,
                 span,
                 kind: match base {
-                    Ty::Vec { .. } => TExprKind::ForVec { var, vec: Box::new(value), body },
-                    _ => TExprKind::ForSlice { var, slice: Box::new(value), by_ref: false, body },
+                    Ty::Vec { .. } => TExprKind::ForVec { label: None, var, vec: Box::new(value), body },
+                    _ => TExprKind::ForSlice { label: None, var, slice: Box::new(value), by_ref: false, body },
                 },
             };
             let tail = TExpr { ty: Ty::Unit, span, kind: TExprKind::Unit };
@@ -19479,6 +19721,23 @@ self.is_place(base)
         self.res.instantiate(self.store, template, &settled).map(Ty::Adt)
     }
 
+    /// The element a container's declared type still names by variable, as the
+    /// bindings have made it: `Vec::new()`'s slot is what the constraining use
+    /// wrote, and a read after that use answers with it. An element nothing has
+    /// settled stays the open slot, which is what a read before the use is owed —
+    /// no fallback is invented here, because E0282 at the vector's line is what
+    /// rustc gives a body that never settles one.
+    fn generic_elem(&mut self, elem: ElemTy) -> ElemTy {
+        if !elem.is_open() {
+            return elem;
+        }
+        let settled = self.representative(elem.ty(self.store));
+        if matches!(settled, Ty::GenVar(_) | Ty::IntVar(_) | Ty::FloatVar(_)) {
+            return elem;
+        }
+        ElemTy::of(self.store, settled).filter(|settled| !settled.is_open()).unwrap_or(elem)
+    }
+
     /// Unify two array or slice elements, binding an open one to what it meets.
     fn unify_elem(&mut self, a: ElemTy, b: ElemTy) -> Option<ElemTy> {
         if a == b {
@@ -19873,7 +20132,7 @@ self.is_place(base)
         let (mut place, ty) = self.read_through_reference(base)?;
         let sequence = self.representative(ty);
         match sequence {
-            Ty::Array { elem, .. } | Ty::Slice { elem, .. } | Ty::Vec { elem } => Ok((place, elem, sequence)),
+            Ty::Array { elem, .. } | Ty::Slice { elem, .. } | Ty::Vec { elem } => Ok((place, self.generic_elem(elem), sequence)),
             // `boxed[i]` where the box holds an array: the box's one word is the
             // allocation's address, so this is `(*boxed)[i]` — the star's own
             // dereference and no field in front of it.
@@ -22172,6 +22431,12 @@ self.is_place(base)
         let referenceable = match held {
             Ty::Adt(def) => self.res.layout(def).is_some_and(|layout| !layout.is_zst()),
             Ty::App(_) => true,
+            // An element the checker has not settled is a hole, not a shape it can
+            // judge: the answer is `Option<&?0>`, the pointer to a slot whose width
+            // the element settles at the constraining use, and a body that never
+            // settles it is E0282 at the vector. Refusing here would name the
+            // reference before the element exists.
+            _ if elem.is_open() => true,
             other => match ElemTy::of(self.store, other) {
                 Some(elem) => !elem.is_open() && !elem.owns_a_block(),
                 None => false,
@@ -22461,6 +22726,7 @@ self.is_place(base)
     /// put back — the probe below reads it and must not take it.
     fn for_over_iterator(
         &mut self,
+        label: Option<String>,
         binding: &Option<(String, Span, bool)>,
         iter: &ExprTree,
         body: &BodyTree,
@@ -22563,7 +22829,7 @@ self.is_place(base)
             ArmTree {
                 pattern: PatTree::Wild,
                 guard: None,
-                body: ExprTree { span, kind: ExprKind::Break },
+                body: ExprTree { span, kind: ExprKind::Break { label: None } },
                 span,
             },
         ];
@@ -22573,7 +22839,7 @@ self.is_place(base)
         };
         let walk = ExprTree {
             span,
-            kind: ExprKind::Loop(Box::new(LoopExpr { body: BodyTree { stmts: Vec::new(), tail: Some(Box::new(turn)) } })),
+            kind: ExprKind::Loop(Box::new(LoopExpr { label, body: BodyTree { stmts: Vec::new(), tail: Some(Box::new(turn)) } })),
         };
         let desugared = ExprTree {
             span,
@@ -22625,6 +22891,7 @@ self.is_place(base)
     /// probe's state put back, so every other loop shape still answers below.
     fn for_over_enumerate_value(
         &mut self,
+        label: Option<String>,
         binding: &Option<(String, Span, bool)>,
         second: Option<&(String, Span, bool)>,
         iter: &ExprTree,
@@ -22734,7 +23001,7 @@ self.is_place(base)
                 body: arm_body,
                 span,
             },
-            ArmTree { pattern: PatTree::Wild, guard: None, body: ExprTree { span, kind: ExprKind::Break }, span },
+            ArmTree { pattern: PatTree::Wild, guard: None, body: ExprTree { span, kind: ExprKind::Break { label: None } }, span },
         ];
         let turn = ExprTree {
             span,
@@ -22750,6 +23017,7 @@ self.is_place(base)
                 tail: Some(Box::new(ExprTree {
                     span,
                     kind: ExprKind::Loop(Box::new(LoopExpr {
+                        label: None,
                         body: BodyTree { stmts: Vec::new(), tail: Some(Box::new(turn)) },
                     })),
                 })),
@@ -22764,6 +23032,7 @@ self.is_place(base)
     /// surfaces below see the loop they already handle.
     fn for_over_into_iterator(
         &mut self,
+        label: Option<String>,
         binding: &Option<(String, Span, bool)>,
         iter: &ExprTree,
         body: &BodyTree,
@@ -22784,7 +23053,7 @@ self.is_place(base)
         // make the desugared call look like a use after a move of the same place.
         let resolved = self.probe_rolled_back(|checked| checked.check_expr(&call, None).is_ok());
         if resolved {
-            return self.for_over_iterator(binding, &call, body, span);
+            return self.for_over_iterator(label, binding, &call, body, span);
         }
         // A second probe for the container's type, so the refusal below names the
         // container and not the call it failed to resolve.
@@ -22840,6 +23109,7 @@ self.is_place(base)
         let desugared = ExprTree {
             span,
             kind: ExprKind::For(Box::new(ForExpr {
+                label: None,
                 binding: Some((item.to_owned(), span, false)),
                 second: None,
                 iter: Box::new(walk.clone()),
@@ -22894,7 +23164,7 @@ self.is_place(base)
         Ok(Some(TExpr {
             ty: Ty::Unit,
             span,
-            kind: TExprKind::ForVec {
+            kind: TExprKind::ForVec {label: None, 
                 var,
                 vec: Box::new(vec),
                 body: TBlock { stmts: Vec::new(), tail: None, ty: Ty::Unit, diverges: false },
@@ -23089,7 +23359,7 @@ self.is_place(base)
         Ok(Some(TExpr {
             ty: Ty::Unit,
             span,
-            kind: TExprKind::ForList {
+            kind: TExprKind::ForList {label: None, 
                 var,
                 list: Box::new(value.clone()),
                 body: TBlock { stmts: Vec::new(), tail: None, ty: Ty::Unit, diverges: false },
@@ -23136,7 +23406,7 @@ self.is_place(base)
         Ok(Some(TExpr {
             ty: Ty::Unit,
             span,
-            kind: TExprKind::ForDeque {
+            kind: TExprKind::ForDeque {label: None, 
                 var,
                 deque: Box::new(TExpr { ty: Ty::Adt(def), span: value.span, kind: TExprKind::Read { place } }),
                 body: TBlock { stmts: Vec::new(), tail: None, ty: Ty::Unit, diverges: false },
@@ -23187,7 +23457,7 @@ self.is_place(base)
         Ok(Some(TExpr {
             ty: Ty::Unit,
             span,
-            kind: TExprKind::ForSlice {
+            kind: TExprKind::ForSlice {label: None, 
                 var,
                 slice: Box::new(slice),
                 by_ref: false,
@@ -23282,7 +23552,7 @@ self.is_place(base)
         Ok(Some(TExpr {
             ty: Ty::Unit,
             span,
-            kind: TExprKind::ForRange {
+            kind: TExprKind::ForRange {label: None, 
                 var,
                 start: Box::new(field(start_field)),
                 end: Box::new(field(end_field)),
@@ -23347,8 +23617,8 @@ self.is_place(base)
         ];
         let body = TBlock { stmts: Vec::new(), tail: None, ty: Ty::Unit, diverges: false };
         let kind = match ty {
-            Ty::Vec { .. } => TExprKind::ForVec { var: pair, vec: Box::new(value), body },
-            _ => TExprKind::ForSlice { var: pair, slice: Box::new(value), by_ref: false, body },
+            Ty::Vec { .. } => TExprKind::ForVec { label: None, var: pair, vec: Box::new(value), body },
+            _ => TExprKind::ForSlice { label: None, var: pair, slice: Box::new(value), by_ref: false, body },
         };
         Ok(Some((kind, destructure)))
     }
@@ -23399,7 +23669,7 @@ self.is_place(base)
         let index_var = self.open_loop_binding(binding, Ty::Int(IntTy::Usize), span, true);
         let char_var = self.open_loop_binding(&Some(second.clone()), Ty::Char, span, true);
         let body = TBlock { stmts: Vec::new(), tail: None, ty: Ty::Unit, diverges: false };
-        Ok(Some(TExprKind::ForCharIndices { index_var, char_var, string: Box::new(string), body }))
+        Ok(Some(TExprKind::ForCharIndices { label: None, index_var, char_var, string: Box::new(string), body }))
     }
 
     /// `for w in s.chunks(k)`, `s.chunks_exact(k)` and `s.windows(k)`: the walk is
@@ -23578,7 +23848,7 @@ self.is_place(base)
         // before the loop rather than inside it, and travels back to the caller
         // that places it there.
         Ok(Some((
-            TExprKind::ForRange { var: index, start: Box::new(int(0)), end: Box::new(count), inclusive: false, reversed: false, body },
+            TExprKind::ForRange { label: None, var: index, start: Box::new(int(0)), end: Box::new(count), inclusive: false, reversed: false, body },
             prefix,
             before,
         )))
@@ -23586,6 +23856,7 @@ self.is_place(base)
 
     fn check_for(
         &mut self,
+        label: Option<String>,
         binding: &Option<(String, Span, bool)>,
         second: &Option<(String, Span, bool)>,
         iter: &ExprTree,
@@ -23595,7 +23866,7 @@ self.is_place(base)
         // there is no adapter value to hold the pair, so the loop is the pair built
         // where it reads it. Answered before any builtin shape, because the receiver
         // is the user's iterator and not a sequence this build walks.
-        if let Some(loop_expr) = self.for_over_enumerate_value(binding, second.as_ref(), iter, body, span)? {
+        if let Some(loop_expr) = self.for_over_enumerate_value(label.clone(), binding, second.as_ref(), iter, body, span)? {
             return Ok(loop_expr);
         }
         let item_views_before = self.item_views.len();
@@ -23701,7 +23972,7 @@ self.is_place(base)
                 };
                 let key_var = self.open_loop_binding(binding, key_ty, span, true);
                 let value_var = self.open_loop_binding(&Some(second.clone()), value_ty, span, true);
-                TExprKind::ForBTree {
+                TExprKind::ForBTree {label: None, 
                     key_var,
                     value_var,
                     map: Box::new(TExpr { ty: Ty::Adt(def), span: iterable.span, kind: TExprKind::BTreeIter { map: place, map_ty: Ty::Adt(def), index: 0 } }),
@@ -23738,7 +24009,7 @@ self.is_place(base)
             };
             let key_var = self.open_loop_binding(binding, key_ty, span, true);
             let value_var = self.open_loop_binding(&Some(second.clone()), value_ty, span, true);
-            TExprKind::ForMap {
+            TExprKind::ForMap {label: None, 
                 key_var,
                 value_var,
                 map: Box::new(TExpr { ty: Ty::Adt(def), span: iterable.span, kind: TExprKind::MapIter { map: place, map_ty: Ty::Adt(def) } }),
@@ -23769,7 +24040,7 @@ self.is_place(base)
                 let start_ty = start.ty;
                 let end = self.coerce(span, start_ty, end)?;
                 let var = self.open_loop_binding(binding, var_ty, span, true);
-                TExprKind::ForRange { var, start: Box::new(start), end: Box::new(end), inclusive: *inclusive, reversed: false, body: TBlock { stmts: Vec::new(), tail: None, ty: Ty::Unit, diverges: false } }
+                TExprKind::ForRange { label: None, var, start: Box::new(start), end: Box::new(end), inclusive: *inclusive, reversed: false, body: TBlock { stmts: Vec::new(), tail: None, ty: Ty::Unit, diverges: false } }
             }
             // `(start..end).rev()`: the range walked backwards, which is the
             // same counter stepping down from its last value. A `rev` on
@@ -23793,7 +24064,7 @@ self.is_place(base)
                 let start_ty = start.ty;
                 let end = self.coerce(span, start_ty, end)?;
                 let var = self.open_loop_binding(binding, var_ty, span, true);
-                TExprKind::ForRange { var, start: Box::new(start), end: Box::new(end), inclusive: *inclusive, reversed: true, body: TBlock { stmts: Vec::new(), tail: None, ty: Ty::Unit, diverges: false } }
+                TExprKind::ForRange { label: None, var, start: Box::new(start), end: Box::new(end), inclusive: *inclusive, reversed: true, body: TBlock { stmts: Vec::new(), tail: None, ty: Ty::Unit, diverges: false } }
             }
             // `s.chars()` and `s.bytes()`: the two iterators a `&str` has here,
             // read as loop shapes rather than as values because this build has no
@@ -23840,7 +24111,7 @@ self.is_place(base)
                 let body = TBlock { stmts: Vec::new(), tail: None, ty: Ty::Unit, diverges: false };
                 if name == "chars" {
                     let var = self.open_loop_binding(binding, Ty::Char, span, false);
-                    TExprKind::ForChars { var, string: Box::new(string), body }
+                    TExprKind::ForChars { label: None, var, string: Box::new(string), body }
                 } else {
                     let bytes = TExpr {
                         ty: Ty::Slice { elem: ElemTy::Int(IntTy::U8), mutable: false },
@@ -23848,7 +24119,7 @@ self.is_place(base)
                         kind: TExprKind::StrAsBytes(Box::new(string)),
                     };
                     let var = self.open_loop_binding(binding, Ty::Int(IntTy::U8), span, false);
-                    TExprKind::ForSlice { var, slice: Box::new(bytes), by_ref: false, body }
+                    TExprKind::ForSlice { label: None, var, slice: Box::new(bytes), by_ref: false, body }
                 }
             }
             // `for x in v.iter()`: rustc's item is `&T`, the same borrow `for x in
@@ -23894,7 +24165,7 @@ self.is_place(base)
                     other => (Ty::PrimRef { elem: other, mutable: false }, true),
                 };
                 let var = self.open_loop_binding(binding, var_ty, span, by_ref);
-                TExprKind::ForSlice {
+                TExprKind::ForSlice {label: None, 
                     var,
                     slice: Box::new(slice),
                     by_ref,
@@ -23905,12 +24176,12 @@ self.is_place(base)
                 // `for x in bag` where `Bag` has its own `impl IntoIterator`: rustc's
                 // loop is `bag.into_iter()` and then the iterator's own `next`, so the
                 // loop is that call read as an iterator.
-                if let Some(loop_expr) = self.for_over_into_iterator(binding, iter, body, span)? {
+                if let Some(loop_expr) = self.for_over_into_iterator(label.clone(), binding, iter, body, span)? {
                     return Ok(loop_expr);
                 }
                 // A value of a type with its own `impl Iterator`: the loop is the
                 // user's `next` desugared, before any builtin shape is considered.
-                if let Some(loop_expr) = self.for_over_iterator(binding, iter, body, span)? {
+                if let Some(loop_expr) = self.for_over_iterator(label.clone(), binding, iter, body, span)? {
                     return Ok(loop_expr);
                 }
                 let slice = self.check_expr(iter, None)?;
@@ -23976,7 +24247,7 @@ self.is_place(base)
                         TExprKind::BTreeSetRange { .. } => slice,
                         _ => TExpr { ty: Ty::Adt(def), span: slice.span, kind: TExprKind::BTreeSetIter { set: place, set_ty: Ty::Adt(def) } },
                     };
-                    TExprKind::ForBTreeSet {
+                    TExprKind::ForBTreeSet {label: None, 
                         var,
                         set: Box::new(walk),
                         body: TBlock { stmts: Vec::new(), tail: None, ty: Ty::Unit, diverges: false },
@@ -23997,17 +24268,17 @@ self.is_place(base)
                     // back edge may not do is move something *after* that point.
                     let var = self.open_loop_binding(binding, result, span, false);
                     let body = TBlock { stmts: Vec::new(), tail: None, ty: Ty::Unit, diverges: false };
-                    TExprKind::ForReadDir { var, iter: Box::new(slice), result, ok, err, body }
+                    TExprKind::ForReadDir { label: None, var, iter: Box::new(slice), result, ok, err, body }
                 // `for x in v` over a vector by value: every element moves into the
                 // binding and the buffer goes back to the allocator when the loop
                 // ends. Reading `v` here is what moves it, so a later use of it is
                 // rustc's E0382.
                 } else if matches!(self.representative(slice.ty), Ty::Adt(def) if Some(def) == self.store.prelude.map(|p| p.split) || Some(def) == self.store.prelude.map(|p| p.split_by)) {
                     let var = self.open_loop_binding(binding, Ty::Str, span, false);
-                    TExprKind::ForSplit { var, split: Box::new(slice), body: TBlock { stmts: Vec::new(), tail: None, ty: Ty::Unit, diverges: false } }
+                    TExprKind::ForSplit { label: None, var, split: Box::new(slice), body: TBlock { stmts: Vec::new(), tail: None, ty: Ty::Unit, diverges: false } }
                 } else if let Ty::Vec { elem } = self.representative(slice.ty) {
                     let var = self.open_loop_binding(binding, elem.ty(self.store), span, false);
-                    TExprKind::ForVec { var, vec: Box::new(slice), body: TBlock { stmts: Vec::new(), tail: None, ty: Ty::Unit, diverges: false } }
+                    TExprKind::ForVec { label: None, var, vec: Box::new(slice), body: TBlock { stmts: Vec::new(), tail: None, ty: Ty::Unit, diverges: false } }
                 } else {
                 // `for x in &v`: the borrow keeps the vector as its referent now,
                 // and a vector borrowed in a loop's head is walked as its slice —
@@ -24087,7 +24358,7 @@ self.is_place(base)
                     other => (Ty::PrimRef { elem: other, mutable: false }, true),
                 };
                 let var = self.open_loop_binding(binding, var_ty, span, by_ref);
-                TExprKind::ForSlice { var, slice: Box::new(slice), by_ref, body: TBlock { stmts: Vec::new(), tail: None, ty: Ty::Unit, diverges: false } }
+                TExprKind::ForSlice { label: None, var, slice: Box::new(slice), by_ref, body: TBlock { stmts: Vec::new(), tail: None, ty: Ty::Unit, diverges: false } }
                 }
             }
         }
@@ -24157,7 +24428,7 @@ self.is_place(base)
         // the second turn. A vector taken by value is exactly that case.
         let before = self.move_flags();
         let before_inits = self.init_flags();
-        self.loops.push(LoopInfo { broken: false, break_flags: None, break_inits: None });
+        self.loops.push(LoopInfo { label: label.clone(), broken: false, break_flags: None, break_inits: None });
         let checked = self.check_block(body, Some(Ty::Unit), span);
         if frozen.is_some() {
             self.frozen.pop();
@@ -24211,6 +24482,25 @@ self.is_place(base)
                 *body = checked;
                 rebound.push(*var);
             }
+            _ => unreachable!("check_for builds a for loop"),
+        }
+        // The label the head wrote belongs to the loop that was built, whichever
+        // shape the iterable took: a `break 'a` inside the body names this loop,
+        // and a shape built here without its name would be a target no `break`
+        // could reach.
+        match &mut kind {
+            TExprKind::ForRange { label: slot, .. }
+            | TExprKind::ForSlice { label: slot, .. }
+            | TExprKind::ForVec { label: slot, .. }
+            | TExprKind::ForChars { label: slot, .. }
+            | TExprKind::ForDeque { label: slot, .. }
+            | TExprKind::ForReadDir { label: slot, .. }
+            | TExprKind::ForCharIndices { label: slot, .. }
+            | TExprKind::ForSplit { label: slot, .. }
+            | TExprKind::ForMap { label: slot, .. }
+            | TExprKind::ForBTree { label: slot, .. }
+            | TExprKind::ForBTreeSet { label: slot, .. }
+            | TExprKind::ForList { label: slot, .. } => *slot = label,
             _ => unreachable!("check_for builds a for loop"),
         }
         if !pre_loop.is_empty() {
@@ -24817,9 +25107,11 @@ self.is_place(base)
             unsafe_depth: self.unsafe_depth,
             opaque_needed: false,
             temp_ref_ok: false,
+            dyn_branch: false,
             probing_candidates: false,
             bytes_view_param: false,
             deferred_none: Vec::new(),
+            deferred_vec: Vec::new(),
         };
         // The environment, then the closure's own parameters.
         sub.locals.push(LocalDecl {
@@ -25008,6 +25300,7 @@ self.is_place(base)
         // A `None` the closure's body opened is one the creating body finalises:
         // one index space, and one body's E0282 text.
         self.deferred_none.extend_from_slice(&sub.deferred_none);
+        self.deferred_vec.extend_from_slice(&sub.deferred_vec);
         let locals = std::mem::take(&mut sub.locals);
         drop(sub);
         // What the closure's body settled about the enclosing body's variables is
@@ -27247,7 +27540,7 @@ self.is_place(base)
         match pattern {
             TPat::Wild => false,
             TPat::Bind(local) => !self.local_copies(*local),
-            TPat::Bool(_) | TPat::Int { .. } | TPat::IntRange { .. } => false,
+            TPat::Bool(_) | TPat::Str(_) | TPat::Int { .. } | TPat::IntRange { .. } => false,
             // A binding written `ref` takes a borrow of the field and leaves the
             // field its owner's, so the value is still there to be dropped.
             TPat::Variant { bindings, nested, .. } => {
@@ -27396,6 +27689,13 @@ self.is_place(base)
         let mutable = mode == BindMode::Mutable;
         let borrowed = match self.representative(ty) {
             Ty::Dyn { .. } | Ty::StrMut | Ty::StrPointee => Ty::Unit,
+            // A payload whose type is the body's own parameter borrows as the `&T`
+            // a signature writes: the reference's pointee is open, and the refusal
+            // below is about a pointee no borrow can name at all. Without this arm
+            // no generic impl could read a container's payload behind a reference,
+            // so `impl<T: Clone> Clone for Option<T>` could not bind `Some(v)` out
+            // of `&Option<T>`.
+            payload @ Ty::Param(_) => Ty::RefTo { pointee: self.store.intern_pointee(payload), mutable },
             payload => match self.closed_pointee(payload) {
                 Some(_) => self.reference_of(payload, mutable),
                 None => Ty::Unit,
@@ -27777,6 +28077,19 @@ self.is_place(base)
                         Code::TYPE_MISMATCH,
                         literal.span,
                         format!("mismatched types: expected `{}`, found `char`", self.shown(ty)),
+                    );
+                    Err(())
+                }
+                // `"text"`: a `&str` pattern, and its test is the byte comparison
+                // the `==` operator makes between two `&str`s. `Ty::Str` is this
+                // build's `&str`, so the scrutinee has to be one — rustc's
+                // "expected `String`, found `&str`" is a mismatch on the pattern.
+                (ExprKind::Str(text), Ty::Str) => Ok(TPat::Str(text.clone())),
+                (ExprKind::Str(_), ty) => {
+                    self.diags.error(
+                        Code::TYPE_MISMATCH,
+                        literal.span,
+                        format!("mismatched types: expected `{}`, found `&str`", self.shown(ty)),
                     );
                     Err(())
                 }
@@ -30945,8 +31258,9 @@ self.is_place(base)
                 return Some(Err(()));
             }
             None => {
-                self.diags.error(Code::TYPE_ANNOTATION_NEEDED, span, "type annotations needed".to_owned());
-                return Some(Err(()));
+                let Ty::GenVar(index) = self.fresh_generic(span) else { unreachable!() };
+                self.deferred_vec.push(index);
+                ElemTy::GenVar(index)
             }
         };
         let capacity = match item.as_str() {
@@ -31138,9 +31452,25 @@ self.is_place(base)
             let value = match &expr.kind {
                 ExprKind::Ref { .. } => {
                     let saved = self.temp_ref_ok;
-                    self.temp_ref_ok = true;
+                    if !self.dyn_branch {
+                        self.temp_ref_ok = true;
+                    }
                     let checked = self.check_expr_inner(expr, Some(want));
                     self.temp_ref_ok = saved;
+                    checked?
+                }
+                // A branch is the one shape whose own sub-expressions are
+                // positions of this type: every arm of an `if` or a `match` has to
+                // meet the object, and rustc coerces each arm to it. Checked with
+                // no expected type the arms are unified with one another instead,
+                // so `if c { Box::new(A(1)) } else { Box::new(B(2)) }` answers
+                // `expected `Box<A>`, found `Box<B>`` where rustc builds an object
+                // for each arm — two tables, each the arm's own concrete type.
+                ExprKind::If(_) | ExprKind::Match(_) | ExprKind::Block(_) => {
+                    let saved = self.dyn_branch;
+                    self.dyn_branch = true;
+                    let checked = self.check_expr_inner(expr, Some(want));
+                    self.dyn_branch = saved;
                     checked?
                 }
                 _ => self.check_expr_inner(expr, None)?,
@@ -32690,7 +33020,13 @@ self.function_item_of(segments)
                     // by the slot never being dropped, which is the whole reason the
                     // gate is ownership and not depth.
                     let array = matches!(inner.kind, ExprKind::Array { .. } | ExprKind::Repeat { .. });
-                    let call_borrow = matches!(inner.kind, ExprKind::Call(_) | ExprKind::MethodCall(_))
+                    // A branch hands this position its object, and a borrow of a
+                    // temporary written inside an arm is the temporary it is: the
+                    // hatch belongs to the value at the position, not to every arm
+                    // that has to become the type (`&A(1)` in an arm is not the
+                    // `&Circ { .. }` whose slot the promotion rule above answers).
+                    let call_borrow = !self.dyn_branch
+                        && matches!(inner.kind, ExprKind::Call(_) | ExprKind::MethodCall(_))
                         && expected.is_some_and(|e| matches!(self.representative(e), Ty::Ref { .. } | Ty::AppRef { .. } | Ty::Dyn { .. } | Ty::RefTo { .. } | Ty::PrimRef { .. }));
                     // A literal's or an array literal's slot is a place either
                     // way, and `*r = 4` through a mutable one already lowers in an
@@ -33290,9 +33626,9 @@ self.function_item_of(segments)
                 (elem.ty(self.store), TExprKind::Index { base, index: Box::new(index) })
             }
             ExprKind::For(payload) => {
-                let ForExpr { binding, second, iter, body } = &**payload;
+                let ForExpr { label, binding, second, iter, body } = &**payload;
 {
-                return self.check_for(binding, second, iter, body, span)
+                return self.check_for(label.clone(), binding, second, iter, body, span)
             }
             }
             ExprKind::IndexAssign { base, index, value } => {
@@ -34000,12 +34336,12 @@ self.function_item_of(segments)
             }
             }
             ExprKind::While(payload) => {
-                let WhileExpr { cond, body } = &**payload;
+                let WhileExpr { label, cond, body } = &**payload;
 {
                 let cond = self.check_expr(cond, Some(Ty::Bool))?;
                 let before = self.move_flags();
                 let before_inits = self.init_flags();
-                self.loops.push(LoopInfo { broken: false, break_flags: None, break_inits: None });
+                self.loops.push(LoopInfo { label: label.clone(), broken: false, break_flags: None, break_inits: None });
                 let body = match self.check_block(body, Some(Ty::Unit), span) {
                     Ok(body) => body,
                     Err(()) => {
@@ -34028,15 +34364,15 @@ self.function_item_of(segments)
                 if let Some(flags) = exit_inits {
                     self.merge_init_flags(&flags);
                 }
-                (Ty::Unit, TExprKind::While { cond: Box::new(cond), body })
+                (Ty::Unit, TExprKind::While { label: label.clone(), cond: Box::new(cond), body })
             }
             }
             ExprKind::Loop(payload) => {
-                let LoopExpr { body } = &**payload;
+                let LoopExpr { label, body } = &**payload;
 {
                 let before = self.move_flags();
                 let before_inits = self.init_flags();
-                self.loops.push(LoopInfo { broken: false, break_flags: None, break_inits: None });
+                self.loops.push(LoopInfo { label: label.clone(), broken: false, break_flags: None, break_inits: None });
                 let body = match self.check_block(body, Some(Ty::Unit), span) {
                     Ok(body) => body,
                     Err(()) => {
@@ -34065,7 +34401,7 @@ self.function_item_of(segments)
                     true => Ty::Unit,
                     false => Ty::Never,
                 };
-                (ty, TExprKind::Loop { body })
+                (ty, TExprKind::Loop { label: label.clone(), body })
             }
             }
             ExprKind::Block(body) => {
@@ -34114,10 +34450,11 @@ self.function_item_of(segments)
                 };
                 (Ty::Never, TExprKind::Return(value))
             }
-            ExprKind::Break => {
+            ExprKind::Break { label } => {
                 let flags = self.move_flags();
                 let inits = self.init_flags();
-                match self.loops.last_mut() {
+                let Some(target) = self.loop_target(label.as_deref(), span, "break") else { return Err(()) };
+                match self.loops.get_mut(target) {
                     Some(info) => {
                         info.broken = true;
                         match &mut info.break_flags {
@@ -34142,19 +34479,15 @@ self.function_item_of(segments)
                             None => info.break_inits = Some(inits),
                         }
                     }
-                    None => {
-                        self.diags.error(Code::BREAK_OUTSIDE_LOOP, span, "`break` outside of a loop");
-                        return Err(());
-                    }
+                    None => unreachable!("the target index came from the loop stack"),
                 }
-                (Ty::Never, TExprKind::Break)
+                (Ty::Never, TExprKind::Break { label: label.clone() })
             }
-            ExprKind::Continue => {
-                if self.loops.is_empty() {
-                    self.diags.error(Code::BREAK_OUTSIDE_LOOP, span, "`continue` outside of a loop");
+            ExprKind::Continue { label } => {
+                if self.loop_target(label.as_deref(), span, "continue").is_none() {
                     return Err(());
                 }
-                (Ty::Never, TExprKind::Continue)
+                (Ty::Never, TExprKind::Continue { label: label.clone() })
             }
             ExprKind::Fmt(payload) => {
                 let FmtExpr { target, pieces, specs } = &**payload;
@@ -34177,6 +34510,10 @@ self.function_item_of(segments)
                             // The placeholder's spec is the parser's, one per
                             // argument: it is never re-read from the format string
                             // here, so the two cannot disagree.
+                            // No program reaches this: the format reader and this
+                            // walk count the same placeholders in the same order, and
+                            // every spec this build cannot spell (`{:.*}`, `{:1$}`,
+                            // `{:.p$}`) is refused by name before a body is checked.
                             let Some(spec) = spec_of.next() else {
                                 self.diags.error(
                                     Code::NOT_BUILT,
@@ -34464,6 +34801,7 @@ fn finalize_body(
     vars: &[VarCell],
     generic: &[(Option<Ty>, Span)],
     deferred_none: &[u32],
+    deferred_vec: &[u32],
     store: &mut Store,
     res: &mut Resolution,
     diags: &mut Diags,
@@ -34481,6 +34819,7 @@ fn finalize_body(
         vars,
         generic,
         deferred_none,
+        deferred_vec,
         store,
         res,
         diags,
@@ -34555,6 +34894,9 @@ struct Finalize<'a> {
     /// Which of those a `None` opened, for the E0282 text a body that never
     /// settled one is owed.
     deferred_none: &'a [u32],
+    /// Which of those a `Vec::new()` opened, for the E0282 text a body that never
+    /// settled one is owed.
+    deferred_vec: &'a [u32],
     store: &'a mut Store,
     res: &'a mut Resolution,
     /// The generic variables already reported, so one unresolved call is one
@@ -34652,7 +34994,7 @@ impl Finalize<'_> {
             let method_def = match self.res.instantiate(self.store, method_def, &args) {
                 Some(clone) => clone,
                 None => {
-                    busty_resolve::report_instantiation_failure(self.store, self.res, method_def, span, self.diags);
+                    busty_resolve::report_instantiation_failure(self.store, self.res, method_def, &args, span, self.diags);
                     self.ok = false;
                     return NO_VTABLE;
                 }
@@ -34782,6 +35124,8 @@ impl Finalize<'_> {
                     // nothing used it at one.
                     let what = if self.deferred_none.contains(&index) {
                         "type annotations needed: `None` takes its payload's type from the place it is used".to_owned()
+                    } else if self.deferred_vec.contains(&index) {
+                        "type annotations needed: `Vec::new()` takes its element type from the place the vector is used".to_owned()
                     } else {
                         "type annotations needed: a generic argument is not determined by this call's arguments or its expected type".to_owned()
                     };
@@ -34877,7 +35221,7 @@ impl Finalize<'_> {
                         Ty::Adt(clone)
                     }
                     None => {
-                        busty_resolve::report_instantiation_failure(self.store, self.res, def, self.span, self.diags);
+                        busty_resolve::report_instantiation_failure(self.store, self.res, def, &args, self.span, self.diags);
                         self.ok = false;
                         ty
                     }
@@ -35138,7 +35482,7 @@ impl Finalize<'_> {
                 inst.clear();
             }
             None => {
-                busty_resolve::report_instantiation_failure(self.store, self.res, *callee, span, self.diags);
+                busty_resolve::report_instantiation_failure(self.store, self.res, *callee, &args, span, self.diags);
                 self.ok = false;
             }
         }
@@ -35155,7 +35499,7 @@ impl Finalize<'_> {
         match self.res.instantiate(self.store, def, &args) {
             Some(clone) => Ty::Adt(clone),
             None => {
-                busty_resolve::report_instantiation_failure(self.store, self.res, def, span, self.diags);
+                busty_resolve::report_instantiation_failure(self.store, self.res, def, &args, span, self.diags);
                 self.ok = false;
                 ty
             }
@@ -35226,7 +35570,7 @@ impl Finalize<'_> {
     /// real rustc build is where the rule is pinned.
     fn diverges(&self, expr: &TExpr) -> bool {
         match &expr.kind {
-            TExprKind::Return(_) | TExprKind::Break | TExprKind::Continue => true,
+            TExprKind::Return(_) | TExprKind::Break { .. } | TExprKind::Continue { .. } => true,
             TExprKind::Block(block) => self.block_diverges(block),
             TExprKind::If { cond, then, otherwise } => {
                 let then_diverges = self.block_diverges(then);
@@ -35240,10 +35584,10 @@ impl Finalize<'_> {
                     (None, false) => false,
                 }
             }
-            TExprKind::While { cond, body } => {
-                self.const_bool(cond) == Some(true) && !self.block_breaks(body)
+            TExprKind::While { label, cond, body } => {
+                self.const_bool(cond) == Some(true) && !self.block_breaks(body, label.as_deref(), 1)
             }
-            TExprKind::Loop { body } => !self.block_breaks(body),
+            TExprKind::Loop { label, body } => !self.block_breaks(body, label.as_deref(), 1),
             _ => matches!(self.representative(expr.ty), Ty::Never),
         }
     }
@@ -35253,17 +35597,17 @@ impl Finalize<'_> {
     /// that folds away never runs, and one after a statement that cannot complete
     /// is unreachable — counting any of them would keep code alive that rustc's
     /// folding never reaches.
-    fn block_breaks(&self, block: &TBlock) -> bool {
+    fn block_breaks(&self, block: &TBlock, label: Option<&str>, level: usize) -> bool {
         for stmt in &block.stmts {
             let (breaks, diverges) = match stmt {
-                TStmt::Expr(expr) => (self.expr_breaks(expr), self.diverges(expr)),
+                TStmt::Expr(expr) => (self.expr_breaks(expr, label, level), self.diverges(expr)),
                 TStmt::Let { init, .. } => match init {
-                    Some(init) => (self.expr_breaks(init), self.diverges(init)),
+                    Some(init) => (self.expr_breaks(init, label, level), self.diverges(init)),
                     None => (false, false),
                 },
                 TStmt::LetPat { init, otherwise, .. } => (
-                    self.expr_breaks(init)
-                        || otherwise.as_ref().is_some_and(|block| self.expr_breaks(block)),
+                    self.expr_breaks(init, label, level)
+                        || otherwise.as_ref().is_some_and(|block| self.expr_breaks(block, label, level)),
                     self.diverges(init)
                         || otherwise.as_ref().is_some_and(|block| self.diverges(block)),
                 ),
@@ -35276,21 +35620,41 @@ impl Finalize<'_> {
                 return false;
             }
         }
-        block.tail.as_ref().is_some_and(|tail| self.expr_breaks(tail))
+        block.tail.as_ref().is_some_and(|tail| self.expr_breaks(tail, label, level))
     }
 
     /// Whether an expression holds a `break` for the loop around it. A `break`
     /// inside a nested `while` or `loop` targets that loop, not this one.
-    fn expr_breaks(&self, expr: &TExpr) -> bool {
+    fn expr_breaks(&self, expr: &TExpr, label: Option<&str>, level: usize) -> bool {
         match &expr.kind {
-            TExprKind::Break => true,
-            TExprKind::While { .. } | TExprKind::Loop { .. } => false,
-            TExprKind::Block(block) => self.block_breaks(block),
+            // An unlabelled `break` leaves the innermost loop, which is this one
+            // only at the first level; a labelled one leaves this loop when the
+            // name is its own, however many loops in between.
+            TExprKind::Break { label: None } => level == 1,
+            TExprKind::Break { label: Some(name) } => label == Some(name.as_str()),
+            TExprKind::While { label: inner, body, .. }
+            | TExprKind::Loop { label: inner, body }
+            | TExprKind::ForRange { label: inner, body, .. }
+            | TExprKind::ForSlice { label: inner, body, .. }
+            | TExprKind::ForReadDir { label: inner, body, .. }
+            | TExprKind::ForSplit { label: inner, body, .. }
+            | TExprKind::ForChars { label: inner, body, .. }
+            | TExprKind::ForCharIndices { label: inner, body, .. }
+            | TExprKind::ForDeque { label: inner, body, .. }
+            | TExprKind::ForBTreeSet { label: inner, body, .. }
+            | TExprKind::ForVec { label: inner, body, .. }
+            | TExprKind::ForMap { label: inner, body, .. }
+            | TExprKind::ForBTree { label: inner, body, .. }
+            | TExprKind::ForList { label: inner, body, .. } => {
+                let _ = inner;
+                self.block_breaks(body, label, level + 1)
+            }
+            TExprKind::Block(block) => self.block_breaks(block, label, level),
             TExprKind::If { cond, then, otherwise } => {
-                let then_breaks = self.block_breaks(then);
+                let then_breaks = self.block_breaks(then, label, level);
                 let else_breaks = otherwise
                     .as_ref()
-                    .is_some_and(|branch| self.expr_breaks(branch));
+                    .is_some_and(|branch| self.expr_breaks(branch, label, level));
                 match (self.const_bool(cond), otherwise.is_some()) {
                     (Some(true), _) => then_breaks,
                     (Some(false), true) => else_breaks,
@@ -35641,8 +36005,8 @@ impl Finalize<'_> {
                     self.lint(self.lints.overflowing_literals, Code::LITERAL_OUT_OF_RANGE, expr.span, message);
                 }
             }
-            TExprKind::Break => {}
-            TExprKind::Continue => {}
+            TExprKind::Break { .. } => {}
+            TExprKind::Continue { .. } => {}
             TExprKind::Bool(_) | TExprKind::Local(_) | TExprKind::Move { .. } => {}
             // A function item's type is its own and a coercion's is the pointer it
             // became; the value they name needs no further checking.
@@ -36140,7 +36504,7 @@ impl Finalize<'_> {
                     match self.res.instantiate(self.store, *def, &args) {
                         Some(clone) => *def = clone,
                         None => {
-                            busty_resolve::report_instantiation_failure(self.store, self.res, *def, expr.span, self.diags);
+                            busty_resolve::report_instantiation_failure(self.store, self.res, *def, &args, expr.span, self.diags);
                             self.ok = false;
                         }
                     }
@@ -36156,7 +36520,7 @@ impl Finalize<'_> {
                     match self.res.instantiate(self.store, *def, &args) {
                         Some(clone) => *def = clone,
                         None => {
-                            busty_resolve::report_instantiation_failure(self.store, self.res, *def, expr.span, self.diags);
+                            busty_resolve::report_instantiation_failure(self.store, self.res, *def, &args, expr.span, self.diags);
                             self.ok = false;
                         }
                     }
@@ -36231,7 +36595,7 @@ impl Finalize<'_> {
                     (None, false) => outer,
                 };
             }
-            TExprKind::While { cond, body } => {
+            TExprKind::While { label, cond, body } => {
                 self.expr(cond, false);
                 let outer = self.reachable;
                 let guard = self.const_bool(cond);
@@ -36239,7 +36603,7 @@ impl Finalize<'_> {
                     self.reachable = false;
                 }
                 self.block(body);
-                let leaves = self.block_breaks(body);
+                let leaves = self.block_breaks(body, label.as_deref(), 1);
                 self.reachable = outer;
                 if guard == Some(true) && !leaves {
                     // `while true { }` with no `break` never completes, so what
@@ -36247,10 +36611,10 @@ impl Finalize<'_> {
                     self.reachable = false;
                 }
             }
-            TExprKind::Loop { body } => {
+            TExprKind::Loop { label, body } => {
                 let outer = self.reachable;
                 self.block(body);
-                if !self.block_breaks(body) {
+                if !self.block_breaks(body, label.as_deref(), 1) {
                     self.reachable = false;
                 } else {
                     self.reachable = outer;
@@ -36571,8 +36935,8 @@ out.push(segments.join("::"))
             | ExprKind::Bool(_)
             | ExprKind::Char(_)
             | ExprKind::Str(_)
-            | ExprKind::Break
-            | ExprKind::Continue
+            | ExprKind::Break { .. }
+            | ExprKind::Continue { .. }
             | ExprKind::Range { .. }
             | ExprKind::Unsupported(_)
             | ExprKind::NotAValue => {
@@ -36677,7 +37041,7 @@ body.collect(out)
             }
             }
             ExprKind::While(payload) => {
-                let WhileExpr { cond, body } = &**payload;
+                let WhileExpr { label, cond, body } = &**payload;
 {
                 cond.collect(out);
                 body.collect(out);

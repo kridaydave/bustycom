@@ -181,6 +181,12 @@ pub struct CodegenItem<'a> {
     /// dependency exported each under. A symbol cannot be derived here: it was
     /// chosen when the dependency was compiled, from that crate's own def ids.
     pub externs: &'a ByDef<String>,
+    /// Every `extern "C"` declaration in this crate, by def. A callee here is
+    /// another object's function, so the `declare` beside its call names the C
+    /// calling convention — the fact the native encoder reads to emit a SysV call
+    /// rather than one this compiler's own convention would pass the wrong
+    /// registers for.
+    pub c_abi: &'a ByDef<()>,
     /// Every `static` with storage, by the row a body's global local names: the
     /// declared type and the value the initialiser folded to. A static is one
     /// place for the program, so each body that names it emits the same
@@ -697,6 +703,10 @@ pub fn codegen_item(
         Err(reason) => {
             match reason.strip_prefix(CODEGEN_REFUSAL) {
                 Some(what) => diags.error(Code::UNSUPPORTED, span, what.to_owned()),
+                // Reached only by a backend failure that does not carry the
+                // `refused: ` prefix, which is a backend defect rather than a
+                // construct: every refusal a program can provoke is classified
+                // above. Kept so an unclassified failure cannot pass as a build.
                 None => diags.error(
                     Code::NOT_BUILT,
                     span,
@@ -727,6 +737,13 @@ static EMPTY_LAYOUTS: std::sync::OnceLock<busty_resolve::Table<AdtLayout>> = std
 #[cfg(test)]
 fn empty_sigs() -> &'static busty_resolve::Table<FnSig> {
     EMPTY_SIGS.get_or_init(busty_resolve::Table::new)
+}
+
+/// No `extern "C"` declaration: a test body calls nothing across the C ABI.
+#[cfg(test)]
+fn empty_c_abi() -> &'static ByDef<()> {
+    static ONCE: std::sync::OnceLock<ByDef<()>> = std::sync::OnceLock::new();
+    ONCE.get_or_init(ByDef::new)
 }
 
 #[cfg(test)]
@@ -1823,8 +1840,17 @@ impl LlvmBackend {
                             .filter(|ty| moves_bytes(item, **ty))
                             .map(|ty| format!("{} noundef", item.llvm(*ty)))
                             .collect();
+                        // `ccc` is LLVM's own token for the C calling convention,
+                        // and it is written only where the callee is another
+                        // object's C function: a declaration in an `extern "C"`
+                        // block. The native encoder reads it back to choose SysV;
+                        // for LLVM it is the convention it already assumed.
+                        let convention = match item.c_abi.get(*def) {
+                            Some(()) => "ccc ",
+                            None => "",
+                        };
                         declares.push_str(&format!(
-                            "declare {} @{}({})\n",
+                            "declare {convention}{} @{}({})\n",
                             item.llvm(sig.ret),
                             symbol_of_with(&self.prefix, item.externs, *def),
                             params.join(", ")
@@ -5976,6 +6002,12 @@ fn type_id_elem(item: &CodegenItem<'_>, elem: ElemTy, out: &mut String) -> Resul
             let ty = type_id_pointee(item, row)?;
             type_id_spelling(item, ty, out)?;
         }
+        // A raw pointer's row is the `Ty::RawPtr` itself, and `TypeId::of` spells
+        // it the way every other pointer is spelled.
+        ElemTy::RawPtr { pointee, .. } => {
+            let ty = type_id_pointee(item, pointee)?;
+            type_id_spelling(item, ty, out)?;
+        }
         other => {
             return Err(format!(
                 "`TypeId::of` of an element `{}` the instantiation reached the backend unsettled",
@@ -6902,6 +6934,9 @@ fn elem_ty(item: &CodegenItem<'_>, elem: ElemTy) -> Ty {
         // A container element is the row the module's pointee table holds: a
         // `Vec<T>`'s, or a nested option's `Option<T>`.
         ElemTy::Vec(id) | ElemTy::Option(id) => item.pointees.get(id as usize).copied().unwrap_or(Ty::Unit),
+        // A raw pointer's row is the `Ty::RawPtr` itself, so the slot's type is read
+        // from the table rather than guessed at: `ptr` for a sized pointee.
+        ElemTy::RawPtr { pointee, .. } => item.pointees.get(pointee as usize).copied().unwrap_or(Ty::Unit),
         other => other.inline_ty().unwrap_or(Ty::Unit),
     }
 }
@@ -6914,6 +6949,14 @@ fn elem_for(item: &CodegenItem<'_>, ty: Ty) -> Option<ElemTy> {
         Ty::Option { .. } => {
             item.pointees.iter().position(|row| *row == ty).map(|index| ElemTy::Option(index as u32))
         }
+        // A raw pointer is an element by its own row, which the item already
+        // carries: the slot is one word (two for a `no_size` pointee) and the
+        // element must not decay to the thing it points at.
+        Ty::RawPtr { .. } => item
+            .pointees
+            .iter()
+            .position(|row| *row == ty)
+            .map(|index| ElemTy::RawPtr { pointee: index as u32, mutable: matches!(ty, Ty::RawPtr { mutable: true, .. }) }),
         other => ElemTy::inline_of(other),
     }
 }
@@ -8267,8 +8310,9 @@ fn sequence_parts(
         }
         // A boxed slice is the same two words again, with the block's address in
         // the first: `boxed.len()`, `boxed[i]` and a subslice of it read them
-        // exactly as a slice's fat pointer is read.
-        Ty::BoxSlice { elem } => {
+        // exactly as a slice's fat pointer is read. `Box<str>` is that pair whose
+        // bytes are text, so `boxed.as_bytes()` reads through the same arm.
+        Ty::BoxSlice { .. } | Ty::BoxStr => {
             let slot = temps.next();
             irwrite::gep(ir, &slot, item, ty, &pointer);
             ir.push_str(", i32 0, i32 0\n");
@@ -8280,7 +8324,11 @@ fn sequence_parts(
             ));
             let length = temps.next();
             irwrite::load_ty(ir, &length, "i64", &irwrite::ssa(&length_slot));
-            Ok((irwrite::ssa(&data), irwrite::ssa(&length), elem_ty(item, elem)))
+            let elem = match ty {
+                Ty::BoxSlice { elem } => elem_ty(item, elem),
+                _ => Ty::Int(busty_store::IntTy::U8),
+            };
+            Ok((irwrite::ssa(&data), irwrite::ssa(&length), elem))
         }
         // A vector's buffer and its live length are the same pair a slice's fat
         // pointer is, so an index, a subslice and a `for` over one are the array's
@@ -11697,6 +11745,14 @@ fn int_method(
             }
         }
         IntMethod::SwapBytes => Ok(swap_bytes_of(&llvm_ty, bits, value, temps, ir)),
+        // rustc's byte-order conversions of a value, as `swap_bytes` already is one
+        // of them: the answer is the value read as if the target had the named byte
+        // order. The one target this build emits for is little-endian, so the
+        // little-endian reading is the value and the big-endian one is its bytes
+        // reversed. A one-byte width is the identity on both sides, which
+        // `swap_bytes_of` answers by returning the value untouched.
+        IntMethod::ToLe | IntMethod::FromLe => Ok(value.to_owned()),
+        IntMethod::ToBe | IntMethod::FromBe => Ok(swap_bytes_of(&llvm_ty, bits, value, temps, ir)),
         IntMethod::ToLeBytes | IntMethod::ToBeBytes => {
             // The bytes of the value in memory, which is what the conversion is:
             // the register is stored at its own width and the answer is the byte
@@ -13754,7 +13810,7 @@ mod tests {
             intrinsics: empty_strings(),
             builtin: empty_builtins(),
             drops: empty_drops(),
-            externs: empty_strings(),
+            externs: empty_strings(), c_abi: empty_c_abi(),
             globals: &[],
             instance_args: empty_instance_args(),
         }
@@ -13913,7 +13969,7 @@ mod tests {
     fn one_item_is_one_module_with_its_literal_and_its_call() {
         let backend = backend();
         let mir = hello_mir();
-        let item = CodegenItem { def: 0, symbol: "main", mir: &mir, instances: &[], sigs: empty_sigs(), layouts: empty_layouts(), closures: &[], pointees: &[], fn_ptrs: &[], vtables: &[], globals: &[], tuples: &[], prefix: "busty_", intrinsics: empty_strings(), builtin: empty_builtins(), drops: empty_drops(), externs: empty_strings(), instance_args: empty_instance_args() };
+        let item = CodegenItem { def: 0, symbol: "main", mir: &mir, instances: &[], sigs: empty_sigs(), layouts: empty_layouts(), closures: &[], pointees: &[], fn_ptrs: &[], vtables: &[], globals: &[], tuples: &[], prefix: "busty_", intrinsics: empty_strings(), builtin: empty_builtins(), drops: empty_drops(), externs: empty_strings(), c_abi: empty_c_abi(), instance_args: empty_instance_args() };
         let text = backend.module_text(&item).expect("a module");
         // The label is a function of the bytes — `hello\n` and its terminator —
         // so it is the same name in every module that holds them.
@@ -13938,7 +13994,7 @@ mod tests {
         mir.literals.clear();
         mir.blocks[0].statements.clear();
         mir.blocks[0].terminator = Some(Terminator::Return(Some(Operand::Copy(Local(1)))));
-        let item = CodegenItem { def: 3, symbol: "busty_3", mir: &mir, instances: &[], sigs: empty_sigs(), layouts: empty_layouts(), closures: &[], pointees: &[], fn_ptrs: &[], vtables: &[], globals: &[], tuples: &[], prefix: "busty_", intrinsics: empty_strings(), builtin: empty_builtins(), drops: empty_drops(), externs: empty_strings(), instance_args: empty_instance_args() };
+        let item = CodegenItem { def: 3, symbol: "busty_3", mir: &mir, instances: &[], sigs: empty_sigs(), layouts: empty_layouts(), closures: &[], pointees: &[], fn_ptrs: &[], vtables: &[], globals: &[], tuples: &[], prefix: "busty_", intrinsics: empty_strings(), builtin: empty_builtins(), drops: empty_drops(), externs: empty_strings(), c_abi: empty_c_abi(), instance_args: empty_instance_args() };
         let text = backend.module_text(&item).expect("a module");
         assert!(text.contains("define i64 @busty_3(i32 noundef %p0, i64 noundef %p1)"), "{text}");
         assert!(text.contains("%l0 = alloca i32"), "{text}");
@@ -13959,7 +14015,7 @@ mod tests {
         ));
         mir.blocks[0].terminator = Some(Terminator::Return(None));
         let sigs: busty_resolve::Table<FnSig> = [(7u32, FnSig { unsafety: false, params: vec![Ty::Int(IntTy::I32)], ret: Ty::Int(IntTy::I32) })].into_iter().collect();
-        let item = CodegenItem { def: 0, symbol: "main", mir: &mir, instances: &[], sigs: &sigs, layouts: empty_layouts(), closures: &[], pointees: &[], fn_ptrs: &[], vtables: &[], globals: &[], tuples: &[], prefix: "busty_", intrinsics: empty_strings(), builtin: empty_builtins(), drops: empty_drops(), externs: empty_strings(), instance_args: empty_instance_args() };
+        let item = CodegenItem { def: 0, symbol: "main", mir: &mir, instances: &[], sigs: &sigs, layouts: empty_layouts(), closures: &[], pointees: &[], fn_ptrs: &[], vtables: &[], globals: &[], tuples: &[], prefix: "busty_", intrinsics: empty_strings(), builtin: empty_builtins(), drops: empty_drops(), externs: empty_strings(), c_abi: empty_c_abi(), instance_args: empty_instance_args() };
         let text = backend.module_text(&item).expect("a module");
         assert!(text.contains("declare i32 @hello_7(i32 noundef)"), "{text}");
         assert!(text.contains("call i32 @hello_7(i32 2)"), "{text}");
@@ -13990,7 +14046,7 @@ mod tests {
         mir.literals.clear();
         mir.blocks[0].statements.clear();
         mir.blocks[0].terminator = Some(Terminator::Return(None));
-        let item = CodegenItem { def: 0, symbol: "main", mir: &mir, instances: &[], sigs: empty_sigs(), layouts: &layouts, closures: &[], pointees: &[], fn_ptrs: &[], vtables: &[], globals: &[], tuples: &[], prefix: "busty_", intrinsics: empty_strings(), builtin: empty_builtins(), drops: empty_drops(), externs: empty_strings(), instance_args: empty_instance_args() };
+        let item = CodegenItem { def: 0, symbol: "main", mir: &mir, instances: &[], sigs: empty_sigs(), layouts: &layouts, closures: &[], pointees: &[], fn_ptrs: &[], vtables: &[], globals: &[], tuples: &[], prefix: "busty_", intrinsics: empty_strings(), builtin: empty_builtins(), drops: empty_drops(), externs: empty_strings(), c_abi: empty_c_abi(), instance_args: empty_instance_args() };
         let text = backend.module_text(&item).expect("a module");
         assert!(text.contains("%adt0 = type { i32, i32, i1 }"), "{text}");
         assert!(text.contains("%l0 = alloca %adt0"), "{text}");
@@ -14040,7 +14096,7 @@ mod tests {
             intrinsics: empty_strings(),
             builtin: empty_builtins(),
             drops: &drops,
-            externs: empty_strings(),
+            externs: empty_strings(), c_abi: empty_c_abi(),
             globals: &[],
             instance_args: empty_instance_args(),
         };

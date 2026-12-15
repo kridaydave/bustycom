@@ -859,7 +859,7 @@ because they are runtime behaviour this layer deliberately does not implement:
   `&[T; N]` is not a type of its own — a `let` annotation or a parameter of that
   shape is refused (`BUSTY002`) where rustc accepts it, and nothing observable
   differs for a program that only reads through the slice. An array's element is
-  a number, a `bool`, a struct or an enum; an array of arrays (`[[T; N]; M]`,
+  a number, a `bool`, a raw pointer, a struct or an enum; an array of arrays (`[[T; N]; M]`,
   `refusals/array_of_array.rs`), an array of references, an array of a generic
   parameter *in a signature* (a local's element has been substituted by then, so
   `let a: [T; 1] = [v]` inside the body is accepted) and an array of a
