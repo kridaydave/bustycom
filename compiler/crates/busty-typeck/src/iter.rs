@@ -529,7 +529,19 @@ impl<'a> Checker<'a> {
                 // A shipped text iterator is a head: the sequence is the value's
                 // own cursor, so every adapter and consumer above it applies to the
                 // item its `next()` answers.
+                //
+                // The stateful names are the exception when the receiver is a place:
+                // `it.next()` on a name must *advance* that name, which the type's own
+                // `next(&mut self)` does and a chain over a copy of the value cannot —
+                // reading the first item out of the copy a second time answers the same
+                // item forever. A value written at an expression has no binding to
+                // advance, so `"ab".chars().next()` keeps the chain's answer, which is
+                // its first item.
                 Ty::Adt(def) if self.text_iterator_elem(def).is_some() => {
+                    let place_receiver = matches!(&receiver.kind, TExprKind::Local(_) | TExprKind::Read { .. });
+                    if place_receiver && matches!(name, "next" | "next_back" | "nth" | "nth_back" | "last" | "count") {
+                        return Ok(None);
+                    }
                     let elem = self.text_iterator_elem(def).expect("checked above");
                     let source = Source::Text { value: receiver.clone(), def, elem };
                     let item = self.item_of(&source, span)?;
