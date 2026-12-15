@@ -119,8 +119,8 @@ END = "<!-- /conformance:scoreboard -->"
 KINDS = ("pass", "refuse", "error")
 # A case is one file, or a directory of files for a crate with modules. The
 # directory's root source — the one the header lives in — is this name, and every
-# other `.rs` file in it has to be reachable from the root through `mod name;` or
-# an item-level `include!`.
+# other `.rs` file in it has to be reachable from the root through `mod name;`, a
+# `#[path]` on one, or an item-level `include!`.
 CASE_ROOT = "main.rs"
 # A case that ships its own `Cargo.toml` at its root declares its own layout: cargo
 # reads that file instead of the one this rig generates, and every file the case
@@ -131,6 +131,15 @@ CASE_ROOT = "main.rs"
 CASE_MANIFEST = "Cargo.toml"
 # A `mod` declaration as the reachability scan reads it, with an optional visibility.
 MOD_DECL = re.compile(r"\bmod\s+([A-Za-z_][A-Za-z0-9_]*)\s*([;{])")
+# A `mod name;` whose file the `#[path = "..."]` beside it names, with any other
+# attributes between the two and any visibility in front of the module. The value is
+# matched with escapes so a `\'` or `\\` does not end it early.
+PATH_MOD = re.compile(
+    r'#\[path\s*=\s*"((?:[^"\\]|\\.)*)"\]'
+    r'(?:\s*#\[[^\[\]]*\])*'
+    r'\s*(?:pub(?:\s*\([^()]*\))?\s+)?'
+    r'mod\s+([A-Za-z_][A-Za-z0-9_]*)\s*;'
+)
 # The same name after `mod`, for the scanner below.
 MOD_AHEAD = re.compile(r"\bmod\s+([A-Za-z_][A-Za-z0-9_]*)")
 # An `include!`, `include_str!` or `include_bytes!` with the two arguments a case
@@ -269,7 +278,9 @@ def strip_comments(text):
 
 def module_files(text):
     """Every `mod name;` in a source that loads a file, with the inline modules it
-    sits inside: `mod inner { pub mod leaf; }` is `(("inner",), "leaf")`.
+    sits inside and any `#[path]` that moves it: `mod inner { pub mod leaf; }` is
+    `(("inner",), "leaf", None)`, and `#[path = "b.rs"] mod a;` is
+    `((), "a", "b.rs")`.
 
     A single pass over the text: a string or char literal's braces are skipped, an
     inline `mod name {` pushes a directory level and its closing brace pops it.
@@ -279,6 +290,12 @@ def module_files(text):
     stack = []  # one entry per open brace: the inline module's name, or None
     i = 0
     while i < len(text):
+        match = PATH_MOD.match(text, i)
+        if match:
+            inherited = tuple(level for level in stack if level)
+            found.append((inherited, match.group(2), match.group(1)))
+            i = match.end(0)
+            continue
         char = text[i]
         if char == "\"":
             # A string literal: skip to its end, escapes included.
@@ -321,7 +338,7 @@ def module_files(text):
         if match and (i == 0 or not (text[i - 1].isalnum() or text[i - 1] == "_")):
             name, terminator = match.group(1), match.group(2)
             if terminator == ";":
-                found.append((tuple(level for level in stack if level), name))
+                found.append((tuple(level for level in stack if level), name, None))
                 i = match.end(0)
             else:
                 # Stop just before the brace: the `{` branch opens the level, so the
@@ -537,13 +554,22 @@ def case_files(directory):
     # rather than a crate staged on the strength of its name.
     declared = {""} | declared_crates(directory, text)
     # What the crate loads: the root, then every `mod name;` in a file already
-    # reached, resolved as `name.rs` or `name/mod.rs` beside the declaring place —
-    # where the declaring place of an inline module is a directory named after it,
-    # because rustc follows the module's own path — and every path an item-level
-    # `include!`/`include_str!`/`include_bytes!` in a reached file names, resolved
-    # from that file's own directory and not from a module's. One pass reaches a
-    # fixpoint because a file can only declare or include something once it is read.
-    reached = {root}
+    # reached, resolved as `name.rs` or `name/mod.rs` in the declaring module's
+    # directory — where the declaring place of an inline module is a directory named
+    # after it, because rustc follows the module's own path — and every path an
+    # item-level `include!`/`include_str!`/`include_bytes!` in a reached file names,
+    # resolved from that file's own directory and not from a module's. One pass
+    # reaches a fixpoint because a file can only declare or include something once it
+    # is read.
+    #
+    # `reached` carries each file's module directory, because rustc derives it from
+    # the declaration and not from the file's name: a `mod name;` puts the module in
+    # `<declaring dir>/<name>/`, while a `#[path = "..."]` module sits in the
+    # directory that file is in, whatever its stem is (`#[path = "x/impl.rs"] mod x;`
+    # has its `mod y;` at `x/y.rs`, not `x/impl/y.rs`). A `#[path]` is itself read
+    # against the directory of the file that carries it — the rule the compiler
+    # implements, and the one `a.rs`'s `#[path = "b.rs"] mod inner;` turns on.
+    reached = {root: os.path.dirname(root)}
     frontier = [root]
     while frontier:
         current = frontier.pop()
@@ -553,27 +579,27 @@ def case_files(directory):
             continue
         text_here = text[current]
         source = strip_comments(text_here)
-        # The module's own directory: the crate root uses its own, `mod.rs` its own,
-        # and any other module file a directory named after its stem — the rule the
-        # compiler and rustc share, so `shapes.rs`'s `mod point;` is
-        # `shapes/point.rs` while the root's is beside `main.rs`.
-        name = os.path.basename(current)
-        base = os.path.dirname(current)
-        # The case's own root file is the crate root wherever its name says it is;
-        # a module file called `main.rs` deep in the tree is a module like any
-        # other, so the exclusion is the path, not the name.
-        if current != root and name != "mod.rs":
-            base = os.path.join(base, os.path.splitext(name)[0])
-        for prefix, name in module_files(source):
-            where = os.path.join(base, *prefix) if prefix else base
+        module_dir = reached[current]
+        for prefix, name, attribute in module_files(source):
+            where = os.path.join(module_dir, *prefix) if prefix else module_dir
+            if attribute is not None:
+                # Outside an inline block a `#[path]` roots at the declaring file's
+                # own directory; inside one, at the module directory, which is where
+                # a by-name `mod` would search.
+                declaring = os.path.dirname(current) if not prefix else where
+                candidate = os.path.normpath(os.path.join(declaring, attribute))
+                if candidate in text and candidate not in reached:
+                    reached[candidate] = os.path.dirname(candidate)
+                    frontier.append(candidate)
+                continue
             for candidate in (os.path.join(where, name + ".rs"), os.path.join(where, name, "mod.rs")):
                 if candidate in text and candidate not in reached:
-                    reached.add(candidate)
+                    reached[candidate] = os.path.join(where, name)
                     frontier.append(candidate)
         for rel in included_files(text_here):
             candidate = os.path.normpath(os.path.join(os.path.dirname(current), rel))
             if (candidate in text or candidate in blobs) and candidate not in reached:
-                reached.add(candidate)
+                reached[candidate] = os.path.dirname(candidate)
                 frontier.append(candidate)
     # Every file is the root, a module a reached file declares, a fixture a reached
     # file names, or a declared crate's manifest. Anything else is refused: a case
@@ -590,7 +616,7 @@ def case_files(directory):
                         "fixture only when a reached file names it in `include!`, `include_str!` or "
                         "`include_bytes!`"
                         % (os.path.relpath(os.path.join(directory, relative), ROOT), CASE_ROOT, CASE_MANIFEST))
-    invisible = sorted(set(text) - reached - {CASE_MANIFEST})
+    invisible = sorted(set(text) - set(reached) - {CASE_MANIFEST})
     if invisible and CASE_MANIFEST not in text:
         raise CaseError("%s: %s is not reachable from `%s` through a `mod` declaration or an `include!`, so "
                         "neither compiler would compile it"
