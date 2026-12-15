@@ -1452,6 +1452,37 @@ pub enum SliceTest {
     AtLeast(u64),
 }
 
+/// The value a pattern sees when its scrutinee is a reference: rustc's default
+/// binding mode reads the reference through, so `match r { 5 => … }` over an
+/// `&i32` compares `i32`s and `match r { E::A(x) => … }` over an `&E` matches
+/// variants. `None` means the type is not a reference and its patterns match it
+/// as it is.
+///
+/// This is the one answer the checker and MIR share: the checker types the
+/// pattern against it, and MIR emits a pattern's scalar test against the value
+/// read through the same deref projection, so a shape can no longer be a
+/// reference to one of them and its pointee to the other.
+pub fn pattern_pointee_of(store: &Store, ty: Ty) -> Option<Ty> {
+    match ty {
+        Ty::Ref { def, .. } => Some(Ty::Adt(def)),
+        // `&5`, `&true`, `&'a'` and `&(1, 2)`: a scalar or a tuple laid out where
+        // the pointer names it, so a literal or a tuple pattern reads that place —
+        // the address is one word to a value this build holds in one piece. A view
+        // (`&str`, `&[u8]`) and a header behind a second pointer (`&String`,
+        // `&Vec<T>`, `&Option<T>`) are not: what their pointer names is a buffer,
+        // and reading two or three words out of it is not the value — those have
+        // their own pointee-carrying row, `Ty::RefTo`.
+        Ty::PrimRef { elem, .. }
+            if matches!(elem, ElemTy::Bool | ElemTy::Char | ElemTy::Int(_) | ElemTy::Float(_) | ElemTy::Tuple(_)) =>
+        {
+            Some(elem.ty(store))
+        }
+        Ty::AppRef { app, .. } => Some(Ty::App(app)),
+        Ty::RefTo { pointee, .. } => store.pointee_of(pointee),
+        _ => None,
+    }
+}
+
 /// Whether a pattern covers every value of its scrutinee's type, so a `let` may
 /// bind it without an `else` clause. A `match` does not ask this: it asks the
 /// exhaustive question over all its arms.
@@ -11105,16 +11136,12 @@ self.is_place(base)
 
     /// The type a pattern matches when its scrutinee is a reference: rustc's
     /// default binding mode reads the reference through, so the patterns see what
-    /// it names — a struct, an instantiation, or a container such as `&Option<T>`,
-    /// whose pointee row is where the name lives. `None` means the scrutinee is not
-    /// a reference and its patterns match it as it is.
+    /// it names — a struct, an instantiation, a scalar, or a container such as
+    /// `&Option<T>`, whose pointee row is where the name lives. `None` means the
+    /// scrutinee is not a reference and its patterns match it as it is.
     fn pattern_pointee(&self, ty: Ty) -> Option<Ty> {
-        match self.representative(ty) {
-            Ty::Ref { def, .. } => Some(Ty::Adt(def)),
-            Ty::AppRef { app, .. } => Some(Ty::App(app)),
-            Ty::RefTo { pointee, .. } => self.store.pointee_of(pointee).map(|pointee| self.representative(pointee)),
-            _ => None,
-        }
+        let ty = self.representative(ty);
+        pattern_pointee_of(self.store, ty).map(|pointee| self.representative(pointee))
     }
 
     fn bind_generics_inner(

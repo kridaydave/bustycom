@@ -6449,25 +6449,26 @@ impl Builder<'_> {
                 self.assign(yes, Rvalue::OptionTag { value: Operand::Copy(place.local), negated: true });
             }
             TPat::Int { value, .. } => {
-                let ty = self.mir.locals.get(place.local.0 as usize).copied().unwrap_or(Ty::Unit);
-                self.assign(yes, Rvalue::Binary(BinOp::Eq, Operand::Copy(place.local), Operand::Int(*value, ty)));
+                let (operand, ty) = self.pattern_value(place);
+                self.assign(yes, Rvalue::Binary(BinOp::Eq, operand, Operand::Int(*value, ty)));
             }
             TPat::Bool(value) => {
-                self.assign(yes, Rvalue::Binary(BinOp::Eq, Operand::Copy(place.local), Operand::Bool(*value)));
+                let (operand, _) = self.pattern_value(place);
+                self.assign(yes, Rvalue::Binary(BinOp::Eq, operand, Operand::Bool(*value)));
             }
             // Both ends of a range are one comparison each, and the test is their
             // conjunction. The bound is the scrutinee's own type, so a `char`
             // range compares code points and an integer one its values.
             TPat::IntRange { lo, hi, inclusive, .. } => {
-                let ty = self.mir.locals.get(place.local.0 as usize).copied().unwrap_or(Ty::Unit);
+                let (operand, ty) = self.pattern_value(place);
                 let above = self.temp(Ty::Bool);
-                self.assign(above, Rvalue::Binary(BinOp::Ge, Operand::Copy(place.local), Operand::Int(*lo, ty)));
+                self.assign(above, Rvalue::Binary(BinOp::Ge, operand, Operand::Int(*lo, ty)));
                 let below = self.temp(Ty::Bool);
                 let op = match inclusive {
                     true => BinOp::Le,
                     false => BinOp::Lt,
                 };
-                self.assign(below, Rvalue::Binary(op, Operand::Copy(place.local), Operand::Int(*hi, ty)));
+                self.assign(below, Rvalue::Binary(op, operand, Operand::Int(*hi, ty)));
                 self.assign(yes, Rvalue::Binary(BinOp::BitAnd, Operand::Copy(above), Operand::Copy(below)));
             }
             // The length is the whole test: `[a, b]` matches a slice of two and
@@ -6506,6 +6507,23 @@ impl Builder<'_> {
             }
         }
         Some(Operand::Copy(yes))
+    }
+
+    /// The operand a pattern's scalar test compares, and the type that value has.
+    /// A pattern over a reference is matched against the value the reference
+    /// names — the checker asked `pattern_pointee_of` the same question — so the
+    /// place it hands the test carries the deref projection, and the comparison
+    /// reads through it into a temporary rather than comparing the address the
+    /// scrutinee local holds.
+    fn pattern_value(&mut self, place: &Place) -> (Operand, Ty) {
+        let local_ty = self.mir.locals.get(place.local.0 as usize).copied().unwrap_or(Ty::Unit);
+        if place.projections.is_empty() {
+            return (Operand::Copy(place.local), local_ty);
+        }
+        let ty = busty_typeck::pattern_pointee_of(self.store, local_ty).unwrap_or(local_ty);
+        let value = self.temp(ty);
+        self.assign(value, Rvalue::Read(place.clone()));
+        (Operand::Copy(value), ty)
     }
 
     /// Empty the slot a pattern binding took a buffer out of, so the value the
