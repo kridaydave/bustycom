@@ -34355,6 +34355,41 @@ fn bound_failure(
     }
 }
 
+/// The leaf a bound fails on inside an aggregate, with the aggregate that holds it, or
+/// `None` when the argument's own name is the whole sentence.
+///
+/// rustc's rule, read off its own output rather than guessed:
+///
+/// - a tuple is `Copy` only when every member is, so it names the leaf **and** the
+///   tuple — `String: Copy is not satisfied in (String, u8)` — and a nested tuple
+///   descends to the leaf, because the inner tuple is not what the bound failed on;
+/// - an array of a *tuple* descends the same way (`String: Copy ... in (u8, String)` for
+///   `[(u8, String); 2]`), and an array of a leaf is named whole (`[String; 2]: Copy`),
+///   which is the `None` arm.
+fn failing_member(
+    res: &busty_resolve::Resolution,
+    store: &busty_store::Store,
+    ty: Ty,
+    bound: DefId,
+    bound_args: &[Ty],
+    subst: &[Ty],
+) -> Option<(Ty, Ty)> {
+    let holds = |member: Ty| res.bound_holds_in(member, bound, bound_args, subst);
+    match ty {
+        Ty::Tuple(index) => store.tuple_of(index)?.iter().copied().find_map(|member| {
+            if holds(member) {
+                return None;
+            }
+            Some(failing_member(res, store, member, bound, bound_args, subst).unwrap_or((member, ty)))
+        }),
+        Ty::Array { elem, .. } => match elem.ty(store) {
+            tuple @ Ty::Tuple(_) if !holds(tuple) => failing_member(res, store, tuple, bound, bound_args, subst),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 fn report_unmet_bound(
     store: &busty_store::Store,
     res: &busty_resolve::Resolution,
@@ -34386,11 +34421,23 @@ fn report_unmet_bound(
             return;
         }
     }
-    let generic = || {
-        format!(
+    // rustc's sentence for a tuple names the member the bound failed on *and* the tuple
+    // that holds it — `the trait bound `String: Copy` is not satisfied in `(String, u8)``
+    // — because `(String, u8)` is Copy exactly when each member is, and a reader needs
+    // to know which. An array is named whole (`[String; 2]: Copy`), which is what
+    // `failing_member` answering `None` gives.
+    let leaf = failing_member(res, store, arg, bound, bound_args, subst);
+    let generic = || match leaf {
+        Some((leaf, holder)) => format!(
+            "the trait bound `{}: {}` is not satisfied in `{}`",
+            res.ty_name_with(store, leaf),
+            res.bound_name(bound, &settled_bound_args(res, bound_args, subst), params),
+            res.ty_name_with(store, holder)
+        ),
+        None => format!(
             "the trait bound `{arg_name}: {}` is not satisfied",
             res.bound_name(bound, &settled_bound_args(res, bound_args, subst), params)
-        )
+        ),
     };
     let Some(text) = res.unimplemented_text(bound, &arg_name, bound_args, subst) else {
         diags.error(Code::TRAIT_NOT_IMPLEMENTED, span, generic());

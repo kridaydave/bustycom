@@ -1,16 +1,19 @@
-//! A bound failure names the type the program wrote.
+//! A bound failure names the type the program wrote, in rustc's own sentence.
 //!
 //! `the trait bound `{tuple}: Copy` is not satisfied` is a sentence about nothing: the
-//! members are what make `(String, u8)` not `Copy`, rustc names them, and a reader of
-//! the diagnostic has no way to tell which of the tuple's types the bound failed on.
-//! The corpus cannot hold this — an `error` row is compared on rustc's *code*, and
-//! `phrase` pins a `refuse` row's sentence only — so the text is held here, on the whole
-//! stderr, the way `asref_dyn_arguments.rs` holds its two directions.
+//! members are what make `(String, u8)` not `Copy`, and rustc names the one that failed
+//! *and* the type holding it — `the trait bound `String: Copy` is not satisfied in
+//! `(String, u8)``. So does this now, and the three tests below pin all three shapes of
+//! that rule:
 //!
-//! Both shapes `#804` found double-freeing on a second read are asked at a `Copy` bound
-//! instead: a tuple whose second member is a scalar and an array of buffers. An array
-//! named its element before this; a tuple did not, which is why one half of the pair was
-//! already right and the other was not.
+//!   * a tuple descends to the leaf member and names the tuple;
+//!   * an array of a leaf is named whole (`[String; 2]: Copy`);
+//!   * an array of a *tuple* descends into the tuple, as rustc does, rather than naming
+//!     the array — `[(u8, String); 2]` used to print `[{tuple}; 2]`.
+//!
+//! The corpus cannot hold this: an `error` row is compared on rustc's code, and `phrase`
+//! pins a `refuse` row's sentence only. So the text is held here, on the whole stderr,
+//! the way `asref_dyn_arguments.rs` holds its two directions.
 
 use std::path::PathBuf;
 use std::process::Command;
@@ -39,10 +42,10 @@ fn compile(name: &str, source: &str) -> String {
     String::from_utf8_lossy(&built.stderr).into_owned()
 }
 
-/// `fn pair<T: Copy>` given a tuple of a buffer and a scalar: the bound fails on the
-/// tuple, and the sentence has to name the tuple's members rather than `{tuple}`.
+/// `fn pair<T: Copy>` given a tuple of a buffer and a scalar: rustc's sentence names
+/// `String` and the tuple, not the tuple alone.
 #[test]
-fn a_tuple_bound_failure_names_its_members() {
+fn a_tuple_bound_failure_names_the_member_and_the_tuple() {
     let stderr = compile(
         "tuple",
         r#"
@@ -59,17 +62,17 @@ fn main() {
 "#,
     );
     assert!(
-        stderr.contains("the trait bound `(String, u8): Copy` is not satisfied"),
-        "the sentence should name the tuple's members, and it reads:\n{stderr}"
+        stderr.contains("the trait bound `String: Copy` is not satisfied in `(String, u8)`"),
+        "the sentence should be rustc's, and it reads:\n{stderr}"
     );
     assert!(!stderr.contains("{tuple}"), "a placeholder is not a name for a type the program wrote:\n{stderr}");
     assert!(stderr.contains("E0277"), "and it is still rustc's code:\n{stderr}");
 }
 
-/// The same question at an array of buffers, which named its element already: the pair
-/// is one sentence, so a regression in either half is visible here.
+/// An array whose element is the buffer itself: rustc names the array whole, with no
+/// "in" clause, and so does this.
 #[test]
-fn an_array_bound_failure_names_its_element() {
+fn an_array_of_a_leaf_is_named_whole() {
     let stderr = compile(
         "array",
         r#"
@@ -87,7 +90,34 @@ fn main() {
     );
     assert!(
         stderr.contains("the trait bound `[String; 2]: Copy` is not satisfied"),
-        "the sentence should name the array's element, and it reads:\n{stderr}"
+        "the sentence should name the array, and it reads:\n{stderr}"
     );
+    assert!(stderr.contains("E0277"), "and it is still rustc's code:\n{stderr}");
+}
+
+/// An array of tuples descends into the tuple, as rustc does: the failing type is a
+/// member of the element, not the array — which is where `[{tuple}; 2]` came from.
+#[test]
+fn an_array_of_tuples_names_the_member_and_the_tuple() {
+    let stderr = compile(
+        "array-of-tuples",
+        r#"
+fn pair<T: Copy>(x: T) -> (T, T) {
+    (x, x)
+}
+
+fn main() {
+    let a = [(1u8, String::from("x")), (2u8, String::from("y"))];
+    let p = pair(a);
+    let (x, y) = p;
+    println!("{}", x[0].1);
+}
+"#,
+    );
+    assert!(
+        stderr.contains("the trait bound `String: Copy` is not satisfied in `(u8, String)`"),
+        "the sentence should descend to the element's member, and it reads:\n{stderr}"
+    );
+    assert!(!stderr.contains("{tuple}"), "and never a placeholder:\n{stderr}");
     assert!(stderr.contains("E0277"), "and it is still rustc's code:\n{stderr}");
 }

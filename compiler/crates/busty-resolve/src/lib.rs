@@ -1965,15 +1965,15 @@ impl Resolution {
         }
     }
 
-    /// [`Resolution::ty_name`] with the store in reach, which is the only way a
-    /// type whose members live in a table can be spelled: a tuple's elements are
-    /// [`Store::tuples`]' row, a closure's name is its own, and a `Box`, a captured
-    /// address and a function pointer are rows too. Everything else delegates, so
-    /// there is one spelling of a type and this is the store-carrying form of it.
+    /// [`Resolution::ty_name`] with the store in reach, for the two shapes whose names
+    /// live in a table this function can read: a tuple's members and an array whose
+    /// element is itself a tuple. Everything else delegates, because a decl order that
+    /// names a `Box`, a closure or a captured address is better served by whichever
+    /// caller wants it — an arm no call site can reach is a claim nobody checks.
     ///
-    /// A caller without a store asks [`Resolution::ty_name`] and gets `{tuple}` for
-    /// a tuple rather than a wrong name; a diagnostic is the caller that can always
-    /// have one, and rustc names the members there.
+    /// A caller without a store asks [`Resolution::ty_name`] and gets `{tuple}` for a
+    /// tuple rather than a wrong name; the bound-failure sentence is the caller that
+    /// can always have one, and rustc names the members there.
     pub fn ty_name_with(&self, store: &Store, ty: Ty) -> String {
         match ty {
             Ty::Tuple(index) => match store.tuple_of(index) {
@@ -1986,19 +1986,8 @@ impl Resolution {
                 }
                 None => "{tuple}".to_owned(),
             },
-            Ty::Closure(id) => store
-                .closures
-                .get(id as usize)
-                .map(|row| row.name.clone())
-                .unwrap_or_else(|| "{closure}".to_owned()),
-            Ty::Box(id) => match store.pointees.get(id as usize) {
-                Some(ty) => format!("Box<{}>", self.ty_name_with(store, *ty)),
-                None => "Box<{struct}>".to_owned(),
-            },
-            Ty::Ptr(id) => match store.pointees.get(id as usize) {
-                Some(ty) => format!("&{}", self.ty_name_with(store, *ty)),
-                None => "&{temporary}".to_owned(),
-            },
+            // An element carried inline is the only one `ty_name_in` can see, so a
+            // tuple element is where `[{tuple}; 2]` came from.
             Ty::Array { elem, len } => match elem.inline_ty() {
                 Some(element) => format!("[{}; {len}]", self.ty_name_with(store, element)),
                 None => format!("[{}; {len}]", self.ty_name(elem.ty(store))),
