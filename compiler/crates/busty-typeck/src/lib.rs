@@ -28447,6 +28447,27 @@ self.is_place(base)
             Some(false) => return self.borrowed_payload_ty(ty, span, BindMode::Shared),
             None => {}
         }
+        // A written `mut` names a *by-value* binding, and the spelling overrides the
+        // ergonomic mode a reference scrutinee gives: `E::A { mut next }` over a
+        // `&mut E` binds a copy of the field and not a `&mut` to it. rustc writes
+        // the assignment into the binding, which `E::A { mut next } => { next =
+        // Some(9); next }` shows — the function answers `Some(9)` while the matched
+        // value still reads `Some(1)` — and a field that is not `Copy` cannot be
+        // taken out of the borrow at all (E0507).
+        if mutable && mode != BindMode::Value {
+            return match self.res.is_copy(self.store, self.representative(ty)) {
+                true => Some((ty, BindMode::Value)),
+                false => {
+                    let shown = self.shown(ty);
+                    self.diags.error(
+                        Code::MOVE_OUT_OF_REF,
+                        span,
+                        format!("cannot move out of `{shown}` which is behind a shared reference: a `mut` binding is a by-value binding, so the payload would have to be copied out of the borrow"),
+                    );
+                    None
+                }
+            };
+        }
         match mode {
             BindMode::Value => Some((ty, BindMode::Value)),
             BindMode::Shared if self.res.is_copy(self.store, self.representative(ty)) => Some((ty, BindMode::Value)),
