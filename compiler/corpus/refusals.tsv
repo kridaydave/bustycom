@@ -226,7 +226,6 @@ duration_checked_add_refused.rs	BUSTY002	a call to `Duration::checked_add`
 for_mut_ref_container.rs	BUSTY002	a `for` loop over a `&mut [T]`
 int128_spec.rs	BUSTY002	a placeholder's flags on a 128-bit integer
 float_f32_out_of_range.rs	BUSTY003	literal out of range for `f32`
-static_reference_to_number.rs	BUSTY002	only a byte literal's bytes can be placed in read-only data
 path_file_name_temporary.rs	BUSTY002	a temporary path
 higher_ranked_one_lifetime.rs	BUSTY002	higher-ranked bound whose type is implemented for one lifetime only
 float_method_sqrt.rs	BUSTY002	a float method this build does not implement (`sqrt`)
@@ -247,3 +246,4 @@ static_overflow_4.rs	BUSTY003	this arithmetic operation will overflow `u8`
 static_overflow_5.rs	BUSTY003	this arithmetic operation will overflow `i8`
 static_overflow_6.rs	BUSTY003	this arithmetic operation will overflow `u8`: a shift by 9
 static_overflow_7.rs	BUSTY003	this arithmetic operation will overflow `u8`: a shift by 9
+static_reference_to_number.rs	BUSTY002	a reference to a static this build cannot place in read-only data

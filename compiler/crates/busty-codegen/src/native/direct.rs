@@ -23,6 +23,11 @@ use busty_store::{DefId, Ty};
 use super::lower::{Block, Declare, Define, Global, Init, Instr, Module, Operand, Ty as IrTy};
 use crate::{elem_ty, irwrite, moves_bytes, symbol_of_with, CodegenItem};
 
+/// How many elements a repeated value may be written out as when a `static`
+/// holds the address of it. A repeat is materialised in read-only data, so this
+/// is a size bound on the object rather than on an evaluation.
+const MAX_PROMOTED_REPEAT: u64 = 1 << 20;
+
 /// The module text a body's run-time checks are emitted as — the panic helpers and
 /// the unwind walker — parsed once and cloned into every module that carries them.
 ///
@@ -419,6 +424,67 @@ impl Builder<'_, '_> {
                 }
                 let label = blob(self, bytes.clone(), false);
                 Some((IrTy::Ptr, Init::Ptr(label)))
+            }
+            // `&[a, b]` and `&value` in a `static`: the referent is a constant of
+            // its own, so it becomes a read-only global and the static carries its
+            // address. `Bytes` was answered above — a literal's bytes are placed by
+            // the arm that knows they are bytes — and every other constant is placed
+            // by the type of the *pointee*, exactly as a `static` of that type would
+            // be: `&[&str]` is a `{ptr, i64}` into an array of `{ptr, i64}` rows,
+            // each of which points at its own text.
+            (Ty::Slice { elem, .. }, data) => {
+                let element = elem_ty(self.item, elem);
+                let (len, members) = self.array_members(element, data)?;
+                let label = promoted(self, IrTy::Array(len, Box::new(self.ty(element))), Init::Arr(self.ty(element), members));
+                Some((
+                    IrTy::Struct(vec![IrTy::Ptr, IrTy::I64]),
+                    Init::Agg(vec![(IrTy::Ptr, Init::Ptr(label)), (IrTy::I64, Init::Int(len as u128, IrTy::I64))]),
+                ))
+            }
+            (Ty::RefTo { pointee, .. }, data) => {
+                let target = *self.item.pointees.get(pointee as usize)?;
+                let (ty, init) = self.const_data(target, data)?;
+                let label = promoted(self, ty, init);
+                Some((IrTy::Ptr, Init::Ptr(label)))
+            }
+            // `&S` for a struct or an enum: `Ty::Ref` names its pointee by def.
+            (Ty::Ref { def, mutable: false }, data) => {
+                let (ty, init) = self.const_data(Ty::Adt(def), data)?;
+                let label = promoted(self, ty, init);
+                Some((IrTy::Ptr, Init::Ptr(label)))
+            }
+            // `&7` is a `PrimRef`: the same placement one word wide.
+            (Ty::PrimRef { elem, .. }, data) => {
+                let target = elem_ty(self.item, elem);
+                let (ty, init) = self.const_data(target, data)?;
+                let label = promoted(self, ty, init);
+                Some((IrTy::Ptr, Init::Ptr(label)))
+            }
+            _ => None,
+        }
+    }
+
+    /// The members of an array-shaped constant, as the initialisers a read-only
+    /// array of `element` holds. A repeated value is written out element by element
+    /// — read-only data has no `llvm.memset` — up to a bound, because a repeat of
+    /// a million values is a megabyte of object and nothing in this build asks for
+    /// one.
+    fn array_members(&mut self, element: Ty, data: &busty_store::ConstData) -> Option<(u64, Vec<Init>)> {
+        use busty_store::ConstData;
+        match data {
+            ConstData::Agg(elements) => {
+                let inits = elements
+                    .iter()
+                    .map(|value| self.const_data(element, value).map(|(_, init)| init))
+                    .collect::<Option<Vec<Init>>>()?;
+                Some((elements.len() as u64, inits))
+            }
+            ConstData::Repeat(value, count) => {
+                if *count > MAX_PROMOTED_REPEAT {
+                    return None;
+                }
+                let one = self.const_data(element, value)?.1;
+                Some((*count, vec![one; *count as usize]))
             }
             _ => None,
         }
@@ -1264,3 +1330,14 @@ impl Builder<'_, '_> {
         }
     }
 }
+
+/// Place a constant of its own in read-only data and answer the label a `static`
+/// points at. A promoted value is nobody's declared global — the module has no
+/// symbol for it and no name a program can write — so the label is local to the
+/// object, and the same bytes a body's literal has stay separate data.
+fn promoted(this: &mut Builder<'_, '_>, ty: IrTy, init: Init) -> String {
+    let label = format!("__busty_promoted.{}", this.module.globals.len());
+    this.module.globals.push(Global { name: label.clone(), linkage: "private".to_owned(), kind: "constant".to_owned(), ty, init });
+    label
+}
+
