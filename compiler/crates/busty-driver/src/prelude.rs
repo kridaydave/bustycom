@@ -1868,6 +1868,109 @@ pub(crate) const FRAGMENTS: &[(&str, &str)] = &[
         pub struct VecDeque<T> {
             p: __ptr<u8>,
         }
+
+        // `BinaryHeap`: rustc's max-heap, and the one table in this module whose
+        // *order* a program can see — `pop` answers the greatest element, whatever
+        // the insertion order was. No runtime owns it: the buffer is a `Vec<T>` this
+        // declaration lays out, and every method below is a real body, so a heap of
+        // any element type is monomorphised like any other generic type.
+        //
+        // It is a **sift**, the shape std's is: `push` puts the element at the end
+        // and walks it up while it is greater than its parent, `pop` moves the last
+        // element into the root and walks it down. `Vec::swap(i, j)` takes the two
+        // indices in one call, so no borrow of the buffer is alive across a write.
+        // The complexity is the contract — `push` and `pop` are `O(log n)` and
+        // `peek` is the root — and a scan for the greatest element would be `O(n)`
+        // in both while printing exactly the same bytes, which is a shape no
+        // conformance case can see and a `while let Some(&t) = h.peek()` loop turns
+        // quadratic.
+        //
+        // The impl blocks split the way rustc's do: `len`, `is_empty`, `clear`,
+        // `reserve`, `new`, `with_capacity` and `peek` are `impl<T>`, so a
+        // `BinaryHeap<String>` has a length even though `String` is not `Ord` here
+        // yet, and only `push`/`pop` ask for the ordering they use.
+        pub struct BinaryHeap<T> {
+            data: Vec<T>,
+        }
+
+        impl<T> BinaryHeap<T> {
+            pub fn new() -> BinaryHeap<T> {
+                BinaryHeap { data: Vec::new() }
+            }
+
+            pub fn with_capacity(capacity: usize) -> BinaryHeap<T> {
+                BinaryHeap { data: Vec::with_capacity(capacity) }
+            }
+
+            pub fn len(&self) -> usize {
+                self.data.len()
+            }
+
+            pub fn is_empty(&self) -> bool {
+                self.data.is_empty()
+            }
+
+            pub fn clear(&mut self) {
+                self.data.clear()
+            }
+
+            pub fn reserve(&mut self, additional: usize) {
+                self.data.reserve(additional)
+            }
+
+            pub fn peek(&self) -> Option<&T> {
+                if self.data.len() == 0 {
+                    None
+                } else {
+                    Some(&self.data[0])
+                }
+            }
+        }
+
+        impl<T: Ord> BinaryHeap<T> {
+            pub fn push(&mut self, value: T) {
+                self.data.push(value);
+                let mut i = self.data.len() - 1;
+                while i > 0 {
+                    let parent = (i - 1) / 2;
+                    if self.data[i] > self.data[parent] {
+                        self.data.swap(i, parent);
+                        i = parent;
+                    } else {
+                        i = 0;
+                    }
+                }
+            }
+
+            pub fn pop(&mut self) -> Option<T> {
+                let n = self.data.len();
+                if n == 0 {
+                    return None;
+                }
+                self.data.swap(0, n - 1);
+                let out = self.data.pop();
+                let last = self.data.len();
+                let mut i = 0;
+                loop {
+                    let left = 2 * i + 1;
+                    if left >= last {
+                        break;
+                    }
+                    let mut big = left;
+                    let right = left + 1;
+                    if right < last && self.data[right] > self.data[left] {
+                        big = right;
+                    }
+                    if self.data[big] > self.data[i] {
+                        self.data.swap(i, big);
+                        i = big;
+                    } else {
+                        break;
+                    }
+                }
+                out
+            }
+        }
     }
 
 "#),
@@ -5986,7 +6089,7 @@ pub fn alloc_modules<'a>(texts: impl Iterator<Item = &'a str>) -> AllocModules {
         // the module and the table. A miss here refuses the import with "`alloc`
         // ships as a module and its items are not built yet", which names the
         // wrong module and hides that the mirror was simply not spliced.
-        collections: any(&["BTreeMap", "BTreeSet", "LinkedList", "VecDeque", "collections", "btree_map"]),
+        collections: any(&["BTreeMap", "BTreeSet", "LinkedList", "VecDeque", "BinaryHeap", "collections", "btree_map"]),
         ffi: any(&["CString"]),
     }
 }
