@@ -13,7 +13,7 @@
 
 #[cfg(feature = "llvm")]
 fn main() {
-    use std::io::{Read, Write};
+    use std::io::Write;
 
     let args: Vec<String> = std::env::args().skip(1).collect();
     let (triple, opt_level) = match busty_codegen::helper::parse_args(args) {
