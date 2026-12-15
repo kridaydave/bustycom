@@ -15353,10 +15353,21 @@ pub fn report_instantiation_failure(
         // phase later: `ty_of` returned `None` with nothing said, so a signature
         // was never registered (`registration and lowering disagree`) and a body
         // was dropped with no diagnostic at all.
-        if res.in_layout_walk {
+        //
+        // Two callers keep this quiet, and neither is a defect. A declaration's own
+        // field walk names the field the program wrote, which is the better
+        // sentence. And before the field/alias fixpoint has settled, an
+        // instantiation can be missing its layout because the alias it names is
+        // read after the struct that uses it — `type Bytes = Bag<u8>` where `Bag`'s
+        // field is another alias — which is ordering rather than a program this
+        // build cannot form; `instantiation_settled` is exactly that line.
+        if res.in_layout_walk || !res.instantiation_settled {
             return;
         }
-        let written = res.adt_name_given(origin, args);
+        let written = match res.adt_name(origin) {
+            Some(_) => res.adt_name_given(origin, args),
+            None => named.clone(),
+        };
         diags.error(
             Code::UNSUPPORTED,
             span,
