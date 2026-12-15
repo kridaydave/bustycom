@@ -24379,7 +24379,7 @@ self.is_place(base)
     /// nothing can outlive the turn or be written through it.
     ///
     /// `Ok(None)` when the iterable is not a sequence of pairs, so the map shapes
-    /// and the refusal below still answer for everything else.
+    /// and the head's own pattern still answer for everything else.
     fn for_over_pair_sequence(
         &mut self,
         iter: &ExprTree,
@@ -24428,11 +24428,143 @@ self.is_place(base)
         Ok(Some((kind, destructure)))
     }
 
+    /// The place a pair head walks and the table type it walks, when its iterable
+    /// is a table: `&map` (`into_iter` on a reference), `map.iter()` answered as
+    /// the borrow it is, or such a borrow read back out of a local somebody bound
+    /// first. `None` for any other iterable, including a table walked by value,
+    /// which is no borrow this build holds.
+    fn map_walk_place(&self, iterable: &TExpr) -> Option<(TPlace, DefId)> {
+        match &iterable.kind {
+            TExprKind::Borrow { place, .. } => match self.representative(iterable.ty) {
+                Ty::Ref { def, .. } => Some((place.clone(), def)),
+                _ => None,
+            },
+            TExprKind::MapIter { map, .. } | TExprKind::BTreeIter { map, .. } => match self.representative(iterable.ty) {
+                Ty::Adt(def) | Ty::Ref { def, .. } => Some((map.clone(), def)),
+                _ => None,
+            },
+            TExprKind::Local(local) => match self.representative(iterable.ty) {
+                Ty::Ref { def, .. } => Some((TPlace { local: *local, projections: vec![TProjection::Deref] }, def)),
+                _ => None,
+            },
+            TExprKind::Read { place } => match self.representative(iterable.ty) {
+                Ty::Ref { def, .. } => {
+                    let mut place = place.clone();
+                    place.projections.push(TProjection::Deref);
+                    Some((place, def))
+                }
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// `for (k, v) in &map` and `for (k, v) in map.iter()`: a table is the one
+    /// iterable whose element is already a pair, and the pair is bound as two
+    /// references into it, read where the table holds them rather than copied out
+    /// of it.
+    ///
+    /// `Ok(None)` when the iterable is no table at all. A pair in the head is
+    /// `match`'s work whatever the iterable is — `for (i, c) in chars` over a
+    /// `CharIndices` value steps the iterator the way a bare name does — so the
+    /// caller answers that head as the pattern it is written as rather than
+    /// refusing it here. The question is asked through a rolled-back probe because
+    /// that caller then reads the iterable again: a `for` over a map bound to a
+    /// name must not be moved twice.
+    fn for_over_map_pair(
+        &mut self,
+        iter: &ExprTree,
+        binding: &Option<(String, Span, bool)>,
+        second: &(String, Span, bool),
+        span: Span,
+    ) -> Result<Option<TExprKind>, ()> {
+        let probed = self.probe_rolled_back(|checker| checker.check_expr(iter, None));
+        let Ok(probed) = probed else { return Ok(None) };
+        if self.map_walk_place(&probed).is_none() {
+            return Ok(None);
+        }
+        let iterable = self.check_expr(iter, None)?;
+        let Some((place, def)) = self.map_walk_place(&iterable) else { return Ok(None) };
+        Ok(Some(if let Some((busty_store::BuiltinKind::BTreeMap, params)) = self.res.builtin_kind(def) {
+            let (Some(&key), Some(&value)) = (params.first(), params.get(1)) else {
+                refusal(self.diags, span, "a `BTreeMap` instantiation with no key or no value");
+                return Err(());
+            };
+            // A `String` key is bound as the borrowed view of its text, as rustc
+            // binds `&String`: the binding owns nothing, so ending a turn cannot
+            // free the buffer the table still holds.
+            let key_ty = match self.representative(key) {
+                Ty::Str | Ty::String => Ty::Str,
+                other => match ElemTy::of(self.store, other) {
+                    Some(elem) => Ty::PrimRef { elem, mutable: false },
+                    None => {
+                        refusal(self.diags, span, &format!("a `for` loop over a map keyed by `{}`", self.shown(other)));
+                        return Err(());
+                    }
+                },
+            };
+            let value_ty = match self.representative(value) {
+                Ty::Adt(def) => Ty::Ref { def, mutable: false },
+                other => match ElemTy::of(self.store, other) {
+                    Some(elem) => Ty::PrimRef { elem, mutable: false },
+                    None => {
+                        refusal(self.diags, span, &format!("a `for` loop over a map of `{}` values", self.shown(other)));
+                        return Err(());
+                    }
+                },
+            };
+            let key_var = self.open_loop_binding(binding, key_ty, span, true);
+            let value_var = self.open_loop_binding(&Some(second.clone()), value_ty, span, true);
+            TExprKind::ForBTree {label: None,
+                key_var,
+                value_var,
+                map: Box::new(TExpr { ty: Ty::Adt(def), span: iterable.span, kind: TExprKind::BTreeIter { map: place, map_ty: Ty::Adt(def), index: 0 } }),
+                body: TBlock { stmts: Vec::new(), tail: None, ty: Ty::Unit, diverges: false },
+            }
+        } else {
+            let Some((busty_store::BuiltinKind::HashMap, params)) = self.res.builtin_kind(def) else {
+                return Ok(None);
+            };
+            let (Some(&key), Some(&value)) = (params.first(), params.get(1)) else {
+                refusal(self.diags, span, "a `HashMap` instantiation with no key or no value");
+                return Err(());
+            };
+            let key_ty = match self.representative(key) {
+                Ty::Str => Ty::Str,
+                other => match ElemTy::of(self.store, other) {
+                    Some(elem) => Ty::PrimRef { elem, mutable: false },
+                    None => {
+                        refusal(self.diags, span, &format!("a `for` loop over a map keyed by `{}`", self.shown(other)));
+                        return Err(());
+                    }
+                },
+            };
+            let value_ty = match self.representative(value) {
+                Ty::Adt(def) => Ty::Ref { def, mutable: false },
+                other => match ElemTy::of(self.store, other) {
+                    Some(elem) => Ty::PrimRef { elem, mutable: false },
+                    None => {
+                        refusal(self.diags, span, &format!("a `for` loop over a map of `{}` values", self.shown(other)));
+                        return Err(());
+                    }
+                },
+            };
+            let key_var = self.open_loop_binding(binding, key_ty, span, true);
+            let value_var = self.open_loop_binding(&Some(second.clone()), value_ty, span, true);
+            TExprKind::ForMap {label: None,
+                key_var,
+                value_var,
+                map: Box::new(TExpr { ty: Ty::Adt(def), span: iterable.span, kind: TExprKind::MapIter { map: place, map_ty: Ty::Adt(def) } }),
+                body: TBlock { stmts: Vec::new(), tail: None, ty: Ty::Unit, diverges: false },
+            }
+        }))
+    }
+
     /// `for (i, c) in s.char_indices()`: rustc's item is the pair `(usize, char)`,
     /// and this build binds the two halves as the byte offset and the scalar rather
     /// than building a tuple the body would then take apart — the loop is the pair
     /// built where it reads it, as the `enumerate` shape above is. `Ok(None)` for
-    /// any other iterable, so the map shapes and the refusals after this still
+    /// any other iterable, so the map shapes and the head's own pattern still
     /// answer for what this is not.
     fn for_over_char_indices(
         &mut self,
@@ -24742,139 +24874,15 @@ self.is_place(base)
             } else if let Some((pair_kind, prefix)) = self.for_over_pair_sequence(iter, binding, second, span)? {
                 destructure = prefix;
                 pair_kind
+            } else if let Some(pair_kind) = self.for_over_map_pair(iter, binding, second, span)? {
+                pair_kind
             } else {
-            // `for (k, v) in &map`: a map is the one iterable whose element is a
-            // pair, and the pair is bound as two references into the table. The
-            // iterable is `&map` (`into_iter` on a reference) or `map.iter()`,
-            // which this build answers with that same borrow.
-            let iterable = self.check_expr(iter, None)?;
-            let (place, def) = match &iterable.kind {
-                TExprKind::Borrow { place, .. } => match self.representative(iterable.ty) {
-                    Ty::Ref { def, .. } => (place.clone(), def),
-                    other => {
-                        refusal(self.diags, span, &format!("a `for` loop over a pair in `{}`", self.shown(other)));
-                        return Err(());
-                    }
-                },
-                TExprKind::MapIter { map, .. } => match self.representative(iterable.ty) {
-                    Ty::Adt(def) | Ty::Ref { def, .. } => (map.clone(), def),
-                    other => {
-                        refusal(self.diags, span, &format!("a `for` loop over a pair in `{}`", self.shown(other)));
-                        return Err(());
-                    }
-                },
-                TExprKind::BTreeIter { map, .. } => match self.representative(iterable.ty) {
-                    Ty::Adt(def) | Ty::Ref { def, .. } => (map.clone(), def),
-                    other => {
-                        refusal(self.diags, span, &format!("a `for` loop over a pair in `{}`", self.shown(other)));
-                        return Err(());
-                    }
-                },
-                // `let it = map.iter(); for (k, v) in it`: the iterable was bound
-                // to a local first, so what the loop holds is the borrow `iter()`
-                // answered rather than the call. The table is read through it, which
-                // is one dereference this place names explicitly.
-                TExprKind::Local(local) => match self.representative(iterable.ty) {
-                    Ty::Ref { def, .. } => (TPlace { local: *local, projections: vec![TProjection::Deref] }, def),
-                    other => {
-                        refusal(self.diags, span, &format!("a `for` loop over a pair in `{}`", self.shown(other)));
-                        return Err(());
-                    }
-                },
-                TExprKind::Read { place } => match self.representative(iterable.ty) {
-                    Ty::Ref { def, .. } => {
-                        let mut place = place.clone();
-                        place.projections.push(TProjection::Deref);
-                        (place, def)
-                    }
-                    other => {
-                        refusal(self.diags, span, &format!("a `for` loop over a pair in `{}`", self.shown(other)));
-                        return Err(());
-                    }
-                },
-                _ => {
-                    refusal(
-                        self.diags,
-                        span,
-                        &format!("a `for` loop over a pair in `{}` (a pair is what a `HashMap` iterates)", self.shown(iterable.ty)),
-                    );
-                    return Err(());
-                }
-            };
-            if let Some((busty_store::BuiltinKind::BTreeMap, params)) = self.res.builtin_kind(def) {
-                let (Some(&key), Some(&value)) = (params.first(), params.get(1)) else {
-                    refusal(self.diags, span, "a `BTreeMap` instantiation with no key or no value");
-                    return Err(());
-                };
-                // A `String` key is bound as the borrowed view of its text, as
-                // rustc binds `&String`: the binding owns nothing, so ending a
-                // turn cannot free the buffer the table still holds.
-                let key_ty = match self.representative(key) {
-                    Ty::Str | Ty::String => Ty::Str,
-                    other => match ElemTy::of(self.store, other) {
-                        Some(elem) => Ty::PrimRef { elem, mutable: false },
-                        None => {
-                            refusal(self.diags, span, &format!("a `for` loop over a map keyed by `{}`", self.shown(other)));
-                            return Err(());
-                        }
-                    },
-                };
-                let value_ty = match self.representative(value) {
-                    Ty::Adt(def) => Ty::Ref { def, mutable: false },
-                    other => match ElemTy::of(self.store, other) {
-                        Some(elem) => Ty::PrimRef { elem, mutable: false },
-                        None => {
-                            refusal(self.diags, span, &format!("a `for` loop over a map of `{}` values", self.shown(other)));
-                            return Err(());
-                        }
-                    },
-                };
-                let key_var = self.open_loop_binding(binding, key_ty, span, true);
-                let value_var = self.open_loop_binding(&Some(second.clone()), value_ty, span, true);
-                TExprKind::ForBTree {label: None, 
-                    key_var,
-                    value_var,
-                    map: Box::new(TExpr { ty: Ty::Adt(def), span: iterable.span, kind: TExprKind::BTreeIter { map: place, map_ty: Ty::Adt(def), index: 0 } }),
-                    body: TBlock { stmts: Vec::new(), tail: None, ty: Ty::Unit, diverges: false },
-                }
-            } else {
-            let Some((busty_store::BuiltinKind::HashMap, params)) = self.res.builtin_kind(def) else {
-                refusal(self.diags, span, "a `for` loop over a pair in something that is not a `HashMap`");
-                return Err(());
-            };
-            let (Some(&key), Some(&value)) = (params.first(), params.get(1)) else {
-                refusal(self.diags, span, "a `HashMap` instantiation with no key or no value");
-                return Err(());
-            };
-            let key_ty = match self.representative(key) {
-                Ty::Str => Ty::Str,
-                other => match ElemTy::of(self.store, other) {
-                    Some(elem) => Ty::PrimRef { elem, mutable: false },
-                    None => {
-                        refusal(self.diags, span, &format!("a `for` loop over a map keyed by `{}`", self.shown(other)));
-                        return Err(());
-                    }
-                },
-            };
-            let value_ty = match self.representative(value) {
-                Ty::Adt(def) => Ty::Ref { def, mutable: false },
-                other => match ElemTy::of(self.store, other) {
-                    Some(elem) => Ty::PrimRef { elem, mutable: false },
-                    None => {
-                        refusal(self.diags, span, &format!("a `for` loop over a map of `{}` values", self.shown(other)));
-                        return Err(());
-                    }
-                },
-            };
-            let key_var = self.open_loop_binding(binding, key_ty, span, true);
-            let value_var = self.open_loop_binding(&Some(second.clone()), value_ty, span, true);
-            TExprKind::ForMap {label: None, 
-                key_var,
-                value_var,
-                map: Box::new(TExpr { ty: Ty::Adt(def), span: iterable.span, kind: TExprKind::MapIter { map: place, map_ty: Ty::Adt(def) } }),
-                body: TBlock { stmts: Vec::new(), tail: None, ty: Ty::Unit, diverges: false },
-            }
-            }
+                // A pair in the head is not a table's privilege. rustc's loop binds
+                // the item to one name and the head becomes the `match` arm over it,
+                // whatever the iterable is — `for (i, c) in chars` steps the
+                // `CharIndices` value the way a bare name does, and the pattern takes
+                // the pair apart where the walk hands it over.
+                return self.for_head_pattern(label, head, iter, body, span);
             }
         } else if let Some((kind, prefix, before)) = self.for_over_slice_windows(binding, iter, span)? {
             // `for w in s.chunks(k)`: the binding is the subslice at the walk's
