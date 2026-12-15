@@ -9852,6 +9852,9 @@ fn through_references(
                 Some(pointee) => pointee,
                 None => return Err(format!("a read through pointee {pointee}, which is not declared")),
             },
+            // A value carried inline points at its own storage: the pointer already
+            // names the value, so the layer is read with no load of its own.
+            Ty::PrimRef { elem, .. } => elem_ty(item, elem),
             other => return Ok((pointer, other, through)),
         };
         // Another reference layer under this one: the word this pointer holds is

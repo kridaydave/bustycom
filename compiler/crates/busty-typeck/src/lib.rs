@@ -3268,6 +3268,12 @@ struct Checker<'a> {
     /// Set while `ptr::addr_of!` is being lowered: its operand is read as a place
     /// and no loan is recorded for it, because a raw pointer holds none.
     suppress_borrow_note: bool,
+    /// The bindings of the pattern whose guard is being checked. A guard runs once
+    /// per value the arm considers and the arm's body runs after it, so rustc
+    /// freezes them for the guard: one that moved a binding would leave the body
+    /// owning what the guard already gave away, which is two owners of one buffer
+    /// and a double free here rather than a refusal.
+    guard_bindings: Vec<LocalId>,
     /// The constants whose initialisers are being expanded right now: a constant
     /// that names itself is a dependency cycle, refused by name rather than
     /// expanded forever.
@@ -3918,6 +3924,7 @@ impl<'a> Checker<'a> {
             no_move: false,
             param_reads: Vec::new(),
             suppress_borrow_note: false,
+            guard_bindings: Vec::new(),
             created_closures: Vec::new(),
             expanding_consts: Vec::new(),
             expanding_assoc_consts: Vec::new(),
@@ -5588,6 +5595,23 @@ impl<'a> Checker<'a> {
             return Ok(());
         }
         self.read_initialized(local, span)?;
+        // A binding of the arm's own pattern is frozen inside that arm's guard:
+        // rustc's `E0507`, "cannot move out of `x` in pattern guard". The arm's
+        // body reads what the pattern bound after the guard answered, so a guard
+        // that moved it would give one buffer two owners — which this build
+        // compiled into a double free rather than refusing.
+        if self.guard_bindings.contains(&local) && !self.locals[local as usize].moved {
+            let ty = self.representative(self.locals[local as usize].ty);
+            if !self.res.is_copy(self.store, ty) {
+                let name = self.locals[local as usize].name.clone();
+                self.diags.error(
+                    Code::MOVE_OUT_OF_REF,
+                    span,
+                    format!("cannot move out of `{name}` in pattern guard"),
+                );
+                return Err(());
+            }
+        }
         // A `const` is a value, not a binding: every read of it is a copy of the
         // constant, so two reads are two values and the second is not a use of a
         // moved binding — rustc copies the constant at each use for the same reason.
@@ -11169,7 +11193,22 @@ self.is_place(base)
                     Some(pointee) => (self.representative(pointee), BindMode::of(mutable)),
                     None => break,
                 },
-                Ty::PrimRef { elem, mutable } => (self.representative(elem.ty(self.store)), BindMode::of(mutable)),
+                // A value carried inline — a tuple, a struct, an `Option` — is a
+                // `PrimRef`, and what is behind it is the pointee its element names:
+                // `match &(a, b)` matches the tuple itself, as `match &opt` matches
+                // the option. Only a shape whose patterns are structural is read
+                // through: those tests walk the place the dereference names — a
+                // `Discriminant`, an `OptionTag` — or need no test at all. A
+                // scalar's verdict is a literal or a range, and that test compares
+                // the matched local, which a peel would leave holding the address:
+                // `match &n { 0 => … }` would compare a pointer against 0 (never
+                // matching) and a `bool` one would trap on the arm the checker
+                // proved unreachable. So a scalar behind a reference keeps the
+                // `E0308` it had until those tests read the place.
+                Ty::PrimRef { elem, mutable } => match self.representative(elem.ty(self.store)) {
+                    pointee @ (Ty::Adt(_) | Ty::Tuple(_) | Ty::Option { .. }) => (pointee, BindMode::of(mutable)),
+                    _ => break,
+                },
                 _ => break,
             };
             mode = mode.and(step);
@@ -11179,6 +11218,20 @@ self.is_place(base)
         match peeled {
             true => Some((ty, mode)),
             false => None,
+        }
+    }
+
+    /// The type one reference layer names, for a reader that emits exactly one
+    /// dereference — a field of a borrowed value (`(&r).n`). [`pattern_pointee`]
+    /// answers every layer, which is what a pattern needs and what a single
+    /// dereference would overreach.
+    fn pattern_pointee_once(&self, ty: Ty) -> Option<Ty> {
+        match self.representative(ty) {
+            Ty::Ref { def, .. } => Some(Ty::Adt(def)),
+            Ty::AppRef { app, .. } => Some(Ty::App(app)),
+            Ty::RefTo { pointee, .. } => self.store.pointee_of(pointee).map(|pointee| self.representative(pointee)),
+            Ty::PrimRef { elem, .. } => Some(self.representative(elem.ty(self.store))),
+            _ => None,
         }
     }
 
@@ -22703,6 +22756,7 @@ self.is_place(base)
             owner_name: name.clone(),
             ret: ret_hint.unwrap_or(Ty::Unit),
             suppress_borrow_note: false,
+            guard_bindings: Vec::new(),
             open_try_slots: Vec::new(),
             // A closure body is written in the same generic scope as the body that
             // writes it: `let y: T = t;` inside a closure of `fn go<T>(t: T)` names
@@ -24942,13 +24996,21 @@ self.is_place(base)
             // covers nothing: the value it names may still reach another arm, or
             // no arm at all, which is `E0004` rather than a wrong program.
             let guard = match &arm.guard {
-                Some(expression) => match self.check_expr(expression, Some(Ty::Bool)) {
-                    Ok(guard) => Some(guard),
-                    Err(()) => {
-                        self.scopes.pop();
-                        return Err(());
+                Some(expression) => {
+                    // `p if cond`: the guard is asked after the pattern bound its
+                    // names, and rustc freezes those names for it — moving one out
+                    // would hand the body a value the guard already gave away.
+                    let before = std::mem::replace(&mut self.guard_bindings, pattern_locals(&pattern));
+                    let checked = self.check_expr(expression, Some(Ty::Bool));
+                    self.guard_bindings = before;
+                    match checked {
+                        Ok(guard) => Some(guard),
+                        Err(()) => {
+                            self.scopes.pop();
+                            return Err(());
+                        }
                     }
-                },
+                }
                 None => None,
             };
             if guard.is_none() {
@@ -29950,8 +30012,8 @@ self.function_item_of(segments)
                     let base = self.smart_pointer_address(base, *field_span)?;
                     let (base_ty, deref) = match smart {
                         Some((_, target)) => (self.settled(target), true),
-                        None => match self.pattern_pointee(base_ty) {
-                            Some((pointee, _)) => (pointee, true),
+                        None => match self.pattern_pointee_once(base_ty) {
+                            Some(pointee) => (pointee, true),
                             None => match base_ty {
                                 Ty::Box(id) => match self.store.pointee_of(id) {
                                     Some(pointee) => (pointee, true),
