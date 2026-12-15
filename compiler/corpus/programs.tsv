@@ -205,3 +205,5 @@ p_text_iterator_chain	`bytes()`/`chars()`/`char_indices()` as iterator chain hea
 p_unary_operand_expectation	`!a` and `-a` under a typed binding, with a shift literal under the operator
 labelled_loop_outer_exit	`break 'a` / `continue 'a` leave the loop the label names, from a `while` inside a `for` and a `for` inside a `while`, with the unlabelled jumps still innermost
 p_compound_assign_call_index	`a[f()] op= b` reads the place once, `+=` and `|=` through a call index
+p57_promoted_static	const promotion: a constructor, a unit struct and a struct literal handed back as `&'static dyn Trait`, and a `'static` binding in a body read twice
+p58_raw_pointer_reborrow	`&*p` through a thin raw pointer: a `static` table's element handed out as a `'static` reference and read back after the call returned

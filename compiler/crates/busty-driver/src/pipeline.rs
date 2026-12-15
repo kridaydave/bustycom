@@ -12002,10 +12002,15 @@ mod tests {
             ("#![no_main]\nfn main() { println!(\"x\"); }", "crate-level `#![no_main]`"),
             // A `#[cfg]` on a statement is a decision of its own and no longer
             // lands here: see [`a_cfg_on_a_kept_statement_is_dropped_with_the_attribute`].
-            // An attribute whose only effect this build does not have — a lint on
-            // one statement — is still refused by name, and the name is the
-            // attribute's own.
-            ("fn main() { #[allow(unused)] println!(\"x\"); }", "the attribute `allow(unused)` on a statement"),
+            // A lint level on one is inert and lands in
+            // [`a_lint_level_on_a_statement_is_dropped_and_an_effectful_one_refuses`].
+            // An attribute that can change what runs is still refused by name, and
+            // the name is the attribute's own.
+            ("fn main() { #[repr(C)] let y = 1; println!(\"{}\", y); }", "the attribute `repr(C)` on a statement"),
+            ("fn main() { #[inline] let y = 1; println!(\"{}\", y); }", "the attribute `inline` on a statement"),
+            // An attribute nobody classified refuses too: accepting the lint levels
+            // is not a licence for a name this build has never read.
+            ("fn main() { #[mystery] let y = 1; println!(\"{}\", y); }", "the attribute `mystery` on a statement"),
         ] {
             let path = write_crate(source);
             let inv = inv_for(&path, "--emit=metadata");
@@ -12042,21 +12047,76 @@ mod tests {
         assert_eq!(compile(&inv, &mut s), Status::Success, "{:?}", s.diags.items());
     }
 
+    /// A lint level on a statement is inert: `allow`, `warn`, `deny`, `forbid` and
+    /// `expect` say how loudly a diagnostic is reported and nothing about what the
+    /// statement does, so rustc builds a program with any of them written on a `let`
+    /// and prints what it would print without the attribute. The table that decides
+    /// this is `busty_syntax::lint_level_attr`, which both front ends ask, so the
+    /// two trees cannot disagree about which names a statement may drop.
+    ///
+    /// The other direction is what stops that table becoming a licence for every
+    /// attribute: a name it does not carry still refuses by name, whether it is
+    /// effectful (`repr`, `inline`, `track_caller` — rustc refuses all three on a
+    /// statement) or unknown (`mystery` — rustc refuses that one too, with `cannot
+    /// find attribute`). Dropping one of those would compile a program rustc
+    /// rejects, which is the silent-acceptance class; the refusal is this build
+    /// declining a surface, by the attribute's own name.
+    #[test]
+    fn a_lint_level_on_a_statement_is_dropped_and_an_effectful_one_refuses() {
+        let accepted = concat!(
+            "fn main() {\n",
+            "    #[allow(unused_mut)]\n",
+            "    let mut p = 1u32;\n",
+            "    #[warn(unused)]\n",
+            "    let w = 2u32;\n",
+            "    #[deny(unused)]\n",
+            "    let d = 3u32;\n",
+            "    #[forbid(unused)]\n",
+            "    let f = 4u32;\n",
+            "    #[expect(unused)]\n",
+            "    let e = 5u32;\n",
+            "    #[cfg_attr(all(), allow(unused_variables))]\n",
+            "    let g = 6u32;\n",
+            "    println!(\"{} {} {} {} {} {}\", p, w, d, f, e, g);\n",
+            "}\n",
+        );
+        let path = write_crate(accepted);
+        let inv = inv_for(&path, "--emit=metadata");
+        let mut s = session_with(&inv);
+        assert_eq!(compile(&inv, &mut s), Status::Success, "{:?}", s.diags.items());
+        for (source, named) in [
+            ("fn main() { #[repr(C)] let y = 1; println!(\"{}\", y); }", "`repr(C)`"),
+            ("fn main() { #[inline] let y = 1; println!(\"{}\", y); }", "`inline`"),
+            ("fn main() { #[track_caller] let y = 1; println!(\"{}\", y); }", "`track_caller`"),
+            ("fn main() { #[mystery] let y = 1; println!(\"{}\", y); }", "`mystery`"),
+        ] {
+            let path = write_crate(source);
+            let inv = inv_for(&path, "--emit=metadata");
+            let mut s = session_with(&inv);
+            assert_eq!(compile(&inv, &mut s), Status::Failure, "{source}");
+            let first = first_error(&s);
+            assert_eq!(first.code, Some(Code::UNSUPPORTED), "{source}");
+            assert!(first.message.contains(named), "{source}: {}", first.message);
+        }
+    }
+
     /// `cfg_attr` is a meta-attribute: its job is to write another attribute or
     /// nothing, so it has to be resolved before a statement decides anything, and
     /// whatever it wrote is what the statement answers for. `all()` holds on every
     /// target, so each of these really writes the attribute named — and this build
-    /// has no rule for it on a `let` or a macro statement, so the refusal names
-    /// what the predicate produced rather than the `cfg_attr` that produced it.
-    /// A `cfg_attr` written inside a `cfg_attr` resolves the same way, and a list
-    /// of two names the first.
+    /// has no rule for a `repr` on a `let` or a macro statement, so the refusal
+    /// names what the predicate produced rather than the `cfg_attr` that produced
+    /// it. A `cfg_attr` written inside a `cfg_attr` resolves the same way, and a
+    /// list of two names the first that a statement has no rule for: the `allow`
+    /// beside `inline` is a lint level and drops (see
+    /// [`a_lint_level_on_a_statement_is_dropped_and_an_effectful_one_refuses`]), so
+    /// the refusal that names `inline` is the one that survived that judgement.
     #[test]
     fn a_cfg_attr_on_a_statement_names_the_attribute_it_produced() {
         for (source, named) in [
             ("fn main() { #[cfg_attr(all(), repr(C))] let y = 1; println!(\"{}\", y); }", "`repr(C)`"),
-            ("fn main() { #[cfg_attr(all(), allow(unused))] println!(\"x\"); }", "`allow(unused)`"),
             ("fn main() { #[cfg_attr(all(), cfg_attr(all(), repr(C)))] let y = 1; println!(\"{}\", y); }", "`repr(C)`"),
-            ("fn main() { #[cfg_attr(all(), allow(unused), inline)] let y = 1; println!(\"{}\", y); }", "`allow(unused)`"),
+            ("fn main() { #[cfg_attr(all(), allow(unused), inline)] let y = 1; println!(\"{}\", y); }", "`inline`"),
         ] {
             let path = write_crate(source);
             let inv = inv_for(&path, "--emit=metadata");

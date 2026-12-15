@@ -1193,9 +1193,15 @@ impl Backend for LlvmBackend {
 
 /// The linker symbol one `static`'s storage has: the crate's prefix and the def,
 /// never the Rust name — two modules may declare the same name, and a static is
-/// one place for the whole program.
-pub(crate) fn global_symbol(item: &CodegenItem<'_>, def: busty_store::DefId) -> String {
-    format!("{}.static.{}", item.prefix, def)
+/// one place for the whole program. A **promoted** temporary has no item behind
+/// it, so its number names it: the checker numbers the promotions of a crate and
+/// the symbol keeps that number, which is what lets two promotions of one value
+/// be two places.
+pub(crate) fn global_symbol(item: &CodegenItem<'_>, global: &busty_store::Global) -> String {
+    match global.promoted {
+        0 => format!("{}.static.{}", item.prefix, global.def),
+        promoted => format!("{}.promoted.{}", item.prefix, promoted),
+    }
 }
 
 /// The row of [`CodegenItem::globals`] a local stands for, when it is a `static`
@@ -1515,7 +1521,7 @@ impl LlvmBackend {
             let Some(global) = item.globals.get(*row as usize) else {
                 return Err(format!("a static names row {row}, which the store does not hold"));
             };
-            let symbol = global_symbol(item, global.def);
+            let symbol = global_symbol(item, global);
             let (ty, value) = const_data_ir(item, global.ty, &global.value, &mut arrays, &mut written)?;
             if irwrite::is_void(item, global.ty) {
                 // A zero-sized static has no bytes to hold; one does not need any,
@@ -2443,7 +2449,7 @@ impl LlvmBackend {
             if let Some(row) = global_local(item, index as u32) {
                 let global = item.globals.get(row as usize).ok_or_else(|| format!("a static names row {row}, which the store does not hold"))?;
                 ir.push_str(" = getelementptr i8, ptr @");
-                ir.push_str(&global_symbol(item, global.def));
+                ir.push_str(&global_symbol(item, global));
                 ir.push_str(", i64 0\n");
                 continue;
             }

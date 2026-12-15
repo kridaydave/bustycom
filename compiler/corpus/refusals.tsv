@@ -210,6 +210,9 @@ include_str_missing.rs	BUSTY002	couldn't read
 type_alias_value_slot.rs	E0423	cannot find value `P` in this scope
 const_in_type_position.rs	E0573	cannot find type `C` in this scope
 returned_borrow_of_local.rs	BUSTY002	a returned borrow of a place this function owns
+returned_constructor_temporary.rs	E0515	cannot return reference to temporary value
+returned_drop_temporary.rs	E0515	cannot return reference to temporary value
+mut_ref_of_const_pointer.rs	E0596	cannot borrow the pointee of a `*const` pointer as mutable
 slice_mutable_return_from_shared.rs	BUSTY002	a function that returns a reference
 slice_return_without_source.rs	BUSTY002	a function that returns a reference
 slice_view_of_local.rs	BUSTY002	a returned borrow of a place this function owns
