@@ -91,6 +91,11 @@ pub struct MirBody {
     pub ret: Ty,
     /// One entry per local, parameters first. Index is the [`Local`]'s number.
     pub locals: Vec<Ty>,
+    /// Each `static` this body names: the local that stands for it and the row of
+    /// [`busty_store::Store::globals`] it stands for. The local has no frame slot;
+    /// its place is the global's address, so codegen emits no `alloca` for it and
+    /// every read and write through it reaches that one place.
+    pub globals: Vec<(Local, u32)>,
     pub params: u32,
     pub blocks: Vec<BasicBlock>,
     pub literals: Vec<Literal>,
@@ -737,6 +742,7 @@ pub fn build(store: &Store, res: &Resolution, checked: &CheckedBody, body: BodyI
             owner: checked.owner,
             ret: checked.sig.ret,
             locals: checked.locals.iter().map(|local| local.ty).collect(),
+            globals: checked.statics.iter().map(|(local, row)| (Local(*local), *row)).collect(),
             params: checked.params.len() as u32,
             blocks: vec![BasicBlock::default()],
             literals: Vec::new(),
@@ -987,10 +993,13 @@ fn option_payload_place(place: &Place) -> Place {
 }
 
 /// The dereferences a reference scrutinee is read through before the patterns see
-/// it, one per layer. [`busty_store::pattern_layers`] is the walk — shared with the
-/// checker and the backend — so a layer this build reads through is a dereference
-/// here and a load there, and none of the three can miss a shape the others have.
+/// it: rustc's default binding mode peels every reference layer, so a pattern over
+/// `&&Option<T>` matches the option itself and a payload borrowed out of it is the
+/// payload's own address rather than the address of a pointer to it.
 fn scrutinee_derefs(store: &Store, ty: Ty) -> Vec<Projection> {
+    // The layer map is the checker's own — one walk in `busty-store`, so the
+    // projection the patterns are matched in is the type the checker typed them
+    // against and the backend's reads are at the same depth.
     store.pattern_layers(ty).iter().map(|_| Projection::Deref).collect()
 }
 
@@ -1023,6 +1032,9 @@ fn pattern_moves_owned(store: &Store, locals: &[Ty], pattern: &TPat) -> bool {
             (!*payload_by_ref && owns(payload)) || elements.iter().any(|(local, by_ref)| !*by_ref && owns(local))
         }
         TPat::OptionNested { payload, inner, .. } => owns(payload) || pattern_moves_owned(store, locals, inner),
+        // The pointee a reference pattern binds into a local is `Copy` — the
+        // checker admits nothing else — so the reference keeps its owner.
+        TPat::RefDeref { inner, .. } => pattern_moves_owned(store, locals, inner),
         // Every alternative binds the same locals out of the same value, so an
         // or-pattern takes the value over when any alternative does.
         TPat::Or(alternatives) => alternatives.iter().any(|alternative| pattern_moves_owned(store, locals, alternative)),
@@ -1387,6 +1399,28 @@ impl Builder<'_> {
                     // of whatever the pointee holds, and the statement's release of
                     // that copy would free what the original still owns.
                     let reference = match (&value.kind, value.ty) {
+                        // An element read out of a sequence: `println!("{:?}", v[0])`
+                        // is `Deref(IndexRef)` — the address of the slot, then the
+                        // pointee. The borrow is that address, so the element is
+                        // formatted where the sequence holds it. Copying the pointee
+                        // out first made the statement the owner of a buffer the
+                        // vector still names, and the vector's own release freed it
+                        // again: `free(): double free detected in tcache 2`.
+                        (TExprKind::Deref(inner), Ty::Adt(def))
+                            if matches!(inner.kind, TExprKind::IndexRef { .. }) =>
+                        {
+                            let TExprKind::IndexRef { base, index, .. } = &inner.kind else {
+                                unreachable!("guarded above")
+                            };
+                            let base = self.place(base);
+                            let index = self.lower_expr(index)?;
+                            let address = self.temp(inner.ty);
+                            self.assign(address, Rvalue::ElementRef { base, index });
+                            let element = Place { local: address, projections: vec![Projection::Deref] };
+                            let reference = self.temp(Ty::Ref { def, mutable: false });
+                            self.assign(reference, Rvalue::Borrow(element));
+                            Operand::Copy(reference)
+                        }
                         (TExprKind::Deref(inner), Ty::Adt(def)) if self.is_place_expr(inner) => {
                             let mut place = self.receiver_place(inner)?.0;
                             place.projections.push(Projection::Deref);
@@ -2968,6 +3002,28 @@ impl Builder<'_> {
                 );
                 Ok(Operand::Copy(out))
             }
+            // A `char` pattern as the text it spells: the scalar written into a
+            // four-byte slot of this frame's — the widest encoding a scalar has —
+            // and read back as the pair of words the byte kernels take. The slot
+            // is zeroed first so the bytes past the encoding are defined, and the
+            // length is the width the encoder returned rather than the slot's.
+            TExprKind::CharText(inner) => {
+                let code = self.lower_expr(inner)?;
+                let byte = Ty::Int(IntTy::U8);
+                let buffer = self.temp(Ty::Array { elem: ElemTy::Int(IntTy::U8), len: 4 });
+                self.assign(buffer, Rvalue::ArrayRepeat { value: Operand::Int(0, byte), len: 4 });
+                let view = self.temp(Ty::Slice { elem: ElemTy::Int(IntTy::U8), mutable: true });
+                self.assign(
+                    view,
+                    Rvalue::MakeSlice { place: Place { local: buffer, projections: Vec::new() }, elem: ElemTy::Int(IntTy::U8), len: 4 },
+                );
+                let text = self.temp(expr.ty);
+                self.assign(
+                    text,
+                    Rvalue::Call { callee: Callee::Intrinsic(Intrinsic::CharEncodeUtf8), args: vec![code, Operand::Copy(view)] },
+                );
+                Ok(Operand::Copy(text))
+            }
             TExprKind::MapNew { .. } => {
                 let temp = self.temp(expr.ty);
                 self.assign(temp, Rvalue::Call { callee: Callee::Intrinsic(Intrinsic::MapNew), args: Vec::new() });
@@ -3889,6 +3945,31 @@ impl Builder<'_> {
                 let dest = self.temp(expr.ty);
                 self.assign(dest, Rvalue::CowView(operand));
                 Ok(Operand::Copy(dest))
+            }
+            // `cow[..]` / `(**cow)[..]`: the view is built first and the range is
+            // taken of it. The view is two words with nothing to release, so the
+            // slot holding it needs no drop; a missing end is the view's length,
+            // which is the same `Len` the place-based `SliceRange` reads.
+            TExprKind::CowSliceRange { view, start, end, inclusive } => {
+                let view = self.lower_expr(view)?;
+                let slot = self.temp(Ty::Str);
+                self.assign(slot, Rvalue::Use(view));
+                let base = Place { local: slot, projections: Vec::new() };
+                let start = match start {
+                    Some(start) => self.lower_expr(start)?,
+                    None => Operand::Int(0, Ty::Int(IntTy::Usize)),
+                };
+                let end = match end {
+                    Some(end) => self.lower_expr(end)?,
+                    None => {
+                        let len = self.temp(Ty::Int(IntTy::Usize));
+                        self.assign(len, Rvalue::Len(base.clone()));
+                        Operand::Copy(len)
+                    }
+                };
+                let temp = self.temp(expr.ty);
+                self.assign(temp, Rvalue::SliceRange { base, start, end, inclusive: *inclusive });
+                Ok(Operand::Copy(temp))
             }
             TExprKind::OptionIntoIter { option } => {
                 let value = self.lower_expr(option)?;
@@ -6480,6 +6561,40 @@ impl Builder<'_> {
                 self.switch_to(on_fail);
                 Ok(())
             }
+            // `&P`: the pointee is read out of the reference into a local, and `P`
+            // is matched against that local — an always-matching step, so there is
+            // no test and the failure edge is unreachable until the inner pattern
+            // makes one. The read is a copy, which the checker's `Copy` requirement
+            // makes a copy rather than a second owner.
+            TPat::RefDeref { local, inner, .. } => {
+                // A reference scrutinee is already read through before the
+                // patterns see it (the match and let lowerings push the `Deref`
+                // themselves), so a written `&` there consumes that reference
+                // rather than naming a second one: the place is already the value
+                // the pattern matches. A reference *inside* a value — a `Some(&b)`
+                // payload, a tuple element — has no such projection, and that is
+                // where this arm reads the pointee out.
+                let already_read_through = matches!(place.projections.last(), Some(Projection::Deref))
+                    && matches!(
+                        self.mir.locals.get(place.local.0 as usize).copied(),
+                        Some(
+                            Ty::Ref { .. }
+                                | Ty::PrimRef { .. }
+                                | Ty::AppRef { .. }
+                                | Ty::RefTo { .. }
+                                | Ty::GenRef { .. }
+                        )
+                    );
+                let mut projections = place.projections.clone();
+                if !already_read_through {
+                    projections.push(Projection::Deref);
+                }
+                let pointee_place = Place { local: place.local, projections };
+                self.assign(Local(*local), Rvalue::Read(pointee_place));
+                let held = Place { local: Local(*local), projections: Vec::new() };
+                self.lower_pattern(inner, &held, on_match, on_fail)?;
+                Ok(())
+            }
             // `Some(A | B)`: the payload is read out of the option into a local and
             // the nested pattern is matched against that local, so the value has
             // one owner and the alternatives have a place to be compared in.
@@ -6559,7 +6674,10 @@ impl Builder<'_> {
     /// disjunction of its alternatives', which is a `bool` `|` and not a `||`:
     /// both sides are a read of the same place and neither can fail.
     fn pattern_test(&mut self, pattern: &TPat, place: &Place) -> Option<Operand> {
-        if matches!(pattern, TPat::Wild | TPat::Bind(_)) {
+        // A reference pattern always matches: its test is the inner pattern's,
+        // made against the value read out of the reference, which `lower_pattern`
+        // does after this call.
+        if matches!(pattern, TPat::Wild | TPat::Bind(_) | TPat::RefDeref { .. }) {
             return None;
         }
         // A slice pattern the type already answered has no test either, and
@@ -6572,7 +6690,7 @@ impl Builder<'_> {
         }
         let yes = self.temp(Ty::Bool);
         match pattern {
-            TPat::Wild | TPat::Bind(_) => return None,
+            TPat::Wild | TPat::Bind(_) | TPat::RefDeref { .. } => return None,
             // A shape with one variant — a struct, or an enum that has only the
             // one — has nothing to tell apart, so there is no test.
             TPat::Variant { tagged: false, .. } => return None,
@@ -6591,25 +6709,26 @@ impl Builder<'_> {
                 self.assign(yes, Rvalue::OptionTag { value: Operand::Copy(place.local), negated: true });
             }
             TPat::Int { value, .. } => {
-                let ty = self.mir.locals.get(place.local.0 as usize).copied().unwrap_or(Ty::Unit);
-                self.assign(yes, Rvalue::Binary(BinOp::Eq, Operand::Copy(place.local), Operand::Int(*value, ty)));
+                let (operand, ty) = self.pattern_value(place);
+                self.assign(yes, Rvalue::Binary(BinOp::Eq, operand, Operand::Int(*value, ty)));
             }
             TPat::Bool(value) => {
-                self.assign(yes, Rvalue::Binary(BinOp::Eq, Operand::Copy(place.local), Operand::Bool(*value)));
+                let (operand, _) = self.pattern_value(place);
+                self.assign(yes, Rvalue::Binary(BinOp::Eq, operand, Operand::Bool(*value)));
             }
             // Both ends of a range are one comparison each, and the test is their
             // conjunction. The bound is the scrutinee's own type, so a `char`
             // range compares code points and an integer one its values.
             TPat::IntRange { lo, hi, inclusive, .. } => {
-                let ty = self.mir.locals.get(place.local.0 as usize).copied().unwrap_or(Ty::Unit);
+                let (operand, ty) = self.pattern_value(place);
                 let above = self.temp(Ty::Bool);
-                self.assign(above, Rvalue::Binary(BinOp::Ge, Operand::Copy(place.local), Operand::Int(*lo, ty)));
+                self.assign(above, Rvalue::Binary(BinOp::Ge, operand, Operand::Int(*lo, ty)));
                 let below = self.temp(Ty::Bool);
                 let op = match inclusive {
                     true => BinOp::Le,
                     false => BinOp::Lt,
                 };
-                self.assign(below, Rvalue::Binary(op, Operand::Copy(place.local), Operand::Int(*hi, ty)));
+                self.assign(below, Rvalue::Binary(op, operand, Operand::Int(*hi, ty)));
                 self.assign(yes, Rvalue::Binary(BinOp::BitAnd, Operand::Copy(above), Operand::Copy(below)));
             }
             // The length is the whole test: `[a, b]` matches a slice of two and
@@ -6650,6 +6769,32 @@ impl Builder<'_> {
         Some(Operand::Copy(yes))
     }
 
+    /// The operand a pattern's scalar test compares, and the type that value has.
+    /// A pattern over a reference is matched against the value the reference names
+    /// — the checker peels the same layers to type it — so the place the pattern
+    /// hands the test carries those dereferences, and the comparison reads through
+    /// them into a temporary rather than testing the address the scrutinee local
+    /// holds. The layer types come from the checker's own
+    /// `pattern_pointee_once`, so the two cannot disagree about what is behind a
+    /// reference.
+    fn pattern_value(&mut self, place: &Place) -> (Operand, Ty) {
+        let mut ty = self.mir.locals.get(place.local.0 as usize).copied().unwrap_or(Ty::Unit);
+        if place.projections.is_empty() {
+            return (Operand::Copy(place.local), ty);
+        }
+        for projection in &place.projections {
+            match projection {
+                Projection::Deref => ty = busty_store::reference_layer(ty, &self.store.pointees).map_or(ty, |layer| layer.ty),
+                // A scalar test is made against the pattern's own place, whose only
+                // projections are the dereferences above; a field has its own local.
+                _ => {}
+            }
+        }
+        let value = self.temp(ty);
+        self.assign(value, Rvalue::Read(place.clone()));
+        (Operand::Copy(value), ty)
+    }
+
     /// Whether this pattern takes a `Copy`-less value out of the scrutinised
     /// place by value, which is the move rustc makes and the only one it makes.
     /// `Some(x)` binding a `u64` copies the payload and leaves the field where it
@@ -6680,6 +6825,11 @@ impl Builder<'_> {
                 bindings.iter().any(|(_, local, by_ref)| !*by_ref && takes(local))
                     || nested.iter().any(|field| self.pattern_takes_payload(&field.inner))
             }
+            // A written `&P` reads the pointee into a local through the borrow and
+            // matches the inner pattern against that: nothing is taken out of the
+            // scrutinised place, and the checker refuses a non-`Copy` pointee by
+            // name (`E0507`), so every binding under this arm is a copy.
+            TPat::RefDeref { .. } => false,
             TPat::Slice { bindings, .. } => bindings.iter().any(|(_, local)| takes(local)),
             TPat::Or(alternatives) => alternatives.iter().any(|alternative| self.pattern_takes_payload(alternative)),
             TPat::Wild | TPat::Bool(_) | TPat::Int { .. } | TPat::IntRange { .. } | TPat::OptionNone => false,
@@ -6793,6 +6943,9 @@ impl Builder<'_> {
                 }
             }
             TPat::Wild | TPat::OptionNone | TPat::Int { .. } | TPat::IntRange { .. } | TPat::Bool(_) => {}
+            // The reference's pointee is read by `lower_pattern`, which then
+            // matches the inner pattern against the local holding it.
+            TPat::RefDeref { .. } => {}
             // `lower_pattern` sends each alternative here on its own path, so no
             // or-pattern and no `Some(or)` payload reaches this walk.
             TPat::Or(_) | TPat::OptionNested { .. } => {
@@ -7199,6 +7352,7 @@ mod tests {
             params: Vec::new(),
             block: TBlock { stmts: stmt.into_iter().collect(), tail: None, ty: Ty::Unit, diverges: false },
             closure: None,
+            statics: Vec::new(),
             generic: Vec::new(),
             closures: Vec::new(),
             opaque_needed: false,
