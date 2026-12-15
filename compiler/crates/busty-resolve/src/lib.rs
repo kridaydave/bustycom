@@ -15039,12 +15039,15 @@ fn layout_of(
 ///
 /// A one-variant shape is: `layout_from_adt` gives every field a slot, `()` included,
 /// and gives no tag to an enum with a single variant, so a marker is carried the way
-/// the unit type is — `struct Zst;` and `enum One { A }` alike. What is not placeable
-/// is a *tagged* enum (which has no slot for a marker in this model) or the shipped
-/// `CStr`, whose rustc body is an unsized slice: a value of either is refused where a
-/// marker, which rustc accepts, is not.
+/// the unit type is — `struct Zst;` and `enum One { A }` alike. A **variantless** enum
+/// is placeable for the same reason and one more: it has no variant to tag, so
+/// `layout_from_adt` gives it neither a tag nor a member, and no value of it can be
+/// written — `enum Void {}` as a field is `Impossible`'s marker in serde, whose size
+/// rustc reads as 0. What is not placeable is a *tagged* enum (which has no slot for a
+/// marker in this model) or the shipped `CStr`, whose rustc body is an unsized slice:
+/// a value of either is refused where a marker, which rustc accepts, is not.
 fn zero_sized_is_placeable(store: &Store, res: &Resolution, def: DefId) -> bool {
-    res.adt(def).is_some_and(|adt| adt.variants.len() == 1) && shipped_cstr(store, res) != Some(def)
+    res.adt(def).is_some_and(|adt| adt.variants.len() <= 1) && shipped_cstr(store, res) != Some(def)
 }
 
 /// The name of the shipped unsized type a written type places by value, if any.
