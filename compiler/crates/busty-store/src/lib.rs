@@ -2257,6 +2257,65 @@ pub fn no_size(ty: Ty, layouts: &[(DefId, AdtLayout)]) -> bool {
     }
 }
 
+/// The width of a reference to a pointee of `elem`: one word for a value with a
+/// size, the data word beside a length or a table for one without. This is the
+/// same rule `Ty::Ref` sizes by, asked of the element a `Ty::OptRef` carries.
+fn reference_width(elem: ElemTy, layouts: &[(DefId, AdtLayout)]) -> u64 {
+    match elem {
+        ElemTy::Str | ElemTy::Bytes | ElemTy::Dyn { .. } => 16,
+        ElemTy::Adt(def) if no_size(Ty::Adt(def), layouts) => 16,
+        _ => 8,
+    }
+}
+
+/// A bit pattern a type's values never have, which is where `None` goes.
+///
+/// `at` is the byte offset of the word inside the value, `size` its width, and
+/// `value` the pattern. A reference, a `Box`, a function pointer and the data
+/// word of a fat pointer all leave zero — nothing points at address zero — and
+/// `char` leaves every encoding at or above `0x11_0000`, of which this picks the
+/// first.
+///
+/// The niche is the whole of the null-pointer optimisation: `Option<T>` with one
+/// is `T`, `Some(v)` is `v`, `None` is that pattern, and every phase that builds,
+/// tests or takes apart an option asks this one function rather than deciding for
+/// itself that an option has a tag beside its payload.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Niche {
+    pub at: u64,
+    pub size: u64,
+    pub value: u64,
+}
+
+impl Niche {
+    /// The null data word: a thin reference, a `Box`, a function pointer, and the
+    /// first word of any fat pointer or slice.
+    const NULL_WORD: Niche = Niche { at: 0, size: 8, value: 0 };
+}
+
+/// The niche an element's value leaves, the question [`size_of`] asks of an
+/// `Option`'s payload and codegen asks of the same value.
+pub fn elem_niche(elem: ElemTy) -> Option<Niche> {
+    match elem {
+        // `&str`, `&[u8]` and `&dyn Trait` are a data word beside a length or a
+        // table; the data word is the one that may not be null.
+        ElemTy::Str | ElemTy::Bytes | ElemTy::Dyn { .. } => Some(Niche::NULL_WORD),
+        ElemTy::FnPtr(_) => Some(Niche::NULL_WORD),
+        ElemTy::Char => Some(Niche { at: 0, size: 4, value: 0x11_0000 }),
+        _ => None,
+    }
+}
+
+/// The niche an *option* leaves: the pattern its `None` is written as, or `None`
+/// when the option is the tagged `{ i1, T }` pair.
+pub fn option_niche(ty: Ty) -> Option<Niche> {
+    match ty {
+        Ty::Option { elem } => elem_niche(elem),
+        Ty::OptRef { raw: false, .. } => Some(Niche::NULL_WORD),
+        _ => None,
+    }
+}
+
 pub fn size_of(ty: Ty, layouts: &[(DefId, AdtLayout)], tuples: &[Box<[Ty]>], pointees: &[Ty]) -> u64 {
     match ty {
         Ty::Unit | Ty::Never => 0,
@@ -2277,8 +2336,11 @@ pub fn size_of(ty: Ty, layouts: &[(DefId, AdtLayout)], tuples: &[Box<[Ty]>], poi
             Some(pointee) if no_size(pointee, layouts) => 16,
             _ => 8,
         },
-        Ty::PrimRef { .. }
-        | Ty::RefTo { .. }
+        // A reference to a value carried inline is one word — except where the
+        // pointee has no size: `&dyn Trait` is the pair `{data, table}` and `&str`
+        // the pair `{data, len}`, the same rule `Ty::Ref` sizes by.
+        Ty::PrimRef { elem, .. } => reference_width(elem, layouts),
+        Ty::RefTo { .. }
         | Ty::Ptr(_)
         | Ty::Box(_)
         | Ty::FnPtr(_)
@@ -2289,8 +2351,14 @@ pub fn size_of(ty: Ty, layouts: &[(DefId, AdtLayout)], tuples: &[Box<[Ty]>], poi
         // `&CStr` already measures, which is what lets a dereference of one be the
         // reference of the other.
         Ty::BoxUnsized(_) => 16,
-        // `Option<&T>` as a slice's `get` answers it: a tag beside an address.
-        Ty::OptRef { .. } => 16,
+        // `Option<&T>` is the reference itself: `None` is the null data word, which
+        // is a pattern no reference has, so nothing is added beside it. A raw
+        // pointer is the one exception — `*const T::null()` is a value — and keeps
+        // its tag.
+        Ty::OptRef { elem, raw, .. } => match raw {
+            true => 16,
+            false => reference_width(elem, layouts),
+        },
         // A trait object is the pair `{data, vtable}`, the two words a slice is
         // with a table where the length sits. A boxed slice is the same pair with
         // the allocation's address where the vtable sits: rustc's `Box<[T]>` is
@@ -2307,13 +2375,18 @@ pub fn size_of(ty: Ty, layouts: &[(DefId, AdtLayout)], tuples: &[Box<[Ty]>], poi
         Ty::StrPointee | Ty::DynPointee { .. } => 0,
         Ty::Vec { .. } | Ty::String => 24,
         Ty::Array { elem, len } => elem_size(elem, layouts, tuples, pointees).saturating_mul(len),
-        // The builtin `Option<T>` is `{ i1, T }`: a one-byte tag at the payload's
-        // alignment, which is 2 bytes for an `Option<u8>`.
-        Ty::Option { elem } => {
-            let align = elem_align(elem, layouts, tuples, pointees).max(1);
-            let at = 1u64.next_multiple_of(align);
-            (at + elem_size(elem, layouts, tuples, pointees)).next_multiple_of(align)
-        }
+        // The builtin `Option<T>` is `T` when `T` leaves a bit pattern unused — a
+        // reference, a `Box`, a function pointer, a `char` — because `None` can be
+        // that pattern; otherwise it is `{ i1, T }`, a one-byte tag at the
+        // payload's alignment, which is 2 bytes for an `Option<u8>`.
+        Ty::Option { elem } => match elem_niche(elem) {
+            Some(_) => elem_size(elem, layouts, tuples, pointees),
+            None => {
+                let align = elem_align(elem, layouts, tuples, pointees).max(1);
+                let at = 1u64.next_multiple_of(align);
+                (at + elem_size(elem, layouts, tuples, pointees)).next_multiple_of(align)
+            }
+        },
         Ty::Adt(def) => match layouts.iter().find(|(id, _)| *id == def).map(|(_, layout)| layout) {
             // `members()` carries an enum's tag as its first member, so the layout
             // is walked exactly as it is declared and the tag is counted once.

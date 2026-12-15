@@ -326,6 +326,21 @@ impl Builder<'_, '_> {
             (Ty::Int(_), ConstData::Int(value, _)) => Some((ir_ty.clone(), Init::Int(*value as u128, ir_ty))),
             (Ty::Option { elem }, ConstData::Option(inner)) => {
                 let element = elem_ty(self.item, elem);
+                // A niche'd option is the payload's own constant, and its `None` the
+                // pattern no value of that type has.
+                if let Some(niche) = busty_store::elem_niche(elem) {
+                    let ty = self.ty(element);
+                    return match inner {
+                        Some(value) => Some((ty, self.const_data(element, value)?.1)),
+                        None => {
+                            let init = match niche.value {
+                                0 => Init::Zero,
+                                value => Init::Int(u128::from(value), ty.clone()),
+                            };
+                            Some((ty, init))
+                        }
+                    };
+                }
                 let payload = match inner {
                     Some(value) => self.const_data(element, value)?.1,
                     None => Init::Zero,
@@ -1226,14 +1241,32 @@ impl Builder<'_, '_> {
             // A reference to a value with no size is the pair `irwrite::ty` spells:
             // the data word beside the pointee's length.
             Ty::Ref { .. } | Ty::RawPtr { .. } if irwrite::fat_ref(self.item, ty) => IrTy::Struct(vec![IrTy::Ptr, IrTy::I64]),
-            Ty::Ref { .. } | Ty::FnPtr(_) | Ty::FnItem(_) | Ty::Ptr(_) | Ty::Box(_) | Ty::RefTo { .. } | Ty::RawPtr { .. } | Ty::PrimRef { .. } => IrTy::Ptr,
+            Ty::Ref { .. } | Ty::FnPtr(_) | Ty::FnItem(_) | Ty::Ptr(_) | Ty::Box(_) | Ty::RefTo { .. } | Ty::RawPtr { .. } => IrTy::Ptr,
+            // A reference to a value carried inline is one word, or the pair its
+            // pointee has no size for — the same rule `irwrite::ty` writes.
+            Ty::PrimRef { elem, .. } => match elem {
+                busty_store::ElemTy::Dyn { .. } => IrTy::Struct(vec![IrTy::Ptr, IrTy::Ptr]),
+                busty_store::ElemTy::Str | busty_store::ElemTy::Bytes => IrTy::Struct(vec![IrTy::Ptr, IrTy::I64]),
+                busty_store::ElemTy::Adt(def) if busty_store::no_size(Ty::Adt(def), self.item.layouts) => {
+                    IrTy::Struct(vec![IrTy::Ptr, IrTy::I64])
+                }
+                _ => IrTy::Ptr,
+            },
             Ty::Array { elem, len } => IrTy::Array(len, Box::new(self.ty(elem_ty(self.item, elem)))),
             Ty::Slice { .. } | Ty::Str | Ty::StrMut | Ty::BoxSlice { .. } | Ty::BoxStr | Ty::BoxUnsized(_) => {
                 IrTy::Struct(vec![IrTy::Ptr, IrTy::I64])
             }
             Ty::Vec { .. } | Ty::String => IrTy::Struct(vec![IrTy::Ptr, IrTy::I64, IrTy::I64]),
-            Ty::Option { elem } => IrTy::Struct(vec![IrTy::I1, self.value_ty(elem_ty(self.item, elem))]),
-            Ty::OptRef { .. } => IrTy::Struct(vec![IrTy::I1, IrTy::Ptr]),
+            // An option whose payload leaves a bit pattern unused is that payload:
+            // `None` is the pattern, so no tag sits beside it.
+            Ty::Option { elem } => match busty_store::elem_niche(elem) {
+                Some(_) => self.value_ty(elem_ty(self.item, elem)),
+                None => IrTy::Struct(vec![IrTy::I1, self.value_ty(elem_ty(self.item, elem))]),
+            },
+            Ty::OptRef { elem, mutable, raw } => match raw {
+                true => IrTy::Struct(vec![IrTy::I1, IrTy::Ptr]),
+                false => self.value_ty(Ty::optref_payload(elem, mutable, false)),
+            },
             Ty::Closure(_) | Ty::Dyn { .. } => IrTy::Struct(vec![IrTy::Ptr, IrTy::Ptr]),
             Ty::Adt(def) => match self.item.layout(def) {
                 Some(layout) if layout.is_zst() => IrTy::Void,

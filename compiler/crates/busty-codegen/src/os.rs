@@ -2445,19 +2445,16 @@ fn store_raw(item: &CodegenItem<'_>, dest: Local, dest_ty: Ty, value: &str, ir: 
 }
 
 
-/// An `Option<&str>` value built from the two words of a segment: the tag set,
-/// and the pointer and length in the payload.
+/// An `Option<&str>` value built from the two words of a segment.
+///
+/// The option *is* that pair: its `None` is the null data word, a pattern no
+/// reference has, so nothing sits beside the pointer and the length.
 fn option_of_str(ir: &mut String, temps: &mut TempCounter, option: &str, data: &str, len: &str) -> String {
     let pair = temps.next();
-    ir.push_str(&format!("  %{pair} = insertvalue {{ ptr, i64 }} zeroinitializer, ptr {data}, 0\n"));
-    let pair = format!("%{pair}");
+    ir.push_str(&format!("  %{pair} = insertvalue {option} zeroinitializer, ptr {data}, 0\n"));
     let full = temps.next();
-    ir.push_str(&format!("  %{full} = insertvalue {{ ptr, i64 }} {pair}, i64 {len}, 1\n"));
-    let tagged = temps.next();
-    ir.push_str(&format!("  %{tagged} = insertvalue {option} zeroinitializer, i1 1, 0\n"));
-    let built = temps.next();
-    ir.push_str(&format!("  %{built} = insertvalue {option} %{tagged}, {{ ptr, i64 }} %{full}, 1\n"));
-    format!("%{built}")
+    ir.push_str(&format!("  %{full} = insertvalue {option} %{pair}, i64 {len}, 1\n"));
+    format!("%{full}")
 }
 
 /// One word of a `{ ptr, i64 }` field: `0` is the pointer, `1` the length.
