@@ -1559,6 +1559,43 @@ impl Resolution {
             };
             out.push(Reexport { name, module: target.module, defs: target.defs });
         }
+        // A public glob re-exports a *set*, not one name: `pub use inner::*` over a
+        // private module is the whole public surface of a crate that flattens its
+        // API, and the image has no glob in it, so each name the glob bound here is
+        // a re-export of its own.
+        //
+        // Only a name the glob still holds is written. A local declaration or an
+        // explicit `use` shadows a glob in its namespace (`place_glob` is where that
+        // rule lives), and a name two globs disagree about is bound to nothing at
+        // all — in both cases the module's own entry is the answer, and that name is
+        // published by the walk that reads the declaration. Only a `pub` item is
+        // re-exported publicly; the glob's own visibility narrows what it brings.
+        for glob in self.module(module).globs.clone() {
+            if !matches!(glob.vis, Vis::Public) {
+                continue;
+            }
+            let GlobSource::Module(source) = glob.source else { continue };
+            for entry in glob_entries(self, store, GlobSource::Module(source), module) {
+                if !matches!(entry.vis, Vis::Public) || out.iter().any(|written| written.name == entry.name) {
+                    continue;
+                }
+                let bound = match entry.module {
+                    Some(child) => self.child(store, module, &entry.name).is_some_and(|held| held.imported && held.module == child),
+                    None => {
+                        !entry.defs.is_empty()
+                            && entry.defs.iter().all(|def| {
+                                namespaces_of(self, store, *def).iter().all(|ns| {
+                                    self.binding(store, module, &entry.name, *ns)
+                                        .is_some_and(|held| held.imported && held.def == *def)
+                                })
+                            })
+                    }
+                };
+                if bound {
+                    out.push(Reexport { name: entry.name, module: entry.module, defs: entry.defs });
+                }
+            }
+        }
         out
     }
 

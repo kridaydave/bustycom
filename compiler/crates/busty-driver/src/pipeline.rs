@@ -6856,7 +6856,7 @@ fn metadata_image(
     // private is left out rather than written with a path the reader cannot
     // resolve (rustc warns `private_interfaces` and builds). Dropping one type
     // can make another unrepresentable, so the set shrinks to a fixpoint.
-    let candidates: Vec<(DefId, String)> = adt_paths
+    let mut candidates: Vec<(DefId, String)> = adt_paths
         .iter()
         .filter(|(def, _)| {
             let module = res.module_of(*def);
@@ -6868,6 +6868,39 @@ fn metadata_image(
         })
         .cloned()
         .collect();
+    // A type a `pub use` publishes is a type this image carries like any other, and
+    // when its declaration sits in a private module the re-export path is the only
+    // one it has. Collected here, **before** the representability fixpoint below,
+    // because the two sets are one closure: a re-exported type may have a public
+    // field of a type declared in a public module and the other way round, and a
+    // type written earlier in its file may name one written after it
+    // (`enum Color { Ansi(AnsiColor) }` with `Color` declared first). A def the
+    // declared walk already carries keeps its declared path, and the re-export is
+    // an alias of it.
+    for (id, module_path) in module_paths.iter().enumerate() {
+        let Some(module_path) = module_path else { continue };
+        let spliced = match modules[id].def {
+            Some(def) => shipped_def(store, preludes, def),
+            None => id != 0,
+        };
+        if !public_module[id] || spliced {
+            continue;
+        }
+        for reexport in res.public_reexports(store, id as busty_resolve::ModuleId) {
+            for def in &reexport.defs {
+                // A type the compiler ships (`pub use core::any::TypeId`) is the
+                // dependent's already, and one another crate declared is not this
+                // crate's to publish: both are the `foreign` shape the re-export
+                // walk withholds by name.
+                if res.adt(*def).is_none() || shipped_def(store, preludes, *def) || candidates.iter().any(|(carried, _)| carried == def) {
+                    continue;
+                }
+                let mut path = module_path.clone();
+                path.push(reexport.name.clone());
+                candidates.push((*def, path.join("::")));
+            }
+        }
+    }
     // An ADT whose declared alignment is greater than its members' cannot cross
     // this boundary: the image carries the field types and not the alignment, so a
     // dependent would lay the type out with its natural alignment and `align_of`
@@ -7057,69 +7090,6 @@ fn metadata_image(
             index.fns.push(busty_meta::MetaFn {
                 path,
                 symbol: busty_codegen::item_symbol(&prefix, def),
-                params,
-                ret,
-            });
-        }
-    }
-    // A carried type's inherent methods, because a type is reached through its
-    // own name rather than through a module: `Buffer::new` is no entry in any
-    // module's value namespace, so the loop above cannot see it however public
-    // it is. Each row names the type it hangs from and the symbol this crate
-    // emitted for it, and its signature is written receiver-first, the way a
-    // call lowers the receiver into argument zero.
-    //
-    // Two shapes are left out and said out loud: a method that declares type
-    // parameters of its own (or sits in an `impl` that does — the image carries
-    // no generics), and one whose signature names a type the image cannot
-    // spell. Both are what a free function with the same shape is refused by.
-    for (def, type_path) in &kept {
-        let self_ty = Ty::Adt(*def);
-        for method in res.methods.with_head(self_ty) {
-            if method.trait_def.is_some() || !matches!(method.vis, busty_syntax::Vis::Public) {
-                continue;
-            }
-            let item_path = format!("{type_path}::{}", method.name);
-            if !res.params(method.def).is_empty() || !res.params(method.impl_def).is_empty() {
-                diags.push(busty_diag::Diagnostic::warning(
-                    None,
-                    Span::DUMMY,
-                    format!(
-                        "the public method `{item_path}` is not in this crate's metadata image: it or its `impl` declares type parameters, and this image carries no generics, so a dependent cannot call it"
-                    ),
-                ));
-                index.opaque.push(busty_meta::MetaOpaque {
-                    path: item_path,
-                    shape: busty_meta::MetaShape::Generic,
-                });
-                continue;
-            }
-            let spell = |ty: Ty| ty_to_meta(ty, &published_name, store);
-            let written = || method.sig.params.iter().map(|ty| spell(*ty)).collect::<Option<Vec<_>>>();
-            let (Some(params), Some(ret)) = (written(), spell(method.sig.ret)) else {
-                index.opaque.push(busty_meta::MetaOpaque {
-                    path: item_path.clone(),
-                    shape: busty_meta::MetaShape::Unspellable,
-                });
-                diags.push(busty_diag::Diagnostic::warning(
-                    None,
-                    Span::DUMMY,
-                    format!(
-                        "the public method `{item_path}` is not in this crate's metadata image: a parameter's or the return type is not a type this image can spell, so a dependent cannot call it"
-                    ),
-                ));
-                continue;
-            };
-            index.methods.push(busty_meta::MetaMethod {
-                ty: type_path.clone(),
-                name: method.name.clone(),
-                symbol: busty_codegen::item_symbol(&prefix, method.def),
-                receiver: match method.receiver {
-                    Some(busty_syntax::ReceiverKind::Value) => busty_meta::MetaReceiver::Value,
-                    Some(busty_syntax::ReceiverKind::Ref) => busty_meta::MetaReceiver::Ref,
-                    Some(busty_syntax::ReceiverKind::MutRef) => busty_meta::MetaReceiver::MutRef,
-                    None => busty_meta::MetaReceiver::None,
-                },
                 params,
                 ret,
             });
@@ -7463,14 +7433,14 @@ fn metadata_image(
             });
         }
     }
-    let published = publish_reexports(&mut index, store, res, &module_paths, &public_module, preludes, &prefix);
+    let published = publish_reexports(&mut index, store, res, &module_paths, &public_module, preludes, &shipped_paths, &kept, &prefix);
     // A type's inherent methods come last, and cover every type the image ended up
     // carrying: a type published under a `pub use` path is reachable exactly like
     // one declared in a public module, and `ryu`'s `Buffer` is one. The walk reads
     // the types, so it runs once both lists are known.
     let mut method_types: Vec<(DefId, String)> = kept.clone();
     method_types.extend(published.into_iter().filter(|(def, _)| res.adt(*def).is_some()));
-    publish_methods(&mut index, &*store, &*res, &prefix, &method_types, diags);
+    publish_methods(&mut index, &*store, &*res, &prefix, &shipped_paths, &method_types, diags);
     index.touched_items = index.fns.len() + index.consts.len() + index.structs.len();
     index
 }
@@ -7493,6 +7463,8 @@ fn publish_reexports(
     module_paths: &[Option<Vec<String>>],
     public_module: &[bool],
     preludes: &[FileId],
+    shipped_paths: &[(DefId, String)],
+    carried: &[(DefId, String)],
     prefix: &str,
 ) -> Vec<(busty_store::DefId, String)> {
     // Collected before anything is written: resolving a re-export borrows the
@@ -7596,8 +7568,18 @@ fn publish_reexports(
                 }
                 // Not reachable by its own path, so the re-export path is the one
                 // the item has to answer to.
+                // A signature may name a type the **compiler ships** — the floor's
+                // `TypeId`, `Formatter`, `Result` — and a `pub use` out of a private
+                // module publishes an item like any other: the question a row's
+                // signature asks is the same one the declared walks ask, so it is
+                // answered the same way here.
                 let published_name = |def: busty_store::DefId| -> Option<String> {
-                    published.iter().find(|(id, _)| *id == def).map(|(_, path)| path.clone())
+                    carried
+                        .iter()
+                        .find(|(id, _)| *id == def)
+                        .map(|(_, path)| path.clone())
+                        .or_else(|| published.iter().find(|(id, _)| *id == def).map(|(_, path)| path.clone()))
+                        .or_else(|| shipped_paths.iter().find(|(id, _)| *id == def).map(|(_, path)| path.clone()))
                 };
                 match kind {
                     busty_store::def_kind::TRAIT => {
@@ -7608,17 +7590,32 @@ fn publish_reexports(
                         new_traits.push(busty_meta::MetaTrait { path: path.clone(), methods });
                         published.push((*def, path));
                     }
-                    busty_store::def_kind::STRUCT | busty_store::def_kind::ENUM => {
-                        match meta_struct_of(res, *def, &path, &published_name, store) {
-                            Some(structure) => {
+                    busty_store::def_kind::STRUCT | busty_store::def_kind::ENUM => match carried.iter().find(|(id, _)| id == def) {
+                        // The type walk already wrote this type's record — under its
+                        // own module when that module is public, and under this very
+                        // re-export path when it is not. An alias is the only record
+                        // left to write, and the same path twice is not one.
+                        Some((_, at)) => {
+                            if *at != path {
+                                index.reexports.push(busty_meta::MetaReexport { path, target: at.clone() });
+                            }
+                        }
+                        None => match meta_struct_of(res, *def, &path, &published_name, store) {
+                            Some(mut structure) => {
+                                // The type's own symbol, exactly as a type declared
+                                // in a public module carries it: `TypeId::of::<T>()`
+                                // folds a type's identity from this string in both
+                                // crates, and a type published through a `pub use`
+                                // out of a private module is the same type.
+                                structure.symbol = busty_codegen::item_symbol(prefix, *def);
                                 published.push((*def, path));
                                 new_structs.push(structure);
                             }
                             None => index
                                 .opaque
                                 .push(busty_meta::MetaOpaque { path, shape: withheld_shape(res, *def) }),
-                        }
-                    }
+                        },
+                    },
                     busty_store::def_kind::ALIAS => {
                         index.opaque.push(busty_meta::MetaOpaque { path, shape: busty_meta::MetaShape::TypeAlias })
                     }
@@ -7710,10 +7707,17 @@ fn publish_methods(
     store: &Store,
     res: &busty_resolve::Resolution,
     prefix: &str,
+    shipped_paths: &[(DefId, String)],
     types: &[(DefId, String)],
     diags: &mut Diags,
 ) {
-    let published_name = |def: DefId| types.iter().find(|(id, _)| *id == def).map(|(_, path)| path.clone());
+    let published_name = |def: DefId| {
+        types
+            .iter()
+            .find(|(id, _)| *id == def)
+            .map(|(_, path)| path.clone())
+            .or_else(|| shipped_paths.iter().find(|(id, _)| *id == def).map(|(_, path)| path.clone()))
+    };
     for (def, type_path) in types {
         let self_ty = Ty::Adt(*def);
         for method in res.methods.with_head(self_ty) {
