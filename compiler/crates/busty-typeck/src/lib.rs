@@ -10313,6 +10313,118 @@ self.is_place(base)
 
     /// One call, as written: a bare name (`f(…)`, `Point(…)`) or a qualified one
     /// (`Point::new(…)`, `Shape::Circle(…)`).
+    /// `S::g(&mut s, 5)`: a method named through its type's path, whose first
+    /// argument is the receiver. The qualifier has to name the type the first
+    /// argument actually has — `S::g(&mut t)` on a `T` is not `S`'s method — and the
+    /// dispatch is the ordinary method call's, run on that first argument, so the
+    /// autoref, the bound check and the `&mut` receiver rule are the ones a method
+    /// call already has.
+    ///
+    /// A path that is a module (`foo::bar(..)`) or a receiver this build cannot name
+    /// is `Ok(None)`: the value lookup below reports it, with the message that fits
+    /// what the path really is.
+    fn assoc_fn_call(
+        &mut self,
+        callee: &[String],
+        args: &[ExprTree],
+        type_args: &[TySrc],
+        span: Span,
+        callee_span: Span,
+        hint: Option<Ty>,
+    ) -> Result<Option<TExpr>, ()> {
+        let Some((name, qualifier)) = callee.split_last() else { return Ok(None) };
+        if qualifier.is_empty() || args.is_empty() {
+            return Ok(None);
+        }
+        // The first argument is the receiver *as a reference* — `S::g(&mut s, …)` —
+        // and the method's own autoref is what builds that reference from a place.
+        // So the dispatch runs on what the borrow names, which is what keeps a
+        // `&mut self` method's place rules: `&v` names an immutable place and the
+        // method refuses it exactly as `v.push(..)` would.
+        let target = match &args[0].kind {
+            ExprKind::Ref { inner, .. } => inner,
+            _ => &args[0],
+        };
+        // The dispatch is the ordinary method call's, read once: a receiver this
+        // build cannot check, a method that does not exist, or one whose receiver
+        // rules refuse the argument all leave the diagnostics to the value lookup
+        // below, which reports what the path really is.
+        // A bare local names its type outright, so the qualifier is checked before
+        // the dispatch and the method's **own** diagnostics stand when it matches:
+        // `Counter::bump(&c, 4)` is `E0596` ("cannot borrow `c` as mutable"), which
+        // is what the method call reports and what a reader needs — not a rewound
+        // "no such item", which would claim the method does not exist.
+        let local_type = match &target.kind {
+            ExprKind::Path(path) if path.segments.len() == 1 => {
+                self.lookup_local(&path.segments[0]).map(|local| self.locals[local as usize].ty)
+            }
+            _ => None,
+        };
+        if let Some(ty) = local_type {
+            if !self.qualifier_names(qualifier, ty) {
+                return Ok(None);
+            }
+            return match self.check_method_call(target, name, callee_span, type_args, &args[1..], span, hint) {
+                Ok(call) => Ok(Some(call)),
+                Err(()) => Err(()),
+            };
+        }
+        let mark = self.diags.checkpoint();
+        let call = match self.check_method_call(target, name, callee_span, type_args, &args[1..], span, hint) {
+            Ok(call) => call,
+            Err(()) => {
+                self.diags.rewind(mark);
+                return Ok(None);
+            }
+        };
+        // The qualifier has to name the type whose method this is: `S::g(&mut t)`
+        // on a `T` with its own `g` is not `S`'s method, and answering it would be a
+        // call rustc refuses.
+        let TExprKind::MethodCall { callee: method, .. } = &call.kind else {
+            self.diags.rewind(mark);
+            return Ok(None);
+        };
+        let named = self.res.self_ty_of_method(*method);
+        let matches = match named {
+            Some(self_ty) => self.qualifier_names(qualifier, self_ty),
+            // A builtin container's method is no `Method` row: `Vec::push` is the
+            // compiler's own method on `Ty::Vec`, so what the qualifier has to name
+            // is the receiver's own type, which a bare local names exactly.
+            None => match &target.kind {
+                ExprKind::Path(path) if path.segments.len() == 1 => self
+                    .lookup_local(&path.segments[0])
+                    .is_some_and(|local| self.qualifier_names(qualifier, self.locals[local as usize].ty)),
+                _ => true,
+            },
+        };
+        if !matches {
+            self.diags.rewind(mark);
+            return Ok(None);
+        }
+        Ok(Some(call))
+    }
+
+    /// Whether a path's qualifier names the type a value has: the last segment is
+    /// the type's own name, and for a builtin the name this build spells it by.
+    fn qualifier_names(&self, qualifier: &[String], ty: Ty) -> bool {
+        let last = qualifier.last().map(String::as_str).unwrap_or_default();
+        // The first argument is the receiver, so it arrives as the reference the
+        // method's `self` is: `S::g(&mut s, …)` names `S` and the value is a
+        // `&mut S`. What the qualifier has to match is what that reference points at.
+        let ty = self.reference_pointee(ty).unwrap_or(ty);
+        match ty {
+            Ty::Adt(def) => self.res.adt_name(def).is_some_and(|name| name == last),
+            Ty::Vec { .. } => last == "Vec",
+            Ty::String => last == "String",
+            Ty::Option { .. } | Ty::OptRef { .. } => last == "Option",
+            Ty::Box(_) | Ty::BoxStr | Ty::BoxSlice { .. } => last == "Box",
+            Ty::App(id) => self.res.apps.get(id as usize).is_some_and(|(def, _)| {
+                self.res.adt_name(*def).is_some_and(|name| name == last)
+            }),
+            _ => false,
+        }
+    }
+
     fn check_call(
         &mut self,
         callee: &[String],
@@ -10359,6 +10471,15 @@ self.is_place(base)
                 }
                 return self.check_value_call(&callee_expr, args, span);
             }
+        }
+        // `S::g(&mut s, 5)`, `Vec::push(&mut v, 7)`, `BinaryHeap::push(&mut h, 7)`:
+        // a method named through its **type's path**. rustc resolves the qualifier in
+        // the type namespace and binds the method's `self` to the *first argument*, so
+        // the call writes one more argument than the method's own list. The receiver
+        // rules are the method call's own, which is what makes `Vec::push(&v, 7)` the
+        // same `E0596` an immutable `v.push(7)` is.
+        if let Some(call) = self.assoc_fn_call(callee, args, type_args, span, callee_span, hint)? {
+            return Ok(call);
         }
         // A path the *type* namespace answers with something that is not a
         // constructor: a trait, a type alias, an enum. It is not the callee and it
