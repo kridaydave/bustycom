@@ -162,6 +162,7 @@ def calls(body):
 
 def audit(source):
     blocks_ = blocks(source)
+    blocks_by_name = {name: text for name, text, _ in blocks_}
     owners = provided_by(source)
     rows = []
     seen = set()
@@ -178,6 +179,17 @@ def audit(source):
                 if key in seen:
                     continue
                 seen.add(key)
+                # A path call names its receiver: `String::from(..)` inside
+                # `impl Clone for MaybeUninit<T>` is `String`'s constructor, not
+                # `CORE_PTR`'s `NonNull::from`. Attribute a `Type::name` call only when
+                # the type is one the providing block declares — or a type parameter,
+                # which is how a body reaches a row through its own generic.
+                typed = set(re.findall(r"([A-Za-z_][A-Za-z0-9_]*)::" + re.escape(callee), body))
+                if other_gated is not None and typed:
+                    declared_here = declared(blocks_by_name[other])
+                    type_arg = any(len(t) == 1 and t.isupper() for t in typed)
+                    if not (typed & declared_here) and not (type_arg and other == SCALAR_BLOCK):
+                        continue
                 covered = other_gated is None or other == SCALAR_BLOCK or callee in CHECKER_ANSWERED
                 rows.append(
                     {
