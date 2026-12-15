@@ -2832,6 +2832,12 @@ fn castable(from: Ty, to: Ty) -> bool {
         (Ty::Int(_) | Ty::IntVar(_), Ty::RawPtr { .. }) => true,
         (Ty::RawPtr { .. }, Ty::Int(_)) => true,
         (Ty::RawPtr { .. }, Ty::RawPtr { .. }) => true,
+        // A function's address is a value rustc converts like any other pointer's:
+        // an item or a pointer casts to a thin raw pointer and to every integer,
+        // because the address is one word either way. The call through the result
+        // is the one that has to reach the function the address names.
+        (Ty::FnItem(_) | Ty::FnPtr(_), Ty::RawPtr { .. }) => true,
+        (Ty::FnItem(_) | Ty::FnPtr(_), Ty::Int(_)) => true,
         // A reference is an address, but rustc still asks for the pointer to be
         // named first: `&v as usize` is E0606 and `&v as *const T` is not.
         (Ty::PrimRef { .. }, Ty::RawPtr { .. }) => true,
@@ -8903,6 +8909,12 @@ self.is_place(base)
                 // A pointer to an array is thin and its pointee is the array:
                 // the pointee-carried pointer a reference to the array is.
                 Some(array @ Ty::Array { .. }) => Some(Ty::Ptr(self.store.intern_pointee(array))),
+                // A pointer to `()`: one word whose pointee has no byte to read.
+                // It is the type a function's address is stored in (memchr's
+                // `type Fn = *mut ();`), and every operation this build has on a
+                // raw pointer — a cast, a transmute, a load or store of the word
+                // — is the operation a pointer to a number's is.
+                Some(Ty::Unit) => Some(Ty::RawPtr { elem: busty_store::ElemTy::Unit, mutable: *mutable }),
                 Some(other) => match ElemTy::of(self.store, other) {
                     // A `String` behind a raw pointer is the shape this build has
                     // no rule for; the refusal below names it.
@@ -12548,8 +12560,20 @@ self.is_place(base)
             }
             if let Some(def) = self.try_value_path(callee, callee_span) {
                 let Some(sig) = self.res.sig(def).cloned() else {
-                    refusal(self.diags, callee_span, &format!("calling `{}`, which is not a function", callee.join("::")));
-                    return Err(());
+                    // A value that is not a function, called: a `static` holding a
+                    // function's address is the one that works — `static S: fn(u8)
+                    // -> u8 = f; S(1)` calls through the address the static stores,
+                    // exactly as a local does — and anything else is rustc's E0618
+                    // at the value's own type ("expected function, found `u8`"),
+                    // which is what the value call answers.
+                    if !type_args_ok(self, callee_span) {
+                        return Err(());
+                    }
+                    let callee_expr = ExprTree {
+                        span: callee_span,
+                        kind: ExprKind::Path(Box::new(PathExpr { segments: callee.to_vec(), span: callee_span })),
+                    };
+                    return self.check_value_call(&callee_expr, args, span);
                 };
                 if let Some(rw) = self.check_iter_once(def, args, span)? {
                     return Ok(rw);
@@ -12718,8 +12742,20 @@ self.is_place(base)
         // compiled with no block anywhere — in a closure or not.
         self.require_unsafe_callee(def, span)?;
         let Some(sig) = self.sig_of(def) else {
-            refusal(self.diags, callee_span, &format!("calling `{callee}`, which is not a function"));
-            return Err(());
+            // A value that is not a function, called. A `static` holding a
+            // function's address is the one that works — `static S: fn(u8) -> u8 =
+            // f; S(1)` calls through the address the static stores, exactly as a
+            // local does — and anything else is rustc's E0618 at the value's own
+            // type ("expected function, found `u8`"), which is what the value call
+            // answers.
+            if !type_args_ok(self, callee_span) {
+                return Err(());
+            }
+            let callee_expr = ExprTree {
+                span: callee_span,
+                kind: ExprKind::Path(Box::new(PathExpr { segments: vec![callee.to_owned()], span: callee_span })),
+            };
+            return self.check_value_call(&callee_expr, args, span);
         };
         let (sig, checked, inst) = self.bind_generics(&sig, def, type_args, args, span, hint)?;
         // `where F: Feed<Item = i64>` asks what the argument's associated type is.
@@ -32719,6 +32755,22 @@ self.function_item_of(segments)
                             Code::CAST_REF_TO_INT,
                             format!("casting `{}` as `{}` is invalid", self.shown(from), self.shown(to)),
                         ),
+                        // A function's address is a pointer, so its refusals are
+                        // the pointer's own: a `bool` target is E0054's words and a
+                        // `char` target E0604's, and a float or a fat pointer is
+                        // E0606's.
+                        (Ty::FnItem(_) | Ty::FnPtr(_), Ty::Bool) => (
+                            Code::CAST_TO_BOOL,
+                            format!("cannot cast `{}` as `{}`", self.shown(from), self.shown(to)),
+                        ),
+                        (Ty::FnItem(_) | Ty::FnPtr(_), Ty::Char) => (
+                            Code::CAST_TO_CHAR,
+                            format!("only `u8` can be cast as `char`, not `{}`", self.shown(from)),
+                        ),
+                        (Ty::FnItem(_) | Ty::FnPtr(_), Ty::Float(_) | Ty::Slice { .. } | Ty::Str) => (
+                            Code::CAST_REF_TO_INT,
+                            format!("casting `{}` as `{}` is invalid", self.shown(from), self.shown(to)),
+                        ),
                         (Ty::PrimRef { .. }, Ty::Int(_)) => (
                             Code::CAST_REF_TO_INT,
                             format!(
@@ -32735,6 +32787,22 @@ self.function_item_of(segments)
                     };
                     self.diags.error(code, span, message);
                     return Err(());
+                }
+                // A function's address is one word, so a target of two words is
+                // rustc's E0606: `f as *const CStr` is refused there, and this
+                // build's `*const CStr` is the two-word pointer a `CStr` costs.
+                if matches!(from, Ty::FnItem(_) | Ty::FnPtr(_)) {
+                    if let Ty::RawPtr { elem, .. } = to {
+                        let pointee = elem.ty(self.store);
+                        if matches!(pointee, Ty::Adt(def) if busty_resolve::is_box_of_unsized(self.store, self.res, def)) {
+                            self.diags.error(
+                                Code::CAST_REF_TO_INT,
+                                span,
+                                format!("casting `{}` as `{}` is invalid", self.shown(from), self.shown(to)),
+                            );
+                            return Err(());
+                        }
+                    }
                 }
                 (to, TExprKind::Cast { value: Box::new(value), to })
             }

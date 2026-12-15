@@ -1376,6 +1376,15 @@ fn const_data_ir(
             let label = blob_label(arrays, written, busty_mir::Literal::data(bytes.clone()));
             Ok(("ptr".to_owned(), format!("@{label}")))
         }
+        // A function's address, where the type is the pointer it is: one `ptr` to
+        // the function's own symbol, which the linker resolves. An integer target
+        // is refused rather than written, because a number in read-only data is an
+        // address that is wrong the moment the program is linked.
+        (Ty::FnPtr(_), ConstData::FnAddr(def)) => Ok(("ptr".to_owned(), format!("@{}", item.symbol_at(*def)))),
+        (Ty::Int(_), ConstData::FnAddr(_)) => Err(
+            "a `static` of an integer whose initialiser is a function's address (rustc places the address; this build places an address only in a `fn` pointer)"
+                .to_owned(),
+        ),
         (other, _) => Err(format!("a `static` of `{}` whose initialiser this backend cannot place", other.name())),
     }
 }
@@ -10886,6 +10895,14 @@ fn cast_value(
         }
         (Ty::Int(_), Ty::RawPtr { .. }) => {
             irwrite::cast(ir, &temp, "inttoptr", &from_llvm, text, "ptr")
+        }
+        // A function item's operand is already the address it names (`@symbol`)
+        // and a function pointer's value is one, so the cast is the same two
+        // instructions a data pointer's is: nothing at all to a raw pointer, and
+        // `ptrtoint` to an integer.
+        (Ty::FnItem(_) | Ty::FnPtr(_), Ty::RawPtr { .. }) => return Ok(text.to_owned()),
+        (Ty::FnItem(_) | Ty::FnPtr(_), Ty::Int(_)) => {
+            irwrite::cast(ir, &temp, "ptrtoint", "ptr", text, &to_llvm)
         }
         (Ty::RawPtr { .. } | Ty::PrimRef { .. }, Ty::Int(_)) => {
             irwrite::cast(ir, &temp, "ptrtoint", "ptr", text, &to_llvm)
