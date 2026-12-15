@@ -197,6 +197,11 @@ impl Code {
     /// A cast from a reference to a number, which rustc asks to be written
     /// through a raw pointer first (`&v as *const T as usize`).
     pub const CAST_REF_TO_INT: Code = Code("E0606");
+    /// An address cast to a `bool`: rustc's E0054, "cannot cast as".
+    pub const CAST_TO_BOOL: Code = Code("E0054");
+    /// An address cast to a `char`: rustc's E0604, which names the one type a
+    /// `char` may come from.
+    pub const CAST_TO_CHAR: Code = Code("E0604");
     /// `break`/`continue` with no enclosing loop.
     pub const BREAK_OUTSIDE_LOOP: Code = Code("E0268");
     /// An `if` with no `else` where the `then` arm's type is not `()`.
@@ -209,6 +214,9 @@ impl Code {
     pub const CANNOT_DEREF: Code = Code("E0614");
     /// A name that resolves to nothing.
     pub const NAME_NOT_FOUND: Code = Code("E0425");
+    /// A `break 'a` / `continue 'a` whose label no enclosing loop carries:
+    /// rustc's own code, and its own words.
+    pub const UNDECLARED_LABEL: Code = Code("E0426");
     /// A constant the compiler had to evaluate and could not: rustc's `E0080`,
     /// which is what an immediate outside its range is.
     pub const CONST_EVAL_FAILED: Code = Code("E0080");
@@ -516,6 +524,12 @@ impl Code {
     /// function of that name exists: rustc's "expected function, found `struct x`".
     pub const NOT_A_FUNCTION: Code = Code("E0423");
     /// A check this compiler has not built yet: the pipeline stops here.
+    ///
+    /// No program that parses may see it. Every site that raises it is an
+    /// assumption this compiler holds about its own tables, so a program that
+    /// reaches one means this compiler broke an invariant it never enforced — the
+    /// same class as an `expect` on user input. A construct this build has not
+    /// implemented is [`Code::UNSUPPORTED`], which names it.
     pub const NOT_BUILT: Code = Code("BUSTY001");
     /// A construct this compiler does not implement: refused by name, never
     /// accepted and never silently dropped.

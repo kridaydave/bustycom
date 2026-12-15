@@ -368,6 +368,15 @@ simulation also asserts that both cases survive the merge and that the page and
 `src/bin` still agree, and the CI job runs it in both layouts — a simulation that
 passed in both would be proving nothing.
 
+The `--legacy` run is the **control**, and it is judged by that claim rather than by
+the tree it writes: green means each of the four still conflicts in both orders and a
+branch still carries `floor.json`, red means one of them stopped and the simulation
+above it has nothing left to prove. It prints every line prefixed `control:`. Before
+this, the CI step ran it through `|| true` and then `grep -q 'conflicted in'`, which
+passed on any conflict at all and — in the same log, three lines under the real
+verdict, in the same words a red gate uses — read as a failed `--simulate` on master's
+tree to two threads that went looking for one.
+
 ## What this does not cover
 
 **The phase stamps.** `compiler/slice/phase-stamps*.json` are `VmHWM` readings, and a

@@ -656,6 +656,12 @@ fn fields_of(res: &Resolution, def: DefId) -> Option<Vec<String>> {
 
 /// The position of `field` in the aggregate the base expression built: the field
 /// list a struct literal recorded for the binding, or the literal's own.
+///
+/// A base that is no binding of this evaluation asks its declared shape instead:
+/// `unsafe { *POW10_MAJOR.as_ptr().add(k) }.hi` reads one element of a table of
+/// structs, and the array's element type names the fields in the order the
+/// aggregate was built with. That shape is the pointer read itself, so the value
+/// in hand is the element and only its field list is missing.
 fn field_at(
     store: &mut Store,
     res: &mut Resolution,
@@ -672,8 +678,7 @@ fn field_at(
             }
         }
     }
-    let _ = (store, res, ctx);
-    None
+    struct_fields(store, res, ctx, base)?.iter().position(|declared| declared == name)
 }
 
 /// `*ARR.as_ptr().add(k)`: the array and the index, when the expression is exactly
@@ -1199,7 +1204,21 @@ fn path_value(
         )));
     };
     let Some(item) = res.value_item(def).cloned() else {
-        return Err(LenMiss::Refused(format!("`{}` is not a constant", segments.join("::"))));
+        // A function's address is a value: `static S: fn() -> u8 = f;` places the
+        // address the linker resolves, so the fold answers the symbol rather than
+        // a number. A generic function has no one address until an instantiation
+        // names it, which is a refusal by name rather than a symbol that would
+        // resolve to nothing.
+        return match res.sig(def) {
+            Some(_) if store.defs.get(def as usize).is_some_and(|row| row.sig & busty_store::def_sig::GENERICS != 0) => {
+                Err(LenMiss::Refused(format!(
+                    "the generic function `{}`, whose address no instantiation names",
+                    segments.join("::")
+                )))
+            }
+            Some(_) => Ok(ConstData::FnAddr(def)),
+            None => Err(LenMiss::Refused(format!("`{}` is not a constant", segments.join("::")))),
+        };
     };
     if item.is_static {
         return Err(LenMiss::Refused(format!(

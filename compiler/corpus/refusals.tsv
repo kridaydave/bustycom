@@ -19,7 +19,6 @@ arithmetic_on_bool.rs	E0369	cannot add `i32` to `bool`
 unary_on_bool.rs	E0600	cannot apply unary operator `-` to type `bool`
 missing_main.rs	E0601	`main` function not found in crate
 duplicate_name.rs	E0428	the name `shared` is defined multiple times
-labelled_break.rs	BUSTY002	a labelled loop
 assign_parameter.rs	E0384	cannot assign to immutable argument `x`
 negate_unsigned.rs	E0600	cannot apply unary operator `-` to type `u8`
 constant_overflow.rs	BUSTY003	this arithmetic operation will overflow
@@ -227,10 +226,10 @@ int128_spec.rs	BUSTY002	a placeholder's flags on a 128-bit integer
 float_f32_out_of_range.rs	BUSTY003	literal out of range for `f32`
 static_reference_to_number.rs	BUSTY002	only a byte literal's bytes can be placed in read-only data
 path_file_name_temporary.rs	BUSTY002	a temporary path
+static_lock_refused.rs	BUSTY002	constant expression required
+sync_condvar_refused.rs	BUSTY002	an import of `std::sync::Condvar` is not implemented in this build
 higher_ranked_one_lifetime.rs	BUSTY002	higher-ranked bound whose type is implemented for one lifetime only
 float_method_sqrt.rs	BUSTY002	a float method this build does not implement (`sqrt`)
-sync_rwlock_read_refused.rs	BUSTY002	a call to `RwLock::read`
-sync_rwlock_write_refused.rs	BUSTY002	a call to `RwLock::write`
 system_time_now_refused.rs	BUSTY002	a call to `SystemTime::now`
 trim_view_of_local.rs	BUSTY002	a returned borrow of a place this function owns
 trim_view_of_temporary.rs	BUSTY002	a returned borrow of a place this function owns
@@ -246,4 +245,7 @@ static_overflow_4.rs	BUSTY003	this arithmetic operation will overflow `u8`
 static_overflow_5.rs	BUSTY003	this arithmetic operation will overflow `i8`
 static_overflow_6.rs	BUSTY003	this arithmetic operation will overflow `u8`: a shift by 9
 static_overflow_7.rs	BUSTY003	this arithmetic operation will overflow `u8`: a shift by 9
+labelled_break_undeclared.rs	E0426	use of undeclared label
+labelled_break_from_expansion.rs	E0426	use of undeclared label
 compound_assignment_to_a_call.rs	BUSTY002	reading that place twice would evaluate it twice
+is_x86_feature_detected.rs	BUSTY002	which CPU features it has

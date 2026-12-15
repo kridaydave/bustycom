@@ -129,6 +129,10 @@ class BudgetCheck(unittest.TestCase):
              "./scripts/check_1m_baseline.py --mutate --json",
              "python3 scripts/test_check_1m_baseline.py -v",
              "python3 scripts/test_floor_math.py -v",
+             # A promotion flips a `refuse` row's `code` and `phrase` with its kind,
+             # and a `pass` case may carry neither: the derive writer's promotion is
+             # a case file the parser reads back, and that is what this gate checks.
+             "python3 scripts/test_conformance_promote.py -v",
              "python3 scripts/stub_body_audit.py --check",
              "python3 scripts/test_stub_body_audit.py -v",
              "python3 scripts/test_head_to_head.py -v",

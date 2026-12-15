@@ -882,6 +882,77 @@ order: Ordering,
 ) -> i32 {
 loop {}
 }
+/// `AtomicPtr<T>`: one raw pointer, which is what rustc's is — width 8,
+/// alignment 8 on this target, so `size_of::<AtomicPtr<u8>>()` is 8 here and
+/// in rustc. `new`, `load`, `store`, `swap`, `compare_exchange` and
+/// `compare_exchange_weak` are built; `get_mut` and `into_inner` are not,
+/// which is the gap every other row in this module has and reads as `no
+/// method named get_mut`. The operations are the eight-byte family's on a
+/// pointer: `load atomic ptr`, a locked exchange for `store` and `swap`, and
+/// `cmpxchg` over `ptr`, so the value the pointer names is never read as a
+/// number here and a program cannot observe a half-written pointer.
+pub struct AtomicPtr<T> {
+v: *mut T,
+}
+impl<T> AtomicPtr<T> {
+pub const fn new(value: *mut T) -> AtomicPtr<T> {
+AtomicPtr { v: value }
+}
+pub fn load(&self, order: Ordering) -> *mut T {
+__busty_atomic_load_ptr(self, order)
+}
+pub fn store(&self, value: *mut T, order: Ordering) {
+__busty_atomic_store_ptr(self, value, order)
+}
+pub fn swap(&self, value: *mut T, order: Ordering) -> *mut T {
+__busty_atomic_swap_ptr(self, value, order)
+}
+pub fn compare_exchange(
+&self,
+current: *mut T,
+new: *mut T,
+success: Ordering,
+failure: Ordering,
+) -> Result<*mut T, *mut T> {
+let observed = __busty_atomic_compare_exchange_ptr(self, current, new, success);
+if observed as usize == current as usize {
+Result::Ok(observed)
+} else {
+Result::Err(observed)
+}
+}
+pub fn compare_exchange_weak(
+&self,
+current: *mut T,
+new: *mut T,
+success: Ordering,
+failure: Ordering,
+) -> Result<*mut T, *mut T> {
+let observed = __busty_atomic_compare_exchange_ptr(self, current, new, success);
+if observed as usize == current as usize {
+Result::Ok(observed)
+} else {
+Result::Err(observed)
+}
+}
+}
+fn __busty_atomic_load_ptr<T>(a: &AtomicPtr<T>, order: Ordering) -> *mut T {
+loop {}
+}
+fn __busty_atomic_store_ptr<T>(a: &AtomicPtr<T>, value: *mut T, order: Ordering) {
+loop {}
+}
+fn __busty_atomic_swap_ptr<T>(a: &AtomicPtr<T>, value: *mut T, order: Ordering) -> *mut T {
+loop {}
+}
+fn __busty_atomic_compare_exchange_ptr<T>(
+a: &AtomicPtr<T>,
+current: *mut T,
+new: *mut T,
+order: Ordering,
+) -> *mut T {
+loop {}
+}
 }
 pub use crate::std::option::Option;
 pub use crate::std::result::Result;
@@ -949,42 +1020,101 @@ pub fn weak_count(&self) -> usize {
 __busty_weak_weak_count(self)
 }
 }
+/// A lock's word says whether it is taken. A `Mutex`'s is `0` free and `1` held;
+/// a `RwLock`'s is rustc's one word for both sides, the top bit a writer's and the
+/// bits below it a count of readers. The word is the handle's own second field and
+/// the value is in the block its first field points at, so a guard borrows the word
+/// its lock holds rather than a copy — a copy would be a lock each guard alone could
+/// see, and two guards of one handle would both win it.
+pub enum TryLockError {
+Poisoned(PoisonError),
+WouldBlock,
+}
 pub struct Mutex<T> {
 p: __ptr<T>,
+w: atomic::AtomicUsize,
 }
 impl<T> Mutex<T> {
 pub fn new(value: T) -> Self {
 __busty_mutex_new(value)
 }
+// A spin, because this build has nothing to park a thread on and no second thread
+// to park: the acquire is a compare-and-exchange taken until it wins. The loser in a
+// single-threaded program is a second guard of the same lock, which is where rustc
+// blocks too.
 pub fn lock(&self) -> Result<MutexGuard<T>, PoisonError> {
-__busty_mutex_lock(self)
+while self.w.compare_exchange(0, 1, atomic::Ordering::Acquire, atomic::Ordering::Relaxed).is_err() {
+}
+Result::Ok(MutexGuard { p: self.p, w: &self.w })
+}
+pub fn try_lock(&self) -> Result<MutexGuard<T>, TryLockError> {
+if self.w.compare_exchange(0, 1, atomic::Ordering::Acquire, atomic::Ordering::Relaxed).is_err() {
+Result::Err(TryLockError::WouldBlock)
+} else {
+Result::Ok(MutexGuard { p: self.p, w: &self.w })
 }
 }
+}
+/// A guard's end of scope puts the word back, and that is the backend's release for
+/// a guard kind rather than a `Drop` impl written here: a generic `Drop` impl is
+/// refused by this build, while a kind's release is one arm per kind in
+/// `busty-codegen`.
 pub struct MutexGuard<T> {
 p: __ptr<T>,
+w: &atomic::AtomicUsize,
 }
 pub struct RwLock<T> {
-value: T,
+p: __ptr<T>,
+w: atomic::AtomicUsize,
 }
+/// `usize::MAX`: a word at or above it is a writer's, and no reader may take one.
+const RW_WRITER: usize = 9223372036854775808;
 impl<T> RwLock<T> {
 pub fn new(value: T) -> Self {
-RwLock { value }
+__busty_rwlock_new(value)
 }
 pub fn read(&self) -> Result<RwLockReadGuard<T>, PoisonError> {
-__busty_rwlock_not_built()
+loop {
+let held = self.w.load(atomic::Ordering::Acquire);
+if held < RW_WRITER {
+if self.w.compare_exchange(held, held + 1, atomic::Ordering::Acquire, atomic::Ordering::Relaxed).is_ok() {
+break;
+}
+}
+}
+Result::Ok(RwLockReadGuard { p: self.p, w: &self.w })
+}
+pub fn try_read(&self) -> Result<RwLockReadGuard<T>, TryLockError> {
+let held = self.w.load(atomic::Ordering::Acquire);
+if held < RW_WRITER {
+if self.w.compare_exchange(held, held + 1, atomic::Ordering::Acquire, atomic::Ordering::Relaxed).is_ok() {
+return Result::Ok(RwLockReadGuard { p: self.p, w: &self.w });
+}
+}
+Result::Err(TryLockError::WouldBlock)
 }
 pub fn write(&self) -> Result<RwLockWriteGuard<T>, PoisonError> {
-__busty_rwlock_not_built()
+while self.w.compare_exchange(0, RW_WRITER, atomic::Ordering::Acquire, atomic::Ordering::Relaxed).is_err() {
+}
+Result::Ok(RwLockWriteGuard { p: self.p, w: &self.w })
+}
+pub fn try_write(&self) -> Result<RwLockWriteGuard<T>, TryLockError> {
+if self.w.compare_exchange(0, RW_WRITER, atomic::Ordering::Acquire, atomic::Ordering::Relaxed).is_err() {
+Result::Err(TryLockError::WouldBlock)
+} else {
+Result::Ok(RwLockWriteGuard { p: self.p, w: &self.w })
 }
 }
+}
+/// A reader gives one count back and a writer clears the word; both at the end of
+/// the guard's binding, through the release register.
 pub struct RwLockReadGuard<T> {
 p: __ptr<T>,
+w: &atomic::AtomicUsize,
 }
 pub struct RwLockWriteGuard<T> {
 p: __ptr<T>,
-}
-fn __busty_rwlock_not_built<T>() -> T {
-loop {}
+w: &atomic::AtomicUsize,
 }
 pub struct OnceLock<T> {
 p: __ptr<T>,
@@ -1119,7 +1249,7 @@ loop {}
 fn __busty_mutex_new<T>(value: T) -> Mutex<T> {
 loop {}
 }
-fn __busty_mutex_lock<T>(this: &Mutex<T>) -> Result<MutexGuard<T>, PoisonError> {
+fn __busty_rwlock_new<T>(value: T) -> RwLock<T> {
 loop {}
 }
 // `()` is a value this build cannot write as an expression, and
@@ -5635,6 +5765,19 @@ pub fn names_range_syntax<'a>(texts: impl Iterator<Item = &'a str>) -> bool {
     texts.into_iter().any(|text| text.contains(".."))
 }
 
+/// Whether the crate names `Box`: the one shape a bound on a boxed type can be
+/// about. The box is a builtin type of this compiler rather than a floor
+/// declaration, so its impl rows are spliced by this scan rather than by a
+/// module a crate imports — and `hello`, which names no box, pays for none of
+/// them.
+pub fn names_boxed<'a>(texts: impl Iterator<Item = &'a str>) -> bool {
+    let mut words: std::collections::HashSet<&'a str> = std::collections::HashSet::new();
+    for text in texts {
+        collect_words(text, &mut words);
+    }
+    words.contains("Box")
+}
+
 pub fn names_rc<'a>(texts: impl Iterator<Item = &'a str>) -> bool {
     let mut words: std::collections::HashSet<&'a str> = std::collections::HashSet::new();
     for text in texts {
@@ -8094,25 +8237,11 @@ pub fn classify(
             not_built.push((def, "ManuallyDrop", "into_inner", "handing the payload out by value, a move out of a generic struct this build does not lower"));
         }
     }
-    // `RwLock`'s two sides. The type is here so that an import of the name resolves
-    // — `serde_core`'s facade names it beside `Mutex` and never locks — and the two
-    // calls that would take the lock are refused with the method's own name. What is
-    // missing is not the atomic: this build emits `seq_cst` loads, stores and
-    // `atomicrmw` for the eight-byte widths. What is missing is anything to contend
-    // with (`std::thread` is a floor module with no items, and a foreign item is not
-    // an item this front end names) and anything to wait on (no futex), so a guard
-    // from either call would be a borrow taken while taking nothing.
-    let rwlock = spliced("sync").ok().flatten().map(|sync| item(Some(sync), "RwLock", true)).unwrap_or(0);
-    if rwlock != 0 {
-        for (name, why) in [
-            ("read", "a reader's guard, and nothing in this build can contend for one: `std::thread` has no items here and nothing waits on a futex"),
-            ("write", "a writer's guard, and nothing in this build can contend for one: `std::thread` has no items here and nothing waits on a futex"),
-        ] {
-            if let Some(def) = res.method(rwlock, name).map(|method| method.def) {
-                not_built.push((def, "RwLock", name, why));
-            }
-        }
-    }
+    // `RwLock` needs no not-built row either, for the reason `RefCell` needs none
+    // above: its two sides are one word and the loop that takes them is written in
+    // the prelude, and the guards are ordinary structs whose release is the word
+    // given back in the guard's glue. What a program that contends meets is the spin
+    // rustc's blocking call stands in for, not a refusal.
     // `Duration`'s arithmetic. Their bodies name an intrinsic with no emission, but
     // what a program meets is this table: the call is refused with the method's own
     // name, because a `checked_add` that answered with an invented saturation point

@@ -8,10 +8,11 @@
 // `map` into a `Vec`, `filter` and `count`, `map` and `sum`, `enumerate` into a
 // `Vec` of pairs, and `rev` then `take`.
 //
-// The predicate is written `|x| x % 3 != 0` and not `|x| *x > 4`: rustc hands a
-// filter predicate a `&i64` and this build the `i64` itself, and an operator is the
-// shape both take. A chain over a **borrowed owning element** is the sibling wall,
-// pinned by `iter_chain_borrowed_element.rs`.
+// Every chain here spells `copied`, which is what takes the value out of `iter()`'s
+// `&T` item: the item of a chain is rustc's item (`expr/iter_item_reference.rs`), so
+// the closures below see an `i64` because the `copied` step handed them one. A chain
+// over a **borrowed owning element** is the sibling wall, pinned by
+// `iter_chain_borrowed_element.rs`.
 fn main() {
     let nums: Vec<i64> = vec![5, 12, 3, 8, 21, 4];
     let kept: Vec<i64> = nums.iter().copied().filter(|x| x % 3 != 0).map(|x| x + 1).collect();
