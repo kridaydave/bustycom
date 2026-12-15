@@ -206,3 +206,57 @@ fn main() {
         "and the refusal names what it is:\n{stderr}"
     );
 }
+
+/// An array length **inside** the `const fn` reads `Self`, which is the impl's type
+/// and not a module: `zmij`'s table is `[u8; if Self::ENABLE { f64::EXP_MASK as usize
+/// + 1 } else { 0 }]` in the constructor, so the fold has to carry the type the body
+/// is written in. Without it the length answered "`Self::ENABLE` is an associated
+/// constant, and this build folds one only where the whole length is that path",
+/// which is a sentence about the *declaration* pass meeting a *body*.
+#[test]
+fn an_array_length_inside_the_const_fn_names_the_impls_own_constant() {
+    let out = same_as_rustc(
+        r#"
+struct Table {
+    data: [u8; if Self::ENABLE { 4 } else { 0 }],
+}
+
+impl Table {
+    const ENABLE: bool = true;
+    const N: usize = if Self::ENABLE { 4 } else { 0 };
+
+    const fn new() -> Table {
+        Table { data: [7u8; if Self::ENABLE { 4 } else { 0 }] }
+    }
+
+    const fn filled() -> Table {
+        Table { data: [9u8; Self::N] }
+    }
+}
+
+struct Wide {
+    data: [u16; Self::N * 2],
+}
+
+impl Wide {
+    const N: usize = 3;
+
+    const fn new() -> Wide {
+        Wide { data: [5u16; Self::N * 2] }
+    }
+}
+
+static TABLE: Table = Table::new();
+static FILLED: Table = Table::filled();
+static WIDE: Wide = Wide::new();
+
+fn main() {
+    println!("{} {}", TABLE.data.len(), TABLE.data[0]);
+    println!("{} {}", FILLED.data.len(), FILLED.data[3]);
+    println!("{} {}", WIDE.data.len(), WIDE.data[5]);
+}
+"#,
+        "self-length",
+    );
+    assert_eq!(out, "4 7\n4 9\n6 5\n");
+}

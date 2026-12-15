@@ -2689,6 +2689,7 @@ impl Resolution {
             Ty::String
             | Ty::Vec { .. }
             | Ty::Box(_)
+            | Ty::BoxUnsized(_)
             | Ty::BoxSlice { .. }
             | Ty::BoxStr
             | Ty::Dyn { owned: true, .. } => false,
@@ -3369,16 +3370,19 @@ impl Resolution {
             // `Config` once it is checked at that instantiation. A `Box`'s pointee is
             // substituted for the same reason: `Box<T::Buffer>` under an
             // instantiation holds the binding's type, not the projection.
-            Ty::Ptr(pointee) | Ty::Box(pointee) => match store.pointees.get(pointee as usize).copied() {
-                Some(target) => {
-                    let mapped = self.subst_shape(store, target, args);
-                    match ty {
-                        Ty::Ptr(_) => Ty::Ptr(store.intern_pointee(mapped)),
-                        _ => Ty::Box(store.intern_pointee(mapped)),
+            Ty::Ptr(pointee) | Ty::Box(pointee) | Ty::BoxUnsized(pointee) => {
+                match store.pointees.get(pointee as usize).copied() {
+                    Some(target) => {
+                        let mapped = self.subst_shape(store, target, args);
+                        match ty {
+                            Ty::Ptr(_) => Ty::Ptr(store.intern_pointee(mapped)),
+                            Ty::Box(_) => Ty::Box(store.intern_pointee(mapped)),
+                            _ => Ty::BoxUnsized(store.intern_pointee(mapped)),
+                        }
                     }
+                    None => ty,
                 }
-                None => ty,
-            },
+            }
             // A container whose payload is an `ElemTy`: `Vec<T>`, `[T; N]`, `&[T]`
             // and `*const T` all carried the callee's own `T` into the shape, so an
             // argument met the parameter itself and was refused — `fn vec_len<T>(v:
@@ -7307,6 +7311,7 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
                     fields,
                     tuple: variant.tuple,
                     named: variant.named,
+                    value: variants.len() as i128,
                 });
             }
             let kind = match structure.kind {
@@ -8019,6 +8024,7 @@ fn opaque_def(store: &mut Store, opaques: &mut Opaques, size: u64, align: u64) -
             kind: AdtKind::Struct,
             variants: vec![VariantDef {
                 name: String::new(),
+                value: 0,
                 // A zero-sized layout is a struct with **no field at all**, not a
                 // field of `[u8; 0]` or `()`: either one gives the placeholder a
                 // byte in this build's layout, and a struct holding it then comes
@@ -10863,6 +10869,61 @@ pub fn register(
         }
     }
 
+    // 7b-bis. Enum discriminants: the tag each variant's values carry.
+    //
+    //     A discriminant may name a module-level constant (`V = FLAG as i8`), and
+    //     this pass is the first with those values read, so the tag chain is
+    //     settled here rather than at registration: explicit values as folded,
+    //     every later variant as the previous value plus one. `E0081` — two
+    //     variants with one tag — is reported where the second is written.
+    for (def, item, module) in &pending {
+        let PendingItem::Enum(e) = item else { continue };
+        if !e.variants.iter().any(|variant| variant.discriminant.is_some()) {
+            continue;
+        }
+        let mut next = 0i128;
+        let mut values: Vec<i128> = Vec::with_capacity(e.variants.len());
+        let mut failed = false;
+        for variant in &e.variants {
+            let mut value = next;
+            if let Some(expr) = &variant.discriminant {
+                let mut seen = Vec::new();
+                match const_expr(*module, store, &res, expr, Ty::Unit, &mut seen) {
+                    Some(ConstVal::Int(written)) => value = written,
+                    _ => {
+                        refusal(
+                            diags,
+                            variant.name_span,
+                            &format!(
+                                "the discriminant of `{}` (this build folds an integer constant there, and this one names something it cannot read yet)",
+                                variant.name
+                            ),
+                        );
+                        failed = true;
+                    }
+                }
+            }
+            if let Some(earlier) = values.iter().position(|seen| *seen == value) {
+                diags.error(
+                    Code::DUPLICATE_DISCRIMINANT,
+                    variant.name_span,
+                    format!("discriminant value `{value}` already exists (it is `{}`'s)", e.variants[earlier].name),
+                );
+                failed = true;
+            }
+            values.push(value);
+            next = value + 1;
+        }
+        if failed {
+            continue;
+        }
+        if let Some(row) = res.adts.get_mut(*def) {
+            for (variant, value) in row.variants.iter_mut().zip(values) {
+                variant.value = value;
+            }
+        }
+    }
+
     // 7c. The fields that waited for a module-level `const`: `tail: [u8; TAIL_BYTES]`
     //     is the shape `semver` writes, and the constant it names is a value this
     //     pass folds. Now that every constant exists, each resolves or reports the
@@ -11538,7 +11599,7 @@ fn copyable_field(store: &Store, res: &Resolution, def: DefId, ty: Ty, args: &[T
         Ty::Slice { .. } | Ty::RawPtr { .. } | Ty::FnPtr(_) | Ty::FnItem(_) => FieldCopy::Copy,
         // An owning block is never `Copy`, and `Box<str>` owns one exactly as
         // `Box<[T]>` does.
-        Ty::Box(_) | Ty::BoxSlice { .. } | Ty::BoxStr => FieldCopy::NotCopy,
+        Ty::Box(_) | Ty::BoxUnsized(_) | Ty::BoxSlice { .. } | Ty::BoxStr => FieldCopy::NotCopy,
         // A parameter is `Copy` where the instantiation gave it a type, and
         // otherwise only where the impl's own bound says so: `impl<T: Copy> Copy
         // for W<T>` is rustc's accepted program, and `impl<T> Copy for W<T>` is its
@@ -11579,7 +11640,7 @@ fn copyable_field(store: &Store, res: &Resolution, def: DefId, ty: Ty, args: &[T
         // another name, and a borrow of one is a borrow.
         Ty::Dyn { owned: true, .. } => FieldCopy::NotCopy,
         Ty::Dyn { .. } => FieldCopy::Copy,
-        Ty::String | Ty::Vec { .. } | Ty::Box(_) | Ty::BoxSlice { .. } | Ty::Closure(_) | Ty::Ptr(_) => FieldCopy::NotCopy,
+        Ty::String | Ty::Vec { .. } | Ty::Box(_) | Ty::BoxUnsized(_) | Ty::BoxSlice { .. } | Ty::Closure(_) | Ty::Ptr(_) => FieldCopy::NotCopy,
         // A tuple is `Copy` when each of its members is, which is rustc's builtin
         // impl for every tuple whose elements are `Copy`.
         Ty::Tuple(index) => match store.tuple_of(index) {
@@ -13559,6 +13620,30 @@ pub fn array_len_value(
     }
 }
 
+/// The same fold with the enclosing item's own type in hand.
+///
+/// A length written inside a body is read by [`len_path_value`] like any other, and
+/// its head is a *path*: `[0u8; if Self::ENABLE { … } else { 0 }]` in a `const fn`
+/// of an `impl` names `Self`, which no module holds. The declaration pass knows the
+/// type as `res.building`; a body being folded out of its own item does not, so the
+/// caller carries it — the same binding [`array_len_segments_of`] makes for a
+/// length that is a bare path.
+pub fn array_len_value_of(
+    store: &mut Store,
+    res: &mut Resolution,
+    module: ModuleId,
+    expr: &busty_syntax::ExprTree,
+    self_ty: Option<Ty>,
+) -> LenFold {
+    let saved = res.len_self_ty;
+    if self_ty.is_some() {
+        res.len_self_ty = self_ty;
+    }
+    let out = array_len_value(store, res, module, expr);
+    res.len_self_ty = saved;
+    out
+}
+
 /// How deep the length folder is inside an associated constant's initialiser.
 /// A cycle is a refusal at the bound, not a stack.
 thread_local! {
@@ -14507,14 +14592,13 @@ fn ty_of(
             let Some(pointee) = ty_of(store, res, module, &args[0], scope, what, span, diags) else {
                 return None;
             };
-            // A `Box` of a type with no size is a two-word pointer in rustc — data
-            // beside a length — and this build's `Box<T>` is one word. Refused by
-            // name rather than laid out at 8 where rustc says 16; the message says
-            // which half is missing.
+            // A `Box` of a type with no size is rustc's box of an unsized type:
+            // the block's address beside the pointee's length, which is its own
+            // variant rather than a `Ty::Box` — every path that loads, stores or
+            // releases one takes two words where the thin box takes one.
             if let Ty::Adt(def) = pointee {
                 if is_box_of_unsized(store, res, def) {
-                    refusal(diags, span, BOX_OF_UNSIZED);
-                    return None;
+                    return Some(store.intern_box_unsized(Ty::Adt(def)));
                 }
             }
             // A `Box` of a slice is its own type rather than a `Box` of the two-word
@@ -15375,6 +15459,7 @@ fn resolve_adt(
                     fields,
                     tuple: s.style == FieldsStyle::Tuple,
                     named: s.style == FieldsStyle::Named,
+                    value: 0,
                 }],
                 align: repr_align(&s.attrs),
             })
@@ -15402,6 +15487,7 @@ fn resolve_adt(
                     fields,
                     tuple: false,
                     named: true,
+                    value: 0,
                 }],
                 // `#[repr(C)]` and `#[repr(transparent)]` say nothing a union
                 // does not already mean — every field starts at offset 0 — and
@@ -15412,15 +15498,15 @@ fn resolve_adt(
             })
         }
         PendingItem::Enum(e) => {
-            let mut variants = Vec::with_capacity(e.variants.len());
+            let mut variants: Vec<VariantDef> = Vec::with_capacity(e.variants.len());
             let mut duplicate = false;
             for variant in &e.variants {
-                if variant.discriminant {
-                    // An explicit discriminant changes the tag, and a `match` on
-                    // the tag would then be wrong if the value were dropped.
-                    refusal(diags, variant.name_span, "an explicit enum discriminant (`Variant = value`)");
-                    return None;
-                }
+                // The tag value is settled by `resolve_discriminants` once the
+                // module's constants have their values — a discriminant may name
+                // one, and this pass runs before they are read. Until then the
+                // variant's position stands in, which is what an enum that writes
+                // no discriminant gets anyway.
+                let value = variants.len() as i128;
                 if variants.iter().any(|seen: &VariantDef| seen.name == variant.name) {
                     diags.error(
                         Code::DUPLICATE_DEFINITION,
@@ -15457,6 +15543,7 @@ fn resolve_adt(
                     fields,
                     tuple: variant.style == FieldsStyle::Tuple,
                     named: variant.style == FieldsStyle::Named,
+                    value,
                 });
             }
             if duplicate {
@@ -15599,7 +15686,7 @@ pub fn is_box_of_unsized(store: &Store, res: &Resolution, def: DefId) -> bool {
 /// different def and a `Box` of it is the one word it really is. Both shipped roots
 /// are searched because `core::ffi::CStr` and `std::ffi::CStr` are one type reached
 /// by two paths.
-fn shipped_cstr(store: &Store, res: &Resolution) -> Option<DefId> {
+pub fn shipped_cstr(store: &Store, res: &Resolution) -> Option<DefId> {
     ["core", "std"].iter().find_map(|root| {
         let (_, root) = res.floor_roots.iter().find(|(name, _)| name == root)?;
         let ffi = res.child_module(store, *root, "ffi")?;
@@ -15635,7 +15722,7 @@ fn layout_from_adt(adt: &AdtDef) -> AdtLayout {
         // that binds it to `()` count the same width, and a later variant's payload
         // lands on the member the declaration gives it.
         let width = fields.len() as u32;
-        layout.variants.push(VariantLayout { first, fields });
+        layout.variants.push(VariantLayout { first, fields, tag: variant.value });
         first += width;
     }
     layout
@@ -16045,7 +16132,7 @@ fn transparent_layout(
     Some(AdtLayout {
         has_tag: false,
         union: false,
-        variants: vec![VariantLayout { first: 0, fields: fields.iter().map(|field| field.ty).collect() }],
+        variants: vec![VariantLayout { first: 0, fields: fields.iter().map(|field| field.ty).collect(), tag: 0 }],
         // `fields` keeps every declared field for the projection's sake; the
         // alignment is still the one non-trivial field's, because a 1-ZST is
         // alignment 1 and would only drag it down.
@@ -19388,6 +19475,17 @@ fn const_expr(
                 (BinOp::Mul, ConstVal::Int(a), ConstVal::Int(b)) => Some(ConstVal::Int(a.checked_mul(b)?)),
                 (BinOp::Div, ConstVal::Int(a), ConstVal::Int(b)) => Some(ConstVal::Int(a.checked_div(b)?)),
                 (BinOp::Rem, ConstVal::Int(a), ConstVal::Int(b)) => Some(ConstVal::Int(a.checked_rem(b)?)),
+                // The bit forms a discriminant is commonly written with: flag
+                // enums spell `1 << 3`, masks `A | B`.
+                (BinOp::Shl, ConstVal::Int(a), ConstVal::Int(b)) => {
+                    Some(ConstVal::Int(a.checked_shl(u32::try_from(b).ok()?)?))
+                }
+                (BinOp::Shr, ConstVal::Int(a), ConstVal::Int(b)) => {
+                    Some(ConstVal::Int(a.checked_shr(u32::try_from(b).ok()?)?))
+                }
+                (BinOp::BitAnd, ConstVal::Int(a), ConstVal::Int(b)) => Some(ConstVal::Int(a & b)),
+                (BinOp::BitOr, ConstVal::Int(a), ConstVal::Int(b)) => Some(ConstVal::Int(a | b)),
+                (BinOp::BitXor, ConstVal::Int(a), ConstVal::Int(b)) => Some(ConstVal::Int(a ^ b)),
                 (BinOp::Add, ConstVal::Float(a), ConstVal::Float(b)) => Some(ConstVal::Float(a + b)),
                 (BinOp::Sub, ConstVal::Float(a), ConstVal::Float(b)) => Some(ConstVal::Float(a - b)),
                 (BinOp::Mul, ConstVal::Float(a), ConstVal::Float(b)) => Some(ConstVal::Float(a * b)),
@@ -19402,6 +19500,17 @@ fn const_expr(
                 (BinOp::Or, ConstVal::Bool(a), ConstVal::Bool(b)) => Some(ConstVal::Bool(a || b)),
                 _ => None,
             }
+        }
+        // A constant of this module by its bare name: `enum E { V = FLAG as i8 }`
+        // is how a status code is declared next to the flag it stands for.
+        ExprKind::Path(path) if path.segments.len() == 1 => {
+            let def = res.lookup_value(store, module, &path.segments[0])?;
+            let item = res.value_item(def)?;
+            if item.is_static {
+                return None;
+            }
+            let at = item.module;
+            const_expr(at, store, res, &item.value, self_ty, seen)
         }
         ExprKind::Path(path) if path.segments.len() == 2 => {
             let (head, name) = (&path.segments[0], &path.segments[1]);

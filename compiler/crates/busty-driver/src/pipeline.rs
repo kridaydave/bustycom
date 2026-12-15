@@ -3163,6 +3163,67 @@ pub use crate::core::hash::SipHasher13 as DefaultHasher;
 "#;
 
 /// The floor after the hashers: the `Hash` trait and the impls a derive reaches.
+/// `char`'s own width and digit answers: `len_utf8`, `len_utf16` and `to_digit`.
+///
+/// The predicates rustc gives `char` are range tests and are lowered by the
+/// checker (`typeck`'s `char_in_ranges`); these three need arithmetic, so they
+/// are floor functions the checker calls by name, exactly as `is_lowercase_char`
+/// is. All three are rustc's own definition rather than an approximation: the
+/// UTF-8 length is the lead byte's class, the UTF-16 length is one word below
+/// U+10000 and two above it, and `to_digit` is rustc's radix table with its
+/// `None` for a scalar no radix admits.
+///
+/// Spliced only for a crate that writes one of the three names.
+const CORE_CHAR_PREDICATES: &str = r#"    pub mod char_pred {
+        /// `char::len_utf8`: 1 to 4 bytes, from the scalar's own width.
+        pub fn len_utf8(c: char) -> usize {
+            let n = c as u32;
+            if n < 0x80 {
+                1
+            } else if n < 0x800 {
+                2
+            } else if n < 0x10000 {
+                3
+            } else {
+                4
+            }
+        }
+
+        /// `char::len_utf16`: one 16-bit word below U+10000, a surrogate pair
+        /// above it.
+        pub fn len_utf16(c: char) -> usize {
+            let n = c as u32;
+            if n < 0x10000 {
+                1
+            } else {
+                2
+            }
+        }
+
+        /// `char::to_digit`: the value of a digit scalar in `radix`, and `None`
+        /// for anything else — including a radix outside 2..=36, which rustc
+        /// panics on and this build answers `None` for rather than aborting a
+        /// program the caller cannot have meant.
+        pub fn to_digit(c: char, radix: u32) -> Option<u32> {
+            let n = c as u32;
+            let value = if n >= 0x30 && n <= 0x39 {
+                n - 0x30
+            } else if n >= 0x61 && n <= 0x7a {
+                n - 0x61 + 10
+            } else if n >= 0x41 && n <= 0x5a {
+                n - 0x41 + 10
+            } else {
+                return None;
+            };
+            if value < radix {
+                Some(value)
+            } else {
+                None
+            }
+        }
+    }
+"#;
+
 const CORE_PRELUDE_AFTER_HASHES: &str = r#"pub trait Hash {
 fn hash<H: Hasher>(&self, state: &mut H);
 }
@@ -3991,6 +4052,9 @@ pub(crate) struct Floor {
     /// `alloc::vec::IntoIter`, the owned walk of a vector: only a crate that writes
     /// the type parses it.
     pub vec_into_iter: bool,
+    /// `char`'s width and digit answers (`core::char_pred`): only a crate that
+    /// writes `len_utf8`, `len_utf16` or `to_digit` parses them.
+    pub char_predicates: bool,
     /// `core::slice::Iter`, the borrowed walk of a slice: named in a signature by
     /// `proc-macro2`'s `RcVec::iter` and syn's `Punctuated`, and parsed by no crate
     /// that does not write it.
@@ -4035,6 +4099,7 @@ impl Floor {
             exact_size: true,
             slice_iter: true,
             vec_into_iter: true,
+            char_predicates: true,
             alloc: crate::prelude::AllocModules { sync: true, collections: true, ffi: true },
             proc_macro_build: false,
         }
@@ -4072,6 +4137,7 @@ fn floor_parts(wants: Floor) -> Vec<(&'static str, &'static str, bool)> {
         ("exact_size", CORE_EXACT_SIZE_ITER, wants.exact_size),
         ("slice_iter", CORE_SLICE_ITER, wants.slice_iter),
         ("hashers", CORE_HASHERS, wants.hash),
+        ("char_predicates", CORE_CHAR_PREDICATES, wants.char_predicates),
         ("scalars", CORE_SCALAR_ROWS, wants.scalar_rows),
         ("atomic", CORE_ATOMIC, wants.atomic),
         ("alloc_reexports", CORE_ALLOC_REEXPORTS, with_alloc),
@@ -4137,6 +4203,7 @@ fn splice_floor(wants: Floor) -> String {
             + if wants.casemap { stripped(CORE_CASEMAP) } else { 0 }
             + if wants.hash { stripped(CORE_HASHERS) } else { 0 }
             + if wants.slice_iter { stripped(CORE_SLICE_ITER) } else { 0 }
+            + if wants.char_predicates { stripped(CORE_CHAR_PREDICATES) } else { 0 }
             + stripped(CORE_PRELUDE_AFTER_SYNC)
             + if wants.arch { stripped(CORE_ARCH) } else { 0 }
             + if wants.alloc_crate {
@@ -4216,6 +4283,9 @@ fn splice_floor(wants: Floor) -> String {
     crate::prelude::push_without_comment_lines(&mut text, CORE_PRELUDE_AFTER_HASHES);
     if wants.slice_iter {
         crate::prelude::push_without_comment_lines(&mut text, CORE_SLICE_ITER);
+    }
+    if wants.char_predicates {
+        crate::prelude::push_without_comment_lines(&mut text, CORE_CHAR_PREDICATES);
     }
     // The scalar rows sit where the one floor text had them, between the trait and
     // `str` impl above and the rest of the floor below, so the splice order is the
@@ -5694,11 +5764,12 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
                     // `core::str` and the surface's `std::str` are one decision.
                     text: false,
                     exact_size: crate::prelude::names_exact_size(texts.clone()),
+                    slice_iter: crate::prelude::names_slice_iter(texts.clone()),
+                    char_predicates: crate::prelude::names_char_predicates(texts.clone()),
                     num: crate::prelude::names_num(texts.clone()),
                     hint: crate::prelude::names_hint(texts.clone()),
                     marker: crate::prelude::names_marker(texts.clone()),
                     debug_format: crate::prelude::names_debug_format(texts.clone()),
-                    slice_iter: crate::prelude::names_slice_iter(texts.clone()),
                     vec_into_iter: crate::prelude::names_vec_into_iter(texts.clone()),
                     proc_macro: crate::prelude::names_proc_macro(texts.clone()),
                     alloc: crate::prelude::alloc_modules(texts),
@@ -11697,16 +11768,17 @@ mod tests {
     #[test]
     fn an_unsupported_construct_stops_at_typeck_with_a_coded_refusal() {
         for (body, named) in [
-            // `match`, structs, methods, plain closures, struct patterns and the
-            // bitwise operators are constructs this layer implements now, so the
-            // refused cases move one step up: a closure that captures a capture,
-            // and a nested pattern inside a tuple pattern, whose elements this
-            // build binds but does not destructure further.
+            // `match`, structs, methods, plain closures, struct patterns, the
+            // bitwise operators and a tuple element that is itself a pattern
+            // (`let ((a, b), c) = t`, #995) are constructs this layer implements
+            // now, so the refused cases move one step up: a closure that captures
+            // a capture, and a binding that names part of a pattern (`x @ (a, b)`)
+            // inside a tuple pattern, which is a shape rustc accepts.
             (
                 "fn main() { let n = 1; let outer = |x: i32| { let inner = |y: i32| y + n; x + inner(1) }; }",
                 "a closure that captures",
             ),
-            ("fn main() { let t = ((1, 2), 3); let ((a, b), c) = t; }", "a nested pattern"),
+            ("fn main() { let t = ((1, 2), 3); let (x @ (a, b), c) = t; }", "a binding of part of a pattern"),
         ] {
             let path = write_crate(body);
             let inv = inv_for(&path, "--emit=metadata");

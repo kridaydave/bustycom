@@ -301,6 +301,14 @@ pub enum Rvalue {
     /// `slice.to_vec()`: one block holding a copy of the slice's elements, as the
     /// block, length and capacity a `Vec<T>` is.
     VecFromSlice(Operand),
+    /// `CString::into_boxed_c_str(self)`: the payload's block beside its length
+    /// *plus the terminator*, moved out of the `CString` — the pair a
+    /// [`Ty::BoxUnsized`] local holds. The vector's own words are emptied in the
+    /// same step, so the one block has one owner and no release runs over it.
+    CStrBox(Place),
+    /// `CStr::to_bytes(&self)`: the pair's address beside its length less the
+    /// terminator, as the `{ ptr, i64 }` a `&[u8]` is.
+    CStrBytes(Place),
     /// A trait object: the value's one word — a reference's address, or the
     /// address a box holds — beside the address of `vtable`. The result is the
     /// two words a [`Ty::Dyn`] local holds.
@@ -579,6 +587,7 @@ fn operands_of(rvalue: &Rvalue) -> Vec<&Operand> {
         | Rvalue::VecFromSlice(operand) => {
             vec![operand]
         }
+        Rvalue::CStrBox(_) | Rvalue::CStrBytes(_) => Vec::new(),
         Rvalue::MakeDyn { value, .. } => vec![value],
         Rvalue::Cast { value, .. } => vec![value],
         Rvalue::ElementGet { index, .. } => vec![index],
@@ -934,7 +943,7 @@ impl<'a> Builder<'a> {
 
 fn owns_something(store: &Store, ty: Ty) -> bool {
     match ty {
-        Ty::Box(_) | Ty::BoxSlice { .. } | Ty::Adt(_) | Ty::Array { .. } | Ty::Dyn { owned: true, .. } => true,
+        Ty::Box(_) | Ty::BoxUnsized(_) | Ty::BoxSlice { .. } | Ty::Adt(_) | Ty::Array { .. } | Ty::Dyn { owned: true, .. } => true,
         // An `Option` owns what its payload owns: `Some(rc)` releases the handle
         // when the value goes, `None` releases nothing — the tag's business at
         // the drop site.
@@ -1025,7 +1034,7 @@ fn pattern_moves_owned(store: &Store, locals: &[Ty], pattern: &TPat) -> bool {
         TPat::Bind(local) => owns(local),
         TPat::OptionSome { local, by_ref } => !*by_ref && owns(local),
         TPat::Variant { bindings, .. } => bindings.iter().any(|(_, local, by_ref)| !*by_ref && owns(local)),
-        TPat::Slice { bindings, .. } => bindings.iter().any(|(_, local)| owns(local)),
+        TPat::Slice { bindings, .. } => bindings.iter().any(|(_, _, local)| owns(local)),
         // A binding filled with the payload's address holds a borrow: the option
         // behind the reference keeps the owner, exactly as a written `ref` does.
         TPat::OptionTuple { payload, elements, payload_by_ref } => {
@@ -3410,6 +3419,13 @@ impl Builder<'_> {
                 self.assign(temp, Rvalue::Cast { value, to: *to });
                 Ok(Operand::Copy(temp))
             }
+            // `E::B as u8`: the tag the value carries, read where it lives.
+            TExprKind::Discriminant { value } => {
+                let (place, _owned) = self.receiver_place(value)?;
+                let temp = self.temp(expr.ty);
+                self.assign(temp, Rvalue::Discriminant(place));
+                Ok(Operand::Copy(temp))
+            }
             TExprKind::TempRef { value, mutable } => {
                 // A byte literal is read-only data rather than a value that needs a
                 // slot: its bytes go in the table and the reference is their
@@ -4198,6 +4214,22 @@ impl Builder<'_> {
                 let value = self.lower_expr(inner)?;
                 let temp = self.temp(expr.ty);
                 self.assign(temp, Rvalue::VecFromSlice(value));
+                Ok(Operand::Copy(temp))
+            }
+            // `CString::into_boxed_c_str`: the payload's block beside its length
+            // plus one, taken out of the `CString`'s own words.
+            TExprKind::CStrBox { place } => {
+                let place = self.place(place);
+                let temp = self.temp(expr.ty);
+                self.assign(temp, Rvalue::CStrBox(place));
+                Ok(Operand::Copy(temp))
+            }
+            // `CStr::to_bytes`: the pair's address beside a length one short of
+            // it, as the slice it is read through.
+            TExprKind::CStrBytes { place } => {
+                let place = self.place(place);
+                let temp = self.temp(expr.ty);
+                self.assign(temp, Rvalue::CStrBytes(place));
                 Ok(Operand::Copy(temp))
             }
             // `Box::new(value)`: one allocation holding a copy of the value, and
@@ -6699,12 +6731,14 @@ impl Builder<'_> {
             // A shape with one variant — a struct, or an enum that has only the
             // one — has nothing to tell apart, so there is no test.
             TPat::Variant { tagged: false, .. } => return None,
-            TPat::Variant { variant, .. } => {
-                let tag = self.temp(Ty::Int(IntTy::I32));
-                self.assign(tag, Rvalue::Discriminant(place.clone()));
+            TPat::Variant { tag, .. } => {
+                // The comparison is against the tag value the variant carries —
+                // its declared discriminant — because that is what the value holds.
+                let got = self.temp(Ty::Int(IntTy::I32));
+                self.assign(got, Rvalue::Discriminant(place.clone()));
                 self.assign(
                     yes,
-                    Rvalue::Binary(BinOp::Eq, Operand::Copy(tag), Operand::Int(*variant as i128, Ty::Int(IntTy::I32))),
+                    Rvalue::Binary(BinOp::Eq, Operand::Copy(got), Operand::Int(*tag, Ty::Int(IntTy::I32))),
                 );
             }
             TPat::OptionSome { .. } | TPat::OptionTuple { .. } | TPat::OptionNested { .. } => {
@@ -6835,7 +6869,7 @@ impl Builder<'_> {
             // scrutinised place, and the checker refuses a non-`Copy` pointee by
             // name (`E0507`), so every binding under this arm is a copy.
             TPat::RefDeref { .. } => false,
-            TPat::Slice { bindings, .. } => bindings.iter().any(|(_, local)| takes(local)),
+            TPat::Slice { bindings, .. } => bindings.iter().any(|(_, _, local)| takes(local)),
             TPat::Or(alternatives) => alternatives.iter().any(|alternative| self.pattern_takes_payload(alternative)),
             TPat::Wild | TPat::Bool(_) | TPat::Int { .. } | TPat::IntRange { .. } | TPat::OptionNone => false,
         }
@@ -6938,12 +6972,62 @@ impl Builder<'_> {
                     bind(self, Local(*local), value);
                 }
             }
-            TPat::Slice { bindings, .. } => {
+            TPat::Slice { bindings, rest, .. } => {
                 // The length test has already passed, so each index is in bounds
-                // and the read is the element the pattern named.
-                for (index, local) in bindings {
+                // and the read is the element the pattern named. An element written
+                // after the `..` is counted from the end, so its index is the length
+                // less however many follow it.
+                for (index, from_end, local) in bindings {
                     let place = Place { local: scrutinee_local, projections: through.clone() };
-                    let value = Rvalue::Index { base: place, index: Operand::Int(*index as i128, Ty::Int(IntTy::Usize)) };
+                    let index = match from_end {
+                        None => Operand::Int(*index as i128, Ty::Int(IntTy::Usize)),
+                        Some(k) => {
+                            let len = self.temp(Ty::Int(IntTy::Usize));
+                            self.assign(len, Rvalue::Len(place.clone()));
+                            let at = self.temp(Ty::Int(IntTy::Usize));
+                            self.assign(
+                                at,
+                                Rvalue::Binary(
+                                    BinOp::Sub,
+                                    Operand::Copy(len),
+                                    Operand::Int(*k as i128, Ty::Int(IntTy::Usize)),
+                                ),
+                            );
+                            Operand::Copy(at)
+                        }
+                    };
+                    let value = Rvalue::Index { base: place, index };
+                    bind(self, Local(*local), value);
+                }
+                // `rest @ ..`: the run the `..` stands for is the subslice from its
+                // start to the elements counted from the end — the same `SliceRange`
+                // a written `&v[a..b]` is, whose end is the length when nothing
+                // follows the `..`.
+                if let Some((start, trailing, local)) = rest {
+                    let base = Place { local: scrutinee_local, projections: through.clone() };
+                    let len = self.temp(Ty::Int(IntTy::Usize));
+                    self.assign(len, Rvalue::Len(base.clone()));
+                    let end = match trailing {
+                        0 => Operand::Copy(len),
+                        _ => {
+                            let sub = self.temp(Ty::Int(IntTy::Usize));
+                            self.assign(
+                                sub,
+                                Rvalue::Binary(
+                                    BinOp::Sub,
+                                    Operand::Copy(len),
+                                    Operand::Int(*trailing as i128, Ty::Int(IntTy::Usize)),
+                                ),
+                            );
+                            Operand::Copy(sub)
+                        }
+                    };
+                    let value = Rvalue::SliceRange {
+                        base,
+                        start: Operand::Int(*start as i128, Ty::Int(IntTy::Usize)),
+                        end,
+                        inclusive: false,
+                    };
                     bind(self, Local(*local), value);
                 }
             }
@@ -7115,6 +7199,7 @@ pub fn borrow_check(mir: &mut MirBody, diags: &mut Diags) -> bool {
                         | Rvalue::VecFromSlice(operand)
                         | Rvalue::MakeDyn { value: operand, .. } => read.extend(operand_local(operand)),
                         Rvalue::MakeStr(place) => read.push(place.local),
+                        Rvalue::CStrBox(place) | Rvalue::CStrBytes(place) => read.push(place.local),
                         Rvalue::StrCharStep { base, .. } => read.push(base.local),
                         Rvalue::StringNew => {}
                         Rvalue::StringWithCapacity(cap) => read.extend(operand_local(cap)),

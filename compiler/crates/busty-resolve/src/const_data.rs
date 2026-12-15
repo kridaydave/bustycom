@@ -199,7 +199,10 @@ fn expr(
             Ok(ConstData::Agg(members))
         }
         ExprKind::Repeat { value, len, len_span } => {
-            let len = match crate::array_len_value(store, res, ctx.module, len) {
+            // The length is read with `Self` bound to the type the body is written
+            // in: a table's own `[0u8; if Self::ENABLE { … } else { 0 }]` names the
+            // impl's associated constant, and no module holds that name.
+            let len = match crate::array_len_value_of(store, res, ctx.module, len, ctx.self_def.map(Ty::Adt)) {
                 crate::LenFold::Value(len) => len,
                 crate::LenFold::Waiting => return Err(LenMiss::Waiting),
                 crate::LenFold::Refused(reason) => {
