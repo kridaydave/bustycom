@@ -13817,6 +13817,7 @@ mod tests {
             params: 0,
             blocks: Vec::new(),
             literals: Vec::new(),
+            consts: Vec::new(),
             globals: Vec::new(),
             unwind: Vec::new(),
         };
@@ -13925,6 +13926,7 @@ mod tests {
             params: 0,
             blocks: Vec::new(),
             literals: Vec::new(),
+            consts: Vec::new(),
             globals: Vec::new(),
             unwind: Vec::new(),
         };
@@ -13997,6 +13999,7 @@ mod tests {
             params: 0,
             blocks: Vec::new(),
             literals: vec![busty_mir::Literal::text("hello\n")],
+            consts: Vec::new(),
             globals: Vec::new(),
             unwind: Vec::new(),
         };
