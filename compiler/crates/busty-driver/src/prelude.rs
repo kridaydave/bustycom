@@ -1989,7 +1989,7 @@ pub(crate) const FRAGMENTS: &[(&str, &str)] = &[
     // word `num` rather than by every name it serves.
     ("num", r#"    /// wrappers through whichever of the two paths it writes. The items stay
     pub mod num {
-        pub use crate::core::num::{FpCategory, NonZeroI128, NonZeroI16, NonZeroI32, NonZeroI64, NonZeroI8, NonZeroIsize, NonZeroU128, NonZeroU16, NonZeroU32, NonZeroU64, NonZeroUsize, Saturating, TryFromIntError, Wrapping};
+        pub use crate::core::num::{FpCategory, NonZeroI128, NonZeroI16, NonZeroI32, NonZeroI64, NonZeroI8, NonZeroIsize, NonZeroU128, NonZeroU16, NonZeroU32, NonZeroU64, NonZeroU8, NonZeroUsize, Saturating, TryFromIntError, Wrapping};
     }
 "#),
     // alloc
@@ -8063,6 +8063,41 @@ mod tests {
         assert!(with.contains("pub use crate::core::num::{Saturating, Wrapping};"), "the fragment does not declare what it serves");
         let without = source(&[]);
         assert!(!without.contains("impl core::ops::Add for Wrapping<$int>"), "the operators spliced for a crate that names nothing");
+    }
+
+    /// `std::num` re-exports `core::num`, and the re-export is one `pub use` line:
+    /// a width the line drops resolves at `core::num` and refuses at `std::num`,
+    /// and a crate that writes the second spelling cannot see the difference until
+    /// it is told the item is not built. `serde_core` writes
+    /// `impl Serialize for num::$T` over all twelve (`src/ser/impls.rs`), so one
+    /// missing name is eight refusals. `NonZeroU8` was the width the line left out.
+    /// Both sides are read from the text that ships — the widths the transcription
+    /// generates and the names the re-export line binds — so a widened family is
+    /// covered the same day rather than by a second transcription in a test.
+    #[test]
+    fn the_std_num_reexport_binds_every_nonzero_width() {
+        let (_, num) = FRAGMENTS.iter().find(|(name, _)| *name == "num").expect("the `std::num` fragment");
+        let bound: Vec<&str> = num
+            .lines()
+            .map(str::trim_start)
+            .filter(|line| line.starts_with("pub use crate::core::num::{"))
+            .flat_map(re_exported_names)
+            .collect();
+        assert!(bound.contains(&"Wrapping"), "the re-export line was not read at all: {bound:?}");
+
+        let widths: Vec<&str> = crate::pipeline::CORE_NUM
+            .lines()
+            .map(str::trim_start)
+            .skip_while(|line| !line.starts_with("nonzero_integers! {"))
+            .skip(1)
+            .take_while(|line| !line.starts_with('}'))
+            .filter_map(|line| line.strip_suffix(','))
+            .filter_map(|line| line.split('(').next())
+            .collect();
+        assert_eq!(widths.len(), 12, "the family is twelve widths, read {}", widths.len());
+        for width in widths {
+            assert!(bound.contains(&width), "`core::num::{width}` is built and `std::num` does not re-export it");
+        }
     }
 
     /// The two halves of the `std::rc` decision — the `"rc"` fragment and the
