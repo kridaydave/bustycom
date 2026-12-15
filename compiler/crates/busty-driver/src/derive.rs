@@ -1532,9 +1532,14 @@ fn enum_default_impl(enumeration: &EnumTree, generics: &str, self_ty: &str) -> R
             ),
         ));
     }
+    // The path is the *bare* enum name: `self_ty` carries the argument list for
+    // the impl header, and `Maybe<T>::Nothing` in an expression is what let a
+    // generic enum's default answer with `BUSTY001: comparison operators cannot be
+    // chained`. rustc resolves the variant through the enum's own name and infers
+    // the arguments from the impl's return type, which is the same spelling here.
     Ok(format!(
-        "impl{generics} Default for {self_ty} {{\n    fn default() -> {self_ty} {{\n        {self_ty}::{}\n    }}\n}}\n",
-        variant.name
+        "impl{generics} Default for {self_ty} {{\n    fn default() -> {self_ty} {{\n        {}::{}\n    }}\n}}\n",
+        enumeration.name, variant.name
     ))
 }
 
