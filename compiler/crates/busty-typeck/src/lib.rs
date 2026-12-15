@@ -3658,6 +3658,10 @@ struct Checker<'a> {
     /// block last. rustc hoists a block's `use` to the whole block, so they are
     /// resolved when the block opens and consulted before the module's names.
     use_scopes: Vec<BlockUse>,
+    /// The span identity of every open block, innermost last: the block a name an
+    /// expansion declared is scoped to. `check_block` pushes one per block, beside
+    /// `use_scopes`, and a name from another invocation's block is not one of them.
+    block_scopes: Vec<(busty_span::FileId, u32)>,
     /// The loop bindings a pair-destructured `for` declared as the *element* of a
     /// sequence: `for (i, b) in s.as_bytes().iter().enumerate()` binds `b` to what
     /// rustc hands it as a reference, and this build carries the item by value —
@@ -3967,7 +3971,13 @@ pub fn check_body(
             .is_some_and(|method| method.sized_self),
         None => false,
     };
+    // A body an expansion declared inside a block is written in that block, and
+    // the names the block declares — a `struct` beside the `fn`, the constant
+    // beside them both — are the block's. The checker opens the body's own scope,
+    // so the block is the first one in the stack rather than a later one.
+    let declared_in = res.block_of(row.owner);
     let mut checker = Checker::new(store, res, diags, module, row.owner, owner_name, sig.ret, subst.to_vec(), self_ty, prelude.to_vec());
+    checker.block_scopes.extend(declared_in);
     checker.self_unsized = self_unsized;
     // An `unsafe fn`'s body is an unsafe context of its own, as rustc reads
     // it: the operations an `unsafe` block admits need no block inside.
@@ -4324,6 +4334,7 @@ impl<'a> Checker<'a> {
             in_const: false,
             qualified_consts: Vec::new(),
             use_scopes: Vec::new(),
+            block_scopes: Vec::new(),
             item_views: Vec::new(),
             deferred_none: Vec::new(),
             deferred_vec: Vec::new(),
@@ -4338,7 +4349,7 @@ impl<'a> Checker<'a> {
             // Then the names this body declares: rustc gives a block's items the
             // block's scope, so `fn helper` beside the code that calls it answers
             // here and nowhere else in the crate.
-            None => match self.res.nested_name(self.store, self.module, name, Namespace::Value, self.scope_owner) {
+            None => match self.res.nested_name(self.store, self.module, name, Namespace::Value, self.scope_owner, &self.block_scopes) {
                 Some(def) => Some(def),
                 None => self.res.lookup_value(self.store, self.module, name),
             },
@@ -4350,7 +4361,7 @@ impl<'a> Checker<'a> {
     fn lookup_type(&self, name: &str) -> Option<DefId> {
         match self.block_type(name) {
             Some(def) => def,
-            None => match self.res.nested_name(self.store, self.module, name, Namespace::Type, self.scope_owner) {
+            None => match self.res.nested_name(self.store, self.module, name, Namespace::Type, self.scope_owner, &self.block_scopes) {
                 Some(def) => Some(def),
                 None => self.res.lookup_type(self.store, self.module, name),
             },
@@ -7758,6 +7769,7 @@ self.is_place(base)
         let scope = self.next_scope;
         self.next_scope += 1;
         self.scopes.push(scope);
+        self.block_scopes.push((span.file, span.lo));
         // A block's `use` declarations are hoisted to the whole block, exactly as
         // rustc resolves them: their names are in scope above the statements that
         // write them, and out of scope below the block.
@@ -7775,6 +7787,7 @@ self.is_place(base)
                 Err(()) => {
                     self.use_scopes.pop();
                     self.scopes.pop();
+                    self.block_scopes.pop();
                     return Err(());
                 }
             };
@@ -7791,6 +7804,7 @@ self.is_place(base)
                     Err(()) => {
                         self.use_scopes.pop();
                         self.scopes.pop();
+                        self.block_scopes.pop();
                         return Err(());
                     }
                 };
@@ -7802,6 +7816,7 @@ self.is_place(base)
                         Err(()) => {
                             self.use_scopes.pop();
                             self.scopes.pop();
+                            self.block_scopes.pop();
                             return Err(());
                         }
                     },
@@ -7812,6 +7827,7 @@ self.is_place(base)
         };
         self.use_scopes.pop();
         self.scopes.pop();
+        self.block_scopes.pop();
         // A `let x;` this block declared and nothing ever assigned has no type,
         // and rustc reports that where the binding was declared rather than where
         // a later use failed (E0282).
@@ -25947,6 +25963,9 @@ self.is_place(base)
                 .iter()
                 .map(|use_scope| BlockUse { scope: 0, ..use_scope.clone() })
                 .collect(),
+            // And the blocks too: a closure written inside a block that declared
+            // an item names it, exactly as the block's own statements do.
+            block_scopes: self.block_scopes.clone(),
             item_views: Vec::new(),
             closure: Some(ClosureBody {
                 env_local: 0,
