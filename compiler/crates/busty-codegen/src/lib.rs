@@ -1393,8 +1393,16 @@ impl LlvmBackend {
                         | "__busty_once_lock_store"
                         | "__busty_once_lock_init"
                         | "__busty_release"
+                        // `Cow::clone` allocates the owned half's buffer and copies
+                        // it, so the two symbols its body calls are declared for it
+                        // here: this scan reads MIR, and a kernel body's calls sit in
+                        // neither a rvalue nor a statement it can see.
+                        | "__busty_cow_clone"
                 ) {
                     needs_allocator = true;
+                }
+                if name == "__busty_cow_clone" && !needed_libc.contains(&"llvm.memcpy") {
+                    needed_libc.push("llvm.memcpy");
                 }
                 if name == "__busty_panic" {
                     needs_panic_intrinsic = true;
@@ -5559,6 +5567,80 @@ fn intrinsic_call(
         ir.push_str(&format!("  store {ty} {value}, ptr %l{}\n", dest.0));
     };
     match name {
+        // `Cow::clone(&cow)`: the borrowed variant copies its two words, the owned
+        // one copies its bytes. `Clone for Cow` is declared generically — a concrete
+        // `Cow<'a, str>` cannot appear in an impl header, the unsized-in-signature
+        // wall — so the body is a leaf over the enum's tag. A kernel body rather
+        // than a pattern for the same reason: `match self` binds a payload through
+        // a reference, which this build refuses.
+        "__busty_cow_clone" => {
+            let (pointer, _) = argument(0, temps, ir)?;
+            let ret_ty = sig.as_ref().map(|sig| sig.ret).unwrap_or(Ty::Unit);
+            let Ty::Adt(ret_def) = ret_ty else {
+                return Err("`Cow::clone` over a return type that is not a `Cow`".to_owned());
+            };
+            let Some(layout) = item.layout(ret_def).cloned() else {
+                return Err("no layout for the `Cow` `clone` returns".to_owned());
+            };
+            let adt_ty = item.llvm(ret_ty);
+            let borrowed_at = layout.llvm_index(0, 0).ok_or_else(|| "the `Cow` layout has no borrowed half".to_string())?;
+            let owned_at = layout.llvm_index(1, 0).ok_or_else(|| "the `Cow` layout has no owned half".to_string())?;
+            let value = temps.next();
+            ir.push_str(&format!("  %{value} = load {adt_ty}, ptr {pointer}\n"));
+            let tag = temps.next();
+            ir.push_str(&format!("  %{tag} = extractvalue {adt_ty} %{value}, 0\n"));
+            let owned_flag = temps.next();
+            ir.push_str(&format!("  %{owned_flag} = icmp ne i32 %{tag}, 0\n"));
+            let borrowed = temps.next();
+            ir.push_str(&format!("  %{borrowed} = extractvalue {adt_ty} %{value}, {borrowed_at}\n"));
+            let owned = temps.next();
+            ir.push_str(&format!("  %{owned} = extractvalue {adt_ty} %{value}, {owned_at}\n"));
+            let (copy_lbl, owned_lbl, empty_lbl, copy_owned_lbl, done_lbl) =
+                (label(temps), label(temps), label(temps), label(temps), label(temps));
+            ir.push_str(&format!("  br i1 %{owned_flag}, label %{owned_lbl}, label %{copy_lbl}\n"));
+            ir.push_str(&format!("{copy_lbl}:\n"));
+            let kept = temps.next();
+            ir.push_str(&format!("  %{kept} = insertvalue {adt_ty} undef, i32 0, 0\n"));
+            let kept2 = temps.next();
+            ir.push_str(&format!("  %{kept2} = insertvalue {adt_ty} %{kept}, {{ ptr, i64 }} %{borrowed}, {borrowed_at}\n"));
+            ir.push_str(&format!("  store {adt_ty} %{kept2}, ptr %l{}\n", dest.0));
+            ir.push_str(&format!("  br label %{done_lbl}\n"));
+            ir.push_str(&format!("{owned_lbl}:\n"));
+            let data = temps.next();
+            ir.push_str(&format!("  %{data} = extractvalue {{ ptr, i64, i64 }} %{owned}, 0\n"));
+            let len = temps.next();
+            ir.push_str(&format!("  %{len} = extractvalue {{ ptr, i64, i64 }} %{owned}, 1\n"));
+            let empty = temps.next();
+            ir.push_str(&format!("  %{empty} = icmp eq i64 %{len}, 0\n"));
+            ir.push_str(&format!("  br i1 %{empty}, label %{empty_lbl}, label %{copy_owned_lbl}\n"));
+            // An empty owned half is three zero words — the value `String::new`
+            // writes — so it clones without a buffer to copy.
+            ir.push_str(&format!("{empty_lbl}:\n"));
+            let blank = temps.next();
+            ir.push_str(&format!("  %{blank} = insertvalue {adt_ty} undef, i32 1, 0\n"));
+            let blank2 = temps.next();
+            ir.push_str(&format!("  %{blank2} = insertvalue {adt_ty} %{blank}, {{ ptr, i64, i64 }} zeroinitializer, {owned_at}\n"));
+            ir.push_str(&format!("  store {adt_ty} %{blank2}, ptr %l{}\n", dest.0));
+            ir.push_str(&format!("  br label %{done_lbl}\n"));
+            ir.push_str(&format!("{copy_owned_lbl}:\n"));
+            let buffer = temps.next();
+            ir.push_str(&format!("  %{buffer} = call ptr @malloc(i64 noundef %{len})\n"));
+            checked_allocation(&format!("%{buffer}"), temps, ir);
+            ir.push_str(&format!("  call void @llvm.memcpy.p0.p0.i64(ptr %{buffer}, ptr %{data}, i64 %{len}, i1 false)\n"));
+            let one = temps.next();
+            ir.push_str(&format!("  %{one} = insertvalue {{ ptr, i64, i64 }} undef, ptr %{buffer}, 0\n"));
+            let two = temps.next();
+            ir.push_str(&format!("  %{two} = insertvalue {{ ptr, i64, i64 }} %{one}, i64 %{len}, 1\n"));
+            let three = temps.next();
+            ir.push_str(&format!("  %{three} = insertvalue {{ ptr, i64, i64 }} %{two}, i64 %{len}, 2\n"));
+            let whole = temps.next();
+            ir.push_str(&format!("  %{whole} = insertvalue {adt_ty} undef, i32 1, 0\n"));
+            let whole2 = temps.next();
+            ir.push_str(&format!("  %{whole2} = insertvalue {adt_ty} %{whole}, {{ ptr, i64, i64 }} %{three}, {owned_at}\n"));
+            ir.push_str(&format!("  store {adt_ty} %{whole2}, ptr %l{}\n", dest.0));
+            ir.push_str(&format!("  br label %{done_lbl}\n"));
+            ir.push_str(&format!("{done_lbl}:\n"));
+        }
         // The widths below eight bytes (`AtomicU8`/`I8`, `U16`/`I16`, `U32`/`I32`):
         // the same five operations the eight-byte family lowers, at the width's own
         // LLVM type and alignment. The alignment is not decoration — an `i32` atomic
