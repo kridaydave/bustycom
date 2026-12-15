@@ -10364,45 +10364,28 @@ self.is_place(base)
             if !self.qualifier_names(qualifier, ty) {
                 return Ok(None);
             }
+            // A type with no method of that name is an **associated function**
+            // through its path — `Rc::downgrade(&rc)`, `env::var_os` — and the value
+            // lookup below is what answers those. Only a name the type really has as
+            // a method earns the method's own diagnostics.
+            let has_method = match self.representative(ty) {
+                Ty::Adt(def) => self.res.method(def, name).is_some(),
+                _ => false,
+            };
+            if !has_method {
+                return Ok(None);
+            }
             return match self.check_method_call(target, name, callee_span, type_args, &args[1..], span, hint) {
                 Ok(call) => Ok(Some(call)),
                 Err(()) => Err(()),
             };
         }
-        let mark = self.diags.checkpoint();
-        let call = match self.check_method_call(target, name, callee_span, type_args, &args[1..], span, hint) {
-            Ok(call) => call,
-            Err(()) => {
-                self.diags.rewind(mark);
-                return Ok(None);
-            }
-        };
-        // The qualifier has to name the type whose method this is: `S::g(&mut t)`
-        // on a `T` with its own `g` is not `S`'s method, and answering it would be a
-        // call rustc refuses.
-        let TExprKind::MethodCall { callee: method, .. } = &call.kind else {
-            self.diags.rewind(mark);
-            return Ok(None);
-        };
-        let named = self.res.self_ty_of_method(*method);
-        let matches = match named {
-            Some(self_ty) => self.qualifier_names(qualifier, self_ty),
-            // A builtin container's method is no `Method` row: `Vec::push` is the
-            // compiler's own method on `Ty::Vec`, so what the qualifier has to name
-            // is the receiver's own type, which a bare local names exactly.
-            None => match &target.kind {
-                ExprKind::Path(path) if path.segments.len() == 1 => self
-                    .lookup_local(&path.segments[0])
-                    .is_some_and(|local| self.qualifier_names(qualifier, self.locals[local as usize].ty)),
-                _ => true,
-            },
-        };
-        if !matches {
-            self.diags.rewind(mark);
-            return Ok(None);
-        }
-        Ok(Some(call))
+        // Anything but a bare local is left to the value lookup below: checking a
+        // receiver twice is not free even when the diagnostics are rewound — a read
+        // that moved a local stays moved — and the prelude's own bodies pay for it.
+        Ok(None)
     }
+
 
     /// Whether a path's qualifier names the type a value has: the last segment is
     /// the type's own name, and for a builtin the name this build spells it by.
