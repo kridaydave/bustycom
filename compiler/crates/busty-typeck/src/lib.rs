@@ -8160,7 +8160,7 @@ self.is_place(base)
                 _ => None,
             };
             if let Some(pointee) = pointee {
-                let copies = self.copies_by_read(pointee);
+                let copies = self.copy_on_read(pointee);
                 if copies {
                     let left = left.pointee(pointee, span);
                     let right = right.pointee(pointee, span);
@@ -14369,7 +14369,7 @@ self.is_place(base)
                 let inner = TExpr { ty: pointee, span, kind: TExprKind::Read { place: place.clone() } };
                 // A pointee that copies by reading it is its own clone, and the read
                 // of it is the bytes the fresh block holds.
-                if self.copies_by_read(pointee) {
+                if self.copy_on_read(pointee) {
                     return Ok(TExpr { ty: base_ty, span, kind: TExprKind::BoxNew(Box::new(inner)) });
                 }
                 // `String`'s clone is a copy of its bytes, built from the view of
