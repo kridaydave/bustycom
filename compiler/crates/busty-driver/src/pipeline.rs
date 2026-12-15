@@ -1823,9 +1823,10 @@ const CORE_STR: &str = r#"
 
         /// `core::str::CharIndices`: the byte index and scalar at each step of
         /// a text, with the unconsumed remainder under `as_str`. A struct of
-        /// the text and the next index, walked by its own `next` — there is
-        /// no `Iterator` trait here for it to implement, so `next` is an
-        /// inherent method and a `for` loop over one is not its shape.
+        /// the text and the next index, and an `Iterator` over the pair below —
+        /// the walk a `for` loop and a bound both reach. The step is the
+        /// scalar's own **byte** length, so the index counts bytes: in `"éa"` the
+        /// `a` sits at 2, not at 1.
         #[derive(Clone, Debug)]
         pub struct CharIndices<'a> {
             text: &'a str,
@@ -1837,14 +1838,12 @@ const CORE_STR: &str = r#"
                 &self.text[self.index..]
             }
 
+            /// The one step, written once: this inherent spelling and the
+            /// `Iterator` impl below are the same walk, so the method every
+            /// existing caller names forwards to the impl rather than repeating
+            /// its body.
             pub fn next(&mut self) -> Option<(usize, char)> {
-                if self.index >= self.text.len() {
-                    return None;
-                }
-                let start = self.index;
-                let (c, len) = decode_at(self.text, start);
-                self.index += len;
-                Some((start, c))
+                super::iter::Iterator::next(self)
             }
 
             pub fn peekable(self) -> PeekableCharIndices<'a> {
@@ -1883,13 +1882,9 @@ const CORE_STR: &str = r#"
                 &self.text[self.index..]
             }
 
+            /// The one step, written once, forwarded to the `Iterator` impl below.
             pub fn next(&mut self) -> Option<char> {
-                if self.index >= self.text.len() {
-                    return None;
-                }
-                let (c, len) = decode_at(self.text, self.index);
-                self.index += len;
-                Some(c)
+                super::iter::Iterator::next(self)
             }
 
             pub fn peekable(self) -> PeekableChars<'a> {
@@ -1929,13 +1924,9 @@ const CORE_STR: &str = r#"
                 &self.text[self.index..]
             }
 
+            /// The one step, written once, forwarded to the `Iterator` impl below.
             pub fn next(&mut self) -> Option<u8> {
-                if self.index >= self.text.len() {
-                    return None;
-                }
-                let byte = self.text.as_bytes()[self.index];
-                self.index += 1;
-                Some(byte)
+                super::iter::Iterator::next(self)
             }
 
             /// How many bytes are left, which is rustc's `ExactSizeIterator::len`
