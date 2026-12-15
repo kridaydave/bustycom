@@ -1656,6 +1656,8 @@ const CORE_STR: &str = r#"
     /// `ParseError` below. A parser in a crate answers it with its own error type,
     /// which is how `semver`'s `Version` implements it.
     pub mod str {
+        use crate::std::result::Result;
+
         pub struct ParseError {
             pub code: i64,
         }
@@ -1819,24 +1821,128 @@ const CORE_STR: &str = r#"
             }
         }
 
+        /// Where the scalar ending at `end` begins: a UTF-8 continuation byte
+        /// (`0b10xxxxxx`) carries no lead, so walking back from `end - 1` stops
+        /// on the byte that heads the scalar. Text here is valid UTF-8 by
+        /// construction, so the walk always stops, and a four-byte scalar costs
+        /// three steps. A backward step needs this because a scalar's length is
+        /// written on its first byte, which is the byte a walk from the front
+        /// reads and a walk from the end does not.
+        fn scalar_start(text: &str, end: usize) -> usize {
+            let bytes = text.as_bytes();
+            let mut at = end - 1;
+            while at > 0 && (bytes[at] & 0xC0) == 0x80 {
+                at -= 1;
+            }
+            at
+        }
+
         /// `core::str::CharIndices`: the byte index and scalar at each step of
         /// a text, with the unconsumed remainder under `as_str`. A struct of
-        /// the text and the next index, walked by its own `next` — there is
-        /// no `Iterator` trait here for it to implement, so `next` is an
-        /// inherent method and a `for` loop over one is not its shape.
+        /// the text and the two ends of what is left, an `Iterator` over the pair
+        /// below — the walk a `for` loop and a bound both reach — and the step is
+        /// the scalar's own **byte** length, so the index counts bytes: in `"éa"`
+        /// the `a` sits at 2, and not at 1. The window
+        /// has two bounds rather than one because a step from either end must
+        /// leave the other alone: `next` moves `index` up, `next_back` moves
+        /// `end` down, and `index >= end` is what "spent" means to both.
         #[derive(Clone, Debug)]
         pub struct CharIndices<'a> {
             text: &'a str,
             index: usize,
+            end: usize,
         }
 
         impl<'a> CharIndices<'a> {
             pub fn as_str(&self) -> &'a str {
-                &self.text[self.index..]
+                &self.text[self.index..self.end]
             }
 
+            /// The one step, written once: this inherent spelling and the
+            /// `Iterator` impl below are the same walk, so the method every
+            /// existing caller names forwards to the impl rather than repeating
+            /// its body.
             pub fn next(&mut self) -> Option<(usize, char)> {
-                if self.index >= self.text.len() {
+                super::iter::Iterator::next(self)
+            }
+
+            /// rustc's `DoubleEndedIterator::next_back`: the scalar whose bytes
+            /// end at `end`, answered with the byte offset a walk from the front
+            /// would have reported for it, so the two directions agree on the
+            /// index and not only on the scalar.
+            pub fn next_back(&mut self) -> Option<(usize, char)> {
+                if self.index >= self.end {
+                    return None;
+                }
+                let start = scalar_start(self.text, self.end);
+                let (c, _len) = decode_at(self.text, start);
+                self.end = start;
+                Some((start, c))
+            }
+
+            pub fn peekable(self) -> PeekableCharIndices<'a> {
+                PeekableCharIndices { inner: self, peeked: None }
+            }
+
+            /// `Iterator::count` and the other consumers below are rustc's
+            /// *provided* methods, reached there through the trait. This build's
+            /// `Iterator` declares no provided method and refuses a trait method
+            /// with a body, so each is written as an inherent method of the type —
+            /// the same shape `Bytes::len` takes, and the same call a program
+            /// writes, since an inherent method shadows the trait's.
+            pub fn count(self) -> usize {
+                let mut n = 0usize;
+                let mut it = self;
+                while it.next().is_some() {
+                    n += 1;
+                }
+                n
+            }
+
+            pub fn last(self) -> Option<(usize, char)> {
+                if self.index >= self.end {
+                    return None;
+                }
+                let start = scalar_start(self.text, self.end);
+                let (c, _len) = decode_at(self.text, start);
+                Some((start, c))
+            }
+
+            pub fn nth(&mut self, n: usize) -> Option<(usize, char)> {
+                let mut left = n;
+                while left > 0 && self.next().is_some() {
+                    left -= 1;
+                }
+                self.next()
+            }
+
+            pub fn nth_back(&mut self, n: usize) -> Option<(usize, char)> {
+                let mut left = n;
+                while left > 0 && self.next_back().is_some() {
+                    left -= 1;
+                }
+                self.next_back()
+            }
+
+            /// rustc's bounds for this type: every scalar takes at least one byte
+            /// and at most four, so the remaining byte count is the most steps
+            /// left and a quarter of it, rounded up, is the fewest.
+            pub fn size_hint(&self) -> (usize, Option<usize>) {
+                let len = self.end - self.index;
+                ((len + 3) / 4, Some(len))
+            }
+        }
+
+        /// `CharIndices` is an `Iterator` whose item is the **byte** index of each
+        /// scalar and the scalar itself — the index a lexer records when it reports
+        /// where a token began, so it counts bytes and not `char`s. The inherent
+        /// `next` above takes the same step; this impl is what a generic consumer
+        /// bounded by `Iterator` asks for, and rustc spells the walk this way.
+        impl<'a> Iterator for CharIndices<'a> {
+            type Item = (usize, char);
+
+            fn next(&mut self) -> Option<(usize, char)> {
+                if self.index >= self.end {
                     return None;
                 }
                 let start = self.index;
@@ -1844,35 +1950,97 @@ const CORE_STR: &str = r#"
                 self.index += len;
                 Some((start, c))
             }
-
-            pub fn peekable(self) -> PeekableCharIndices<'a> {
-                PeekableCharIndices { inner: self, peeked: None }
-            }
         }
 
-        /// `core::str::Chars`: the scalars of a text, one per step.
+        /// `core::str::Chars`: the scalars of a text, one per step, in the same
+        /// window `CharIndices` keeps.
         #[derive(Clone, Debug)]
         pub struct Chars<'a> {
             text: &'a str,
             index: usize,
+            end: usize,
         }
 
         impl<'a> Chars<'a> {
             pub fn as_str(&self) -> &'a str {
-                &self.text[self.index..]
+                &self.text[self.index..self.end]
             }
 
+            /// The one step, written once, forwarded to the `Iterator` impl below.
             pub fn next(&mut self) -> Option<char> {
-                if self.index >= self.text.len() {
+                super::iter::Iterator::next(self)
+            }
+
+            /// rustc's `DoubleEndedIterator::next_back`: the scalar ending at
+            /// `end`, decoded from its own first byte rather than from a count,
+            /// so a two-byte scalar steps the window down by two.
+            pub fn next_back(&mut self) -> Option<char> {
+                if self.index >= self.end {
                     return None;
                 }
-                let (c, len) = decode_at(self.text, self.index);
-                self.index += len;
+                let start = scalar_start(self.text, self.end);
+                let (c, _len) = decode_at(self.text, start);
+                self.end = start;
                 Some(c)
             }
 
             pub fn peekable(self) -> PeekableChars<'a> {
                 PeekableChars { inner: self, peeked: None }
+            }
+
+            pub fn count(self) -> usize {
+                let mut n = 0usize;
+                let mut it = self;
+                while it.next().is_some() {
+                    n += 1;
+                }
+                n
+            }
+
+            pub fn last(self) -> Option<char> {
+                if self.index >= self.end {
+                    return None;
+                }
+                let start = scalar_start(self.text, self.end);
+                let (c, _len) = decode_at(self.text, start);
+                Some(c)
+            }
+
+            pub fn nth(&mut self, n: usize) -> Option<char> {
+                let mut left = n;
+                while left > 0 && self.next().is_some() {
+                    left -= 1;
+                }
+                self.next()
+            }
+
+            pub fn nth_back(&mut self, n: usize) -> Option<char> {
+                let mut left = n;
+                while left > 0 && self.next_back().is_some() {
+                    left -= 1;
+                }
+                self.next_back()
+            }
+
+            pub fn size_hint(&self) -> (usize, Option<usize>) {
+                let len = self.end - self.index;
+                ((len + 3) / 4, Some(len))
+            }
+        }
+
+        /// `Chars` is an `Iterator` over the text's scalars, one per step: the same
+        /// step the inherent `next` takes, written as the impl a bound on
+        /// `Iterator` with `Item` of `char` resolves to.
+        impl<'a> Iterator for Chars<'a> {
+            type Item = char;
+
+            fn next(&mut self) -> Option<char> {
+                if self.index >= self.end {
+                    return None;
+                }
+                let (c, len) = decode_at(self.text, self.index);
+                self.index += len;
+                Some(c)
             }
         }
 
@@ -1885,15 +2053,16 @@ const CORE_STR: &str = r#"
         pub struct Bytes<'a> {
             text: &'a str,
             index: usize,
+            end: usize,
         }
 
         impl<'a> Bytes<'a> {
             pub fn as_str(&self) -> &'a str {
-                &self.text[self.index..]
+                &self.text[self.index..self.end]
             }
 
             pub fn next(&mut self) -> Option<u8> {
-                if self.index >= self.text.len() {
+                if self.index >= self.end {
                     return None;
                 }
                 let byte = self.text.as_bytes()[self.index];
@@ -1909,7 +2078,44 @@ const CORE_STR: &str = r#"
             /// only for a crate that names `ExactSizeIterator` — and `proc-macro2`
             /// asks `s.bytes().len()` without ever writing that name.
             pub fn len(&self) -> usize {
-                self.text.len() - self.index
+                self.end - self.index
+            }
+
+            /// `Iterator::count`, `last`, `nth` and `size_hint`: rustc provides
+            /// these on the trait and this build's `Iterator` declares no provided
+            /// method, so each is an inherent method here, as `len` is.
+            pub fn count(self) -> usize {
+                self.end - self.index
+            }
+
+            pub fn last(self) -> Option<u8> {
+                if self.index >= self.end {
+                    return None;
+                }
+                Some(self.text.as_bytes()[self.end - 1])
+            }
+
+            pub fn nth(&mut self, n: usize) -> Option<u8> {
+                let mut left = n;
+                while left > 0 && self.index < self.end {
+                    self.index += 1;
+                    left -= 1;
+                }
+                self.next()
+            }
+
+            pub fn nth_back(&mut self, n: usize) -> Option<u8> {
+                let mut left = n;
+                while left > 0 && self.index < self.end {
+                    self.end -= 1;
+                    left -= 1;
+                }
+                self.next_back()
+            }
+
+            pub fn size_hint(&self) -> (usize, Option<usize>) {
+                let left = self.end - self.index;
+                (left, Some(left))
             }
         }
 
@@ -1928,6 +2134,21 @@ const CORE_STR: &str = r#"
                 let byte = self.text.as_bytes()[self.index];
                 self.index += 1;
                 Some(byte)
+            }
+        }
+
+        /// `Bytes` also walks from the end: a byte step is one byte whichever end
+        /// it comes from, so the backward step is the only thing this impl adds and
+        /// `.rev()` is the checker building a `Rev<Bytes>` and asking for it (rustc
+        /// spells the same walk through `DoubleEndedIterator`'s provided `nth_back`,
+        /// which is the inherent method above).
+        impl<'a> DoubleEndedIterator for Bytes<'a> {
+            fn next_back(&mut self) -> Option<u8> {
+                if self.index >= self.end {
+                    return None;
+                }
+                self.end -= 1;
+                Some(self.text.as_bytes()[self.end])
             }
         }
 
@@ -1988,13 +2209,13 @@ const CORE_STR: &str = r#"
         // the checker's calls into these constructors, by name.
         impl<'a> CharIndices<'a> {
             pub fn from_text(text: &'a str) -> CharIndices<'a> {
-                CharIndices { text, index: 0 }
+                CharIndices { text, index: 0, end: text.len() }
             }
         }
 
         impl<'a> Chars<'a> {
             pub fn from_text(text: &'a str) -> Chars<'a> {
-                Chars { text, index: 0 }
+                Chars { text, index: 0, end: text.len() }
             }
         }
 
@@ -2003,7 +2224,7 @@ const CORE_STR: &str = r#"
         /// a shape registration accepts).
         impl<'a> Bytes<'a> {
             pub fn from_text(text: &'a str) -> Bytes<'a> {
-                Bytes { text, index: 0 }
+                Bytes { text, index: 0, end: text.len() }
             }
         }
 
@@ -2432,12 +2653,243 @@ const CORE_PRELUDE_AFTER_MARKER: &str = r#"    // `core::iter`: the trait a `for
         /// before writing the trait).
         pub trait Iterator {
             type Item;
+
             fn next(&mut self) -> Option<Self::Item>;
+
+            /// rustc's provided default: a walk that does not override it estimates
+            /// nothing.
+            fn size_hint(&self) -> (usize, Option<usize>) {
+                (0, None)
+            }
+
+            /// rustc's provided `count`: the walk, counted. rustc writes it as
+            /// `self.fold(0, |count, _| count + 1)`, and this body is that loop with
+            /// `fold` written out — a `fold` here would be the same walk through a
+            /// closure bound, and the loop is the whole of both.
+            fn count(mut self) -> usize
+            where
+                Self: Sized,
+            {
+                let mut n: usize = 0;
+                loop {
+                    match self.next() {
+                        Some(_) => n = n + 1,
+                        None => return n,
+                    }
+                }
+            }
+
+            /// rustc's provided `last`: every item, keeping the final one.
+            fn last(mut self) -> Option<Self::Item>
+            where
+                Self: Sized,
+            {
+                let mut last = None;
+                loop {
+                    match self.next() {
+                        Some(x) => last = Some(x),
+                        None => return last,
+                    }
+                }
+            }
+
+            /// rustc's provided `nth`: skip `n` items and answer the one after
+            /// them. `nth(0)` is `next()`.
+            fn nth(&mut self, n: usize) -> Option<Self::Item> {
+                let mut left = n;
+                loop {
+                    if left == 0 {
+                        return self.next();
+                    }
+                    match self.next() {
+                        Some(_) => left = left - 1,
+                        None => return None,
+                    }
+                }
+            }
+
+            /// rustc's provided `fold`: every item, into an accumulator. rustc
+            /// writes it as a `try_fold`, and the loop is what `try_fold` reduces
+            /// to for an iterator whose `next` cannot fail.
+            fn fold<B, F>(mut self, init: B, mut f: F) -> B
+            where
+                Self: Sized,
+                F: FnMut(B, Self::Item) -> B,
+            {
+                let mut acc = init;
+                loop {
+                    match self.next() {
+                        Some(x) => acc = f(acc, x),
+                        None => return acc,
+                    }
+                }
+            }
+
+            /// rustc's provided `reduce`: `fold` over the first item, answering
+            /// `None` for an empty walk.
+            fn reduce<F>(mut self, mut f: F) -> Option<Self::Item>
+            where
+                Self: Sized,
+                F: FnMut(Self::Item, Self::Item) -> Self::Item,
+            {
+                let first = match self.next() {
+                    Some(x) => x,
+                    None => return None,
+                };
+                let mut acc = first;
+                loop {
+                    match self.next() {
+                        Some(x) => acc = f(acc, x),
+                        None => return Some(acc),
+                    }
+                }
+            }
+
+            fn for_each<F>(mut self, mut f: F)
+            where
+                Self: Sized,
+                F: FnMut(Self::Item),
+            {
+                loop {
+                    match self.next() {
+                        Some(x) => f(x),
+                        None => return,
+                    }
+                }
+            }
+
+            fn any<F>(&mut self, mut f: F) -> bool
+            where
+                Self: Sized,
+                F: FnMut(Self::Item) -> bool,
+            {
+                loop {
+                    match self.next() {
+                        Some(x) => {
+                            if f(x) {
+                                return true;
+                            }
+                        }
+                        None => return false,
+                    }
+                }
+            }
+
+            fn all<F>(&mut self, mut f: F) -> bool
+            where
+                Self: Sized,
+                F: FnMut(Self::Item) -> bool,
+            {
+                loop {
+                    match self.next() {
+                        Some(x) => {
+                            if !f(x) {
+                                return false;
+                            }
+                        }
+                        None => return true,
+                    }
+                }
+            }
+
+            fn find<P>(&mut self, mut predicate: P) -> Option<Self::Item>
+            where
+                Self: Sized,
+                P: FnMut(&Self::Item) -> bool,
+            {
+                loop {
+                    match self.next() {
+                        Some(x) => {
+                            if predicate(&x) {
+                                return Some(x);
+                            }
+                        }
+                        None => return None,
+                    }
+                }
+            }
+
+            fn position<P>(&mut self, mut predicate: P) -> Option<usize>
+            where
+                Self: Sized,
+                P: FnMut(Self::Item) -> bool,
+            {
+                let mut n: usize = 0;
+                loop {
+                    match self.next() {
+                        Some(x) => {
+                            if predicate(x) {
+                                return Some(n);
+                            }
+                            n = n + 1;
+                        }
+                        None => return None,
+                    }
+                }
+            }
+
+            /// rustc's provided `max`: the last of the equally greatest items.
+            fn max(mut self) -> Option<Self::Item>
+            where
+                Self: Sized,
+                Self::Item: PartialOrd,
+            {
+                let mut best = None;
+                loop {
+                    match self.next() {
+                        Some(x) => {
+                            best = match best {
+                                Some(b) => {
+                                    if b > x {
+                                        Some(b)
+                                    } else {
+                                        Some(x)
+                                    }
+                                }
+                                None => Some(x),
+                            }
+                        }
+                        None => return best,
+                    }
+                }
+            }
+
+            /// rustc's provided `min`: the first of the equally least items, which
+            /// is why it keeps the earlier one where `max` keeps the later.
+            fn min(mut self) -> Option<Self::Item>
+            where
+                Self: Sized,
+                Self::Item: PartialOrd,
+            {
+                let mut best = None;
+                loop {
+                    match self.next() {
+                        Some(x) => {
+                            best = match best {
+                                Some(b) => {
+                                    if x < b {
+                                        Some(x)
+                                    } else {
+                                        Some(b)
+                                    }
+                                }
+                                None => Some(x),
+                            }
+                        }
+                        None => return best,
+                    }
+                }
+            }
         }
 
+        /// rustc's declaration carries a bound on `IntoIter`, and the bound is
+        /// what makes a *projection* an iterator: `<Vec<T> as
+        /// IntoIterator>::IntoIter: Iterator` has no impl row of this build's to
+        /// be found in — the iterator types a `for` loop walks are the lowering's
+        /// — so the declaration's promise is the only answer there is.
         pub trait IntoIterator {
             type Item;
-            type IntoIter;
+            type IntoIter: Iterator<Item = Self::Item>;
             fn into_iter(self) -> Self::IntoIter;
         }
 
@@ -3216,6 +3668,8 @@ const ALLOC_VEC_INTO_ITER: &str = r#"    pub mod vec {
 
 const CORE_PRELUDE_AFTER_ALLOC_VEC: &str = r#"
     pub mod string {
+        use crate::std::result::Result;
+
         /// `alloc::string::ToString`: declared so the import resolves; the
         /// blanket `Display` impl rustc gives it is not written here, because
         /// a `&self` receiver on a type parameter is refused at resolve in
@@ -3224,9 +3678,65 @@ const CORE_PRELUDE_AFTER_ALLOC_VEC: &str = r#"
         pub trait ToString {
             fn to_string(&self) -> String;
         }
+
     }
 
     pub mod boxed {}
+"#;
+
+/// The `alloc::string` constructors that take a byte buffer, and the failure they
+/// report. Spliced only when the crate reaches the text surface: `FromUtf8Error`
+/// names `std::str::Utf8Error`, and `std::str` is demand-gated (#703), so this
+/// block and `wants.text` are one decision — a crate that calls
+/// `String::from_utf8` writes `from_utf8`, which is in `TEXT_NAMES`.
+const ALLOC_STRING_BYTES: &str = r#"    pub mod string_bytes {
+        use crate::std::result::Result;
+
+        /// `alloc::string::FromUtf8Error`: the buffer that was not text, and
+        /// where its text ran out. rustc moves the buffer out of the failed
+        /// `String` and hands it back here, which is how a caller retries with a
+        /// lossy read.
+        pub struct FromUtf8Error {
+            bytes: Vec<u8>,
+            error: crate::std::str::Utf8Error,
+        }
+
+        impl FromUtf8Error {
+            /// The bytes the conversion was given, back in the caller's hands.
+            pub fn into_bytes(self) -> Vec<u8> {
+                self.bytes
+            }
+
+            /// The same bytes, borrowed.
+            pub fn as_bytes(&self) -> &[u8] {
+                &self.bytes
+            }
+
+            /// Where inside them the text stopped being UTF-8.
+            pub fn utf8_error(&self) -> crate::std::str::Utf8Error {
+                self.error
+            }
+        }
+
+        /// `String::from_utf8`: the buffer's text, checked. rustc moves the
+        /// allocation into the answer and this build copies its bytes into a
+        /// `String` of its own — the same value and the same failure for every
+        /// program that does not read the allocation by address.
+        pub fn from_utf8(bytes: Vec<u8>) -> Result<String, FromUtf8Error> {
+            match crate::std::str::from_utf8(&bytes) {
+                Result::Ok(text) => Result::Ok(String::from(text)),
+                Result::Err(error) => Result::Err(FromUtf8Error { bytes: bytes, error: error }),
+            }
+        }
+
+        /// `String::from_utf8_unchecked`: the caller has vouched that the bytes
+        /// are text. rustc reuses the allocation; this build copies the bytes,
+        /// for the reason `from_utf8` above does.
+        pub unsafe fn from_utf8_unchecked(bytes: Vec<u8>) -> String {
+            let text = crate::std::str::from_utf8_unchecked(&bytes);
+            String::from(text)
+        }
+    }
 "#;
 
 /// The `alloc` crate's `rc` module, spliced only when `std::rc` is.
@@ -3261,7 +3771,7 @@ const ALLOC_CRATE_SYNC: &str = r#"
 
 const ALLOC_CRATE_COLLECTIONS: &str = r#"
     pub mod collections {
-        pub use crate::std::collections::{BTreeMap, BTreeSet, LinkedList, VecDeque};
+        pub use crate::std::collections::{BTreeMap, BTreeSet, BinaryHeap, LinkedList, VecDeque};
 
         /// `alloc::collections::btree_map`: the submodule `BTreeMap`'s entry lives in.
         /// serde_json imports the path itself — `use alloc::collections::{btree_map,
@@ -3424,6 +3934,26 @@ pub(crate) const CORE_MEM: &str = r#"    pub mod mem {
             /// hears `ManuallyDrop::into_inner` and not a move it cannot make.
             pub fn into_inner(slot: ManuallyDrop<T>) -> T {
                 __busty_manually_drop_into_inner_not_built()
+            }
+        }
+
+        // rustc's own two impls: the wrapper reads and writes through to the value
+        // it is keeping alive without taking ownership of it, which is the only way
+        // a program touches the payload short of a move out. The dereference is the
+        // field itself, so nothing here runs the payload's release — the wrapper
+        // still declines the end of scope, and `&*m`/`&mut *m` see exactly the value
+        // a `T` at that address is.
+        impl<T> core::ops::Deref for ManuallyDrop<T> {
+            type Target = T;
+
+            fn deref(&self) -> &T {
+                &self.value
+            }
+        }
+
+        impl<T> core::ops::DerefMut for ManuallyDrop<T> {
+            fn deref_mut(&mut self) -> &mut T {
+                &mut self.value
             }
         }
 
@@ -3871,6 +4401,8 @@ fn splice_floor(wants: Floor) -> String {
             + stripped(CORE_PRELUDE_AFTER_MARKER)
             + if wants.exact_size { stripped(CORE_EXACT_SIZE_ITER) } else { 0 }
             + stripped(CORE_PRELUDE_AFTER_EXACT_SIZE_ITER)
+            + if wants.text { stripped(CORE_STR) } else { 0 }
+            + if wants.text { stripped(ALLOC_STRING_BYTES) } else { 0 }
             + if wants.scalar_rows { stripped(CORE_SCALAR_ROWS) } else { 0 }
             + stripped(CORE_PRELUDE_AFTER_SCALARS)
             + if wants.casemap { stripped(CORE_CASEMAP) } else { 0 }
@@ -3931,6 +4463,7 @@ fn splice_floor(wants: Floor) -> String {
     }
     if wants.text {
         crate::prelude::push_without_comment_lines(&mut text, CORE_STR);
+        crate::prelude::push_without_comment_lines(&mut text, ALLOC_STRING_BYTES);
     }
     if wants.ptr {
         crate::prelude::push_without_comment_lines(&mut text, CORE_PTR);
@@ -4025,12 +4558,22 @@ const ALLOC_CRATE_MEMBERS: &str = r#"
         pub trait ToOwned {
             type Owned;
             fn to_owned(&self) -> Self::Owned;
+            /// rustc's provided body is an assignment into the target through a
+            /// `&mut` of an associated type, a shape this build does not lower as a
+            /// default, so the two impls below answer it and the trait declares the
+            /// name. `shipped/borrow.rs` has listed it in the `ToOwned` row since the
+            /// tables were split, and a row that names a method the trait does not
+            /// carry is a name that resolves and cannot run.
+            fn clone_into(&self, target: &mut Self::Owned);
         }
 
         impl ToOwned for str {
             type Owned = String;
             fn to_owned(&self) -> String {
                 String::from(self)
+            }
+            fn clone_into(&self, target: &mut String) {
+                *target = String::from(self);
             }
         }
 
@@ -4044,6 +4587,9 @@ const ALLOC_CRATE_MEMBERS: &str = r#"
             type Owned = String;
             fn to_owned(&self) -> String {
                 self.clone()
+            }
+            fn clone_into(&self, target: &mut String) {
+                *target = self.clone();
             }
         }
 
@@ -5355,7 +5901,7 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
         .as_deref()
         .filter(|path| path.as_os_str() != "-")
         .and_then(|path| path.parent().map(Path::to_path_buf));
-    if !load_modules(s, inv, &mut parsed.items, root_dir.as_deref(), 0) {
+    if !load_modules(s, inv, &mut parsed.items, root_dir.as_deref(), root_dir.as_deref(), 0) {
         s.stamps.stamp(Phase::Parse, &s.store, &s.preludes());
         return finish(s, inv, input_path.as_deref());
     }
@@ -6325,6 +6871,7 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
             pointees: &s.store.pointees,
             fn_ptrs: &s.store.fn_ptrs,
             vtables: &s.store.vtables,
+            globals: &s.store.globals,
             prefix: &prefix,
             intrinsics: &intrinsics_index,
             builtin: &builtin,
@@ -6362,6 +6909,7 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
                 pointees: &s.store.pointees,
                 fn_ptrs: &s.store.fn_ptrs,
                 vtables: &s.store.vtables,
+                globals: &s.store.globals,
                 prefix: &prefix,
                 intrinsics: &intrinsics_index,
                 builtin: &builtin,
@@ -7866,6 +8414,10 @@ fn ty_to_meta(
             // private field of one is carried by its size and alignment like every
             // other opaque field.
             ElemTy::Dyn { .. } => None,
+            // Nor does the image spell a function pointer — the same gap a
+            // `fn(..)` in a signature has — so a signature holding one as an
+            // element stays out of the public surface.
+            ElemTy::FnPtr(_) => None,
         }
     };
     match ty {
@@ -8410,10 +8962,10 @@ fn refuse_item(item: &ItemTree) -> Option<(Span, String)> {
     let what = item.kind.describe();
     let refused = match &item.origin {
         Some(origin) => format!(
-            "{origin} produced {what}, which this build does not implement; a crate here holds functions, structs, unions, enums, modules, imports and inherent impls"
+            "{origin} produced {what}, which this build does not implement; a crate here holds functions, structs, unions, enums, traits, impl blocks, modules, imports, constants, statics, type aliases, macro definitions and invocations, and `extern crate` items"
         ),
         None => format!(
-            "{what} is not implemented in this build; a crate here holds functions, structs, unions, enums, modules, imports and inherent impls"
+            "{what} is not implemented in this build; a crate here holds functions, structs, unions, enums, traits, impl blocks, modules, imports, constants, statics, type aliases, macro definitions and invocations, and `extern crate` items"
         ),
     };
     Some((item.span, refused))
@@ -9373,7 +9925,22 @@ fn prelude_words() -> &'static std::collections::HashSet<&'static str> {
 
 /// Read every `mod name;` under `items` into the module that declares it, and
 /// recurse into the files this pulls in.
-fn load_modules(s: &mut Session, inv: &Invocation, items: &mut [ItemTree], dir: Option<&Path>, depth: usize) -> bool {
+///
+/// `dir` is where a `mod name;` is looked up by name (`name.rs` / `name/mod.rs`).
+/// `attr_dir` is where a `#[path = "..."]` is resolved, and it is a different
+/// directory: rustc reads a `#[path]` outside an inline block relative to the file
+/// that carries the attribute, not the module directory the by-name search uses —
+/// `a.rs`'s `#[path = "b.rs"] mod inner;` names `b.rs` beside it, while its own
+/// `mod leaf;` names `a/leaf.rs`. Inside an inline block the two coincide, because
+/// the block's module directory is what rustc joins.
+fn load_modules(
+    s: &mut Session,
+    inv: &Invocation,
+    items: &mut [ItemTree],
+    dir: Option<&Path>,
+    attr_dir: Option<&Path>,
+    depth: usize,
+) -> bool {
     let mut ok = true;
     for item in items.iter_mut() {
         let ItemData::Mod(tree) = &mut item.data else { continue };
@@ -9381,16 +9948,16 @@ fn load_modules(s: &mut Session, inv: &Invocation, items: &mut [ItemTree], dir: 
         if tree.attrs.has("path") && tree.items.is_none() {
             // `#[path = "..."]` moves the file this `mod` names: it is read
             // relative to the directory of the file that declares the module
-            // (`dir` here), exactly where rustc looks — proc-macro2's
+            // (`attr_dir` here), exactly where rustc looks — proc-macro2's
             // `#[path = "wrapper.rs"] mod imp;` beside its `lib.rs` is the
             // shape. A path this build cannot read out of the attribute keeps
             // the refusal by name rather than reading the wrong file. Every
             // other attribute is the resolver's to judge, because `#[cfg]`
             // was already decided when the item was parsed.
             let named = tree.attrs.get("path").and_then(|attr| path_attr_value(&attr.args));
-            match (named, dir) {
-                (Some(rel), Some(dir)) => {
-                    if load_module_at(s, tree, item.span, dir.join(rel), depth).is_none() {
+            match (named, attr_dir) {
+                (Some(rel), Some(attr_dir)) => {
+                    if load_module_at(s, tree, item.span, attr_dir.join(rel), depth).is_none() {
                         ok = false;
                         continue;
                     }
@@ -9424,12 +9991,27 @@ fn load_modules(s: &mut Session, inv: &Invocation, items: &mut [ItemTree], dir: 
         // file's stem directory); an inline module adds a directory named after
         // itself below the file that declares it, which is what makes
         // `mod inner { pub mod leaf; }` in `src/main.rs` read `src/inner/leaf.rs`.
-        let child_dir = match &tree.file {
-            Some(file) => module_dir_of(Path::new(file)),
-            None => dir.map(|dir| dir.join(&name)),
+        // A module a `#[path]` named is not a by-name module file at all: rustc
+        // looks for its children in the directory holding that file, not in one
+        // named after its stem (`#[path = "x/impl.rs"] mod x;`'s `mod y;` is
+        // `x/y.rs`), and a `#[path]` inside it is joined onto the same directory.
+        let (child_dir, child_attr_dir) = match &tree.file {
+            Some(file) => {
+                let file = Path::new(file);
+                let parent = file.parent().map(Path::to_path_buf);
+                if tree.attrs.has("path") {
+                    (parent.clone(), parent)
+                } else {
+                    (module_dir_of(file), parent)
+                }
+            }
+            None => {
+                let nested = dir.map(|dir| dir.join(&name));
+                (nested.clone(), nested)
+            }
         };
         let Some(nested) = &mut tree.items else { continue };
-        ok &= load_modules(s, inv, nested, child_dir.as_deref(), depth + 1);
+        ok &= load_modules(s, inv, nested, child_dir.as_deref(), child_attr_dir.as_deref(), depth + 1);
     }
     ok
 }
@@ -10597,7 +11179,7 @@ mod tests {
         // `std::sync::atomic`, so the module path alone would prove nothing.
         let elided = [
             "pub use crate::std::sync::Arc;",
-            "pub use crate::std::collections::{BTreeMap, BTreeSet, LinkedList, VecDeque};",
+            "pub use crate::std::collections::{BTreeMap, BTreeSet, BinaryHeap, LinkedList, VecDeque};",
             "pub use crate::std::ffi::CString;",
         ];
         let floor = core_prelude(alloc_surface());

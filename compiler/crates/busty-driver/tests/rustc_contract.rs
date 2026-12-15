@@ -279,11 +279,12 @@ fn a_fresh_out_dir_is_created_before_the_first_object_is_written() {
 fn a_refusal_in_json_carries_its_location_and_an_object_summary() {
     let dir = scratch("json-location");
     // `let x = 1;` was the refusal this test used to write, and the language core
-    // compiles it; so did `for i in 0..2 { }` until arrays and slices landed, and
-    // `struct S;` until a body's items were hoisted. The statement refused here is
-    // one this build still does not lower, so the test keeps testing the stream
-    // rather than the language.
-    std::fs::write(dir.join("bad.rs"), "fn main() {\n    static mut X: i32 = 0;\n}\n").expect("a source file");
+    // compiles it; `struct S;` and `static mut X: i32 = 0;` went the same way as
+    // bodies' items and mutable statics landed. A `static` initialised by a call
+    // is refused by rustc too (E0015), so the example cannot expire into a
+    // legal program: the test keeps testing the stream rather than the language.
+    std::fs::write(dir.join("bad.rs"), "fn make() -> i32 { 0 }\nfn main() {\n    static X: i32 = make();\n}\n")
+        .expect("a source file");
 
     let output = Command::new(bustc())
         .current_dir(&dir)
@@ -313,7 +314,7 @@ fn a_refusal_in_json_carries_its_location_and_an_object_summary() {
         .find(|line| line.contains("\"level\":\"error\"") && !line.contains("aborting"))
         .unwrap_or_else(|| panic!("no refusal in the stream:\n{text}"));
     assert!(refusal.contains("\"rendered\":\"error[BUSTY002]"), "the rendered text is gone: {refusal}");
-    assert!(refusal.contains("bad.rs:2:5"), "the rendered text has no location: {refusal}");
+    assert!(refusal.contains("bad.rs:3:5"), "the rendered text has no location: {refusal}");
     let summary = lines
         .iter()
         .find(|line| line.contains("\"message\":\"aborting due to 1 previous error(s)\""))
@@ -490,11 +491,10 @@ fn two_functions_of_one_name_are_refused_with_e0428() {
 #[test]
 fn a_span_after_non_ascii_text_is_a_byte_offset() {
     let dir = scratch("utf8-span");
-    // The refused statement has to be one this build refuses: `let x = 1;` and
-    // `for i in 0..2 { }` are both compiled now (nested items are compiled
-    // too). A `static mut` after the multi-byte text exercises the same
-    // conversion.
-    let source = "fn main() { println!(\"café\"); static mut X: i32 = 0; }\n";
+    // A statement this build refuses, after the multi-byte text: a `static`
+    // initialised by a non-`const fn` call, which rustc refuses too (E0015) and
+    // which cannot become legal the way `let x = 1;` and `static mut` did.
+    let source = "fn make() -> i32 { 0 }\nfn main() { println!(\"café\"); static X: i32 = make(); }\n";
     std::fs::write(dir.join("u.rs"), source).expect("a source file");
     let expected = source.rfind("static").expect("the refused statement");
 

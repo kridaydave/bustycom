@@ -57,6 +57,11 @@ an error whose span is the dummy file). 101 distinct specs over this tree and
 `-C extra-filename`, `-L dependency=`), whose values are per-crate paths and
 hashes. Nothing refuses with a usage error.
 
+A probe that exits non-zero without saying the *flag* was the problem — no diagnostic
+at all, or one whose spans name the source it was handed — is `unproven`, and `unproven`
+is never read as acceptance: a compiler that died on a flag never looked at it, and a
+table that called that `accepted` would carry an acceptance nobody measured.
+
 What cargo then expects to find, and gets: `lib<stem>.rlib`,
 `lib<stem>.rmeta` and `<stem>.d` in `--out-dir` (the dep-info its fingerprint
 reads), the JSON diagnostics on stderr, and exit 0. Consumption across the

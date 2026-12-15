@@ -883,6 +883,12 @@ pub struct VariantTree {
     /// An explicit discriminant (`Red = 3`) changes the tag's value and the
     /// ordering; a `match` over it would be wrong if it were dropped.
     pub discriminant: bool,
+    /// `#[default]` was written on this variant. It is a `#[derive(Default)]`
+    /// helper attribute, so it decides nothing about the variant itself and is
+    /// read only by the derive that answers with it — which is why it is carried
+    /// here as a flag rather than in the item's attribute list, where the
+    /// resolver would judge it as an attribute nobody classified.
+    pub default: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -1261,28 +1267,33 @@ impl TySrc {
             TySrc::ConstParam(name) => format!("the const parameter `{name}`"),
             TySrc::ConstExpr(expr) => format!("the constant expression `{}`", expr.spelling()),
             TySrc::App { name, args } => {
-                let args: Vec<String> = args.iter().map(|arg| arg.describe()).collect();
+                let args: Vec<String> = args.iter().map(|arg| arg.spelling()).collect();
                 format!("the type `{name}<{}>`", args.join(", "))
             }
-            TySrc::Ref { mutable: false, of } => format!("the type `&{}`", of.describe()),
+            TySrc::Ref { mutable: false, of } => format!("the type `&{}`", of.spelling()),
             TySrc::Fn { unsafety, params, ret } => {
-                let params: Vec<String> = params.iter().map(|param| param.describe()).collect();
-                format!("the type `{}fn({}) -> {}`", if *unsafety { "unsafe " } else { "" }, params.join(", "), ret.describe())
+                let params: Vec<String> = params.iter().map(|param| param.spelling()).collect();
+                format!("the type `{}fn({}) -> {}`", if *unsafety { "unsafe " } else { "" }, params.join(", "), ret.spelling())
             }
-            TySrc::Ref { mutable: true, of } => format!("the type `&mut {}`", of.describe()),
+            TySrc::Ref { mutable: true, of } => format!("the type `&mut {}`", of.spelling()),
             TySrc::Qualified { self_ty, trait_path, trait_args, name } => {
-                format!("the type `<{} as {}{}>::{name}`", self_ty.describe(), trait_path.join("::"), args_of(trait_args))
+                format!("the type `<{} as {}{}>::{name}`", self_ty.spelling(), trait_path.join("::"), args_of(trait_args))
             }
-            TySrc::Array { elem, len } => format!("the type `[{}; {}]`", elem.describe(), len.describe()),
-            TySrc::Slice { mutable: false, of } => format!("the type `&[{}]`", of.describe()),
-            TySrc::Slice { mutable: true, of } => format!("the type `&mut [{}]`", of.describe()),
-            TySrc::Ptr { mutable: false, of } => format!("the type `*const {}`", of.describe()),
-            TySrc::Ptr { mutable: true, of } => format!("the type `*mut {}`", of.describe()),
+            TySrc::Array { elem, len } => format!("the type `[{}; {}]`", elem.spelling(), len.describe()),
+            TySrc::Slice { mutable: false, of } => format!("the type `&[{}]`", of.spelling()),
+            TySrc::Slice { mutable: true, of } => format!("the type `&mut [{}]`", of.spelling()),
+            TySrc::Ptr { mutable: false, of } => format!("the type `*const {}`", of.spelling()),
+            TySrc::Ptr { mutable: true, of } => format!("the type `*mut {}`", of.spelling()),
             TySrc::Dyn { path, bounds } => format!("the type `{}`", dyn_spelling(path, bounds)),
             TySrc::ImplTrait { .. } => "the type `impl Trait`".to_owned(),
             TySrc::Tuple(elements) => {
-                let listed: Vec<String> = elements.iter().map(|element| element.describe()).collect();
-                format!("the type `({})`", listed.join(", "))
+                let listed: Vec<String> = elements.iter().map(|element| element.spelling()).collect();
+                // rustc writes a one-element tuple with the trailing comma that
+                // makes it one: `(u8,)`, never `(u8)`.
+                match listed.len() {
+                    1 => format!("the type `({},)`", listed[0]),
+                    _ => format!("the type `({})`", listed.join(", ")),
+                }
             }
             TySrc::Unsupported(text) => text.clone(),
         }
@@ -2431,6 +2442,11 @@ pub enum PatTree {
     Struct { path: Vec<String>, path_span: Span, fields: Vec<(String, PatTree)>, rest: bool },
     /// `(a, b)`: a tuple pattern, elements in source order.
     Tuple { elems: Vec<PatTree>, span: Span },
+    /// `&P` / `&mut P`: a reference pattern. The value is a reference and `P`
+    /// matches what it names, so `Some(&byte)` over an `Option<&u8>` binds the
+    /// byte rather than the pointer. `mutable` is the written `mut`, which rustc
+    /// requires to agree with the reference it matches.
+    Reference { pattern: Box<PatTree>, mutable: bool, span: Span },
     /// `A | B`: the value matches when any alternative does. Every alternative
     /// binds the same names, so an arm's body has one set of bindings. `span`
     /// covers the alternatives, which is where a pattern they disagree about is
@@ -4363,6 +4379,10 @@ pub fn rebase_body(body: &mut BodyTree, base: u32) {
                     pat(a, base);
                 }
             }
+            PatTree::Reference { pattern, span, .. } => {
+                shift(span, base);
+                pat(pattern, base);
+            }
             PatTree::Struct { path_span, fields, .. } => {
                 shift(path_span, base);
                 for (_, sub) in fields.iter_mut() {
@@ -5048,6 +5068,7 @@ fn fn_tree_of_sig<S: SpanSource>(
     // is the front end's word for that); a macro's output arrives whole, because
     // its text has no file to re-read. The eager tree is built only in the
     // second case, so the common case costs no `TokenBuffer` for the body at all.
+    let cfg = lines.cfg_set();
     let stripped_body = lines.stripped_body_span(block, file);
     use syn::spanned::Spanned;
     let mut receiver = None;
@@ -5067,7 +5088,7 @@ fn fn_tree_of_sig<S: SpanSource>(
     // nest the same way. The span is the outer `impl`'s: bounds carry no
     // spans of their own here, and the parameter is only ever named by a
     // diagnostic about the bound as a whole.
-    fn rewrite_bound(bound: BoundTree, anonymous: &mut Vec<GenericParamTree>, span: Span) -> BoundTree {
+    fn rewrite_bound(bound: BoundTree, anonymous: &mut Vec<GenericParamTree>, span: Span, cfg: Option<&CfgSet>) -> BoundTree {
         match bound {
             BoundTree::Assoc { name, bindings } => {
                 let bindings = bindings
@@ -5076,7 +5097,7 @@ fn fn_tree_of_sig<S: SpanSource>(
                         TySrc::ImplTrait { bounds: inner } => {
                             let pname = anonymous_param_name(anonymous.len());
                             let inner_bounds: Vec<BoundTree> =
-                                inner.into_iter().map(|b| rewrite_bound(b, anonymous, span)).collect();
+                                inner.into_iter().map(|b| rewrite_bound(b, anonymous, span, cfg)).collect();
                             anonymous.push(GenericParamTree { name: pname.clone(), span, bounds: inner_bounds, is_const: false, const_ty: None, default: None });
                             (n, TySrc::Named(pname))
                         }
@@ -5090,7 +5111,7 @@ fn fn_tree_of_sig<S: SpanSource>(
                     TySrc::ImplTrait { bounds: inner } => {
                         let pname = anonymous_param_name(anonymous.len());
                         let inner_bounds: Vec<BoundTree> =
-                            inner.into_iter().map(|b| rewrite_bound(b, anonymous, span)).collect();
+                            inner.into_iter().map(|b| rewrite_bound(b, anonymous, span, cfg)).collect();
                         anonymous.push(GenericParamTree { name: pname.clone(), span, bounds: inner_bounds, is_const: false, const_ty: None, default: None });
                         TySrc::Named(pname)
                     }
@@ -5119,7 +5140,7 @@ fn fn_tree_of_sig<S: SpanSource>(
                 let mut tree = param_tree(typed, lines, file);
                 if let syn::Type::ImplTrait(written) = typed.ty.as_ref() {
                     let span = lines.span_of(written.span(), file);
-                    let bounds: Vec<BoundTree> = written.bounds.iter().map(bound_tree).map(|b| rewrite_bound(b, &mut anonymous, span)).collect();
+                    let bounds: Vec<BoundTree> = written.bounds.iter().map(|b| bound_tree(b, cfg)).map(|b| rewrite_bound(b, &mut anonymous, span, cfg)).collect();
                     // Named after the nested parameters the bounds rewrite
                     // minted: naming it first gave the outer parameter and
                     // its first nested one the same name, and every later
@@ -5149,7 +5170,7 @@ fn fn_tree_of_sig<S: SpanSource>(
         params,
         ret: match &sig.output {
             syn::ReturnType::Default => TySrc::Unit,
-            syn::ReturnType::Type(_, ty) => ty_src(ty),
+            syn::ReturnType::Type(_, ty) => ty_src(ty, cfg),
         },
         generics,
         where_clause: sig.generics.where_clause.is_some(),
@@ -5178,6 +5199,7 @@ fn anonymous_param_name(index: usize) -> String {
 #[cfg(feature = "syn-frontend")]
 fn param_tree<S: SpanSource>(pat: &syn::PatType, lines: &S, file: FileId) -> ParamTree {
     use syn::spanned::Spanned;
+    let cfg = lines.cfg_set();
     // `fn f(mut x: i32)` binds an assignable parameter; `fn f(x: i32)` binds one
     // rustc refuses to assign (E0384), so the flag is carried.
     let (name, mutable, mutability_span) = match pat.pat.as_ref() {
@@ -5186,7 +5208,7 @@ fn param_tree<S: SpanSource>(pat: &syn::PatType, lines: &S, file: FileId) -> Par
         }
         other => ("pattern".to_owned(), false, other.span()),
     };
-    ParamTree { name, mutable, ty: ty_src(&pat.ty), span: lines.span_of(mutability_span, file) }
+    ParamTree { name, mutable, ty: ty_src(&pat.ty, cfg), span: lines.span_of(mutability_span, file) }
 }
 
 /// One struct's or variant's fields, with `#[cfg]` decided per field: a field
@@ -5207,7 +5229,7 @@ fn fields_tree<S: SpanSource>(
         Some(FieldTree {
             name,
             index: index as u32,
-            ty: ty_src(&field.ty),
+            ty: ty_src(&field.ty, Some(cfg)),
             span: lines.span_of(field.span(), file),
             visibility: vis_of(&field.vis),
         })
@@ -5972,7 +5994,7 @@ fn item_tree_spans<S: SpanSource>(item: &syn::Item, spans: &S, file: FileId, cfg
 /// have. A lifetime bound is carried for the refusal everywhere but `'static`,
 /// which every type a binding here can name satisfies.
 #[cfg(feature = "syn-frontend")]
-fn bound_tree(bound: &syn::TypeParamBound) -> BoundTree {
+fn bound_tree(bound: &syn::TypeParamBound, cfg: Option<&CfgSet>) -> BoundTree {
     match bound {
         syn::TypeParamBound::Trait(trait_bound) => {
             let name = trait_bound.path.segments.iter().map(|seg| seg.ident.to_string()).collect::<Vec<_>>().join("::");
@@ -5987,10 +6009,10 @@ fn bound_tree(bound: &syn::TypeParamBound) -> BoundTree {
             let binder = trait_bound.lifetimes.is_some();
             match trait_bound.path.segments.last().map(|segment| &segment.arguments) {
                 Some(syn::PathArguments::Parenthesized(arguments)) => {
-                    let params = arguments.inputs.iter().map(ty_src).collect();
+                    let params = arguments.inputs.iter().map(|ty| ty_src(ty, cfg)).collect();
                     let ret = match &arguments.output {
                         syn::ReturnType::Default => TySrc::Unit,
-                        syn::ReturnType::Type(_, ty) => ty_src(ty),
+                        syn::ReturnType::Type(_, ty) => ty_src(ty, cfg),
                     };
                     match name.as_str() {
                         "Fn" | "FnMut" | "FnOnce" => BoundTree::Call { name, params, ret },
@@ -6016,9 +6038,9 @@ fn bound_tree(bound: &syn::TypeParamBound) -> BoundTree {
                         .filter(|argument| !matches!(argument, syn::GenericArgument::Lifetime(_)))
                     {
                         match argument {
-                            syn::GenericArgument::Type(ty) => types.push(ty_src(ty)),
+                            syn::GenericArgument::Type(ty) => types.push(ty_src(ty, cfg)),
                             syn::GenericArgument::AssocType(binding) => {
-                                bindings.push((binding.ident.to_string(), ty_src(&binding.ty)))
+                                bindings.push((binding.ident.to_string(), ty_src(&binding.ty, cfg)))
                             }
                             _ => read = false,
                         }
@@ -6064,10 +6086,10 @@ fn bound_tree(bound: &syn::TypeParamBound) -> BoundTree {
 /// const parameter by name (`Cell<T, N>`), or `None` for the two spellings this
 /// build drops — a lifetime, which it erases.
 #[cfg(feature = "syn-frontend")]
-fn generic_arg_src(argument: &syn::GenericArgument) -> Option<TySrc> {
+fn generic_arg_src(argument: &syn::GenericArgument, cfg: Option<&CfgSet>) -> Option<TySrc> {
     match argument {
-        syn::GenericArgument::Type(ty) => Some(ty_src(ty)),
-        syn::GenericArgument::Const(expr) => const_arg_src(expr),
+        syn::GenericArgument::Type(ty) => Some(ty_src(ty, cfg)),
+        syn::GenericArgument::Const(expr) => const_arg_src(expr, cfg),
         _ => None,
     }
 }
@@ -6078,7 +6100,7 @@ fn generic_arg_src(argument: &syn::GenericArgument) -> Option<TySrc> {
 /// the same shapes an array length carries. A bare name stays a parameter
 /// spelling because which of the two it is is a fact about the scope.
 #[cfg(feature = "syn-frontend")]
-fn const_arg_src(expr: &syn::Expr) -> Option<TySrc> {
+fn const_arg_src(expr: &syn::Expr, cfg: Option<&CfgSet>) -> Option<TySrc> {
     match expr {
         syn::Expr::Lit(lit) => match &lit.lit {
             syn::Lit::Int(int) => int.base10_parse::<u64>().ok().map(TySrc::Const),
@@ -6088,18 +6110,18 @@ fn const_arg_src(expr: &syn::Expr) -> Option<TySrc> {
             let segments: Vec<String> = path.path.segments.iter().map(|seg| seg.ident.to_string()).collect();
             match segments.as_slice() {
                 [name] => Some(TySrc::ConstParam(name.clone())),
-                _ => const_arg_expr(expr).map(|folded| TySrc::ConstExpr(Box::new(folded))),
+                _ => const_arg_expr(expr, cfg).map(|folded| TySrc::ConstExpr(Box::new(folded))),
             }
         }
         // `{ expr }`: a block whose only statement is the tail expression.
         syn::Expr::Block(block) => {
             let [syn::Stmt::Expr(tail, None)] = block.block.stmts.as_slice() else { return None };
-            const_arg_expr(tail).map(|folded| TySrc::ConstExpr(Box::new(folded)))
+            const_arg_expr(tail, cfg).map(|folded| TySrc::ConstExpr(Box::new(folded)))
         }
         // Any other expression a const argument spells without braces
         // (`2 + 1` needs the braces in syn's grammar, but a cast may not):
         // carried for the same folder.
-        _ => const_arg_expr(expr).map(|folded| TySrc::ConstExpr(Box::new(folded))),
+        _ => const_arg_expr(expr, cfg).map(|folded| TySrc::ConstExpr(Box::new(folded))),
     }
 }
 
@@ -6107,14 +6129,14 @@ fn const_arg_src(expr: &syn::Expr) -> Option<TySrc> {
 /// path, arithmetic and casts over those. A call or anything wider is not
 /// carried, and the argument is refused by name where it is read.
 #[cfg(feature = "syn-frontend")]
-fn const_arg_expr(expr: &syn::Expr) -> Option<ConstArgExpr> {
+fn const_arg_expr(expr: &syn::Expr, cfg: Option<&CfgSet>) -> Option<ConstArgExpr> {
     match expr {
         syn::Expr::Lit(syn::ExprLit { lit: syn::Lit::Int(int), .. }) => {
             let (value, _) = int_suffix_and_value(int)?;
             Some(ConstArgExpr::Int(value))
         }
-        syn::Expr::Paren(paren) => const_arg_expr(&paren.expr),
-        syn::Expr::Group(group) => const_arg_expr(&group.expr),
+        syn::Expr::Paren(paren) => const_arg_expr(&paren.expr, cfg),
+        syn::Expr::Group(group) => const_arg_expr(&group.expr, cfg),
         syn::Expr::Path(path) if path.qself.is_none() && path.path.leading_colon.is_none() => {
             if path.path.segments.iter().any(|segment| !matches!(segment.arguments, syn::PathArguments::None)) {
                 return None;
@@ -6127,16 +6149,16 @@ fn const_arg_expr(expr: &syn::Expr) -> Option<ConstArgExpr> {
                 syn::UnOp::Not(_) => UnOp::Not,
                 _ => return None,
             };
-            Some(ConstArgExpr::Unary(op, Box::new(const_arg_expr(&unary.expr)?)))
+            Some(ConstArgExpr::Unary(op, Box::new(const_arg_expr(&unary.expr, cfg)?)))
         }
         syn::Expr::Binary(binary) => Some(ConstArgExpr::Binary(
             binop(binary.op.clone())?,
-            Box::new(const_arg_expr(&binary.left)?),
-            Box::new(const_arg_expr(&binary.right)?),
+            Box::new(const_arg_expr(&binary.left, cfg)?),
+            Box::new(const_arg_expr(&binary.right, cfg)?),
         )),
         syn::Expr::Cast(cast) => Some(ConstArgExpr::Cast(
-            Box::new(const_arg_expr(&cast.expr)?),
-            Box::new(ty_src(&cast.ty)),
+            Box::new(const_arg_expr(&cast.expr, cfg)?),
+            Box::new(ty_src(&cast.ty, cfg)),
         )),
         _ => None,
     }
@@ -6172,19 +6194,20 @@ fn const_param_type(constant: &syn::ConstParam) -> Option<()> {
 
 #[cfg(feature = "syn-frontend")]
 fn generics_tree<S: SpanSource>(generics: &syn::Generics, lines: &S, file: FileId) -> GenericsTree {
+    let cfg = lines.cfg_set();
     let mut params = Vec::new();
     let mut unsupported = None;
     for param in &generics.params {
         match param {
             syn::GenericParam::Type(ty) => {
-                let bounds = ty.bounds.iter().map(bound_tree).collect();
+                let bounds = ty.bounds.iter().map(|b| bound_tree(b, cfg)).collect();
                 params.push(GenericParamTree {
                     name: ty.ident.to_string(),
                     span: lines.span_of(ty.ident.span(), file),
                     bounds,
                     is_const: false,
                     const_ty: None,
-                    default: ty.default.as_ref().map(ty_src),
+                    default: ty.default.as_ref().map(|ty| ty_src(ty, cfg)),
                 });
             }
             // A lifetime parameter is a generic parameter this build accepts and
@@ -6204,7 +6227,7 @@ fn generics_tree<S: SpanSource>(generics: &syn::Generics, lines: &S, file: FileI
                     span: lines.span_of(constant.ident.span(), file),
                     bounds: Vec::new(),
                     is_const: true,
-                    const_ty: Some(ty_src(&constant.ty)),
+                    const_ty: Some(ty_src(&constant.ty, cfg)),
                     default: None,
                 }),
                 None => {
@@ -6221,11 +6244,12 @@ fn generics_tree<S: SpanSource>(generics: &syn::Generics, lines: &S, file: FileI
 #[cfg(feature = "syn-frontend")]
 fn type_alias_tree<S: SpanSource>(item: &syn::ItemType, lines: &S, file: FileId) -> TypeAliasTree {
     use syn::spanned::Spanned;
+    let cfg = lines.cfg_set();
     TypeAliasTree {
         name: item.ident.to_string(),
         name_span: lines.span_of(item.ident.span(), file),
         generics: generics_tree(&item.generics, lines, file),
-        rhs: ty_src(&item.ty),
+        rhs: ty_src(&item.ty, cfg),
         visibility: vis_of(&item.vis),
     }
 }
@@ -6241,6 +6265,7 @@ fn where_preds_tree<S: SpanSource>(
 ) -> Vec<WherePredTree> {
     use quote::ToTokens;
     use syn::spanned::Spanned;
+    let cfg = lines.cfg_set();
     clause
         .predicates
         .iter()
@@ -6250,7 +6275,7 @@ fn where_preds_tree<S: SpanSource>(
         .filter(|predicate| !matches!(predicate, syn::WherePredicate::Lifetime(_)))
         .map(|predicate| match predicate {
             syn::WherePredicate::Type(predicate) => {
-                let bounds = predicate.bounds.iter().map(bound_tree).collect();
+                let bounds = predicate.bounds.iter().map(|b| bound_tree(b, cfg)).collect();
                 let target = match &predicate.bounded_ty {
                     // A bare name: a parameter of the item, `Self`, or a type the
                     // clause names outright. Whether it is one of the item's
@@ -6283,7 +6308,7 @@ fn where_preds_tree<S: SpanSource>(
                     // read as the `&'static T` elision would guess.
                     subject: match &predicate.bounded_ty {
                         syn::Type::Reference(reference) if reference.lifetime.is_none() => None,
-                        other => Some(ty_src(other)),
+                        other => Some(ty_src(other, cfg)),
                     },
                 }
             }
@@ -6375,11 +6400,22 @@ fn enum_tree<S: SpanSource>(
     file: FileId,
     cfg: &CfgSet,
 ) -> EnumTree {
+    let derives = derives_of(&e.attrs, lines, file, cfg);
+    let derives_default = derives.iter().any(|derive| derive.name == "Default");
     let mut variants = Vec::new();
     for variant in &e.variants {
         // A `#[cfg]` on a variant decides whether the variant exists, the same
         // decision an item's own predicate makes.
-        let Some(variant_attrs) = attrs_of(&variant.attrs, cfg) else { continue };
+        let Some(mut variant_attrs) = attrs_of(&variant.attrs, cfg) else { continue };
+        // `#[default]` belongs to the variant, not to the item, so it is carried
+        // as the flag a `#[derive(Default)]` on this enum reads rather than
+        // judged as an item attribute. Beside no such derive nothing reads it,
+        // and rustc calls it an attribute it cannot find; the resolver says that
+        // with a sentence about this spelling instead of "not classified".
+        let default = variant_attrs.list.iter().any(|attr| attr.path == "default");
+        if default && derives_default {
+            variant_attrs.list.retain(|attr| attr.path != "default");
+        }
         attrs.list.extend(variant_attrs.list);
         let (style, fields) = fields_tree(&variant.fields, lines, file, cfg, &mut attrs);
         variants.push(VariantTree {
@@ -6388,9 +6424,9 @@ fn enum_tree<S: SpanSource>(
             style,
             fields,
             discriminant: variant.discriminant.is_some(),
+            default,
         });
     }
-    let derives = derives_of(&e.attrs, lines, file, cfg);
     EnumTree {
         name: e.ident.to_string(),
         name_span: lines.span_of(e.ident.span(), file),
@@ -6406,11 +6442,12 @@ fn enum_tree<S: SpanSource>(
 #[cfg(feature = "syn-frontend")]
 fn const_tree<S: SpanSource>(constant: &syn::ImplItemConst, attrs: Attrs, lines: &S, file: FileId) -> ConstTree {
     use syn::spanned::Spanned;
+    let cfg = lines.cfg_set();
     ConstTree {
         name: constant.ident.to_string(),
         attrs,
         name_span: lines.span_of(constant.ident.span(), file),
-        ty: ty_src(&constant.ty),
+        ty: ty_src(&constant.ty, cfg),
         value: Some(expr_tree(&constant.expr, lines, file)),
         span: lines.span_of(constant.span(), file),
         is_static: false,
@@ -6423,11 +6460,12 @@ fn const_tree<S: SpanSource>(constant: &syn::ImplItemConst, attrs: Attrs, lines:
 #[cfg(feature = "syn-frontend")]
 fn item_const<S: SpanSource>(constant: &syn::ItemConst, attrs: Attrs, lines: &S, file: FileId) -> ConstTree {
     use syn::spanned::Spanned;
+    let cfg = lines.cfg_set();
     ConstTree {
         name: constant.ident.to_string(),
         attrs,
         name_span: lines.span_of(constant.ident.span(), file),
-        ty: ty_src(&constant.ty),
+        ty: ty_src(&constant.ty, cfg),
         value: Some(expr_tree(&constant.expr, lines, file)),
         span: lines.span_of(constant.span(), file),
         is_static: false,
@@ -6440,11 +6478,12 @@ fn item_const<S: SpanSource>(constant: &syn::ItemConst, attrs: Attrs, lines: &S,
 #[cfg(feature = "syn-frontend")]
 fn item_static<S: SpanSource>(constant: &syn::ItemStatic, attrs: Attrs, lines: &S, file: FileId) -> ConstTree {
     use syn::spanned::Spanned;
+    let cfg = lines.cfg_set();
     ConstTree {
         name: constant.ident.to_string(),
         attrs,
         name_span: lines.span_of(constant.ident.span(), file),
-        ty: ty_src(&constant.ty),
+        ty: ty_src(&constant.ty, cfg),
         value: Some(expr_tree(&constant.expr, lines, file)),
         span: lines.span_of(constant.span(), file),
         is_static: true,
@@ -6488,7 +6527,7 @@ fn trait_tree<S: SpanSource>(
                     name: constant.ident.to_string(),
                     attrs: attrs_of(&constant.attrs, cfg).unwrap_or_default(),
                     name_span: lines.span_of(constant.ident.span(), file),
-                    ty: ty_src(&constant.ty),
+                    ty: ty_src(&constant.ty, Some(cfg)),
                     value: constant.default.as_ref().map(|(_, expr)| expr_tree(expr, lines, file)),
                     span: lines.span_of(constant.span(), file),
                     is_static: false,
@@ -6517,7 +6556,7 @@ fn trait_tree<S: SpanSource>(
                 assoc_types.push(AssocTyDeclTree {
                     name: item.ident.to_string(),
                     name_span: lines.span_of(item.ident.span(), file),
-                    bounds: item.bounds.iter().map(bound_tree).collect(),
+                    bounds: item.bounds.iter().map(|b| bound_tree(b, Some(cfg))).collect(),
                     unsupported,
                     span: lines.span_of(item.span(), file),
                 });
@@ -6531,7 +6570,7 @@ fn trait_tree<S: SpanSource>(
         name: item.ident.to_string(),
         name_span: lines.span_of(item.ident.span(), file),
         generics: generics_tree(&item.generics, lines, file),
-        supertraits: item.supertraits.iter().map(bound_tree).collect(),
+        supertraits: item.supertraits.iter().map(|b| bound_tree(b, Some(cfg))).collect(),
         methods,
         consts,
         assoc_types,
@@ -6589,7 +6628,7 @@ fn impl_items<S: SpanSource>(items: &[syn::ImplItem], lines: &S, file: FileId, c
                 }
                 read.assoc_types.push(AssocTypeTree {
                     name: item.ident.to_string(),
-                    ty: ty_src(&item.ty),
+                    ty: ty_src(&item.ty, Some(cfg)),
                     span: lines.span_of(item.span(), file),
                 })
             }
@@ -6639,7 +6678,7 @@ fn impl_tree<S: SpanSource>(
                     .iter()
                     .filter(|argument| !matches!(argument, syn::GenericArgument::Lifetime(_)))
                 {
-                    match generic_arg_src(argument) {
+                    match generic_arg_src(argument, Some(cfg)) {
                         Some(src) => args.push(src),
                         None => read = false,
                     }
@@ -6668,7 +6707,7 @@ fn impl_tree<S: SpanSource>(
         })
     });
     ImplTree {
-        self_ty: ty_src(&block.self_ty),
+        self_ty: ty_src(&block.self_ty, Some(cfg)),
         self_ty_span: lines.span_of(block.self_ty.span(), file),
         other_items,
         trait_path: block.trait_.as_ref().map(|(_, path, _)| {
@@ -6713,7 +6752,7 @@ fn named_ty(name: &str) -> TySrc {
 /// qualified `<T as Trait>::N`. A shape this build does not read is `None`, and
 /// the type is carried whole and refused by name.
 #[cfg(feature = "syn-frontend")]
-fn array_len_path(path: &syn::ExprPath) -> Option<ArrayLen> {
+fn array_len_path(path: &syn::ExprPath, cfg: Option<&CfgSet>) -> Option<ArrayLen> {
     let segments = &path.path.segments;
     // A bare name is either a const parameter of the item or a module-level
     // constant, and which one it is is a fact about the scope rather than about the
@@ -6734,7 +6773,7 @@ fn array_len_path(path: &syn::ExprPath) -> Option<ArrayLen> {
             // primitive's `MAX`, an inherent impl's constant) — carried with no
             // trait path for resolution to read.
             return Some(ArrayLen::Assoc {
-                self_ty: Box::new(ty_src(&qself.ty)),
+                self_ty: Box::new(ty_src(&qself.ty, cfg)),
                 trait_path: None,
                 name: name.clone(),
             });
@@ -6747,7 +6786,7 @@ fn array_len_path(path: &syn::ExprPath) -> Option<ArrayLen> {
         }
         let trait_path = segments.iter().take(position).map(|segment| segment.ident.to_string()).collect();
         return Some(ArrayLen::Assoc {
-            self_ty: Box::new(ty_src(&qself.ty)),
+            self_ty: Box::new(ty_src(&qself.ty, cfg)),
             trait_path: Some(trait_path),
             name: name.clone(),
         });
@@ -6782,7 +6821,7 @@ fn array_len_path(path: &syn::ExprPath) -> Option<ArrayLen> {
 /// range, a method call — is `None`, and the length is refused by naming the type
 /// rather than folded on a guess.
 #[cfg(feature = "syn-frontend")]
-fn len_expr(expr: &syn::Expr) -> Option<ExprTree> {
+fn len_expr(expr: &syn::Expr, cfg: Option<&CfgSet>) -> Option<ExprTree> {
     let span = Span::DUMMY;
     let kind = match expr {
         syn::Expr::Lit(syn::ExprLit { lit: syn::Lit::Int(int), .. }) => {
@@ -6792,8 +6831,21 @@ fn len_expr(expr: &syn::Expr) -> Option<ExprTree> {
         // `true`/`false`: the condition of a length's `if` is written this way far more
         // often than as a constant, and the folder reads a `bool` as a `bool`.
         syn::Expr::Lit(syn::ExprLit { lit: syn::Lit::Bool(value), .. }) => ExprKind::Bool(value.value),
-        syn::Expr::Paren(paren) => return len_expr(&paren.expr),
-        syn::Expr::Group(group) => return len_expr(&group.expr),
+        // `cfg!(predicate)` is a `bool` literal wherever rustc expands it, and a
+        // type's array length is one of those places: `[u8; if cfg!(any()) { 0 }
+        // else { 4 }]`. [`cfg_bang_answer`] is the same fold a body and a
+        // constant's initialiser make, decided against the same [`CfgSet`], so a
+        // length written in a type cannot disagree with one written in a body about
+        // one build. Any other invocation is a macro this shape has no tree for.
+        syn::Expr::Macro(mac) => {
+            let path: Vec<String> = mac.mac.path.segments.iter().map(|segment| segment.ident.to_string()).collect();
+            let leading_colon = mac.mac.path.leading_colon.is_some();
+            ExprKind::Bool(cfg.and_then(|cfg| {
+                cfg_bang_answer(&path, leading_colon, &mac.mac.tokens.to_string(), cfg)
+            })?)
+        }
+        syn::Expr::Paren(paren) => return len_expr(&paren.expr, cfg),
+        syn::Expr::Group(group) => return len_expr(&group.expr, cfg),
         syn::Expr::Path(path) if path.qself.is_none() && path.path.leading_colon.is_none() => {
             let segments: Vec<String> = path.path.segments.iter().map(|segment| segment.ident.to_string()).collect();
             if path.path.segments.iter().any(|segment| !matches!(segment.arguments, syn::PathArguments::None)) {
@@ -6807,15 +6859,15 @@ fn len_expr(expr: &syn::Expr) -> Option<ExprTree> {
                 syn::UnOp::Not(_) => UnOp::Not,
                 _ => return None,
             };
-            ExprKind::Unary(op, Box::new(len_expr(&unary.expr)?))
+            ExprKind::Unary(op, Box::new(len_expr(&unary.expr, cfg)?))
         }
         syn::Expr::Binary(binary) => {
             let op = binop(binary.op.clone())?;
-            ExprKind::Binary(op, Box::new(len_expr(&binary.left)?), Box::new(len_expr(&binary.right)?))
+            ExprKind::Binary(op, Box::new(len_expr(&binary.left, cfg)?), Box::new(len_expr(&binary.right, cfg)?))
         }
         syn::Expr::Cast(cast) => ExprKind::Cast(Box::new(CastExpr {
-            value: Box::new(len_expr(&cast.expr)?),
-            ty: ty_src(&cast.ty),
+            value: Box::new(len_expr(&cast.expr, cfg)?),
+            ty: ty_src(&cast.ty, cfg),
         })),
         syn::Expr::Call(call) => {
             let syn::Expr::Path(callee) = call.func.as_ref() else { return None };
@@ -6828,7 +6880,7 @@ fn len_expr(expr: &syn::Expr) -> Option<ExprTree> {
                 syn::PathArguments::AngleBracketed(arguments) => {
                     let mut args = Vec::with_capacity(arguments.args.len());
                     for argument in &arguments.args {
-                        match generic_arg_src(argument) {
+                        match generic_arg_src(argument, cfg) {
                             Some(src) => args.push(src),
                             None => return None,
                         }
@@ -6868,7 +6920,7 @@ fn len_expr(expr: &syn::Expr) -> Option<ExprTree> {
             }
             let mut args = Vec::with_capacity(call.args.len());
             for arg in &call.args {
-                args.push(len_expr(arg)?);
+                args.push(len_expr(arg, cfg)?);
             }
             ExprKind::Call(Box::new(CallExpr {
                 callee: segments,
@@ -6886,16 +6938,16 @@ fn len_expr(expr: &syn::Expr) -> Option<ExprTree> {
             if condition_has_let(&if_expr.cond) {
                 return None;
             }
-            let then = len_block(&if_expr.then_branch)?;
+            let then = len_block(&if_expr.then_branch, cfg)?;
             let otherwise = match &if_expr.else_branch {
-                Some((_, branch)) => Some(Box::new(len_expr(branch)?)),
+                Some((_, branch)) => Some(Box::new(len_expr(branch, cfg)?)),
                 None => None,
             };
-            ExprKind::If(Box::new(IfExpr { cond: Box::new(len_expr(&if_expr.cond)?), then, otherwise }))
+            ExprKind::If(Box::new(IfExpr { cond: Box::new(len_expr(&if_expr.cond, cfg)?), then, otherwise }))
         }
         // A block is where an `else` branch lives (`else { 4 }`), and the folder
         // reads one as a body: its statements then its tail.
-        syn::Expr::Block(block) => ExprKind::Block(Box::new(len_block(&block.block)?)),
+        syn::Expr::Block(block) => ExprKind::Block(Box::new(len_block(&block.block, cfg)?)),
         _ => return None,
     };
     Some(ExprTree { span, kind })
@@ -6905,7 +6957,7 @@ fn len_expr(expr: &syn::Expr) -> Option<ExprTree> {
 /// every other statement carries as the refusal the folder reports by name — a
 /// length is never folded on a statement this shape cannot fold.
 #[cfg(feature = "syn-frontend")]
-fn len_block(block: &syn::Block) -> Option<BodyTree> {
+fn len_block(block: &syn::Block, cfg: Option<&CfgSet>) -> Option<BodyTree> {
     let span = Span::DUMMY;
     let count = block.stmts.len();
     let mut stmts = Vec::with_capacity(count);
@@ -6913,8 +6965,8 @@ fn len_block(block: &syn::Block) -> Option<BodyTree> {
     for (index, stmt) in block.stmts.iter().enumerate() {
         let named = |what: &str| StmtTree { span, form: StmtForm::Unsupported(what.to_owned()) };
         match stmt {
-            syn::Stmt::Expr(expr, None) if index + 1 == count => tail = Some(Box::new(len_expr(expr)?)),
-            syn::Stmt::Expr(expr, _) => stmts.push(StmtTree { span, form: StmtForm::Expr(len_expr(expr)?) }),
+            syn::Stmt::Expr(expr, None) if index + 1 == count => tail = Some(Box::new(len_expr(expr, cfg)?)),
+            syn::Stmt::Expr(expr, _) => stmts.push(StmtTree { span, form: StmtForm::Expr(len_expr(expr, cfg)?) }),
             syn::Stmt::Local(_) => stmts.push(named("a `let` inside an array length's `if`")),
             syn::Stmt::Item(_) => stmts.push(named("an item inside an array length's `if`")),
             syn::Stmt::Macro(_) => stmts.push(named("a macro inside an array length's `if`")),
@@ -6924,12 +6976,12 @@ fn len_block(block: &syn::Block) -> Option<BodyTree> {
 }
 
 #[cfg(feature = "syn-frontend")]
-fn ty_src(ty: &syn::Type) -> TySrc {
+fn ty_src(ty: &syn::Type, cfg: Option<&CfgSet>) -> TySrc {
     match ty {
         // `(T)` is `T`: the parentheses group a bound list (`&(dyn StdError +
         // 'static)` is how an error payload writes one) and name no type of their
         // own in rustc either.
-        syn::Type::Paren(inner) => ty_src(&inner.elem),
+        syn::Type::Paren(inner) => ty_src(&inner.elem, cfg),
         syn::Type::Never(_) => TySrc::Never,
         // `<T as Trait>::Item`: a qualified path naming an associated type.
         syn::Type::Path(path) if path.qself.is_some() => {
@@ -6972,7 +7024,7 @@ fn ty_src(ty: &syn::Type) -> TySrc {
                         for argument in &arguments.args {
                             match argument {
                                 syn::GenericArgument::Lifetime(_) => {}
-                                _ => match generic_arg_src(argument) {
+                                _ => match generic_arg_src(argument, cfg) {
                                     Some(src) => trait_args.push(src),
                                     None => return TySrc::Unsupported(format!("the type `{}`", quote::quote!(#ty))),
                                 },
@@ -6987,7 +7039,7 @@ fn ty_src(ty: &syn::Type) -> TySrc {
             let items: Vec<String> = segments.iter().skip(position).map(|seg| seg.ident.to_string()).collect();
             match items.as_slice() {
                 [name] if position > 0 => TySrc::Qualified {
-                    self_ty: Box::new(ty_src(&qself.ty)),
+                    self_ty: Box::new(ty_src(&qself.ty, cfg)),
                     trait_path: segments.iter().take(position).map(|seg| seg.ident.to_string()).collect(),
                     trait_args,
                     name: name.clone(),
@@ -7019,7 +7071,7 @@ fn ty_src(ty: &syn::Type) -> TySrc {
                             // build erases lifetimes, so it is dropped here rather
                             // than counted as an argument of the type.
                             syn::GenericArgument::Lifetime(_) => {}
-                            _ => match generic_arg_src(argument) {
+                            _ => match generic_arg_src(argument, cfg) {
                                 Some(src) => args.push(src),
                                 None => {
                                     // An associated-type binding: a type this build
@@ -7070,7 +7122,7 @@ fn ty_src(ty: &syn::Type) -> TySrc {
         // `(A, B)`: a tuple type. One element without a trailing comma is
         // parenthesised and is the element's own type, which `syn` already
         // reads that way.
-        syn::Type::Tuple(tuple) => TySrc::Tuple(tuple.elems.iter().map(ty_src).collect()),
+        syn::Type::Tuple(tuple) => TySrc::Tuple(tuple.elems.iter().map(|ty| ty_src(ty, cfg)).collect()),
         // `&T` / `&mut T`. What the pointee may be is registration's question: a
         // parameter and an applied type are both refutable there, an unsupported
         // type is refused by the type itself.
@@ -7080,12 +7132,12 @@ fn ty_src(ty: &syn::Type) -> TySrc {
             if let syn::Type::Slice(slice) = &*reference.elem {
                 return TySrc::Slice {
                     mutable: reference.mutability.is_some(),
-                    of: Box::new(ty_src(&slice.elem)),
+                    of: Box::new(ty_src(&slice.elem, cfg)),
                 };
             }
             TySrc::Ref {
                 mutable: reference.mutability.is_some(),
-                of: Box::new(ty_src(&reference.elem)),
+                of: Box::new(ty_src(&reference.elem, cfg)),
             }
         }
         // A bare `[T]`: only nameable behind a pointer or reference, and under
@@ -7093,11 +7145,11 @@ fn ty_src(ty: &syn::Type) -> TySrc {
         // so the slice spelling is its type here (`*const [T]` is that pair,
         // `&[T]` the same words). A binding of it is still refused where a
         // value of the type would have to live.
-        syn::Type::Slice(slice) => TySrc::Slice { mutable: false, of: Box::new(ty_src(&slice.elem)) },
+        syn::Type::Slice(slice) => TySrc::Slice { mutable: false, of: Box::new(ty_src(&slice.elem, cfg)) },
         // `*const T` / `*mut T`.
         syn::Type::Ptr(pointer) => TySrc::Ptr {
             mutable: pointer.mutability.is_some(),
-            of: Box::new(ty_src(&pointer.elem)),
+            of: Box::new(ty_src(&pointer.elem, cfg)),
         },
         // `[T; N]`. The length is an integer literal, the path of an associated
         // constant (`Self::N`, `Prim::N`, `P::N`, `<T as Trait>::N`), or a
@@ -7114,9 +7166,9 @@ fn ty_src(ty: &syn::Type) -> TySrc {
                         Err(_) => return TySrc::Unsupported(format!("the type `{}`", quote::quote!(#ty))),
                     }
                 }
-                syn::Expr::Path(path) => match array_len_path(path) {
+                syn::Expr::Path(path) => match array_len_path(path, cfg) {
                     Some(len) => len,
-                    None => match len_expr(&array.len) {
+                    None => match len_expr(&array.len, cfg) {
                         Some(expr) => ArrayLen::Expr(Box::new(expr)),
                         None => {
                             return TySrc::Unsupported(format!(
@@ -7126,7 +7178,7 @@ fn ty_src(ty: &syn::Type) -> TySrc {
                         }
                     },
                 },
-                other => match len_expr(other) {
+                other => match len_expr(other, cfg) {
                     Some(expr) => ArrayLen::Expr(Box::new(expr)),
                     None => {
                         return TySrc::Unsupported(format!(
@@ -7136,17 +7188,17 @@ fn ty_src(ty: &syn::Type) -> TySrc {
                     }
                 },
             };
-            TySrc::Array { elem: Box::new(ty_src(&array.elem)), len }
+            TySrc::Array { elem: Box::new(ty_src(&array.elem, cfg)), len }
         }
         // `fn(A, B) -> C` and `unsafe fn(A, B) -> C`. The safety is part of the
         // type: an `unsafe fn(..)` pointer's call needs a block, and an `unsafe fn`
         // item may not back a safe one. An `extern "…"` or variadic function
         // pointer is a different ABI, so it is refused by name.
         syn::Type::BareFn(function) if function.abi.is_none() && function.variadic.is_none() => {
-            let params = function.inputs.iter().map(|input| ty_src(&input.ty)).collect();
+            let params = function.inputs.iter().map(|input| ty_src(&input.ty, cfg)).collect();
             let ret = match &function.output {
                 syn::ReturnType::Default => Box::new(TySrc::Unit),
-                syn::ReturnType::Type(_, ty) => Box::new(ty_src(ty)),
+                syn::ReturnType::Type(_, ty) => Box::new(ty_src(ty, cfg)),
             };
             TySrc::Fn { unsafety: function.unsafety.is_some(), params, ret }
         }
@@ -7156,7 +7208,7 @@ fn ty_src(ty: &syn::Type) -> TySrc {
         // so the object is carried with its bounds rather than refused: real error
         // payloads spell theirs `dyn StdError + Send + Sync + 'a`.
         syn::Type::ImplTrait(written) => {
-            TySrc::ImplTrait { bounds: written.bounds.iter().map(bound_tree).collect() }
+            TySrc::ImplTrait { bounds: written.bounds.iter().map(|b| bound_tree(b, cfg)).collect() }
         }
         syn::Type::TraitObject(object) => match object.bounds.first() {
             Some(syn::TypeParamBound::Trait(bound))
@@ -7405,6 +7457,7 @@ fn stmt_tree<S: SpanSource>(s: &syn::Stmt, lines: &S, file: FileId) -> StmtTree 
 #[cfg(feature = "syn-frontend")]
 fn stmt_tree_inner<S: SpanSource>(s: &syn::Stmt, lines: &S, file: FileId) -> StmtTree {
     use syn::spanned::Spanned;
+    let cfg = lines.cfg_set();
     let attributed = match s {
         syn::Stmt::Macro(m) => !m.attrs.is_empty(),
         syn::Stmt::Local(l) => !l.attrs.is_empty(),
@@ -7421,7 +7474,7 @@ fn stmt_tree_inner<S: SpanSource>(s: &syn::Stmt, lines: &S, file: FileId) -> Stm
             // single name may carry an annotation: a pattern with a type is a
             // construct this build does not have, and it is refused by name.
             let (pat, annotated) = match &local.pat {
-                syn::Pat::Type(typed) => (typed.pat.as_ref(), Some(ty_src(&typed.ty))),
+                syn::Pat::Type(typed) => (typed.pat.as_ref(), Some(ty_src(&typed.ty, cfg))),
                 other => (other, None),
             };
             let single = match pat {
@@ -7490,7 +7543,7 @@ fn stmt_tree_inner<S: SpanSource>(s: &syn::Stmt, lines: &S, file: FileId) -> Stm
                 name: c.ident.to_string(),
                 name_span: lines.span_of(c.ident.span(), file),
                 mutable: false,
-                ty: Some(ty_src(&c.ty)),
+                ty: Some(ty_src(&c.ty, cfg)),
                 init: Some(expr_tree(&c.expr, lines, file)),
             })),
         },
@@ -7733,6 +7786,7 @@ fn path_segments(path: &syn::Path) -> Vec<String> {
 fn expr_tree_at<S: SpanSource>(expr: &syn::Expr, lines: &S, file: FileId) -> ExprTree {
     use quote::ToTokens;
     use syn::spanned::Spanned;
+    let cfg = lines.cfg_set();
     let span = lines.span_of(expr.span(), file);
     let kind = match expr {
         syn::Expr::Paren(paren) => return expr_tree(&paren.expr, lines, file),
@@ -7777,7 +7831,7 @@ fn expr_tree_at<S: SpanSource>(expr: &syn::Expr, lines: &S, file: FileId) -> Exp
                 false => ExprKind::Path(Box::new(PathExpr { segments, span })),
             }
         }
-        syn::Expr::Path(path) => match array_len_path(path) {
+        syn::Expr::Path(path) => match array_len_path(path, cfg) {
             // `<T as Trait>::N`: an associated constant read through a trait, the
             // same shape an array length may write.
             Some(ArrayLen::Assoc { self_ty, trait_path: Some(trait_path), name }) => {
@@ -7821,7 +7875,7 @@ fn expr_tree_at<S: SpanSource>(expr: &syn::Expr, lines: &S, file: FileId) -> Exp
                 for argument in &arguments.args {
                     match argument {
                         syn::GenericArgument::Lifetime(_) => {}
-                        _ => match generic_arg_src(argument) {
+                        _ => match generic_arg_src(argument, cfg) {
                             Some(src) => type_args.push(src),
                             None => {
                                 return ExprTree {
@@ -7883,7 +7937,7 @@ fn expr_tree_at<S: SpanSource>(expr: &syn::Expr, lines: &S, file: FileId) -> Exp
                 for arg in &written.args {
                     match arg {
                         syn::GenericArgument::Lifetime(_) => {}
-                        _ => match generic_arg_src(arg) {
+                        _ => match generic_arg_src(arg, cfg) {
                             Some(src) => type_args.push(src),
                             None => {
                                 return ExprTree {
@@ -7928,7 +7982,7 @@ fn expr_tree_at<S: SpanSource>(expr: &syn::Expr, lines: &S, file: FileId) -> Exp
             let mut params = Vec::with_capacity(closure.inputs.len());
             for input in &closure.inputs {
                 let (pat, ty) = match input {
-                    syn::Pat::Type(annotated) => (annotated.pat.as_ref(), Some(ty_src(&annotated.ty))),
+                    syn::Pat::Type(annotated) => (annotated.pat.as_ref(), Some(ty_src(&annotated.ty, cfg))),
                     other => (other, None),
                 };
                 // `|&x|` / `|&mut x|`: a reference pattern over one binding
@@ -7964,7 +8018,7 @@ fn expr_tree_at<S: SpanSource>(expr: &syn::Expr, lines: &S, file: FileId) -> Exp
             }
             let ret = match &closure.output {
                 syn::ReturnType::Default => None,
-                syn::ReturnType::Type(_, ty) => Some(ty_src(ty)),
+                syn::ReturnType::Type(_, ty) => Some(ty_src(ty, cfg)),
             };
             ExprKind::Closure(Box::new(ClosureExpr {
                 params,
@@ -8011,7 +8065,7 @@ fn expr_tree_at<S: SpanSource>(expr: &syn::Expr, lines: &S, file: FileId) -> Exp
         ))),
         syn::Expr::Cast(cast) => ExprKind::Cast(Box::new(CastExpr {
             value: Box::new(expr_tree(&cast.expr, lines, file)),
-            ty: ty_src(&cast.ty),
+            ty: ty_src(&cast.ty, cfg),
         })),
         syn::Expr::Binary(binary) if assign_op(&binary.op).is_some() => {
             // `a op= b` is `a = a op b`, and that desugaring reads the place twice
@@ -8129,7 +8183,7 @@ fn expr_tree_at<S: SpanSource>(expr: &syn::Expr, lines: &S, file: FileId) -> Exp
                     }
                     if let Some(arguments) = leading_args.first() {
                         for argument in &arguments.args {
-                            match generic_arg_src(argument) {
+                            match generic_arg_src(argument, cfg) {
                                 Some(src) => type_args.push(src),
                                 None => {
                                     return ExprTree {
@@ -8157,7 +8211,7 @@ fn expr_tree_at<S: SpanSource>(expr: &syn::Expr, lines: &S, file: FileId) -> Exp
                                     // type: `generic_arg_src` reads it, and a
                                     // spelling it does not carry is refused by
                                     // name rather than dropped.
-                                    _ => match generic_arg_src(argument) {
+                                    _ => match generic_arg_src(argument, cfg) {
                                         Some(src) => type_args.push(src),
                                         None => {
                                             return ExprTree {
@@ -8688,14 +8742,15 @@ fn pat_tree<S: SpanSource>(pat: &syn::Pat, lines: &S, file: FileId) -> PatTree {
             alternatives: or.cases.iter().map(|case| pat_tree(case, lines, file)).collect(),
             span: lines.span_of(or.span(), file),
         },
-        // `&(a, b)`: a reference pattern over a tuple. The checker binds
-        // through it only where the payload local it matches against is an
-        // owned copy (an `Option` payload), so the bindings read by value
-        // exactly as rustc's through-reference bindings name the fields;
-        // any other reference pattern keeps its refusal below.
-        syn::Pat::Reference(reference) if matches!(&*reference.pat, syn::Pat::Tuple(_)) => {
-            pat_tree(&reference.pat, lines, file)
-        }
+        // `&P` / `&mut P`: a reference pattern. The inner pattern is matched
+        // against what the reference names, at every depth — `Some(&b)`, a
+        // tuple element (`for (i, &b) in …`) and a bare `&x` on a `match` over a
+        // reference all reach this arm.
+        syn::Pat::Reference(reference) => PatTree::Reference {
+            pattern: Box::new(pat_tree(&reference.pat, lines, file)),
+            mutable: reference.mutability.is_some(),
+            span: lines.span_of(reference.span(), file),
+        },
         // `[a, b, ..]`: the elements in order and where the `..` stands. A rest
         // binding (`rest @ ..`) is a subslice this build has no value for, so it is
         // refused by name rather than read as a plain `..`.
@@ -8738,7 +8793,6 @@ fn pat_tree<S: SpanSource>(pat: &syn::Pat, lines: &S, file: FileId) -> PatTree {
                 syn::Pat::Or(_) => "a `|` pattern".to_owned(),
                 syn::Pat::Range(_) => "a range pattern".to_owned(),
                 syn::Pat::Tuple(_) => "a tuple pattern".to_owned(),
-                syn::Pat::Reference(_) => "a reference pattern (`&…`)".to_owned(),
                 other => format!("the pattern `{}`", quote::quote!(#other)),
             };
             PatTree::Unsupported { what, span: lines.span_of(other.span(), file) }
@@ -11002,10 +11056,12 @@ impl BuiltinExpansion {
     }
 
     /// Read the file a `mod name;` names, for a module the parse phase never saw —
-    /// one a macro wrote, or one declared inside a module this walk loaded. `mod
-    /// x;` beside `dir` is `dir/x.rs` or `dir/x/mod.rs`, the by-name search rustc
-    /// uses; `#[path]` names its own file and is refused by name rather than read
-    /// from the wrong place. Returns the parsed items and the file they came from.
+    /// one a macro wrote, or one declared inside a module this walk loaded (an
+    /// `include!`ed fragment included). `mod x;` beside `dir` is `dir/x.rs` or
+    /// `dir/x/mod.rs`, the by-name search rustc uses; this walk reads no `#[path]`
+    /// attribute, so a declaration carrying one is refused by name rather than
+    /// read from the wrong place. Returns the parsed items and the file they came
+    /// from.
     ///
     /// The count is `INCLUDE_LIMIT`, shared with `include!`, so a module that
     /// (through a macro) declares itself again reads a bounded number of files and
@@ -11022,7 +11078,7 @@ impl BuiltinExpansion {
             diags.error(
                 busty_diag::Code::UNSUPPORTED,
                 span,
-                format!("a `#[path]` on `mod {name};` is not implemented in this build: it names its own file, and a module is otherwise resolved by name"),
+                format!("a `mod {name};` carrying `#[path]` that this walk loads (one a macro wrote, or one inside a module file it read — an `include!`ed fragment included) is not implemented in this build: this walk reads no `#[path]` attribute, and finds the file by name beside the declaring file"),
             );
             return None;
         }
