@@ -1821,24 +1821,44 @@ const CORE_STR: &str = r#"
             }
         }
 
+        /// Where the scalar ending at `end` begins: a UTF-8 continuation byte
+        /// (`0b10xxxxxx`) carries no lead, so walking back from `end - 1` stops
+        /// on the byte that heads the scalar. Text here is valid UTF-8 by
+        /// construction, so the walk always stops, and a four-byte scalar costs
+        /// three steps. A backward step needs this because a scalar's length is
+        /// written on its first byte, which is the byte a walk from the front
+        /// reads and a walk from the end does not.
+        fn scalar_start(text: &str, end: usize) -> usize {
+            let bytes = text.as_bytes();
+            let mut at = end - 1;
+            while at > 0 && (bytes[at] & 0xC0) == 0x80 {
+                at -= 1;
+            }
+            at
+        }
+
         /// `core::str::CharIndices`: the byte index and scalar at each step of
         /// a text, with the unconsumed remainder under `as_str`. A struct of
-        /// the text and the next index, walked by its own `next` — there is
-        /// no `Iterator` trait here for it to implement, so `next` is an
-        /// inherent method and a `for` loop over one is not its shape.
+        /// the text and the two ends of what is left, walked by its own `next` —
+        /// there is no `Iterator` trait here for it to implement, so `next` is an
+        /// inherent method and a `for` loop over one is not its shape. The window
+        /// has two bounds rather than one because a step from either end must
+        /// leave the other alone: `next` moves `index` up, `next_back` moves
+        /// `end` down, and `index >= end` is what "spent" means to both.
         #[derive(Clone, Debug)]
         pub struct CharIndices<'a> {
             text: &'a str,
             index: usize,
+            end: usize,
         }
 
         impl<'a> CharIndices<'a> {
             pub fn as_str(&self) -> &'a str {
-                &self.text[self.index..]
+                &self.text[self.index..self.end]
             }
 
             pub fn next(&mut self) -> Option<(usize, char)> {
-                if self.index >= self.text.len() {
+                if self.index >= self.end {
                     return None;
                 }
                 let start = self.index;
@@ -1847,25 +1867,52 @@ const CORE_STR: &str = r#"
                 Some((start, c))
             }
 
+            /// rustc's `DoubleEndedIterator::next_back`: the scalar whose bytes
+            /// end at `end`, answered with the byte offset a walk from the front
+            /// would have reported for it, so the two directions agree on the
+            /// index and not only on the scalar.
+            pub fn next_back(&mut self) -> Option<(usize, char)> {
+                if self.index >= self.end {
+                    return None;
+                }
+                let start = scalar_start(self.text, self.end);
+                let (c, _len) = decode_at(self.text, start);
+                self.end = start;
+                Some((start, c))
+            }
+
             pub fn peekable(self) -> PeekableCharIndices<'a> {
                 PeekableCharIndices { inner: self, peeked: None }
             }
+
+                        /// rustc's `DoubleEndedIterator::nth_back`, the backward walk's own
+            /// consumer: a provided method there, written here as an inherent one
+            /// because this build's traits carry no bodies.
+pub fn nth_back(&mut self, n: usize) -> Option<(usize, char)> {
+                let mut left = n;
+                while left > 0 && self.next_back().is_some() {
+                    left -= 1;
+                }
+                self.next_back()
+            }
         }
 
-        /// `core::str::Chars`: the scalars of a text, one per step.
+        /// `core::str::Chars`: the scalars of a text, one per step, in the same
+        /// window `CharIndices` keeps.
         #[derive(Clone, Debug)]
         pub struct Chars<'a> {
             text: &'a str,
             index: usize,
+            end: usize,
         }
 
         impl<'a> Chars<'a> {
             pub fn as_str(&self) -> &'a str {
-                &self.text[self.index..]
+                &self.text[self.index..self.end]
             }
 
             pub fn next(&mut self) -> Option<char> {
-                if self.index >= self.text.len() {
+                if self.index >= self.end {
                     return None;
                 }
                 let (c, len) = decode_at(self.text, self.index);
@@ -1873,8 +1920,32 @@ const CORE_STR: &str = r#"
                 Some(c)
             }
 
+            /// rustc's `DoubleEndedIterator::next_back`: the scalar ending at
+            /// `end`, decoded from its own first byte rather than from a count,
+            /// so a two-byte scalar steps the window down by two.
+            pub fn next_back(&mut self) -> Option<char> {
+                if self.index >= self.end {
+                    return None;
+                }
+                let start = scalar_start(self.text, self.end);
+                let (c, _len) = decode_at(self.text, start);
+                self.end = start;
+                Some(c)
+            }
+
             pub fn peekable(self) -> PeekableChars<'a> {
                 PeekableChars { inner: self, peeked: None }
+            }
+
+                        /// rustc's `DoubleEndedIterator::nth_back`, the backward walk's own
+            /// consumer: a provided method there, written here as an inherent one
+            /// because this build's traits carry no bodies.
+pub fn nth_back(&mut self, n: usize) -> Option<char> {
+                let mut left = n;
+                while left > 0 && self.next_back().is_some() {
+                    left -= 1;
+                }
+                self.next_back()
             }
         }
 
@@ -1887,15 +1958,16 @@ const CORE_STR: &str = r#"
         pub struct Bytes<'a> {
             text: &'a str,
             index: usize,
+            end: usize,
         }
 
         impl<'a> Bytes<'a> {
             pub fn as_str(&self) -> &'a str {
-                &self.text[self.index..]
+                &self.text[self.index..self.end]
             }
 
             pub fn next(&mut self) -> Option<u8> {
-                if self.index >= self.text.len() {
+                if self.index >= self.end {
                     return None;
                 }
                 let byte = self.text.as_bytes()[self.index];
@@ -1911,7 +1983,19 @@ const CORE_STR: &str = r#"
             /// only for a crate that names `ExactSizeIterator` — and `proc-macro2`
             /// asks `s.bytes().len()` without ever writing that name.
             pub fn len(&self) -> usize {
-                self.text.len() - self.index
+                self.end - self.index
+            }
+
+                        /// rustc's `DoubleEndedIterator::nth_back`, the backward walk's own
+            /// consumer: a provided method there, written here as an inherent one
+            /// because this build's traits carry no bodies.
+pub fn nth_back(&mut self, n: usize) -> Option<u8> {
+                let mut left = n;
+                while left > 0 && self.index < self.end {
+                    self.end -= 1;
+                    left -= 1;
+                }
+                self.next_back()
             }
         }
 
@@ -1930,6 +2014,21 @@ const CORE_STR: &str = r#"
                 let byte = self.text.as_bytes()[self.index];
                 self.index += 1;
                 Some(byte)
+            }
+        }
+
+        /// `Bytes` also walks from the end: a byte step is one byte whichever end
+        /// it comes from, so the backward step is the only thing this impl adds and
+        /// `.rev()` is the checker building a `Rev<Bytes>` and asking for it (rustc
+        /// spells the same walk through `DoubleEndedIterator`'s provided `nth_back`,
+        /// which is the inherent method above).
+        impl<'a> DoubleEndedIterator for Bytes<'a> {
+            fn next_back(&mut self) -> Option<u8> {
+                if self.index >= self.end {
+                    return None;
+                }
+                self.end -= 1;
+                Some(self.text.as_bytes()[self.end])
             }
         }
 
@@ -1990,13 +2089,13 @@ const CORE_STR: &str = r#"
         // the checker's calls into these constructors, by name.
         impl<'a> CharIndices<'a> {
             pub fn from_text(text: &'a str) -> CharIndices<'a> {
-                CharIndices { text, index: 0 }
+                CharIndices { text, index: 0, end: text.len() }
             }
         }
 
         impl<'a> Chars<'a> {
             pub fn from_text(text: &'a str) -> Chars<'a> {
-                Chars { text, index: 0 }
+                Chars { text, index: 0, end: text.len() }
             }
         }
 
@@ -2005,7 +2104,7 @@ const CORE_STR: &str = r#"
         /// a shape registration accepts).
         impl<'a> Bytes<'a> {
             pub fn from_text(text: &'a str) -> Bytes<'a> {
-                Bytes { text, index: 0 }
+                Bytes { text, index: 0, end: text.len() }
             }
         }
 
