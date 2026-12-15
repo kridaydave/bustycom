@@ -369,13 +369,39 @@ impl<'a> Checker<'a> {
                         // buffer travels with the value and no frame releases it
                         // twice.
                         TExprKind::Block(_) => {}
+                        // A receiver this pass *built* rather than bound — the
+                        // materialised sequence an `Option`/array `into_iter()`
+                        // answers — is a temporary that owns its buffer, so
+                        // gathering it is the same move: bind it once, then hand
+                        // the binding on. Refusing it is what `Some(4)
+                        // .into_iter().collect()` met, and rustc gathers that.
                         _ => {
-                            refusal(
-                                self.diags,
+                            let ty = Ty::Vec { elem };
+                            self.locals.push(LocalDecl {
+                                name: "<collected>".to_owned(),
+                                ty,
+                                mutable: false,
+                                param: false,
                                 span,
-                                "a `collect` on a sequence that is not a name (bind it to a `let` first, because gathering it moves its buffer)",
-                            );
-                            return Err(());
+                                scope: *self.scopes.last().unwrap_or(&0),
+                                moved: false,
+                                moved_paths: Vec::new(),
+                                init: true,
+                                assigned: true,
+                                untyped: false,
+                            });
+                            let local = (self.locals.len() - 1) as LocalId;
+                            prelude.push(TStmt::Let { local, init: Some(TExpr { ty, span, kind: receiver.kind }) });
+                            self.locals[local as usize].moved = true;
+                            let tail = TExpr { ty, span, kind: TExprKind::Local(local) };
+                            return Ok(Some(match prelude.is_empty() {
+                                true => tail,
+                                false => TExpr {
+                                    ty,
+                                    span,
+                                    kind: TExprKind::Block(TBlock { stmts: prelude, tail: Some(Box::new(tail)), ty, diverges: false }),
+                                },
+                            }));
                         }
                     }
                     let ty = Ty::Vec { elem };
