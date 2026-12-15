@@ -5462,6 +5462,38 @@ fn attr_run<'a>(metas: impl IntoIterator<Item = &'a syn::Meta>, cfg: Option<&Cfg
     run
 }
 
+/// Whether this attribute is a *lint level*, and so is inert where it stands: its
+/// whole job is to say how loudly a diagnostic is reported, and a diagnostic is not
+/// part of what a program runs.
+///
+/// The names, with what each one is able to move:
+///
+/// - `allow` — lowers a lint to silence, so the diagnostic it suppresses is all it
+///   can change;
+/// - `warn` — raises a lint to a warning, which fails no build;
+/// - `deny` — raises a lint to an error, and this build has no lint that can fail a
+///   compile, so there is nothing here to turn into one (the same reading
+///   `classify_inner_attr` and the resolver's attribute table take);
+/// - `forbid` — `deny` that no narrower scope may lower, which constrains other
+///   lint attributes and still no code;
+/// - `expect` — `allow` plus the assertion that the lint fires, a claim about
+///   diagnostics and nothing else.
+///
+/// A statement is a position rustc accepts exactly this family on and no other:
+/// under rustc 1.100.1 `#[allow(unused_mut)] let mut p = 1;`, `#[warn(unused)] let
+/// x = 1;`, and the `deny`, `forbid` and `expect` spellings all build and print
+/// what they print without the attribute, while `#[repr(C)]`, `#[inline]` and
+/// `#[track_caller]` on a statement are errors — `the `repr(C)` attribute cannot be
+/// used on statements`. So the line is drawn per name rather than by shape: a name
+/// that is not in this list still refuses by name
+/// (`a_lint_level_on_a_statement_is_dropped_and_an_effectful_one_refuses` holds that
+/// direction), and adding one is the assertion that it changes nothing at run time — a decision
+/// to take deliberately, since `#[track_caller]` decides what a panic prints and is
+/// inert nowhere.
+fn lint_level_attr(path: &str) -> bool {
+    matches!(path, "allow" | "warn" | "deny" | "forbid" | "expect")
+}
+
 /// Whether the attributes written on this node keep it in the build: no
 /// `#[cfg]` is `false` — however many `cfg_attr`s it was written inside — and a
 /// `#[test]`/`#[bench]` item in a block is `#[cfg(test)]` too, so it is dropped
@@ -7613,14 +7645,18 @@ fn stmt_tree_inner<S: SpanSource>(s: &syn::Stmt, lines: &S, file: FileId) -> Stm
     // hold), so a statement that reaches here has lost its attribute to that
     // judgement and lowers as itself — `proc-macro2` writes
     // `#[cfg(not(span_locations))] let _ = cursor;` on every target. What a
-    // `#[cfg_attr]` *wrote* is a different matter: a statement has no rule for an
-    // attribute of its own, so a produced one is refused, and the refusal names
-    // what the predicate produced rather than the meta-attribute that produced it.
-    let produced = match s {
-        syn::Stmt::Macro(m) => attr_run(m.attrs.iter().map(|attr| &attr.meta), cfg).carried.into_iter().next(),
-        syn::Stmt::Local(l) => attr_run(l.attrs.iter().map(|attr| &attr.meta), cfg).carried.into_iter().next(),
-        _ => None,
+    // `#[cfg_attr]` *wrote* is a different matter: the attributes a statement
+    // answers for are the ones that survived, and a lint level among them is inert
+    // — it decides how loudly a diagnostic is reported and nothing about what runs
+    // ([`lint_level_attr`]). A produced attribute that is not a lint level is
+    // refused, and the refusal names what the predicate produced rather than the
+    // meta-attribute that produced it.
+    let carried = match s {
+        syn::Stmt::Macro(m) => attr_run(m.attrs.iter().map(|attr| &attr.meta), cfg).carried,
+        syn::Stmt::Local(l) => attr_run(l.attrs.iter().map(|attr| &attr.meta), cfg).carried,
+        _ => Vec::new(),
     };
+    let produced = carried.into_iter().find(|attr| !lint_level_attr(&attr.path));
     if let Some(attr) = produced {
         return StmtTree {
             span: lines.span_of(s.span(), file),
