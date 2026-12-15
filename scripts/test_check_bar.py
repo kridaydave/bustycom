@@ -29,9 +29,13 @@ import check_bar  # noqa: E402
 def _row(name="bin:hello", own=13.26, tree=7.04, own_reps=5, status="measured",
          own_claimable=True, tree_claimable=True, rustc_own=79_776, bustc_own=6_024,
          rustc_tree=120_048, bustc_tree=17_032, own_range=None):
+    # `bytes` is the artifact each arm wrote: a row priced without it is a row priced
+    # on a compiler that may have produced nothing, which is what `_produced_kb` is for.
     row = {"input": name, "status": status, "children": True,
-           "arms": {"rustc": {"median_kb": rustc_tree, "process_peak_kb": [rustc_own] * 2},
-                    "bustc": {"median_kb": bustc_tree, "process_peak_kb": [bustc_own] * 2}}}
+           "arms": {"rustc": {"median_kb": rustc_tree, "process_peak_kb": [rustc_own] * 2,
+                              "bytes": 4_336_168},
+                    "bustc": {"median_kb": bustc_tree, "process_peak_kb": [bustc_own] * 2,
+                              "bytes": 4_096}}}
     if status == "measured":
         row["own_ratio"] = {"value": own,
                             "range": list(own_range or [own - 0.1, own + 0.1]),
@@ -47,7 +51,8 @@ def _row(name="bin:hello", own=13.26, tree=7.04, own_reps=5, status="measured",
 def _payload(rows, cpu="AMD EPYC 9V74 80-Core Processor", noise="quiet"):
     return {"ok": True, "reps": 5, "warmup": 1, "rows": rows,
             "host": {"hostname": "here", "kernel": "6.1.0", "cpu": cpu,
-                     "noise": {"level": noise}},
+                     "noise": {"level": noise,
+                               "can_claim_differences": noise == "quiet"}},
             "bustc": {"path": "/nonexistent/bustc", "md5": "06c927c578a39408938571d341f72e52"},
             "rustc": {"vV": "rustc 1.96.1 (31fca3adb 2026-06-26)\n"}}
 
@@ -892,6 +897,123 @@ class TheRecordIsAClaimAboutItsClass(unittest.TestCase):
         self.assertTrue(check_bar._recorded_elsewhere(row, recorded["bin:hello"]))
         row["_class"]["cpu"] = "AMD EPYC"
         self.assertFalse(check_bar._recorded_elsewhere(row, recorded["bin:hello"]))
+
+
+class TheGatePricesWhatItNames(unittest.TestCase):
+    """The merge block has to judge the rungs it says it judges.
+
+    Three ways it did not, each measured on 15 Dec:
+
+      * `measure()` passed `--portable ""`, so the artifact the gate read contained no
+        portable row at all -- and the portable rungs are the ones closest to the bar.
+        A tree the workflow calls judged could be under it and green here.
+      * nothing read the host's own noise reading, so a sweep taken at load 19.58 with
+        `can_claim_differences: false` was priced and exited 0.
+      * nothing required the compiler to have produced an artifact, so `/bin/true`
+        standing in for `bustc` read 3615.09x and "every priced rung clears 10x".
+    """
+
+    WORKFLOW = os.path.join(os.path.dirname(HERE), ".github", "workflows", "busty.yml")
+
+    def test_the_sweep_this_gate_reads_contains_the_portable_rungs(self):
+        seen = {}
+
+        class Done:
+            returncode = 0
+            stdout = ""
+            stderr = ""
+
+        def fake_run(cmd, **kwargs):
+            seen["cmd"] = cmd
+            return Done()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            real = check_bar.subprocess.run
+            check_bar.subprocess.run = fake_run
+            try:
+                check_bar.measure("/repo", "/repo/compiler/target/release/bustc",
+                                  [{"kind": "bin", "name": "bin:hello", "path": "/repo/b/main.rs"}],
+                                  check_bar.TIERS, 3, 1, tmp, 60)
+            finally:
+                check_bar.subprocess.run = real
+        cmd = seen["cmd"]
+        portable = cmd[cmd.index("--portable") + 1]
+        self.assertEqual(portable, "2k,20k",
+                         "the bar is stated on the portable rungs; the sweep has to measure them")
+        self.assertIn("/repo/b/main.rs", cmd[cmd.index("--bins") + 1])
+        self.assertIn("10k", cmd[cmd.index("--tiers") + 1])
+
+    def test_a_busy_host_is_not_judged_and_says_re_run(self):
+        payload = _payload([_row(own=12.0)], noise="busy")
+        payload["host"]["noise"].update({"can_claim_differences": False,
+                                         "load": {"load1": 19.58, "threads": 4, "normalized": 4.9},
+                                         "flags": ["load 19.58 on 4 threads (4.9x); other work "
+                                                   "is running"],
+                                         # The host as the sweep found it, which is the
+                                         # reading the verdict judges.
+                                         "before": {"level": "busy",
+                                                    "load": {"load1": 19.63, "threads": 4}}})
+        verdict = check_bar.judge(payload)
+        self.assertFalse(verdict["ok"], "a busy host was priced and passed")
+        self.assertTrue(verdict.get("unmeasurable"))
+        message = " ".join(verdict["problems"])
+        self.assertIn("not measurable", message)
+        self.assertIn("load 19.63", message)
+        self.assertIn("re-run", message)
+        self.assertEqual(check_bar._report(False, verdict["problems"], False,
+                                           dict(verdict)), 6,
+                         "a busy host is its own exit code, not a skip and not a violation")
+
+    def test_a_reading_that_cannot_claim_a_difference_is_not_measured(self):
+        payload = _payload([_row(own=12.0)])
+        payload["host"]["noise"]["can_claim_differences"] = False
+        verdict = check_bar.judge(payload)
+        self.assertFalse(verdict["ok"])
+        self.assertIn("not measurable", " ".join(verdict["problems"]))
+
+    def test_an_artifact_with_no_noise_reading_is_not_measured(self):
+        payload = _payload([_row(own=12.0)])
+        payload["host"].pop("noise")
+        verdict = check_bar.judge(payload)
+        self.assertFalse(verdict["ok"])
+        self.assertIn("does not record the host's noise", " ".join(verdict["problems"]))
+
+    def test_a_compiler_that_wrote_nothing_is_not_a_measurement(self):
+        # The `/bin/true` reading, as an artifact: exit 0, a tiny peak, no output.
+        row = _row(own=3615.09, tree=7.48, rustc_own=82_600, bustc_own=18_300)
+        row["arms"]["bustc"]["bytes"] = None
+        verdict = check_bar.judge(_payload([row]))
+        self.assertFalse(verdict["ok"], "a run that produced no artifact was priced as a pass")
+        self.assertIn("wrote no artifact", " ".join(verdict["problems"]))
+        self.assertEqual(check_bar._report(False, verdict["problems"], False, dict(verdict)), 2)
+
+    def test_a_quiet_host_that_produced_its_artifact_still_passes(self):
+        verdict = check_bar.judge(_payload([_row(own=10.81)]))
+        self.assertTrue(verdict["ok"], verdict["problems"])
+
+    def test_the_sweeps_own_load_does_not_refuse_an_honest_row(self):
+        # Measured on cox.local, 1369e5026: quiet (0.22) before the sweep, busy (1.84)
+        # after it, A/A 1.000 immediately after. A 40-rep run on two cores is enough work
+        # to raise its own 1-minute load, so the closing reading describes the measurement.
+        payload = _payload([_row(own=11.84)], noise="busy")
+        payload["host"]["noise"].update({"can_claim_differences": False,
+                                         "load": {"load1": 1.84, "threads": 2, "normalized": 0.92},
+                                         "flags": ["load 1.84 on 2 threads (0.92x); other work "
+                                                   "is running"],
+                                         "before": {"level": "quiet",
+                                                    "load": {"load1": 0.22, "threads": 2}}})
+        verdict = check_bar.judge(payload)
+        self.assertTrue(verdict["ok"], verdict["problems"])
+        self.assertIn("when this sweep began", verdict["host_note"] or "")
+
+    def test_the_lane_goes_red_when_the_host_was_busy(self):
+        with open(self.WORKFLOW) as f:
+            text = f.read()
+        start = text.index("- name: Assert the 10x bar on the compiler's own peak")
+        step = text[start:text.index("\n\n      - name:", start)]
+        self.assertIn("6)", step)
+        self.assertIn("re-run this lane", step)
+        self.assertIn("exit 6", step)
 
 
 if __name__ == "__main__":
