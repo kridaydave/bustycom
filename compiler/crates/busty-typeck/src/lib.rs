@@ -17431,7 +17431,7 @@ self.is_place(base)
                     });
                 }
                 if let ("unwrap", 0) = (name, args.len()) {
-                    self.consume_option_receiver(receiver_local, Ty::Option { elem }, span)?;
+                    self.consume_option_receiver(&mut receiver_expr, receiver, receiver_local, Ty::Option { elem }, span)?;
                     return Ok(TExpr {
                         ty: elem.ty(self.store),
                         span,
@@ -17439,7 +17439,7 @@ self.is_place(base)
                     });
                 }
                 if let ("unwrap_or", 1) = (name, args.len()) {
-                    self.consume_option_receiver(receiver_local, Ty::Option { elem }, span)?;
+                    self.consume_option_receiver(&mut receiver_expr, receiver, receiver_local, Ty::Option { elem }, span)?;
                     let elem_ty = elem.ty(self.store);
                     let default = self.check_expr_temp_ok(&args[0], Some(elem_ty))?;
                     let default = self.coerce(span, elem_ty, default)?;
@@ -17455,7 +17455,7 @@ self.is_place(base)
                 // written out; a payload whose default is a body this build cannot
                 // run is refused by name instead.
                 if let ("unwrap_or_default", 0) = (name, args.len()) {
-                    self.consume_option_receiver(receiver_local, Ty::Option { elem }, span)?;
+                    self.consume_option_receiver(&mut receiver_expr, receiver, receiver_local, Ty::Option { elem }, span)?;
                     let elem_ty = elem.ty(self.store);
                     let Some(default) = self.default_value(elem_ty, span) else {
                         refusal(
@@ -17478,7 +17478,7 @@ self.is_place(base)
                 // option has a payload, `d` where it has none. The default and the
                 // function's answer are one type, settled from whichever side names it.
                 if let ("map_or", 2) = (name, args.len()) {
-                    self.consume_option_receiver(receiver_local, Ty::Option { elem }, span)?;
+                    self.consume_option_receiver(&mut receiver_expr, receiver, receiver_local, Ty::Option { elem }, span)?;
                     let elem_ty = elem.ty(self.store);
                     let fresh = self.fresh_generic(span);
                     let default = self.check_expr_temp_ok(&args[0], Some(fresh))?;
@@ -17519,7 +17519,7 @@ self.is_place(base)
                 }
                 // `o.map(f)`: `Some(f(payload))` where there is a payload.
                 if let ("map", 1) = (name, args.len()) {
-                    self.consume_option_receiver(receiver_local, Ty::Option { elem }, span)?;
+                    self.consume_option_receiver(&mut receiver_expr, receiver, receiver_local, Ty::Option { elem }, span)?;
                     let elem_ty = elem.ty(self.store);
                     let fresh = self.fresh_generic(span);
                     let hint = FnSig { unsafety: false, params: vec![elem_ty], ret: fresh };
@@ -17569,7 +17569,7 @@ self.is_place(base)
                 // `o.and_then(f)`: `f(payload)` where there is a payload — the
                 // closure answers an `Option`, and that option is the result.
                 if let ("and_then", 1) = (name, args.len()) {
-                    self.consume_option_receiver(receiver_local, Ty::Option { elem }, span)?;
+                    self.consume_option_receiver(&mut receiver_expr, receiver, receiver_local, Ty::Option { elem }, span)?;
                     let elem_ty = elem.ty(self.store);
                     let fresh = self.fresh_generic(span);
                     let hint = FnSig { unsafety: false, params: vec![elem_ty], ret: fresh };
@@ -17645,7 +17645,7 @@ self.is_place(base)
                 // `FnOnce(&T) -> bool`, and a closure written in place is checked
                 // against exactly that.
                 if let ("filter", 1) = (name, args.len()) {
-                    self.consume_option_receiver(receiver_local, Ty::Option { elem }, span)?;
+                    self.consume_option_receiver(&mut receiver_expr, receiver, receiver_local, Ty::Option { elem }, span)?;
                     let seen = match elem {
                         ElemTy::Adt(def) => Ty::Ref { def, mutable: false },
                         other => Ty::PrimRef { elem: other, mutable: false },
@@ -17694,7 +17694,7 @@ self.is_place(base)
                 // through `expected`; anything left open falls back when the body is
                 // done, like every other element this build materialises.
                 if let ("into_iter", 0) = (name, args.len()) {
-                    self.consume_option_receiver(receiver_local, Ty::Option { elem }, span)?;
+                    self.consume_option_receiver(&mut receiver_expr, receiver, receiver_local, Ty::Option { elem }, span)?;
                     if let Some(Ty::Vec { elem: want }) = expected.map(|ty| self.representative(ty)) {
                         let _ = self.unify(elem.ty(self.store), want.ty(self.store));
                     }
@@ -17708,7 +17708,7 @@ self.is_place(base)
                 // and a closure whose body cannot return is the other way to write it
                 // — `|| process::exit(1)` answers nothing at all.
                 if let ("unwrap_or_else", 1) = (name, args.len()) {
-                    self.consume_option_receiver(receiver_local, Ty::Option { elem }, span)?;
+                    self.consume_option_receiver(&mut receiver_expr, receiver, receiver_local, Ty::Option { elem }, span)?;
                     let elem_ty = elem.ty(self.store);
                     // A closure written in place is checked against the signature
                     // rustc's bound gives it, which is where its return type comes
@@ -17757,7 +17757,7 @@ self.is_place(base)
                 // answer with the binding's value the call consumed.
                 if let ("or_else", 1) = (name, args.len()) {
                     let opt_ty = Ty::Option { elem };
-                    self.consume_option_receiver(receiver_local, opt_ty, span)?;
+                    self.consume_option_receiver(&mut receiver_expr, receiver, receiver_local, opt_ty, span)?;
                     let hint = FnSig { unsafety: false, params: Vec::new(), ret: opt_ty };
                     let closure = match &args[0].kind {
                         ExprKind::Closure(payload) => {
@@ -20918,11 +20918,20 @@ self.is_place(base)
     /// buffer handed to two owners and freed twice. An `Option` whose payload is
     /// `Copy` is itself `Copy`, and such a binding is read again legally, so only
     /// a non-`Copy` option records the move.
-    fn consume_option_receiver(&mut self, local: Option<LocalId>, ty: Ty, span: Span) -> Result<(), ()> {
-        let Some(local) = local else { return Ok(()) };
+    fn consume_option_receiver(
+        &mut self,
+        receiver_expr: &mut TExpr,
+        syntax: &ExprTree,
+        local: Option<LocalId>,
+        ty: Ty,
+        span: Span,
+    ) -> Result<(), ()> {
         if self.copy_on_read(ty) {
             return Ok(());
         }
+        let Some(local) = local else {
+            return self.take_option_field(receiver_expr, syntax, span);
+        };
         let decl = &mut self.locals[local as usize];
         if decl.moved {
             let name = decl.name.clone();
@@ -20931,6 +20940,77 @@ self.is_place(base)
         }
         decl.moved = true;
         Ok(())
+    }
+
+    /// A consuming `Option` method whose receiver is a *field* place: the payload
+    /// is moved out of the slot, so the slot has to be cut — zeroed — or the glue
+    /// that walks the parent later frees the buffer the answer now owns.
+    ///
+    /// A field read as a value already does this bookkeeping (`s.f` is a partial
+    /// move: the read takes the value and `TExprKind::Move` empties the slot), but a
+    /// field read as a *receiver* was an ordinary `Read`, and `s.f.unwrap()` printed
+    /// the right answer and then aborted with `free(): double free detected in
+    /// tcache 2`. The checks are the ones that read makes: the place must not be
+    /// behind a reference or a captured environment, its parent must not implement
+    /// `Drop`, the value must be one whose zeroes release nothing, and no live
+    /// borrow may be watching it.
+    fn take_option_field(&mut self, receiver_expr: &mut TExpr, syntax: &ExprTree, span: Span) -> Result<(), ()> {
+        let TExprKind::Read { place } = &receiver_expr.kind else { return Ok(()) };
+        if place.projections.is_empty() || !self.owns_a_read_value(receiver_expr.ty) {
+            return Ok(());
+        }
+        let place = place.clone();
+        let written = self.receiver_text(syntax, &place);
+        if self.place_through_env(&place) {
+            refusal(
+                self.diags,
+                span,
+                &format!("moving a field out of a value a closure captured (`{written}`)"),
+            );
+            return Err(());
+        }
+        if self.place_behind_ref(&place).is_some() {
+            self.diags.error(
+                Code::MOVE_OUT_OF_REF,
+                span,
+                format!(
+                    "cannot move out of `{written}` which is behind a reference: the borrow promises the storage stays where it is, and a move would empty it"
+                ),
+            );
+            return Err(());
+        }
+        if let Some(parent) = self.parent_with_drop(&place) {
+            self.diags.error(
+                Code::MOVE_OUT_OF_DROP,
+                span,
+                format!("cannot move out of type `{}`, which implements the `Drop` trait", self.shown(Ty::Adt(parent))),
+            );
+            return Err(());
+        }
+        if !self.cut_from_place(receiver_expr.ty) {
+            refusal(self.diags, span, &format!("moving a field out of a struct (`{written}`)"));
+            return Err(());
+        }
+        if self.live_borrow_of(&place).is_some() {
+            self.diags.error(
+                Code::MOVE_WHILE_BORROWED,
+                span,
+                format!("cannot move out of `{written}` because it is borrowed"),
+            );
+            return Err(());
+        }
+        self.note_field_move(&place, &written, span)?;
+        receiver_expr.kind = TExprKind::Move { place };
+        Ok(())
+    }
+
+    /// How a refusal names the place a consuming method took: the field syntax the
+    /// program wrote when it wrote one, and the binding's own name otherwise.
+    fn receiver_text(&self, syntax: &ExprTree, place: &TPlace) -> String {
+        if let ExprKind::Field(payload) = &syntax.kind {
+            return field_text(&payload.base, &payload.field);
+        }
+        self.locals.get(place.local as usize).map(|decl| decl.name.clone()).unwrap_or_default()
     }
 
     fn as_ref_call(
