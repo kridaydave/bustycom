@@ -1806,17 +1806,19 @@ pub(crate) const FRAGMENTS: &[(&str, &str)] = &[
 "#),
     // always
     ("", r#"    /// `std::num`: rustc re-exports `core::num` here, and a crate reaches the
-    /// wrappers through whichever of the two paths it writes. The items stay
-    /// declared in `core::num`, so `std::num::Wrapping` and `core::num::Wrapping`
-    /// are one type rather than two that happen to share a shape.
-    pub mod num {
-        pub use crate::core::num::{
-            FpCategory, NonZeroI128, NonZeroI16, NonZeroI32, NonZeroI64, NonZeroI8, NonZeroIsize,
-            NonZeroU128, NonZeroU16, NonZeroU32, NonZeroU64, NonZeroUsize, Saturating,
-            TryFromIntError, Wrapping,
-        };
-    }
 
+"#),
+    // num
+    //
+    // `std::num` re-exports `core::num`, and that floor module is demand-only: a crate
+    // that names none of these pays for neither. The `pub use` is one line because
+    // `declared_names` reads a re-export from the line it is written on — a brace list
+    // wrapped across two declares nothing, and the fragment is then kept only by the
+    // word `num` rather than by every name it serves.
+    ("num", r#"    /// wrappers through whichever of the two paths it writes. The items stay
+    pub mod num {
+        pub use crate::core::num::{FpCategory, NonZeroI128, NonZeroI16, NonZeroI32, NonZeroI64, NonZeroI8, NonZeroIsize, NonZeroU128, NonZeroU16, NonZeroU32, NonZeroU64, NonZeroUsize, Saturating, TryFromIntError, Wrapping};
+    }
 "#),
     // alloc
     //
@@ -5544,9 +5546,9 @@ const STD_PTR: &str = r#"    pub use crate::core::ptr;
 
 /// Every module a crate may reach without needing: the `std` modules this build
 /// declares that a program which never names them pays nothing for.
-pub const DEMANDED: [&str; 21] = [
+pub const DEMANDED: [&str; 22] = [
     "sync", "cell", "collections", "io", "fs", "env", "ffi", "path", "os", "process", "thread", "time", "rc", "backtrace",
-    "text", "net", "mem", "cmp", "ops", "core_num_ops", "alloc",
+    "text", "net", "mem", "cmp", "ops", "core_num_ops", "alloc", "num"
 ];
 
 /// Write the surface one crate sees into `into`: every fragment every crate needs,
@@ -6318,6 +6320,146 @@ pub fn names_exact_size<'a>(texts: impl Iterator<Item = &'a str>) -> bool {
 pub fn names_vec_into_iter<'a>(texts: impl Iterator<Item = &'a str>) -> bool {
     texts.into_iter().any(|text| code_names(text, "IntoIter"))
 }
+
+
+/// Whether the crate names `core::hint`'s surface.
+///
+/// Two functions whose bodies are promises rather than work, and a crate that writes
+/// neither resolves nothing in the module.
+pub fn names_hint<'a>(texts: impl Iterator<Item = &'a str>) -> bool {
+    const WORDS: &[&str] = &["black_box", "unreachable_unchecked", "hint"];
+    texts.into_iter().any(|text| WORDS.iter().any(|word| code_names(text, word)))
+}
+
+/// Whether the crate names `core::marker`'s surface: the two auto traits a crate binds
+/// with `impl Send for`, and `PhantomData`.
+///
+/// Eager in the safe direction for the words a crate writes without meaning the traits
+/// (`Send`/`Sync` in a doc comment are skipped, one in a signature is a bound this
+/// module has to answer).
+pub fn names_marker<'a>(texts: impl Iterator<Item = &'a str>) -> bool {
+    const WORDS: &[&str] = &["PhantomData", "Send", "Sync", "marker", "thread", "spawn"];
+    let mut words: std::collections::HashSet<&'a str> = std::collections::HashSet::new();
+    for text in texts {
+        collect_words(text, &mut words);
+    }
+    WORDS.iter().any(|name| words.contains(name))
+}
+
+/// Whether the crate formats a value with `{:?}`, or names a macro that formats its
+/// arguments that way.
+///
+/// The scalar `Debug` impls have no name a crate must spell: `println!("{:?}", x)` reaches
+/// the impl for `x`'s type through the placeholder alone, and `assert_eq!` formats both
+/// sides through `Debug` in an expansion this compiler writes. So the scan reads the
+/// placeholders inside string literals as well as the names.
+pub fn names_debug_format<'a>(texts: impl Iterator<Item = &'a str>) -> bool {
+    const WORDS: &[&str] = &["assert_eq", "assert_ne", "dbg"];
+    texts.into_iter().any(|text| WORDS.iter().any(|word| code_names(text, word)) || formats_debug(text))
+}
+
+/// Whether a text's string literals carry a `?` placeholder: `{:?}`, `{:#?}`, `{0:?}`,
+/// `{x:?}`, `{:>8?}`. `{{` is an escaped brace and opens no placeholder.
+fn formats_debug(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] != b'"' {
+            index += 1;
+            continue;
+        }
+        let start = index + 1;
+        index += 1;
+        while index < bytes.len() {
+            match bytes[index] {
+                b'\\' => index += 2,
+                b'"' => break,
+                _ => index += 1,
+            }
+        }
+        if placeholder_asks_debug(&text[start..index.min(text.len())]) {
+            return true;
+        }
+        index += 1;
+    }
+    false
+}
+
+/// Whether one literal's placeholders ask for `Debug`: the spec between a `:` and its
+/// closing `}` carries a `?`.
+fn placeholder_asks_debug(literal: &str) -> bool {
+    let bytes = literal.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] != b'{' {
+            index += 1;
+            continue;
+        }
+        if bytes.get(index + 1) == Some(&b'{') {
+            index += 2;
+            continue;
+        }
+        let Some(close) = literal[index..].find('}') else { return false };
+        let placeholder = &literal[index + 1..index + close];
+        if let Some((_, spec)) = placeholder.split_once(':') {
+            if spec.contains('?') {
+                return true;
+            }
+        }
+        index += close + 1;
+    }
+    false
+}
+
+
+/// Whether the crate names an item `core::num` declares.
+///
+/// The module is the two wrappers, the twelve `NonZero` members, the float kinds and
+/// the conversion error: 204 lines spliced into every crate, and a crate that names
+/// none of them has nothing in it to resolve. `hello` is such a crate.
+///
+/// A word scan rather than a declaration walk, because the answer feeds the floor's
+/// own splice (`Floor::num`) and the surface's `std::num` is decided by the same
+/// names — see [`NUM_NAMES`] for the two entries that are not the module's own
+/// declarations.
+pub fn names_num<'a>(texts: impl Iterator<Item = &'a str>) -> bool {
+    let mut words: std::collections::HashSet<&'a str> = std::collections::HashSet::new();
+    for text in texts {
+        collect_words(text, &mut words);
+    }
+    NUM_NAMES.iter().any(|name| words.contains(name))
+}
+
+/// The names a crate spells to reach `core::num`. Every item the module declares
+/// `pub`, and `the_num_names_cover_every_item_the_module_declares` in the pipeline
+/// fails on one it gains without the scan learning it.
+///
+/// Two entries are not declarations of the module. `classify` is a float's own
+/// method and answers a `FpCategory`, so `1.5f32.classify()` reaches the module
+/// without writing the enum's name. `from_str_radix` is an integer's associated
+/// function: it is a row the checker answers today, and the radix parsers are
+/// declared in `core::num` by the impl-set split (#763), so a crate that writes the
+/// call keeps the module whether or not that landing is in.
+pub const NUM_NAMES: &[&str] = &[
+    "FpCategory",
+    "NonZeroI128",
+    "NonZeroI16",
+    "NonZeroI32",
+    "NonZeroI64",
+    "NonZeroI8",
+    "NonZeroIsize",
+    "NonZeroU128",
+    "NonZeroU16",
+    "NonZeroU32",
+    "NonZeroU64",
+    "NonZeroU8",
+    "NonZeroUsize",
+    "Saturating",
+    "TryFromIntError",
+    "Wrapping",
+    "classify",
+    "from_str_radix",
+];
 
 /// Whether the crate reaches the `proc_macro` crate. `extern crate proc_macro;` is
 /// the only item that binds it — rustc keeps `proc_macro` out of the extern prelude

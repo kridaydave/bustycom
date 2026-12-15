@@ -549,6 +549,10 @@ pub enum TExprKind {
     /// `a == b` over two sequences of one element type: both places, the stride
     /// an element sits at, and the kind the elements compare by.
     VecEq { left: TPlace, right: TPlace, stride: u64, kind: u8 },
+    /// `a < b` (and the other three) over two sequences of one element type: the
+    /// runtime walks the two buffers and answers the order as a sign — rustc's
+    /// lexicographic `Ord for [T]`, where the length decides last.
+    VecOrd { left: TPlace, right: TPlace, stride: u64, kind: u8, op: BinOp },
     /// A string literal: its text, which the backend writes as one constant.
     Str(String),
     /// `()`, the unit value.
@@ -1380,6 +1384,10 @@ pub enum TPat {
     /// A literal pattern. The span is carried so a scrutinee that was still an
     /// inference variable at check time can be range-checked once it resolves.
     Int { value: i128, span: Span },
+    /// A range pattern: the value matches when it is at least `lo` and at most
+    /// `hi` (`inclusive`) or below it. Both ends are scalars as written, so a
+    /// `char` range carries its code points.
+    IntRange { lo: i128, hi: i128, inclusive: bool, span: Span },
     /// An enum variant or a struct, with the projection each bound field was read
     /// from. `tagged` is whether the shape has more than one variant to tell
     /// apart: a struct and a one-variant enum need no tag test.
@@ -1645,6 +1653,9 @@ fn note_cover(covered: &mut Vec<Cover>, pattern: &TPat) {
         // this build cannot enumerate an integer's range: the `_` arm is what
         // makes such a match exhaustive.
         TPat::Int { .. } => {}
+        // A range covers a span of an integer or a `char`, and neither range can
+        // be enumerated: `_` is what makes such a match exhaustive.
+        TPat::IntRange { .. } => {}
         // A nested pattern covers `Some(_)` only as far as it covers the payload:
         // `Some(Some(n))` covers one tag of the payload and `Some(_)` covers it
         // all, and the two differ in whether `Some(None)` has an arm.
@@ -1713,8 +1724,8 @@ fn refresh_captures(store: &mut Store, res: &mut busty_resolve::Resolution, id: 
     // exactly the rule every other type in the body gets at this point.
     let settled_sig = FnSig {
         unsafety: row.sig.unsafety,
-        params: row.sig.params.iter().map(|param| resolve_ty(store, *param, vars, generic)).collect(),
-        ret: resolve_ty(store, row.sig.ret, vars, generic),
+        params: row.sig.params.iter().map(|param| resolve_ty(store, res, *param, vars, generic)).collect(),
+        ret: resolve_ty(store, res, row.sig.ret, vars, generic),
     };
     if settled_sig.params != row.sig.params || settled_sig.ret != row.sig.ret {
         if let Some(store_row) = store.closures.get_mut(id as usize) {
@@ -1725,7 +1736,7 @@ fn refresh_captures(store: &mut Store, res: &mut busty_resolve::Resolution, id: 
     let mut changed = false;
     let mut captures = row.captures.clone();
     for capture in captures.iter_mut() {
-        let resolved = resolve_ty(store, capture.ty, vars, generic);
+        let resolved = resolve_ty(store, res, capture.ty, vars, generic);
         if resolved != capture.ty {
             capture.ty = resolved;
             changed = true;
@@ -1751,31 +1762,84 @@ fn refresh_captures(store: &mut Store, res: &mut busty_resolve::Resolution, id: 
 /// `__ptr<Option<?0>>` — the address is the pointee row's, and the payload is a
 /// variable one level in — so resolving only the top of the type left codegen a
 /// `&{temporary}` it could not lay out.
-fn resolve_ty(store: &mut Store, ty: Ty, vars: &[VarCell], generic: &[(Option<Ty>, Span)]) -> Ty {
+fn resolve_ty(
+    store: &mut Store,
+    res: &mut busty_resolve::Resolution,
+    ty: Ty,
+    vars: &[VarCell],
+    generic: &[(Option<Ty>, Span)],
+) -> Ty {
     match ty {
         Ty::IntVar(index) => match vars.get(index as usize).and_then(|cell| cell.bound) {
-            Some(bound) => resolve_ty(store, bound, vars, generic),
+            Some(bound) => resolve_ty(store, res, bound, vars, generic),
             None => Ty::Int(IntTy::I32),
         },
         Ty::FloatVar(index) => match vars.get(index as usize).and_then(|cell| cell.bound) {
-            Some(bound) => resolve_ty(store, bound, vars, generic),
+            Some(bound) => resolve_ty(store, res, bound, vars, generic),
             None => Ty::Float(busty_store::FloatTy::F64),
         },
         Ty::GenVar(index) => match generic.get(index as usize).and_then(|(bound, _)| *bound) {
-            Some(bound) => resolve_ty(store, bound, vars, generic),
+            Some(bound) => resolve_ty(store, res, bound, vars, generic),
             None => ty,
         },
-        Ty::Option { elem } => Ty::Option { elem: resolve_elem_ty(store, elem, vars, generic) },
-        Ty::Vec { elem } => Ty::Vec { elem: resolve_elem_ty(store, elem, vars, generic) },
-        Ty::Slice { elem, mutable } => Ty::Slice { elem: resolve_elem_ty(store, elem, vars, generic), mutable },
-        Ty::Array { elem, len } => Ty::Array { elem: resolve_elem_ty(store, elem, vars, generic), len },
-        Ty::PrimRef { elem, mutable } => Ty::PrimRef { elem: resolve_elem_ty(store, elem, vars, generic), mutable },
-        Ty::OptRef { elem, mutable } => Ty::OptRef { elem: resolve_elem_ty(store, elem, vars, generic), mutable },
+        Ty::Option { elem } => Ty::Option { elem: resolve_elem_ty(store, res, elem, vars, generic) },
+        Ty::Vec { elem } => Ty::Vec { elem: resolve_elem_ty(store, res, elem, vars, generic) },
+        Ty::Slice { elem, mutable } => Ty::Slice { elem: resolve_elem_ty(store, res, elem, vars, generic), mutable },
+        Ty::Array { elem, len } => Ty::Array { elem: resolve_elem_ty(store, res, elem, vars, generic), len },
+        Ty::PrimRef { elem, mutable } => Ty::PrimRef { elem: resolve_elem_ty(store, res, elem, vars, generic), mutable },
+        Ty::OptRef { elem, mutable } => Ty::OptRef { elem: resolve_elem_ty(store, res, elem, vars, generic), mutable },
         Ty::Ptr(pointee) => match store.pointees.get(pointee as usize).copied() {
             Some(target) => {
-                let settled = resolve_ty(store, target, vars, generic);
+                let settled = resolve_ty(store, res, target, vars, generic);
                 Ty::Ptr(store.intern_pointee(settled))
             }
+            None => ty,
+        },
+        Ty::Tuple(index) => match store.tuple_of(index).map(|elements| elements.to_vec()) {
+            Some(elements) => {
+                let settled: Vec<Ty> = elements.into_iter().map(|element| resolve_ty(store, res, element, vars, generic)).collect();
+                Ty::Tuple(store.intern_tuple(&settled))
+            }
+            None => ty,
+        },
+        // A capture whose argument the creator settled later: `Rc::new(5)` is
+        // `Rc<?0>` while the closure is built, and the row's arguments live in
+        // the resolver's application table rather than in the type, so the walk
+        // through `Ty`'s own kinds never reached them. Left there, the
+        // environment kept `Rc<i32>` as the app that names it and codegen refused
+        // the body for an open local.
+        Ty::App(id) => {
+            let Some((def, args)) = res.apps.get(id as usize).map(|(def, args)| (*def, args.to_vec())) else { return ty };
+            let args: Vec<Ty> = args.into_iter().map(|arg| resolve_ty(store, res, arg, vars, generic)).collect();
+            match res.instantiate(store, def, &args) {
+                Some(clone) => Ty::Adt(clone),
+                None => ty,
+            }
+        }
+        Ty::AppRef { app, mutable } => match resolve_ty(store, res, Ty::App(app), vars, generic) {
+            Ty::Adt(def) => Ty::Ref { def, mutable },
+            Ty::App(settled) => Ty::AppRef { app: settled, mutable },
+            _ => ty,
+        },
+        // An instance built while one of its arguments was open is not the
+        // instance the same application names once that argument settles; the
+        // body's own walk re-interns it, and the environment has to name the same
+        // def or the two layouts are two struct types downstream.
+        Ty::Adt(def) => match res.instance(def).map(|row| (row.template, row.args.to_vec())) {
+            Some((template, args)) if args.iter().any(|arg| mentions_open(*arg, store, 0)) => {
+                let settled: Vec<Ty> = args.into_iter().map(|arg| resolve_ty(store, res, arg, vars, generic)).collect();
+                match res.instantiate(store, template, &settled) {
+                    Some(clone) if clone != def => Ty::Adt(clone),
+                    _ => ty,
+                }
+            }
+            _ => ty,
+        },
+        Ty::Box(pointee) => match store.pointees.get(pointee as usize).copied() {
+            Some(target) => match resolve_ty(store, res, target, vars, generic) {
+                settled @ (Ty::Adt(_) | Ty::Int(_) | Ty::Float(_) | Ty::Bool | Ty::FnPtr(_) | Ty::Box(_)) => store.intern_box(settled),
+                _ => ty,
+            },
             None => ty,
         },
         other => other,
@@ -1783,17 +1847,49 @@ fn resolve_ty(store: &mut Store, ty: Ty, vars: &[VarCell], generic: &[(Option<Ty
 }
 
 /// One element of the same walk: a variable one level inside a container.
-fn resolve_elem_ty(store: &mut Store, elem: ElemTy, vars: &[VarCell], generic: &[(Option<Ty>, Span)]) -> ElemTy {
+fn resolve_elem_ty(
+    store: &mut Store,
+    res: &mut busty_resolve::Resolution,
+    elem: ElemTy,
+    vars: &[VarCell],
+    generic: &[(Option<Ty>, Span)],
+) -> ElemTy {
     match elem {
         ElemTy::GenVar(_) | ElemTy::IntVar(_) | ElemTy::FloatVar(_) => {
             let open = elem.ty(store);
-            let settled = resolve_ty(store, open, vars, generic);
+            let settled = resolve_ty(store, res, open, vars, generic);
             match ElemTy::of(store, settled) {
                 Some(settled) if !settled.is_open() => settled,
                 _ => elem,
             }
         }
+        ElemTy::Adt(def) => match res.instance(def).map(|row| (row.template, row.args.to_vec())) {
+            Some((template, args)) if args.iter().any(|arg| mentions_open(*arg, store, 0)) => {
+                let settled: Vec<Ty> = args.into_iter().map(|arg| resolve_ty(store, res, arg, vars, generic)).collect();
+                match res.instantiate(store, template, &settled) {
+                    Some(clone) => ElemTy::Adt(clone),
+                    None => elem,
+                }
+            }
+            _ => elem,
+        },
         other => other,
+    }
+}
+
+/// Whether a type still names an inference variable, one level into the shapes a
+/// settled instantiation is built from.
+fn mentions_open(ty: Ty, store: &Store, depth: usize) -> bool {
+    if depth > 16 {
+        return false;
+    }
+    match ty {
+        Ty::IntVar(_) | Ty::FloatVar(_) | Ty::GenVar(_) | Ty::Assoc(_) | Ty::ArrayParam { .. } => true,
+        Ty::Option { elem } | Ty::Vec { elem } | Ty::Slice { elem, .. } | Ty::Array { elem, .. } | Ty::BoxSlice { elem } => mentions_open(elem.ty(store), store, depth + 1),
+        Ty::PrimRef { elem, .. } | Ty::OptRef { elem, .. } | Ty::RawPtr { elem, .. } => mentions_open(elem.ty(store), store, depth + 1),
+        Ty::Ptr(pointee) | Ty::Box(pointee) => store.pointees.get(pointee as usize).is_some_and(|target| mentions_open(*target, store, depth + 1)),
+        Ty::Tuple(index) => store.tuple_of(index).is_some_and(|elements| elements.iter().any(|element| mentions_open(*element, store, depth + 1))),
+        _ => false,
     }
 }
 
@@ -2032,6 +2128,10 @@ fn shift_expr(expr: &mut TExpr) {
             shift_expr(sep);
         }
         TExprKind::VecEq { left, right, .. } => {
+            shift_place(left);
+            shift_place(right);
+        }
+        TExprKind::VecOrd { left, right, .. } => {
             shift_place(left);
             shift_place(right);
         }
@@ -2352,7 +2452,7 @@ fn shift_pat(pattern: &mut TPat) {
                 shift_local(local);
             }
         }
-        TPat::Wild | TPat::OptionNone | TPat::Bool(_) | TPat::Int { .. } => {}
+        TPat::Wild | TPat::OptionNone | TPat::Bool(_) | TPat::Int { .. } | TPat::IntRange { .. } => {}
     }
 }
 
@@ -2369,6 +2469,17 @@ pub fn is_place_read(expr: &TExpr) -> bool {
 /// checker's half of MIR's `place_of_expr`: a bound local, a read, and the field
 /// and deref walks that lead to one — so a borrow taken of the answer names the
 /// bytes that already hold it rather than a copy of them.
+/// The type a reference hands on: an owning trait object demoted to a borrowed one.
+/// A `&Box<dyn Trait>` is `Ty::Dyn { owned: true }` behind a `RefTo`, and the pair a
+/// formatter, a comparison or any other `&self` callee receives must not be the owner
+/// — the caller still is, and its drop frees the block.
+fn borrowed_object(ty: Ty) -> Ty {
+    match ty {
+        Ty::Dyn { def, mutable, owned: true, markers } => Ty::Dyn { def, mutable, owned: false, markers },
+        other => other,
+    }
+}
+
 fn option_ref_place(expr: &TExpr) -> Option<TPlace> {
     match &expr.kind {
         TExprKind::Local(local) => Some(TPlace { local: *local, projections: Vec::new() }),
@@ -2432,7 +2543,7 @@ fn retarget_locals(pattern: &mut TPat, map: &[(LocalId, LocalId)]) {
                 retarget_locals(alternative, map);
             }
         }
-        TPat::Wild | TPat::OptionNone | TPat::Bool(_) | TPat::Int { .. } => {}
+        TPat::Wild | TPat::OptionNone | TPat::Bool(_) | TPat::Int { .. } | TPat::IntRange { .. } => {}
     }
 }
 
@@ -2442,6 +2553,9 @@ fn retarget_locals(pattern: &mut TPat, map: &[(LocalId, LocalId)]) {
 fn pattern_literals(pattern: &TPat) -> Vec<(i128, Span)> {
     match pattern {
         TPat::Int { value, span } => vec![(*value, *span)],
+        // Both ends of a range are literals the settled type has to hold, so both
+        // are range-checked where the type is finally known.
+        TPat::IntRange { lo, hi, span, .. } => vec![(*lo, *span), (*hi, *span)],
         TPat::Or(alternatives) => alternatives.iter().flat_map(pattern_literals).collect(),
         _ => Vec::new(),
     }
@@ -2482,7 +2596,7 @@ pub fn pattern_locals(pattern: &TPat) -> Vec<LocalId> {
                 }
             }
         }
-        TPat::Wild | TPat::OptionNone | TPat::Bool(_) | TPat::Int { .. } => {}
+        TPat::Wild | TPat::OptionNone | TPat::Bool(_) | TPat::Int { .. } | TPat::IntRange { .. } => {}
     }
     out
 }
@@ -7506,14 +7620,10 @@ self.is_place(base)
                         return None;
                     }
                     let inner = self.ty_of(&args[0], span)?;
-                    // A zero-sized element has no byte to point at, and `std`'s
-                    // vector of one never allocates: its capacity is `usize::MAX`
-                    // and no buffer exists. Rather than carry a second layout rule
-                    // for it, the shape is refused by name.
-                    if matches!(inner, Ty::Adt(def) if self.res.layout(def).is_some_and(|layout| layout.is_zst())) {
-                        refusal(self.diags, span, "a vector of the zero-sized type");
-                        return None;
-                    }
+                    // A zero-sized element is admitted: `std`'s vector of one never
+                    // allocates, its length is the count, and every element address
+                    // is the buffer's own (the stride is zero). The codegen is what
+                    // keeps `malloc(0)` out of the growth path.
                     return match ElemTy::of(self.store, inner) {
                         Some(elem) => Some(Ty::Vec { elem }),
                         None => {
@@ -8058,6 +8168,11 @@ self.is_place(base)
             // answers equality element by element, and for the integers, `bool`
             // and `char` an element's bytes are the element.
             (Ty::Slice { elem: a, .. }, Ty::Slice { elem: b, .. }) => byte_comparable(a) && byte_comparable(b),
+            // Two vectors of one element type are an equality and an order the
+            // sequence kernel answers, from places or from the temporaries a
+            // literal pair writes: `vec![1, 2] < vec![1, 2, 3]` is read into a slot
+            // per side and walked once.
+            (Ty::Vec { elem: a }, Ty::Vec { elem: b }) => a == b,
             (Ty::Adt(a), Ty::Adt(b)) => a == b || self.operand_impl_exists(left, right),
             // Both sides behind a reference, which is what an enum's payload has
             // after a match through `&self`. `T == &T` is rustc's E0308 and is not
@@ -8581,14 +8696,7 @@ self.is_place(base)
         right: ComparisonOperand,
         span: Span,
     ) -> Option<Result<(Ty, TExprKind), ()>> {
-        if !matches!(op, BinOp::Eq | BinOp::Ne) {
-            refusal(
-                self.diags,
-                span,
-                "an ordering comparison between vectors (this build compares vectors for equality only)",
-            );
-            return Some(Err(()));
-        }
+
         let kind = match elem.ty(self.store) {
             Ty::Int(_) | Ty::Bool | Ty::Char => 0u8,
             Ty::Str | Ty::String => 1,
@@ -8606,15 +8714,37 @@ self.is_place(base)
                 return Some(Err(()));
             }
         };
-        let (left_place, right_place) = match (left, right) {
-            (ComparisonOperand::Place(l, _), ComparisonOperand::Place(r, _)) => (l, r),
-            _ => return None,
+        // A sequence operand that is not already a place — `vec![1, 2] < vec![1, 2, 3]`
+        // writes two temporaries — is read once into a slot of its own, exactly as a
+        // tuple's operands are, so each buffer is walked from one place.
+        let mut stmts = Vec::new();
+        let left_place = self.materialise_operand(left, Ty::Vec { elem }, span, &mut stmts);
+        let right_place = self.materialise_operand(right, Ty::Vec { elem }, span, &mut stmts);
+        let stride =
+            busty_store::size_of(elem.ty(self.store), &self.res.layouts, &self.store.tuples, &self.store.pointees);
+        // An order is the same walk answered as a sign, so the four operators are
+        // that sign against zero — one kernel, not a second loop in the generated
+        // code, and the answer stays a `bool`.
+        let kind = if matches!(op, BinOp::Eq | BinOp::Ne) {
+            let equal = TExpr { ty: Ty::Bool, span, kind: TExprKind::VecEq { left: left_place, right: right_place, stride, kind } };
+            match op {
+                BinOp::Ne => TExprKind::Binary(
+                    BinOp::Eq,
+                    Box::new(equal),
+                    Box::new(TExpr { ty: Ty::Bool, span, kind: TExprKind::Bool(false) }),
+                ),
+                _ => equal.kind,
+            }
+        } else {
+            TExprKind::VecOrd { left: left_place, right: right_place, stride, kind, op }
         };
-        let stride = busty_store::size_of(elem.ty(self.store), &self.res.layouts, &self.store.tuples, &self.store.pointees);
-        let equal = TExpr { ty: Ty::Bool, span, kind: TExprKind::VecEq { left: left_place, right: right_place, stride, kind } };
-        Some(Ok(match op {
-            BinOp::Ne => (Ty::Bool, TExprKind::Binary(BinOp::Eq, Box::new(equal), Box::new(TExpr { ty: Ty::Bool, span, kind: TExprKind::Bool(false) }))),
-            _ => (Ty::Bool, equal.kind),
+        let answer = TExpr { ty: Ty::Bool, span, kind };
+        Some(Ok(match stmts.is_empty() {
+            true => (Ty::Bool, answer.kind),
+            false => (
+                Ty::Bool,
+                TExprKind::Block(TBlock { stmts, tail: Some(Box::new(answer)), ty: Ty::Bool, diverges: false }),
+            )
         }))
     }
 
@@ -8742,7 +8872,14 @@ self.is_place(base)
         Ty::AppRef { app, .. } => Some((Ty::App(app), false)),
         Ty::RefTo { pointee, .. } => self.store.pointee_of(pointee).map(|t| (t, false)),
         _ => None,
-    };
+    }
+    // A reference to an **owning** trait object — `&Box<dyn Error>`, which this build
+    // holds as `Ty::Dyn { owned: true }` under a `RefTo` — is formatted as the object
+    // it borrows. Handing the owning pair to the formatter made the statement's drop
+    // run the object's `vtdrop`, which frees the box the holder still owns:
+    // `println!("{}", &b)` for a `Box<dyn Error>` printed the error and then aborted
+    // with a double free. Nothing behind a reference owns.
+    .map(|(pointee, via)| (borrowed_object(pointee), via));
     if let Some((pointee_ty, _)) = derefed {
         // A borrow of a text value formats as the view it derefs to. Reading the
         // pointee as the owned string instead formatted a value the reference does
@@ -17078,6 +17215,18 @@ self.is_place(base)
         let Some((word, _)) = self.smart_pointer_word(self.representative(value.ty)) else {
             return Ok(value);
         };
+        // A capture's frame slot is a name for a field of the closure's
+        // environment, and nothing fills it: the word is read out of the place the
+        // body actually holds. Addressing the slot instead read whatever the
+        // frame held, which is how `move || v.len()` over an `Rc<Vec<_>>` printed
+        // a length no vector had.
+        let value = match value.kind {
+            TExprKind::Local(local) => match self.capture_of(local) {
+                Some(access) => TExpr { ty: value.ty, span: value.span, kind: TExprKind::Read { place: self.capture_place(access) } },
+                None => value,
+            },
+            _ => value,
+        };
         let ty = value.ty;
         let Some((def, args)) = self.decompose(self.representative(ty)) else { return Ok(value) };
         let Some(adt) = self.adt(def) else { return Ok(value) };
@@ -17383,9 +17532,6 @@ self.is_place(base)
     /// the actual problem rather than every element rule at once.
     fn element_refusal(&mut self, ty: Ty) -> &'static str {
         match self.representative(ty) {
-            Ty::Adt(def) if self.res.layout(def).is_some_and(|layout| layout.is_zst()) => {
-                "an array whose element is a zero-sized struct"
-            }
             _ => "an array whose element is not a number, a bool, a char, a `&str`, a `String`, a struct or an enum",
         }
     }
@@ -17412,13 +17558,10 @@ self.is_place(base)
                 _ => return None,
             },
         };
-        // A zero-sized struct has no byte for an element to occupy, and `[3 x
-        // void]` is not a type any backend lays out.
-        if let ElemTy::Adt(def) = elem {
-            if self.res.layout(def).is_some_and(|layout| layout.is_zst()) {
-                return None;
-            }
-        }
+        // A zero-sized struct is an element like any other: the array has no bytes
+        // either, the stride is zero, and every element address is the array's own.
+        // `[3 x {}]` is a type LLVM lays out, unlike the `void` the value's own
+        // spelling would give.
         Some(elem)
     }
 
@@ -18202,17 +18345,13 @@ self.is_place(base)
         let index = self.check_expr(index, Some(Ty::Int(IntTy::Usize)))?;
         let elem_ty = self.representative(elem.ty(self.store));
         let borrowed = match elem_ty {
-            Ty::Adt(def) => {
-                if self.res.layout(def).is_some_and(|layout| layout.is_zst()) {
-                    refusal(
-                        self.diags,
-                        span,
-                        &format!("a reference to the zero-sized type `{}`", self.shown(elem_ty)),
-                    );
-                    return Err(());
-                }
-                Ty::Ref { def, mutable }
-            }
+            // A zero-sized element is borrowed as a thin pointer to it: it occupies
+            // no bytes, so the reference is the element's own address and reads
+            // nothing — the same shape a borrow of a zero-sized local already is.
+            // A zero-sized element is borrowed as the same `&Z` a local's borrow is:
+            // it occupies no bytes, so the reference is the element's own address and
+            // reads nothing.
+            Ty::Adt(def) => Ty::Ref { def, mutable },
             Ty::App(app) => Ty::AppRef { app, mutable },
             // Every other element is the reference `referenced` names, recursing
             // through the element type: `&v[0]` over a `Vec<&str>` is a pointer to
@@ -24969,7 +25108,7 @@ self.is_place(base)
         match pattern {
             TPat::Wild => false,
             TPat::Bind(local) => !self.local_copies(*local),
-            TPat::Bool(_) | TPat::Int { .. } => false,
+            TPat::Bool(_) | TPat::Int { .. } | TPat::IntRange { .. } => false,
             // A binding written `ref` takes a borrow of the field and leaves the
             // field its owner's, so the value is still there to be dropped.
             TPat::Variant { bindings, nested, .. } => {
@@ -25354,6 +25493,17 @@ self.is_place(base)
                     Ok(TPat::Int { value, span: literal.span })
                 }
                 (ExprKind::Bool(value), Ty::Bool) => Ok(TPat::Bool(*value)),
+                // `'a'`: a scalar, and the same test an integer literal makes. The
+                // type is the `char` itself, so an `Int` pattern carries it.
+                (ExprKind::Char(value), Ty::Char) => Ok(TPat::Int { value: *value as i128, span: literal.span }),
+                (ExprKind::Char(_), ty) => {
+                    self.diags.error(
+                        Code::TYPE_MISMATCH,
+                        literal.span,
+                        format!("mismatched types: expected `{}`, found `char`", self.shown(ty)),
+                    );
+                    Err(())
+                }
                 // rustc words a literal pattern against the wrong type as a
                 // mismatch on the pattern: "found integer" is its own spelling for
                 // an unsuffixed literal.
@@ -25378,6 +25528,76 @@ self.is_place(base)
                     Err(())
                 }
             },
+            // `lo ..= hi` / `lo .. hi`: both ends are one scalar each, and the
+            // test is a pair of comparisons. Only the literal ends are read here —
+            // a bound that names a constant is a pattern this build does not type.
+            PatTree::Range { lo, hi, inclusive, span } => {
+                let end = |this: &Self, pat: &PatTree| -> Option<i128> {
+                    match pat {
+                        PatTree::Literal(ExprTree { kind: ExprKind::Int { value, .. }, .. }) => Some(value.get()),
+                        PatTree::Literal(ExprTree { kind: ExprKind::Char(value), .. }) => Some(*value as i128),
+                        _ => None,
+                    }
+                };
+                let Some(low) = end(self, lo) else {
+                    refusal(
+                        self.diags,
+                        *span,
+                        "a range pattern whose lower bound is not a literal (this build reads `0..=9`, `-1..=1` and `'a'..='z'`)",
+                    );
+                    return Err(());
+                };
+                let Some(high) = end(self, hi) else {
+                    refusal(
+                        self.diags,
+                        *span,
+                        "a range pattern whose upper bound is not a literal (this build reads `0..=9`, `-1..=1` and `'a'..='z'`)",
+                    );
+                    return Err(());
+                };
+                // rustc settles an open scrutinee by the bounds' own type: a
+                // character range is a `char`, an integer one falls back with the
+                // literal's width as any other integer pattern does.
+                let char_bounds = matches!(&**lo, PatTree::Literal(ExprTree { kind: ExprKind::Char(_), .. }))
+                    || matches!(&**hi, PatTree::Literal(ExprTree { kind: ExprKind::Char(_), .. }));
+                if char_bounds {
+                    self.unify(scrutinee_ty, Ty::Char);
+                }
+                let (min, max) = match self.representative(scrutinee_ty) {
+                    Ty::Char => (0, char::MAX as i128),
+                    Ty::Int(int) => (int.min(), int.max()),
+                    // An open integer settles later, and the lint that checks a
+                    // settled type's literals reads the bounds out of the pattern.
+                    Ty::IntVar(_) => (i128::MIN, i128::MAX),
+                    other => {
+                        refusal(self.diags, *span, &format!("a range pattern against `{}`", self.shown(other)));
+                        return Err(());
+                    }
+                };
+                if char_bounds && !matches!(self.representative(scrutinee_ty), Ty::Char | Ty::IntVar(_)) {
+                    self.diags.error(
+                        Code::TYPE_MISMATCH,
+                        *span,
+                        format!("mismatched types: expected `{}`, found `char`", self.shown(scrutinee_ty)),
+                    );
+                    return Err(());
+                }
+                for bound in [low, high] {
+                    if bound < min || bound > max {
+                        self.diags.error(
+                            Code::LITERAL_OUT_OF_RANGE,
+                            *span,
+                            format!("literal out of range for `{}`: {bound}", self.shown(scrutinee_ty)),
+                        );
+                        return Err(());
+                    }
+                }
+                if low > high {
+                    self.diags.error(Code::RANGE_BOUND_ORDER, *span, "lower bound for range pattern must be less than or equal to upper bound");
+                    return Err(());
+                }
+                Ok(TPat::IntRange { lo: low, hi: high, inclusive: *inclusive, span: *span })
+            }
             PatTree::Variant { path, path_span, args, parens } => {
                 let name = path.last().cloned().unwrap_or_default();
                 // `Some(x)` and `None` against this build's own `Option`: a tag
@@ -29205,6 +29425,60 @@ self.function_item_of(segments)
                             kind: TExprKind::Int(int.bits() as i128),
                         });
                     }
+                    // The rest of a float's own constants, of which rustc makes
+                    // four floats and six integers: `MAX`, `MIN`, `MIN_POSITIVE`
+                    // and `EPSILON` are values of the type itself, and `RADIX`,
+                    // `MANTISSA_DIGITS`, `DIGITS`, `MAX_EXP`, `MIN_EXP`,
+                    // `MAX_10_EXP` and `MIN_10_EXP` are counts — `u32` for the
+                    // first three and `i32` for the exponents — so a length that
+                    // writes one is a `usize` after the cast every crate writes.
+                    if let (2, Some(float), name) =
+                        (segments.len(), busty_store::FloatTy::from_name(&segments[0]), segments[1].as_str())
+                    {
+                        let wide = matches!(float, busty_store::FloatTy::F64);
+                        let unsigned = |value: u32| TExpr {
+                            ty: Ty::Int(busty_store::IntTy::U32),
+                            span,
+                            kind: TExprKind::Int(value as i128),
+                        };
+                        let signed = |value: i32| TExpr {
+                            ty: Ty::Int(busty_store::IntTy::I32),
+                            span,
+                            kind: TExprKind::Int(value as i128),
+                        };
+                        let counted = match name {
+                            "RADIX" => Some(unsigned(if wide { f64::RADIX } else { f32::RADIX })),
+                            "MANTISSA_DIGITS" => Some(unsigned(if wide {
+                                f64::MANTISSA_DIGITS
+                            } else {
+                                f32::MANTISSA_DIGITS
+                            })),
+                            "DIGITS" => Some(unsigned(if wide { f64::DIGITS } else { f32::DIGITS })),
+                            "MAX_EXP" => Some(signed(if wide { f64::MAX_EXP } else { f32::MAX_EXP })),
+                            "MIN_EXP" => Some(signed(if wide { f64::MIN_EXP } else { f32::MIN_EXP })),
+                            "MAX_10_EXP" => Some(signed(if wide { f64::MAX_10_EXP } else { f32::MAX_10_EXP })),
+                            "MIN_10_EXP" => Some(signed(if wide { f64::MIN_10_EXP } else { f32::MIN_10_EXP })),
+                            _ => None,
+                        };
+                        if let Some(counted) = counted {
+                            return Ok(counted);
+                        }
+                        let value = match name {
+                            "MAX" => Some(if wide { f64::MAX } else { f32::MAX as f64 }),
+                            "MIN" => Some(if wide { f64::MIN } else { f32::MIN as f64 }),
+                            "MIN_POSITIVE" => Some(if wide { f64::MIN_POSITIVE } else { f32::MIN_POSITIVE as f64 }),
+                            "EPSILON" => Some(if wide { f64::EPSILON } else { f32::EPSILON as f64 }),
+                            _ => None,
+                        };
+                        if let Some(value) = value {
+                            let bits = match float {
+                                busty_store::FloatTy::F32 => (value as f32).to_bits() as u64,
+                                busty_store::FloatTy::F64 => value.to_bits(),
+                            };
+                            let bits_expr = TExpr { ty: Ty::Int(busty_store::IntTy::U64), span, kind: TExprKind::Int(bits as i128) };
+                            return Ok(TExpr { ty: Ty::Float(float), span, kind: TExprKind::FloatFromBits { value: Box::new(bits_expr), float } });
+                        }
+                    }
                     // `f64::NAN` / `f64::INFINITY` / `f64::NEG_INFINITY` (and the
                     // `f32` three): a primitive's own constants, spelled as
                     // values with the bits rustc gives them.
@@ -29834,17 +30108,7 @@ self.function_item_of(segments)
                         let index = self.check_expr(index, Some(Ty::Int(IntTy::Usize)))?;
                         let elem_ty = self.representative(elem.ty(self.store));
                         let borrowed = match elem_ty {
-                            Ty::Adt(def) => {
-                                if self.res.layout(def).is_some_and(|layout| layout.is_zst()) {
-                                    refusal(
-                                        self.diags,
-                                        span,
-                                        &format!("a reference to the zero-sized type `{}`", self.shown(elem_ty)),
-                                    );
-                                    return Err(());
-                                }
-                                Ty::Ref { def, mutable: *mutable }
-                            }
+                            Ty::Adt(def) => Ty::Ref { def, mutable: *mutable },
                             Ty::App(app) => Ty::AppRef { app, mutable: *mutable },
                             // The element's reference name, recursing through the
                             // element type exactly as a place borrow does: `&v[0]`
@@ -30012,7 +30276,13 @@ self.function_item_of(segments)
                     let array = matches!(inner.kind, ExprKind::Array { .. } | ExprKind::Repeat { .. });
                     let call_borrow = matches!(inner.kind, ExprKind::Call(_) | ExprKind::MethodCall(_))
                         && expected.is_some_and(|e| matches!(self.representative(e), Ty::Ref { .. } | Ty::AppRef { .. } | Ty::Dyn { .. } | Ty::RefTo { .. } | Ty::PrimRef { .. }));
-                    if (self.temp_ref_ok || (!*mutable && (literal || array)) || matches!(inner.kind, ExprKind::StructLit { .. }) || call_borrow) && !through_read {
+                    // A literal's or an array literal's slot is a place either
+                    // way, and `*r = 4` through a mutable one already lowers in an
+                    // argument position (`set(&mut 3u32)`), so the borrow's
+                    // mutability is not what the slot's life depends on: a `&mut`
+                    // slot holds nothing that needs a drop, exactly as an immutable
+                    // one does not.
+                    if (self.temp_ref_ok || literal || array || matches!(inner.kind, ExprKind::StructLit { .. }) || call_borrow) && !through_read {
                         // The expected reference's pointee settles an unsuffixed
                         // literal (`unwrap_or(&0)` against `&i64`): checked with
                         // no expectation it stays an open variable and has no
@@ -30455,14 +30725,21 @@ self.function_item_of(segments)
                     );
                     return Err(());
                 }
-                // `[v; N]` needs `Copy`, and that is the same question a second
-                // read asks, of the same type: the element's own, at the
-                // instantiation inference settled. `[One { v1: 7u8 }; 3]` is
-                // `[One<u8>; 3]` and copies; `[One { v1: String::… }; 3]` does
-                // not, and the message names the type that was asked about rather
-                // than the template it was written from.
+                // `[v; N]` needs `Clone` — rustc's word, and its requirement: the
+                // value is cloned once per element after the first. `Copy` is a
+                // Clone, so a `Copy` type answers it; what is *not* an answer is
+                // "reading this value copies it", which is a fact about the
+                // representation and not about the type's impls — a zero-sized
+                // struct with no derives at all was accepted here while rustc
+                // refuses it, which is a program a reader would believe satisfies a
+                // bound it does not.
+                //
+                // A type that implements `Clone` without `Copy` is refused for now:
+                // this build's repeat copies its element and never calls `clone`,
+                // and answering it correctly is a separate change. The message names
+                // `Clone` either way, because that is the bound rustc asks for.
                 let element_ty = self.settled(value.ty);
-                if !self.copy_on_read(element_ty) {
+                if !self.res.is_copy(self.store, element_ty) {
                     let name = self.shown(element_ty);
                     self.diags.error(
                         Code::TRAIT_NOT_IMPLEMENTED,
@@ -32994,7 +33271,7 @@ impl Finalize<'_> {
                 }
             }
             TExprKind::VecJoin { sep, .. } => self.expr(sep, false),
-            TExprKind::VecEq { .. } => {}
+            TExprKind::VecEq { .. } | TExprKind::VecOrd { .. } => {}
             TExprKind::ForRange { start, end, body, .. } => {
                 self.expr(start, false);
                 self.expr(end, false);

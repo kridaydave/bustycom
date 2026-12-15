@@ -1418,6 +1418,94 @@ int busty_vec_eq(
     return 1;
 }
 
+/* One element's order, by the same kinds `busty_elem_eq` answers: `-1`, `0`, `1`,
+ * and `2` for a pair the build has no order for — the two floats when a `NaN` is
+ * in the pair, which is rustc's `None` from `partial_cmp` and makes every one of
+ * the four operators false rather than inventing a direction. Text compares by
+ * `memcmp` over the shorter run and then by length, exactly as `str`'s own order
+ * does; the numbers, `bool` and `char` compare as their bytes in the machine's
+ * order, which is the order `Ord` gives them.
+ *
+ * This is the one rule for "which of these two elements is below the other":
+ * `[T] < [T]` walks its buffers with it. A second copy in the generated code is
+ * how the two would come to disagree. */
+int busty_elem_cmp(const char *ea, const char *eb, size_t stride, size_t kind) {
+    if (kind == 1) {
+        const char *da;
+        const char *db;
+        size_t la;
+        size_t lb;
+        memcpy(&da, ea, sizeof da);
+        memcpy(&db, eb, sizeof db);
+        memcpy(&la, ea + sizeof da, sizeof la);
+        memcpy(&lb, eb + sizeof db, sizeof lb);
+        size_t shared = la < lb ? la : lb;
+        if (shared != 0) {
+            int order = memcmp(da, db, shared);
+            if (order != 0) {
+                return order < 0 ? -1 : 1;
+            }
+        }
+        if (la < lb) {
+            return -1;
+        }
+        return la > lb ? 1 : 0;
+    }
+    if (kind == 2) {
+        double va;
+        double vb;
+        memcpy(&va, ea, sizeof va);
+        memcpy(&vb, eb, sizeof vb);
+        if (va < vb) {
+            return -1;
+        }
+        if (va > vb) {
+            return 1;
+        }
+        return (va == vb) ? 0 : 2;
+    }
+    if (kind == 3) {
+        float va;
+        float vb;
+        memcpy(&va, ea, sizeof va);
+        memcpy(&vb, eb, sizeof vb);
+        if (va < vb) {
+            return -1;
+        }
+        if (va > vb) {
+            return 1;
+        }
+        return (va == vb) ? 0 : 2;
+    }
+    int order = memcmp(ea, eb, stride);
+    return order < 0 ? -1 : (order > 0 ? 1 : 0);
+}
+
+/* `[T].cmp(&[T])`: rustc's lexicographic order. The elements are compared until
+ * one differs, and a buffer that ran out first is the lesser one — so the length
+ * is the *last* thing that decides, not the first: `[9] < [1, 0]` is false in
+ * rustc because the first element already decided. */
+int busty_vec_cmp(
+    const char *a,
+    size_t a_len,
+    const char *b,
+    size_t b_len,
+    size_t stride,
+    size_t kind
+) {
+    size_t shared = a_len < b_len ? a_len : b_len;
+    for (size_t i = 0; i < shared; i++) {
+        int order = busty_elem_cmp(a + i * stride, b + i * stride, stride, kind);
+        if (order != 0) {
+            return order;
+        }
+    }
+    if (a_len < b_len) {
+        return -1;
+    }
+    return a_len > b_len ? 1 : 0;
+}
+
 /* `[T]::join(sep)` over text elements: every element's first two words are its
  * bytes and their count — a `&str`'s pair, and the head of a `String`'s three —
  * so one loop over the stride builds the answer. `count` elements sit at

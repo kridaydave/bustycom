@@ -411,7 +411,7 @@ impl<'a> CodegenItem<'a> {
                     Rvalue::StrRepeat { base, count } => vec![base, count],
                     Rvalue::StrFind { base, pat } => vec![base, pat],
                     Rvalue::StrJoin { sep, .. } => vec![sep],
-                    Rvalue::VecEq { .. } => Vec::new(),
+                    Rvalue::VecEq { .. } | Rvalue::VecOrd { .. } => Vec::new(),
                     Rvalue::StrToString(operand) | Rvalue::CowView(operand) | Rvalue::StrTrim { base: operand, .. } | Rvalue::CowIntoOwned(operand) => vec![operand],
                     Rvalue::StrTest { base, pat, .. } => vec![base, pat],
                     Rvalue::BTreeInsert { key, value, .. } => vec![key, value],
@@ -1491,7 +1491,7 @@ impl LlvmBackend {
                 if matches!(rvalue, Rvalue::StrJoin { .. }) {
                     uses_str_join = true;
                 }
-                if matches!(rvalue, Rvalue::VecEq { .. }) {
+                if matches!(rvalue, Rvalue::VecEq { .. } | Rvalue::VecOrd { .. }) {
                     uses_vec_eq = true;
                 }
                 if matches!(rvalue, Rvalue::StrReplace { .. }) {
@@ -1887,6 +1887,7 @@ impl LlvmBackend {
         }
         if uses_vec_eq {
             declares.push_str("declare i32 @busty_vec_eq(ptr noundef, i64 noundef, ptr noundef, i64 noundef, i64 noundef, i64 noundef)\n");
+            declares.push_str("declare i32 @busty_vec_cmp(ptr noundef, i64 noundef, ptr noundef, i64 noundef, i64 noundef, i64 noundef)\n");
         }
         if uses_elem_eq {
             declares.push_str("declare i32 @busty_elem_eq(ptr noundef, ptr noundef, i64 noundef, i64 noundef)\n");
@@ -2855,6 +2856,9 @@ impl LlvmBackend {
                     Rvalue::VecEq { left, right, stride, kind } => {
                         emit_vec_eq(item, *dest, left, right, *stride, *kind, &mut temps, &mut ir)?;
                     }
+                    Rvalue::VecOrd { left, right, stride, kind, op } => {
+                        emit_vec_ord(item, *dest, left, right, *stride, *kind, *op, &mut temps, &mut ir)?;
+                    }
                     Rvalue::StrTrim { base, mode } => {
                         emit_str_trim(item, *dest, base, *mode, &mut temps, &mut ir)?;
                     }
@@ -3078,6 +3082,18 @@ impl LlvmBackend {
                         ir.push_str(&format!("  %{last} = sub i64 %{len}, 1\n"));
                         let data = temps.next();
                         irwrite::load_ty(ir, &data, "ptr", &ptr_slot);
+                        // An element with no bytes has nothing to load: the option's
+                        // payload is zero bytes, so the tagged value is the whole
+                        // answer and the length is the only thing that changes.
+                        if matches!(dest_ty, Ty::Option { elem } if elem_bytes(item, elem) == 0) {
+                            let tagged = temps.next();
+                            ir.push_str(&format!("  %{tagged} = insertvalue {option_ty} undef, i1 true, 0\n"));
+                            ir.push_str(&format!("  store {option_ty} %{tagged}, ptr %l{}\n", dest.0));
+                            ir.push_str(&format!("  store i64 %{last}, ptr {len_slot}\n"));
+                            ir.push_str(&format!("  br label %{join_bb}\n"));
+                            ir.push_str(&format!("{join_bb}:\n"));
+                            continue;
+                        }
                         let elem_ty = match dest_ty {
                             Ty::Option { elem } => item.llvm(elem_ty(item, elem)),
                             _ => return Err("a pop into a value that is not an option".to_owned()),
@@ -8031,6 +8047,14 @@ fn emit_vec_ensure(
     temps: &mut TempCounter,
     ir: &mut String,
 ) -> Result<(), String> {
+    // An element with no bytes has no buffer to grow: every element address is the
+    // buffer's own (the stride is zero) and the length is the count, so `push`
+    // never asks for capacity and `malloc(0)` is never called — the allocation this
+    // build has corrupted the heap with twice, once through a `reserve` sized from
+    // the count's width.
+    if elem_bytes(item, elem) == 0 {
+        return Ok(());
+    }
     let (_, _, cap_slot, ptr_slot) = vec_words(item, base, temps, ir)?;
     let cap = temps.next();
     irwrite::load_ty(ir, &cap, "i64", &cap_slot);
@@ -8072,16 +8096,33 @@ fn emit_push(
     ir: &mut String,
 ) -> Result<(), String> {
     let (written, ty) = value_of(item, value, temps, ir)?;
-    // A container element is pushed as its three words: the inner vector's block
-    // moves into the slot, and the binding it came from is emptied by the move that
-    // lowered it, so one block has one owner either way.
+    // The element is the *vector's*, never the value's: a container element is
+    // pushed as its three words, and a zero-sized one has no value at all to store
+    // (it reaches here as `()`, whose LLVM text is `void` — a store no assembler
+    // takes). Asking the place is also what keeps the stride and the allocation on
+    // one answer, the way `reserve` must.
+    let (_, place_ty) = place_address(item, base, temps, ir)?;
+    let Ty::Vec { elem: vec_elem } = place_ty else {
+        return Err(format!("a push onto `{}`, which holds no vector", place_ty.name()));
+    };
+    if elem_bytes(item, vec_elem) == 0 {
+        // No storage is written and no capacity is asked for: the length is the
+        // count, which is the whole of what a vector of nothing holds.
+        let (_, len_slot, _, _) = vec_words(item, base, temps, ir)?;
+        let len = temps.next();
+        irwrite::load_ty(ir, &len, "i64", &len_slot);
+        let next = temps.next();
+        ir.push_str(&format!("  %{next} = add i64 %{len}, 1\n"));
+        ir.push_str(&format!("  store i64 %{next}, ptr {len_slot}\n"));
+        return Ok(());
+    }
     let elem = ty;
     let (_, len_slot, _, _) = vec_words(item, base, temps, ir)?;
     let len = temps.next();
     irwrite::load_ty(ir, &len, "i64", &len_slot);
     let needed = temps.next();
     ir.push_str(&format!("  %{needed} = add i64 %{len}, 1\n"));
-    emit_vec_ensure(item, base, &irwrite::ssa(&needed), elem_for(item, elem).expect("a vector element"), temps, ir)?;
+    emit_vec_ensure(item, base, &irwrite::ssa(&needed), vec_elem, temps, ir)?;
     let (_, _, _, ptr_slot) = vec_words(item, base, temps, ir)?;
     let data = temps.next();
     irwrite::load_ty(ir, &data, "ptr", &ptr_slot);
@@ -8397,6 +8438,27 @@ fn emit_vec_extend(
         match ty { Ty::Vec { elem } => elem_ty(item, elem), other => return Err(format!("`extend` on a `{}`", other.name())) }
     };
     let elem = elem_for(item, elem_ty).ok_or("an `extend` element with no layout")?;
+    // An element with no bytes is extended by its count: no slot is written and no
+    // address is walked, so the length is the transfer. The loop below would read a
+    // `void` element out of a null buffer, which is the shape that faulted before
+    // this arm existed.
+    if elem_bytes(item, elem) == 0 {
+        let (_, len_slot, _, _) = vec_words(item, base, temps, ir)?;
+        let other = {
+            let pointer = place_address(item, other, temps, ir)?.0;
+            let slot = temps.next();
+            ir.push_str(&format!("  %{slot} = getelementptr inbounds {{ ptr, i64, i64 }}, ptr {pointer}, i32 0, i32 1\n"));
+            slot
+        };
+        let len = temps.next();
+        irwrite::load_ty(ir, &len, "i64", &len_slot);
+        let olen = temps.next();
+        irwrite::load_ty(ir, &olen, "i64", &irwrite::ssa(&other));
+        let sum = temps.next();
+        ir.push_str(&format!("  %{sum} = add i64 %{len}, %{olen}\n"));
+        ir.push_str(&format!("  store i64 %{sum}, ptr {len_slot}\n"));
+        return Ok(());
+    }
     let (_, _, _, base_ptr) = vec_words(item, base, temps, ir)?;
     let olen_slot = {
         let pointer = place_address(item, other, temps, ir)?.0;
@@ -8788,6 +8850,44 @@ fn emit_vec_eq(
     ));
     let answer = temps.next();
     ir.push_str(&format!("  %{answer} = icmp ne i32 %{equal}, 0\n"));
+    ir.push_str(&format!("  store i1 %{answer}, ptr %l{}\n", dest.0));
+    Ok(())
+}
+
+/// `a < b` over two sequences: the same walk `emit_vec_eq` makes, answered as a
+/// sign against zero. `2` is the runtime's "no order for this pair" — a `NaN` in
+/// either element — and every one of the four operators is false there, which is
+/// what a `Vec<f64>` is: `PartialOrd` and not `Ord`.
+fn emit_vec_ord(
+    item: &CodegenItem<'_>,
+    dest: Local,
+    left: &Place,
+    right: &Place,
+    stride: u64,
+    kind: u8,
+    op: BinOp,
+    temps: &mut TempCounter,
+    ir: &mut String,
+) -> Result<(), String> {
+    let (a, a_len, _) = sequence_parts(item, left, temps, ir)?;
+    let (b, b_len, _) = sequence_parts(item, right, temps, ir)?;
+    let sign = temps.next();
+    ir.push_str(&format!(
+        "  %{sign} = call i32 @busty_vec_cmp(ptr noundef {a}, i64 {a_len}, ptr noundef {b}, i64 {b_len}, i64 {stride}, i64 {kind})\n"
+    ));
+    let predicate = match op {
+        BinOp::Lt => "slt",
+        BinOp::Le => "sle",
+        BinOp::Gt => "sgt",
+        BinOp::Ge => "sge",
+        other => return Err(format!("`{other:?}` over two sequences")),
+    };
+    let ordered = temps.next();
+    ir.push_str(&format!("  %{ordered} = icmp {predicate} i32 %{sign}, 0\n"));
+    let answerable = temps.next();
+    ir.push_str(&format!("  %{answerable} = icmp ne i32 %{sign}, 2\n"));
+    let answer = temps.next();
+    ir.push_str(&format!("  %{answer} = and i1 %{ordered}, %{answerable}\n"));
     ir.push_str(&format!("  store i1 %{answer}, ptr %l{}\n", dest.0));
     Ok(())
 }

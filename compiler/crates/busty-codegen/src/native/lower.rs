@@ -1186,7 +1186,15 @@ impl<'a> FnCtx<'a> {
                     _ => { self.asm.mov_r64_mem(RAX, m); }
                 }
             }
-            Operand::Int(v) => self.load_imm64(*v as i64 as u64),
+            // An immediate is loaded at its own type's width, exactly as a
+            // variable of that type is: a narrow load zero-extends, so an `i32`
+            // pattern's `-1` has to arrive as `4294967295` and not as a
+            // sign-extended `-1`, or `icmp eq i32 %x, -1` compares two values
+            // that differ in the high half and answers false for every `-1`.
+            // The low bits are what a store of a narrow type keeps, so masking
+            // changes no arithmetic result; a signed predicate sign-extends both
+            // sides itself, after this.
+            Operand::Int(v) => self.load_imm64(narrow_immediate(ty, *v)),
             Operand::UInt(v) => self.load_imm64(*v as u64),
             Operand::Bool(b) => self.load_imm64(if *b {1} else {0}),
             Operand::Null => self.load_imm64(0),
@@ -2437,6 +2445,18 @@ fn lower_icmp(ctx: &mut FnCtx, dest: &str, pred: &str, ty: &Ty, a: &Operand, b: 
     Ok(())
 }
 fn is_narrow_int(ty: &Ty) -> bool { matches!(ty, Ty::I1|Ty::I8|Ty::I16|Ty::I32) }
+
+/// An integer immediate as the register holds it after a load of its own type: a
+/// narrow load zero-extends, so the immediate is masked to that width rather than
+/// sign-extended into the full register.
+fn narrow_immediate(ty: &Ty, value: i128) -> u64 {
+    match ty {
+        Ty::I1 | Ty::I8 => value as u8 as u64,
+        Ty::I16 => value as u16 as u64,
+        Ty::I32 => value as u32 as u64,
+        _ => value as i64 as u64,
+    }
+}
 /// Widening a narrow integer to the width the compare is made at, taking its sign.
 fn sign_extend_int(ctx: &mut FnCtx, ty: &Ty, reg: u32) {
     match ty {
