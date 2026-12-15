@@ -10939,8 +10939,11 @@ fn referenced_shape(ty: Ty) -> bool {
 fn reference_pointee(ty: Ty) -> bool {
     !matches!(
         ty,
-        Ty::Unit
-            | Ty::Never
+        // `()` is the one sized type here whose name is not an item: the
+        // reference to it is the same `RefTo` row a container's is, and a
+        // `&self` receiver on an `impl … for ()` is that row, so it is not
+        // excluded.
+        Ty::Never
             | Ty::IntVar(_)
             | Ty::FloatVar(_)
             | Ty::GenVar(_)
@@ -14165,9 +14168,12 @@ fn shipped_result(store: &Store, res: &Resolution, module: ModuleId, span: Span)
 /// old answer, `Ty::Str`, made `&&str` and `&str` the same type, so a generic
 /// `&T` bound `T = &str` and passed a one-word borrow to a two-word parameter —
 /// a length read out of the neighbouring stack word. `[T]`, `dyn Trait` and a
-/// type parameter reach the same arm for the same reason. `None` is an argument
-/// with no value to point at — `()`, `!` — which a `&U` cannot be instantiated
-/// at rather than silently wrong.
+/// type parameter reach the same arm for the same reason. `()` is a *sized* type
+/// with no bytes, so a reference to one is a word like any other thin reference:
+/// it is never loaded from and never stored to, and the backend hands out the
+/// type's own alignment as the dangling constant. That is the instantiation
+/// `Ref<'_, ()>` reduces to. `None` is reserved for an argument with no value to
+/// point at at all — `!`, which nothing inhabits.
 pub fn referenced(store: &mut Store, arg: Ty, mutable: bool) -> Option<Ty> {
     Some(match arg {
         Ty::Adt(def) => Ty::Ref { def, mutable },
@@ -14192,7 +14198,14 @@ pub fn referenced(store: &mut Store, arg: Ty, mutable: bool) -> Option<Ty> {
         // The object *type* itself — `type Target = dyn Trait;` — and the
         // reference to it is the same fat pair a written `&dyn Trait` is.
         Ty::DynPointee { def, markers } => Ty::Dyn { def, mutable, owned: false, markers },
-        Ty::Unit | Ty::Never => return None,
+        // A unit value is sized and has no bytes, which is the same shape a
+        // zero-sized struct has: the reference is one word over a pointee row the
+        // backend sizes as a pointer and never addresses. It is the answer a `&U`
+        // parameter instantiated at `U = ()` reads back — `Ref<'_, ()>` is that
+        // instantiation — and the answer a written `&()`, a place borrow of a
+        // unit local and a `&()` temporary each ask for.
+        Ty::Unit => Ty::RefTo { pointee: store.intern_pointee(Ty::Unit), mutable },
+        Ty::Never => return None,
         // Everything here is a sized value that is *itself* a reference or an
         // address: `&str`, `&mut str`, a raw pointer, a `Box`, another `RefTo`, or
         // a `&T` at a type parameter. `&` of one is a thin word naming where that
