@@ -3370,6 +3370,12 @@ struct Checker<'a> {
     /// reference cannot outlive it (`unwrap_or(&0)`). Everywhere else the borrow of
     /// a temporary is refused by name, as it always was.
     temp_ref_ok: bool,
+    /// Whether the object expectation being handed to the expression was read
+    /// from a branch of it rather than written at the position itself. A branch
+    /// asks each arm to become the object; it does not promise the object the
+    /// temporary-borrow hatch belongs to, so a `&Ctor(..)` inside an arm is the
+    /// temporary it is without the hatch.
+    dyn_branch: bool,
     /// Whether a call's candidates are being tried against its arguments. A
     /// coercion is not part of that question — rustc selects the impl by the
     /// argument's own type — so `reborrows_shared` answers `false` here.
@@ -4149,6 +4155,7 @@ impl<'a> Checker<'a> {
             unsafe_depth: 0,
             opaque_needed: false,
             temp_ref_ok: false,
+            dyn_branch: false,
             probing_candidates: false,
             bytes_view_param: false,
             const_cycle: false,
@@ -24886,6 +24893,7 @@ self.is_place(base)
             unsafe_depth: self.unsafe_depth,
             opaque_needed: false,
             temp_ref_ok: false,
+            dyn_branch: false,
             probing_candidates: false,
             bytes_view_param: false,
             deferred_none: Vec::new(),
@@ -31207,9 +31215,25 @@ self.is_place(base)
             let value = match &expr.kind {
                 ExprKind::Ref { .. } => {
                     let saved = self.temp_ref_ok;
-                    self.temp_ref_ok = true;
+                    if !self.dyn_branch {
+                        self.temp_ref_ok = true;
+                    }
                     let checked = self.check_expr_inner(expr, Some(want));
                     self.temp_ref_ok = saved;
+                    checked?
+                }
+                // A branch is the one shape whose own sub-expressions are
+                // positions of this type: every arm of an `if` or a `match` has to
+                // meet the object, and rustc coerces each arm to it. Checked with
+                // no expected type the arms are unified with one another instead,
+                // so `if c { Box::new(A(1)) } else { Box::new(B(2)) }` answers
+                // `expected `Box<A>`, found `Box<B>`` where rustc builds an object
+                // for each arm — two tables, each the arm's own concrete type.
+                ExprKind::If(_) | ExprKind::Match(_) | ExprKind::Block(_) => {
+                    let saved = self.dyn_branch;
+                    self.dyn_branch = true;
+                    let checked = self.check_expr_inner(expr, Some(want));
+                    self.dyn_branch = saved;
                     checked?
                 }
                 _ => self.check_expr_inner(expr, None)?,
@@ -32759,7 +32783,13 @@ self.function_item_of(segments)
                     // by the slot never being dropped, which is the whole reason the
                     // gate is ownership and not depth.
                     let array = matches!(inner.kind, ExprKind::Array { .. } | ExprKind::Repeat { .. });
-                    let call_borrow = matches!(inner.kind, ExprKind::Call(_) | ExprKind::MethodCall(_))
+                    // A branch hands this position its object, and a borrow of a
+                    // temporary written inside an arm is the temporary it is: the
+                    // hatch belongs to the value at the position, not to every arm
+                    // that has to become the type (`&A(1)` in an arm is not the
+                    // `&Circ { .. }` whose slot the promotion rule above answers).
+                    let call_borrow = !self.dyn_branch
+                        && matches!(inner.kind, ExprKind::Call(_) | ExprKind::MethodCall(_))
                         && expected.is_some_and(|e| matches!(self.representative(e), Ty::Ref { .. } | Ty::AppRef { .. } | Ty::Dyn { .. } | Ty::RefTo { .. } | Ty::PrimRef { .. }));
                     // A literal's or an array literal's slot is a place either
                     // way, and `*r = 4` through a mutable one already lowers in an
