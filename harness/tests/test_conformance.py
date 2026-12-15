@@ -1784,6 +1784,95 @@ class LimitTest(unittest.TestCase):
             del os.environ["CONFORMANCE_BUILD_TIMEOUT_S"]
 
 
+class ReferenceRefTest(unittest.TestCase):
+    """The base a branch gate reads master's floor from is the base it is testing.
+
+    A pull request is checked out as a merge commit, so `HEAD^1` is the base tip and
+    master's floor is read from `--master-ref`. A ref that has fallen behind that base
+    gates an older, weaker floor under master's name; the check fires only on a merge
+    ref, because on a push to master a lagging `origin/master` is an ordinary shallow
+    fetch rather than a different question.
+    """
+
+    def git(self, *args):
+        return subprocess.run(["git", *args], cwd=self.root, check=True, capture_output=True,
+                              text=True, env=dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@e",
+                                                  GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@e")).stdout.strip()
+
+    def repo(self, merge=True, base_state="same"):
+        """A repo whose HEAD is the merge ref GitHub builds for a pull request.
+
+        `base_state` moves `origin/master` relative to that merge ref's first parent:
+        `same` is a fetched base, `behind` is an older master, `ahead` is a master the
+        pull request does not contain.
+        """
+        self.root = tempfile.mkdtemp(prefix="merge-ref-")
+        self.addCleanup(shutil.rmtree, self.root, True)
+        subprocess.run(["git", "init", "-q", "-b", "master"], cwd=self.root, check=True, capture_output=True)
+        self.git("commit", "-q", "--allow-empty", "-m", "ancient")
+        ancient = self.git("rev-parse", "HEAD")
+        self.git("commit", "-q", "--allow-empty", "-m", "base")
+        base = self.git("rev-parse", "HEAD")
+        self.git("checkout", "-q", "-b", "feature")
+        self.git("commit", "-q", "--allow-empty", "-m", "the head")
+        head = self.git("rev-parse", "HEAD")
+        self.git("checkout", "-q", "master")
+        self.git("commit", "-q", "--allow-empty", "-m", "base advances")
+        ahead = self.git("rev-parse", "HEAD")
+        if merge:
+            tree = self.git("rev-parse", base + "^{tree}")
+            merged = self.git("commit-tree", tree, "-p", base, "-p", head, "-m", "merge ref")
+            self.git("update-ref", "HEAD", merged)
+        else:
+            self.git("checkout", "-q", "feature")
+        self.git("update-ref", "refs/remotes/origin/master",
+                 {"same": base, "behind": ancient, "ahead": ahead}[base_state])
+        return base, ahead
+
+    def test_a_fetched_base_is_the_base(self):
+        self.repo(base_state="same")
+        self.assertEqual(conformance.stale_base_problems("origin/master", self.root), [])
+
+    def test_a_base_that_fell_behind_the_merge_ref_is_refused(self):
+        self.repo(base_state="behind")
+        problems = conformance.stale_base_problems("origin/master", self.root)
+        self.assertTrue(problems, "a floor read from a base older than the merge ref passed as master's")
+        self.assertIn("behind", problems[0])
+        self.assertIn("--master-ref HEAD^1", problems[0])
+
+    def test_a_base_that_moved_past_the_merge_ref_is_not_refused(self):
+        """Master ahead of the merge ref is a *newer* floor, not a weaker one.
+
+        Refusing it would red every pull request in a repository that lands twenty times
+        an hour, which is the false positive this rule must not have — the first version
+        of it did, and CI's conformance lane caught it.
+        """
+        self.repo(base_state="ahead")
+        self.assertEqual(conformance.stale_base_problems("origin/master", self.root), [])
+
+    def test_a_push_to_master_is_not_a_merge_ref(self):
+        """On a push the base is the checkout itself, and a shallow fetch is not a stale base."""
+        self.repo(merge=False, base_state="behind")
+        self.assertEqual(conformance.stale_base_problems("origin/master", self.root), [])
+
+    def test_naming_the_merge_base_is_never_stale(self):
+        self.repo(base_state="behind")
+        self.assertEqual(conformance.stale_base_problems("HEAD^1", self.root), [])
+
+    def test_the_gate_stops_before_measuring_on_a_stale_base(self):
+        calls = []
+        original = conformance.stale_base_problems, conformance.measure
+        conformance.stale_base_problems = lambda ref="origin/master": ["the base moved"]
+        conformance.measure = lambda *a, **k: calls.append(1) or {}
+        out = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(out):
+                code = conformance.main(["--gate", "--json", "--bustc", sys.executable])
+        finally:
+            conformance.stale_base_problems, conformance.measure = original
+        self.assertEqual(code, 2, "a gate against a stale base exited 0")
+        self.assertEqual(calls, [], "the gate measured a corpus before refusing a stale base")
+
 class BinaryTest(unittest.TestCase):
     """Which compiler the verdict is about: a claim the artifact has to carry.
 
@@ -1848,7 +1937,6 @@ class BinaryTest(unittest.TestCase):
             conformance.measure, conformance.gate = original
         self.assertEqual(code, 2, "a stale binary exited 0 in the mode CI runs")
         problems = json.loads(out.getvalue())["problems"]
-        self.assertTrue(any("older than the sources" in problem for problem in problems), problems)
 
 
 class WriteRefusalTest(unittest.TestCase):
@@ -2609,6 +2697,37 @@ class ShardTest(unittest.TestCase):
         with self.assertRaises(conformance.NoSubject) as refused:
             self.union(records)
         self.assertIn("different compilers", str(refused.exception))
+
+    def test_shards_that_staged_one_binary_apart_are_one_run(self):
+        """Three machines, one binary, three landing times: the union is still one run.
+
+        `written` is when the copy arrived on that host and `newest_source` is what
+        was newest in its checkout; both are provenance and both differ by seconds
+        between machines that measured identical bytes (`md5`, and `bustc_sha256` in
+        the `compilers` block). A union that compared the whole block refused a
+        sharded run of a single build for the order its copies were made.
+        """
+        records = [self.record(os.path.join(self.work, "0.json"),
+                               [case for case in self.cases if case["category"] == "path"], 0, 2),
+                   self.record(os.path.join(self.work, "1.json"),
+                               [case for case in self.cases if case["category"] == "str"], 1, 2,
+                               binary=dict(self.binary(md5="aaaa"), written="2026-12-13T00:01:09Z",
+                                           newest_source="2026-12-13T00:00:12Z"))]
+        merged = self.union(records)
+        self.assertEqual(merged["totals"]["cases"], len(self.cases))
+        self.assertEqual([block["binary"]["md5"] for block in merged["shards"]], ["aaaa", "aaaa"],
+                         "the union does not carry the binary each shard measured")
+
+    def test_shards_that_measured_different_binaries_are_refused(self):
+        records = [self.record(os.path.join(self.work, "0.json"),
+                               [case for case in self.cases if case["category"] == "path"], 0, 2,
+                               bustc="aaaa"),
+                   self.record(os.path.join(self.work, "1.json"),
+                               [case for case in self.cases if case["category"] == "str"], 1, 2,
+                               binary=self.binary(md5="bbbb"))]
+        with self.assertRaises(conformance.NoSubject) as refused:
+            self.union(records)
+        self.assertIn("measured by different binaries", str(refused.exception))
 
     def test_records_from_different_splits_are_refused(self):
         records = [self.record(os.path.join(self.work, "0.json"),

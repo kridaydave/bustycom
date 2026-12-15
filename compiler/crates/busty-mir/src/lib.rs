@@ -1059,7 +1059,7 @@ fn pattern_moves_owned(store: &Store, locals: &[Ty], pattern: &TPat) -> bool {
         // Every alternative binds the same locals out of the same value, so an
         // or-pattern takes the value over when any alternative does.
         TPat::Or(alternatives) => alternatives.iter().any(|alternative| pattern_moves_owned(store, locals, alternative)),
-        TPat::Wild | TPat::Bool(_) | TPat::Int { .. } | TPat::IntRange { .. } | TPat::OptionNone => false,
+        TPat::Wild | TPat::Bool(_) | TPat::Str(_) | TPat::Int { .. } | TPat::IntRange { .. } | TPat::OptionNone => false,
     }
 }
 
@@ -1314,12 +1314,18 @@ impl Builder<'_> {
                     // `Option<&i64>` passed only because the element happened to be
                     // pointer-wide.
                     let (payload_ty, borrowed) = match value.ty {
-                        Ty::OptRef { elem: ElemTy::Adt(def), mutable } => (Ty::Ref { def, mutable }, true),
-                        Ty::OptRef { elem, mutable } => (Ty::PrimRef { elem, mutable }, true),
+                        Ty::OptRef { elem, mutable, raw } => (Ty::optref_payload(elem, mutable, raw), true),
                         _ => (elem.ty(self.store), false),
                     };
                     let payload = self.temp(payload_ty);
                     self.assign(payload, Rvalue::OptionPayload(Operand::Copy(held)));
+                    // A payload that is itself a reference — `Option<&T>` where the
+                    // element row is a reference — prints the value behind it too:
+                    // rustc writes `Some(10)`, and an address is not that.
+                    let behind = match borrowed {
+                        true => None,
+                        false => elem.pointee(self.store),
+                    };
                     match (borrowed, elem) {
                         // A struct's Debug is a `fmt` call that borrows the value,
                         // and the payload *is* the address that names it, so the
@@ -1328,17 +1334,19 @@ impl Builder<'_> {
                         (true, ElemTy::Adt(def)) => {
                             self.write_adt_debug(formatter, Operand::Copy(payload), *def)?
                         }
-                        _ => {
-                            let payload = match borrowed {
-                                true => {
-                                    let read = self.temp(elem.ty(self.store));
-                                    self.assign(read, Rvalue::Deref(Operand::Copy(payload)));
-                                    read
-                                }
-                                false => payload,
-                            };
-                            self.write_debug_payload(formatter, Operand::Copy(payload), elem.ty(self.store))?;
+                        (true, _) => {
+                            let read = self.temp(elem.ty(self.store));
+                            self.assign(read, Rvalue::Deref(Operand::Copy(payload)));
+                            self.write_debug_payload(formatter, Operand::Copy(read), elem.ty(self.store))?;
                         }
+                        (false, _) => match behind {
+                            Some(behind) => {
+                                let read = self.temp(behind.ty(self.store));
+                                self.assign(read, Rvalue::Deref(Operand::Copy(payload)));
+                                self.write_debug_payload(formatter, Operand::Copy(read), behind.ty(self.store))?;
+                            }
+                            None => self.write_debug_payload(formatter, Operand::Copy(payload), elem.ty(self.store))?,
+                        },
                     }
                     self.append_lit(formatter, ")");
                     self.terminate(Terminator::Goto(join));
@@ -1780,6 +1788,17 @@ impl Builder<'_> {
         Ok(())
     }
 
+    /// The type a reference names, for a printer that must write what is behind
+    /// one rather than the address. `None` for a type that is not a reference.
+    fn debug_pointee(&self, ty: Ty) -> Option<Ty> {
+        match ty {
+            Ty::PrimRef { elem, .. } => Some(elem.ty(self.store)),
+            Ty::RefTo { pointee, .. } => self.store.pointee_of(pointee),
+            Ty::Ref { def, .. } => Some(Ty::Adt(def)),
+            _ => None,
+        }
+    }
+
     /// A struct's own Debug at a `{:?}` this build lowers itself: rustc's
     /// `Debug::fmt` takes `&self`, so the reference handed in is the argument —
     /// the struct is formatted where it lives rather than through a copy of it.
@@ -1798,6 +1817,14 @@ impl Builder<'_> {
     }
 
     fn write_debug_payload(&mut self, formatter: Operand, operand: Operand, ty: Ty) -> Result<(), ()> {
+        // A payload that is a reference prints the value behind it — rustc's
+        // `Debug for &T` forwards to `T`, so `{:?}` of a `Vec<&u8>` is the bytes
+        // and `Some(10)` is the number, never an address.
+        if let Some(behind) = self.debug_pointee(ty) {
+            let read = self.temp(behind);
+            self.assign(read, Rvalue::Deref(operand));
+            return self.write_debug_payload(formatter, Operand::Copy(read), behind);
+        }
         match ty {
             Ty::Bool => self.intrinsic(Intrinsic::WriteBool, vec![formatter, operand]),
             Ty::Int(int) => {
@@ -1808,6 +1835,12 @@ impl Builder<'_> {
             // A `char` payload is the scalar's own quoted form, which rustc's
             // `Debug for char` writes itself: `Some('\'')` in a `{:?}`.
             Ty::Char => self.intrinsic(Intrinsic::WriteCharDebug, vec![formatter, operand]),
+            // A pointer payload is the address it is, written by the same word the
+            // formatter's `Ptr` leaf writes: `Some(f)` for a `fn(..)` payload is
+            // rustc's `Some(0x…)`, and the leaf that prints a bare function
+            // pointer has to reach through the container that holds it. There is
+            // one address spelling, not a second one per container.
+            Ty::FnPtr(_) => self.intrinsic(Intrinsic::WritePtr, vec![formatter, operand]),
             Ty::Str => self.intrinsic(Intrinsic::WriteStrDebug, vec![formatter, operand]),
             // A payload whose own Debug is a *sequence* — a vector, a slice, an
             // array — prints as the list rustc prints, through the same loop a
@@ -3678,13 +3711,9 @@ impl Builder<'_> {
                 // An `Option<&T>` payload is a reference, and the closure takes the
                 // reference the option holds rather than the pointee: the payload
                 // temp carries that reference's type, as `map`'s does.
-                let ref_ty = |elem: busty_store::ElemTy, mutable: bool| match elem {
-                    busty_store::ElemTy::Adt(def) => Ty::Ref { def, mutable },
-                    other => Ty::PrimRef { elem: other, mutable },
-                };
                 let payload_ty = match option.ty {
                     Ty::Option { elem } => elem.ty(self.store),
-                    Ty::OptRef { elem, mutable } => ref_ty(elem, mutable),
+                    Ty::OptRef { elem, mutable, raw } => Ty::optref_payload(elem, mutable, raw),
                     _ => return Err(()),
                 };
                 let some_bb = self.new_block();
@@ -5250,19 +5279,15 @@ impl Builder<'_> {
         // back as its payload: both are the `{ i1, ptr }` shape `Option<&T>`
         // already is, so the payload and mapped temps carry the reference
         // types rather than the pointees'.
-        let ref_ty = |elem: ElemTy, mutable: bool| match elem {
-            ElemTy::Adt(def) => Ty::Ref { def, mutable },
-            other => Ty::PrimRef { elem: other, mutable },
-        };
         let (elem, payload_ty) = match option.ty {
             Ty::Option { elem } => (elem, elem.ty(self.store)),
-            Ty::OptRef { elem, mutable } => (elem, ref_ty(elem, mutable)),
+            Ty::OptRef { elem, mutable, raw } => (elem, Ty::optref_payload(elem, mutable, raw)),
             _ => return Err(()),
         };
         let _ = elem;
         let (out_elem, mapped_ty) = match expr.ty {
             Ty::Option { elem } => (elem, elem.ty(self.store)),
-            Ty::OptRef { elem, mutable } => (elem, ref_ty(elem, mutable)),
+            Ty::OptRef { elem, mutable, raw } => (elem, Ty::optref_payload(elem, mutable, raw)),
             _ => return Err(()),
         };
         let some_bb = self.new_block();
@@ -6803,6 +6828,21 @@ impl Builder<'_> {
                 let (operand, _) = self.pattern_value(place);
                 self.assign(yes, Rvalue::Binary(BinOp::Eq, operand, Operand::Bool(*value)));
             }
+            // A `&str` pattern is the byte comparison `==` makes between two of
+            // them: the literal is a constant pair in the body's own table, and the
+            // intrinsic walks both runs.
+            TPat::Str(text) => {
+                let (operand, _) = self.pattern_value(place);
+                let index = self.mir.literals.len() as u32;
+                self.mir.literals.push(Literal::data(text.as_bytes().to_vec()));
+                self.assign(
+                    yes,
+                    Rvalue::Call {
+                        callee: Callee::Intrinsic(Intrinsic::StrEq),
+                        args: vec![operand, Operand::Str(index)],
+                    },
+                );
+            }
             // Both ends of a range are one comparison each, and the test is their
             // conjunction. The bound is the scrutinee's own type, so a `char`
             // range compares code points and an integer one its values.
@@ -6919,7 +6959,7 @@ impl Builder<'_> {
             TPat::RefDeref { .. } => false,
             TPat::Slice { bindings, .. } => bindings.iter().any(|(_, _, local)| takes(local)),
             TPat::Or(alternatives) => alternatives.iter().any(|alternative| self.pattern_takes_payload(alternative)),
-            TPat::Wild | TPat::Bool(_) | TPat::Int { .. } | TPat::IntRange { .. } | TPat::OptionNone => false,
+            TPat::Wild | TPat::Bool(_) | TPat::Str(_) | TPat::Int { .. } | TPat::IntRange { .. } | TPat::OptionNone => false,
         }
     }
 
@@ -7210,7 +7250,7 @@ impl Builder<'_> {
                     bind(self, Local(*local), value);
                 }
             }
-            TPat::Wild | TPat::OptionNone | TPat::Int { .. } | TPat::IntRange { .. } | TPat::Bool(_) => {}
+            TPat::Wild | TPat::OptionNone | TPat::Int { .. } | TPat::IntRange { .. } | TPat::Bool(_) | TPat::Str(_) => {}
             // The reference's pointee is read by `lower_pattern`, which then
             // matches the inner pattern against the local holding it.
             TPat::RefDeref { .. } => {}

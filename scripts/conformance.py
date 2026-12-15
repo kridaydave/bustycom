@@ -1858,11 +1858,12 @@ def write_floor(floor, path):
 def rewrite_promoted_case(path, stdout, exit_code):
     """Flip a case's header from the `refuse` row it is to the `pass` row it now is.
 
-    Only the four keys that describe the demand move: `kind` becomes `pass`, `code` goes
-    (a pass row has none), and `stdout`/`exit` become what `rustc` actually printed and
-    returned in this run. Everything else -- the prose above the header and the source
-    below `// ---` -- is left byte for byte, because a promotion is a statement about the
-    compiler and not a licence to rewrite the case.
+    Only the keys that describe the demand move: `kind` becomes `pass`, `code` and
+    `phrase` go (a pass row has neither), and `stdout`/`exit` become what `rustc`
+    actually printed and returned in this run. Everything else -- the prose above
+    the header and the source below `// ---` -- is left byte for byte, because a
+    promotion is a statement about the compiler and not a licence to rewrite the
+    case.
     """
     with open(path, encoding="utf-8") as f:
         text = f.read()
@@ -1878,7 +1879,10 @@ def rewrite_promoted_case(path, stdout, exit_code):
         stripped = line.strip()
         content = stripped[2:].strip() if stripped.startswith("//") else ""
         key = content.partition("=")[0].strip() if "=" in content else ""
-        if key == "code":
+        # `phrase` pins a refusal's sentence and a `pass` case may not carry one, so
+        # a promoted row that had one would fail to parse: the demand keys go with
+        # the kind that demanded them.
+        if key in ("code", "phrase"):
             continue
         if key in wanted:
             seen.add(key)
@@ -2460,6 +2464,12 @@ def union_of(paths, corpus=CORPUS):
     shards that measured different compilers or different corpora. Those are
     refusals rather than a merged total, because a total over a set nobody
     collected is the failure mode a floor exists to catch.
+
+    A build is the bytes in it, so a shard's `binary` block is read for the `md5`
+    and for nothing else: `written` and `newest_source` say when that copy landed on
+    its host and what was newest in its checkout, which is provenance and differs per
+    machine by seconds. A union that required them would refuse the sharded run of one
+    binary for the order its copies were made.
     """
     records = []
     for path in paths:
@@ -2486,11 +2496,18 @@ def union_of(paths, corpus=CORPUS):
     compilers = {json.dumps(record.get("compilers"), sort_keys=True) for _, record in records}
     if len(compilers) != 1:
         problems.append("these records measured different compilers: a union of two builds is not one run")
-    binaries = {json.dumps(record.get("binary"), sort_keys=True) for _, record in records}
-    if len(binaries) != 1:
+    # What makes two shards one build is the bytes, and the `md5` is them: the
+    # `compilers` block above already pins `bustc_sha256` to the same thing. `written`
+    # and `newest_source` are provenance — when that copy landed on its host and what
+    # was newest in its checkout — and two machines staging one binary a minute apart,
+    # or checking out the same tree a second apart, differ in exactly those and in
+    # nothing else, so comparing the whole block refused a union of one run.
+    # `binary_problems` below still holds every shard to its own copy being fresh.
+    md5s = [record["binary"].get("md5") if isinstance(record.get("binary"), dict) else None
+            for _, record in records]
+    if len(set(md5s)) != 1 or md5s[0] is None:
         problems.append("these records were measured by different binaries (%s): a union of two builds is not "
-                        "one run" % ", ".join(str(b.get("md5")) if isinstance(b, dict) else "none"
-                                              for b in (record.get("binary") for _, record in records)))
+                        "one run" % ", ".join(str(md5) for md5 in md5s))
     for path, record in records:
         for problem in binary_problems(record):
             problems.append("%s: %s" % (_label(path, "a shard record"), problem))
@@ -2782,6 +2799,46 @@ def master_text(path, ref="origin/master"):
     return result.stdout
 
 
+def stale_base_problems(ref="origin/master", root=ROOT):
+    """Whether the revision this gate reads is the base this checkout is testing against.
+
+    A pull request is checked out as a merge commit: `HEAD^1` is the base tip the merge
+    ref was built on, and `HEAD^2` is the head. Master's floor and scoreboard are then
+    read from `origin/master`, which is only that same commit if the fetch brought the
+    latest base — and a ref that has fallen behind judges the branch against a floor
+    older than the base it is testing, which is a weaker bar wearing the same name.
+
+    It fires only on a merge ref, and only when the named revision is a **strict ancestor**
+    of `HEAD^1` — the direction that weakens the bar. A base that has moved *past* the
+    merge ref is master, and a newer floor is not a weaker one: refusing that would red
+    every pull request in a repository that lands twenty times an hour. On a push to
+    master `HEAD` is the base, and `origin/master` lagging the checkout is an ordinary
+    shallow fetch rather than a different question.
+    """
+    def rev(rev_range):
+        done = subprocess.run(["git", "rev-parse", "--verify", "--quiet", rev_range],
+                              cwd=root, capture_output=True, text=True)
+        return done.stdout.strip() if done.returncode == 0 else None
+
+    if not ref or rev("HEAD^2") is None:
+        return []
+    base, named = rev("HEAD^1"), rev(ref)
+    if not base or not named or base == named:
+        return []
+    behind_ref = subprocess.run(["git", "merge-base", "--is-ancestor", named, base],
+                                cwd=root, capture_output=True).returncode == 0
+    if not behind_ref:
+        # Ahead of the merge ref, or on another line of history: either way the floor is
+        # not older than the base being tested, which is the only shape this refuses.
+        return []
+    behind = subprocess.run(["git", "rev-list", "--count", "%s..%s" % (named, base)],
+                            cwd=root, capture_output=True, text=True).stdout.strip()
+    return ["this pull request is built on %s and %s is %s commit(s) behind it: the floor and scoreboard "
+            "this gate reads are older than the base it is testing, which is a weaker bar than master's. "
+            "Fetch the base, or pass `--master-ref HEAD^1`"
+            % (base[:12], ref, behind or "an unknown number of")]
+
+
 def on_masters_history(ref="origin/master"):
     """Whether this checkout is the revision the writer records: master, or behind it.
 
@@ -2902,6 +2959,13 @@ def main(argv=None):
                                   "reads no floor, so it is a `--run`: pass `--run` with it. A union this "
                                   "repository decides is `--gate --union`"], text=args.text)
         if args.run or args.write or args.gate:
+            if args.gate and not args.as_writer:
+                # Before anything else: a gate reading a base that has fallen behind
+                # this pull request's own merge commit would spend a corpus run judging
+                # against a floor nobody is being held to.
+                stale_base = stale_base_problems(args.master_ref)
+                if stale_base:
+                    return report(False, stale_base, text=args.text)
             # `--gate` reads the committed scoreboard first: a broken one costs a
             # second rather than a corpus run, and the read is testable on a machine
             # with nothing built.

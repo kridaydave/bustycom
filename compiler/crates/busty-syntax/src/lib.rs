@@ -122,6 +122,9 @@ pub enum ItemKind {
     MacroDef,
     MacroCall,
     ExternCrate,
+    /// An `extern` block's declaration that is not a function (`static`,
+    /// `type`): a C-ABI form this build does not implement.
+    Foreign,
     Opaque,
 }
 
@@ -143,6 +146,7 @@ impl ItemKind {
             ItemKind::MacroDef => "a `macro_rules!` definition",
             ItemKind::MacroCall => "an item-level macro invocation",
             ItemKind::ExternCrate => "an `extern crate` item",
+            ItemKind::Foreign => "an `extern` block's declaration that is not a function",
             ItemKind::Opaque => "an item of a kind this front end does not name",
         }
     }
@@ -1149,8 +1153,17 @@ pub enum TySrc {
     /// this build does not do, and it is refused by name rather than folded
     /// optimistically.
     Array { elem: Box<TySrc>, len: ArrayLen },
-    /// `&[T]` / `&mut [T]`: a slice, which is a reference by another name.
-    Slice { mutable: bool, of: Box<TySrc> },
+    /// `&[T]` / `&mut [T]`: a slice, which is a reference by another name — and
+    /// the bare `[T]`, which is not.
+    ///
+    /// `bare` is whether the `&` was left off. The two are one *shape* in this
+    /// build (the slice type is the fat pointer itself, so `&[T]` and `[T]` are
+    /// read through the same pair of words), but they are not one *type*: rustc
+    /// sizes `&[T]` at two words and refuses a slot for `[T]`, which has no size
+    /// at all. Keeping the spelling means a position that needs a size asks the
+    /// question rustc asks — `size_of::<[u8]>()` is `E0277`, not the 16 the
+    /// reference would answer.
+    Slice { mutable: bool, bare: bool, of: Box<TySrc> },
     /// `*const T` / `*mut T`. Only an element, a struct or an enum is a pointee:
     /// a pointer to a pointer is a shape this build does not lay out.
     Ptr { mutable: bool, of: Box<TySrc> },
@@ -1281,8 +1294,9 @@ impl TySrc {
                 format!("the type `<{} as {}{}>::{name}`", self_ty.spelling(), trait_path.join("::"), args_of(trait_args))
             }
             TySrc::Array { elem, len } => format!("the type `[{}; {}]`", elem.spelling(), len.describe()),
-            TySrc::Slice { mutable: false, of } => format!("the type `&[{}]`", of.spelling()),
-            TySrc::Slice { mutable: true, of } => format!("the type `&mut [{}]`", of.spelling()),
+            TySrc::Slice { bare: true, of, .. } => format!("the type `[{}]`", of.spelling()),
+            TySrc::Slice { bare: false, mutable: false, of } => format!("the type `&[{}]`", of.spelling()),
+            TySrc::Slice { bare: false, mutable: true, of } => format!("the type `&mut [{}]`", of.spelling()),
             TySrc::Ptr { mutable: false, of } => format!("the type `*const {}`", of.spelling()),
             TySrc::Ptr { mutable: true, of } => format!("the type `*mut {}`", of.spelling()),
             TySrc::Dyn { path, bounds } => format!("the type `{}`", dyn_spelling(path, bounds)),
@@ -1450,8 +1464,9 @@ impl TySrc {
             }
             TySrc::Ref { mutable: false, of } => format!("&{}", of.spelling()),
             TySrc::Ref { mutable: true, of } => format!("&mut {}", of.spelling()),
-            TySrc::Slice { mutable: false, of } => format!("&[{}]", of.spelling()),
-            TySrc::Slice { mutable: true, of } => format!("&mut [{}]", of.spelling()),
+            TySrc::Slice { bare: true, of, .. } => format!("[{}]", of.spelling()),
+            TySrc::Slice { bare: false, mutable: false, of } => format!("&[{}]", of.spelling()),
+            TySrc::Slice { bare: false, mutable: true, of } => format!("&mut [{}]", of.spelling()),
             TySrc::Ptr { mutable: false, of } => format!("*const {}", of.spelling()),
             TySrc::Ptr { mutable: true, of } => format!("*mut {}", of.spelling()),
             TySrc::Fn { unsafety, params, ret } => {
@@ -1487,6 +1502,18 @@ pub struct ParamTree {
     pub span: Span,
 }
 
+/// The ABI a signature names. `extern "C"` is the calling convention this build
+/// emits for another object's symbol, and a bare `extern` is `"C"` in Rust; every
+/// other spelling is carried so the refusal can name what it met rather than
+/// calling it "an `extern` function".
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub enum Abi {
+    #[default]
+    Rust,
+    C,
+    Named(String),
+}
+
 #[derive(Clone, Debug)]
 pub struct FnTree {
     pub name: String,
@@ -1513,8 +1540,15 @@ pub struct FnTree {
     pub attrs: Attrs,
     /// `unsafe fn`. Carried for the same reason.
     pub unsafety: bool,
-    /// `extern "…" fn` (an ABI or a bare `extern`).
-    pub abi: bool,
+    /// The ABI the signature names: `extern "…" fn` (an ABI or a bare `extern`).
+    /// `extern "C"` is the one this build calls a C symbol with, and any other
+    /// spelling is carried by name so a refusal can say which it met.
+    pub abi: Abi,
+    /// A declaration in an `extern` block: no body, and the name written here is
+    /// the linker symbol another object provides. Its `abi` is therefore `C` and
+    /// its `unsafety` is set — an item in an `extern` block is unsafe to call
+    /// however it is written.
+    pub foreign: bool,
     /// `const fn`.
     pub constness: bool,
     /// `async fn`.
@@ -2062,8 +2096,11 @@ pub struct CastExpr {
 pub struct ForExpr {
     /// The loop's label, `for`'s name without its quote: `'a: for … in …`.
     pub label: Option<String>,
-    pub binding: Option<(String, Span, bool)>,
-    pub second: Option<(String, Span, bool)>,
+    /// The head: a pattern, exactly as `match`'s arms take one. `for &b in
+    /// bytes` destructures the reference and `for (i, &b) in it` takes the pair
+    /// apart, so the head is a [`PatTree`] and the checker's binder is what
+    /// lowers it; the loop surfaces that bind a bare name read one out of it.
+    pub head: PatTree,
     pub iter: Box<ExprTree>,
     pub body: BodyTree,
 }
@@ -2817,7 +2854,7 @@ impl SynFrontend {
     fn parse_region(&self, file: FileId, src: &str, pieces: &[Piece]) -> Option<Vec<ItemTree>> {
         let mut items = Vec::with_capacity(pieces.len());
         for piece in pieces {
-            items.push(self.parse_piece(file, src, piece)?);
+            items.extend(self.parse_piece(file, src, piece)?);
         }
         Some(items)
     }
@@ -2828,7 +2865,7 @@ impl SynFrontend {
     /// bytes up to the opening brace and a closing one, so the module's name,
     /// attributes and visibility are `syn`'s answer at the file's own positions —
     /// and then its items are parsed from the real text, one at a time.
-    fn parse_piece(&self, file: FileId, src: &str, piece: &Piece) -> Option<ItemTree> {
+    fn parse_piece(&self, file: FileId, src: &str, piece: &Piece) -> Option<Vec<ItemTree>> {
         let text = &src[piece.lo as usize..piece.hi as usize];
         let shell;
         let (item, anchored) = match piece.body {
@@ -2845,8 +2882,14 @@ impl SynFrontend {
             None => (syn::parse_str::<syn::Item>(text).ok()?, text),
         };
         let positioned = OffsetLines { lines: LineIndex::new(anchored), base: piece.lo };
+        // An `extern` block's declarations are items of their own, so the piece
+        // reads as many items as the block declares — the same reading the
+        // whole-file parse gives it.
+        if let syn::Item::ForeignMod(block) = &item {
+            return Some(foreign_trees(block, &positioned, file, &self.cfg));
+        }
         let mut tree = item_tree(&item, &positioned, file, &self.cfg)?;
-        let Some((open, close)) = piece.body else { return Some(tree) };
+        let Some((open, close)) = piece.body else { return Some(vec![tree]) };
         // The shell closes where it opens, so the module's own span is written
         // from the file: its first token to the brace the file closed it with.
         let width = (piece.end.saturating_sub(tree.span.lo)).min(u16::MAX as u32) as u16;
@@ -2865,7 +2908,7 @@ impl SynFrontend {
             ItemData::Mod(module) => module.items = Some(inner),
             _ => return None,
         }
-        Some(tree)
+        Some(vec![tree])
     }
 }
 
@@ -4312,12 +4355,7 @@ pub fn rebase_body(body: &mut BodyTree, base: u32) {
                 }
             }
             ExprKind::For(f) => {
-                if let Some((_, span, _)) = &mut f.binding {
-                    shift(span, base);
-                }
-                if let Some((_, span, _)) = &mut f.second {
-                    shift(span, base);
-                }
+                pat(&mut f.head, base);
                 expr(&mut f.iter, base);
                 rebase(&mut f.body, base);
             }
@@ -4911,7 +4949,7 @@ impl SynFrontend {
                 // An item whose `#[cfg]` does not hold is not an item: it is
                 // filtered here, before anything is lowered, so the tree holds only
                 // what the crate is built with.
-                let items = ast.items.iter().filter_map(|item| item_tree(item, &lines, file, &self.cfg)).collect();
+                let items = ast.items.iter().flat_map(|item| item_trees(item, &lines, file, &self.cfg)).collect();
                 // The header goes through the same `cfg`/`cfg_attr` evaluation an
                 // item's attributes get, because a real crate's root uses it:
                 // semver opens with `#![cfg_attr(not(feature = "std"), no_std)]`,
@@ -5090,12 +5128,16 @@ impl<'a> LineIndex<'a> {
 /// One function's tree, from a signature and a body. It is shared by a free
 /// function and a method so the two cannot drift: an `impl` method is a function
 /// with a receiver, and nothing else differs.
+///
+/// `block` is `None` for a declaration with no body — an item in an `extern`
+/// block. That is the one shape a signature has without a body here, so it is
+/// also how [`FnTree::foreign`] is set.
 #[cfg(feature = "syn-frontend")]
 fn fn_tree_of_sig<S: SpanSource>(
     sig: &syn::Signature,
     attrs: Attrs,
     visibility: Vis,
-    block: &syn::Block,
+    block: Option<&syn::Block>,
     lines: &S,
     file: FileId,
 ) -> FnTree {
@@ -5104,7 +5146,7 @@ fn fn_tree_of_sig<S: SpanSource>(
     // its text has no file to re-read. The eager tree is built only in the
     // second case, so the common case costs no `TokenBuffer` for the body at all.
     let cfg = lines.cfg_set();
-    let stripped_body = lines.stripped_body_span(block, file);
+    let stripped_body = block.and_then(|block| lines.stripped_body_span(block, file));
     use syn::spanned::Spanned;
     let mut receiver = None;
     let mut params = Vec::new();
@@ -5210,16 +5252,32 @@ fn fn_tree_of_sig<S: SpanSource>(
         generics,
         where_clause: sig.generics.where_clause.is_some(),
         attrs,
-        unsafety: sig.unsafety.is_some(),
-        abi: sig.abi.is_some(),
+        // An item in an `extern` block is unsafe to call however it is written.
+        unsafety: sig.unsafety.is_some() || block.is_none(),
+        abi: abi_of(sig.abi.as_ref()),
+        foreign: block.is_none(),
         constness: sig.constness.is_some(),
         asyncness: sig.asyncness.is_some(),
         variadic: sig.variadic.is_some(),
-        body: match stripped_body {
-            Some(_) => BodyTree::default(),
-            None => block_tree(block, lines, file),
+        body: match (block, stripped_body) {
+            (Some(written), None) => block_tree(written, lines, file),
+            _ => BodyTree::default(),
         },
         body_span: stripped_body,
+    }
+}
+
+/// The ABI a signature names. A missing one is `extern "Rust"`; a bare `extern`
+/// is `"C"`, which is what Rust means by it.
+#[cfg(feature = "syn-frontend")]
+fn abi_of(abi: Option<&syn::Abi>) -> Abi {
+    match abi {
+        None => Abi::Rust,
+        Some(abi) => match abi.name.as_ref().map(|name| name.value()) {
+            None => Abi::C,
+            Some(name) if name == "C" => Abi::C,
+            Some(name) => Abi::Named(name),
+        },
     }
 }
 
@@ -5350,66 +5408,86 @@ fn derives_of<S: SpanSource>(attrs: &[syn::Attribute], spans: &S, file: FileId, 
     derives
 }
 
-/// The attributes one item carries once its `#[cfg]` is decided.
+/// What one `#[…]` run decided about the position it is written on.
+#[cfg(feature = "syn-frontend")]
+struct AttrRun {
+    /// A `#[cfg]` in the run does not hold, so the position is not written.
+    gated_out: bool,
+    /// The attributes that survive, in source order. A `#[cfg]` is never one of
+    /// them — it decides existence and is then gone, which is what rustc does — and
+    /// neither is a `#[cfg_attr]`, which writes attributes or nothing. Whatever a
+    /// `cfg_attr` writes is here under its own name, so a refusal names what was
+    /// produced rather than the meta-attribute that produced it.
+    carried: Vec<Attr>,
+}
+
+/// Judge one attribute against the build's cfgs, handing everything that survives
+/// to `carry`, which answers `false` for a position it decides does not exist.
 ///
-/// `None` means a `#[cfg]` on the item does not hold: the item does not exist, and
-/// the caller drops it. `doc` and `derive` are not carried — a doc comment decides
-/// nothing and a derive names a macro that [`derives_of`] reads — and a
-/// `#[cfg_attr]` whose predicate holds contributes the attributes it wrote.
-///
-/// A `#[cfg]` this build cannot read is kept in the list rather than assumed true,
-/// so the item is refused by name downstream instead of vanishing quietly.
+/// `cfg_attr` is a *meta*-attribute: its job is to write another attribute or
+/// nothing, so it is expanded here and what it wrote is judged as though it had
+/// been written — a `#[cfg]` inside one still decides existence, another
+/// `cfg_attr` inside one is expanded again, and anything else is carried. An
+/// attribute run this build cannot read is carried rather than assumed either way,
+/// so a position that has no rule for it is refused by name instead of compiled as
+/// if the attribute were absent.
+#[cfg(feature = "syn-frontend")]
+fn walk_attr(meta: &syn::Meta, cfg: Option<&CfgSet>, carry: &mut dyn FnMut(&syn::Meta) -> bool) -> bool {
+    use syn::punctuated::Punctuated;
+    match dotted(meta_path(meta)).as_str() {
+        "cfg" => {
+            let syn::Meta::List(list) = meta else { return carry(meta) };
+            let Ok(inner) = list.parse_args::<syn::Meta>() else { return carry(meta) };
+            match cfg_expr(&inner) {
+                Ok(predicate) => cfg.is_none_or(|cfg| cfg.holds(&predicate)),
+                Err(_) => carry(meta),
+            }
+        }
+        "cfg_attr" => {
+            let syn::Meta::List(list) = meta else { return carry(meta) };
+            let Ok(args) = list.parse_args_with(Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated) else {
+                return carry(meta);
+            };
+            let mut written = args.iter();
+            let Some(predicate) = written.next().and_then(|first| cfg_expr(first).ok()) else { return carry(meta) };
+            if !cfg.is_none_or(|cfg| cfg.holds(&predicate)) {
+                return true;
+            }
+            written.all(|inner| walk_attr(inner, cfg, carry))
+        }
+        _ => carry(meta),
+    }
+}
+
+/// What one `#[…]` run decided about the position it is written on.
+#[cfg(feature = "syn-frontend")]
+fn attr_run<'a>(metas: impl IntoIterator<Item = &'a syn::Meta>, cfg: Option<&CfgSet>) -> AttrRun {
+    let mut run = AttrRun { gated_out: false, carried: Vec::new() };
+    for meta in metas {
+        let kept = walk_attr(meta, cfg, &mut |written| {
+            run.carried.push(attr_of_meta(written));
+            true
+        });
+        run.gated_out |= !kept;
+    }
+    run
+}
+
 /// Whether the attributes written on this node keep it in the build: no
-/// `#[cfg]` is `true`, a `cfg_attr` naming a `cfg` keeps it only when that
-/// inner predicate holds, and a `#[cfg]` this build cannot read keeps it too
-/// — an unreadable predicate is carried as an attribute downstream rather
-/// than assumed either way. This is [`push_attrs`]'s verdict for one node,
-/// for the positions items do not cover: a call argument, a statement.
+/// `#[cfg]` is `false` — however many `cfg_attr`s it was written inside — and a
+/// `#[test]`/`#[bench]` item in a block is `#[cfg(test)]` too, so it is dropped
+/// from a non-test build the same way a top-level one is. This is [`push_attrs`]'s
+/// verdict for one node, for the positions items do not cover: a call argument, a
+/// statement.
 #[cfg(feature = "syn-frontend")]
 fn cfg_keeps<S: SpanSource>(lines: &S, attrs: &[syn::Attribute]) -> bool {
-    for attr in attrs {
-        let path = dotted(&attr.path());
-        match path.as_str() {
-            "cfg" => match attr.parse_args::<syn::Meta>().map_err(|_| String::new()).and_then(|meta| cfg_expr(&meta)) {
-                Ok(predicate) => {
-                    if !lines.cfg_holds(&predicate) {
-                        return false;
-                    }
-                }
-                Err(_) => {}
-            },
-            "cfg_attr" => {
-                use syn::punctuated::Punctuated;
-                let Ok(args) = attr.parse_args_with(Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated) else {
-                    continue;
-                };
-                let mut written = args.iter();
-                let Some(first) = written.next() else { continue };
-                let Ok(predicate) = cfg_expr(first) else { continue };
-                if !lines.cfg_holds(&predicate) {
-                    continue;
-                }
-                for inner in written {
-                    if dotted(meta_path(inner)) == "cfg" {
-                        if let Ok(inner_pred) = cfg_expr(inner) {
-                            if !lines.cfg_holds(&inner_pred) {
-                                return false;
-                            }
-                        }
-                    }
-                }
-            }
-            // A `#[test]`/`#[bench]` item in a block is `#[cfg(test)]` too, so it is
-            // dropped from a non-test build the same way a top-level one is.
-            "test" | "bench" => {
-                if !lines.cfg_holds(&Cfg::Name("test".to_owned())) {
-                    return false;
-                }
-            }
-            _ => {}
-        }
-    }
-    true
+    let cfg = lines.cfg_set();
+    attrs.iter().all(|attr| {
+        walk_attr(&attr.meta, cfg, &mut |meta| match dotted(meta_path(meta)).as_str() {
+            "test" | "bench" => cfg.is_none_or(|cfg| cfg.holds(&Cfg::Name("test".to_owned()))),
+            _ => true,
+        })
+    })
 }
 
 /// The attributes on one expression node, as `syn` carries them per variant:
@@ -5463,57 +5541,39 @@ fn attrs_of(attrs: &[syn::Attribute], cfg: &CfgSet) -> Option<Attrs> {
     Some(Attrs { list })
 }
 
+/// The attributes one item carries once its `#[cfg]` is decided.
+///
+/// `None` means a `#[cfg]` on the item does not hold: the item does not exist, and
+/// the caller drops it. `doc` and `derive` are not carried — a doc comment decides
+/// nothing and a derive names a macro that [`derives_of`] reads — and a
+/// `#[cfg_attr]` whose predicate holds contributes the attributes it wrote, each
+/// judged as though it had been written there.
+///
+/// A `#[cfg]` this build cannot read is kept in the list rather than assumed true,
+/// so the item is refused by name downstream instead of vanishing quietly.
 #[cfg(feature = "syn-frontend")]
 fn push_attrs(attrs: &[syn::Attribute], cfg: &CfgSet, list: &mut Vec<Attr>) -> Option<()> {
-    use syn::punctuated::Punctuated;
     for attr in attrs {
-        let path = dotted(&attr.path());
-        match path.as_str() {
-            "doc" | "derive" => continue,
-            "cfg" => match attr.parse_args::<syn::Meta>().map_err(|_| String::new()).and_then(|meta| cfg_expr(&meta)) {
-                Ok(predicate) => {
-                    if !cfg.holds(&predicate) {
-                        return None;
-                    }
-                }
-                // Unreadable: carried so the judgement refuses it by name.
-                Err(_) => list.push(attr_of_meta(&attr.meta)),
-            },
+        let kept = walk_attr(&attr.meta, Some(cfg), &mut |meta| match dotted(meta_path(meta)).as_str() {
+            "doc" | "derive" => true,
             // `#[test]` and `#[bench]` are rustc's `#[cfg(test)]` in disguise: the
             // item exists only in a test build, which is why a library built as a
             // dependency never lowers a `#[test]` body (anstyle's tests call `dbg!`).
             // In a test build the attribute is carried so the harness finds it.
             "test" | "bench" => {
                 if !cfg.holds(&Cfg::Name("test".to_owned())) {
-                    return None;
+                    return false;
                 }
-                list.push(attr_of_meta(&attr.meta));
+                list.push(attr_of_meta(meta));
+                true
             }
-            "cfg_attr" => {
-                let parsed = attr.parse_args_with(Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated);
-                let Ok(args) = parsed else {
-                    list.push(attr_of_meta(&attr.meta));
-                    continue;
-                };
-                let mut written = args.iter();
-                let Ok(predicate) = written.next().map(cfg_expr).unwrap_or(Err(String::new())) else {
-                    list.push(attr_of_meta(&attr.meta));
-                    continue;
-                };
-                if !cfg.holds(&predicate) {
-                    continue;
-                }
-                // A `cfg_attr` writes attributes on the item; each names a thing
-                // this build decides on like any other attribute.
-                for inner in written {
-                    let path = dotted(meta_path(inner));
-                    if path == "doc" || path == "derive" {
-                        continue;
-                    }
-                    list.push(attr_of_meta(inner));
-                }
+            _ => {
+                list.push(attr_of_meta(meta));
+                true
             }
-            _ => list.push(attr_of_meta(&attr.meta)),
+        });
+        if !kept {
+            return None;
         }
     }
     Some(())
@@ -5531,6 +5591,16 @@ fn attr_of_meta(meta: &syn::Meta) -> Attr {
             path: dotted(&pair.path),
             args: format!("= {}", pair.value.to_token_stream()),
         },
+    }
+}
+
+/// One attribute as a diagnostic names it: `repr(C)`, `inline`, `doc = "…"`.
+#[cfg(feature = "syn-frontend")]
+fn attr_text(attr: &Attr) -> String {
+    match attr.args.as_str() {
+        "" => attr.path.clone(),
+        args if args.starts_with('=') => format!("{} {}", attr.path, args),
+        args => format!("{}({})", attr.path, args),
     }
 }
 
@@ -5749,7 +5819,12 @@ pub fn parse_items(tokens: &str, at: Span, cfg: &CfgSet) -> Result<Vec<ItemTree>
     // keeps these few bodies in their trees — derives are small, and a macro
     // that writes a crate of functions is bounded by the expansion limits.
     let file: syn::File = syn::parse_str(tokens).map_err(|err| err.to_string())?;
-    Ok(file.items.iter().filter_map(|item| item_tree_at(item, at, cfg)).collect())
+    Ok(file.items.iter().flat_map(|item| match item {
+        // An `extern` block a macro wrote is positioned at the invocation, like
+        // every other item the expansion carries.
+        syn::Item::ForeignMod(block) => foreign_trees(block, &SpanMap(at), at.file, cfg),
+        _ => item_tree_at(item, at, cfg).into_iter().collect(),
+    }).collect())
 }
 
 /// A list of `impl` items, parsed from the text of an expansion. `syn` reads an
@@ -5997,7 +6072,7 @@ fn item_tree_spans<S: SpanSource>(item: &syn::Item, spans: &S, file: FileId, cfg
         attrs: attrs.clone(),
         data: match item {
             syn::Item::Fn(f) => {
-                ItemData::Fn(fn_tree_of_sig(&f.sig, attrs, vis_of(&f.vis), &f.block, spans, file))
+                ItemData::Fn(fn_tree_of_sig(&f.sig, attrs, vis_of(&f.vis), Some(&f.block), spans, file))
             }
             syn::Item::Struct(s) => ItemData::Struct(struct_tree(s, attrs, spans, file, cfg)),
             syn::Item::Union(u) => ItemData::Union(union_tree(u, attrs, spans, file, cfg)),
@@ -6024,6 +6099,51 @@ fn item_tree_spans<S: SpanSource>(item: &syn::Item, spans: &S, file: FileId, cfg
         },
         origin: None,
     })
+}
+
+/// The items one parsed item stands for. One, except an `extern` block: its
+/// declarations are items of their own — each has its own name, its own span and
+/// its own def row — so a block is flattened here rather than carried as a
+/// container no later phase has a shape for.
+#[cfg(feature = "syn-frontend")]
+fn item_trees<S: SpanSource>(item: &syn::Item, lines: &S, file: FileId, cfg: &CfgSet) -> Vec<ItemTree> {
+    match item {
+        syn::Item::ForeignMod(block) => foreign_trees(block, lines, file, cfg),
+        _ => item_tree(item, lines, file, cfg).into_iter().collect(),
+    }
+}
+
+/// One `extern "…" { … }` block, as one item per declaration.
+///
+/// A block's own attributes reach each of its declarations: `#[cfg]` decides
+/// whether the block exists at all, and an attribute that decides how the block
+/// is linked (`#[link]`) is one this build does not honour, so it is carried to
+/// the declaration it is refused at rather than dropped with the container.
+#[cfg(feature = "syn-frontend")]
+fn foreign_trees<S: SpanSource>(block: &syn::ItemForeignMod, lines: &S, file: FileId, cfg: &CfgSet) -> Vec<ItemTree> {
+    use syn::spanned::Spanned;
+    let Some(block_attrs) = attrs_of(&block.attrs, cfg) else { return Vec::new() };
+    let mut out = Vec::new();
+    for item in &block.items {
+        let span = lines.span_of(item.span(), file);
+        let syn::ForeignItem::Fn(declaration) = item else {
+            // A `static` or a type alias in an `extern` block is a C-ABI form this
+            // build does not implement, and it is refused by name at its own span.
+            out.push(ItemTree { span, scope: None, dir: None, kind: ItemKind::Foreign, tokens: proc_macro2::TokenStream::new(), attrs: Attrs::default(), data: ItemData::Other, origin: None });
+            continue;
+        };
+        let Some(own) = attrs_of(&declaration.attrs, cfg) else { continue };
+        let mut attrs = block_attrs.clone();
+        attrs.list.extend(own.list);
+        // The declaration's own visibility is carried so registration can refuse
+        // it: rustc forbids a qualifier here (`E0449`), because a declaration names
+        // another object's symbol and exports nothing.
+        let mut tree = fn_tree_of_sig(&declaration.sig, attrs.clone(), vis_of(&declaration.vis), None, lines, file);
+        // The ABI is written once on the block, not on each declaration inside it.
+        tree.abi = abi_of(Some(&block.abi));
+        out.push(ItemTree { span, scope: None, dir: None, kind: ItemKind::Fn, tokens: proc_macro2::TokenStream::new(), attrs, data: ItemData::Fn(tree), origin: None });
+    }
+    out
 }
 
 /// One bound as source wrote it. The parenthesised form is how the call traits
@@ -6556,7 +6676,7 @@ fn trait_tree<S: SpanSource>(
                     stmts: Vec::new(),
                 });
                 methods.push(TraitMethodTree {
-                    f: fn_tree_of_sig(&function.sig, method_attrs, Vis::Public, &block, lines, file),
+                    f: fn_tree_of_sig(&function.sig, method_attrs, Vis::Public, Some(&block), lines, file),
                     has_default,
                 });
             }
@@ -6649,7 +6769,7 @@ fn impl_items<S: SpanSource>(items: &[syn::ImplItem], lines: &S, file: FileId, c
                 // A method's visibility is the impl's: rustc reads `pub` on a
                 // method of an inherent impl as legal and meaningless, and
                 // resolution never looks a method up by module name.
-                read.methods.push(fn_tree_of_sig(&function.sig, method_attrs, vis_of(&function.vis), &function.block, lines, file));
+                read.methods.push(fn_tree_of_sig(&function.sig, method_attrs, vis_of(&function.vis), Some(&function.block), lines, file));
             }
             syn::ImplItem::Const(constant) => {
                 if let Some(const_attrs) = attrs_of(&constant.attrs, cfg) {
@@ -7173,6 +7293,7 @@ fn ty_src(ty: &syn::Type, cfg: Option<&CfgSet>) -> TySrc {
             if let syn::Type::Slice(slice) = &*reference.elem {
                 return TySrc::Slice {
                     mutable: reference.mutability.is_some(),
+                    bare: false,
                     of: Box::new(ty_src(&slice.elem, cfg)),
                 };
             }
@@ -7181,12 +7302,12 @@ fn ty_src(ty: &syn::Type, cfg: Option<&CfgSet>) -> TySrc {
                 of: Box::new(ty_src(&reference.elem, cfg)),
             }
         }
-        // A bare `[T]`: only nameable behind a pointer or reference, and under
-        // either this build reads it through the slice's own fat-pointer pair,
-        // so the slice spelling is its type here (`*const [T]` is that pair,
-        // `&[T]` the same words). A binding of it is still refused where a
-        // value of the type would have to live.
-        syn::Type::Slice(slice) => TySrc::Slice { mutable: false, of: Box::new(ty_src(&slice.elem, cfg)) },
+        // A bare `[T]`: a value would have no size, so the only places it can
+        // stand are behind a pointer (`*const [T]` is the slice's own pair) or as
+        // a `?Sized` argument. `bare` keeps that apart from `&[T]`, which is a
+        // value of two words: a slot that needs a size refuses one and sizes the
+        // other.
+        syn::Type::Slice(slice) => TySrc::Slice { mutable: false, bare: true, of: Box::new(ty_src(&slice.elem, cfg)) },
         // `*const T` / `*mut T`.
         syn::Type::Ptr(pointer) => TySrc::Ptr {
             mutable: pointer.mutability.is_some(),
@@ -7441,8 +7562,12 @@ fn block_tree_at<S: SpanSource>(block: &syn::Block, lines: &S, file: FileId, dep
     let mut tail = None;
     // A block's last expression with no semicolon is its value. syn keeps it as a
     // `Stmt::Expr` with `None` for the semicolon, so it is moved out here rather
-    // than typed as a statement whose value is dropped.
-    if let Some(syn::Stmt::Expr(expr, None)) = block.stmts.last().filter(|s| stmt_keeps(lines, s)) {
+    // than typed as a statement whose value is dropped. "Last" is the last
+    // *surviving* statement, not the last one written: a `#[cfg(any())]` block after
+    // the kept one is gone in rustc too, so the kept block becomes the tail —
+    // `{ #[cfg(all())] { true } #[cfg(any())] { false } }` is `true`, and taking
+    // `block.stmts.last()` left the body with no value at all.
+    if let Some(syn::Stmt::Expr(expr, None)) = block.stmts.iter().rev().find(|s| stmt_keeps(lines, s)) {
         let tree = expr_tree(expr, lines, file);
         stmts.pop();
         tail = Some(Box::new(tree));
@@ -7499,13 +7624,24 @@ fn stmt_tree<S: SpanSource>(s: &syn::Stmt, lines: &S, file: FileId) -> StmtTree 
 fn stmt_tree_inner<S: SpanSource>(s: &syn::Stmt, lines: &S, file: FileId) -> StmtTree {
     use syn::spanned::Spanned;
     let cfg = lines.cfg_set();
-    let attributed = match s {
-        syn::Stmt::Macro(m) => !m.attrs.is_empty(),
-        syn::Stmt::Local(l) => !l.attrs.is_empty(),
-        _ => false,
+    // A `#[cfg]`/`#[cfg_attr]` on a statement has already decided whether the
+    // statement exists ([`stmt_keeps`] drops the ones whose predicate does not
+    // hold), so a statement that reaches here has lost its attribute to that
+    // judgement and lowers as itself — `proc-macro2` writes
+    // `#[cfg(not(span_locations))] let _ = cursor;` on every target. What a
+    // `#[cfg_attr]` *wrote* is a different matter: a statement has no rule for an
+    // attribute of its own, so a produced one is refused, and the refusal names
+    // what the predicate produced rather than the meta-attribute that produced it.
+    let produced = match s {
+        syn::Stmt::Macro(m) => attr_run(m.attrs.iter().map(|attr| &attr.meta), cfg).carried.into_iter().next(),
+        syn::Stmt::Local(l) => attr_run(l.attrs.iter().map(|attr| &attr.meta), cfg).carried.into_iter().next(),
+        _ => None,
     };
-    if attributed {
-        return StmtTree { span: lines.span_of(s.span(), file), form: StmtForm::Unsupported("a statement attribute".to_owned()) };
+    if let Some(attr) = produced {
+        return StmtTree {
+            span: lines.span_of(s.span(), file),
+            form: StmtForm::Unsupported(format!("the attribute `{}` on a statement", attr_text(&attr))),
+        };
     }
     let span = lines.span_of(s.span(), file);
     match s {
@@ -8172,14 +8308,26 @@ fn expr_tree_at<S: SpanSource>(expr: &syn::Expr, lines: &S, file: FileId) -> Exp
             // checker asks, and the tree carries both facts to it.
             let compound = binop(op);
             let mut tree = expr_tree(&desugared, lines, file);
+            // The desugared node is this layer's own construction, and its
+            // `eq_token` carries a default span, so `syn` cannot join it to the two
+            // operands and the node's span collapses to the left one's. The written
+            // expression is the one whose span this node has: `mixed += a * 10 + n`
+            // is nineteen bytes in both front ends, not the five of `mixed`.
+            tree.span = span;
             if let (Some(compound), ExprKind::Assign(payload)) = (compound, &tree.kind) {
                 let AssignExpr { place, value, compound: _ } = &**payload;
+                // The operand's own node is the desugared `a op b`, which is this
+                // layer's construction and carries the same default-span operator,
+                // so it takes the written expression's span for the same reason the
+                // node above does.
+                let mut value = value.clone();
+                value.span = span;
                 tree = ExprTree {
                     span: tree.span,
                     kind: ExprKind::Assign(Box::new(AssignExpr {
                         place: place.clone(),
                         compound: Some(compound),
-                        value: value.clone(),
+                        value,
                     })),
                 };
             }
@@ -8457,56 +8605,13 @@ fn expr_tree_at<S: SpanSource>(expr: &syn::Expr, lines: &S, file: FileId) -> Exp
             // A label names the loop a `break` leaves; it is kept on the head and
             // resolved by the check.
             let label = label_name(for_loop.label.as_ref());
-            // `for (k, v) in &map`: a pair of plain names. Every other pattern is
-            // refused by name, and the pair is refused where the iterable is not a
-            // map.
-            let pair = |pat: &syn::Pat| -> Option<(String, Span, bool)> {
-                match pat {
-                    syn::Pat::Ident(ident) if ident.subpat.is_none() => Some((
-                        ident.ident.to_string(),
-                        lines.span_of(ident.ident.span(), file),
-                        ident.mutability.is_some(),
-                    )),
-                    _ => None,
-                }
-            };
-            let (binding, second) = match &*for_loop.pat {
-                syn::Pat::Ident(ident) if ident.subpat.is_none() => (
-                    Some((
-                        ident.ident.to_string(),
-                        lines.span_of(ident.ident.span(), file),
-                        ident.mutability.is_some(),
-                    )),
-                    None,
-                ),
-                syn::Pat::Tuple(tuple) if tuple.elems.len() == 2 => {
-                    match (pair(&tuple.elems[0]), pair(&tuple.elems[1])) {
-                        (Some(key), Some(value)) => (Some(key), Some(value)),
-                        _ => {
-                            return ExprTree {
-                                span,
-                                kind: ExprKind::Unsupported(
-                                    "a `for` loop over a pair whose elements are not both bindings".to_owned(),
-                                ),
-                            }
-                        }
-                    }
-                }
-                syn::Pat::Wild(_) => (None, None),
-                other => {
-                    return ExprTree {
-                        span,
-                        kind: ExprKind::Unsupported(format!(
-                            "a `for` loop whose pattern is not a binding (`{}`)",
-                            quote::quote!(#other)
-                        )),
-                    };
-                }
-            };
+            // `for (k, v) in &map`, `for &b in bytes`: the head is a pattern, and
+            // the checker lowers it with the binder `match` uses. The shape of the
+            // head is not decided here, so a pattern this build does not implement
+            // is refused by the binder that cannot read it, at its own span.
             ExprKind::For(Box::new(ForExpr {
                 label,
-                binding,
-                second,
+                head: pat_tree(&for_loop.pat, lines, file),
                 iter: Box::new(expr_tree(&for_loop.expr, lines, file)),
                 body: block_tree(&for_loop.body, lines, file),
             }))
@@ -8736,6 +8841,12 @@ fn pat_tree<S: SpanSource>(pat: &syn::Pat, lines: &S, file: FileId) -> PatTree {
                     }
                 }
                 syn::Lit::Bool(value) => PatTree::Literal(ExprTree { span, kind: ExprKind::Bool(value.value) }),
+                // `"text"`: a `&str` literal, compared byte for byte against a
+                // `&str` scrutinee. `syn` keeps a raw spelling as the same `Lit::Str`,
+                // and `value()` is the text either way.
+                syn::Lit::Str(value) => {
+                    PatTree::Literal(ExprTree { span, kind: ExprKind::Str(value.value()) })
+                }
                 syn::Lit::Char(value) => {
                     PatTree::Literal(ExprTree { span, kind: ExprKind::Char(value.value() as u32) })
                 }
@@ -10732,11 +10843,10 @@ impl BuiltinExpansion {
                 inclusive: *inclusive,
             }),
             ExprKind::For(payload) => {
-                let ForExpr { label, binding, second, iter, body } = &**payload;
+                let ForExpr { label, head, iter, body } = &**payload;
                 keep(ExprKind::For(Box::new(ForExpr {
                 label: label.clone(),
-                binding: binding.clone(),
-                second: second.clone(),
+                head: head.clone(),
                 iter: Box::new(self.expr(iter, diags, failed, depth)),
                 body: self.block(body, diags, failed, depth),
             })))
@@ -11799,6 +11909,17 @@ fn expand_macro(
             return None;
         }
         return Some(ExprKind::AddrOfRaw { mutable, inner: Box::new(operand.clone()) });
+    }
+    // `is_x86_feature_detected!("avx2")` and its siblings ask the machine the
+    // program *runs* on, so the answer is not a fact about this build. rustc expands
+    // them into a `std_detect` query cached once per process; a compiler that settled
+    // one here would be answering for whichever host happened to compile the crate,
+    // and `false` is as wrong as `true` for a program that prints it. Refused by
+    // name, and the sentence names the question this build *can* answer, because a
+    // reader who wrote this is usually choosing a code path rather than a value.
+    if matches!(path.last().map(String::as_str), Some("is_x86_feature_detected") | Some("is_aarch64_feature_detected")) {
+        refuse(diags, format!("`{dotted}!` asks the machine the program runs on which CPU features it has, and the answer is not known when the crate is compiled: this build has no run-time feature detection, so it refuses the query rather than settling it here (a `cfg!(target_feature = \"…\")` is the question it can answer)"));
+        return None;
     }
     // The whole path, not its last segment: `nosuchmodule::println!` compiled and
     // printed when only the tail was checked, which is acceptance of a path this
@@ -14026,10 +14147,8 @@ mod tests {
             // so the tree carries the operator rather than a named refusal.
             ("fn main() { let x = *p; }", "Unary(Deref"),
             ("fn main() { let p = 1; let y = &raw const p; }", "a raw borrow (`&raw"),
-            // `for (k, v) in …` parses now: a two-name pair is what a `HashMap`
-            // iterates, and the checker refuses it over an iterable that is not a
-            // map. Three names are still carried by name.
-            ("fn main() { for (a, b, c) in 0..1 {} }", "a `for` loop whose pattern is not a binding"),
+            // `for (k, v) in …` and `for (a, b, c) in …` both parse now: a `for`
+            // head is a pattern and the checker is what holds it to the item.
             ("fn main() { let x = -1i8; }", ""),
             ("fn main() { let f = async { 1 }; }", "an `async` block"),
             ("fn main() { let x = 1; let y = x.await; }", "an `.await`"),
@@ -14041,17 +14160,20 @@ mod tests {
         }
     }
     #[test]
-    fn a_pair_binding_in_a_for_loop_is_two_names() {
-        // `for (k, v) in &map` is the one pattern beyond a single name this build
-        // parses: a `HashMap` iterates a key and a value, and the checker is where
-        // the iterable is held to being one.
-        let parsed = parsed("fn main() { for (k, v) in &m {} }");
-        let f = fn_of(&parsed);
-        let text = format!("{:?}", f.body);
-        assert!(text.contains("binding: Some"), "{text}");
-        assert!(text.contains("second: Some"), "{text}");
+    fn a_for_head_is_the_pattern_it_is_written_as() {
+        // `for (k, v) in &map`, `for &b in bytes`: the head is a pattern, carried
+        // as one, so the checker destructures it with the binder `match` uses
+        // instead of the loop taking names apart itself.
+        let pair = parsed("fn main() { for (k, v) in &m {} }");
+        let text = format!("{:?}", fn_of(&pair).body);
+        assert!(text.contains("Tuple"), "{text}");
         assert!(text.contains("\"k\""), "{text}");
         assert!(text.contains("\"v\""), "{text}");
+
+        let by_reference = parsed("fn main() { for &b in bytes {} }");
+        let text = format!("{:?}", fn_of(&by_reference).body);
+        assert!(text.contains("Reference"), "{text}");
+        assert!(text.contains("\"b\""), "{text}");
     }
 
     #[test]
