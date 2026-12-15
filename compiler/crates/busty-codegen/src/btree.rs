@@ -15,6 +15,8 @@
 //! content the same way.
 
 use busty_mir::{Local, Operand, Place};
+use crate::hashmap::store_option_value;
+use crate::irwrite;
 use busty_store::{BuiltinKind, Intrinsic, Ty};
 
 use crate::{align_of, size_of, value_of, CodegenItem, TempCounter};
@@ -243,35 +245,27 @@ pub fn emit(
             ));
             // The answer is `Option<V>`: the tag is the runtime's 1, the
             // payload the replaced value the runtime wrote out.
-            let dest_ty_text = item.llvm(dest_ty);
-            let present = temps.next();
-            ir.push_str(&format!("  %{present} = icmp ne i32 %{replaced}, 0\n"));
             let old_value = temps.next();
             ir.push_str(&format!("  %{old_value} = load {}, ptr %{old}\n", item.llvm(value_ty)));
-            let tagged = temps.next();
-            ir.push_str(&format!(
-                "  %{tagged} = insertvalue {dest_ty_text} undef, i1 %{present}, 0\n"
-            ));
-            let with_payload = temps.next();
-            ir.push_str(&format!(
-                "  %{with_payload} = insertvalue {dest_ty_text} %{tagged}, {} %{old_value}, 1\n",
-                item.llvm(value_ty)
-            ));
-            store_result(ir, &dest_ty_text, &format!("%{with_payload}"));
+            store_option_value(
+                item,
+                dest,
+                dest_ty,
+                value_ty,
+                &format!("%{replaced}"),
+                &irwrite::ssa(&old_value),
+                temps,
+                ir,
+            );
         }
         Intrinsic::BTreeGet => {
             let key_addr = key_address(item, &args[0], temps, ir)?;
             let at = temps.next();
             ir.push_str(&format!("  %{at} = call ptr @busty_btree_get(ptr noundef %{block}, ptr noundef {key_addr})\n"));
-            // `Option<&V>`: `OptRef` is `{ i1, ptr }`.
+            // `Option<&V>` is the reference: the runtime's null answer *is* `None`,
+            // and a hit is the address it wrote.
             let dest_ty_text = item.llvm(dest_ty);
-            let present = temps.next();
-            ir.push_str(&format!("  %{present} = icmp ne ptr %{at}, null\n"));
-            let tagged = temps.next();
-            ir.push_str(&format!("  %{tagged} = insertvalue {dest_ty_text} undef, i1 %{present}, 0\n"));
-            let with_payload = temps.next();
-            ir.push_str(&format!("  %{with_payload} = insertvalue {dest_ty_text} %{tagged}, ptr %{at}, 1\n"));
-            store_result(ir, &dest_ty_text, &format!("%{with_payload}"));
+            store_result(ir, &dest_ty_text, &irwrite::ssa(&at));
         }
         Intrinsic::BTreeContains => {
             let key_addr = key_address(item, &args[0], temps, ir)?;
@@ -288,19 +282,18 @@ pub fn emit(
             ir.push_str(&format!(
                 "  %{taken} = call i32 @busty_btree_remove(ptr noundef %{block}, ptr noundef {key_addr}, ptr noundef %{old})\n"
             ));
-            let dest_ty_text = item.llvm(dest_ty);
-            let present = temps.next();
-            ir.push_str(&format!("  %{present} = icmp ne i32 %{taken}, 0\n"));
             let old_value = temps.next();
             ir.push_str(&format!("  %{old_value} = load {}, ptr %{old}\n", item.llvm(value_ty)));
-            let tagged = temps.next();
-            ir.push_str(&format!("  %{tagged} = insertvalue {dest_ty_text} undef, i1 %{present}, 0\n"));
-            let with_payload = temps.next();
-            ir.push_str(&format!(
-                "  %{with_payload} = insertvalue {dest_ty_text} %{tagged}, {} %{old_value}, 1\n",
-                item.llvm(value_ty)
-            ));
-            store_result(ir, &dest_ty_text, &format!("%{with_payload}"));
+            store_option_value(
+                item,
+                dest,
+                dest_ty,
+                value_ty,
+                &format!("%{taken}"),
+                &irwrite::ssa(&old_value),
+                temps,
+                ir,
+            );
         }
         Intrinsic::BTreeLen => {
             let len = temps.next();
