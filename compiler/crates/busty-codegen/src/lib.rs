@@ -13872,8 +13872,8 @@ mod tests {
                 has_tag: true,
                 union: false,
                 variants: vec![
-                    VariantLayout { first: 1, fields: Vec::new() },
-                    VariantLayout { first: 1, fields: vec![Ty::Int(IntTy::I32), Ty::Bool] },
+                    VariantLayout { first: 1, fields: Vec::new(), tag: 0 },
+                    VariantLayout { first: 1, fields: vec![Ty::Int(IntTy::I32), Ty::Bool], tag: 1 },
                 ],
                 align: 0,
                 no_size: false,
@@ -13916,7 +13916,7 @@ mod tests {
         let fn_ptrs = vec![FnSig { unsafety: false, params: Vec::new(), ret: Ty::Int(IntTy::I64) }];
         let vtables = vec![busty_store::VTableRow { trait_def: 5, concrete: 9, methods: vec![42, 43] }];
         use busty_store::VariantLayout;
-        let layouts: busty_resolve::Table<AdtLayout> = [(9, AdtLayout { has_tag: false, union: false, variants: vec![VariantLayout { first: 0, fields: vec![Ty::Int(IntTy::I64)] }], align: 0, no_size: false })].into_iter().collect();
+        let layouts: busty_resolve::Table<AdtLayout> = [(9, AdtLayout { has_tag: false, union: false, variants: vec![VariantLayout { first: 0, fields: vec![Ty::Int(IntTy::I64)], tag: 0 }], align: 0, no_size: false })].into_iter().collect();
         let drops: ByDef<DefId> = [(9, 44)].into_iter().collect();
         let item = CodegenItem {
             def: 0,
