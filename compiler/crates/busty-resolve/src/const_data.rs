@@ -656,6 +656,12 @@ fn fields_of(res: &Resolution, def: DefId) -> Option<Vec<String>> {
 
 /// The position of `field` in the aggregate the base expression built: the field
 /// list a struct literal recorded for the binding, or the literal's own.
+///
+/// A base that is no binding of this evaluation asks its declared shape instead:
+/// `unsafe { *POW10_MAJOR.as_ptr().add(k) }.hi` reads one element of a table of
+/// structs, and the array's element type names the fields in the order the
+/// aggregate was built with. That shape is the pointer read itself, so the value
+/// in hand is the element and only its field list is missing.
 fn field_at(
     store: &mut Store,
     res: &mut Resolution,
@@ -672,8 +678,7 @@ fn field_at(
             }
         }
     }
-    let _ = (store, res, ctx);
-    None
+    struct_fields(store, res, ctx, base)?.iter().position(|declared| declared == name)
 }
 
 /// `*ARR.as_ptr().add(k)`: the array and the index, when the expression is exactly

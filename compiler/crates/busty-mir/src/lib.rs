@@ -1059,7 +1059,7 @@ fn pattern_moves_owned(store: &Store, locals: &[Ty], pattern: &TPat) -> bool {
         // Every alternative binds the same locals out of the same value, so an
         // or-pattern takes the value over when any alternative does.
         TPat::Or(alternatives) => alternatives.iter().any(|alternative| pattern_moves_owned(store, locals, alternative)),
-        TPat::Wild | TPat::Bool(_) | TPat::Int { .. } | TPat::IntRange { .. } | TPat::OptionNone => false,
+        TPat::Wild | TPat::Bool(_) | TPat::Str(_) | TPat::Int { .. } | TPat::IntRange { .. } | TPat::OptionNone => false,
     }
 }
 
@@ -1314,8 +1314,7 @@ impl Builder<'_> {
                     // `Option<&i64>` passed only because the element happened to be
                     // pointer-wide.
                     let (payload_ty, borrowed) = match value.ty {
-                        Ty::OptRef { elem: ElemTy::Adt(def), mutable } => (Ty::Ref { def, mutable }, true),
-                        Ty::OptRef { elem, mutable } => (Ty::PrimRef { elem, mutable }, true),
+                        Ty::OptRef { elem, mutable, raw } => (Ty::optref_payload(elem, mutable, raw), true),
                         _ => (elem.ty(self.store), false),
                     };
                     let payload = self.temp(payload_ty);
@@ -3678,13 +3677,9 @@ impl Builder<'_> {
                 // An `Option<&T>` payload is a reference, and the closure takes the
                 // reference the option holds rather than the pointee: the payload
                 // temp carries that reference's type, as `map`'s does.
-                let ref_ty = |elem: busty_store::ElemTy, mutable: bool| match elem {
-                    busty_store::ElemTy::Adt(def) => Ty::Ref { def, mutable },
-                    other => Ty::PrimRef { elem: other, mutable },
-                };
                 let payload_ty = match option.ty {
                     Ty::Option { elem } => elem.ty(self.store),
-                    Ty::OptRef { elem, mutable } => ref_ty(elem, mutable),
+                    Ty::OptRef { elem, mutable, raw } => Ty::optref_payload(elem, mutable, raw),
                     _ => return Err(()),
                 };
                 let some_bb = self.new_block();
@@ -5250,19 +5245,15 @@ impl Builder<'_> {
         // back as its payload: both are the `{ i1, ptr }` shape `Option<&T>`
         // already is, so the payload and mapped temps carry the reference
         // types rather than the pointees'.
-        let ref_ty = |elem: ElemTy, mutable: bool| match elem {
-            ElemTy::Adt(def) => Ty::Ref { def, mutable },
-            other => Ty::PrimRef { elem: other, mutable },
-        };
         let (elem, payload_ty) = match option.ty {
             Ty::Option { elem } => (elem, elem.ty(self.store)),
-            Ty::OptRef { elem, mutable } => (elem, ref_ty(elem, mutable)),
+            Ty::OptRef { elem, mutable, raw } => (elem, Ty::optref_payload(elem, mutable, raw)),
             _ => return Err(()),
         };
         let _ = elem;
         let (out_elem, mapped_ty) = match expr.ty {
             Ty::Option { elem } => (elem, elem.ty(self.store)),
-            Ty::OptRef { elem, mutable } => (elem, ref_ty(elem, mutable)),
+            Ty::OptRef { elem, mutable, raw } => (elem, Ty::optref_payload(elem, mutable, raw)),
             _ => return Err(()),
         };
         let some_bb = self.new_block();
@@ -6803,6 +6794,21 @@ impl Builder<'_> {
                 let (operand, _) = self.pattern_value(place);
                 self.assign(yes, Rvalue::Binary(BinOp::Eq, operand, Operand::Bool(*value)));
             }
+            // A `&str` pattern is the byte comparison `==` makes between two of
+            // them: the literal is a constant pair in the body's own table, and the
+            // intrinsic walks both runs.
+            TPat::Str(text) => {
+                let (operand, _) = self.pattern_value(place);
+                let index = self.mir.literals.len() as u32;
+                self.mir.literals.push(Literal::data(text.as_bytes().to_vec()));
+                self.assign(
+                    yes,
+                    Rvalue::Call {
+                        callee: Callee::Intrinsic(Intrinsic::StrEq),
+                        args: vec![operand, Operand::Str(index)],
+                    },
+                );
+            }
             // Both ends of a range are one comparison each, and the test is their
             // conjunction. The bound is the scrutinee's own type, so a `char`
             // range compares code points and an integer one its values.
@@ -6919,7 +6925,7 @@ impl Builder<'_> {
             TPat::RefDeref { .. } => false,
             TPat::Slice { bindings, .. } => bindings.iter().any(|(_, _, local)| takes(local)),
             TPat::Or(alternatives) => alternatives.iter().any(|alternative| self.pattern_takes_payload(alternative)),
-            TPat::Wild | TPat::Bool(_) | TPat::Int { .. } | TPat::IntRange { .. } | TPat::OptionNone => false,
+            TPat::Wild | TPat::Bool(_) | TPat::Str(_) | TPat::Int { .. } | TPat::IntRange { .. } | TPat::OptionNone => false,
         }
     }
 
@@ -7210,7 +7216,7 @@ impl Builder<'_> {
                     bind(self, Local(*local), value);
                 }
             }
-            TPat::Wild | TPat::OptionNone | TPat::Int { .. } | TPat::IntRange { .. } | TPat::Bool(_) => {}
+            TPat::Wild | TPat::OptionNone | TPat::Int { .. } | TPat::IntRange { .. } | TPat::Bool(_) | TPat::Str(_) => {}
             // The reference's pointee is read by `lower_pattern`, which then
             // matches the inner pattern against the local holding it.
             TPat::RefDeref { .. } => {}

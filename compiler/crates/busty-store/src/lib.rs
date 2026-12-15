@@ -1452,6 +1452,17 @@ pub enum ElemTy {
     /// `OptRef`: that element is one word with a tag beside it, and an object is
     /// two even when it is borrowed.
     Dyn { def: DefId, mutable: bool, owned: bool, markers: AutoTraits },
+    /// A raw pointer as an element: `Vec<*const u8>`, `[*mut T; 2]`, by the row in
+    /// [`Store::pointees`] that holds its [`Ty::RawPtr`]. One word for a sized
+    /// pointee and two for a `no_size` one, so the width is the `Ty::RawPtr`'s own
+    /// and the element carries the row rather than a copy of the pointee.
+    ///
+    /// It is an id rather than a payload for the reason [`ElemTy::Vec`] is: an
+    /// element is `Copy` and a raw pointer's pointee is itself an element, so the
+    /// type cannot sit inside one. The slot the sequence lays out is the row
+    /// verbatim — `ptr`, or `{ ptr, usize }` over a pointee with no size — and the
+    /// address it holds is not the sequence's, so nothing here is released.
+    RawPtr { pointee: u32, mutable: bool },
     /// A function pointer as an element: `[fn(i32) -> i32; 2]`, `Vec<fn(..)>`,
     /// `Option<fn(..)>`, by the row in [`Store::fn_ptrs`] that holds its
     /// [`FnSig`]. One word, exactly as [`Ty::FnPtr`] is, and `Copy` with no
@@ -1474,6 +1485,12 @@ impl ElemTy {
             // A nested option's payload is an element as well, and the row that
             // names it is what the layout walk reads: `{ i1, { i1, T } }`.
             Ty::Option { elem } => Some(ElemTy::Option(store.intern_pointee(Ty::Option { elem }))),
+            // A raw pointer's element is its own row in the pointee table: an
+            // element carries no second element, and the pointee is a `Ty` the
+            // table already names.
+            Ty::RawPtr { elem, mutable } => {
+                Some(ElemTy::RawPtr { pointee: store.intern_pointee(Ty::RawPtr { elem, mutable }), mutable })
+            }
             other => ElemTy::inline_of(other),
         }
     }
@@ -1511,11 +1528,18 @@ impl ElemTy {
             // binds [`Ty::GenVar`], and finalisation replaces it with the argument
             // it settled on.
             Ty::GenVar(index) => Some(ElemTy::GenVar(index)),
-            // An object is not an element: a `Vec`'s or an array's element is a
-            // slot a container walks by `elem_size`, and a `Vec<Box<T>>` is already
-            // refused for the same reason. `ElemTy::Dyn` exists for the one shape
-            // that needs it — an `Option`'s payload — and `option_payload` builds
-            // it from the type it holds.
+            // A *borrowed* object is an element: `Vec<&dyn Trait>`,
+            // `[&dyn Trait; 2]`, `vec::IntoIter<&dyn Trait>`. The slot holds the
+            // two words `Ty::Dyn` already is — the value's address beside its
+            // table's — so the element row is the same row an `Option`'s payload
+            // uses, and `elem_size` reads 16 through it. A sequence of them
+            // releases nothing per element: the object it points at is the
+            // borrower's.
+            Ty::Dyn { def, mutable, owned: false, markers } => Some(ElemTy::Dyn { def, mutable, owned: false, markers }),
+            // An *owning* object (`Box<dyn Trait>`) is still not an element: giving
+            // one up releases the allocation behind it through the vtable, and a
+            // container's element walk has no release to run. `Vec<Box<dyn E>>`
+            // is refused by name rather than copied into two owners.
             _ => None,
         }
     }
@@ -1535,7 +1559,7 @@ impl ElemTy {
     /// payload it has no `Store` to intern through.
     pub fn inline(self) -> Option<Ty> {
         Some(match self {
-            ElemTy::Vec(_) | ElemTy::Option(_) => return None,
+            ElemTy::Vec(_) | ElemTy::Option(_) | ElemTy::RawPtr { .. } => return None,
             ElemTy::Bool => Ty::Bool,
             ElemTy::Char => Ty::Char,
             ElemTy::Int(int) => Ty::Int(int),
@@ -1568,6 +1592,9 @@ impl ElemTy {
             Some(ty) => ty,
             None => match self {
                 ElemTy::Vec(id) | ElemTy::Option(id) => pointees.get(id as usize).copied().unwrap_or(Ty::Unit),
+                // A raw pointer's row is the `Ty::RawPtr` itself, mutable flag and
+                // all, so the type this element stands for is the row verbatim.
+                ElemTy::RawPtr { pointee, .. } => pointees.get(pointee as usize).copied().unwrap_or(Ty::Unit),
                 _ => unreachable!("only a container element is out of line"),
             },
         }
@@ -1606,6 +1633,10 @@ impl ElemTy {
             // placeholder `{struct}` and `{tuple}` already are.
             ElemTy::Vec(_) => "{vec}".to_owned(),
             ElemTy::Option(_) => "{option}".to_owned(),
+            // A raw pointer's row is the store's too, and the mood is part of its
+            // identity while the pointee is not readable without the table.
+            ElemTy::RawPtr { mutable: true, .. } => "*mut {pointee}".to_owned(),
+            ElemTy::RawPtr { mutable: false, .. } => "*const {pointee}".to_owned(),
             other => other.ty_ignoring_store().name(),
         }
     }
@@ -1841,9 +1872,14 @@ pub enum Ty {
     /// aliasing model and no borrow checking, because an `unsafe` block is a
     /// scope this checker does not police rather than a second kind of lowering.
     RawPtr { elem: ElemTy, mutable: bool },
-    /// `Option<&T>`, which is what a slice's `get` returns: an `i1` tag beside a
-    /// pointer. It is the only `Option` here whose payload is an address.
-    OptRef { elem: ElemTy, mutable: bool },
+    /// `Option<&T>` — what a slice's `get` returns — or `Option<*const T>`: an
+    /// `i1` tag beside one word. `raw` says which of the two spellings the
+    /// payload is. The layout is the same either way, and so is every operation
+    /// that reads the tag; what differs is the type the payload reads back out
+    /// as, which `unwrap`, `?` and a `Some(p)` pattern all hand to the body
+    /// afterwards. `*const u8` and `&u8` are two types to a body that then calls
+    /// a method on one, so the spelling has to survive the fold.
+    OptRef { elem: ElemTy, mutable: bool, raw: bool },
     /// `[T; N]`, by value: `N` elements laid out back to back.
     Array { elem: ElemTy, len: u64 },
     /// `[T; N]` where `N` is the const parameter at `param` of the enclosing item.
@@ -2057,8 +2093,10 @@ impl Ty {
             Ty::PrimRef { elem, mutable: true } => format!("&mut {}", elem.name()),
             Ty::RawPtr { elem, mutable: false } => format!("*const {}", elem.name()),
             Ty::RawPtr { elem, mutable: true } => format!("*mut {}", elem.name()),
-            Ty::OptRef { elem, mutable: false } => format!("Option<&{}>", elem.name()),
-            Ty::OptRef { elem, mutable: true } => format!("Option<&mut {}>", elem.name()),
+            Ty::OptRef { elem, mutable: false, raw: false } => format!("Option<&{}>", elem.name()),
+            Ty::OptRef { elem, mutable: true, raw: false } => format!("Option<&mut {}>", elem.name()),
+            Ty::OptRef { elem, mutable: false, raw: true } => format!("Option<*const {}>", elem.name()),
+            Ty::OptRef { elem, mutable: true, raw: true } => format!("Option<*mut {}>", elem.name()),
             Ty::Array { elem, len } => format!("[{}; {len}]", elem.name()),
             Ty::ArrayParam { elem, .. } => format!("[{}; {{const parameter}}]", elem.name()),
             Ty::Const(value) => format!("const {value}"),
@@ -2103,6 +2141,20 @@ impl Ty {
             Ty::Dyn { owned: true, .. } => "Box<dyn {trait}>".to_owned(),
             Ty::DynPointee { .. } => "dyn {trait}".to_owned(),
             Ty::Opaque(_) => "impl Trait".to_owned(),
+        }
+    }
+
+    /// The value one payload of an option-shaped type is: the element itself for
+    /// [`Ty::Option`], and here the address the tag sits beside — a `&T`/`&mut T`
+    /// where the source wrote a reference, a `*const T`/`*mut T` where it wrote a
+    /// raw pointer. Every reader of a [`Ty::OptRef`] payload asks this one
+    /// question, so the two spellings answer it in one place instead of each
+    /// deciding for itself that a reference is all an address can be.
+    pub fn optref_payload(elem: ElemTy, mutable: bool, raw: bool) -> Ty {
+        match (raw, elem) {
+            (false, ElemTy::Adt(def)) => Ty::Ref { def, mutable },
+            (false, elem) => Ty::PrimRef { elem, mutable },
+            (true, elem) => Ty::RawPtr { elem, mutable },
         }
     }
 
@@ -2160,6 +2212,12 @@ pub fn elem_size(elem: ElemTy, layouts: &[(DefId, AdtLayout)], tuples: &[Box<[Ty
                 Some(inner) => size_of(*inner, layouts, tuples, pointees),
                 None => 0,
             },
+            // A raw pointer's width is its own `Ty::RawPtr` — one word, or two
+            // for a pointee with no size — so the row is read rather than guessed.
+            ElemTy::RawPtr { pointee, .. } => match pointees.get(pointee as usize) {
+                Some(ty) => size_of(*ty, layouts, tuples, pointees),
+                None => 8,
+            },
             // A vector is three words whatever it holds.
             _ => 24,
         },
@@ -2174,6 +2232,10 @@ pub fn elem_align(elem: ElemTy, layouts: &[(DefId, AdtLayout)], tuples: &[Box<[T
             ElemTy::Option(id) => match pointees.get(id as usize) {
                 Some(inner) => align_of(*inner, layouts, tuples, pointees),
                 None => 1,
+            },
+            ElemTy::RawPtr { pointee, .. } => match pointees.get(pointee as usize) {
+                Some(ty) => align_of(*ty, layouts, tuples, pointees),
+                None => 8,
             },
             _ => 8,
         },

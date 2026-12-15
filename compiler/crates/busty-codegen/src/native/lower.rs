@@ -98,7 +98,8 @@ pub enum Init {
     Arr(Ty, Vec<Init>),
 }
 #[derive(Clone, Debug)]
-pub struct Declare { pub ret: Ty, pub name: String, pub params: Vec<Ty>, pub variadic: bool }
+pub struct Declare { pub ret: Ty, pub name: String, pub params: Vec<Ty>, pub variadic: bool, /// `declare ccc …`: the callee is another object's C function, called with SysV.
+    pub c_abi: bool }
 #[derive(Clone, Debug)]
 pub struct Define { pub linkage: String, pub ret: Ty, pub name: String, pub params: Vec<(Ty,String)>, pub blocks: Vec<Block> }
 #[derive(Clone, Debug)]
@@ -484,8 +485,15 @@ pub fn decode_c_string(s: &str) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 fn parse_declare(line: &str) -> Result<Declare, String> {
-    // declare <ret> @name(params) [attrs]
-    let rest = line.strip_prefix("declare ").unwrap().trim_ascii();
+    // declare [ccc] <ret> @name(params) [attrs]
+    let mut rest = line.strip_prefix("declare ").unwrap().trim_ascii();
+    let mut c_abi = false;
+    if let Some(after) = rest.strip_prefix("ccc") {
+        if after.starts_with(char::is_whitespace) {
+            c_abi = true;
+            rest = after.trim_ascii_start();
+        }
+    }
     let at = rest.rfind('@').ok_or("declare no @")?;
     // ret is before @, trimmed, may contain { } [ ]
     let ret_s = rest[..at].trim_ascii();
@@ -496,7 +504,7 @@ fn parse_declare(line: &str) -> Result<Declare, String> {
     let rp = find_matching(after, lp)?;
     let params_s = &after[lp+1..rp];
     let (params, variadic) = parse_param_types(params_s);
-    Ok(Declare{ ret, name, params, variadic })
+    Ok(Declare{ ret, name, params, variadic, c_abi })
 }
 fn parse_param_types(s: &str) -> (Vec<Ty>, bool) {
     let s = s.trim_ascii();
@@ -3095,8 +3103,21 @@ const RUNTIME_LEAVES: &[&str] = &[
     "busty_fmt_char_debug",
 ];
 
+/// Whether this module declared `name` with the C calling convention
+/// (`declare ccc …`). That is the one fact about a callee that comes from the
+/// source rather than from a list of the C runtime's own leaves: a symbol an
+/// `extern "C"` block named.
+pub fn declares_c_abi(declares: &FxHashMap<&str, &Declare>, name: &str) -> bool {
+    declares.get(name).is_some_and(|declare| declare.c_abi)
+}
+
 pub fn is_internal_busty(ctx: &FnCtx, name: &str) -> bool {
     if ctx.defines_sig.contains_key(name) { return true; }
+    // A `declare ccc` names another object's C function: the module said so where
+    // the declaration was written, and that word decides the convention. This is
+    // the only arm that reads a fact rather than a name — the lists below are the
+    // C runtime's own leaves, which no source declares.
+    if declares_c_abi(ctx.declares, name) { return false; }
     // cross-object busty item symbols: declared but not defined here, name pattern <prefix>_<def> or contains ".glue_" / ".vtable" / prefix dot
     // Prefix from declares: busty symbols in IR look like busty_<stem>_<n> / busty_<stem>.glue_<n> / main handled separately.
     // libc list explicitly:
@@ -3814,6 +3835,44 @@ fn lower_shift128(ctx: &mut FnCtx, dest: &str, op: &str, a: &Operand, b: &Operan
     ctx.asm.label(&ldone);
     store128_pair(ctx,dest);
     Ok(())
+}
+
+#[cfg(test)]
+mod c_abi_tests {
+    use super::{declares_c_abi, parse_module};
+
+    /// `declare ccc` is the fact the native encoder reads to call a symbol with
+    /// SysV, and it is read from the text rather than guessed from the name: the
+    /// same module with and without the word answers differently, so a refactor
+    /// that stops writing `ccc` — or stops reading it — reddens one of these.
+    #[test]
+    fn a_declare_that_names_the_c_convention_is_external() {
+        let module = parse_module("declare ccc i32 @abs(i32 noundef)\n").expect("the module parses");
+        assert!(module.declares[0].c_abi, "the `ccc` word reached the declaration");
+        assert_eq!(module.declares[0].name, "abs");
+        let declares = module.declares.iter().map(|d| (d.name.as_str(), d)).collect();
+        assert!(declares_c_abi(&declares, "abs"), "the declaration names the C convention");
+    }
+
+    /// The same declaration without the word is this compiler's own calling
+    /// convention — which is what a call to a Rust item of another object looks
+    /// like — so the marker is the whole difference.
+    #[test]
+    fn a_plain_declare_is_this_compilers_own_convention() {
+        let module = parse_module("declare i32 @abs(i32 noundef)\n").expect("the module parses");
+        assert!(!module.declares[0].c_abi);
+        let declares = module.declares.iter().map(|d| (d.name.as_str(), d)).collect();
+        assert!(!declares_c_abi(&declares, "abs"));
+    }
+
+    /// The `ccc` word is read only where a declaration starts: a name that merely
+    /// contains it (`cccx`) is an ordinary symbol, not a marked one.
+    #[test]
+    fn the_word_is_a_token_not_a_prefix() {
+        let module = parse_module("declare i32 @cccx(i32 noundef)\n").expect("the module parses");
+        assert_eq!(module.declares[0].name, "cccx");
+        assert!(!module.declares[0].c_abi);
+    }
 }
 
 #[cfg(test)]

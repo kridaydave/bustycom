@@ -526,6 +526,12 @@ impl Code {
     /// function of that name exists: rustc's "expected function, found `struct x`".
     pub const NOT_A_FUNCTION: Code = Code("E0423");
     /// A check this compiler has not built yet: the pipeline stops here.
+    ///
+    /// No program that parses may see it. Every site that raises it is an
+    /// assumption this compiler holds about its own tables, so a program that
+    /// reaches one means this compiler broke an invariant it never enforced — the
+    /// same class as an `expect` on user input. A construct this build has not
+    /// implemented is [`Code::UNSUPPORTED`], which names it.
     pub const NOT_BUILT: Code = Code("BUSTY001");
     /// A construct this compiler does not implement: refused by name, never
     /// accepted and never silently dropped.

@@ -1,4 +1,4 @@
-//! The width of an integer this body left open, when a shift reads it first.
+//! The width of an integer this body left open, when an operator reads it first.
 //!
 //! rustc types `0` as an integer *variable*: nothing decides its width until a use
 //! does, and only a body whose uses decided nothing takes the `i32` fallback. A
@@ -10,9 +10,17 @@
 //! `ExpFloatShuffleTable::new` is that program (`idx >> 2`, then `data[out + i]`),
 //! and it is the wall this file was written from.
 //!
-//! Each program prints what rustc prints, byte for byte; the last one is the
-//! boundary the accepted programs must not widen, and is refused the way rustc
-//! refuses it.
+//! The rule is not the shift's: `+`, `-`, `*`, `/` and `%` decide nothing either,
+//! so a product named on the line *before* the statement that indexes with it is
+//! the index's width too — `let out = idx * 16;` then `data[out + i]` is a `usize`
+//! index, which is the same `zmij` function one line earlier. Both orderings are
+//! pinned here because they reach the rule differently: inside the index expression
+//! the position's expectation is already in hand, and across statements only the
+//! use that follows names the width.
+//!
+//! Each program prints what rustc prints, byte for byte; the last ones are the
+//! boundary the accepted programs must not widen, and are refused the way rustc
+//! refuses them.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -200,6 +208,80 @@ fn main() {
     assert_eq!(out, "3 0\n3 0\n");
 }
 
+/// The same rule for a different operator, in the ordering `#1036` did not have to
+/// reach: the product is named on the line *before* the statement that indexes with
+/// it. Nothing in this body names a width except the index position, so rustc makes
+/// `idx` a `usize` and `idx * 16` a `usize` with it. `zmij` 1.0.23 writes exactly
+/// this — `let out = idx * 16;` then `data[out + i] = 0x80` — after the shift that
+/// computes its index inside the loop.
+#[test]
+fn a_product_named_before_the_index_is_the_index_width() {
+    let out = same_as_rustc(
+        r#"
+fn main() {
+    let idx = 0;
+    let out = idx * 16;
+    let mut d = [0u8; 16];
+    d[out + 1] = 1;
+    println!("{}", d[1]);
+}
+"#,
+        "product-before-index",
+    );
+    assert_eq!(out, "1\n");
+}
+
+/// The rule is the operator family's, not the product's: each of `+`, `-`, `*`, `/`
+/// and `%` leaves an open operand's width to the index that reads the result, and
+/// every element reads back what was written at the place its own index computed.
+#[test]
+fn each_arithmetic_operator_leaves_the_index_to_name_the_width() {
+    let out = same_as_rustc(
+        r#"
+fn main() {
+    let mut d = [0u8; 64];
+    let idx = 8;
+    let sum = idx + 1;
+    let difference = idx - 1;
+    let product = idx * 2;
+    let quotient = idx / 2;
+    let remainder = idx % 5;
+    d[sum] = 1;
+    d[difference] = 2;
+    d[product] = 3;
+    d[quotient] = 4;
+    d[remainder] = 5;
+    println!("{} {} {} {} {}", d[9], d[7], d[16], d[4], d[3]);
+}
+"#,
+        "arithmetic-family",
+    );
+    assert_eq!(out, "1 2 3 4 5\n");
+}
+
+/// A width that flows through two operators before it reaches the index is still
+/// the index's, across statement boundaries and inside one expression: the chain
+/// names no width either, so the position is what decides it.
+#[test]
+fn a_chain_of_operators_before_an_index_still_names_the_width() {
+    let out = same_as_rustc(
+        r#"
+fn main() {
+    let mut d = [0u8; 64];
+    let idx = 3;
+    let a = idx * 2;
+    let b = a + 1;
+    let c = b * 2;
+    d[c] = 7;
+    d[(idx * 4 + 2) * 2] = 8;
+    println!("{} {}", d[14], d[28]);
+}
+"#,
+        "operator-chain",
+    );
+    assert_eq!(out, "7 8\n");
+}
+
 /// The boundary: a width a declaration *did* name is not re-inferred by a later
 /// use. `n` is an `i32`, so `n << 1` is an `i32`, and an array is not indexed by
 /// one — `E0277` under rustc, and a refusal here rather than a shifted pointer.
@@ -219,6 +301,53 @@ fn main() {
     assert_ne!(code, Some(0), "an `i32` index was accepted:\n{stderr}");
     assert!(
         stderr.contains("mismatched types: expected `usize`, found `i32`"),
+        "and the refusal names the width it met:\n{stderr}"
+    );
+}
+
+/// The same boundary for the arithmetic: `n` is an `i32`, so `n * 16` is an `i32`,
+/// and an array is not indexed by one — a refusal here, never a `usize` picked
+/// because the position wanted one. This is what keeps the rule above from reading
+/// as "index arithmetic is always `usize`".
+#[test]
+fn an_i32_product_is_still_no_index() {
+    let (code, stderr) = refuse(
+        r#"
+fn main() {
+    let mut d = [0u8; 64];
+    let n: i32 = 3;
+    let out = n * 16;
+    d[out] = 1;
+    println!("{}", d[48]);
+}
+"#,
+        "i32-product-index",
+    );
+    assert_ne!(code, Some(0), "an `i32` product was accepted as an index:\n{stderr}");
+    assert!(
+        stderr.contains("mismatched types: expected `usize`, found `i32`"),
+        "and the refusal names the width it met:\n{stderr}"
+    );
+}
+
+/// A suffixed operand keeps its own width the same way a declared one does: `3u32`
+/// makes the product a `u32`, and a `u32` is no index either.
+#[test]
+fn a_suffixed_product_keeps_its_own_width() {
+    let (code, stderr) = refuse(
+        r#"
+fn main() {
+    let mut d = [0u8; 64];
+    let out = 3u32 * 16;
+    d[out] = 1;
+    println!("{}", d[48]);
+}
+"#,
+        "u32-product-index",
+    );
+    assert_ne!(code, Some(0), "a `u32` product was accepted as an index:\n{stderr}");
+    assert!(
+        stderr.contains("mismatched types: expected `usize`, found `u32`"),
         "and the refusal names the width it met:\n{stderr}"
     );
 }
