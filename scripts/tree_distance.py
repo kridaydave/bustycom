@@ -463,8 +463,13 @@ def flag_surface(reference, bustc, tree):
     """What cargo passes, and whether bustc takes each flag.
 
     The acceptance probe is bustc's own answer, not a reading of its parser: a
-    flag is refused when bustc exits non-zero with a diagnostic whose span is the
-    dummy file (no `file_name`), which is how it reports its own arguments.
+    flag is `refused` when the first span of an error is the dummy file (no
+    `file_name`), which is how a compiler reports its own arguments. Everything the
+    probe cannot read is `unproven` and never `accepted`: an exit with no diagnostic
+    at all (a crash, a `SIGSEGV` on the flag), an error whose spans name the source
+    it was handed, and an error with no spans. Reading silence as acceptance is how
+    a wrong acceptance gets into a census — the table would say the compiler took a
+    flag it never looked at.
     """
     # cargo's probe carries a crate name of its own (`___`), so the two calls
     # that are not a crate's build are told apart from a crate's by that name.
@@ -504,7 +509,8 @@ def flag_surface(reference, bustc, tree):
                 "--error-format=json",
             ] + key.split(" ") + [source]
             out = sh(cmd)
-            refused = False
+            # A zero exit and no error is the only thing that reads as acceptance.
+            verdict = "accepted" if out.returncode == 0 else "unproven"
             for line in out.stdout.splitlines():
                 if not line.startswith("{"):
                     continue
@@ -513,10 +519,14 @@ def flag_surface(reference, bustc, tree):
                 except json.JSONDecodeError:
                     continue
                 inner = message.get("message") or {}
+                if inner.get("level") != "error":
+                    continue
                 spans = inner.get("spans") or []
-                if inner.get("level") == "error" and spans and not spans[0].get("file_name"):
-                    refused = True
-            row["bustc"] = "refused" if refused else "accepted"
+                if spans and not spans[0].get("file_name"):
+                    verdict = "refused"
+                elif verdict == "accepted":
+                    verdict = "unproven"
+            row["bustc"] = verdict
         table.append(row)
     return table
 
@@ -620,13 +630,25 @@ def run(args):
 
     ref_peak = max(reference_peaks.values()) if reference_peaks else None
     got_peak = max(attempt_peaks.values()) if attempt_peaks else None
+    # `both` is the crates *both* arms compiled, so the reference side decides a
+    # row as well as the attempt: a crate the reference never built has no
+    # denominator, and pairing it with the attempt's peak would compare two
+    # different programs.
     both = [
         (r["rustc_peak_kb"], r["bustc_peak_kb"])
         for r in rows.values()
-        if r["status"] == "compiled" and r["rustc_peak_kb"] and r["bustc_peak_kb"]
+        if r["status"] == "compiled" and r["rustc_status"] == "compiled"
+        and r["rustc_peak_kb"] and r["bustc_peak_kb"]
     ]
+    # A whole-tree ratio needs both arms to have finished the tree, which is the
+    # module's own rule. `counted` is the attempt's count, so on its own it says
+    # only that bustc finished: a reference arm killed at its budget, or one that
+    # never built a crate the attempt did, would otherwise publish a tree ratio
+    # whose denominator is a partial build's peak.
+    finished = (not reference["timed_out"] and reference["exit"] == 0
+                and all(r["rustc_status"] == "compiled" for r in rows.values()))
     ratio = None
-    if counted["crates"] and counted["compiled"] == counted["crates"] and ref_peak and got_peak:
+    if counted["crates"] and counted["compiled"] == counted["crates"] and ref_peak and got_peak and finished:
         ratio = {
             "scope": "the whole tree",
             "crates": counted["crates"],
@@ -636,7 +658,7 @@ def run(args):
         }
     elif both:
         ratio = {
-            "scope": "%d crates both arms compiled" % len(both),
+            "scope": "%d crate%s both arms compiled" % (len(both), "" if len(both) == 1 else "s"),
             "crates": len(both),
             "rustc_peak_kb": max(p[0] for p in both),
             "bustc_peak_kb": max(p[1] for p in both),
@@ -685,7 +707,8 @@ def run(args):
             "wall_s": attempt["wall_s"],
             "crates_measured": len(attempt_rows),
         },
-        "reference": {"exit": reference["exit"], "wall_s": reference["wall_s"]},
+        "reference": {"exit": reference["exit"], "timed_out": reference["timed_out"],
+                      "wall_s": reference["wall_s"]},
     }
     if counted["attempted"] == 0:
         # A gate that passes an empty plan is a red result wearing green.
@@ -741,6 +764,11 @@ def text(result):
     for flag in result["flags"]:
         count = "-" if flag["probe"] and not flag["crates"] else flag["crates"]
         lines.append(f"| `{flag['spec']}` | {count} | {flag['bustc']} |")
+    lines.append("")
+    lines.append("`not probed` is structural (a per-crate path or hash, or a flag cargo's own command line "
+                 "carries); `accepted` is a clean exit with no error; `refused` is an error whose first span "
+                 "is the compiler's own arguments; `unproven` is a probe that exited non-zero without saying "
+                 "the flag was the problem, and is never read as acceptance.")
     return "\n".join(lines)
 
 

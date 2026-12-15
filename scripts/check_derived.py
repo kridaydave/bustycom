@@ -109,6 +109,16 @@ CORPUS_CONFORMANCE = "conformance/corpus"
 # condition as narrow as the claim it makes (TBE-367's reviewer found it was not).
 CORPUS_CASES = ("compiler/corpus/src/bin/", "compiler/corpus/refusals/", "conformance/corpus/")
 
+# What the floors are counted *from*: the cases above, and the refusal table whose rows
+# carrying a rustc code are `min_rustc_rows` (`corpus_counts`). This is the set
+# `floor_context` selects the floor arm on, and it is wider than the case set on purpose:
+# a change to `compiler/corpus/refusals.tsv` moved a floored count and asked no arm, so a
+# branch could drop 40 of 121 coded rows and read `--check` ok at 81 against a floor of
+# 120. It stays narrower than the directory, because `floor.tsv` and the corpus page are
+# what that arm judges: selecting it on them turned a floor failure into a skip
+# (TBE-367's review, finding B).
+CORPUS_SOURCES = CORPUS_CASES + ("compiler/corpus/refusals.tsv",)
+
 # What `--writer` may publish: exactly what `scripts/derive_publish.py` commits, named
 # the same way and for the same reason. The exemption is the publisher's output and
 # nothing else — a change set that holds one line of code beside these five is a
@@ -483,9 +493,10 @@ def floor_context(changes, master_push=False):
     """Which arm of the floor comparison a change set needs, if any.
 
     A landing that carries the publisher's five is the one context where the floor must
-    cover the corpus it measured; a change set that touches a corpus case anywhere else
-    is a tree that has to be asked whether the corpus still holds what the floor
-    promised. Anything else needs no arm: no case moved, so no count can have.
+    cover the corpus it measured; a change set that touches anything a floored count is
+    taken from (`CORPUS_SOURCES`: a case, or the refusal table's coded rows) is a tree
+    that has to be asked whether the corpus still holds what the floor promised. Anything
+    else needs no arm: no counted file moved, so no count can have.
 
     Written as its own function because the arm this returns is the whole point of
     TBE-367, and a rule whose only caller is a test is a rule with no caller at all —
@@ -494,7 +505,7 @@ def floor_context(changes, master_push=False):
     """
     if master_push and changes and set(changes) <= PUBLISHED:
         return "publisher"
-    if any(str(path).startswith(CORPUS_CASES) for path in changes):
+    if any(str(path).startswith(CORPUS_SOURCES) for path in changes):
         return "branch"
     return None
 
