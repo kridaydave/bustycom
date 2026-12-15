@@ -755,6 +755,12 @@ pub struct ConstDef {
     pub self_ty: Ty,
     pub impl_params: Vec<GenericParam>,
     pub trait_def: Option<DefId>,
+    /// Whether a dependent may name this constant: `pub const` in an inherent
+    /// `impl`, or a constant of a trait impl (as reachable as the trait is, which
+    /// the metadata writer checks by publishing the trait's path). A `bool` rather
+    /// than the [`Vis`] it was written with: the only question anything asks of it
+    /// is this one, and a `Vis` carries a `String` in its `pub(in path)` variant.
+    pub public: bool,
     pub ty: Ty,
     pub init: ConstInit,
     /// The module the initialiser was written in: an inlined one is resolved and
@@ -1574,6 +1580,43 @@ impl Resolution {
             };
             out.push(Reexport { name, module: target.module, defs: target.defs });
         }
+        // A public glob re-exports a *set*, not one name: `pub use inner::*` over a
+        // private module is the whole public surface of a crate that flattens its
+        // API, and the image has no glob in it, so each name the glob bound here is
+        // a re-export of its own.
+        //
+        // Only a name the glob still holds is written. A local declaration or an
+        // explicit `use` shadows a glob in its namespace (`place_glob` is where that
+        // rule lives), and a name two globs disagree about is bound to nothing at
+        // all — in both cases the module's own entry is the answer, and that name is
+        // published by the walk that reads the declaration. Only a `pub` item is
+        // re-exported publicly; the glob's own visibility narrows what it brings.
+        for glob in self.module(module).globs.clone() {
+            if !matches!(glob.vis, Vis::Public) {
+                continue;
+            }
+            let GlobSource::Module(source) = glob.source else { continue };
+            for entry in glob_entries(self, store, GlobSource::Module(source), module) {
+                if !matches!(entry.vis, Vis::Public) || out.iter().any(|written| written.name == entry.name) {
+                    continue;
+                }
+                let bound = match entry.module {
+                    Some(child) => self.child(store, module, &entry.name).is_some_and(|held| held.imported && held.module == child),
+                    None => {
+                        !entry.defs.is_empty()
+                            && entry.defs.iter().all(|def| {
+                                namespaces_of(self, store, *def).iter().all(|ns| {
+                                    self.binding(store, module, &entry.name, *ns)
+                                        .is_some_and(|held| held.imported && held.def == *def)
+                                })
+                            })
+                    }
+                };
+                if bound {
+                    out.push(Reexport { name: entry.name, module: entry.module, defs: entry.defs });
+                }
+            }
+        }
         out
     }
 
@@ -1647,6 +1690,30 @@ impl Resolution {
     /// withheld it, or the macro it is. `None` when the dependency does not export
     /// the name at all — the one case where "cannot find" is the true answer,
     /// because rustc says it too.
+    /// The shape that kept an associated name of a *type* out of a dependency's
+    /// image — `Effects::BOLD`, `Tag::N` — when the type is one this crate took an
+    /// image for.
+    ///
+    /// A type's own name and the names under it are two paths in the image, and
+    /// only the second has a record a dependent can be told about: without this a
+    /// name the image withheld reads as `E0599 cannot find variant `BOLD` in struct
+    /// `Eff``, which names a variant the program never wrote.
+    pub fn extern_associated_reason(&self, store: &Store, ty: Ty, name: &str) -> Option<String> {
+        let Ty::Adt(def) = ty else { return None };
+        let module = self.module_of(def);
+        let (image, mut inside) = self.extern_image_of(module)?;
+        let type_name = store.get_str(store.defs.get(def as usize)?.name)?;
+        inside.push(type_name.to_owned());
+        inside.push(name.to_owned());
+        let path = inside.join("::");
+        let shape = image.withheld(&path)?;
+        Some(format!(
+            "`{}` exports `{path}`, which is {}, so a dependent cannot name it yet",
+            image.krate,
+            shape.description()
+        ))
+    }
+
     pub fn extern_reason(&self, module: ModuleId, last: &str) -> Option<String> {
         let (image, mut inside) = self.extern_image_of(module)?;
         let at_root = inside.is_empty();
@@ -7445,74 +7512,96 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
         // image already published, so the ordinary method lookup finds it — and
         // the trait-in-scope rule still applies, because the row's `trait_def` is
         // the dependency's trait and the caller has to import it, as rustc asks.
-        for method in &krate.trait_methods {
-            let self_ty = match method.self_ty.as_str() {
-                "str" => Ty::StrPointee,
-                "String" => Ty::String,
-                "bool" => Ty::Bool,
-                "char" => Ty::Char,
-                token => match IntTy::from_name(token).map(Ty::Int).or_else(|| FloatTy::from_name(token).map(Ty::Float)) {
-                    Some(ty) => ty,
-                    None => match adts.get(token).copied() {
-                        Some(def) => Ty::Adt(def),
-                        None => {
-                            diags.error(
-                                Code::UNSUPPORTED,
-                                Span::DUMMY,
-                                format!(
-                                    "the metadata of `{}` gives a method to `{}`, which its own records do not carry",
-                                    krate.name, method.self_ty
-                                ),
-                            );
-                            continue;
-                        }
-                    },
-                },
-            };
-            let Some((trait_module_path, trait_name)) = split_item_path(&method.trait_path) else {
+        // A carried type's associated constants: the dependency folded each one and
+        // the record carries the value, because nothing links a constant. A
+        // dependent reads it where it names it — `Eff::MAX`, `<u32 as Integer>::N`,
+        // a length, a pattern — so the def is registered on the type (or on the
+        // trait's impl of it) exactly where this crate's own `impl` would put it.
+        for constant in &krate.assoc_consts {
+            let Some(self_ty) = extern_self_ty(&constant.ty, &adts) else {
                 diags.error(
                     Code::UNSUPPORTED,
                     Span::DUMMY,
                     format!(
-                        "the metadata of `{}` names an implemented trait path with no trait: `{}`",
-                        krate.name, method.trait_path
+                        "the metadata of `{}` gives a constant to `{}`, which its own records do not carry",
+                        krate.name, constant.ty
                     ),
                 );
                 continue;
             };
-            let trait_module = ensure_extern_modules(store, res, root, &trait_module_path);
-            let mut trait_def = res.modules.modules[trait_module as usize]
-                .types
-                .iter()
-                .find(|entry| entry.name == store.intern_str(trait_name))
-                .map(|entry| entry.def)
-                .filter(|def| res.trait_of(*def).is_some());
-            // A trait the compiler ships — `core::clone::Clone`, the trait a
-            // `#[derive]` in a dependency implements — is not in the dependency's
-            // image: it is in the floor, and the path is the one a program writes.
-            if trait_def.is_none() && builtin_trait(trait_name) {
-                // A builtin trait this build synthesises — `Clone`, `Into`,
-                // `AsRef` — is no module's member and has no def until a crate
-                // mentions it, so the row is materialised here under the name a
-                // program writes.
-                trait_def = Some(ensure_builtin_trait(store, res, trait_name));
-            }
-            if trait_def.is_none() {
-                // An operator trait — `Add`, `Sub`, `Deref` — is the other family
-                // this build synthesises without a declaration, and its name is
-                // what an `impl std::ops::Add for Q` materialised in the crate that
-                // wrote it. `operator_trait` is the same call that impl makes.
-                trait_def = operator_trait(store, res, trait_name);
-            }
-            if trait_def.is_none() {
-                let mut segments = trait_module_path.clone();
-                segments.push(trait_name.to_owned());
-                trait_def = res
-                    .item_path(store, CRATE_ROOT, &segments, false, Namespace::Type, Span::DUMMY)
-                    .ok()
-                    .filter(|def| res.trait_of(*def).is_some());
-            }
-            let Some(trait_def) = trait_def else {
+            let trait_def = match &constant.trait_path {
+                None => None,
+                Some(path) => match extern_trait_def(store, res, root, path) {
+                    Some((_, def)) => Some(def),
+                    None => {
+                        diags.error(
+                            Code::UNSUPPORTED,
+                            Span::DUMMY,
+                            format!(
+                                "the metadata of `{}` gives `{}::{}` a constant of the trait `{path}`, which its own trait records do not carry",
+                                krate.name, constant.ty, constant.name
+                            ),
+                        );
+                        continue;
+                    }
+                },
+            };
+            let Some(ty) = resolve_meta_ty(store, &constant.value_ty, &adts, &mut opaques) else {
+                diags.error(
+                    Code::UNSUPPORTED,
+                    Span::DUMMY,
+                    format!(
+                        "the metadata of `{}` gives `{}::{}` a type this build cannot represent: `{}`",
+                        krate.name,
+                        constant.ty,
+                        constant.name,
+                        constant.value_ty.encode()
+                    ),
+                );
+                continue;
+            };
+            let init = match constant.value {
+                busty_meta::MetaConstVal::Int(value) => ConstInit::Scalar(ConstVal::Int(value)),
+                busty_meta::MetaConstVal::Bool(value) => ConstInit::Scalar(ConstVal::Bool(value)),
+                // The record has no unit and no float arm; one written by a newer
+                // writer is a value this reader cannot stand behind.
+                busty_meta::MetaConstVal::Unit => {
+                    diags.error(
+                        Code::UNSUPPORTED,
+                        Span::DUMMY,
+                        format!(
+                            "the metadata of `{}` gives `{}::{}` a value this build has no spelling for",
+                            krate.name, constant.ty, constant.name
+                        ),
+                    );
+                    continue;
+                }
+            };
+            res.consts.push(ConstDef {
+                name: constant.name.clone(),
+                self_ty,
+                impl_params: Vec::new(),
+                trait_def,
+                public: true,
+                ty,
+                init,
+                module: root,
+                span: Span::DUMMY,
+            });
+        }
+        for method in &krate.trait_methods {
+            let Some(self_ty) = extern_self_ty(&method.self_ty, &adts) else {
+                diags.error(
+                    Code::UNSUPPORTED,
+                    Span::DUMMY,
+                    format!(
+                        "the metadata of `{}` gives a method to `{}`, which its own records do not carry",
+                        krate.name, method.self_ty
+                    ),
+                );
+                continue;
+            };
+            let Some((trait_module, trait_def)) = extern_trait_def(store, res, root, &method.trait_path) else {
                 diags.error(
                     Code::UNSUPPORTED,
                     Span::DUMMY,
@@ -7540,8 +7629,9 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
                     Code::UNSUPPORTED,
                     Span::DUMMY,
                     format!(
-                        "the metadata of `{}` gives `{trait_name}::{}` a signature this build cannot represent: `{}`",
+                        "the metadata of `{}` gives `{}::{}` a signature this build cannot represent: `{}`",
                         krate.name,
+                        method.self_ty,
                         method.name,
                         failed.unwrap_or_else(|| method.ret.encode())
                     ),
@@ -7684,6 +7774,65 @@ fn bind_extern_reexports(store: &mut Store, res: &mut Resolution, root: ModuleId
             break;
         }
     }
+}
+
+/// A self-type token from an image as a type this compilation can hold: the bare
+/// `str` an `impl … for str` names, a primitive's own name, `String`, `bool`,
+/// `char`, or the path of a type the image's `struct` records carry.
+///
+/// `None` is a token the image wrote and this crate did not carry a record for,
+/// which the caller reports: a row whose self type does not exist says so rather
+/// than attaching itself to nothing.
+fn extern_self_ty(token: &str, adts: &std::collections::HashMap<String, DefId>) -> Option<Ty> {
+    match token {
+        "str" => Some(Ty::StrPointee),
+        "String" => Some(Ty::String),
+        "bool" => Some(Ty::Bool),
+        "char" => Some(Ty::Char),
+        token => match IntTy::from_name(token).map(Ty::Int).or_else(|| FloatTy::from_name(token).map(Ty::Float)) {
+            Some(ty) => Some(ty),
+            None => adts.get(token).copied().map(Ty::Adt),
+        },
+    }
+}
+
+/// The trait an `impl … for …` in an image names, as the def this compilation
+/// dispatches through, with the module its path lands in.
+///
+/// The path is the one the image wrote — `core::clone::Clone` for a shipped trait,
+/// `kebab::ToKebabCase` for one the dependency declares and re-exports — and the
+/// floor's own names are tried beside it because a trait this build *synthesises*
+/// (`Clone`, `Add`) has no module of its own until something mentions it.
+fn extern_trait_def(
+    store: &mut Store,
+    res: &mut Resolution,
+    root: ModuleId,
+    trait_path: &str,
+) -> Option<(ModuleId, DefId)> {
+    let (trait_module_path, trait_name) = split_item_path(trait_path)?;
+    let trait_module = ensure_extern_modules(store, res, root, &trait_module_path);
+    let found = res.modules.modules[trait_module as usize]
+        .types
+        .iter()
+        .find(|entry| entry.name == store.intern_str(trait_name))
+        .map(|entry| entry.def)
+        .filter(|def| res.trait_of(*def).is_some());
+    if let Some(def) = found {
+        return Some((trait_module, def));
+    }
+    if builtin_trait(trait_name) {
+        return Some((trait_module, ensure_builtin_trait(store, res, trait_name)));
+    }
+    if let Some(def) = operator_trait(store, res, trait_name) {
+        return Some((trait_module, def));
+    }
+    let mut segments = trait_module_path.clone();
+    segments.push(trait_name.to_owned());
+    let def = res
+        .item_path(store, CRATE_ROOT, &segments, false, Namespace::Type, Span::DUMMY)
+        .ok()
+        .filter(|def| res.trait_of(*def).is_some())?;
+    Some((trait_module, def))
 }
 
 /// A path in an image split into the module segments before the item and the
@@ -13764,10 +13913,37 @@ fn len_path_value(
                 None => return Err(LenMiss::Refused(format!("`{other}` is not a module in scope"))),
             },
         };
-        for step in &segments[1..segments.len() - 1] {
+        for (position, step) in segments[1..segments.len() - 1].iter().enumerate() {
             match res.lookup_module(store, at, step) {
                 Some(child) => at = child,
-                None => return Err(LenMiss::Refused(format!("`{step}` is not a module in scope"))),
+                None => {
+                    // The step before the last names a *type* in the module the
+                    // head resolved to — `dep::Tag::WIDTH`, `crate::shapes::Point::N`
+                    // — so the constant is one the type carries rather than one a
+                    // module declares. Its folded value is the answer, exactly as
+                    // `u128::MAX_STR_LEN`'s is a few lines above.
+                    if position + 3 == segments.len() {
+                        let owner = res.modules.modules[at as usize]
+                            .types
+                            .iter()
+                            .find(|entry| entry.name == store.intern_str(step))
+                            .map(|entry| entry.def)
+                            .filter(|def| res.adt(*def).is_some())
+                            .map(Ty::Adt);
+                        if let Some(owner) = owner {
+                            if let Some(constant) = res.const_by_name(owner, name).cloned() {
+                                return match constant.init {
+                                    ConstInit::Scalar(ConstVal::Int(value)) => Ok(LenVal::Int(value)),
+                                    ConstInit::Scalar(ConstVal::Bool(value)) => Ok(LenVal::Bool(value)),
+                                    _ => Err(LenMiss::Refused(format!(
+                                        "`{written}` is an associated constant this build does not fold into a length"
+                                    ))),
+                                };
+                            }
+                        }
+                    }
+                    return Err(LenMiss::Refused(format!("`{step}` is not a module in scope")));
+                }
             }
         }
     }
@@ -17845,6 +18021,7 @@ fn register_provided_consts(store: &mut Store, res: &mut Resolution) {
                 self_ty,
                 impl_params: impl_params.clone(),
                 trait_def: Some(trait_def),
+                public: true,
                 ty,
                 init,
                 module: at,
@@ -18725,6 +18902,10 @@ fn register_const(
         self_ty,
         impl_params: params.to_vec(),
         trait_def,
+        // A trait impl's constant is as reachable as the trait is, and a trait this
+        // crate declares is a surface the image publishes; an inherent one is
+        // reached through the type and has to say `pub` itself.
+        public: trait_def.is_some() || matches!(constant.visibility, Vis::Public),
         ty,
         init,
         module,
