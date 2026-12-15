@@ -42,6 +42,12 @@ pub const RUSTC_META_VERSION: &str = "1.99.0";
 /// Our image's magic, version included: a v1 image and a v2 image are different
 /// formats, and a reader that guessed would decode one as the other.
 ///
+/// `BUSTYMETA8` is the first that carries a type's **associated constants**
+/// (`assoc-const` records): the name a dependent writes after `Adt::` for a value,
+/// with the type it has and the scalar it folded to. A `BUSTYMETA7` reader meets
+/// the record and answers [`MetaError::Record`], so the number is the difference
+/// between a version refusal and a rebuild.
+///
 /// `BUSTYMETA7` is the first whose `struct`/`enum` record carries the type's own
 /// symbol, ahead of its variants. A `BUSTYMETA6` reader would read that symbol as a
 /// variant record and answer a type with a field named `busty_…`, so the number is
@@ -65,7 +71,7 @@ pub const RUSTC_META_VERSION: &str = "1.99.0";
 /// not what that image says. So a v3 image is refused by name ([`MetaError::Version`])
 /// and the driver turns that into "rebuild the dependency": the dependency is
 /// recompiled, and its new image carries the bodies.
-pub const MAGIC: &str = "BUSTYMETA7";
+pub const MAGIC: &str = "BUSTYMETA8";
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum MetaError {
@@ -293,6 +299,35 @@ pub struct MetaMethod {
     pub ret: MetaTy,
 }
 
+/// One associated constant of a type the image carries: the name a dependent
+/// writes after `Adt::` or `Adt.`, the type it has, and the scalar its initialiser
+/// folded to.
+///
+/// A constant is a *value*, not a symbol: nothing links it, so the record carries
+/// the value itself and a dependent reads it where it names the constant — in an
+/// expression, in a length, in a pattern. That is why only a scalar crosses: an
+/// aggregate (`const EMPTY: Self = Self(0)`) is a value this format has no
+/// spelling for, and one is withheld by name rather than written with a value the
+/// reader would have to guess. The limit is the same one a module-level constant
+/// has, and it is stated in `docs/dependency-metadata.md` rather than hidden.
+///
+/// `trait_path` is `Some` when the constant came from an `impl Trait for T`, the
+/// way a `trait-method` row names its trait: a dependent then reaches it as
+/// `T::NAME` with the trait in scope, which is rustc's rule for that constant.
+/// The self type is a token rather than a [`MetaTy`] for the reason a
+/// `trait-method` row's is — `impl Tr for str` names a type no `MetaTy` spells.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MetaAssocConst {
+    /// The type's public path, spelled exactly as its `struct` record spells it.
+    pub ty: String,
+    /// The trait an `impl` wrote the constant in, under the path this image
+    /// carries it at — `None` for an inherent `impl`.
+    pub trait_path: Option<String>,
+    pub name: String,
+    pub value_ty: MetaTy,
+    pub value: MetaConstVal,
+}
+
 /// The receiver a carried method was declared with.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MetaReceiver {
@@ -434,6 +469,10 @@ pub enum MetaShape {
     /// An item another crate declares and this one re-exports: the declaration is
     /// not in this crate, so this image has no record of it to publish.
     Foreign,
+    /// A constant whose initialiser is not a scalar: a float, or an aggregate the
+    /// dependency builds (`const EMPTY: Self = Self(0)`). The record carries a
+    /// value, and a value this format has only as a scalar.
+    Initialiser,
 }
 
 impl MetaShape {
@@ -446,6 +485,7 @@ impl MetaShape {
             MetaShape::Static => "static",
             MetaShape::Module => "module",
             MetaShape::Foreign => "foreign",
+            MetaShape::Initialiser => "initialiser",
         }
     }
 
@@ -457,6 +497,7 @@ impl MetaShape {
             "static" => Some(MetaShape::Static),
             "module" => Some(MetaShape::Module),
             "foreign" => Some(MetaShape::Foreign),
+        "initialiser" => Some(MetaShape::Initialiser),
             _ => None,
         }
     }
@@ -478,6 +519,9 @@ impl MetaShape {
             }
             MetaShape::Foreign => {
                 "an item another crate declares and this one re-exports, and this build's metadata image carries no other crate's items"
+            }
+            MetaShape::Initialiser => {
+                "an associated constant whose initialiser is not a scalar this build folds (a float, or a value built by an expression), and this build's metadata image carries a constant's value only as a scalar"
             }
         }
     }
@@ -551,6 +595,9 @@ pub struct MetaIndex {
     /// The methods of the `impl`s of traits this image publishes, so a dependent
     /// resolves a call through the impl the dependency already compiled.
     pub trait_methods: Vec<MetaTraitMethod>,
+    /// The associated constants of the types this image carries, inherent and
+    /// through a carried trait, with the scalar each folded to.
+    pub assoc_consts: Vec<MetaAssocConst>,
     pub consts: Vec<MetaConst>,
     pub structs: Vec<MetaStruct>,
     pub modules: Vec<MetaModule>,
@@ -583,6 +630,12 @@ impl MetaIndex {
     /// the crate declares them.
     pub fn trait_methods_of<'a>(&'a self, self_ty: &'a str) -> impl Iterator<Item = &'a MetaTraitMethod> + 'a {
         self.trait_methods.iter().filter(move |method| method.self_ty == self_ty)
+    }
+
+    /// The associated constants that hang off the type token `self_ty`, in the
+    /// order the crate declares them.
+    pub fn assoc_consts_of<'a>(&'a self, self_ty: &'a str) -> impl Iterator<Item = &'a MetaAssocConst> + 'a {
+        self.assoc_consts.iter().filter(move |constant| constant.ty == self_ty)
     }
 
     pub fn constant(&self, path: &str) -> Option<&MetaConst> {
@@ -725,6 +778,19 @@ pub fn write_meta(index: &MetaIndex) -> Vec<u8> {
         out.push_str(&method.params.iter().map(MetaTy::encode).collect::<Vec<_>>().join(","));
         out.push('\t');
         out.push_str(&method.ret.encode());
+        out.push('\n');
+    }
+    for constant in &index.assoc_consts {
+        out.push_str("assoc-const\t");
+        out.push_str(&constant.ty);
+        out.push('\t');
+        out.push_str(constant.trait_path.as_deref().unwrap_or("-"));
+        out.push('\t');
+        out.push_str(&constant.name);
+        out.push('\t');
+        out.push_str(&constant.value_ty.encode());
+        out.push('\t');
+        out.push_str(&constant.value.encode());
         out.push('\n');
     }
     for constant in &index.consts {
@@ -902,6 +968,23 @@ pub fn read_meta(bytes: &[u8]) -> Result<MetaIndex, MetaError> {
                     receiver: MetaReceiver::decode(receiver).ok_or_else(|| MetaError::Record(line.to_owned()))?,
                     params,
                     ret: MetaTy::decode(ret).ok_or_else(|| MetaError::Record(line.to_owned()))?,
+                });
+            }
+            Some("assoc-const") => {
+                let ty = parts.next().ok_or_else(|| MetaError::Record(line.to_owned()))?;
+                let trait_path = parts.next().ok_or_else(|| MetaError::Record(line.to_owned()))?;
+                let name = parts.next().ok_or_else(|| MetaError::Record(line.to_owned()))?;
+                let value_ty = parts.next().ok_or_else(|| MetaError::Record(line.to_owned()))?;
+                let value = parts.next().ok_or_else(|| MetaError::Record(line.to_owned()))?;
+                index.assoc_consts.push(MetaAssocConst {
+                    ty: ty.to_owned(),
+                    trait_path: match trait_path {
+                        "-" => None,
+                        path => Some(path.to_owned()),
+                    },
+                    name: name.to_owned(),
+                    value_ty: MetaTy::decode(value_ty).ok_or_else(|| MetaError::Record(line.to_owned()))?,
+                    value: MetaConstVal::decode(value).ok_or_else(|| MetaError::Record(line.to_owned()))?,
                 });
             }
             Some("trait-method") => {

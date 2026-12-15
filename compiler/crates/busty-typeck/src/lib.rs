@@ -29559,6 +29559,14 @@ self.function_item_of(segments)
                             return Err(());
                         }
                         if adt_def.is_some() {
+                            // A name the dependency's image *withheld* is not missing:
+                            // `Effects::BOLD` is a constant this build does not carry a
+                            // value for, and saying "cannot find variant" leaves the
+                            // reader looking for a misspelling.
+                            if let Some(reason) = self.res.extern_associated_reason(self.store, path_ty, &name) {
+                                self.diags.error(Code::UNSUPPORTED, span, reason);
+                                return Err(());
+                            }
                             self.diags.error(
                                 Code::NO_METHOD,
                                 span,

@@ -7374,11 +7374,11 @@ fn metadata_image(
     // `Debug`'s `fn fmt(&self, f: &mut Formatter<'_>) -> Result<(), Error>` is the
     // one that matters. `published_name` answers the path (`core::fmt::Formatter`)
     // from `shipped_paths`, which every signature walk shares now.
-    for (impl_def, trait_def, self_ty, trait_path, self_name) in spelled_traits {
+    for (impl_def, trait_def, self_ty, trait_path, self_name) in &spelled_traits {
         let rows: Vec<busty_resolve::Method> = res
             .methods
-            .with_head(self_ty)
-            .filter(|method| method.impl_def == impl_def && method.trait_def == Some(trait_def) && method.provided.is_none())
+            .with_head(*self_ty)
+            .filter(|method| method.impl_def == *impl_def && method.trait_def == Some(*trait_def) && method.provided.is_none())
             .cloned()
             .collect();
         for method in rows {
@@ -7433,6 +7433,10 @@ fn metadata_image(
             });
         }
     }
+    // A type's associated *constants*, beside its methods: `Effects::BOLD` is a
+    // value a dependent reads where it names it, so the record carries the value
+    // the dependency folded rather than a symbol (nothing links a constant).
+    publish_assoc_consts(&mut index, &*store, &*res, &kept, &spelled_traits, &shipped_paths, diags);
     let published = publish_reexports(&mut index, store, res, &module_paths, &public_module, preludes, &shipped_paths, &kept, &prefix);
     // A type's inherent methods come last, and cover every type the image ended up
     // carrying: a type published under a `pub use` path is reachable exactly like
@@ -7688,6 +7692,115 @@ fn publish_reexports(
     index.fns.extend(new_fns);
     index.consts.extend(new_consts);
     published
+}
+
+/// One carried type's associated constants, inherent and through a carried trait.
+///
+/// A constant is a value, not a symbol: nothing links it, so the record carries the
+/// scalar the dependency folded and a dependent reads it where it names it — in an
+/// expression, as a length, in a pattern. Every shape that is not a scalar is
+/// withheld **by name** (`unspellable` for a type this image cannot spell,
+/// `initialiser` for a value it cannot carry), because the alternative is what a
+/// dependent met until now: `E0599 cannot find variant `BOLD` in struct `Effects``,
+/// which names a variant the program never had and leaves the reader looking for a
+/// misspelling rather than for a feature this build does not have.
+fn publish_assoc_consts(
+    index: &mut busty_meta::MetaIndex,
+    store: &Store,
+    res: &busty_resolve::Resolution,
+    types: &[(DefId, String)],
+    spelled_traits: &[(DefId, DefId, Ty, String, String)],
+    shipped_paths: &[(DefId, String)],
+    diags: &mut Diags,
+) {
+    for (def, type_path) in types {
+        for constant in res.consts.iter() {
+            if constant.trait_def.is_some() || !constant.public || constant.self_ty != Ty::Adt(*def) {
+                continue;
+            }
+            let at = format!("{type_path}::{}", constant.name);
+            if !constant.impl_params.is_empty() {
+                index.opaque.push(busty_meta::MetaOpaque { path: at.clone(), shape: busty_meta::MetaShape::Generic });
+                diags.push(busty_diag::Diagnostic::warning(
+                    None,
+                    Span::DUMMY,
+                    format!("the public constant `{at}` is not in this crate's metadata image: its `impl` declares type parameters, and this image carries no generics, so a dependent cannot name it"),
+                ));
+                continue;
+            }
+            publish_assoc_const(index, store, types, shipped_paths, &at, type_path, None, constant, diags);
+        }
+    }
+    // A constant an `impl Trait for T` writes is reached through the type with the
+    // trait in scope, and it is carried only where both halves of that are: the
+    // trait's path (from the same table the method rows use) and the self type's
+    // token.
+    for (_, trait_def, self_ty, trait_path, self_name) in spelled_traits {
+        for constant in res.consts.iter() {
+            if constant.trait_def != Some(*trait_def) || constant.self_ty != *self_ty || !constant.public {
+                continue;
+            }
+            let at = format!("{self_name}::{}", constant.name);
+            if !constant.impl_params.is_empty() {
+                index.opaque.push(busty_meta::MetaOpaque { path: at.clone(), shape: busty_meta::MetaShape::Generic });
+                continue;
+            }
+            publish_assoc_const(index, store, types, shipped_paths, &at, self_name, Some(trait_path.clone()), constant, diags);
+        }
+    }
+}
+
+/// One associated constant's record, or the shape that withheld it.
+fn publish_assoc_const(
+    index: &mut busty_meta::MetaIndex,
+    store: &Store,
+    types: &[(DefId, String)],
+    shipped_paths: &[(DefId, String)],
+    at: &str,
+    on: &str,
+    trait_path: Option<String>,
+    constant: &busty_resolve::ConstDef,
+    diags: &mut Diags,
+) {
+    let named = |def: DefId| {
+        types
+            .iter()
+            .find(|(id, _)| *id == def)
+            .map(|(_, path)| path.clone())
+            .or_else(|| shipped_paths.iter().find(|(id, _)| *id == def).map(|(_, path)| path.clone()))
+    };
+    let Some(value_ty) = ty_to_meta(constant.ty, &named, store) else {
+        index.opaque.push(busty_meta::MetaOpaque { path: at.to_owned(), shape: busty_meta::MetaShape::Unspellable });
+        diags.push(busty_diag::Diagnostic::warning(
+            None,
+            Span::DUMMY,
+            format!("the public constant `{at}` is not in this crate's metadata image: its type is not a type this image can spell, so a dependent cannot name it"),
+        ));
+        return;
+    };
+    let value = match constant.init {
+        busty_resolve::ConstInit::Scalar(busty_resolve::ConstVal::Int(value)) => busty_meta::MetaConstVal::Int(value),
+        busty_resolve::ConstInit::Scalar(busty_resolve::ConstVal::Bool(value)) => busty_meta::MetaConstVal::Bool(value),
+        // A float and an aggregate have no spelling here: the record carries a
+        // scalar value, and a value the reader would have to build is a shape this
+        // format does not have. Named, never guessed.
+        _ => {
+            index.opaque.push(busty_meta::MetaOpaque { path: at.to_owned(), shape: busty_meta::MetaShape::Initialiser });
+            diags.push(busty_diag::Diagnostic::warning(
+                None,
+                Span::DUMMY,
+                format!("the public constant `{at}` is not in this crate's metadata image: its initialiser is not a scalar this build folds, and this image carries a value only as a scalar"),
+            ));
+            return;
+        }
+    };
+    index.assoc_consts.push(busty_meta::MetaAssocConst {
+        ty: on.to_owned(),
+        trait_path,
+        name: constant.name.clone(),
+        value_ty,
+        value,
+    });
 }
 
 /// One carried type's inherent methods and associated functions.
