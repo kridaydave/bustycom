@@ -4117,9 +4117,54 @@ impl Resolution {
             found = Some((binds, *binding));
             break;
         }
-        let (binds, binding) = found?;
+        let Some((binds, binding)) = found else {
+            return self.projection_decl_binding(store, self_ty, trait_def, name);
+        };
         let filled: Vec<Ty> = binds.iter().map(|slot| slot.unwrap_or(Ty::Unit)).collect();
         Some(self.subst_ty(store, binding, &filled).unwrap_or(binding))
+    }
+
+    /// The binding a *declaration* gives the associated type of a projection, when
+    /// no impl row in this crate binds it.
+    ///
+    /// `IntoIterator`'s impls are the `for` lowering's rather than rows, so
+    /// `<Vec<u8> as IntoIterator>::IntoIter` has no row to be found here — the
+    /// declaration is the only sentence that says what it binds, and it is also
+    /// what keeps a wrong binding refused: `type IntoIter: Iterator<Item =
+    /// Self::Item>` binds `Item` to `Self::Item`, so a bound asking `Item = u8` of
+    /// a `Vec<i64>`'s iterator is a mismatch (`E0271`) rather than a question
+    /// nothing answers. The declaration is written in its own parameter scope, with
+    /// `Self` at index 0, so the projection's carrier stands for it.
+    fn projection_decl_binding(&mut self, store: &mut Store, self_ty: Ty, trait_def: DefId, name: &str) -> Option<Ty> {
+        let row = match self_ty {
+            Ty::Assoc(id) => self.projection_row(id)?,
+            Ty::AssocRef { assoc, .. } => self.projection_row(assoc)?,
+            _ => return None,
+        };
+        let carrier = row.self_ty;
+        let (_, bounds) = self.assoc_decl_bounds.iter().find(|((def, id), _)| *def == row.trait_def && *id == row.name)?;
+        let written = bounds
+            .iter()
+            .filter(|bound| bound.def == trait_def)
+            .find_map(|bound| bound.bindings.iter().find(|(bound_name, _)| bound_name == name).map(|(_, ty)| *ty))?;
+        let value = self.subst_ty(store, written, &[carrier])?;
+        // A declaration names its own associated types (`Item = Self::Item`), so the
+        // substituted value is a projection of the same carrier: answer it through
+        // the same walks that answer the carrier's own binding, and leave it as the
+        // declaration wrote it when nothing here can.
+        let Ty::Assoc(inner) = value else { return Some(value) };
+        let Some(inner_row) = self.projection_row(inner) else { return Some(value) };
+        if inner_row.trait_def != row.trait_def || inner_row.self_ty != carrier {
+            return Some(value);
+        }
+        let inner_name = store.get_str(inner_row.name).unwrap_or_default().to_owned();
+        if inner_name == name {
+            return Some(value);
+        }
+        if let Some(answer) = self.assoc_unique(store, carrier, inner_row.trait_def, &inner_name) {
+            return Some(answer);
+        }
+        Some(value)
     }
 
     /// The one type a projection over this self type selects. `None` means no impl
@@ -4429,6 +4474,12 @@ impl Resolution {
             if !self.trait_args_match(&header.trait_args(), args, &mut binds, subst) {
                 return false;
             }
+            // A parameter the self type does not settle is still settled by a
+            // *binding* of another one: `where I: Iterator<Item = T>` names `T`
+            // only through `I`, so the row cannot be judged until `T` is read.
+            if !self.solve_assoc_slots(header.params(), own, &mut binds) {
+                return false;
+            }
             header.params().iter().enumerate().all(|(index, param)| {
                 let Some(arg) = binds.get(index).copied().flatten() else { return param.bounds.is_empty() };
                 // An argument that is the asking impl's own parameter is answered by
@@ -4453,6 +4504,112 @@ impl Resolution {
         self.param_bounds(param)
             .into_iter()
             .all(|(bound, bound_args)| self.bound_holds_in(arg, bound, bound_args, &subst))
+    }
+
+    /// Fill the slots an impl row's own bindings determine, and refute the row when
+    /// one of them disagrees with the type it was already bound to.
+    ///
+    /// `where I: Iterator<Item = T>` is the shape serde_core's `SeqDeserializer`
+    /// impls are written in: `T` appears nowhere in `SeqDeserializer<I, E>`, so
+    /// the self type settles `I` and `E` and leaves `T` empty, and the row was then
+    /// read as refuted at the next parameter's empty bounds. `T` is not unknown —
+    /// it is `I`'s `Item`, and the argument `I` was matched with says which:
+    ///
+    /// - the asking impl's own parameter (`impl<'de, I, T, E> IntoDeserializer
+    ///   for SeqDeserializer<I, E>` asks it of itself), whose pin is the same
+    ///   binding read from the other side;
+    /// - a shape this build iterates (`builtin_iter_item`), or a projection over
+    ///   one whose declaring trait binds its own `Item` to `Self::Item` — the
+    ///   declaration `IntoIterator` carries, which is the only answer there is for
+    ///   a carrier whose impls are the `for` lowering's rather than rows.
+    ///
+    /// A slot nothing here can name stays empty and its bounds are read as they
+    /// were. `false` is a row whose binding names a different type than the one the
+    /// parameter was already bound to — `S<Proj, u8>` where `Proj` yields `i64` —
+    /// which is rustc's E0271 and must not become a pass.
+    fn solve_assoc_slots(&self, params: &[GenericParam], own: &[GenericParam], binds: &mut [Option<Ty>]) -> bool {
+        for index in 0..params.len() {
+            let Some(arg) = binds.get(index).copied().flatten() else { continue };
+            for pin in &params[index].assoc {
+                let Ty::Param(slot) = pin.ty else { continue };
+                let slot = slot as usize;
+                if slot == index || slot >= binds.len() {
+                    continue;
+                }
+                let Some(answer) = self.assoc_slot_answer(arg, pin.trait_def, &pin.name, own) else { continue };
+                match binds[slot] {
+                    None => binds[slot] = Some(answer),
+                    Some(held) if held == answer => {}
+                    Some(_) => return false,
+                }
+            }
+        }
+        true
+    }
+
+    /// What one argument binds for a name a row's bound pins, read without the
+    /// store: the asker's own pin when the argument is its parameter, and the item
+    /// this build iterates when the argument is a container or a projection whose
+    /// declaration says its binding is the carrier's own.
+    fn assoc_slot_answer(&self, arg: Ty, trait_def: DefId, name: &str, own: &[GenericParam]) -> Option<Ty> {
+        if let Ty::Param(index) = arg {
+            let mine = own.get(index as usize)?;
+            return mine
+                .assoc
+                .iter()
+                .find(|pin| pin.trait_def == trait_def && pin.name == name)
+                .map(|pin| pin.ty);
+        }
+        let carrier = match arg {
+            Ty::Assoc(id) => match self.projection_row(id) {
+                Some(row) if self.binds_the_iterated_item(row.trait_def, row.name, trait_def, name) => row.self_ty,
+                _ => return None,
+            },
+            // A bare container is answered only for the pin this build's *own*
+            // iterator rule describes: `I: Iterator<Item = T>` and its
+            // `IntoIterator` spelling. `I: Widget<Item = T>` is a question about a
+            // crate trait, and the item of a `Vec` says nothing about it.
+            other if self.pin_is_the_iterated_item(trait_def, name) => other,
+            _ => return None,
+        };
+        self.builtin_iter_item(carrier).or_else(|| self.range_iter_item(carrier))
+    }
+
+    /// Whether a pin is `Item` of the floor's `Iterator` or `IntoIterator` — the two
+    /// traits [`Resolution::builtin_iter_item`] is the answer for.
+    fn pin_is_the_iterated_item(&self, trait_def: DefId, name: &str) -> bool {
+        name == "Item"
+            && self
+                .trait_of(trait_def)
+                .is_some_and(|decl| matches!(decl.name.as_str(), "Iterator" | "IntoIterator"))
+    }
+
+    /// Whether `trait_def` is the floor's `IntoIterator` and its declaration of
+    /// `declared` puts the bound `bound` on it, binding `name` to that trait's own
+    /// `Item` — `type IntoIter: Iterator<Item = Self::Item>`, which is the one
+    /// declaration here whose pinned value *is* the item a `for` loop binds, and so
+    /// the one [`Resolution::builtin_iter_item`] can answer without the store.
+    ///
+    /// A user trait can bind the same shape over an associated type of its own
+    /// (`type B: Iterator<Item = Self::A>`), where the item is `<C as Tr>::A` — not
+    /// the carrier's item — so only `IntoIterator` passes this gate.
+    fn binds_the_iterated_item(&self, trait_def: DefId, declared: StrId, bound: DefId, name: &str) -> bool {
+        let is_into_iterator = self.trait_of(trait_def).is_some_and(|decl| decl.name == "IntoIterator");
+        if !is_into_iterator {
+            return false;
+        }
+        let Some((_, bounds)) = self.assoc_decl_bounds.iter().find(|((def, id), _)| *def == trait_def && *id == declared) else {
+            return false;
+        };
+        bounds.iter().filter(|row| row.def == bound).any(|row| {
+            row.bindings.iter().any(|(bound_name, ty)| {
+                bound_name == name
+                    && match ty {
+                        Ty::Assoc(id) => self.projection_row(*id).is_some_and(|inner| inner.self_ty == Ty::Param(0) && inner.trait_def == trait_def),
+                        _ => false,
+                    }
+            })
+        })
     }
 
     /// Whether the arguments one impl header wrote describe the arguments a bound
@@ -4526,18 +4683,25 @@ impl Resolution {
 
     /// Whether a trait's declaration puts `wanted`, at `wanted_args`, on the
     /// associated type `name`: the sentence that promises `Self::Error: Error` in
-    /// `trait SeqAccess<'de> { type Error: Error; }`. Answered only for a declared
-    /// bound written without arguments or bindings, because a declaration that
-    /// writes them (`type Out: Carrier<u8>`) is a promise about one instantiation
-    /// and an impl row is what answers that — resolving it here from the bare def
-    /// would accept `Carrier<i64>` for a declaration that asked `Carrier<u8>`.
+    /// `trait SeqAccess<'de> { type Error: Error; }`.
+    ///
+    /// The *arguments* the declaration wrote have to match the question: a
+    /// declaration that says `type Out: Carrier<u8>` is a promise about one
+    /// instantiation, and answering it from the bare def would accept
+    /// `Carrier<i64>`. The *bindings* it wrote are the other kind of clause — they
+    /// constrain what the binding itself binds, not who satisfies the trait, and
+    /// rustc's `type IntoIter: Iterator<Item = Self::Item>` is exactly that
+    /// shape: the row is a promise that every `IntoIter` is an `Iterator`, with a
+    /// note about which `Iterator` its `Item` is. A query asking `Iterator` with
+    /// no binding of its own is answered by that row, so the bindings must not
+    /// disqualify it — skipping them refused `<Vec<T> as
+    /// IntoIterator>::IntoIter: Iterator`, a program rustc compiles.
     pub fn assoc_decl_bound_holds(&self, trait_def: DefId, name: StrId, wanted: DefId, wanted_args: &[Ty]) -> bool {
         let Some((_, bounds)) = self.assoc_decl_bounds.iter().find(|((def, id), _)| *def == trait_def && *id == name) else {
             return false;
         };
         bounds.iter().any(|row| {
-            row.bindings.is_empty()
-                && row.args.as_ref().is_none_or(|args| args.len() == row.written && row.written == wanted_args.len())
+            row.args.as_ref().is_none_or(|args| args.len() == row.written && row.written == wanted_args.len())
                 && row.args.as_ref().is_none_or(|args| args.iter().zip(wanted_args).all(|(wrote, asked)| wrote == asked))
                 && self.implies(row.def, wanted)
         })
@@ -10554,6 +10718,15 @@ pub fn register(
                 // promise a *declaration* makes about such a subject: serde's
                 // `where A: SeqAccess<'de>` owes `A::Error: Error` because
                 // `trait SeqAccess<'de>` puts that bound on its `Error`.
+                // A binding a candidate impl writes on its own parameter is a
+                // promise about the argument, and the trait bounds alone do not read
+                // it: `where I: Iterator<Item = T>` also denies `T` to be anything
+                // but `I`'s item, which is the only place left to disagree when the
+                // subject pinned `T` itself.
+                if let Some(disagreement) = pins_disagree(store, &mut res, *binding, bound.def) {
+                    diags.error(Code::ASSOC_TYPE_MISMATCH, header.span, disagreement);
+                    continue;
+                }
                 let holds = if args.is_empty() {
                     obligation_holds(store, &res, *binding, bound.def, &header.params())
                 } else {
@@ -17599,6 +17772,9 @@ fn obligation_holds_args(store: &Store, res: &Resolution, subject: Ty, bound: De
             if !res.match_template(row.self_ty, subject, &mut binds) && !res.match_template(subject, row.self_ty, &mut binds) {
                 return false;
             }
+            if !res.solve_assoc_slots(&row.params(), own, &mut binds) {
+                return false;
+            }
             let filled: Vec<Ty> = binds.iter().map(|slot| slot.unwrap_or(Ty::Unit)).collect();
             if !res.bounds_hold(store, &row.params(), &filled) {
                 return false;
@@ -17703,11 +17879,12 @@ fn implies_unargued(res: &Resolution, declared: DefId, wanted: DefId) -> bool {
 /// types: serde's delegation impls bind `type Error = A::Error` under
 /// `where A: SeqAccess<'de>`, which owes `A::Error: Error`, and no impl of `Error`
 /// keeps that promise — `trait SeqAccess<'de> { type Error: Error; }` is the
-/// sentence that does. The subject has to be a projection over a parameter that
-/// names the declaring trait, directly or through a supertrait, and the
-/// declaration has to put the asked bound, or one implying it, on that same name:
-/// `type Raw;` with no bound answers nothing, and a bound on a different name is
-/// about a different projection.
+/// sentence that does. The subject has to be a projection whose carrier
+/// implements the declaring trait — a bare parameter, which resolves through its
+/// own bounds, or a concrete type, which resolves through this crate's rows — and
+/// the declaration has to put the asked bound, or one implying it, on that same
+/// name: `type Raw;` with no bound answers nothing, and a bound on a different
+/// name is about a different projection.
 fn assoc_bound_declared(res: &Resolution, subject: Ty, wanted: DefId, wanted_args: &[Ty]) -> bool {
     let (self_ty, trait_def, name) = match subject {
         Ty::Assoc(id) => match res.projection_row(id) {
@@ -17727,11 +17904,74 @@ fn assoc_bound_declared(res: &Resolution, subject: Ty, wanted: DefId, wanted_arg
     // the promise `Self::Error: Error` follows from `Self: SeqAccess` and the
     // declaration, and the trait's `Self` is the one carrier that never writes its
     // trait down as a bound.
+    //
+    // Any other carrier carries the same promise, for the same reason: a
+    // declaration's bound on its associated type is kept by *every* type that
+    // implements the trait, so `<S as Tr>::Name` has it for any `S: Tr`. The
+    // narrowing to a bare parameter above was the safe half of that rule and it
+    // left out the shape a real crate fell over: `IntoIterator`'s impls are the
+    // `for` lowering's rather than rows, so `<Vec<T> as IntoIterator>::IntoIter`
+    // has no impl row to be found in and the declaration is the only thing that
+    // says its binding is an `Iterator`.
     match self_ty {
         Ty::Param(_) | Ty::ParamRef { .. } => {}
+        other if res.implements(other, trait_def) => {}
         _ => return false,
     }
     res.assoc_decl_bound_holds(trait_def, name, wanted, wanted_args)
+}
+
+/// Whether every binding a candidate impl row writes on one of its parameters holds
+/// for the argument the subject gave it.
+///
+/// `where I: Iterator<Item = T>` promises `T` is `I`'s item. The row applies on its
+/// trait bounds alone unless that sentence is read, and the disagreement a caller
+/// can make is the one the subject itself writes: `S<<Vec<u8> as
+/// IntoIterator>::IntoIter, i64>` pins `T` to `i64` while the argument binds `u8` to
+/// `Item`. rustc's E0271 refuses it; a row selected on `I: Iterator` alone accepts
+/// it. Only a pin whose written value is one of the row's parameters is read here —
+/// a concrete pin is a different question, answered where the bound is judged.
+fn pins_disagree(store: &mut Store, res: &mut Resolution, subject: Ty, bound: DefId) -> Option<String> {
+    let rows: Vec<(Ty, Vec<GenericParam>, Vec<(usize, AssocBound)>)> = res
+        .impls
+        .iter()
+        .filter(|row| row.trait_def == Some(bound))
+        .map(|row| {
+            let params = row.params().to_vec();
+            let pins = params
+                .iter()
+                .enumerate()
+                .flat_map(|(index, param)| param.assoc.iter().cloned().map(move |pin| (index, pin)))
+                .collect();
+            (row.self_ty, params, pins)
+        })
+        .collect();
+    for (self_ty, params, pins) in rows {
+        let mut binds: Vec<Option<Ty>> = vec![None; params.len()];
+        if !res.match_template(self_ty, subject, &mut binds) {
+            continue;
+        }
+        for (index, pin) in pins {
+            let Ty::Param(slot) = pin.ty else { continue };
+            let Some(held) = binds.get(slot as usize).copied().flatten() else { continue };
+            let Some(arg) = binds.get(index).copied().flatten() else { continue };
+            let Some(answer) = res.assoc_binding_for(store, arg, pin.trait_def, &[], &pin.name) else { continue };
+            if answer != held {
+                // rustc's own sentence for this: the argument resolves the binding
+                // to one type and the row asks another, which is E0271 and not a
+                // missing impl.
+                return Some(format!(
+                    "type mismatch resolving `<{} as {}>::{} == {}`: this instantiation binds `{}`",
+                    res.ty_name(arg),
+                    res.trait_name_of(pin.trait_def),
+                    pin.name,
+                    res.ty_name(held),
+                    res.ty_name(answer)
+                ));
+            }
+        }
+    }
+    None
 }
 
 fn obligation_holds(store: &Store, res: &Resolution, subject: Ty, bound: DefId, own: &[GenericParam]) -> bool {
