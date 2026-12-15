@@ -219,7 +219,9 @@ fn a_file_that_is_not_a_proc_macro_crate_is_refused() {
 fn a_missing_dylib_is_a_load_refusal_naming_the_path() {
     // SAFETY: no dylib is loaded: the path does not exist, which is the point.
     let error = unsafe { ProcMacroCrate::load(std::path::Path::new("/nonexistent/libnope.so")) }.expect_err("no file");
-    assert_eq!(error.code, ErrorCode::Io);
+    // The dylib could not come off the disk: the machine, not the crate, which the
+    // driver reports as `BUSTY006` and exits 2 for.
+    assert_eq!(error.code, ErrorCode::HostFailure);
     assert!(error.message.contains("/nonexistent/libnope.so"), "{}", error.message);
 }
 

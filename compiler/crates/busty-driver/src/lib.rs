@@ -59,7 +59,9 @@ pub fn trim_heap() {}
 /// The exit status rustc's callers expect: 0 for a build that finished, 1 for a
 /// compilation error (including a refusal to compile something), 101 for an
 /// internal error. [`Status::Unusable`] is the fourth: the invocation could not
-/// be served at all — bad input rather than a verdict about any program.
+/// be served at all, so there is no verdict about any program — bad input, or a
+/// host that could not do what the build asked of it (see
+/// [`busty_diag::Code::HOST_FAILURE`]). `docs/exit-codes.md` is the mapping.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Status {
     Success,
@@ -229,7 +231,7 @@ pub fn run<I: IntoIterator<Item = std::ffi::OsString>>(args: I) -> Status {
 
 /// Whether the invocation asked for machine-readable diagnostics, read from the
 /// raw argv so it survives a parse that failed.
-fn wants_json(argv: &[std::ffi::OsString]) -> bool {
+pub fn wants_json(argv: &[std::ffi::OsString]) -> bool {
     for (i, arg) in argv.iter().enumerate() {
         let text = arg.to_string_lossy();
         if text == "--error-format" {
@@ -279,5 +281,7 @@ busty compiler — a drop-in RUSTC
   --print file-names|cfg|sysroot|split-debuginfo|crate-name|busty-memory|busty-backend
   -vV  --version  --help
 
-Exit status: 0 finished, 1 compilation error, 101 internal error.
+Exit status: 0 finished, 1 compilation error, 101 internal error,
+             2 the invocation could not be served (bad input, or a host failure:
+               nothing about the program was decided). docs/exit-codes.md.
 ";

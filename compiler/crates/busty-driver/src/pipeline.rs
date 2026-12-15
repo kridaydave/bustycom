@@ -4502,7 +4502,7 @@ pub trait Linker {
     /// in-process writer both linkers share. A linker that records rather
     /// than writes overrides this to count the pack's members instead.
     fn archive_packed(&mut self, pack: busty_codegen::native::ar::PackWriter, out: &Path) -> Result<(), String> {
-        pack.finish_into(out).map_err(|e| format!("could not write {}: {e}", out.display()))
+        pack.finish_into(out).map_err(|e| format!("{HOST}could not write {}: {e}", out.display()))
     }
     /// Merge objects into one relocatable object: what `--emit=obj -o <path>`
     /// asks for, since one path holds one object and the objects that go in it
@@ -4511,7 +4511,30 @@ pub trait Linker {
     /// their identity rather than their spelling.
     fn merge_relocatable(&mut self, objects: &[Object], out: &Path, inv: &Invocation) -> Result<(), String> {
         let _ = (objects, out, inv);
-        Err("this linker cannot merge objects into one relocatable object".to_owned())
+        Err(format!("{}this linker cannot merge objects into one relocatable object", busty_codegen::CODEGEN_REFUSAL))
+    }
+}
+
+/// The prefix a [`Linker`] answers with when the machine, not the program and not
+/// this compiler, is what failed: `cc` or `ar` could not be started, or an output
+/// path could not be written or replaced. Spelled once, in `busty_codegen`, because
+/// the codegen step hands its failures back through the same `String`.
+const HOST: &str = busty_codegen::HOST_FAILURE_PREFIX;
+
+/// Report a link that did not produce its artifact, under the code its cause
+/// deserves. Three causes reach this one message and they are three different
+/// actors, so the prefix decides: the machine (`BUSTY006`, exit 2), a shape the
+/// linker declined (`BUSTY002`), or the linker rejecting the objects this compiler
+/// built (`BUSTY001`) — our objects are the only thing in that link, and `cc`'s own
+/// words are carried, so "undefined reference to `busty_map_insert`" and "cannot
+/// find -lc" are both readable in the same sentence.
+fn report_link_failure(s: &mut Session, message: String) {
+    if let Some(what) = message.strip_prefix(HOST) {
+        s.diags.host_failure(Span::DUMMY, format!("linking failed: {what}"));
+    } else if let Some(what) = message.strip_prefix(busty_codegen::CODEGEN_REFUSAL) {
+        s.diags.error(Code::UNSUPPORTED, Span::DUMMY, format!("linking failed: {what}"));
+    } else {
+        s.diags.error(Code::NOT_BUILT, Span::DUMMY, format!("linking failed: {message}"));
     }
 }
 
@@ -4527,7 +4550,7 @@ impl Linker for CcLinker {
         match std::fs::remove_file(out) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(format!("could not replace {}: {e}", out.display())),
+            Err(e) => return Err(format!("{}could not replace {}: {e}", HOST, out.display())),
         }
         let mut cmd = std::process::Command::new(&ar);
         cmd.arg("crs").arg(out);
@@ -4537,7 +4560,7 @@ impl Linker for CcLinker {
         match cmd.output() {
             Ok(output) if output.status.success() => Ok(()),
             Ok(output) => Err(format!("{} failed: {}", ar, String::from_utf8_lossy(&output.stderr))),
-            Err(e) => Err(format!("could not run {ar}: {e}")),
+            Err(e) => Err(format!("{HOST}could not run {ar}: {e}")),
         }
     }
 
@@ -4607,7 +4630,7 @@ impl CcLinker {
                     false => Err(stderr),
                 }
             }
-            Err(e) => Err(format!("could not run `{cc}`: {e}")),
+            Err(e) => Err(format!("{HOST}could not run `{cc}`: {e}")),
         }
     }
 
@@ -4638,7 +4661,7 @@ could not do it: {why}. `--emit=obj --out-dir <dir>` writes one object per item 
                 ))
             }
             Err(e) => Err(format!(
-                "`--emit=obj -o {}` needs the crate's objects merged into one file, and `{cc} -r` could \
+                "{HOST}`--emit=obj -o {}` needs the crate's objects merged into one file, and `{cc} -r` could \
 not run: {e}. `--emit=obj --out-dir <dir>` writes one object per item and needs no linker.",
                 out.display()
             )),
@@ -4999,7 +5022,7 @@ impl Linker for NativeLinker {
             bytes: &o.bytes,
             mtime: 0,
         }).collect();
-        busty_codegen::native::ar::archive_files_to(out, &members).map_err(|e| format!("could not write {}: {e}", out.display()))
+        busty_codegen::native::ar::archive_files_to(out, &members).map_err(|e| format!("{HOST}could not write {}: {e}", out.display()))
     }
 }
 
@@ -5316,8 +5339,12 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
     //    read, which is what keeps the phase on one file's budget).
     let (name, src) = match read_input(inv) {
         Ok(pair) => pair,
-        Err(message) => {
-            s.diags.error(Code::UNSUPPORTED, Span::DUMMY, message);
+        Err(InputFailure::Program(code, message)) => {
+            s.diags.error(code, Span::DUMMY, message);
+            return finish(s, inv, None);
+        }
+        Err(InputFailure::Host(message)) => {
+            s.diags.host_failure(Span::DUMMY, message);
             return finish(s, inv, None);
         }
     };
@@ -5870,7 +5897,7 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
     // the directory for, while `--emit=metadata` worked, which is how a test that
     // only checked the metadata ordering let it through.
     if let Err(e) = std::fs::create_dir_all(&inv.out_dir) {
-        s.diags.error(Code::UNSUPPORTED, Span::DUMMY, format!("could not create {}: {e}", inv.out_dir.display()));
+        s.diags.host_failure(Span::DUMMY, format!("could not create {}: {e}", inv.out_dir.display()));
         return finish(s, inv, input_path.as_deref());
     }
     // A body made of concrete types is checked once, as it always was. A generic
@@ -6460,7 +6487,7 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
             (false, _) => crate::cli::output_path(inv, &name),
         };
         if let Err(e) = std::fs::write(&path, bytes) {
-            s.diags.error(Code::UNSUPPORTED, Span::DUMMY, format!("could not write {}: {e}", path.display()));
+            s.diags.host_failure(Span::DUMMY, format!("could not write {}: {e}", path.display()));
             return finish(s, inv, input_path.as_deref());
         }
     }
@@ -6485,7 +6512,7 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
             None => Path::new(&inv.out_dir).join(format!("{stem}.d")),
         };
         if let Err(e) = std::fs::write(&path, dep) {
-            s.diags.error(Code::UNSUPPORTED, Span::DUMMY, format!("could not write {}: {e}", path.display()));
+            s.diags.host_failure(Span::DUMMY, format!("could not write {}: {e}", path.display()));
             return finish(s, inv, input_path.as_deref());
         }
     }
@@ -6506,7 +6533,7 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
             let stem = format!("{}{}", inv.crate_name, inv.codegen.extra_filename);
             let out = inv.output.clone().unwrap_or_else(|| Path::new(&inv.out_dir).join(format!("lib{stem}.rlib")));
             if let Err(message) = s.linker.archive(&object_views(&s.written), &out) {
-                s.diags.error(Code::UNSUPPORTED, Span::DUMMY, format!("linking failed: {message}"));
+                report_link_failure(s, message);
                 return finish(s, inv, input_path.as_deref());
             }
             s.stamps.stamp(Phase::Link, &s.store, &s.preludes());
@@ -6541,7 +6568,7 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
                             keeping.push(runtime.scratch);
                         }
                         Err(message) => {
-                            s.diags.error(Code::UNSUPPORTED, Span::DUMMY, message);
+                            s.diags.host_failure(Span::DUMMY, message);
                             return finish(s, inv, input_path.as_deref());
                         }
                     }
@@ -6559,7 +6586,7 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
             },
         };
         if let Err(message) = result {
-            s.diags.error(Code::UNSUPPORTED, Span::DUMMY, format!("linking failed: {message}"));
+            report_link_failure(s, message);
             return finish(s, inv, input_path.as_deref());
         }
         s.stamps.stamp(Phase::Link, &s.store, &s.preludes());
@@ -6678,8 +6705,7 @@ fn read_externs(inv: &Invocation, diags: &mut Diags) -> Option<busty_resolve::Ex
         let bytes = match std::fs::read(&path) {
             Ok(bytes) => bytes,
             Err(e) => {
-                diags.error(
-                    Code::UNSUPPORTED,
+                diags.host_failure(
                     Span::DUMMY,
                     format!(
                         "`--extern {}({})` has no metadata image beside it: {} could not be read ({e})",
@@ -6708,8 +6734,7 @@ fn read_externs(inv: &Invocation, diags: &mut Diags) -> Option<busty_resolve::Ex
                 ok = false;
             }
             Err(busty_meta::MetaError::Version { found }) => {
-                diags.error(
-                    Code::UNSUPPORTED,
+                diags.host_failure(
                     Span::DUMMY,
                     format!(
                         "the metadata of `{}` is an image from another build of this compiler (`{found}`, this build writes `{}`): rebuild the dependency",
@@ -6720,8 +6745,7 @@ fn read_externs(inv: &Invocation, diags: &mut Diags) -> Option<busty_resolve::Ex
                 ok = false;
             }
             Err(error) => {
-                diags.error(
-                    Code::UNSUPPORTED,
+                diags.host_failure(
                     Span::DUMMY,
                     format!(
                         "the metadata of `{}` cannot be read this build: {} ({:?})",
@@ -9439,6 +9463,32 @@ fn load_modules(s: &mut Session, inv: &Invocation, items: &mut [ItemTree], dir: 
 /// `None` means the module is refused: the codes are rustc's — `E0583` for a
 /// module with no file, `E0761` for one with two — because a build system
 /// classifies on them.
+/// A module file that could not be read, under the code its cause deserves.
+///
+/// `E0583` is rustc's "file not found for module", and it is right for a path that
+/// is not there — but a `Permission denied` or a device error under a path that
+/// exists is not a fact about the crate, and a file that is not UTF-8 is rustc's
+/// uncoded "stream did not contain valid UTF-8". Reading a module is the one place
+/// all three meet, so they are decided in one function rather than at each of the
+/// three call sites.
+fn report_module_read_failure(s: &mut Session, span: Span, path: &Path, error: &std::io::Error) {
+    match busty_diag::read_failure(error) {
+        busty_diag::ReadFailure::Missing => s.diags.error(
+            Code::FILE_NOT_FOUND_FOR_MODULE,
+            span,
+            format!("could not read {}: {error}", path.display()),
+        ),
+        busty_diag::ReadFailure::NotText => s.diags.error(
+            Code::UNCODED,
+            span,
+            format!("could not read {}: {error}", path.display()),
+        ),
+        busty_diag::ReadFailure::Host => {
+            s.diags.host_failure(span, format!("could not read {}: {error}", path.display()))
+        }
+    }
+}
+
 fn load_module(
     s: &mut Session,
     _inv: &Invocation,
@@ -9486,14 +9536,14 @@ fn load_module(
         (true, false) => match std::fs::read_to_string(&flat) {
             Ok(text) => (flat, text),
             Err(error) => {
-                s.diags.error(Code::FILE_NOT_FOUND_FOR_MODULE, span, format!("could not read {}: {error}", flat.display()));
+                report_module_read_failure(s, span, &flat, &error);
                 return None;
             }
         },
         (false, true) => match std::fs::read_to_string(&nested) {
             Ok(text) => (nested, text),
             Err(error) => {
-                s.diags.error(Code::FILE_NOT_FOUND_FOR_MODULE, span, format!("could not read {}: {error}", nested.display()));
+                report_module_read_failure(s, span, &nested, &error);
                 return None;
             }
         },
@@ -9526,7 +9576,7 @@ fn load_module_at(s: &mut Session, tree: &mut busty_syntax::ModTree, span: Span,
     let text = match std::fs::read_to_string(&path) {
         Ok(text) => text,
         Err(error) => {
-            s.diags.error(Code::FILE_NOT_FOUND_FOR_MODULE, span, format!("could not read {}: {error}", path.display()));
+            report_module_read_failure(s, span, &path, &error);
             return None;
         }
     };
@@ -9986,7 +10036,7 @@ fn record_object(s: &mut Session, inv: &Invocation, stem: &str, def: DefId, obje
                 .map_err(|e| format!("could not write object for def {def}: {e}"))
         })();
         if let Err(message) = result {
-            s.diags.error(Code::UNSUPPORTED, Span::DUMMY, message);
+            s.diags.host_failure(Span::DUMMY, message);
         }
         return;
     }
@@ -10001,7 +10051,7 @@ fn record_object(s: &mut Session, inv: &Invocation, stem: &str, def: DefId, obje
         Some(_) => match single_object_dir(s, inv) {
             Ok(dir) => Some(dir),
             Err(message) => {
-                s.diags.error(Code::UNSUPPORTED, Span::DUMMY, message);
+                s.diags.host_failure(Span::DUMMY, message);
                 return;
             }
         },
@@ -10112,7 +10162,7 @@ fn write_object(
         }
     };
     if let Err(e) = std::fs::write(&path, &object.bytes) {
-        diags.error(Code::UNSUPPORTED, Span::DUMMY, format!("could not write {}: {e}", path.display()));
+        diags.host_failure(Span::DUMMY, format!("could not write {}: {e}", path.display()));
     }
     path
 }
@@ -10126,18 +10176,39 @@ fn wrote_object(s: &mut Session, path: &Path) {
     s.written.push(path.to_path_buf());
 }
 
-fn read_input(inv: &Invocation) -> Result<(String, String), String> {
+fn read_input(inv: &Invocation) -> Result<(String, String), InputFailure> {
+    // The crate root is an invocation fact rather than a language rule: a file the
+    // caller named and this process could not read is not a verdict about a
+    // program, so it is reported under a code that says which actor failed —
+    // `BUSTY003` when the file is there but is not text (rustc's uncoded "stream
+    // did not contain valid UTF-8"), `BUSTY006` when the machine said no.
+    let failed = |path: &std::path::Path, e: std::io::Error| match busty_diag::read_failure(&e) {
+        busty_diag::ReadFailure::Host => InputFailure::Host(format!("could not read {}: {e}", path.display())),
+        busty_diag::ReadFailure::Missing | busty_diag::ReadFailure::NotText => {
+            InputFailure::Program(Code::UNCODED, format!("could not read {}: {e}", path.display()))
+        }
+    };
     match &inv.input {
         Some(path) if path.as_os_str() == "-" => {
             let mut buf = String::new();
-            io::Read::read_to_string(&mut io::stdin(), &mut buf).map_err(|e| format!("could not read stdin: {e}"))?;
+            io::Read::read_to_string(&mut io::stdin(), &mut buf)
+                .map_err(|e| InputFailure::Program(Code::UNCODED, format!("could not read stdin: {e}")))?;
             Ok(("<stdin>".to_owned(), buf))
         }
         Some(path) => std::fs::read_to_string(path)
             .map(|text| (path.display().to_string(), text))
-            .map_err(|e| format!("could not read {}: {e}", path.display())),
-        None => Err("no input file".to_owned()),
+            .map_err(|e| failed(path, e)),
+        None => Err(InputFailure::Program(Code::UNSUPPORTED, "no input file".to_owned())),
     }
+}
+
+/// Why the crate root could not be read. The two arms are the two actors: the
+/// program or the invocation (a missing file, one that is not text) and the
+/// machine. The caller reports each under its own code, so the exit status
+/// follows — a host failure leaves the run with no verdict, which is status 2.
+enum InputFailure {
+    Program(Code, String),
+    Host(String),
 }
 
 /// A phase kept errors, so every phase after it did not run. Say so.
@@ -10242,7 +10313,18 @@ reading is reported for `{}`",
             ));
         }
     }
-    if s.diags.has_errors() { Status::Failure } else { Status::Success }
+    // A host failure is not a verdict about the program: the build did not get far
+    // enough to have one, so it answers 2 rather than rustc's 1 for a compilation
+    // error. Plural on purpose — a run that wrote one artifact and lost the next to
+    // a full disk is still the machine's failure, and the diagnostics above are the
+    // ones it reported.
+    if s.diags.has_host_failure() {
+        Status::Unusable
+    } else if s.diags.has_errors() {
+        Status::Failure
+    } else {
+        Status::Success
+    }
 }
 
 /// Set by [`compile`] so [`Session::emit`] knows which format to write.
@@ -10931,7 +11013,11 @@ mod tests {
     }
 
     /// An item-level macro this build has no definition for is refused naming the
-    /// macro, not "a macro".
+    /// macro, not "a macro" — and under the code that says what it is. A macro no
+    /// definition in scope provides is a program rustc refuses too ("cannot find
+    /// macro `foo` in this scope", with no code), so the refusal is `UNCODED` and
+    /// not `BUSTY002`: a build system reading "not implemented" would wait for a
+    /// surface this build does not owe, rather than fix the call.
     #[test]
     fn an_item_level_macro_is_refused_by_its_name() {
         let path = write_crate("foo!();\nfn main() { println!(\"x\"); }");
@@ -10939,7 +11025,7 @@ mod tests {
         let mut s = session_with(&inv);
         assert_eq!(compile(&inv, &mut s), Status::Failure);
         let first = first_error(&s);
-        assert_eq!(first.code, Some(Code::UNSUPPORTED));
+        assert_eq!(first.code, Some(Code::UNCODED));
         assert!(first.message.contains("`foo!`"), "{}", first.message);
     }
 
@@ -11864,18 +11950,20 @@ mod tests {
         assert_eq!(compile(&inv, &mut s), Status::Success, "{:?}", s.diags.items());
 
         // A predicate with no answer here is refused at the invocation that wrote
-        // it, not folded.
-        for (source, named) in [
-            ("pub fn f() -> bool { cfg!(foo = 1) }\n", "cannot evaluate"),
-            ("pub fn f() -> bool { cfg!(not(a, b)) }\n", "cannot evaluate"),
-            ("pub fn f() -> bool { cfg!(version = \"1.60\") }\n", "version"),
+        // it, not folded — and the code says which actor: the first two are
+        // malformed, which rustc refuses as `E0539`, and the third is well formed
+        // and unanswerable, which is a surface this build lacks.
+        for (source, named, code) in [
+            ("pub fn f() -> bool { cfg!(foo = 1) }\n", "cannot evaluate", Code::MALFORMED_CFG),
+            ("pub fn f() -> bool { cfg!(not(a, b)) }\n", "cannot evaluate", Code::MALFORMED_CFG),
+            ("pub fn f() -> bool { cfg!(version = \"1.60\") }\n", "version", Code::UNSUPPORTED),
         ] {
             let path = write_crate(source);
             let inv = inv_for(&path, "--crate-type lib --emit=metadata");
             let mut s = session_with(&inv);
             assert_eq!(compile(&inv, &mut s), Status::Failure, "{source}");
             let first = first_error(&s);
-            assert_eq!(first.code, Some(Code::UNSUPPORTED), "{source}: {}", first.message);
+            assert_eq!(first.code, Some(code), "{source}: {}", first.message);
             assert!(first.message.contains(named), "{source}: {}", first.message);
         }
     }

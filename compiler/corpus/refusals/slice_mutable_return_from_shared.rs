@@ -9,7 +9,11 @@ struct Store {
 
 impl Store {
     fn as_bytes_mut(&self) -> &mut [u8] {
-        &mut self.bytes
+        // A diverging body, because the claim this row makes is about the
+        // signature: rustc accepts `&self -> &mut [u8]` when the body never hands
+        // the borrow back, and a body that writes through `&self` is rustc's own
+        // E0596 rather than a surface this build is owed.
+        loop {}
     }
 }
 

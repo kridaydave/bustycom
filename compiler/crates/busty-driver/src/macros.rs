@@ -289,17 +289,20 @@ pub fn host_binary() -> Result<PathBuf, String> {
 }
 
 /// Turn a host refusal into a coded diagnostic. `BUSTY004` is the macro itself
-/// failing; `BUSTY002` is this build not implementing what the macro asked for.
+/// failing; `BUSTY002` is this build not implementing what the macro asked for;
+/// `BUSTY006` is the machine — a host that would not start, or a dylib that would
+/// not come off the disk — which is the one of the three that says nothing about
+/// the crate and is answered by fixing the host rather than the source.
 pub fn report(diags: &mut Diags, error: &MacroError, span: Span) {
-    let code = match error.code {
+    match error.code {
         // The macro itself failed, or the host running it was lost because the
         // macro flooded the pipe its answers share.
         ErrorCode::Panicked | ErrorCode::MacroDiagnostic | ErrorCode::HostExited | ErrorCode::Flooded => {
-            Code::MACRO_FAILED
+            diags.error(Code::MACRO_FAILED, span, error.sentence())
         }
-        _ => Code::UNSUPPORTED,
-    };
-    diags.error(code, span, error.sentence());
+        ErrorCode::HostFailure => diags.host_failure(span, error.sentence()),
+        _ => diags.error(Code::UNSUPPORTED, span, error.sentence()),
+    }
 }
 
 #[cfg(test)]

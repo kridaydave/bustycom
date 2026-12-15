@@ -665,9 +665,19 @@ impl Backend for RefuseBackend {
 /// The prefix a lowering error carries when the program is one this backend
 /// declines to lay out — a frame no stack can hold, say — rather than one it broke
 /// on. A prefixed error is reported as the build's refusal code (`BUSTY002`), which
-/// a build system reads as "declined"; every other lowering error stays an internal
-/// invariant (`BUSTY001`), which it reads as a bug in this compiler.
+/// a build system reads as "declined"; an unprefixed one is an internal invariant
+/// (`BUSTY001`), which it reads as a bug in this compiler; one carrying
+/// [`HOST_FAILURE_PREFIX`] is the machine (`BUSTY006`), which it reads as neither.
 pub const CODEGEN_REFUSAL: &str = "refused: ";
+
+/// The prefix an error carries when the **machine** failed and the program was
+/// never judged: a linker, assembler or runtime that could not be started, an
+/// output path that could not be written. The driver reports it as
+/// `Code::HOST_FAILURE` and the run exits 2, because there is no verdict to give —
+/// distinct from [`CODEGEN_REFUSAL`], which is a program this build declines, and
+/// from an unprefixed error, which is a defect here. One spelling for all three
+/// because the link step and the codegen step hand back the same `String`.
+pub const HOST_FAILURE_PREFIX: &str = "host: ";
 
 pub fn codegen_item(
     backend: &mut dyn Backend,
@@ -679,9 +689,10 @@ pub fn codegen_item(
     match backend.codegen_item(item) {
         Ok(object) => Some(object),
         Err(reason) => {
-            match reason.strip_prefix(CODEGEN_REFUSAL) {
-                Some(what) => diags.error(Code::UNSUPPORTED, span, what.to_owned()),
-                None => diags.error(
+            match (reason.strip_prefix(HOST_FAILURE_PREFIX), reason.strip_prefix(CODEGEN_REFUSAL)) {
+                (Some(what), _) => diags.host_failure(span, what.to_owned()),
+                (None, Some(what)) => diags.error(Code::UNSUPPORTED, span, what.to_owned()),
+                (None, None) => diags.error(
                     Code::NOT_BUILT,
                     span,
                     format!("code generation for def {def} is not possible in this build (backend: {}): {reason}",
@@ -11775,7 +11786,7 @@ pub mod inprocess {
                     target_machine::LLVMCodeModel::LLVMCodeModelDefault,
                 );
                 if machine.is_null() {
-                    return Err(format!("could not create an LLVM target machine for `{triple}`"));
+                    return Err(format!("{HOST_FAILURE_PREFIX}could not create an LLVM target machine for `{triple}`"));
                 }
                 Ok(Assembler { machine, triple: triple_c })
             }
@@ -11860,7 +11871,7 @@ fn assemble(assembler: &Assembler, module: &str, opt_level: u8, triple: &str) ->
     let dir = std::env::temp_dir();
     let input = dir.join(format!("bustc-{}-{seq}.ll", std::process::id()));
     let output = dir.join(format!("bustc-{}-{seq}.o", std::process::id()));
-    std::fs::write(&input, module).map_err(|e| format!("could not write {}: {e}", input.display()))?;
+    std::fs::write(&input, module).map_err(|e| format!("{HOST_FAILURE_PREFIX}could not write {}: {e}", input.display()))?;
 
     let mut command = Command::new(&assembler.program);
     match assembler.flavour {
@@ -11893,7 +11904,7 @@ fn assemble(assembler: &Assembler, module: &str, opt_level: u8, triple: &str) ->
 
     match result {
         Ok(output_status) if output_status.status.success() => {
-            bytes.ok_or_else(|| format!("{} wrote no object", assembler.program()))
+            bytes.ok_or_else(|| format!("{HOST_FAILURE_PREFIX}{} wrote no object", assembler.program()))
         }
         Ok(output_status) => Err(format!(
             "{} rejected the module for `{module_name}`: {}",
@@ -11901,7 +11912,7 @@ fn assemble(assembler: &Assembler, module: &str, opt_level: u8, triple: &str) ->
             first_lines(&String::from_utf8_lossy(&output_status.stderr), 6),
             module_name = module_source(module)
         )),
-        Err(e) => Err(format!("could not run {}: {e}", assembler.program())),
+        Err(e) => Err(format!("{HOST_FAILURE_PREFIX}could not run {}: {e}", assembler.program())),
     }
 }
 

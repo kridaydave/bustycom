@@ -67,20 +67,26 @@ fn helper_program() -> Result<PathBuf, String> {
         return if path.is_file() {
             Ok(path)
         } else {
-            Err(format!("BUSTY_ASM names {}, which is not a file", path.display()))
+            Err(format!("{HOST}BUSTY_ASM names {}, which is not a file", path.display()))
         };
     }
-    let exe = std::env::current_exe().map_err(|e| format!("could not find the running executable: {e}"))?;
+    let exe = std::env::current_exe()
+        .map_err(|e| format!("{HOST}could not find the running executable: {e}"))?;
     let sibling = exe.with_file_name("busty-asm");
     if sibling.is_file() {
         return Ok(sibling);
     }
     Err(format!(
-        "no assembler helper found: `BUSTY_ASM` is unset and {} is not next to `{}`",
+        "{}no assembler helper found: `BUSTY_ASM` is unset and {} is not next to `{}`",
+        HOST,
         sibling.display(),
         exe.display()
     ))
 }
+
+/// The prefix this crate's errors carry when the machine failed: a helper that
+/// could not be found or started, or a pipe that broke under it.
+const HOST: &str = crate::HOST_FAILURE_PREFIX;
 
 /// One long-lived `busty-asm` child, reused for every module of a build.
 pub struct HelperAssembler {
@@ -139,8 +145,8 @@ impl HelperAssembler {
     fn death(&mut self) -> Option<String> {
         match self.child.try_wait() {
             Ok(None) => None,
-            Ok(Some(status)) => Some(format!("the assembler helper exited ({status}) between modules")),
-            Err(e) => Some(format!("could not check the assembler helper: {e}")),
+            Ok(Some(status)) => Some(format!("{HOST}the assembler helper exited ({status}) between modules")),
+            Err(e) => Some(format!("{HOST}could not check the assembler helper: {e}")),
         }
     }
 
@@ -164,7 +170,7 @@ impl HelperAssembler {
         }
 
         write_frame(&mut self.stdin, 0, module.as_bytes())
-            .map_err(|e| format!("could not send a module to the assembler helper: {e}"))?;
+            .map_err(|e| format!("{HOST}could not send a module to the assembler helper: {e}"))?;
 
         let reply = read_frame_with_deadline(&mut self.stdout, self.timeout);
         let (status, payload) = match reply {
@@ -174,7 +180,7 @@ impl HelperAssembler {
                 // child so a later module cannot read a stale frame off a half-written
                 // pipe.
                 let _ = self.child.kill();
-                return Err(format!("the assembler helper failed while lowering a module: {e}"));
+                return Err(format!("{HOST}the assembler helper failed while lowering a module: {e}"));
             }
         };
 
@@ -203,7 +209,7 @@ fn spawn(program: &PathBuf, triple: &str, opt_level: u8) -> Result<(Child, Child
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
         .spawn()
-        .map_err(|e| format!("could not start the assembler helper {}: {e}", program.display()))?;
+        .map_err(|e| format!("{HOST}could not start the assembler helper {}: {e}", program.display()))?;
     let stdin = child.stdin.take().ok_or_else(|| "the assembler helper has no stdin".to_owned())?;
     let stdout = child.stdout.take().ok_or_else(|| "the assembler helper has no stdout".to_owned())?;
     Ok((child, stdin, stdout))

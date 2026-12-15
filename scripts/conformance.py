@@ -149,6 +149,11 @@ NO_RUSTC_CODE = "none"
 VERDICTS = ("passed", "refused", "failed")
 # A diagnostic a build system can classify: rustc's `E0xxx`, or one of ours.
 CODED = re.compile(r"^(?:BUSTY\d{3}|E\d{4})$")
+# The code that means the *machine* failed rather than the program: an output that
+# could not be written, a file that could not be read, a linker that would not
+# start. `bustc` exits 2 with it, because it has no verdict about the crate. Kept
+# beside `SURFACE_CODE` because the two are the pair a verdict has to tell apart.
+HOST_FAILURE_CODE = "BUSTY006"
 # The one refusal code that means "this surface is not implemented yet". A `pass`
 # case busty stops on is a refusal — a case not asked — only under this code; every
 # other code is a failure of a program that must compile, and counting an internal
@@ -972,6 +977,14 @@ def build(crate_dir, name, rustc=None, timeout=None):
 
     if executable:
         return {"status": "built", "code": None, "executable": executable, "detail": ""}
+    if codes and codes[0] == HOST_FAILURE_CODE:
+        # The machine failed, not the crate: `bustc` could not write an output, read
+        # a file, or run a linker. It exits 2 for exactly this reason, so no verdict
+        # about the program exists and the run measured the host.
+        return {"status": "host-failure", "code": codes[0], "executable": None,
+                "detail": "the build stopped on the host, not on the program: %s"
+                          % (first_line or "the compiler reported no sentence"),
+                "message": first_line or ""}
     if codes:
         return {"status": "refused", "code": codes[0], "executable": None, "detail": "",
                 "message": first_line or ""}
@@ -2438,6 +2451,18 @@ def host_failures(artifact):
                             "case — this is not a `--write`, and the committed scoreboard must not be replaced"
                             % (row["case"], reference, (row.get("rustc") or {}).get("detail")
                                or row.get("detail") or "no detail"))
+    # And the direct statement of it: a row where `bustc` itself said the host failed
+    # (`BUSTY006`, exit 2) is not a refusal and not a failure of the program. One is
+    # enough to say the run measured the host, because nothing it recorded about that
+    # case is a measurement.
+    for row in rows:
+        if (row.get("busty") or {}).get("status") == "host-failure":
+            problems.append("%s: the compiler under test could not do this on this host (%s) — it reported "
+                            "`%s` and exited 2, so there is no verdict about the program here, and `--write` "
+                            "must not record it"
+                            % (row["case"], (row.get("busty") or {}).get("detail") or "no detail",
+                               HOST_FAILURE_CODE))
+            break
     # The other side of the same doctrine: a host that cannot generate code with `bustc`
     # (no `llc`, no `clang`, an unwritable temp dir) makes every program this corpus
     # expects to run fail, and the rows blame the compiler. If not one program that must
@@ -2449,7 +2474,7 @@ def host_failures(artifact):
     # that must run did run, this is not a corpus.
     broken = [row for row in rows if row.get("kind") == "pass" and row.get("verdict") != "passed"
               and (row.get("rustc") or {}).get("status") == "ran"
-              and (row.get("busty") or {}).get("status") in ("refused", "nocode")]
+              and (row.get("busty") or {}).get("status") in ("refused", "nocode", "host-failure")]
     if not ran and broken:
         problems.append("%s: every program this corpus expects to run failed while the reference built and ran it "
                         "(%s) — the compiler under test cannot produce one here, so this run measured the host or "

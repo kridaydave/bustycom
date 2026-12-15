@@ -30,7 +30,7 @@ mixed_widths.rs	E0308	mismatched types
 negated_unsigned_literal.rs	E0600	cannot apply unary operator `-` to type `u8`
 float_out_of_range.rs	BUSTY003	literal out of range for `f64`
 sibling_scope.rs	E0425	cannot find value `b` in this scope
-chained_comparison.rs	BUSTY002	because comparison operators cannot be chained,
+chained_comparison.rs	BUSTY003	because comparison operators cannot be chained,
 constant_overflow_locals.rs	BUSTY003	this arithmetic operation will overflow `i8`
 constant_division_by_zero_local.rs	BUSTY003	this operation will panic at runtime
 deep_expression.rs	BUSTY002	an expression nested more than 256 levels deep
@@ -86,20 +86,20 @@ ambiguous_bare_type.rs	E0283	type annotations needed
 impl_header_bound.rs	E0277	T: Show` is not satisfied
 macro_no_rule.rs	BUSTY004	has no rule matching
 macro_recursion_limit.rs	BUSTY004	reached this build's expansion depth of 128
-macro_before_definition.rs	BUSTY002	used before its `macro_rules!` definition
+macro_before_definition.rs	BUSTY003	used before its `macro_rules!` definition
 macro_hygiene.rs	BUSTY002	no macro hygiene
 macro_repeat_binding.rs	BUSTY002	a repetition whose transcriber binds `x`
 macro_brace_body.rs	BUSTY002	a macro call in a transcriber whose braces name `n`
 array_of_array.rs	BUSTY002	an array of
 for_over_mut_slice.rs	BUSTY002	a `for` loop over a `&mut [T]`
-slice_not_borrowed.rs	BUSTY002	a slice that is not borrowed
+slice_not_borrowed.rs	E0277	a slice that is not borrowed
 indexed_field_assign.rs	BUSTY002	an assignment to a field of an indexed value
 array_second_use.rs	E0382	moved value: `points`
 struct_binding_write.rs	E0594	cannot assign to `p.x`, which is behind a
 mut_borrow_immutable.rs	E0596	cannot borrow `a` as mutable, as it is not declared as mutable
-struct_literal_for_head.rs	BUSTY002	struct literals are not allowed here
-struct_literal_if_head.rs	BUSTY002	struct literals are not allowed here
-struct_literal_while_head.rs	BUSTY002	struct literals are not allowed here
+struct_literal_for_head.rs	BUSTY003	struct literals are not allowed here
+struct_literal_if_head.rs	BUSTY003	struct literals are not allowed here
+struct_literal_while_head.rs	BUSTY003	struct literals are not allowed here
 struct_repeat.rs	E0277	the trait bound `Point: Copy` is not satisfied
 write_through_shared_field.rs	E0594	which is behind a `&` reference
 mut_field_through_shared.rs	E0596	as it is behind a `&` reference
@@ -128,13 +128,13 @@ vec_use_after_move.rs	E0382	borrow of moved value: `v`
 vec_write_in_borrowed_loop.rs	E0502	cannot borrow `v` as mutable because it is also borrowed as immutable
 vec_capture_write.rs	BUSTY002	a vector reached through a closure's environment
 vec_annotation_not_a_vector.rs	E0308	mismatched types
-attribute_no_mangle.rs	BUSTY002	#[no_mangle]
+attribute_no_mangle.rs	BUSTY002	#[unsafe(no_mangle)]
 attribute_repr_packed.rs	BUSTY002	#[repr(packed)]
 try_outside_result.rs	E0277	the `?` operator can only be used in a function that returns `Result`
 try_on_integer.rs	E0277	the `?` operator can only be applied to a value of a type that implements `Try`
 static_mut.rs	BUSTY002	a `static mut`
-cstr_field.rs	BUSTY002	a field of the zero-sized type
-const_cycle.rs	BUSTY002	a constant whose value depends on itself
+cstr_field.rs	E0277	a field of the zero-sized type
+const_cycle.rs	E0391	a constant whose value depends on itself
 const_type_mismatch.rs	E0308	mismatched types
 deref_of_int.rs	E0614	cannot be dereferenced
 use_private_const.rs	E0603	constant `ASCII_START` is private
@@ -145,11 +145,11 @@ hashmap_insert_immutable.rs	E0596	cannot borrow `m` as mutable
 hashmap_wrong_key.rs	E0308	mismatched types
 hashmap_array_move.rs	E0508	cannot move out of type `[HashMap; 2]`, a non-copy array
 hashmap_frozen_walk.rs	E0502	cannot borrow `m` as mutable
-hashmap_struct_key.rs	BUSTY002	keyed by `Point`
+hashmap_struct_key.rs	BUSTY002	keyed by `(u8, u8)`
 hashmap_owned_value.rs	BUSTY002	a value that owns a buffer
 iter_mut_item.rs	BUSTY002	`iter_mut`
 next_not_mut.rs	E0596	cannot borrow `over` as mutable
-cfg_unreadable_predicate.rs	BUSTY002	is a predicate this build cannot evaluate
+cfg_unreadable_predicate.rs	E0539	is a predicate this build cannot evaluate
 mem_take_of_struct.rs	BUSTY002	`core::mem::take` of `Counter`
 dyn_by_value.rs	E0277	the size for values of type `dyn Shape` cannot be known at compilation time
 dyn_missing_impl.rs	E0277	the trait bound `Other: Shape` is not satisfied
@@ -173,7 +173,7 @@ derive_copy_without_clone_impl.rs	E0277	the trait bound `Tag: Clone` is not sati
 copy_generic_bound_failed.rs	E0382	moved value: `w`
 path_unimplemented_method.rs	BUSTY002	a `std::path`/`std::ffi` method this build does not implement
 dyn_self_in_applied.rs	E0277	the size for values of type `Self` cannot be known
-array_len_generic_param.rs	BUSTY002	a generic parameter may not be used in a const operation
+array_len_generic_param.rs	BUSTY003	a generic parameter may not be used in a const operation
 glob_ambiguous_name.rs	E0659	`pick` is ambiguous
 glob_of_a_struct.rs	E0432	names a struct or a trait, not a module
 glob_ambiguous_module.rs	E0659	`deep` is ambiguous
@@ -186,7 +186,7 @@ let_uninit_no_type.rs	E0282	type annotations needed
 let_tuple_pattern.rs	BUSTY002	a binding pattern
 array_len_call.rs	BUSTY002	an array length that is not an integer this build folds
 array_len_associated_in_expr.rs	BUSTY002	is an associated constant, and this build folds one only where the whole length is that path
-if_let_or_chain.rs	BUSTY002	a `||` operator beside a `let` in a condition
+if_let_or_chain.rs	BUSTY003	a `||` operator beside a `let` in a condition
 generic_method_bound.rs	E0277	the trait bound `bool: Integer` is not satisfied
 generic_method_arg_count.rs	E0107	method takes 1 generic argument but 2 generic arguments were supplied
 safe_impl_of_auto_trait.rs	E0200	requires an `unsafe impl` declaration
@@ -200,27 +200,27 @@ where_self_sized.rs	BUSTY002	a `where` clause on `Self` (`where Self: …`)
 type_args_both_lists.rs	BUSTY002	writes type arguments on a type
 generic_trait_two_arguments.rs	BUSTY002	on a type the crate implements at more than one type argument
 generic_trait_object.rs	E0107	missing generics for trait `Push`
-const_argument_at_type_slot.rs	BUSTY002	written where the type parameter `T` of `Buf` expects a type
-const_parameter_at_type_slot.rs	BUSTY002	used where a type is expected
+const_argument_at_type_slot.rs	E0747	written where the type parameter `T` of `Buf` expects a type
+const_parameter_at_type_slot.rs	E0573	used where a type is expected
 compound_assignment_to_a_call.rs	BUSTY002	a compound assignment to `slots [index_of ()]`
 macro_block_fragment.rs	BUSTY002	the fragment specifier `block`
 macro_stmt_fragment.rs	BUSTY002	the fragment specifier `stmt`
 macro_vis_fragment.rs	BUSTY002	the fragment specifier `vis`
 alias_cycle.rs	E0391	cycle detected when expanding type alias
 alias_arity.rs	E0107	wrong number of type arguments for type alias
-include_str_missing.rs	BUSTY002	couldn't read
+include_str_missing.rs	BUSTY003	couldn't read
 type_alias_value_slot.rs	E0423	cannot find value `P` in this scope
 const_in_type_position.rs	E0573	cannot find type `C` in this scope
-returned_borrow_of_local.rs	BUSTY002	a returned borrow of a place this function owns
+returned_borrow_of_local.rs	E0515	a returned borrow of a place this function owns
 slice_mutable_return_from_shared.rs	BUSTY002	a function that returns a reference
-slice_return_without_source.rs	BUSTY002	a function that returns a reference
-slice_view_of_local.rs	BUSTY002	a returned borrow of a place this function owns
-slice_view_of_temporary.rs	BUSTY002	a returned borrow of a place this function owns
+slice_return_without_source.rs	E0106	a function that returns a reference
+slice_view_of_local.rs	E0515	a returned borrow of a place this function owns
+slice_view_of_temporary.rs	E0515	a returned borrow of a place this function owns
 ref_return_without_source.rs	BUSTY002	a function that returns a reference
 mutable_ref_from_shared.rs	BUSTY002	a function that returns a reference
 alias_default_names_param.rs	BUSTY002	a default on the type parameter `U` that names another parameter of the same item
 alias_default_generic_alias.rs	BUSTY002	a default on the type parameter `E` that applies a generic type alias
-alias_default_not_trailing.rs	BUSTY002	generic parameters with a default must be trailing
+alias_default_not_trailing.rs	BUSTY003	generic parameters with a default must be trailing
 asm_options_refused.rs	BUSTY002	an `asm!` with `options(…)`
 duration_checked_add_refused.rs	BUSTY002	a call to `Duration::checked_add`
 for_mut_ref_container.rs	BUSTY002	a `for` loop over a `&mut [T]`
@@ -228,11 +228,11 @@ int128_spec.rs	BUSTY002	a placeholder's flags on a 128-bit integer
 float_f32_out_of_range.rs	BUSTY003	literal out of range for `f32`
 static_reference_to_number.rs	BUSTY002	only a byte literal's bytes can be placed in read-only data
 path_file_name_temporary.rs	BUSTY002	a temporary path
-higher_ranked_one_lifetime.rs	BUSTY002	higher-ranked bound whose type is implemented for one lifetime only
+higher_ranked_one_lifetime.rs	BUSTY003	higher-ranked bound whose type is implemented for one lifetime only
 float_method_sqrt.rs	BUSTY002	a float method this build does not implement (`sqrt`)
 sync_rwlock_read_refused.rs	BUSTY002	a call to `RwLock::read`
 sync_rwlock_write_refused.rs	BUSTY002	a call to `RwLock::write`
 system_time_now_refused.rs	BUSTY002	a call to `SystemTime::now`
-trim_view_of_local.rs	BUSTY002	a returned borrow of a place this function owns
-trim_view_of_temporary.rs	BUSTY002	a returned borrow of a place this function owns
+trim_view_of_local.rs	E0515	a returned borrow of a place this function owns
+trim_view_of_temporary.rs	E0515	a returned borrow of a place this function owns
 std_slice_from_raw_parts.rs	BUSTY002	a path to `std::slice::from_raw_parts` is not implemented in this build

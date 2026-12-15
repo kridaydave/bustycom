@@ -11066,10 +11066,12 @@ fn alias_generics_plain(generics: &busty_syntax::GenericsTree, span: Span, diags
         match (param.default.is_some(), defaulted) {
             (true, _) => defaulted = true,
             (false, true) => {
+                // rustc's own refusal, with no code of its own: a defaulted
+                // parameter followed by one without a default is never legal.
                 diags.error(
-                    Code::UNSUPPORTED,
+                    Code::UNCODED,
                     param.span,
-                    "generic parameters with a default must be trailing".to_owned(),
+                    "generic parameters with a default must be trailing, which rustc refuses too, with no code".to_owned(),
                 );
                 return false;
             }
@@ -12414,28 +12416,31 @@ fn arg_of(
             }
         };
     }
+    // A constant where a type argument belongs is rustc's E0747 ("constant
+    // provided when a type was expected"); a const *parameter* there is E0573,
+    // because the name is a value and rustc reads it as a type it cannot find.
     match arg {
         TySrc::Const(value) => {
-            refusal(
-                diags,
+            diags.error(
+                Code::CONSTANT_FOR_A_TYPE,
                 span,
-                &format!("the constant `{value}` written where the type parameter `{}` of `{owner}` expects a type: {what}", slot.name),
+                format!("the constant `{value}` written where the type parameter `{}` of `{owner}` expects a type: {what}", slot.name),
             );
             None
         }
         TySrc::ConstExpr(_) => {
-            refusal(
-                diags,
+            diags.error(
+                Code::CONSTANT_FOR_A_TYPE,
                 span,
-                &format!("{} written where the type parameter `{}` of `{owner}` expects a type: {what}", arg.describe(), slot.name),
+                format!("{} written where the type parameter `{}` of `{owner}` expects a type: {what}; rustc's E0747", arg.describe(), slot.name),
             );
             None
         }
         TySrc::ConstParam(name) => {
-            refusal(
-                diags,
+            diags.error(
+                Code::EXPECTED_TYPE_FOUND_VALUE,
                 span,
-                &format!("the const parameter `{name}` written where the type parameter `{}` of `{owner}` expects a type: {what}", slot.name),
+                format!("the const parameter `{name}` written where the type parameter `{}` of `{owner}` expects a type: {what}", slot.name),
             );
             None
         }
@@ -12594,10 +12599,12 @@ fn array_len(
     // guessed at.
     if let Ty::Param(index) = self_ty {
         let param = scope.params.get(index as usize).map(|param| param.name.clone()).unwrap_or_else(|| "a type parameter".to_owned());
-        refusal(
-            diags,
+        // rustc's own sentence, and its own no-code refusal: a generic parameter
+        // never appears in a const operation, so this is the program's error.
+        diags.error(
+            Code::UNCODED,
             span,
-            &format!("an array length that reads the associated constant `{name}` of a generic parameter (`[_; {param}::{name}]`): a generic parameter may not be used in a const operation"),
+            format!("an array length that reads the associated constant `{name}` of a generic parameter (`[_; {param}::{name}]`): a generic parameter may not be used in a const operation, which rustc refuses with no code"),
         );
         return None;
     }
@@ -12695,7 +12702,7 @@ fn array_len(
         ConstVal::Int(value) if value >= 0 => Some(ArrayLength::Value(value as u64)),
         ConstVal::Int(_) => {
             diags.error(
-                Code::LITERAL_OUT_OF_RANGE,
+                Code::UNCODED,
                 span,
                 format!("a negative array length (`{}::{name}` is the value of an integer constant)", res.ty_name(self_ty)),
             );
@@ -13519,7 +13526,11 @@ fn ty_of(
         TySrc::Named(name) => {
             if let Some(index) = scope.params.iter().position(|param| &param.name == name) {
                 if scope.params[index].is_const {
-                    refusal(diags, span, &format!("the const parameter `{name}` used where a type is expected: {what}"));
+                    diags.error(
+                        Code::EXPECTED_TYPE_FOUND_VALUE,
+                        span,
+                        format!("the const parameter `{name}` used where a type is expected: {what}"),
+                    );
                     return None;
                 }
                 return Some(Ty::Param(index as u32));
@@ -14021,15 +14032,27 @@ fn ty_of(
         // place a constant is written — an argument slot a const parameter named —
         // is read before this match, not here.
         TySrc::Const(value) => {
-            refusal(diags, span, &format!("a constant written where a type is expected (`{value}`; {what})"));
+            diags.error(
+                Code::EXPECTED_TYPE_FOUND_VALUE,
+                span,
+                format!("a constant written where a type is expected (`{value}`; {what})"),
+            );
             None
         }
         TySrc::ConstExpr(expr) => {
-            refusal(diags, span, &format!("a constant written where a type is expected (`{}`; {what})", expr.spelling()));
+            diags.error(
+                Code::CONSTANT_FOR_A_TYPE,
+                span,
+                format!("a constant written where a type is expected (`{}`; {what}); rustc's E0747", expr.spelling()),
+            );
             None
         }
         TySrc::ConstParam(name) => {
-            refusal(diags, span, &format!("the const parameter `{name}` used where a type is expected: {what}"));
+            diags.error(
+                Code::EXPECTED_TYPE_FOUND_VALUE,
+                span,
+                format!("the const parameter `{name}` used where a type is expected: {what}"),
+            );
             None
         }
         TySrc::Array { elem, len } => {
@@ -14068,10 +14091,12 @@ fn ty_of(
                 // A zero-sized element has no byte to lay out — `[3 x void]` is not
                 // a type any backend accepts — so it is refused rather than reaching
                 // codegen as one.
-                Some(ElemTy::Adt(def)) if res.layout(def).is_some_and(|layout| layout.is_zst()) => {
-                    refusal(diags, span, &format!("an array of the zero-sized type `{}`", res.ty_name(inner)));
-                    None
-                }
+                // A zero-sized element has no byte to lay out and a slot for it
+                // addresses nothing; the two landings that taught this build to
+                // carry `[Z; 2]` are what made that true, and this arm is what
+                // used to refuse it. It is gone rather than kept behind a guard
+                // that cannot be taken: `res.layout` is empty on every path that
+                // reaches here — see the note on the slice arm below.
                 Some(elem) => Some(match len {
                     ArrayLength::Value(len) => Ty::Array { elem, len },
                     ArrayLength::Param(param) => Ty::ArrayParam { elem, param },
@@ -14085,10 +14110,14 @@ fn ty_of(
         TySrc::Slice { mutable, of } => {
             let inner = ty_of(store, res, module, of, scope, what, span, diags)?;
             match ElemTy::of(store, inner) {
-                Some(ElemTy::Adt(def)) if res.layout(def).is_some_and(|layout| layout.is_zst()) => {
-                    refusal(diags, span, &format!("a slice of the zero-sized type `{}`", res.ty_name(inner)));
-                    None
-                }
+                // `&[Z]`, for the reason the array arm above gives. Both arms read
+                // `res.layout(def)`, and at this point in the pass that table is
+                // still empty — `register` pushes an ADT's layout after the
+                // signatures that name it are resolved — so the guard was always
+                // false. Proven, not assumed: an instrumented build answering
+                // "no layout yet" for a same-file and a cross-module `[Z; 2]`
+                // signature, and neither refusal message printed by any of the 230
+                // programs the refusal table compiles.
                 Some(elem) => Some(Ty::Slice { elem, mutable: *mutable }),
                 None => {
                     refusal(diags, span, &format!("a slice of `{}` (a slice element is a number, a bool, a struct or an enum)", res.ty_name(inner)));
@@ -15121,11 +15150,16 @@ fn zero_sized_uses_are_plain(store: &Store, res: &Resolution, diags: &mut Diags)
                     if res.layout(def).is_some_and(|layout| layout.is_zst())
                         && !zero_sized_is_placeable(store, res, def)
                     {
-                        refusal(
-                            diags,
+                        // A field of a type with no size is rustc's E0277 ("the
+                        // size for values of type … cannot be known"), not a surface
+                        // this build declined: a zero-sized type *is* placeable, and
+                        // the ones that reach here are the unsized stand-ins, which
+                        // `zero_sized_is_placeable` is what decides.
+                        diags.error(
+                            Code::TRAIT_NOT_IMPLEMENTED,
                             field.span,
-                            &format!(
-                                "a field of the zero-sized type `{}` (`{}::{}`)",
+                            format!(
+                                "a field of the zero-sized type `{}` (`{}::{}`), which has no size to lay out: rustc's E0277",
                                 res.adt_name(def).unwrap_or("this type"),
                                 adt.name,
                                 field.name.clone().unwrap_or_else(|| "?".to_owned())
@@ -15313,17 +15347,29 @@ fn signature_of(
         // The sentence keeps the prefix the refusal table already names, and says
         // which of the two things was missing: a `&mut` return through a `&self`
         // receiver has a source, just not one that may hand out a write.
-        let message = match mutable_return {
-            true => format!(
-                "a function that returns a reference (`{}`) that only a `&mut` parameter or `&mut` receiver can supply (rustc's E0596)",
-                res.ty_name(ret)
+        // The `&mut` half is a *surface* gap and not a verdict: `fn f(&self) ->
+        // &mut T { loop {} }` is legal Rust — the body never hands the borrow back —
+        // and this build refuses a signature it cannot prove that about, so the
+        // program may be valid and the code says the surface is what is missing.
+        // The no-source half is rustc's E0106 in every shape that reaches it: a
+        // reference return with nothing to borrow from has no lifetime to infer.
+        let (code, message) = match mutable_return {
+            true => (
+                Code::UNSUPPORTED,
+                format!(
+                    "a function that returns a reference (`{}`) that only a `&mut` parameter or `&mut` receiver can supply (rustc's E0596 for the bodies whose borrow escapes)",
+                    res.ty_name(ret)
+                ),
             ),
-            false => format!(
-                "a function that returns a reference (`{}`) with no `&` parameter or receiver to borrow from",
-                res.ty_name(ret)
+            false => (
+                Code::MISSING_LIFETIME,
+                format!(
+                    "a function that returns a reference (`{}`) with no `&` parameter or receiver to borrow from (rustc's E0106)",
+                    res.ty_name(ret)
+                ),
             ),
         };
-        refusal(diags, item_span, &message);
+        diags.error(code, item_span, message);
         return None;
     }
     Some(FnSig { unsafety: false, params, ret })
@@ -18175,7 +18221,7 @@ fn register_const(
         // rustc's "associated constant in `impl` without body": code-less there,
         // carried under this build's one code for such errors.
         diags.error(
-            Code::LITERAL_OUT_OF_RANGE,
+            Code::UNCODED,
             constant.name_span,
             format!("associated constant in `impl` without body (`{}`)", constant.name),
         );

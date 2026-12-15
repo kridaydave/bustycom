@@ -112,6 +112,12 @@ pub struct MacroInfo {
 pub enum ErrorCode {
     /// The dylib could not be opened or a required symbol was missing.
     Load,
+    /// The machine failed, not the program and not the macro: the host process
+    /// could not be started, or the dylib could not be read off the disk it was
+    /// named on. Distinct from [`ErrorCode::Load`], which is about what the
+    /// artifact *is*; the driver reports this one as `BUSTY006` and the run exits
+    /// 2, because nothing was learned about the crate.
+    HostFailure,
     /// The file could not be read at all.
     Io,
     /// The item tokens handed to the host do not lex. That is the compiler's
@@ -143,6 +149,7 @@ impl ErrorCode {
     pub fn as_str(self) -> &'static str {
         match self {
             ErrorCode::Load => "host/load",
+            ErrorCode::HostFailure => "host/failure",
             ErrorCode::Io => "host/io",
             ErrorCode::BadInput => "host/bad-input",
             ErrorCode::NotAProcMacroCrate => "host/not-a-proc-macro-crate",
@@ -160,6 +167,7 @@ impl ErrorCode {
     pub fn parse(text: &str) -> Option<ErrorCode> {
         Some(match text {
             "host/load" => ErrorCode::Load,
+            "host/failure" => ErrorCode::HostFailure,
             "host/io" => ErrorCode::Io,
             "host/bad-input" => ErrorCode::BadInput,
             "host/not-a-proc-macro-crate" => ErrorCode::NotAProcMacroCrate,
@@ -268,7 +276,7 @@ impl ProcMacroCrate {
         // dropped before `dlopen`, so the peak the measurement reads is the one
         // this process keeps.
         let read_error = |e: std::io::Error| {
-            MacroError::new(ErrorCode::Io, format!("could not read {}: {e}", path.display()))
+            MacroError::new(ErrorCode::HostFailure, format!("could not read {}: {e}", path.display()))
         };
         let name = crate_name_in_file(path).map_err(read_error)?;
         let symbol = find_prefixed_in_file(path, DECLS_SYMBOL_PREFIX).map_err(read_error)?.ok_or_else(|| {
@@ -283,7 +291,7 @@ impl ProcMacroCrate {
         })?;
         // SAFETY: the caller accepted that the dylib's code runs in this process.
         let lib = unsafe { libloading::Library::new(path) }.map_err(|e| {
-            MacroError::new(ErrorCode::Load, format!("could not load {}: {e}", path.display())).in_crate(name.clone())
+            MacroError::new(ErrorCode::HostFailure, format!("could not load {}: {e}", path.display())).in_crate(name.clone())
         })?;
         // SAFETY: `symbol` was found in this dylib's own bytes and carries rustc's
         // declaration prefix, so the slot is a `&'static [ProcMacro]` written by

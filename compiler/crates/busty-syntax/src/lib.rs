@@ -4172,7 +4172,10 @@ pub fn parse_body_in(file: FileId, slice: &str, base: u32, cfg: &CfgSet, diags: 
                 },
                 _ => (at, 1, err.to_string()),
             };
-            diags.error(busty_diag::Code::UNSUPPORTED, Span::new(file, at as u32, width.min(u16::MAX as usize) as u16), message);
+            // rustc reports a `for`/`if`/`while` head's stray struct literal with no
+            // code at all, and the literal is never legal there: `UNCODED`, not a
+            // surface this build is missing.
+            diags.error(busty_diag::Code::UNCODED, Span::new(file, at as u32, width.min(u16::MAX as usize) as u16), message);
             None
         }
     }
@@ -5277,7 +5280,7 @@ fn derives_of<S: SpanSource>(attrs: &[syn::Attribute], spans: &S, file: FileId, 
                 attr.parse_args_with(syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated);
             let Ok(args) = parsed else { continue };
             let mut written = args.iter();
-            let Ok(predicate) = written.next().map(cfg_expr).unwrap_or(Err(String::new())) else { continue };
+            let Ok(predicate) = written.next().map(cfg_expr).unwrap_or(Err(CfgRefusal::default())) else { continue };
             if !cfg.holds(&predicate) {
                 continue;
             }
@@ -5313,7 +5316,7 @@ fn cfg_keeps<S: SpanSource>(lines: &S, attrs: &[syn::Attribute]) -> bool {
     for attr in attrs {
         let path = dotted(&attr.path());
         match path.as_str() {
-            "cfg" => match attr.parse_args::<syn::Meta>().map_err(|_| String::new()).and_then(|meta| cfg_expr(&meta)) {
+            "cfg" => match attr.parse_args::<syn::Meta>().map_err(|_| CfgRefusal::default()).and_then(|meta| cfg_expr(&meta)) {
                 Ok(predicate) => {
                     if !lines.cfg_holds(&predicate) {
                         return false;
@@ -5413,7 +5416,7 @@ fn push_attrs(attrs: &[syn::Attribute], cfg: &CfgSet, list: &mut Vec<Attr>) -> O
         let path = dotted(&attr.path());
         match path.as_str() {
             "doc" | "derive" => continue,
-            "cfg" => match attr.parse_args::<syn::Meta>().map_err(|_| String::new()).and_then(|meta| cfg_expr(&meta)) {
+            "cfg" => match attr.parse_args::<syn::Meta>().map_err(|_| CfgRefusal::default()).and_then(|meta| cfg_expr(&meta)) {
                 Ok(predicate) => {
                     if !cfg.holds(&predicate) {
                         return None;
@@ -5439,7 +5442,7 @@ fn push_attrs(attrs: &[syn::Attribute], cfg: &CfgSet, list: &mut Vec<Attr>) -> O
                     continue;
                 };
                 let mut written = args.iter();
-                let Ok(predicate) = written.next().map(cfg_expr).unwrap_or(Err(String::new())) else {
+                let Ok(predicate) = written.next().map(cfg_expr).unwrap_or(Err(CfgRefusal::default())) else {
                     list.push(attr_of_meta(&attr.meta));
                     continue;
                 };
@@ -5486,12 +5489,35 @@ fn meta_path(meta: &syn::Meta) -> &syn::Path {
     }
 }
 
+/// Why a `cfg` predicate was not read.
+///
+/// The difference is the code the refusal carries, and it is the difference
+/// between two actors. Rustc reads a **malformed** predicate (`foo = 1`, `not(a,
+/// b)`) as an error and codes it `E0539`; it answers a well-formed predicate it
+/// does not know with `false`. So a predicate this build cannot *answer* —
+/// `version = "1.60"` asks which reference compiler is running — is a surface it
+/// lacks (`BUSTY002`), and one it cannot *read* is the program's error.
+#[cfg(feature = "syn-frontend")]
+#[derive(Default)]
+pub(crate) struct CfgRefusal {
+    pub reason: String,
+    /// The predicate is well formed and this build cannot answer it.
+    pub unanswerable: bool,
+}
+
+#[cfg(feature = "syn-frontend")]
+impl From<String> for CfgRefusal {
+    fn from(reason: String) -> CfgRefusal {
+        CfgRefusal { reason, unanswerable: false }
+    }
+}
+
 /// A `cfg` predicate, read from the meta the source wrote. `Err` is a predicate
 /// this build cannot evaluate, carrying why: it becomes a refusal naming the
 /// reason rather than an assumption, because a predicate decided wrongly picks
 /// the wrong arm of a program and says nothing.
 #[cfg(feature = "syn-frontend")]
-fn cfg_expr(meta: &syn::Meta) -> Result<Cfg, String> {
+fn cfg_expr(meta: &syn::Meta) -> Result<Cfg, CfgRefusal> {
     use syn::punctuated::Punctuated;
     match meta {
         syn::Meta::Path(path) => Ok(Cfg::Name(dotted(path))),
@@ -5503,24 +5529,25 @@ fn cfg_expr(meta: &syn::Meta) -> Result<Cfg, String> {
             // predicate is refused instead of folded to the `false` a wrong answer
             // would take.
             if key == "version" {
-                return Err(
-                    "`version` asks which reference compiler this is, which a build cannot answer about itself"
+                return Err(CfgRefusal {
+                    reason: "`version` asks which reference compiler this is, which a build cannot answer about itself"
                         .to_owned(),
-                );
+                    unanswerable: true,
+                });
             }
             match &pair.value {
                 syn::Expr::Lit(syn::ExprLit { lit: syn::Lit::Str(text), .. }) => {
                     Ok(Cfg::Key(key, text.value()))
                 }
                 syn::Expr::Path(path) if path.qself.is_none() => Ok(Cfg::Key(key, dotted(&path.path))),
-                other => Err(format!("the value `{}` is not a string or a name", quote::ToTokens::to_token_stream(other))),
+                other => Err(format!("the value `{}` is not a string or a name", quote::ToTokens::to_token_stream(other)).into()),
             }
         }
         syn::Meta::List(list) => {
             let name = dotted(&list.path);
             let args = list
                 .parse_args_with(Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated)
-                .map_err(|err| format!("`{name}(…)` could not be read, because {err}"))?;
+                .map_err(|err| CfgRefusal::from(format!("`{name}(…)` could not be read, because {err}")))?;
             let mut parts = Vec::with_capacity(args.len());
             for argument in &args {
                 parts.push(cfg_expr(argument)?);
@@ -5530,9 +5557,9 @@ fn cfg_expr(meta: &syn::Meta) -> Result<Cfg, String> {
                 "any" => Ok(Cfg::Any(parts)),
                 "not" => match parts.as_slice() {
                     [one] => Ok(Cfg::Not(Box::new(one.clone()))),
-                    _ => Err(format!("`not(…)` takes exactly one predicate and {} were written", parts.len())),
+                    _ => Err(format!("`not(…)` takes exactly one predicate and {} were written", parts.len()).into()),
                 },
-                other => Err(format!("`{other}(…)` is not a predicate this build reads (`all`, `any` and `not` are)")),
+                other => Err(format!("`{other}(…)` is not a predicate this build reads (`all`, `any` and `not` are)").into()),
             }
         }
     }
@@ -9752,16 +9779,20 @@ impl BuiltinExpansion {
         let resolved = match resolve_include(&path, dir) {
             Ok(resolved) => resolved,
             Err(reason) => {
-                diags.error(busty_diag::Code::UNSUPPORTED, item.span, reason);
+                // A file the program names that is not there is the program's error,
+                // and rustc reports it with no code: `UNCODED`, not "not implemented".
+                diags.error(busty_diag::Code::UNCODED, item.span, reason);
                 return None;
             }
         };
         let text = match std::fs::read_to_string(&resolved) {
             Ok(text) => text,
             Err(error) => {
-                diags.error(
-                    busty_diag::Code::UNSUPPORTED,
+                report_file_read(
+                    diags,
                     item.span,
+                    &error,
+                    busty_diag::Code::UNCODED,
                     format!("`include!(\"{path}\")` could not read {}: {error}", resolved.display()),
                 );
                 return None;
@@ -9877,21 +9908,27 @@ impl BuiltinExpansion {
             Some(caller) => caller.modules.starts_with(&scope.modules),
             None => false,
         });
-        let message = match (elsewhere, hidden.is_empty(), same_module) {
-            (false, false, true) => format!(
+        // Two of these four answers are rustc's own refusal — a call above its
+        // definition, and one reaching into another module — and rustc reports both
+        // with no code, so they are `UNCODED`. The two that name a *surface* this
+        // build does not read (a `use` of a plain definition, a `#[macro_use]`
+        // module) stay `BUSTY002`: rustc compiles the `#[macro_use]` half of that
+        // sentence.
+        let (code, message) = match (elsewhere, hidden.is_empty(), same_module) {
+            (false, false, true) => (busty_diag::Code::UNCODED, format!(
                 "`{name}!` is used before its `macro_rules!` definition: a macro_rules macro is in scope only for the code after the definition that writes it"
-            ),
-            (false, false, false) => format!(
+            )),
+            (false, false, false) => (busty_diag::Code::UNCODED, format!(
                 "`{name}!` is defined in another module of this file, and a macro_rules macro is in scope only inside the module that writes it"
-            ),
+            )),
             // The definition exists, in another file, and nothing imported it:
             // rustc reaches it through a `use` of a plain `macro_rules!`
             // definition, which this build does not read. An `#[macro_export]`
             // definition is not this case — it is crate-root scope and is found
             // wherever it is written.
-            (true, _, _) => format!(
+            (true, _, _) => (busty_diag::Code::UNSUPPORTED, format!(
                 "`{name}!` is defined in another file of this crate, and this build expands a macro_rules macro only in the file that writes it and in a `#[macro_use]` module: a `use` of a plain definition is not read"
-            ),
+            )),
             // No definition the walk has reached is in scope: either none is
             // written where the call can see it, or one is written below it —
             // and a `macro_rules!` is in scope only after the definition that
@@ -9906,16 +9943,16 @@ impl BuiltinExpansion {
             // looking for a definition that was never going to be there
             // (serde_json's `use serde::forward_to_deserialize_any;`).
             (false, true, _) => match self.imported_name(name) {
-                Some(import) => format!(
+                Some(import) => (busty_diag::Code::UNSUPPORTED, format!(
                     "the {at}-level macro `{name}!` arrives through `use {};`, and this build expands a `macro_rules!` only in the file that writes it: a name a `use` brings in is not resolved to a macro",
                     import.path
-                ),
-                None => format!(
-                    "the {at}-level macro `{name}!` is not in scope where it is used: this build expands a `macro_rules!` macro only after the definition that writes it"
-                ),
+                )),
+                None => (busty_diag::Code::UNCODED, format!(
+                    "the {at}-level macro `{name}!` is not in scope where it is used: this build expands a `macro_rules!` macro only after the definition that writes it, which rustc refuses too"
+                )),
             },
         };
-        diags.error(busty_diag::Code::UNSUPPORTED, span, message);
+        diags.error(code, span, message);
     }
 
     /// Run one invocation through its definition, with the two bounds every
@@ -10097,8 +10134,12 @@ impl BuiltinExpansion {
                             && path[2] == "asm"));
                 if let Some(why) = arguments_error {
                     if !reads_its_own_tokens {
+                    // `syn` is rustc's parser, so `why` is rustc's own sentence
+                    // ("comparison operators cannot be chained"), and rustc gives it
+                    // no code: the program does not parse, which is a fact about the
+                    // program and not a surface this build lacks.
                     diags.error(
-                        busty_diag::Code::UNSUPPORTED,
+                        busty_diag::Code::UNCODED,
                         expr.span,
                         format!("a `{}!` whose arguments are not expressions, because {why},", path.join("::")),
                     );
@@ -10548,16 +10589,18 @@ impl BuiltinExpansion {
         let resolved = match resolve_include(&path, dir) {
             Ok(resolved) => resolved,
             Err(reason) => {
-                diags.error(busty_diag::Code::UNSUPPORTED, at, reason);
+                diags.error(busty_diag::Code::UNCODED, at, reason);
                 return None;
             }
         };
         let text = match std::fs::read_to_string(&resolved) {
             Ok(text) => text,
             Err(error) => {
-                diags.error(
-                    busty_diag::Code::UNSUPPORTED,
+                report_file_read(
+                    diags,
                     at,
+                    &error,
+                    busty_diag::Code::UNCODED,
                     format!("`include!(\"{path}\")` could not read {}: {error}", resolved.display()),
                 );
                 return None;
@@ -11068,7 +11111,7 @@ impl BuiltinExpansion {
         let text = match std::fs::read_to_string(&path) {
             Ok(text) => text,
             Err(error) => {
-                diags.error(busty_diag::Code::FILE_NOT_FOUND_FOR_MODULE, span, format!("could not read {}: {error}", path.display()));
+                report_file_read(diags, span, &error, busty_diag::Code::FILE_NOT_FOUND_FOR_MODULE, format!("could not read {}: {error}", path.display()));
                 return None;
             }
         };
@@ -11245,15 +11288,27 @@ fn expand_macro(
     // so; a refusal names the shape that is missing.
     if !leading_colon && path.len() == 1 && path[0] == "cfg" {
         let read = syn::parse2::<syn::Meta>(tokens.clone())
-            .map_err(|err| format!("`cfg!({tokens})` is not a predicate, because {err}"))
+            .map_err(|err| CfgRefusal::from(format!("`cfg!({tokens})` is not a predicate, because {err}")))
             .and_then(|meta| cfg_expr(&meta));
         match read {
             Ok(predicate) => return Some(ExprKind::Bool(cfg.holds(&predicate))),
-            Err(reason) => {
-                refuse(
-                    diags,
+            // Two actors, and the difference is whether the predicate is one rustc
+            // can read: a malformed one (`foo = 1`, `not(a, b)`) rustc rejects as
+            // `E0539` and this build reports the program's error; a well-formed one
+            // it cannot answer (`version = "1.60"`) is a surface this build lacks,
+            // and `BUSTY002` says so. Folding either to `false` would compile the
+            // other arm of the program and say nothing.
+            Err(refusal) => {
+                let (code, why) = match refusal.unanswerable {
+                    true => (busty_diag::Code::UNSUPPORTED, "this build cannot answer it"),
+                    false => (busty_diag::Code::MALFORMED_CFG, "rustc reads it as malformed (`E0539`)"),
+                };
+                diags.error(
+                    code,
+                    span,
                     format!(
-                        "`cfg!({tokens})` is a predicate this build cannot evaluate ({reason}): it is refused rather than folded to `false`, because a wrong `false` compiles the other arm of the program"
+                        "`cfg!({tokens})` is a predicate this build cannot evaluate ({}): {why}, and it is refused rather than folded to `false`, because a wrong `false` compiles the other arm of the program",
+                        refusal.reason
                     ),
                 );
                 return None;
@@ -11316,7 +11371,7 @@ fn expand_macro(
             None => match resolve_include(&path_str, None) {
                 Ok(resolved) => resolved,
                 Err(reason) => {
-                    refuse(diags, reason);
+                    diags.error(busty_diag::Code::UNCODED, span, reason);
                     return None;
                 }
             },
@@ -11324,7 +11379,7 @@ fn expand_macro(
         let bytes = match std::fs::read(&target) {
             Ok(bytes) => bytes,
             Err(error) => {
-                refuse(diags, format!("couldn't read `{path_str}`: {error}"));
+                report_file_read(diags, span, &error, busty_diag::Code::UNCODED, format!("couldn't read `{path_str}`: {error}"));
                 return None;
             }
         };
@@ -11661,6 +11716,49 @@ fn included_dir(path: &std::path::Path) -> &std::path::Path {
 
 
 #[cfg(feature = "syn-frontend")]
+/// The code a refused expression is reported under, when its sentence is rustc's
+/// own refusal of an **invalid program** rather than a surface this build lacks.
+///
+/// `ExprKind::Unsupported` carries a sentence and nothing else, and one report site
+/// in the type checker turns it into a diagnostic. A sentence that describes a
+/// program rustc also refuses must not arrive as `BUSTY002`: a build system reads
+/// that as "this compiler cannot do it" and goes looking for another compiler.
+/// `None` is the default — the surface gap — and every entry here names the rustc
+/// statement it restates. The check is an equality on the same const the producer
+/// writes, so it cannot drift without the refusal table failing.
+pub fn invalid_program_code(what: &str) -> Option<busty_diag::Code> {
+    match what {
+        // rustc: "`||` operators are not supported in let chain conditions", with
+        // no code. No edition accepts the shape, so no program is refused for it
+        // that rustc would accept.
+        fast::body::LET_CHAIN_OR_REFUSAL => Some(busty_diag::Code::UNCODED),
+        _ => None,
+    }
+}
+
+/// Report a source file that could not be read, under the code its cause deserves.
+///
+/// `program` is the code the site reports when the *program* is what failed — the
+/// file it names is not there, which for a `mod` is rustc's `E0583` and for an
+/// `include!` is rustc's uncoded "couldn't read" (this build's bucket for that is
+/// [`busty_diag::Code::UNCODED`]). A file that is there and is not
+/// text keeps that code too: rustc refuses it with no code as well. Anything else —
+/// permission, a directory, a device — is the machine, and the sentence says
+/// `BUSTY006` so the run answers 2 instead of claiming a verdict about the crate.
+fn report_file_read(
+    diags: &mut Diags,
+    span: Span,
+    error: &std::io::Error,
+    program: busty_diag::Code,
+    message: String,
+) {
+    match busty_diag::read_failure(error) {
+        busty_diag::ReadFailure::Missing => diags.error(program, span, message),
+        busty_diag::ReadFailure::NotText => diags.error(busty_diag::Code::UNCODED, span, message),
+        busty_diag::ReadFailure::Host => diags.host_failure(span, message),
+    }
+}
+
 fn resolve_include(path: &str, dir: Option<&std::path::Path>) -> Result<std::path::PathBuf, String> {
     let written = std::path::Path::new(path);
     if written.is_absolute() {
@@ -13843,7 +13941,10 @@ mod tests {
             written.iter().any(|m| m.contains("used before its `macro_rules!` definition")),
             "{written:?}"
         );
-        assert_eq!(diags.items()[0].code, Some(busty_diag::Code::UNSUPPORTED));
+        // A macro used above its definition is a program rustc refuses too ("cannot
+        // find macro `seven` in this scope", with no code), so the code says the
+        // program is invalid rather than that a surface is missing.
+        assert_eq!(diags.items()[0].code, Some(busty_diag::Code::UNCODED));
     }
 
     /// `token_bytes` and `drop_tokens` are two halves of one contract, and the
@@ -13912,7 +14013,7 @@ mod tests {
         let (items, diags) = expand_all(src);
         let written: Vec<String> = diags.items().iter().map(|diag| diag.message.clone()).collect();
         assert!(written.iter().any(|m| m.contains("is not in scope where it is used")), "{written:?}");
-        assert_eq!(diags.items()[0].code, Some(busty_diag::Code::UNSUPPORTED));
+        assert_eq!(diags.items()[0].code, Some(busty_diag::Code::UNCODED));
         let Some(ItemData::Impl(tree)) = items.iter().map(|item| &item.data).find(|data| matches!(data, ItemData::Impl(_)))
         else {
             panic!("the impl block")
@@ -14273,7 +14374,9 @@ mod tests {
         let (_, diags) = expand_all("include!(\"/nonexistent/busty/generated.rs\");\nfn main() { }\n");
         let message = diags.items().iter().map(|d| d.message.clone()).collect::<Vec<_>>().join("\n");
         assert!(message.contains("/nonexistent/busty/generated.rs"), "{message}");
-        assert_eq!(diags.items()[0].code, Some(busty_diag::Code::UNSUPPORTED));
+        // rustc refuses a missing `include!` with no code of its own ("couldn't
+        // read …"), so `UNCODED` is the class, not "not implemented".
+        assert_eq!(diags.items()[0].code, Some(busty_diag::Code::UNCODED));
     }
 
     /// The path `serde` and `serde_json` write: a `concat!` of `env!("OUT_DIR")`

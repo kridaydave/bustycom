@@ -27,6 +27,10 @@ fn main() -> ExitCode {
     // answer rustc's 101 with the buffers flushed.
     busty_driver::install_ice_hook();
     let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    // Read before the thread is spawned: the answer is needed only if the spawn
+    // fails, and a failed spawn is the one host failure that happens before
+    // `run` exists to emit a diagnostic of its own.
+    let json = busty_driver::wants_json(&args);
     // The worker exits the process itself once `run` answers, flush first:
     // `process::exit` runs no Rust destructors, so the stdio buffers `run`
     // wrote to (a piped `--print` block sits in `print!`'s buffer) would be
@@ -59,9 +63,23 @@ fn main() -> ExitCode {
             Err(_) => 101,
         },
         // A thread that cannot be spawned is an environment failure, not a refusal:
-        // the build did not run.
+        // the build did not run. It carries `BUSTY006` like every other host
+        // failure, so a build system reading codes sees the machine and not the
+        // crate, and exits 2 because no verdict about the program exists.
         Err(e) => {
-            eprintln!("error: could not start the compile: {e}");
+            let message = format!("could not start the compile: {e}");
+            match json {
+                true => {
+                    let diagnostic = busty_diag::Diagnostic::error(
+                        busty_diag::Code::HOST_FAILURE,
+                        busty_span::Span::DUMMY,
+                        message,
+                    );
+                    let rendered = busty_diag::render_human(&diagnostic, None);
+                    let _ = busty_diag::write_json(&mut std::io::stderr(), &diagnostic, Some(&rendered));
+                }
+                false => eprintln!("error[BUSTY006]: {message}"),
+            }
             2
         }
     };

@@ -340,6 +340,21 @@ impl Code {
     /// A `Self::A`/`T::A` where more than one trait of the self type's bounds
     /// declares `A`, so the name does not decide which one is meant.
     pub const ASSOC_TYPE_AMBIGUOUS: Code = Code("E0221");
+    /// The compiler could not carry out an operation on the machine it was asked
+    /// to do it on: an output directory or file could not be created or written, a
+    /// module, `include!` or `--extern` file could not be read for a reason that is
+    /// not about the program, a linker, an assembler or the proc-macro host could
+    /// not be started or run, or a dependency's image was written by another build.
+    ///
+    /// Neither of the codes it sits beside would be true. `BUSTY002` says the
+    /// construct is unimplemented, and a build system reads that as "stop asking
+    /// this compiler" — it would rewrite the crate over a full disk or a missing
+    /// `cc`. `BUSTY001` is a defect in this compiler, and a host with no linker is
+    /// not a bug to file here. A host failure is a fourth actor: the machine. The
+    /// run carries no verdict about the program, so it exits 2 (see
+    /// [`crate::`]'s `Status::Unusable`) rather than 1, and the answer to it is to
+    /// fix the host and retry, not to change the crate.
+    pub const HOST_FAILURE: Code = Code("BUSTY006");
     /// An instantiation chain that never ends: a generic that asks for a new
     /// instantiation of itself at every step. rustc reports the same condition
     /// uncoded ("reached the recursion limit while instantiating"); a build system
@@ -422,6 +437,19 @@ impl Code {
     pub const NOT_ASSIGNABLE: Code = Code("E0070");
     /// A struct field of reference type with no lifetime parameter.
     pub const MISSING_LIFETIME: Code = Code("E0106");
+    /// A returned borrow of a place the function owns — a local, or a temporary
+    /// it built — which is gone when the caller reads it: rustc's E0515, "cannot
+    /// return value referencing local variable".
+    pub const RETURNS_A_BORROW_OF_A_LOCAL: Code = Code("E0515");
+    /// A call to a function that is not `const` where a constant is required:
+    /// rustc's E0015, "cannot call non-const function in constants".
+    pub const CONST_CALL_NOT_CONST: Code = Code("E0015");
+    /// A constant written where a type parameter belongs: rustc's E0747,
+    /// "constant provided when a type was expected".
+    pub const CONSTANT_FOR_A_TYPE: Code = Code("E0747");
+    /// A `cfg`/`cfg!` predicate rustc reads as malformed rather than as a name it
+    /// does not know: rustc's E0539, "malformed cfg input".
+    pub const MALFORMED_CFG: Code = Code("E0539");
     /// One field name declared twice in a struct or a variant.
     pub const DUPLICATE_FIELD_DECL: Code = Code("E0124");
     /// A pattern that gives the wrong number of fields for the variant it names.
@@ -508,10 +536,17 @@ impl Code {
     /// A construct this compiler does not implement: refused by name, never
     /// accepted and never silently dropped.
     pub const UNSUPPORTED: Code = Code("BUSTY002");
-    /// An error rustc reports with no code at all — a literal that does not fit
-    /// the type it landed in. It carries one here so a build system can classify
-    /// it like every other refusal.
-    pub const LITERAL_OUT_OF_RANGE: Code = Code("BUSTY003");
+    /// An error rustc reports **with no code at all**, so a build system
+    /// classifying on codes cannot read it: a literal that does not fit the type
+    /// it landed in, a source file that is not UTF-8, a chained comparison, a
+    /// struct literal in a loop head, a `||` beside a `let` in a condition, an
+    /// `include!` whose file is not there. Every one is the *program* being
+    /// invalid — rustc has no code to say it with, and this build attaches one so
+    /// that class is something a caller can select rather than a hole.
+    ///
+    /// The literal that does not fit was the first member, and the const was named
+    /// for it until a census found four others wearing the name.
+    pub const UNCODED: Code = Code("BUSTY003");
     /// A range pattern whose lower bound is above its upper bound: rustc's
     /// `E0030`, which is its own code because the error is about the pair of
     /// bounds rather than about either one.
@@ -590,6 +625,16 @@ impl Diags {
         self.error(Code::NOT_BUILT, span, format!("{what} is not implemented in this build"));
     }
 
+    /// A failure of the machine rather than of the program or of this compiler: an
+    /// output that could not be written, a file that could not be read for a reason
+    /// the program does not explain, a linker that would not start. Reported under
+    /// [`Code::HOST_FAILURE`], which is the code that makes the run exit 2 instead of
+    /// 1 — this build has no verdict about the program, because it never got to
+    /// judge it.
+    pub fn host_failure(&mut self, span: Span, what: impl Into<String>) {
+        self.error(Code::HOST_FAILURE, span, what);
+    }
+
     /// A mark taken before a speculative check, so the diagnostics it invented
     /// can be taken back: a length and the two counters.
     pub fn checkpoint(&self) -> (usize, u32, u32) {
@@ -606,6 +651,15 @@ impl Diags {
 
     pub fn has_errors(&self) -> bool {
         self.errors > 0
+    }
+
+    /// Whether a diagnostic already reported says the machine failed rather than
+    /// the program. Read from the items rather than counted beside them, so the
+    /// `rewind` a speculative check does cannot leave a count behind: a host
+    /// failure that was taken back was never reported, and the run's status must
+    /// not remember it.
+    pub fn has_host_failure(&self) -> bool {
+        self.items.iter().any(|d| d.code == Some(Code::HOST_FAILURE))
     }
 
     pub fn errors(&self) -> u32 {
@@ -798,4 +852,32 @@ pub fn render_human(d: &Diagnostic, file_text: Option<&str>) -> String {
         let _ = writeln!(s, "  = note: {note}");
     }
     s
+}
+
+/// What a failed read of a source file says about the program that named it.
+///
+/// Three answers, and the difference matters more than the message: a file that is
+/// not there is a fact about the program (rustc's `E0583` for a `mod`, its uncoded
+/// `couldn't read` for an `include!`), a file that is there but is not text is also
+/// a fact about the program (rustc's uncoded "wasn't a utf-8 file"), and anything
+/// else — permission, a directory, a device that returned an error — is the
+/// machine, which is [`Code::HOST_FAILURE`]. One decision, here, rather than a kind
+/// test repeated at each of the six sites that read a source file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReadFailure {
+    /// No file at that path.
+    Missing,
+    /// A file is there and it is not UTF-8 text.
+    NotText,
+    /// The machine could not hand the bytes over.
+    Host,
+}
+
+/// Which of the three a `read` answered with.
+pub fn read_failure(error: &io::Error) -> ReadFailure {
+    match error.kind() {
+        io::ErrorKind::NotFound => ReadFailure::Missing,
+        io::ErrorKind::InvalidData => ReadFailure::NotText,
+        _ => ReadFailure::Host,
+    }
 }

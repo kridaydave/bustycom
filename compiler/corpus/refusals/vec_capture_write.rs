@@ -4,7 +4,7 @@
 fn main() {
     let mut v: Vec<i32> = Vec::new();
     v.push(1);
-    let grow = || v.push(2);
+    let mut grow = || v.push(2);
     grow();
     println!("{}", v.len());
 }

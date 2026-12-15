@@ -32,7 +32,7 @@ use busty_store::{FieldName, FloatTy, IntTy};
 /// sentence is "`||` operators are not supported in let chain conditions"; the
 /// program is illegal, not unimplemented, and the wording here says which operator
 /// the reader wrote rather than naming a chain that is not there.
-pub(crate) const LET_CHAIN_OR_REFUSAL: &str = "a `||` operator beside a `let` in a condition";
+pub const LET_CHAIN_OR_REFUSAL: &str = "a `||` operator beside a `let` in a condition";
 
 const MAX_EXPR_DEPTH: usize = 256;
 /// The deepest block this build parses before refusing it (mirrors `MAX_BLOCK_DEPTH`).
@@ -1864,7 +1864,9 @@ impl<'a> Parser<'a> {
                     .and_then(|rest| rest.strip_prefix('('))
                     .and_then(|rest| rest.strip_suffix(')'));
                 if let Some(argument) = argument {
-                    if let Ok(predicate) = syn::parse_str::<syn::Meta>(argument).map_err(|_| String::new()).and_then(|meta| crate::cfg_expr(&meta)) {
+                    if let Ok(predicate) =
+                        syn::parse_str::<syn::Meta>(argument).map_err(|_| ()).and_then(|meta| crate::cfg_expr(&meta).map_err(|_| ()))
+                    {
                         if !self.cfg.holds(&predicate) {
                             gated_out = true;
                         }

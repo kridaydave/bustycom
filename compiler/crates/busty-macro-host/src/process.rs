@@ -208,10 +208,13 @@ impl HostProcess {
             .stderr(Stdio::null())
             .spawn()
             .map_err(|e| {
-                // The host never ran, so nothing about the macro failed: this is
-                // the loading side, and it reads `BUSTY002`, not `BUSTY004`.
+                // The host never ran, so nothing about the macro failed and nothing
+                // about the crate was learned: the machine could not start a
+                // process. `BUSTY006` — not `BUSTY004` (the macro failed) and not
+                // `BUSTY002` (the construct is unimplemented), neither of which is
+                // true here.
                 MacroError::new(
-                    ErrorCode::Load,
+                    ErrorCode::HostFailure,
                     format!("could not start the proc-macro host `{}`: {e}", binary.display()),
                 )
             })?;

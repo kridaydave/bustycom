@@ -7182,10 +7182,17 @@ self.is_place(base)
             return value;
         }
         if matches!(arg, TySrc::Const(_) | TySrc::ConstParam(_) | TySrc::ConstExpr(_)) {
-            refusal(
-                self.diags,
+            // A constant where a type argument belongs is rustc's E0747 and a const
+            // parameter there is E0573: both refuse the program, neither is a
+            // surface this build lacks.
+            let code = match arg {
+                TySrc::ConstParam(_) => Code::EXPECTED_TYPE_FOUND_VALUE,
+                _ => Code::CONSTANT_FOR_A_TYPE,
+            };
+            self.diags.error(
+                code,
                 span,
-                &format!(
+                format!(
                     "{} written where the type parameter `{}` of `{owner}` expects a type",
                     arg.describe(),
                     slot.name
@@ -7322,7 +7329,11 @@ self.is_place(base)
                 None
             }
             TySrc::ConstParam(name) => {
-                refusal(self.diags, span, &format!("the const parameter `{name}` used where a type is expected"));
+                self.diags.error(
+                    Code::EXPECTED_TYPE_FOUND_VALUE,
+                    span,
+                    format!("the const parameter `{name}` used where a type is expected"),
+                );
                 None
             }
             TySrc::Unit => Some(Ty::Unit),
@@ -12183,10 +12194,10 @@ self.is_place(base)
         // at each instantiation.
         if let busty_syntax::TySrc::Named(head) = self_src {
             if self.names_type_param(head) {
-                refusal(
-                    self.diags,
+                self.diags.error(
+                    Code::UNCODED,
                     span,
-                    &format!("an array length that reads the associated constant `{name}` of a generic parameter (`[_; {head}::{name}]`): a generic parameter may not be used in a const operation"),
+                    format!("an array length that reads the associated constant `{name}` of a generic parameter (`[_; {head}::{name}]`): a generic parameter may not be used in a const operation, which rustc refuses with no code"),
                 );
                 return None;
             }
@@ -12293,7 +12304,7 @@ self.is_place(base)
         match value {
             Some(busty_resolve::ConstVal::Int(value)) if value >= 0 => Some(value as u64),
             Some(busty_resolve::ConstVal::Int(_)) => {
-                self.diags.error(Code::LITERAL_OUT_OF_RANGE, span, format!("a negative length (`{written}`)"));
+                self.diags.error(Code::UNCODED, span, format!("a negative length (`{written}`)"));
                 None
             }
             Some(busty_resolve::ConstVal::Bool(_)) => {
@@ -12399,7 +12410,7 @@ self.is_place(base)
                 let key = (base, trait_def, name.to_owned());
                 if self.expanding_assoc_consts.iter().any(|seen| *seen == key) {
                     self.diags.error(
-                        Code::UNSUPPORTED,
+                        Code::RECURSIVE_ALIAS,
                         span,
                         format!("a constant whose value depends on itself (`{written}`)"),
                     );
@@ -24198,7 +24209,7 @@ self.is_place(base)
             if !self.const_cycle {
                 self.const_cycle = true;
                 self.diags.error(
-                    Code::UNSUPPORTED,
+                    Code::RECURSIVE_ALIAS,
                     item_span,
                     format!("a constant whose value depends on itself (`{name}`)"),
                 );
@@ -25526,7 +25537,7 @@ self.is_place(base)
                     let value = value.get();
                     if value < int.min() || value > int.max() {
                         self.diags.error(
-                            Code::LITERAL_OUT_OF_RANGE,
+                            Code::UNCODED,
                             literal.span,
                             format!("literal out of range for `{}`: {value}", int.name()),
                         );
@@ -25627,7 +25638,7 @@ self.is_place(base)
                 for bound in [low, high] {
                     if bound < min || bound > max {
                         self.diags.error(
-                            Code::LITERAL_OUT_OF_RANGE,
+                            Code::UNCODED,
                             *span,
                             format!("literal out of range for `{}`: {bound}", self.shown(scrutinee_ty)),
                         );
@@ -29133,7 +29144,7 @@ self.function_item_of(segments)
                 if let (Ty::Float(FloatTy::F32), Some(written)) = (to, unsuffixed_float) {
                     if written.is_finite() && (written as f32).is_infinite() {
                         let message = format!("literal out of range for `f32`: {written}");
-                        self.diags.error(Code::LITERAL_OUT_OF_RANGE, value.span, message);
+                        self.diags.error(Code::UNCODED, value.span, message);
                         return Err(());
                     }
                 }
@@ -30644,10 +30655,10 @@ self.function_item_of(segments)
                         // rustc refuses it, whatever the instantiation would make
                         // of it.
                         if head != "Self" && self.names_type_param(head) {
-                            refusal(
-                                self.diags,
+                            self.diags.error(
+                                Code::UNCODED,
                                 *len_span,
-                                &format!("a repeat length that reads the associated constant `{name}` of a generic parameter (`[_; {head}::{name}]`): a generic parameter may not be used in a const operation"),
+                                format!("a repeat length that reads the associated constant `{name}` of a generic parameter (`[_; {head}::{name}]`): a generic parameter may not be used in a const operation, which rustc refuses with no code"),
                             );
                             return Err(());
                         }
@@ -30794,10 +30805,13 @@ self.function_item_of(segments)
             }
             ExprKind::Index { base, index } => {
                 if matches!(index.kind, ExprKind::Range { .. }) {
-                    refusal(
-                        self.diags,
+                    // rustc's E0277: a bare `[T]` place has no size, so the range
+                    // index has to be borrowed. Always the program's error, never a
+                    // surface this build is missing.
+                    self.diags.error(
+                        Code::TRAIT_NOT_IMPLEMENTED,
                         span,
-                        "a slice that is not borrowed (`a[1..3]`): borrow it (`&a[1..3]`), because a bare slice has no size",
+                        "a slice that is not borrowed (`a[1..3]`): rustc's E0277, because a bare slice has no size, so borrow it (`&a[1..3]`)",
                     );
                     return Err(());
                 }
@@ -31831,7 +31845,13 @@ self.function_item_of(segments)
             }
             }
             ExprKind::Unsupported(what) => {
-                refusal(self.diags, span, what);
+                // The sentence may be rustc's own refusal of an invalid program
+                // rather than a surface this build lacks; the syntax crate owns
+                // which ones those are, so no report site has to know.
+                match busty_syntax::invalid_program_code(what) {
+                    Some(code) => self.diags.error(code, span, what.clone()),
+                    None => refusal(self.diags, span, what),
+                }
                 return Err(());
             }
             ExprKind::NotAValue => {
@@ -32918,10 +32938,14 @@ impl Finalize<'_> {
         if !self.gated_return || self.value_sourced(value, 0) {
             return;
         }
-        refusal(
-            self.diags,
+        // rustc's E0515, "cannot return value referencing local variable": the
+        // place is this frame's, so the borrow cannot outlive the call. The sentence
+        // is this build's own because rustc's code arrives from a borrow checker
+        // this build has not built, but the claim is rustc's and the code says so.
+        self.diags.error(
+            Code::RETURNS_A_BORROW_OF_A_LOCAL,
             value.span,
-            "a returned borrow of a place this function owns (a returned reference may only borrow from a `&` parameter or the receiver, and this build checks no lifetimes)",
+            "a returned borrow of a place this function owns: a returned reference may only borrow from a `&` parameter or the receiver, and this build checks no lifetimes",
         );
         self.ok = false;
     }
@@ -33063,7 +33087,7 @@ impl Finalize<'_> {
                         _ => value.to_string(),
                     };
                     let message = format!("literal out of range for `{}`: {written}", int.name());
-                    self.lint(self.lints.overflowing_literals, Code::LITERAL_OUT_OF_RANGE, expr.span, message);
+                    self.lint(self.lints.overflowing_literals, Code::UNCODED, expr.span, message);
                 }
             }
             TExprKind::Float(value) => {
@@ -33084,7 +33108,7 @@ impl Finalize<'_> {
                 };
                 if out_of_range {
                     let message = format!("literal out of range for `{}`: {value}", float.name());
-                    self.lint(self.lints.overflowing_literals, Code::LITERAL_OUT_OF_RANGE, expr.span, message);
+                    self.lint(self.lints.overflowing_literals, Code::UNCODED, expr.span, message);
                 }
             }
             TExprKind::Break => {}
@@ -33167,7 +33191,7 @@ impl Finalize<'_> {
                         };
                         if !magnitude_fits {
                             let message = format!("literal out of range for `{}`: {negated}", int.name());
-                            self.lint(self.lints.overflowing_literals, Code::LITERAL_OUT_OF_RANGE, expr.span, message);
+                            self.lint(self.lints.overflowing_literals, Code::UNCODED, expr.span, message);
                         }
                     }
                     inner.ty = expr.ty;
@@ -33185,7 +33209,7 @@ impl Finalize<'_> {
                         };
                         if out_of_range {
                             let message = format!("this arithmetic operation will overflow `{}`", int.name());
-                            self.lint(self.lints.arithmetic_overflow, Code::LITERAL_OUT_OF_RANGE, expr.span, message);
+                            self.lint(self.lints.arithmetic_overflow, Code::UNCODED, expr.span, message);
                         }
                     }
                 }
@@ -33222,7 +33246,7 @@ impl Finalize<'_> {
                                 };
                                 if out_of_range {
                                     let message = format!("this arithmetic operation will overflow `{}`", int.name());
-                                    self.lint(self.lints.arithmetic_overflow, Code::LITERAL_OUT_OF_RANGE, expr.span, message);
+                                    self.lint(self.lints.arithmetic_overflow, Code::UNCODED, expr.span, message);
                                 }
                             }
                             BinOp::Shl | BinOp::Shr => {
@@ -33236,7 +33260,7 @@ impl Finalize<'_> {
                                         "this arithmetic operation will overflow `{}`: a shift by {rhs}",
                                         int.name()
                                     );
-                                    self.lint(self.lints.arithmetic_overflow, Code::LITERAL_OUT_OF_RANGE, expr.span, message);
+                                    self.lint(self.lints.arithmetic_overflow, Code::UNCODED, expr.span, message);
                                 }
                             }
                             BinOp::Div | BinOp::Rem => {
@@ -33255,7 +33279,7 @@ impl Finalize<'_> {
                                     };
                                     self.lint_with_label(
                                         self.lints.unconditional_panic,
-                                        Code::LITERAL_OUT_OF_RANGE,
+                                        Code::UNCODED,
                                         expr.span,
                                         panic_sentence,
                                         label,
@@ -33272,7 +33296,7 @@ impl Finalize<'_> {
                                     );
                                     self.lint_with_label(
                                         self.lints.unconditional_panic,
-                                        Code::LITERAL_OUT_OF_RANGE,
+                                        Code::UNCODED,
                                         expr.span,
                                         panic_sentence,
                                         label,
@@ -33628,7 +33652,7 @@ impl Finalize<'_> {
                         for (value, span) in pattern_literals(&arm.pattern) {
                             if value < int.min() || value > int.max() {
                                 let message = format!("literal out of range for `{}`: {value}", int.name());
-                                self.lint(self.lints.overflowing_literals, Code::LITERAL_OUT_OF_RANGE, span, message);
+                                self.lint(self.lints.overflowing_literals, Code::UNCODED, span, message);
                             }
                         }
                     }
@@ -34375,11 +34399,13 @@ fn report_unmet_bound(
     if let Some(lifetime) = res.higher_ranked_breaks(arg, bound) {
         if res.bound_holds_in(arg, bound, bound_args, subst) {
             let name = res.bound_name(bound, &settled_bound_args(res, bound_args, subst), params);
-            refusal(
-                diags,
+            // rustc's sentence here carries no code, and the shape is never legal:
+            // the impl names one lifetime and the bound asks for all of them.
+            diags.error(
+                Code::UNCODED,
                 span,
-                &format!(
-                    "a higher-ranked bound whose type is implemented for one lifetime only (`for<'_> {arg_name}: {name}` against an impl that names `{lifetime}`)"
+                format!(
+                    "a higher-ranked bound whose type is implemented for one lifetime only (`for<'_> {arg_name}: {name}` against an impl that names `{lifetime}`); rustc refuses this too, with no code"
                 ),
             );
             return;

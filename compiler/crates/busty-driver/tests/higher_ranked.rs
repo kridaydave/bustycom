@@ -218,8 +218,10 @@ fn main() {
 "#;
     let (code, stderr) = refuse(source, "one-lifetime");
     assert_eq!(code, Some(1), "an impl for one lifetime does not answer a bound for every one:\n{stderr}");
+    // `BUSTY003` is the code for "rustc refuses this too, with no code of its own",
+    // which is exactly this shape: not a surface this build lacks, and not a defect.
     assert!(
-        stderr.contains("BUSTY002") && stderr.contains("higher-ranked bound") && stderr.contains("'static"),
+        stderr.contains("BUSTY003") && stderr.contains("higher-ranked bound") && stderr.contains("'static"),
         "and the refusal names the higher-ranked shape and the lifetime the impl wrote:\n{stderr}"
     );
     // rustc refuses the same program, uncoded: `implementation of `Tr` is not
