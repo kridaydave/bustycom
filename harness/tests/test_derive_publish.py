@@ -23,12 +23,17 @@ class Shell:
     """A `run(argv) -> (code, output)` that answers the way git and gh would."""
 
     def __init__(self, push_master=(0, ""), existing_pr="", status=" M conformance/scoreboard.json\n",
-                 ls_remote="0123456789abcdef", pr_create=(0, "https://github.com/o/r/pull/41\n")):
+                 ls_remote="0123456789abcdef", pr_create=(0, "https://github.com/o/r/pull/41\n"),
+                 rebase=(0, ""), fetch=(0, ""), master_sha="fedcba9876543210"):
         self.push_master = push_master
         self.existing_pr = existing_pr
         self.status = status
         self.ls_remote = ls_remote
         self.pr_create = pr_create
+        self.rebase = rebase
+        self.fetch = fetch
+        self.master_sha = master_sha
+        self.pushes = 0
         self.calls = []
 
     def __call__(self, argv):
@@ -36,13 +41,26 @@ class Shell:
         if argv[:2] == ["git", "status"]:
             return 0, self.status
         if argv[:2] == ["git", "push"] and argv[-1] in ("master", "HEAD:master"):
-            return self.push_master
+            # A list is a sequence of answers, one per attempt: the retry is the subject
+            # of some tests and a push that answers twice is what it looks like.
+            if isinstance(self.push_master, list):
+                answer = self.push_master[min(self.pushes, len(self.push_master) - 1)]
+            else:
+                answer = self.push_master
+            self.pushes += 1
+            return answer
+        if argv[:2] == ["git", "fetch"]:
+            return self.fetch
+        if argv[:2] == ["git", "rebase"]:
+            return self.rebase
         if argv[:2] == ["git", "ls-remote"]:
             if self.ls_remote is None:
                 return 2, "fatal: unable to access 'https://github.com/o/r.git'\n"
             ref = argv[-1] if len(argv) > 2 else "refs/heads/master"
             return 0, "%s\t%s\n" % (self.ls_remote, ref)
         if argv[:2] == ["git", "rev-parse"]:
+            if argv[-1] == "origin/master":
+                return 0, self.master_sha + "\n"
             return 0, "0123456789abcdef\n"
         if argv[:2] == ["git", "show"]:
             return 0, "{}"
@@ -199,6 +217,87 @@ class PublishTest(unittest.TestCase):
         self.assertIn("its `selftest` never concluded", body)
         self.assertIn("**no gate verdict came with these numbers**", body)
         self.assertNotIn("whose `selftest` passed", body)
+
+    def test_a_push_that_is_only_behind_master_is_retried_against_a_fresh_master(self):
+        """The race, not the door.
+
+        A measurement takes ten minutes and master takes landings the whole time, so
+        `non-fast-forward` is the ordinary answer to this push: the commit is behind, not
+        refused. One fetch, one rebase of the run's own commit onto the master as it now
+        stands, and the question asked again — which is also what tells the two refusals
+        apart for the next reader, because a `GITHUB_TOKEN` on a protected branch answers
+        `GH006` whether or not it is behind.
+        """
+        behind = ("To https://github.com/kridaydave/bustycom\n"
+                  " ! [rejected]        HEAD -> master (non-fast-forward)\n"
+                  "hint: Updates were rejected because a pushed branch tip is behind its remote\n")
+        shell = Shell(push_master=[(1, behind), (0, "")])
+        code, notes = self.run_publish(shell)
+        self.assertEqual(code, 0, notes)
+        self.assertTrue(any("master moved during this measurement" in note for note in notes), notes)
+        self.assertTrue(any(note.startswith("pushed to master") and "on one retry" in note
+                            for note in notes), notes)
+        self.assertEqual(len(shell.ran("git", "fetch")), 1, "the retry did not refresh master")
+        rebases = [call for call in shell.ran("git", "rebase") if call[2:4] == ["--onto", "origin/master"]]
+        self.assertEqual(len(rebases), 1, "the commit was not re-applied on the master as it stood")
+        self.assertEqual(rebases[0][-2:], ["HEAD^", "HEAD"],
+                         "the rebase is not the run's own commit and nothing under it")
+        self.assertEqual(shell.pushes, 2, "the push was not asked a second time")
+        self.assertEqual(shell.ran("gh", "pr", "create"), [],
+                         "a retry that landed still opened a pull request")
+
+    def test_a_protected_branch_refusal_is_not_a_race_and_is_not_retried(self):
+        shell = Shell(push_master=(1, "remote: error: GH006: Protected branch update failed\n"))
+        code, notes = self.run_publish(shell)
+        self.assertEqual(code, 0, notes)
+        self.assertEqual(shell.ran("git", "rebase"), [],
+                         "a protected branch was re-stacked as if master had merely moved")
+        self.assertEqual(shell.pushes, 1, "the door that cannot open was knocked on twice")
+
+    def test_a_retry_that_is_refused_too_takes_the_pull_request_door(self):
+        behind = " ! [rejected]        HEAD -> master (non-fast-forward)\n"
+        shell = Shell(push_master=[(1, behind),
+                                   (1, "remote: error: GH006: 2 of 2 required status checks are expected.\n")])
+        code, notes = self.run_publish(shell)
+        self.assertEqual(code, 0, notes)
+        self.assertTrue(any("refused the retry too" in note and "GH006" in note for note in notes), notes)
+        self.assertEqual(len(shell.ran("gh", "pr", "create")), 1, "nothing landed and nothing opened")
+        self.assertFalse(any(note.startswith("pushed to master") for note in notes), notes)
+
+    def test_a_commit_that_does_not_re_apply_takes_the_pull_request_door(self):
+        """A conflict is a landing that carried these same five files, and there is nothing
+        honest to resolve there: the push is not retried on a tree nobody wrote."""
+        behind = " ! [rejected]        HEAD -> master (non-fast-forward)\n"
+        shell = Shell(push_master=[(1, behind), (0, "")],
+                      rebase=(1, "CONFLICT (content): Merge conflict in conformance/floor.json\n"))
+        code, notes = self.run_publish(shell)
+        self.assertEqual(code, 0, notes)
+        self.assertTrue(any("does not re-apply" in note for note in notes), notes)
+        self.assertEqual(shell.pushes, 1, "a commit that did not re-apply was pushed anyway")
+        self.assertEqual(len(shell.ran("git", "rebase", "--abort")), 1,
+                         "a half-finished rebase was left in the checkout")
+        self.assertEqual(len(shell.ran("gh", "pr", "create")), 1)
+
+    def test_the_body_says_which_master_the_commit_was_re_applied_on(self):
+        """The base of the branch is no longer the tree that was measured, and the body is
+        where a reader goes to find out which tree the numbers describe."""
+        body = derive_publish.body_of("https://example/run/1", "2a14b1eb5aaaaaaaaaaaaaaaaaaa",
+                                      measured="2a14b1eb5aaaaaaaaaaaaaaaaaaa",
+                                      base="0ddba11c0ffee00000000000000000000000")
+        self.assertIn("master moved while they were being taken", body)
+        self.assertIn("the base of this branch", body)
+        self.assertNotIn("and that commit is the base of this branch", body)
+
+    def test_an_admitted_failure_says_the_tree_did_not_pass(self):
+        """The writer measured a tree whose `selftest` failed on the record it rewrites.
+        That is not a certificate, and the body has to say which of the two it is."""
+        body = derive_publish.body_of("https://example/run/1", "2a14b1eb5aaaaaaaaaaaaaaaaaaa",
+                                      verdict="failure")
+        self.assertIn("that run's `selftest` failed", body)
+        self.assertIn("**no gate verdict came with these numbers**", body)
+        self.assertNotIn("whose `selftest` passed", body)
+        self.assertNotIn("never concluded", body,
+                         "an admitted failure is said to have been cancelled")
 
     def test_the_row_names_the_path_the_binary_came_by(self):
         """The job summary is where a reader looks first, so the exceptional path is named

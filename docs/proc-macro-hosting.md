@@ -181,6 +181,7 @@ followed by a complete expansion).
 | no linked crate declares the derive, or two do, or the kind is wrong | `BUSTY002` | the derive and the crates that were searched |
 | the dylib is not a proc-macro crate, or the host died | `BUSTY002`/`BUSTY004` | the path, and the host's exit |
 | the host binary could not be started | `BUSTY002` | the path and the spawn error |
+| the host speaks another release of the protocol, or names none | `BUSTY002` (`host/protocol-mismatch`) | the host's path and both sides' identifiers |
 
 Two codes, because the two failures are different facts: `BUSTY004` is the macro
 failing, `BUSTY002` is this compiler not implementing what it was asked. Both are
@@ -194,21 +195,54 @@ errors with a `code.code`, so cargo classifies on them rather than on prose.
   runs too long. The stderr pipe is `/dev/null` for the same reason it must not be
   left unread — a macro that prints a hundred thousand lines expands normally
   instead of blocking on a full pipe nobody drains.
-- **The pin is enforced by the measurement and not by the compiler.** A dylib
+- **The pin is the release identifier both ends read, and the measurement.** A dylib
   built by a different rustc generation than the host can abort the host on
   expansion, or expand correctly and misbehave silently — the client entry point
-  and the declaration type are not one shape across releases. `ProcMacroCrate::load`'s `# Safety` states
-  that the caller owns that precondition, because nothing on the compiler's path
-  verifies it — the dylib's protocol carries no release to read. So
-  `scripts/macro_host_cost.py` compares, on every `--check` as well as on every
+  and the declaration type are not one shape across releases. The dylib itself
+  cannot say which compiler built it: rustc's declaration symbol names a crate, not
+  a release, so the identifier is on the pipe instead. Every request and every
+  answer of the host protocol carries
+
+  `busty-macro-host <version> protocol <n> rustc <release>`
+
+  and each end builds it from *its own* compilation — this crate's version, the
+  transport's `PROTOCOL_VERSION` (bumped when a request or an answer changes shape,
+  not when the release does), and the release `build.rs` recorded for the rustc that
+  compiled that side. Inside one build the two ends link one copy of the crate and
+  name one release; across two builds they can agree only if all three values
+  agree, which is the point. Two refusals follow from it, and neither is a `dlopen`:
+
+  - the **host** compares a request's identifier with its own in `dispatch`, before
+    `ensure_loaded` can open anything, and answers `host/protocol-mismatch` — "this
+    host speaks `…` and the compiler that spawned it speaks `…`: the proc-macro
+    bridge is one release on both sides, and a dylib is not loaded across the
+    difference". A request that names no identifier is refused the same way: a
+    client that cannot say which release it is cannot be ordered against this
+    loader;
+  - the **compiler** refuses an answer from a host whose identifier is not its own,
+    or that carries none. This is the direction that matters in a workspace: a
+    `target/<profile>/busty-macro-host` left behind by an older `bustc` is found
+    beside the compiler and would otherwise answer as if it were this release. The
+    diagnostic is the loading side's, `BUSTY002`, naming the host's path and both
+    identifiers.
+
+  Because the identifier names the release that built the *host*, a host from
+  another generation is refused before it loads anything — and that release is the
+  `proc_macro` bridge the dylib was linked against, since the compiler builds the
+  dylib with its own pinned toolchain. `ProcMacroCrate::load`'s `# Safety` therefore
+  keeps the generation as a caller obligation only for a caller that loads directly,
+  as the tests and the measurement do. `scripts/macro_host_cost.py` compares, on
+  every `--check` as well as on every
   measurement, the three releases the artifact claims for the bridge —
   `subject.built_by_rustc` for the dylib, `host.host_rustc` for the host, and every
   stage's `rustc` for the binary that served it — against
   `compiler/rust-toolchain.toml`, and refuses an artifact that disagrees with the
-  committed pin however consistent it is with itself. The artifact also records
+  committed pin however consistent it is with itself, and the process stage asks
+  the host binary for its identifier (`--version`) rather than keeping a second copy
+  of the string that could drift from it. The artifact also records
   `host.ambient_rustc`, the machine's *default* rustc: it built neither side of the
   bridge and no build here uses it, so it is recorded to be distinguished from the
-  pin and never compared to it. The compiler takes the dylib it is handed.
+  pin and never compared to it.
 - **Derive expansion is bounded by depth and, separately, by a crate-wide total.**
   A derive may return an item that carries a derive, so the pass runs to a fixpoint;
   a chain that keeps producing derives is refused at a depth of 64, and one crate may
@@ -245,6 +279,66 @@ errors with a `code.code`, so cargo classifies on them rather than on prose.
   object that names only part of its run. The workflow uploads a run's artifact
   only when its measurement step succeeded, so a cancelled or failed run does not
   publish a reading as if it were the run's result.
+
+## A proc-macro crate this compiler builds
+
+Everything above is the rustc-built path. `bustc` now also *builds* a
+`--crate-type proc-macro` crate, and what it builds is a real dylib with a real
+`proc_macro` crate of its own. Three things had to exist, each of them a wall a
+proc-macro crate hit first:
+
+- **`#[proc_macro_derive(Name, attributes(…))]` is a classified attribute.** It is
+  accepted on a `pub fn` of a proc-macro build and recorded as a declaration
+  (`busty_resolve::Resolution::proc_macro_derives`) — the macro's name, the
+  function that expands it, and its helper attributes. The argument text is read by
+  one function, `busty_resolve::proc_macro_derive_spec`, so the grammar cannot be
+  accepted by the generator and refused by the checker. Outside a
+  `--crate-type proc-macro` build it is refused **by name**, because a library that
+  exports nothing a loader reads is the silent failure the check exists to prevent;
+  `#[proc_macro]` and `#[proc_macro_attribute]` are refused **by kind**.
+- **The crate links as a shared object.** Two separate faults, both in the native
+  encoder, made every earlier attempt end in `ld: … bad value`. A shared object
+  resolves its own definitions to itself (`-Wl,-Bsymbolic` on the link line), and a
+  global the object does *not* define — `stderr`, in the panic machinery every crate
+  carries — is read through the global offset table
+  (`RelocKind::GotPcRel`, `R_X86_64_REX_GOTPCRELX`) rather than PC-relatively.
+  `NativeBackend::shared()` is the one switch, set from `Artifact::Shared`, so an
+  executable's code is unchanged.
+- **The `proc_macro` surface is real inside a proc-macro build.** The splice is
+  flavour-dependent: outside one, every bridge member panics exactly as rustc's does
+  (that behaviour is pinned by the `conformance/corpus/proc_macro/` cases); inside
+  one, `TokenStream` is a `Vec` of `TokenTree` — `from_str` lexes Rust token text
+  (idents and raw idents, lifetimes as a joint quote plus an ident, every quoted
+  literal form keeping its exact spelling, numbers through radix/fraction/exponent/
+  suffix, punctuation with joint spacing, nested groups, both comment forms), the
+  walk hands the trees out in order, and `Display` renders text that lexes back to
+  the same trees. `Group`, `Ident`, `Literal`, `Punct`, `Span`, `Delimiter` and
+  `Spacing` are the rustc surface at their rustc signatures. The build surface
+  forces the floor parts it reaches (`alloc`, `rc`, `text`, `exact_size`,
+  `builders`, `scalar_rows`) for that one crate type, so no other crate pays for
+  them, and the surface is shared (`Rc`) because this build clones no `Vec<T>`.
+
+What a loader gets. The compiler embeds a declaration table in the artifact — a
+marker line, one line per macro (`name|kind|helper,helper`), an end line — generated
+from the declarations above and kept live by a `pub fn __busty_proc_macro_decls` the
+crate never calls (`busty_driver::prelude::PROC_MACRO_DECLS_MARKER`, `…_END`).
+`busty_macro_host::bustc_declarations` reads that table out of the file's bytes, and
+`ProcMacroCrate::load` prefers it over rustc's `__rustc_proc_macro_decls_*` symbol —
+a `bustc` dylib exports no such symbol and could not, because the bridge is rustc's
+own client ABI. So a `bustc`-built dylib loads, and `macros()` lists its derives with
+their helper attributes.
+
+**Expansion is not wired yet, and the refusal says so.** `expand_derive` answers
+`host/bustc-abi` for a `bustc`-built crate: calling the crate's expander needs an
+entry point the loader can name, and the generated one is emitted `internal` under a
+def-id symbol — there is no exported-name channel for it yet. Two walls stand behind
+that one: `extern "C"` functions are refused by this build (so the entry point's ABI
+has to be scalar-only and documented), and `core::slice::from_raw_parts` is refused
+(so a caller's buffer is reached by raw pointer arithmetic, which this build does
+support). The surface itself is exercised inside the dylib today: the derive's body
+typechecks against real token trees and would read its own input, which is what
+`compiler/crates/busty-driver/tests/proc_macro_crate.rs` builds and what the crate
+`compiler/slice/derive` will be built with once the call path exists.
 
 ## What the next thread builds on
 

@@ -836,8 +836,24 @@ def stage_reading(stage, dylib, reps):
             "expansions": EXPECTED_EXPANSIONS[stage], "error": None, "rustc": row.get("rustc")}
 
 
+def host_identity():
+    """The release identifier the host names for itself, exactly as it prints it.
+
+    Every request carries it and the host compares it before it opens a dylib, so
+    the measurement asks the binary rather than writing the string down a second
+    time: a generator that composed its own would go on measuring a host it had
+    stopped agreeing with.
+    """
+    done = run([HOST, "--version"])
+    identity = done.stdout.strip()
+    if done.returncode != 0 or not identity:
+        raise SystemExit("`%s --version` named no release: %r" % (HOST, done.stdout + done.stderr))
+    return identity
+
+
 def process_reading(dylib, reps):
     """A child host, one request over its pipe, the peak it reports for itself."""
+    identity = host_identity()
     readings = []
     rss = []
     wall = []
@@ -848,8 +864,8 @@ def process_reading(dylib, reps):
             [HOST, "serve"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL, text=True,
         )
-        request = {"seq": 0, "op": "derive", "dylib": dylib, "kind": "derive", "name": "Greeting",
-                   "input": "struct Greeter;"}
+        request = {"seq": 0, "protocol": identity, "op": "derive", "dylib": dylib, "kind": "derive",
+                   "name": "Greeting", "input": "struct Greeter;"}
         answer, _ = child.communicate(json.dumps(request) + "\n")
         wall.append((time.monotonic() - started) * 1e3)
         # The answer is what follows the record separator on the line carrying this

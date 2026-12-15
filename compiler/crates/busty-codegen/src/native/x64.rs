@@ -72,7 +72,7 @@ impl Asm {
     fn byte_needs_rex(reg: u32) -> bool { (reg & 7) >= 4 }
     fn reg_reg(&mut self, reg: u32, rm: u32) { self.b(0xC0 | (((reg & 7) as u8) << 3) | (rm as u8 & 7)); }
     pub fn emit_reloc32(&mut self, name: &str, kind: RelocKind, add: i32) {
-        let eff_add = match kind { RelocKind::Pc32 | RelocKind::Plt32 => add - 4, RelocKind::Abs64 => add };
+        let eff_add = match kind { RelocKind::Pc32 | RelocKind::Plt32 | RelocKind::GotPcRel => add - 4, RelocKind::Abs64 => add };
         let off = self.here();
         self.code.extend_from_slice(&eff_add.to_le_bytes());
         self.relocs.push(Reloc { offset: off, kind, sym: name.to_string(), addend: eff_add });
@@ -176,6 +176,10 @@ impl Asm {
     pub fn call_sym(&mut self,name:&str){ self.b(0xE8); self.emit_reloc32(name,RelocKind::Plt32,0); }
     pub fn call_reg(&mut self,r:u32){ self.rex(false,false,false,(r>>3)&1==1); self.b(0xFF); self.reg_reg(2,r); }
     pub fn lea_sym(&mut self,d:u32,name:&str,kind:RelocKind){ self.rex(true,((d>>3)&1)==1,false,false); self.b(0x8D); self.b((((d&7) as u8)<<3)|5); self.emit_reloc32(name,kind,0); }
+    /// `mov reg, [rip + GOT(sym)]`: the symbol's address, read out of the global
+    /// offset table. The encoding is `lea_sym`'s with the load opcode, and the
+    /// relocation that makes `[rip + disp]` a GOT entry rather than the symbol.
+    pub fn mov_r64_sym_got(&mut self,d:u32,name:&str){ self.rex(true,((d>>3)&1)==1,false,false); self.b(0x8B); self.b((((d&7) as u8)<<3)|5); self.emit_reloc32(name,RelocKind::GotPcRel,0); }
     pub fn mov_r64_sym(&mut self,d:u32,name:&str,kind:RelocKind){ self.rex(true,((d>>3)&1)==1,false,false); self.b(0x8B); self.b((((d&7) as u8)<<3)|5); self.emit_reloc32(name,kind,0); }
     pub fn mov_mem_sym_r64(&mut self,m:Mem,src:u32){ self.op_rm(&[],0x89,true,src,m); }
     // SSE

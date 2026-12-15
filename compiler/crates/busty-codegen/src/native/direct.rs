@@ -20,7 +20,7 @@
 use busty_mir::{Callee, Operand as MirOperand, Place, Projection, Rvalue, Statement, Terminator};
 use busty_store::{DefId, Ty};
 
-use super::lower::{Block, Declare, Define, Instr, Module, Operand, Ty as IrTy};
+use super::lower::{Block, Declare, Define, Global, Init, Instr, Module, Operand, Ty as IrTy};
 use crate::{elem_ty, irwrite, moves_bytes, symbol_of_with, CodegenItem};
 
 /// The module text a body's run-time checks are emitted as — the panic helpers and
@@ -115,6 +115,7 @@ impl Builder<'_, '_> {
         }
         self.named_types();
         let define = self.define().ok()?;
+        self.statics()?;
         let mut module = self.module;
         // The runtime checks the body can reach, spliced in ahead of it in the
         // order the text writer emits them: the panic helper's own constants and
@@ -276,6 +277,153 @@ impl Builder<'_, '_> {
         Ok(())
     }
 
+    /// The storage this body's `static`s name: one `linkonce_odr` global each, and
+    /// the read-only arrays their values point into. The value is the same tree the
+    /// text writer places, so both backends emit the same bytes.
+    fn statics(&mut self) -> Option<()> {
+        let item = self.item;
+        let rows: Vec<u32> = item.mir.globals.iter().map(|(_, row)| *row).collect();
+        for row in rows {
+            let global = item.globals.get(row as usize)?;
+            let symbol = crate::global_symbol(item, global.def);
+            if self.module.globals.iter().any(|row| row.name == symbol) {
+                continue;
+            }
+            let (ty, init) = self.const_data(global.ty, &global.value)?;
+            self.module.globals.push(Global { name: symbol, linkage: "linkonce_odr".to_owned(), kind: "global".to_owned(), ty, init });
+        }
+        Some(())
+    }
+
+    /// One folded `static` value as the native module's own constant tree.
+    fn const_data(&mut self, ty: Ty, data: &busty_store::ConstData) -> Option<(IrTy, Init)> {
+        use busty_store::{ConstData, ElemTy, IntTy};
+        let ir_ty = self.ty(ty);
+        if irwrite::is_void(self.item, ty) {
+            return Some((IrTy::I8, Init::Zero));
+        }
+        let blob = |this: &mut Self, bytes: Vec<u8>, nul: bool| -> String {
+            let literal = match nul {
+                true => busty_mir::Literal::text(std::str::from_utf8(&bytes).unwrap_or_default()),
+                false => busty_mir::Literal::data(bytes),
+            };
+            let label = literal.label();
+            let emitted: Vec<u8> = literal.emitted().collect();
+            if !this.module.globals.iter().any(|row| row.name == label) {
+                this.module.globals.push(Global {
+                    name: label.clone(),
+                    linkage: "linkonce_odr".to_owned(),
+                    kind: "constant".to_owned(),
+                    ty: IrTy::Array(emitted.len() as u64, Box::new(IrTy::I8)),
+                    init: Init::Str(emitted),
+                });
+            }
+            label
+        };
+        match (ty, data) {
+            (Ty::Bool, ConstData::Bool(value)) => Some((IrTy::I1, Init::Int(u128::from(*value), IrTy::I1))),
+            (Ty::Char, ConstData::Char(value)) => Some((IrTy::I32, Init::Int(u128::from(*value), IrTy::I32))),
+            (Ty::Int(_), ConstData::Int(value, _)) => Some((ir_ty.clone(), Init::Int(*value as u128, ir_ty))),
+            (Ty::Option { elem }, ConstData::Option(inner)) => {
+                let element = elem_ty(self.item, elem);
+                let payload = match inner {
+                    Some(value) => self.const_data(element, value)?.1,
+                    None => Init::Zero,
+                };
+                Some((
+                    IrTy::Struct(vec![IrTy::I1, self.ty(element)]),
+                    Init::Agg(vec![(IrTy::I1, Init::Int(u128::from(inner.is_some()), IrTy::I1)), (self.ty(element), payload)]),
+                ))
+            }
+            (Ty::Adt(def), _) => {
+                let layout = self.item.layout(def)?.clone();
+                let (tag, payload) = match (layout.has_tag, data) {
+                    (false, ConstData::Agg(fields)) => (None, fields.as_slice()),
+                    (true, ConstData::Variant(tag, fields)) => (Some(*tag), fields.as_slice()),
+                    _ => return None,
+                };
+                let mut members: Vec<(IrTy, Init)> = Vec::new();
+                if let Some(tag) = tag {
+                    members.push((IrTy::I32, Init::Int(u128::from(tag), IrTy::I32)));
+                }
+                let chosen_variant = tag.unwrap_or(0);
+                for (index, variant) in layout.variants.iter().enumerate() {
+                    let chosen = index as u32 == chosen_variant;
+                    for (field, field_ty) in variant.fields.iter().enumerate() {
+                        match (chosen, payload.get(field)) {
+                            (true, Some(value)) => members.push(self.const_data(*field_ty, value)?),
+                            _ => members.push((self.ty(*field_ty), Init::Zero)),
+                        }
+                    }
+                }
+                Some((ir_ty, Init::Agg(members)))
+            }
+            (Ty::Tuple(row), ConstData::Agg(elements)) => {
+                let fields = self.item.tuples.get(row as usize)?.clone();
+                if fields.len() != elements.len() {
+                    return None;
+                }
+                let mut members = Vec::new();
+                for (field_ty, value) in fields.iter().zip(elements) {
+                    members.push(self.const_data(*field_ty, value)?);
+                }
+                Some((ir_ty, Init::Agg(members)))
+            }
+            (Ty::Array { elem, len }, ConstData::Agg(elements)) => {
+                if elements.len() as u64 != len {
+                    return None;
+                }
+                let element_ty = elem_ty(self.item, elem);
+                let member_ty = self.ty(element_ty);
+                let mut inits = Vec::new();
+                for value in elements {
+                    inits.push(self.const_data(element_ty, value)?.1);
+                }
+                Some((ir_ty, Init::Arr(member_ty, inits)))
+            }
+            (Ty::Array { elem, len }, ConstData::Repeat(value, count)) => {
+                if *count != len {
+                    return None;
+                }
+                let element_ty = elem_ty(self.item, elem);
+                let member_ty = self.ty(element_ty);
+                let one = self.const_data(element_ty, value)?.1;
+                Some((ir_ty, Init::Arr(member_ty, vec![one; len as usize])))
+            }
+            (Ty::Array { elem: ElemTy::Int(IntTy::U8), len }, ConstData::Bytes(bytes)) => {
+                if bytes.len() as u64 != len {
+                    return None;
+                }
+                let inits = bytes.iter().map(|byte| Init::Int(u128::from(*byte), IrTy::I8)).collect();
+                Some((ir_ty, Init::Arr(IrTy::I8, inits)))
+            }
+            (Ty::Str, ConstData::Bytes(bytes)) => {
+                let label = blob(self, bytes.clone(), true);
+                Some((
+                    IrTy::Struct(vec![IrTy::Ptr, IrTy::I64]),
+                    Init::Agg(vec![(IrTy::Ptr, Init::Ptr(label)), (IrTy::I64, Init::Int(bytes.len() as u128, IrTy::I64))]),
+                ))
+            }
+            (Ty::Slice { elem: ElemTy::Int(IntTy::U8), .. }, ConstData::Bytes(bytes)) => {
+                let label = blob(self, bytes.clone(), false);
+                Some((
+                    IrTy::Struct(vec![IrTy::Ptr, IrTy::I64]),
+                    Init::Agg(vec![(IrTy::Ptr, Init::Ptr(label)), (IrTy::I64, Init::Int(bytes.len() as u128, IrTy::I64))]),
+                ))
+            }
+            (Ty::RefTo { pointee, .. }, ConstData::Bytes(bytes)) => {
+                let target = *self.item.pointees.get(pointee as usize)?;
+                match target {
+                    Ty::Array { elem: ElemTy::Int(IntTy::U8), len } if len as usize == bytes.len() => {}
+                    _ => return None,
+                }
+                let label = blob(self, bytes.clone(), false);
+                Some((IrTy::Ptr, Init::Ptr(label)))
+            }
+            _ => None,
+        }
+    }
+
     /// Whether `ty` is, or holds, a builtin container's type.
     fn mentions_builtin(&self, ty: Ty, depth: u32) -> bool {
         if depth > 8 {
@@ -336,6 +484,13 @@ impl Builder<'_, '_> {
             }
             let mut dest = String::from("l");
             irwrite::dec(&mut dest, index as u64);
+            // A `static`'s local is not a frame slot: it is the address of the
+            // one global the whole program shares.
+            if let Some(row) = item.mir.globals.iter().find(|(slot, _)| slot.0 == index as u32).map(|(_, row)| *row) {
+                let symbol = crate::global_symbol(item, item.globals[row as usize].def);
+                entry.push(Instr::Gep { dest, ty: IrTy::I8, base: Operand::Global(symbol), indices: vec![(IrTy::I64, Operand::Int(0))] });
+                continue;
+            }
             entry.push(Instr::Alloca { dest, ty: self.ty(ty) });
         }
         for index in 0..item.mir.params {
@@ -1067,9 +1222,14 @@ impl Builder<'_, '_> {
             // `str` and `dyn Trait` are unsized: they are never values, so neither
             // has an LLVM type — a body carrying one is a refusal the checker owes.
             Ty::Unit | Ty::Never | Ty::StrPointee | Ty::DynPointee { .. } => IrTy::Void,
+            // A reference to a value with no size is the pair `irwrite::ty` spells:
+            // the data word beside the pointee's length.
+            Ty::Ref { .. } | Ty::RawPtr { .. } if irwrite::fat_ref(self.item, ty) => IrTy::Struct(vec![IrTy::Ptr, IrTy::I64]),
             Ty::Ref { .. } | Ty::FnPtr(_) | Ty::FnItem(_) | Ty::Ptr(_) | Ty::Box(_) | Ty::RefTo { .. } | Ty::RawPtr { .. } | Ty::PrimRef { .. } => IrTy::Ptr,
             Ty::Array { elem, len } => IrTy::Array(len, Box::new(self.ty(elem_ty(self.item, elem)))),
-            Ty::Slice { .. } | Ty::Str | Ty::StrMut | Ty::BoxSlice { .. } | Ty::BoxStr => IrTy::Struct(vec![IrTy::Ptr, IrTy::I64]),
+            Ty::Slice { .. } | Ty::Str | Ty::StrMut | Ty::BoxSlice { .. } | Ty::BoxStr | Ty::BoxUnsized(_) => {
+                IrTy::Struct(vec![IrTy::Ptr, IrTy::I64])
+            }
             Ty::Vec { .. } | Ty::String => IrTy::Struct(vec![IrTy::Ptr, IrTy::I64, IrTy::I64]),
             Ty::Option { elem } => IrTy::Struct(vec![IrTy::I1, self.value_ty(elem_ty(self.item, elem))]),
             Ty::OptRef { .. } => IrTy::Struct(vec![IrTy::I1, IrTy::Ptr]),

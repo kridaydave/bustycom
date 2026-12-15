@@ -6,8 +6,8 @@ makes most of them `mergeable_state: dirty`, and each rebase pays a full re-gate
 2 succeeded**, one push run every 6.9 minutes, each landing killing the previous landing's
 run before it measured anything. One pull-request-shaped gate is about **1,900
 runner-seconds (~32 runner-minutes)** — `build` 50 s, `selftest` 385 s, `memory` 400 s in
-parallel, `distance` 70 s, `in-process` ~400 s (two arms, one job, since moved off the
-pull request) — so the 16 rebase
+parallel, `distance` 70 s, `in-process` ~400 s (two arms, one job, back on every pull
+request since 15 Dec) — so the 16 rebase
 events the `derived-artifacts` census found across 9 landings in 8.5 hours were roughly
 **8.5 runner-hours of pure re-gating** on a four-lane pool that is the throughput ceiling.
 
@@ -28,14 +28,17 @@ merge is gated on:
 | `memory` | yes — **required check**, at the pull request's `10k` rung |
 | `compat`, `codegen`, `benchmark`, `coverage` | no — nightly and dispatch measurement lanes |
 | `distance` | no — advisory, and on a pull request it asks for the `heavy` label |
-| `in-process` | no — the LLVM arm runs on the nightly and on a `heavy` pull request |
+| `in-process` | no — the LLVM arm runs on every pull request and on the nightly; the entry re-checks a head that already read it |
 | `memory-ladder-row` | no — `push`-only, as before |
 
-A default pull request now asks for three jobs — `build`, `selftest`, `memory` — and it asks
-for them at once, after `build`'s 40 s handoff: `selftest` and `memory` both need that
-artifact and neither waits for the other. `in-process` (the LLVM backend's arm, 449-793 s a
-run and never a required check) left that set on 14 Dec; it runs on the nightly and on a
-dispatch against master, and on a pull request that carries the `heavy` label. A landing asks
+A default pull request asks for four jobs — `build`, `selftest`, `memory` and `in-process` —
+and it asks for them at once, after `build`'s 40 s handoff: `selftest` and `memory` both need
+that artifact and neither waits for the other. `in-process` (the LLVM backend's arm, 449-793 s
+a run and never a required check) left that set on 14 Dec and returned on 15 Dec: it is the
+only lane that compiles a **new corpus case** with the second encoder, and `heavy` no longer
+travels with a case, so gating it on that label would have landed cases read by one encoder
+and not the other. It runs on every pull request, on the nightly and on a dispatch against
+master. A landing asks
 for `build`, `selftest`, `distance` and `memory-ladder-row`. The measurement lanes run on the
 nightly and on a dispatch, because on a landing they spent four runners to publish a record
 the next landing cancelled.
@@ -44,8 +47,9 @@ the next landing cancelled.
 that skipped it would wait on a check that never reports. What it must not do is pay the
 nightly ladder, and `TIERS` used to select exactly that for any event that was not
 `pull_request` — that expression now names `merge_group` beside `pull_request`, as do the
-portable rungs, `REPS` and `WARMUP`, and `selftest` skips its two load-sensitive sampler
-tests there for the same reason a pull request does.
+portable rungs and `WARMUP` (`REPS` no longer narrows: a pull request measures the same
+three reps an entry does, because three is what carries the A/A control), and `selftest`
+skips its two load-sensitive sampler tests there for the same reason a pull request does.
 
 `harness/tests/test_derived.py`'s `MergeQueueTest` holds all of it: it parses the jobs out
 of the workflow and **evaluates each `if`** for the event, so a required check that stops
