@@ -2416,7 +2416,7 @@ impl<'a> Parser<'a> {
                 self.bump();
                 let elem = self.ty()?;
                 self.expect_close(Delim::Bracket)?;
-                return Ok(TySrc::Slice { mutable, of: Box::new(elem) });
+                return Ok(TySrc::Slice { mutable, bare: false, of: Box::new(elem) });
             }
             let of = self.ty()?;
             return Ok(TySrc::Ref { mutable, of: Box::new(of) });
@@ -2465,10 +2465,11 @@ impl<'a> Parser<'a> {
             let elem = self.ty()?;
             // A bare `[T]` has no length, and the places one stands are a
             // `&[T]`'s and a `Box<[T]>`'s pointee: both read the slice's own
-            // pair, which is the shape `syn` gives this spelling too.
+            // pair, which is the shape `syn` gives this spelling too. It is still
+            // the unsized spelling — `bare` is what a slot needing a size refuses.
             if self.at_close(Delim::Bracket) {
                 self.bump();
-                return Ok(TySrc::Slice { mutable: false, of: Box::new(elem) });
+                return Ok(TySrc::Slice { mutable: false, bare: true, of: Box::new(elem) });
             }
             self.expect_punct(";")?;
             let len = self.array_len()?;

@@ -7872,37 +7872,86 @@ self.is_place(base)
         Some(target)
     }
 
-    /// Whether a written call type-argument names an unsized type by its *def* —
-    /// through an alias or a `use` as well as a written path. The written-path
-    /// test ([`names_unsized_cstr`]) misses `type C = core::ffi::CStr;` and a bare
-    /// `use core::ffi::CStr;`, both of which reach the same shipped def; a refusal
-    /// keyed on the def cannot be escaped by renaming.
-    fn type_arg_is_unsized(&self, arg: &TySrc, span: Span) -> bool {
-        if names_unsized_cstr(arg) {
-            return true;
-        }
-        // The recursive half: a tuple, an array or a generic argument that holds
-        // the unsized type by value is unsized too, so `size_of::<(CStr, u8)>()`
-        // is `E0277` rather than the `1` this build's layout would answer.
-        if busty_resolve::written_type_holds_unsized(self.store, self.res, self.module, arg, span).is_some() {
-            return true;
-        }
-        let def = match arg {
-            TySrc::Named(name) => self.lookup_type(name),
-            TySrc::Path(segments) => {
-                self.res.item_path(self.store, self.module, segments, false, Namespace::Type, span).ok()
+    /// The written call type-argument that names a type with **no size at all**,
+    /// as rustc spells it, when the parameter it binds kept the implicit `Sized`.
+    ///
+    /// The question is rustc's: every type parameter promises `Sized` unless it is
+    /// written `?Sized`, and an argument that has no size cannot keep that promise.
+    /// `size_of::<[u8]>()` and `size_of::<dyn Tr>()` are both rustc's `E0277`; this
+    /// build read the first as the two-word reference it spells a slice with and
+    /// the second as the zero its object type is, so a program rustc refuses
+    /// compiled and printed a width.
+    ///
+    /// A reference, a raw pointer and a `Box` are an *address* whatever they point
+    /// at — `&str`, `&[u8]`, `&dyn Tr` and `Box<str>` are the pointers' own widths
+    /// and never this case — so only the bare spellings answer.
+    fn unsized_type_argument(&self, callee: Option<DefId>, args: &[TySrc], span: Span) -> Option<String> {
+        let params = callee.map(|def| self.res.params(def).to_vec()).unwrap_or_default();
+        for (index, arg) in args.iter().enumerate() {
+            // A parameter that wrote `?Sized` takes an unsized argument: that is
+            // what `Cow<'a, str>` and every `Wrapper<B: ?Sized>` field is.
+            if params.get(index).is_some_and(|param| param.markers.iter().any(|marker| marker == "?Sized")) {
+                continue;
             }
-            _ => None,
-        };
-        let Some(def) = def else { return false };
-        if busty_resolve::is_box_of_unsized(self.store, self.res, def) {
-            return true;
+            if let Some(name) = self.unsized_written_type(arg, span) {
+                return Some(name);
+            }
         }
-        // An alias expands to the type it names; a chain of aliases ends at the
-        // same def the head predicate reads.
-        match self.res.aliases.get(def).copied() {
-            Some(alias) => self.ty_head_is_unsized(alias.rhs),
-            None => false,
+        None
+    }
+
+    /// The spelling of the type a written type names when it has no size, by its
+    /// shape rather than by its name — the def-based half ([`names_unsized_cstr`],
+    /// [`busty_resolve::written_type_holds_unsized`]) covers `core::ffi::CStr` and
+    /// anything holding one, through a `use` or an alias as well as a written path.
+    fn unsized_written_type(&self, ty: &TySrc, span: Span) -> Option<String> {
+        // The recursive half: a tuple, an array or a generic argument that holds
+        // an unsized type by value is unsized too, so `size_of::<(CStr, u8)>()` is
+        // `E0277` rather than the `1` this build's layout would answer.
+        if names_unsized_cstr(ty) {
+            return Some(ty.spelling());
+        }
+        match ty {
+            // One address, whatever the pointee's size: rustc sizes `&str` at 16
+            // bytes and `*const [u8]` at 16, so a reference is never this case.
+            TySrc::Ref { .. } | TySrc::Ptr { .. } => None,
+            // `str` with no `&` in front of it.
+            TySrc::Str => Some("str".to_owned()),
+            // A bare `[T]`: the `&` was not written, so there is no pair of words
+            // to be — the slice's length has nowhere to live.
+            TySrc::Slice { bare: true, of, .. } => Some(format!("[{}]", of.spelling())),
+            // `dyn Trait` with no `&` or `Box` in front of it.
+            TySrc::Dyn { .. } => Some(ty.spelling()),
+            TySrc::Tuple(items) => items.iter().find_map(|item| self.unsized_written_type(item, span)),
+            TySrc::Array { elem, .. } => self.unsized_written_type(elem, span),
+            // `Box<T>` declares its parameter `?Sized` in rustc for exactly the
+            // reason it is exempt here; every other application keeps its
+            // arguments' rule.
+            TySrc::App { name, args } => match name.rsplit("::").next().unwrap_or(name) {
+                "Box" => None,
+                _ => args.iter().find_map(|arg| self.unsized_written_type(arg, span)),
+            },
+            _ => {
+                if busty_resolve::written_type_holds_unsized(self.store, self.res, self.module, ty, span).is_some() {
+                    return Some(ty.spelling());
+                }
+                let def = match ty {
+                    TySrc::Named(name) => self.lookup_type(name),
+                    TySrc::Path(segments) => {
+                        self.res.item_path(self.store, self.module, segments, false, Namespace::Type, span).ok()
+                    }
+                    _ => None,
+                }?;
+                if busty_resolve::is_box_of_unsized(self.store, self.res, def) {
+                    return Some(ty.spelling());
+                }
+                // An alias expands to the type it names; a chain of aliases ends
+                // at the same def the head predicate reads.
+                match self.res.aliases.get(def).copied() {
+                    Some(alias) if self.ty_head_is_unsized(alias.rhs) => Some(ty.spelling()),
+                    _ => None,
+                }
+            }
         }
     }
 
@@ -8434,7 +8483,7 @@ self.is_place(base)
                     }
                 }
             }
-            TySrc::Slice { mutable, of } => {
+            TySrc::Slice { mutable, of, .. } => {
                 let inner = self.ty_of(of, span)?;
                 match ElemTy::of(self.store, inner) {
                     Some(elem) => Some(Ty::Slice { elem, mutable: *mutable }),
@@ -31246,19 +31295,21 @@ self.is_place(base)
                 return Err(());
             }
             // An unsized type argument is rustc's `E0277`: every item here carries
-            // rustc's implicit `T: Sized`, and `core::ffi::CStr` is the one type in
-            // the prelude whose body is unsized — rustc's is a slice of `c_char`
-            // behind a reference, and this build has no unsized type to give it one.
-            // `size_of::<CStr>()` and `f::<CStr>()` are refused where rustc refuses
-            // them instead of being answered with the 0 that this build's sized
-            // stand-in would otherwise report.
-            if !type_args.is_empty() && type_args.iter().any(|arg| self.type_arg_is_unsized(arg, span)) {
-                self.diags.error(
-                    Code::TRAIT_NOT_IMPLEMENTED,
-                    span,
-                    "the size for values of type `[i8]` cannot be known at compilation time: `core::ffi::CStr` is an unsized slice of `c_char`, and a call's type argument is `Sized`".to_owned(),
-                );
-                return Err(());
+            // rustc's implicit `T: Sized`, with a reference's pointee the exception
+            // rustc itself makes. `size_of::<[u8]>()`, `size_of::<dyn Trait>()` and
+            // `size_of::<CStr>()` are refused where rustc refuses them instead of
+            // being answered with the width this build spells the type with.
+            if !type_args.is_empty() {
+                if let Some(sizeless) = self.unsized_type_argument(callee_def, type_args, span) {
+                    self.diags.error(
+                        Code::TRAIT_NOT_IMPLEMENTED,
+                        span,
+                        format!(
+                            "the size for values of type `{sizeless}` cannot be known at compilation time: a call's type argument is `Sized`, and `{sizeless}` has no size of its own"
+                        ),
+                    );
+                    return Err(());
+                }
             }
             // `Some(value)` is the built-in option's constructor: it is not an
             // item, so it is read here, at the expected type.
