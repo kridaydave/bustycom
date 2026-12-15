@@ -128,7 +128,6 @@ vec_use_after_move.rs	E0382	borrow of moved value: `v`
 vec_write_in_borrowed_loop.rs	E0502	cannot borrow `v` as mutable because it is also borrowed as immutable
 vec_capture_write.rs	BUSTY002	a vector reached through a closure's environment
 vec_annotation_not_a_vector.rs	E0308	mismatched types
-vec_zero_sized_element.rs	BUSTY002	a vector of the zero-sized type
 attribute_no_mangle.rs	BUSTY002	#[no_mangle]
 attribute_repr_packed.rs	BUSTY002	#[repr(packed)]
 try_outside_result.rs	E0277	the `?` operator can only be used in a function that returns `Result`

@@ -1560,8 +1560,14 @@ const CORE_FMT_BUILDERS: &str = r#"
 /// used to end on. Spliced whether or not the builders were, so a crate that names
 /// `Debug` sees the floor it always saw and one that names neither loses only the
 /// builders.
-const CORE_PRELUDE_AFTER_FMT: &str = r#"
-        /// `impl Debug for` the scalars and the two text types, which are what a
+/// The scalar `Debug` impls and the two macros that write the integer ones.
+///
+/// Reached from a *format string* rather than a name: `println!("{:?}", x)` needs the
+/// impl for `x`'s type while the crate spells nothing a name scan can read. The gate is
+/// the builders' decision — a `#[derive(Debug)]` formats its fields through them — plus
+/// a scan of the crate's literals for a `?` placeholder and of its text for the macros
+/// that format their arguments with one.
+const CORE_DEBUG_IMPLS: &str = r#"        /// `impl Debug for` the scalars and the two text types, which are what a
         /// builder's `field` takes most often.
         ///
         /// rustc reaches these through a leaf the placeholder itself selects
@@ -1631,8 +1637,10 @@ const CORE_PRELUDE_AFTER_FMT: &str = r#"
                 f.write_str_debug(self.as_bytes());
                 Result::Ok(())
             }
-        }
-    }
+        }"#;
+
+/// [`CORE_PRELUDE_AFTER_FMT`] after the scalar `Debug` impls: the close of `core::fmt`.
+const CORE_PRELUDE_AFTER_FMT: &str = r#"    }
 "#;
 
 /// `core::str`'s module: the `FromStr` impls, the scalar iterators and `ParseError`.
@@ -2004,9 +2012,13 @@ const CORE_STR: &str = r#"
     }"#;
 
 /// [`CORE_PRELUDE_AFTER_FMT`] after the `core::str` module.
-const CORE_PRELUDE_AFTER_STR: &str = r#"
-
-    /// `core::num`: the non-zero integer wrappers, `Wrapping`, `Saturating` and
+/// `core::num`: the integer wrappers, the float kinds and the conversion error.
+///
+/// Split out of the part that carried it and spliced between that part's halves. The
+/// part also carries `core`'s closing braces: pushed after the whole of it, `pub mod
+/// num` sits at the crate root and every `core::num` name refuses while the floor's
+/// bytes look right.
+const CORE_NUM: &str = r#"    /// `core::num`: the non-zero integer wrappers, `Wrapping`, `Saturating` and
     /// the float kinds.
     ///
     /// `NonZero*` is one shape written twelve times: a private field of the
@@ -2156,10 +2168,9 @@ const CORE_PRELUDE_AFTER_STR: &str = r#"
         pub struct TryFromIntError {
             _private: u8,
         }
-    }
+    }"#;
 
-"#;
-
+/// [`CORE_PRELUDE_AFTER_FMT`] after the `core::str` module.
 /// `core::ptr`: the non-null wrapper and the module's free functions, spliced for a
 /// crate that names `ptr` or `NonNull` (see `names_ptr`).
 ///
@@ -2278,14 +2289,17 @@ const CORE_PTR: &str = r#"pub mod ptr {
 "#;
 
 /// The floor, from `core::usize` on.
+/// `core::usize` and `core::isize`.
 const CORE_PRELUDE_AFTER_PTR: &str = r#"
     /// `core::usize` and `core::isize`: the modules rustc re-exports the
     /// primitives' constants under, so `use core::usize;` names one.
     pub mod usize {}
 
     pub mod isize {}
+"#;
 
-    /// `core::hint`: `unreachable_unchecked` is undefined behaviour in rustc,
+/// `core::hint`: the two functions whose bodies are promises rather than work.
+const CORE_HINT: &str = r#"    /// `core::hint`: `unreachable_unchecked` is undefined behaviour in rustc,
     /// which is a promise this build cannot keep — the branch that calls it
     /// diverges here rather than falling through, so a program that reaches
     /// it stops instead of continuing on invented values.
@@ -2331,8 +2345,13 @@ const CORE_PRELUDE_AFTER_PTR: &str = r#"
     // fields: a `for` loop over one toggles that flag in rustc, and this build
     // never iterates a range *value*, so the field is declared to make the layout
     // and the constructor's shape the same and is never read.
+"#;
 
-    // `core::marker`: the auto traits a crate binds with an `unsafe impl`. rustc
+/// `core::marker`: the two auto traits and `PhantomData`.
+///
+/// Spliced for a crate that names one of them, or whose demand keeps `thread`/`sync` —
+/// those fragments bound a parameter with `Send`/`Sync` in their own text.
+const CORE_MARKER: &str = r#"    // `core::marker`: the auto traits a crate binds with an `unsafe impl`. rustc
     // derives both for every type whose fields are likewise, so an `unsafe impl`
     // exists to *remove* that implicit promise rather than add one; this build has
     // no threads, so the promise cannot be broken here and cannot be checked here.
@@ -2365,8 +2384,10 @@ const CORE_PRELUDE_AFTER_PTR: &str = r#"
             }
         }
     }
+"#;
 
-    // `core::iter`: the trait a `for` loop and `Vec::from_iter` name. rustc's
+/// [`CORE_PRELUDE_AFTER_PTR`] after the `core::marker` module: `core::iter`.
+const CORE_PRELUDE_AFTER_MARKER: &str = r#"    // `core::iter`: the trait a `for` loop and `Vec::from_iter` name. rustc's
     // `IntoIterator` has an item and an iterator type; this build declares both so a
     // bound like `I: IntoIterator<Item = T>` resolves and an associated-type binding
     // on it can be checked, and answers the impls from the shapes its `for` lowering
@@ -3672,6 +3693,13 @@ pub(crate) struct Floor {
     /// `core::fmt`'s `Debug` builders and `Formatter::pad`, which a derive's body
     /// reaches without the crate naming the method it calls.
     pub builders: bool,
+    /// `core::num`, `core::hint` and `core::marker`: modules a crate that names none of
+    /// their items resolves nothing in.
+    pub num: bool,
+    pub hint: bool,
+    pub marker: bool,
+    /// The scalar `Debug` impls, which are reached from a format string and not a name.
+    pub debug_format: bool,
     /// The scalar `Clone`/`Default`/`Hash` rows, which a call reaches by name:
     /// `x.clone()`, `u8::default()`, a `#[derive(Hash)]`.
     pub scalar_rows: bool,
@@ -3818,6 +3846,10 @@ impl Floor {
             builders: true,
             scalar_rows: true,
             text: true,
+            num: true,
+            hint: true,
+            marker: true,
+            debug_format: true,
             proc_macro: true,
             exact_size: true,
             vec_into_iter: true,
@@ -3850,6 +3882,10 @@ fn floor_parts(wants: Floor) -> Vec<(&'static str, &'static str, bool)> {
         ("casemap", CORE_CASEMAP, wants.casemap),
         ("builders", CORE_FMT_BUILDERS, wants.builders),
         ("str", CORE_STR, wants.text),
+        ("num", CORE_NUM, wants.num),
+        ("hint", CORE_HINT, wants.hint),
+        ("marker", CORE_MARKER, wants.marker),
+        ("debug", CORE_DEBUG_IMPLS, wants.builders || wants.debug_format),
         ("exact_size", CORE_EXACT_SIZE_ITER, wants.exact_size),
         ("hashers", CORE_HASHERS, wants.hash),
         ("scalars", CORE_SCALAR_ROWS, wants.scalar_rows),
@@ -3882,11 +3918,15 @@ pub(crate) fn core_prelude(wants: Floor) -> String {
             + stripped(CORE_PRELUDE_AFTER_ARCH)
             + stripped(CORE_PRELUDE_AFTER_CASEMAP)
             + if wants.builders { stripped(CORE_FMT_BUILDERS) } else { 0 }
+            + if wants.builders || wants.debug_format { stripped(CORE_DEBUG_IMPLS) } else { 0 }
             + stripped(CORE_PRELUDE_AFTER_FMT)
+            + if wants.num { stripped(CORE_NUM) } else { 0 }
             + if wants.text { stripped(CORE_STR) } else { 0 }
-            + stripped(CORE_PRELUDE_AFTER_STR)
             + if wants.ptr { stripped(CORE_PTR) } else { 0 }
             + stripped(CORE_PRELUDE_AFTER_PTR)
+            + if wants.hint { stripped(CORE_HINT) } else { 0 }
+            + if wants.marker { stripped(CORE_MARKER) } else { 0 }
+            + stripped(CORE_PRELUDE_AFTER_MARKER)
             + if wants.exact_size { stripped(CORE_EXACT_SIZE_ITER) } else { 0 }
             + stripped(CORE_PRELUDE_AFTER_EXACT_SIZE_ITER)
             + if wants.scalar_rows { stripped(CORE_SCALAR_ROWS) } else { 0 }
@@ -3936,15 +3976,31 @@ pub(crate) fn core_prelude(wants: Floor) -> String {
     if wants.builders {
         crate::prelude::push_without_comment_lines(&mut text, CORE_FMT_BUILDERS);
     }
+    // The scalar `Debug` impls are reached from a format string, so they follow the
+    // builders' decision and the placeholder scan together.
+    if wants.builders || wants.debug_format {
+        crate::prelude::push_without_comment_lines(&mut text, CORE_DEBUG_IMPLS);
+    }
     crate::prelude::push_without_comment_lines(&mut text, CORE_PRELUDE_AFTER_FMT);
+    // `core::num` is a member of `pub mod core`, and the part that carried it carries
+    // that module's closing braces: it is spliced between the halves, never after them.
+    if wants.num {
+        crate::prelude::push_without_comment_lines(&mut text, CORE_NUM);
+    }
     if wants.text {
         crate::prelude::push_without_comment_lines(&mut text, CORE_STR);
     }
-    crate::prelude::push_without_comment_lines(&mut text, CORE_PRELUDE_AFTER_STR);
     if wants.ptr {
         crate::prelude::push_without_comment_lines(&mut text, CORE_PTR);
     }
     crate::prelude::push_without_comment_lines(&mut text, CORE_PRELUDE_AFTER_PTR);
+    if wants.hint {
+        crate::prelude::push_without_comment_lines(&mut text, CORE_HINT);
+    }
+    if wants.marker {
+        crate::prelude::push_without_comment_lines(&mut text, CORE_MARKER);
+    }
+    crate::prelude::push_without_comment_lines(&mut text, CORE_PRELUDE_AFTER_MARKER);
     if wants.exact_size {
         crate::prelude::push_without_comment_lines(&mut text, CORE_EXACT_SIZE_ITER);
     }
@@ -5418,6 +5474,10 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
                     // `core::str` and the surface's `std::str` are one decision.
                     text: false,
                     exact_size: crate::prelude::names_exact_size(texts.clone()),
+                    num: crate::prelude::names_num(texts.clone()),
+                    hint: crate::prelude::names_hint(texts.clone()),
+                    marker: crate::prelude::names_marker(texts.clone()),
+                    debug_format: crate::prelude::names_debug_format(texts.clone()),
                     vec_into_iter: crate::prelude::names_vec_into_iter(texts.clone()),
                     proc_macro: crate::prelude::names_proc_macro(texts.clone()),
                     alloc: crate::prelude::alloc_modules(texts),
@@ -5457,6 +5517,15 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
         // A range value walked by a `for` reaches `impl IntoIterator for Range<T>`,
         // and the literal that builds it (`0..4`) is no word the scan can see.
         wants.ops = named.contains(&"ops") || crate_texts(s).is_some_and(|t| crate::prelude::names_range_syntax(t.into_iter()));
+        // The surface's `std::num` is `pub use crate::core::num::{..}`, so the two are
+        // one decision: a crate that keeps that fragment keeps the floor module it
+        // names. `named` is the wider answer — a spliced fragment can name the module
+        // without the crate writing any of its names — so it decides, as for `text`.
+        wants.num = wants.num || named.contains(&"num");
+        // `thread` and `sync` bound a parameter with `Send`/`Sync` in their own text
+        // (`spawn<F: FnOnce() + Send>`), so the crate keeps those traits without ever
+        // writing their names.
+        wants.marker = wants.marker || named.iter().any(|module| *module == "thread" || *module == "sync");
         let text = match crate_texts(s) {
             Some(texts) => crate::prelude::names_text(texts.into_iter()),
             None => true,
@@ -10486,7 +10555,7 @@ mod tests {
         // The rest of `pub mod fmt` is not the builders' to lose: `Formatter` itself,
         // the impls a `T: Debug` parameter needs, and the `Hasher` trait the text
         // after them ends on.
-        for kept in ["pub struct Formatter {", "macro_rules! debug_int {", "impl Display for str {", "pub trait Hasher {"] {
+        for kept in ["pub struct Formatter {", "impl Display for str {", "pub trait Hasher {"] {
             assert!(without.contains(kept), "the elided floor lost `{kept}`");
         }
 
@@ -10495,7 +10564,10 @@ mod tests {
         let at = |text: &str, needle: &str| text.find(needle).unwrap_or_else(|| panic!("`{needle}` is missing"));
         assert!(at(&with, "pub fn write_char(") < at(&with, "pub fn pad("));
         assert!(at(&with, "pub fn pad(") < at(&with, "macro_rules! debug_int {"));
-        assert!(at(&without, "pub fn write_char(") < at(&without, "macro_rules! debug_int {"));
+        // The scalar `Debug` impls are a part of their own now, and the builders keep
+        // them: a derive formats its fields through them.
+        assert!(without.contains("pub fn write_char("));
+        assert!(!without.contains("macro_rules! debug_int {"));
     }
 
     /// The `proc_macro` crate is spliced only for a crate that names it, and the
@@ -11813,6 +11885,126 @@ mod tests {
             "fn get(&self) -> T { self.value }\n/// `default` is named here, in prose only\n"
         ));
     }
+
+    /// `core::num` is a demand-only part of the floor, and the two directions fail
+    /// differently: a crate that names one of its items and does not get the module
+    /// refuses a name rustc accepts, and that is the direction that has already
+    /// shipped once — the part was pushed *after* the half that closes `pub mod
+    /// core`, so the bytes were right and every `core::num` path was empty.
+    #[test]
+    fn core_num_is_spliced_only_for_a_crate_that_names_it() {
+        let plain = "fn main() { println!(\"hello\"); }\n";
+        let named = "fn f() -> Option<core::num::NonZeroU8> { core::num::NonZeroU8::new(1) }\n";
+        assert!(!crate::prelude::names_num(std::iter::once(plain)));
+        assert!(crate::prelude::names_num(std::iter::once(named)));
+        // A float's own method answers a `FpCategory` without the crate writing the
+        // enum's name, so the scan has to see the method.
+        assert!(crate::prelude::names_num(std::iter::once("fn f(x: f32) -> bool { x.classify() == x.classify() }\n")));
+
+        let without = core_prelude(Floor::default());
+        let with = core_prelude(Floor { num: true, ..Floor::default() });
+        assert!(!without.contains("pub mod num"));
+        assert!(with.contains("    pub mod num {"));
+        assert_eq!(with.len(), without.len() + crate::prelude::without_comment_lines_len(CORE_NUM));
+
+        // The module is a member of `pub mod core`, not a root module: the splice
+        // sits between the two halves of the part that carried it, so the module is
+        // in front of the text that closes `core` rather than behind it.
+        let module = with.find("    pub mod num {").expect("num is not spliced");
+        let next = with[module..].find("pub mod ").map(|at| at + module).expect("no module follows `num`");
+        assert!(next > module, "`num` is spliced after the part that closes `core`");
+        let rest = &with[module + crate::prelude::without_comment_lines_len(CORE_NUM)..];
+        assert!(rest.trim_start().starts_with("pub mod "), "`num` is spliced after the part that closes `core`, not inside it");
+    }
+
+
+
+
+    /// Every name a crate has to spell to reach `core::num` is in [`crate::prelude::NUM_NAMES`]:
+    /// the scan is the module's gate, so a type the module gains without the list
+    /// learning its name is a crate that refuses an item it was allowed to write.
+    #[test]
+    fn the_num_names_cover_every_item_the_module_declares() {
+        let mut declared: Vec<&str> = Vec::new();
+        // Comments name the members in prose, so the scan reads code lines only.
+        let code: Vec<&str> = CORE_NUM.lines().filter(|line| !line.trim_start().starts_with("//")).collect();
+        for line in &code {
+            let line = line.trim_start();
+            for head in ["pub struct ", "pub enum ", "pub trait "] {
+                if let Some(rest) = line.strip_prefix(head) {
+                    let name = &rest[..rest.find(|c: char| !(c.is_alphanumeric() || c == '_')).unwrap_or(rest.len())];
+                    if !name.is_empty() {
+                        declared.push(name);
+                    }
+                }
+            }
+        }
+        // The nine members `nonzero_integers!` writes are a `$name`, so the list they
+        // are expanded from is read too.
+        let invocation: String = code.join("\n");
+        let invocation = invocation.split("nonzero_integers! {").nth(1).unwrap_or("").split('}').next().unwrap_or("");
+        for member in invocation.split(',') {
+            let member = member.trim();
+            if let Some((name, _)) = member.split_once('(') {
+                declared.push(name.trim());
+            }
+        }
+        assert!(declared.len() >= 13, "the module declares {} items to scan", declared.len());
+        for name in declared {
+            assert!(crate::prelude::NUM_NAMES.contains(&name), "`{name}` is declared in `core::num` and `NUM_NAMES` does not keep it");
+        }
+    }
+
+
+
+
+    /// The floor's `core::num` and the surface's `std::num` are one decision: the
+    /// surface fragment is `pub use crate::core::num::{…}`, so a crate that keeps it
+    /// with the floor module elided is an import no program wrote.
+    #[test]
+    fn the_surface_num_fragment_is_demanded_by_the_names_it_re_exports() {
+        let mut words = std::collections::HashSet::new();
+        crate::prelude::collect_words("use std::num::Saturating;\nfn f() -> Saturating<u8> { Saturating(1) }\n", &mut words);
+        let demanded = crate::prelude::demanded_by(&words, &core_prelude(Floor::default()));
+        assert!(demanded.contains(&"num"), "`Saturating` does not keep `std::num`");
+        let floor = core_prelude(Floor { num: crate::prelude::names_num(std::iter::once("Saturating")), ..Floor::default() });
+        assert!(floor.contains("    pub mod num {"), "the surface keeps `std::num` and the floor does not");
+    }
+
+
+
+
+    /// `core::hint` and `core::marker` are demand-only parts: spliced
+    /// for a crate that names one of their items and for no other, and each lands
+    /// inside `pub mod core` rather than after the part that closes it.
+    #[test]
+    fn the_small_core_modules_are_spliced_only_for_a_crate_that_names_one() {
+        let plain = "fn main() { println!(\"hello\"); }\n";
+        let without = core_prelude(Floor::default());
+        assert!(!without.contains("pub mod hint"));
+        assert!(!without.contains("pub mod marker"));
+
+        let with = core_prelude(Floor { hint: true, marker: true, ..Floor::default() });
+        assert!(with.contains("pub mod hint"));
+        assert!(with.contains("pub mod marker"));
+        // Each part is spliced between the halves of the part that carried it, so a
+        // module is always followed by another `core` member and never by a close.
+        for module in ["pub mod hint", "pub mod marker"] {
+            let at = with.find(module).expect("module is not spliced");
+            let after = with[at..].split('\n').nth(1).unwrap_or("");
+            assert!(!after.trim_start().starts_with("//"), "`{module}` is followed by a comment run");
+        }
+
+        assert!(crate::prelude::names_hint(std::iter::once("fn f() { std::hint::black_box(1u8); }\n")));
+        assert!(!crate::prelude::names_hint(std::iter::once(plain)));
+        assert!(crate::prelude::names_marker(std::iter::once("fn f<T: Send>(t: T) {}\n")));
+        assert!(!crate::prelude::names_marker(std::iter::once(plain)));
+    }
+
+
+    /// A `{:?}` placeholder is the only reach the scalar `Debug` impls have that no name
+    /// in the crate's text describes, and `assert_eq!` formats both sides through the
+    /// same impls in an expansion the crate never writes.
 
     #[test]
     fn the_core_floor_resolves_a_module_and_refuses_an_item() {
