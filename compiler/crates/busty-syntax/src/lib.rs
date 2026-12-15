@@ -7562,8 +7562,12 @@ fn block_tree_at<S: SpanSource>(block: &syn::Block, lines: &S, file: FileId, dep
     let mut tail = None;
     // A block's last expression with no semicolon is its value. syn keeps it as a
     // `Stmt::Expr` with `None` for the semicolon, so it is moved out here rather
-    // than typed as a statement whose value is dropped.
-    if let Some(syn::Stmt::Expr(expr, None)) = block.stmts.last().filter(|s| stmt_keeps(lines, s)) {
+    // than typed as a statement whose value is dropped. "Last" is the last
+    // *surviving* statement, not the last one written: a `#[cfg(any())]` block after
+    // the kept one is gone in rustc too, so the kept block becomes the tail —
+    // `{ #[cfg(all())] { true } #[cfg(any())] { false } }` is `true`, and taking
+    // `block.stmts.last()` left the body with no value at all.
+    if let Some(syn::Stmt::Expr(expr, None)) = block.stmts.iter().rev().find(|s| stmt_keeps(lines, s)) {
         let tree = expr_tree(expr, lines, file);
         stmts.pop();
         tail = Some(Box::new(tree));
