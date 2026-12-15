@@ -8374,12 +8374,40 @@ fn ensure_builtin_trait(store: &mut Store, res: &mut Resolution, name: &str) -> 
         }],
         _ => Vec::new(),
     };
+    // The comparison traits promise each other: `Eq` is `PartialEq` behind a
+    // promise that the relation is total, `Ord` is `Eq` and `PartialOrd`, and
+    // `PartialOrd` is `PartialEq`. rustc asks every `impl` of one for the traits
+    // it stands above, and this build wrote the promise in its own tables and
+    // never asked it — so `impl Eq for X {}` beside no `impl PartialEq for X`
+    // compiled here where rustc is `E0277`. The obligation itself is the one
+    // `impl` blocks already carry (a trait's supertraits are checked over the
+    // whole crate, after every impl in it exists), so the four rows' promises are
+    // the whole of the fix on this side: a derived `impl Eq` and a written one
+    // are the same impl and meet the same check.
+    let supertraits: Vec<SuperTrait> = {
+        let mut above: Vec<&str> = Vec::new();
+        match name {
+            "Eq" => above.push("PartialEq"),
+            "PartialOrd" => above.push("PartialEq"),
+            "Ord" => above.extend(["Eq", "PartialOrd"]),
+            _ => {}
+        }
+        above
+            .into_iter()
+            .map(|super_name| SuperTrait {
+                def: ensure_builtin_trait(store, res, super_name),
+                args: Some(Vec::new()),
+                bindings: Vec::new(),
+                written: 0,
+            })
+            .collect()
+    };
     res.traits.push(TraitDef {
         def,
         name: name.to_owned(),
         methods,
         consts: Vec::new(),
-        supertraits: Vec::new(),
+        supertraits,
         assoc_types,
         prelude: false,
         builtin: true,
@@ -10644,16 +10672,18 @@ pub fn register(
             let shown = &args[..supertrait.written.min(args.len())];
             let bound = res.bound_name(supertrait.def, shown, &header.params());
             if !obligation_holds_args(store, &res, header.self_ty, supertrait.def, args, &header.params()) {
-                diags.error(
-                    Code::TRAIT_NOT_IMPLEMENTED,
-                    header.span,
-                    format!(
-                        "the trait bound `{}: {}` is not satisfied: `{}` requires it",
-                        obligation_name(store, &res, header.self_ty, &header.params()),
-                        bound,
-                        decl.name
-                    ),
-                );
+                // A missing `PartialEq` under `Eq` or `PartialOrd` is rustc's
+                // "can't compare `X` with `X`", in its words and at its code: the
+                // empty promise `PartialEq` makes is that two values of the type
+                // can be compared at all, and that is what the sentence says. It
+                // is the same sentence whether the impl above was written by hand
+                // or by `#[derive]`, because it is the same impl.
+                let subject = obligation_name(store, &res, header.self_ty, &header.params());
+                let message = match res.trait_of(supertrait.def).map(|super_decl| super_decl.name.as_str()) {
+                    Some("PartialEq") => format!("can't compare `{subject}` with `{subject}`"),
+                    _ => format!("the trait bound `{subject}: {bound}` is not satisfied: `{}` requires it", decl.name),
+                };
+                diags.error(Code::TRAIT_NOT_IMPLEMENTED, header.span, message);
                 continue;
             }
             // What the bound asks of the supertrait's associated types
