@@ -260,3 +260,89 @@ fn main() {
     );
     assert_eq!(out, "4 7\n4 9\n6 5\n");
 }
+
+/// A `static` whose table a `const fn` **builds**, not just constructs: a `while`
+/// that writes each element, which is how every lookup table in `zmij` is made.
+/// The fold is an evaluator over the body, so a loop's condition, its index and
+/// the writes to the array it fills all have to be values it holds — and a wrong
+/// one prints a wrong table, which is why every element here is compared to
+/// rustc's and not just the last.
+#[test]
+fn a_table_a_const_fn_builds_in_a_loop_is_the_table_rustc_builds() {
+    let out = same_as_rustc(
+        r#"
+struct Table {
+    data: [u8; 6],
+}
+
+impl Table {
+    const ENABLE: bool = true;
+
+    const fn new() -> Table {
+        let mut data = [0u8; 6];
+        let mut i = 0;
+        while i < 6 && Self::ENABLE {
+            if i == 3 {
+                data[i] = 99;
+            } else {
+                data[i] = (i * 7 + 1) as u8;
+            }
+            i += 1;
+        }
+        Table { data }
+    }
+}
+
+static TABLE: Table = Table::new();
+
+fn main() {
+    let mut at = 0;
+    while at < 6 {
+        println!("{}", TABLE.data[at]);
+        at += 1;
+    }
+}
+"#,
+        "loop-table",
+    );
+    assert_eq!(out, "1\n8\n15\n99\n29\n36\n");
+}
+
+/// The arithmetic a table computes with: a compound assignment whose value is
+/// already the desugared operation, `wrapping_add` at the receiver's own width,
+/// and `len()` on an array this evaluation built. `n += 5; n *= 3` is 18 — a fold
+/// that applies the operator a second time answers 147.
+#[test]
+fn compound_assignment_and_wrapping_methods_fold_to_rustcs_values() {
+    let out = same_as_rustc(
+        r#"
+struct Table {
+    data: [u16; 4],
+    count: u32,
+}
+
+impl Table {
+    const fn new() -> Table {
+        let mut data = [0u16; 4];
+        let mut i = 0;
+        while i < data.len() {
+            data[i] = (250u8).wrapping_add(i as u8) as u16;
+            i += 1;
+        }
+        let mut count = 1u32;
+        count += 5;
+        count *= 3;
+        Table { data, count }
+    }
+}
+
+static TABLE: Table = Table::new();
+
+fn main() {
+    println!("{} {} {} {}", TABLE.data[0], TABLE.data[1], TABLE.data[3], TABLE.count);
+}
+"#,
+        "wrapping",
+    );
+    assert_eq!(out, "250 251 253 18\n");
+}
