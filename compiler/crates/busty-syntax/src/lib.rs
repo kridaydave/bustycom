@@ -1783,6 +1783,11 @@ pub struct LetStmt {
 #[derive(Clone, Debug)]
 pub struct LetPatStmt {
     pub pattern: PatTree,
+    /// A written type, which is the pattern's type as much as the initialiser's:
+    /// `let None: Option<u8> = a;` is a pattern over `Option<u8>` whatever `a`
+    /// happens to be, and rustc reads it that way (`E0005` here, `E0308` when the
+    /// type is not the constructor's).
+    pub ty: Option<TySrc>,
     pub init: ExprTree,
     pub otherwise: Option<ExprTree>,
 }
@@ -6452,7 +6457,10 @@ fn const_tree<S: SpanSource>(constant: &syn::ImplItemConst, attrs: Attrs, lines:
         span: lines.span_of(constant.span(), file),
         is_static: false,
         mutable: false,
-        visibility: Vis::Private,
+        // `pub const` inside an `impl` is a value a dependent may name, so the
+        // modifier is read here like any other item's rather than assumed away:
+        // the metadata writer publishes exactly the ones that say it.
+        visibility: vis_of(&constant.vis),
     }
 }
 
@@ -7520,6 +7528,7 @@ fn stmt_tree_inner<S: SpanSource>(s: &syn::Stmt, lines: &S, file: FileId) -> Stm
                     span,
                     form: StmtForm::LetPat(Box::new(LetPatStmt {
                         pattern: pat_tree(pat, lines, file),
+                        ty: None,
                         init: expr_tree(&init.expr, lines, file),
                         otherwise: init.diverge.as_ref().map(|(_, block)| expr_tree(block, lines, file)),
                     })),
@@ -10760,6 +10769,7 @@ impl BuiltinExpansion {
                     span: stmt.span,
                     form: StmtForm::LetPat(Box::new(LetPatStmt {
                         pattern: self.pattern(&payload.pattern, diags, failed, depth),
+                        ty: payload.ty.clone(),
                         init: self.expr(&payload.init, diags, failed, depth),
                         otherwise: payload
                             .otherwise
