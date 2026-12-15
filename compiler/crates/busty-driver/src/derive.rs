@@ -146,8 +146,14 @@ pub fn expand(shape: &Shape, derives: &[Derive]) -> Result<String, (Builtin, Ref
             _ => None,
         })
         .collect();
-    // The obligations rustc's derives carry between them, checked before any
-    // impl is written so the refusal names the derive the source actually wrote.
+    // The one obligation the derives carry between them that this build can see
+    // from the derive list alone: `Copy` promises `Clone`, and a `#[derive(Copy)]`
+    // that writes no `Clone` beside it has no promise to lean on. The comparison
+    // traits' promises are not decided here — `Eq` is `PartialEq` behind a
+    // totality claim, `Ord` is `Eq` and `PartialOrd` — because rustc asks them as
+    // obligations on the *impl*, which a hand-written `impl PartialEq` answers
+    // exactly as a derived one does. They are declared among the shipped traits
+    // and checked over the whole crate, after every impl exists.
     for builtin in &requested {
         match builtin {
             Builtin::Copy if !requested.contains(&Builtin::Clone) => {
@@ -155,26 +161,6 @@ pub fn expand(shape: &Shape, derives: &[Derive]) -> Result<String, (Builtin, Ref
                     Code::TRAIT_NOT_IMPLEMENTED,
                     format!(
                         "the trait bound `{}: Clone` is not satisfied: `Copy` requires `Clone`, and this `#[derive(Copy)]` does not derive it",
-                        shape.name()
-                    ),
-                )));
-            }
-            Builtin::Eq if !requested.contains(&Builtin::PartialEq) => {
-                return Err((Builtin::Eq, Refusal::new(
-                    Code::TRAIT_NOT_IMPLEMENTED,
-                    format!(
-                        "can't compare `{}` with `{}`: `Eq` requires `PartialEq`, and this `#[derive(Eq)]` does not derive it",
-                        shape.name(),
-                        shape.name()
-                    ),
-                )));
-            }
-            Builtin::Ord if !(requested.contains(&Builtin::PartialOrd) && requested.contains(&Builtin::Eq)) => {
-                return Err((Builtin::Ord, Refusal::new(
-                    Code::TRAIT_NOT_IMPLEMENTED,
-                    format!(
-                        "can't compare `{}` with `{}`: `Ord` requires `PartialOrd` and `Eq`, and this `#[derive(Ord)]` does not derive them",
-                        shape.name(),
                         shape.name()
                     ),
                 )));
