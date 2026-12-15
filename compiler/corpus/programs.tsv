@@ -185,6 +185,7 @@ p_cmp_min_max	`core::cmp::min` and `core::cmp::max` over `u8`, `i64`, `u128`, `c
 p_dyn_two_bounds	an object whose bound list names an auto trait (`&(dyn Shape + Send)`): the object is one trait's table either way, and the markers are carried in the type so `Box<dyn Error + Send>` and `Box<dyn Error + Send + Sync>` stay two types
 p_option_of_parameter	`Option<T>` whose `T` is the function's own type parameter: the returned value read back at `u8` and `i64`, and the slot sized at the call (2 for `u8`, 32 for `u128`) — the program `refusals/option_type_parameter.rs` became
 p_refcell_counter	`RefCell`: the borrow count enforced at run time — two shared borrows, `borrow_mut` and `try_borrow_mut` refused while one is alive and taken after, the write through the guard, `replace` and `into_inner`
+p_static_storage	`static` storage: a folded constructor initialiser, one address, a `static mut` written under `unsafe`, and an atomic static
 p_pattern_ranges	`lo..=hi` and `lo..hi` patterns over an integer, a `char` and a `u8`, a negative lower bound, and a range beside a literal in one or-pattern — clap_lex's `is_number` answers among them
 p_pattern_literal_signs	a pattern's own literal forms: the negated integer `-1`, the `char` `'x'` and `'\n'`, and the `u8` byte literal `b'.'`
 p_match_guard	`match` arms with a guard: `pattern if condition => …` over a binding (`b if b.is_ascii()`), three guarded arms in a row on one `Option`, a variant payload the guard reads and a second arm that binds it again when the guard is false, and a guard on a nested pattern's own binding — the program `refusals/match_guard.rs` became
@@ -194,6 +195,9 @@ p_vec_of_zero_sized	`Vec<Empty>` of a zero-sized element: the length is the coun
 supertrait_obligation_on_scalar	`trait Label: Display` implemented for `u32`/`u64`/`char`: the supertrait obligation asks the same question every bound asks, beside the associated types the impls bind
 p_bytes_iterator_and_len	`str::Bytes` satisfies `I: Iterator<Item = u8>`, and `ExactSizeIterator::len` steps down as the walk consumes bytes
 assoc_const_expression_folds	an associated constant whose initialiser is an expression: a trait default and an impl's own, each folded by the layout pass and by the checker so the printed value and the length agree
+p_chars_iterator_bound	`str::Chars` satisfies a bound of `Iterator` with `Item` pinned to `char`
+p_char_indices_byte_index	`str::CharIndices` yields the **byte** index of each scalar, through a bound and through a loop
 p_bytes_double_ended	`str::Bytes` is a `DoubleEndedIterator`: `next_back` shares the front walk's window, and `.rev()` asks it for every step
 p_chars_consumer_methods	`count`, `last`, `nth` and `size_hint` on the text iterators, the consumers rustc provides on `Iterator`
 p_char_indices_backward_walk	`str::CharIndices` from the back: the index `next_back` reports is the byte offset a front walk gives
+p_text_iterator_chain	`bytes()`/`chars()`/`char_indices()` as iterator chain heads — `count`, `collect`, `map`, and the byte offset in the pair
