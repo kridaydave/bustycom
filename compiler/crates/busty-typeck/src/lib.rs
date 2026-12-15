@@ -14033,9 +14033,22 @@ self.is_place(base)
                 return Err(());
             }
         };
-        let (callee, inst) = match self.applicable_method(subject, item, callee_span, true) {
-            Lookup::Found(method, inst) if method.trait_def == Some(trait_def) => (method.def, inst),
-            _ => {
+        // The impl first: a written `impl Trait for T` is the lowering the rest of
+        // the checker already knows — a declared iterator's `next` is the chain's
+        // own call and not a method row — and only a shape this build answers
+        // without one falls through to the candidate table and then to the method
+        // spelling. Asked the other way round, a provided method whose *body*
+        // writes this form arrives with its receiver still open, the candidate
+        // table is empty, and the bound is answered where it should have deferred.
+        let implemented = self.res.impl_method(subject, trait_def, item).or_else(|| {
+            match self.applicable_method(subject, item, callee_span, true) {
+                Lookup::Found(method, inst) if method.trait_def == Some(trait_def) => Some((method.def, inst)),
+                _ => None,
+            }
+        });
+        let (callee, inst) = match implemented {
+            Some((callee, inst)) => (callee, inst),
+            None => {
                 // `Into::into(x)` is the blanket over `From`: the value's own type
                 // and the expected one are what pick the conversion, exactly as
                 // they do for `x.into()`.
