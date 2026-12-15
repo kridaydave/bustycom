@@ -2700,6 +2700,7 @@ fn primitive_from(src: busty_store::IntTy, dst: busty_store::IntTy) -> bool {
         }
 }
 
+
 fn castable(from: Ty, to: Ty) -> bool {
     match (from, to) {
         (a, b) if a.is_numeric() && b.is_numeric() => true,
@@ -13310,6 +13311,11 @@ self.is_place(base)
         // widening table, and no floor impl spells them one by one. A pair in
         // the table is a value-preserving cast, so the call is that cast; a
         // pair outside it keeps the trait lookup's refusal below.
+        //
+        // `u64::from(flag)` is the table's neighbour: core also has
+        // `impl From<bool> for` every integer width, the flag as `1` or `0`,
+        // which is the same cast. `zmij` writes it at `src/lib.rs:190`,
+        // `u64::from(lo < p as u64)`.
         if item == "from" && args.len() == 1 {
             if let Ty::Int(dst) = self.representative(self_ty) {
                 let value = self.check_expr(&args[0], None)?;
@@ -13323,6 +13329,14 @@ self.is_place(base)
                             kind: TExprKind::Cast { value: Box::new(value), to: Ty::Int(dst) },
                         });
                     }
+                } else if self.representative(value.ty) == Ty::Bool {
+                    let value = self.coerce(span, Ty::Bool, value)?;
+                    let ty = self.expect(span, Ty::Int(dst), hint)?;
+                    return Ok(TExpr {
+                        ty,
+                        span,
+                        kind: TExprKind::Cast { value: Box::new(value), to: Ty::Int(dst) },
+                    });
                 }
             }
         }
