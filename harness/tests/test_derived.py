@@ -1319,6 +1319,20 @@ class CorpusCallerTest(unittest.TestCase):
         problems = self.gate()
         self.assertEqual([problem for problem in problems if "floor" in problem], [], problems)
 
+    def test_a_branch_that_drops_a_coded_refusal_row_is_refused_by_the_gate(self):
+        """`min_rustc_rows` is counted from this table, so a row leaving it is a shrink.
+
+        The table is not a case and its rows are not files, so before this the change set
+        asked no arm at all and the gate read ok on a corpus 39 under its own floor.
+        """
+        self.write("compiler/corpus/refusals.tsv", "case\tBUSTY002\n")
+        self.commit("the refusal keeps its code and loses its rustc code")
+        problems = self.gate()
+        self.assertTrue(any("min_rustc_rows" in problem and "shrank below the floor" in problem
+                            for problem in problems),
+                        "a branch dropped the only coded row of the refusal table and the gate said ok: %s"
+                        % problems)
+
 
 class FloorContextTest(unittest.TestCase):
     """Which arm a change set asks for, and the two sets that decide it."""
@@ -1332,6 +1346,16 @@ class FloorContextTest(unittest.TestCase):
 
     def test_an_unrelated_change_asks_nothing(self):
         self.assertIsNone(check_derived.floor_context(["harness/cli.py", "docs/x.md"]))
+
+    def test_the_refusal_table_asks_the_floor_arm(self):
+        """It is not a case, and it is where `min_rustc_rows` is counted from.
+
+        A floored count lives in this one table, so the arm has to read a change set that
+        touches it. It is a source of a count and never the thing the count is about: the
+        set the arm selects on is `CORPUS_SOURCES`, and `CORPUS_CASES` stays the cases.
+        """
+        self.assertEqual(check_derived.floor_context(["compiler/corpus/refusals.tsv"]), "branch")
+        self.assertFalse("compiler/corpus/refusals.tsv".startswith(check_derived.CORPUS_CASES))
 
     def test_the_publisher_landing_asks_the_publisher_arm(self):
         self.assertEqual(check_derived.floor_context(sorted(check_derived.PUBLISHED), master_push=True),
@@ -1843,18 +1867,22 @@ class SelfHostedLaneTest(unittest.TestCase):
         needs a package installs it only when it is absent, and when it cannot, says which
         package and why in one sentence.
         """
-        jobs = self.jobs()
-        selftest = jobs["selftest"]
-        step = selftest[selftest.index("Install valgrind"):]
-        step = step[:step.index("- name:", 10)]
+        # The install is the compiler lane's own first command now, not a step in front of
+        # the whole gate (16-37 s of a required check's wall for work one lane needs), so
+        # the interview is of the lane — and `GateLaneToolTest` runs the function in a
+        # runner that has the tool and in one that has neither it nor sudo.
+        with open(os.path.join(ROOT, "scripts", "gate_lanes.sh"), encoding="utf-8") as f:
+            lane = f.read()
+        step = lane[lane.index("ensure_valgrind() {"):]
+        step = step[:step.index("\n}\n")]
         self.assertIn("command -v valgrind", step,
-                      "the step runs apt unconditionally, so a box that already has valgrind "
+                      "the function runs apt unconditionally, so a box that already has valgrind "
                       "still needs sudo and a network for nothing")
         self.assertIn("sudo -n true", step,
-                      "the step does not probe sudo, so a box without it fails with `a terminal is "
-                      "required to read the password` instead of naming valgrind")
+                      "the function does not probe sudo, so a box without it fails with `a terminal "
+                      "is required to read the password` instead of naming valgrind")
         self.assertLess(step.index("command -v valgrind"), step.index("apt-get"),
-                        "the step installs before it checks")
+                        "the function installs before it checks")
         self.assertIn("::error::valgrind is not on this runner", step,
                       "the failure does not name the tool the lane needs")
 
@@ -2106,6 +2134,70 @@ class TrunkConcurrencyTest(unittest.TestCase):
         self.assertIs(cancel, True)
 
 
+class GateLaneToolTest(unittest.TestCase):
+    """A tool one lane needs is installed by that lane, not in front of the gate.
+
+    `vec_string_release` reads valgrind's own accounting and requires the tool rather
+    than skipping without it, so something has to install it. That was a step in front
+    of the whole gate — 16 s to 37 s of a required check's wall on the runs it was
+    measured on (49264564742, 49258325265) — for work only the compiler lane needs.
+    Here it is the compiler lane's own first command, and this class runs the function
+    in both of the environments a runner can be in.
+    """
+
+    def function(self):
+        with open(os.path.join(ROOT, "scripts", "gate_lanes.sh"), encoding="utf-8") as f:
+            text = f.read()
+        start = text.index("ensure_valgrind() {")
+        end = text.index("\n}\n", start) + 3
+        return text[start:end]
+
+    def run_in(self, path_entries):
+        """Call the function with a PATH this test built: no valgrind, or a stub one."""
+        shim = tempfile.mkdtemp(prefix="lane-path-")
+        self.addCleanup(shutil.rmtree, shim, ignore_errors=True)
+        for name, body in path_entries.items():
+            with open(os.path.join(shim, name), "w", encoding="utf-8") as f:
+                f.write(body)
+            os.chmod(os.path.join(shim, name), 0o755)
+        script = self.function() + "\nensure_valgrind\n"
+        # bash by absolute path: the PATH under test is the shim's alone, so that
+        # `command -v valgrind` answers what this case is about and not what the host has.
+        return subprocess.run([shutil.which("bash"), "-c", script], capture_output=True,
+                              text=True, env=dict(os.environ, PATH=shim), timeout=60)
+
+    def test_the_lane_that_needs_it_installs_it(self):
+        with open(os.path.join(ROOT, "scripts", "gate_lanes.sh"), encoding="utf-8") as f:
+            text = f.read()
+        lane = text[text.index("compiler() {"):]
+        lane = lane[:lane.index("\n}")]
+        self.assertIn("ensure_valgrind", lane,
+                      "the compiler lane runs `cargo test` without installing the tool its tests "
+                      "require")
+        self.assertLess(lane.index("ensure_valgrind"), lane.index("cargo test"),
+                        "the tool is installed after the tests that need it")
+        with open(os.path.join(ROOT, ".github", "workflows", "busty.yml"), encoding="utf-8") as f:
+            workflow = f.read()
+        self.assertNotIn("name: Install valgrind", workflow,
+                         "the install is a step in front of the gate again, so its 16-37 s is on "
+                         "the required check's wall for work one lane needs")
+
+    def test_a_runner_that_has_it_pays_nothing(self):
+        result = self.run_in({"valgrind": "#!/bin/sh\necho 'valgrind-3.22.0'\n"})
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("already on this runner", result.stdout)
+
+    def test_a_runner_without_sudo_fails_naming_the_tool_and_the_cause(self):
+        result = self.run_in({"sudo": "#!/bin/sh\nexit 1\n"})
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertIn("::error::", result.stdout)
+        self.assertIn("valgrind", result.stdout)
+        self.assertIn("passwordless sudo", result.stdout,
+                      "the failure does not say what to fix on the box")
+        self.assertIn("not a gate", result.stdout,
+                      "the failure does not say why the lane cannot skip the test instead")
+
+
 class PeakLaneTest(unittest.TestCase):
     """`memory` is scoped to changes that can move the compiler's own peak, and it is
     executed here rather than read.
@@ -2186,6 +2278,7 @@ class PeakLaneTest(unittest.TestCase):
         for paths in (("conformance/corpus/arrays/x.rs",),
                       ("docs/derived-artifacts.md", "README.md"),
                       ("harness/tests/test_derived.py", "scripts/check_bar.py"),
+                      (".github/workflows/busty.yml", ".github/actions/rust-env/action.yml"),
                       ("conformance/floor.json", "results/report.md", "handoffs/x.md")):
             fields = self.decide(self.repo(paths))
             self.assertEqual(fields["peak"], "skip",
@@ -2198,9 +2291,7 @@ class PeakLaneTest(unittest.TestCase):
         for path in ("compiler/crates/busty-driver/src/lib.rs",
                      "compiler/Cargo.toml",
                      "compiler/crates/busty-mono/src/prelude.rs",
-                     "bench/workload.rs",
-                     ".github/workflows/busty.yml",
-                     ".github/actions/rust-env/action.yml"):
+                     "bench/workload.rs"):
             fields = self.decide(self.repo((path,)))
             self.assertEqual(fields["peak"], "run",
                              "%s can move the peak and the lane was skipped: %s"
@@ -2364,6 +2455,71 @@ class MergeQueueTest(unittest.TestCase):
                              "`%s` starts on a pull request whose build failed, so it reads an "
                              "artifact that was never made" % name)
 
+    def test_the_llvm_arm_runs_outside_the_default_pull_request(self):
+        """Where `in-process` went, and why the bar it carries did not go with it.
+
+        It left the default pull-request path on 14 Dec: over the 20 pull-request runs that
+        measured it, it cost 449-793 s (median 573 s) of a pull request's 1,485
+        runner-seconds — 37% — and it held a third slot at the same time as the required
+        pair. Nothing merges on it: branch protection wants `selftest` and `memory` by name.
+        So the lane moved and did not shrink: two arms, one job, `llvm_arm_verdicts.py`'s
+        two bars, one artifact per arm.
+
+        The half that must not regress silently is the other one: a lane that leaves the
+        pull request and lands nowhere else is a bar nobody reads. So this reads the lane's
+        `if` for each event it is supposed to serve, and reads its steps for the bars.
+        """
+        job = self.jobs(self.read("busty.yml"))["in-process"]
+        condition = self.condition(job, "in-process")
+        self.assertFalse(
+            self.runs(condition, "pull_request", action="synchronize"),
+            "`in-process` is back on every pull request: it was 573 s of a three-slot pool's "
+            "four per run, and the default pull request is where the queue is")
+        self.assertTrue(
+            self.runs(condition, "pull_request", action="synchronize", labels=("heavy",)),
+            "`in-process` no longer answers the `heavy` label, so there is no way to ask for "
+            "the LLVM arm before a merge")
+        self.assertTrue(
+            self.runs(condition, "schedule"),
+            "nothing measures the LLVM backend on a scheduled run, so a codegen regression "
+            "that reaches master is caught by no bar at all")
+        self.assertTrue(
+            self.runs(condition, "workflow_dispatch"),
+            "`in-process` cannot be asked for on demand, so a landing that suspects the LLVM "
+            "backend has no run it can start")
+        # The bar, not only the schedule: the arms, the helper-spawn check and the case-by-case
+        # verdicts are what made this lane worth 573 s, and a move that dropped them would be
+        # a coverage change wearing a scheduling change's clothes.
+        self.assertIn("ARMS: direct helper", job,
+                      "the lane no longer runs both arms, so `helper` (one long-lived process) "
+                      "is unmeasured")
+        self.assertIn("scripts/llvm_arm_verdicts.py --mutate", job,
+                      "the lane no longer proves its two clauses can fire before asking them "
+                      "about this record")
+        self.assertIn("name: busty-llvm-", job,
+                      "the lane no longer keeps its rows as an artifact, so its verdicts are a "
+                      "line in a log that is gone in an hour")
+
+    def test_a_label_toggle_does_not_red_the_pull_request_it_widens(self):
+        """A skipped required lane is a red run, so `heavy` must not skip one.
+
+        `verdict` fails when `selftest` reports `skipped`, which is what a required check
+        that vanished is indistinguishable from. `selftest` used to skip on `labeled` and
+        `unlabeled`, so adding the `heavy` label — the one way a reviewer asks for the deeper
+        gate — started a run in which `selftest` skipped and the whole pull request went red
+        for asking. The bar is the same bar on the same event; there is no second copy to
+        pay for because `cancel-in-progress` replaces the superseded run.
+        """
+        jobs = self.jobs(self.read("busty.yml"))
+        for name in self.REQUIRED:
+            condition = self.condition(jobs[name], name)
+            for action in ("labeled", "unlabeled"):
+                self.assertTrue(
+                    self.runs(condition, "pull_request", action=action,
+                              needs={"build": {"result": "success"}}),
+                    "`%s` skips on `%s`, and `verdict` fails a skipped required lane: labelling "
+                    "a pull request would redden it" % (name, action))
+
     def test_a_landing_cannot_skip_its_own_build_on_a_settle_that_said_nothing(self):
         """`settle` must say `no` in so many words before a push stops building.
 
@@ -2389,7 +2545,7 @@ class MergeQueueTest(unittest.TestCase):
         """The second half of the skip guard: run the verdict job over the results it reads.
 
         An `if` that cannot be false is the first half; this is the half that survives the
-        next `if` someone writes. The script is executed here with the four results GitHub
+        next `if` someone writes. The script is executed here with the five results GitHub
         would pass it, so the cases are the ones that bit us: a pull request whose `selftest`
         skipped, a pull request whose `memory` skipped, a landing that stood down, and a
         landing that skipped its build without standing down, and a red build whose dependents are
@@ -2400,7 +2556,7 @@ class MergeQueueTest(unittest.TestCase):
         verdict = jobs["verdict"]
         self.assertIn("always()", self.condition(verdict, "verdict") or "",
                       "the verdict job does not run when a lane it judges was skipped")
-        for need in ("build", "selftest", "memory", "settle"):
+        for need in ("build", "selftest", "memory", "settle", "in-process"):
             self.assertIn(need, self.needs(verdict),
                           "the verdict job cannot see what `%s` reported" % need)
         block = verdict[verdict.index("run: |") + len("run: |"):]
@@ -2442,10 +2598,25 @@ class MergeQueueTest(unittest.TestCase):
             "a landing whose memory was skipped by design": (
                 {"EVENT_NAME": "push", "SETTLE_VERIFY": "yes",
                  "LANE_BUILD": "success", "LANE_SELFTEST": "success", "LANE_MEMORY": "skipped"}, 0),
+            # `in-process` is the LLVM arm and not a required check: it left the default
+            # pull-request path on 14 Dec. Its own conclusion reddens the run; this job's
+            # job is only to name it, so neither a skip nor a failure of it may turn a
+            # green required pair red here, and the next case must still stay green.
+            "a pull request the LLVM arm measured": (
+                {"EVENT_NAME": "pull_request", "SETTLE_VERIFY": "",
+                 "LANE_BUILD": "success", "LANE_SELFTEST": "success", "LANE_MEMORY": "success",
+                 "LANE_INPROCESS": "success"}, 0),
+            "a pull request whose LLVM arm failed, which is not a required lane": (
+                {"EVENT_NAME": "pull_request", "SETTLE_VERIFY": "",
+                 "LANE_BUILD": "success", "LANE_SELFTEST": "success", "LANE_MEMORY": "success",
+                 "LANE_INPROCESS": "failure"}, 0),
         }
         for label, (env, expected) in cases.items():
+            # The LLVM arm's answer, defaulted to the skip a default pull request now gets
+            # and overridden by the two cases that are about it.
+            given = dict({"LANE_INPROCESS": "skipped"}, **env)
             done = subprocess.run(["bash", "-c", script],
-                                  env=dict(os.environ, GITHUB_STEP_SUMMARY=os.devnull, **env),
+                                  env=dict(os.environ, GITHUB_STEP_SUMMARY=os.devnull, **given),
                                   capture_output=True, text=True, timeout=60)
             self.assertEqual(done.returncode, expected,
                              "%s: the verdict job exited %d, expected %d\n%s"

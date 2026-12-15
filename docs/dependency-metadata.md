@@ -15,12 +15,12 @@ format to be useful: cargo hands the dependent the artifact the first invocation
 wrote, so this compiler writes its own image beside that artifact and reads it
 back.
 
-The image is `BUSTYMETA6`, line-oriented text. Text because a reader has to be
+The image is `BUSTYMETA7`, line-oriented text. Text because a reader has to be
 readable when it goes wrong: a build that cannot read a dependency names the
 record it stopped at, and a byte dump names nothing.
 
 ```
-BUSTYMETA6
+BUSTYMETA7
 crate	dep
 fn	origin	busty_dep_<hash>_55		Point
 fn	add	busty_dep_<hash>_58	i64,i64	i64
@@ -28,9 +28,9 @@ method	Point	new	busty_dep_<hash>_61	-		Point
 method	Point	norm1	busty_dep_<hash>_62	&self	&Point	i64
 trait-method	Named	Point	title	busty_dep_<hash>_63	&self	String
 trait-method	ToKebabCase	str	to_kebab_case	busty_dep_<hash>_64	&self	String
-struct	Slot	Slot{-bytes=opaque:24/1}
+struct	Slot	busty_dep_<hash>_65	Slot{-bytes=opaque:24/1}
 link	libleaf-1a2b3c4d.rlib
-struct	Point	Point{+x=i64|+y=i64}
+struct	Point	busty_dep_<hash>_66	Point{+x=i64|+y=i64}
 mod	geo
 trait	Named	name|title
 reexport	Token	geo::Token
@@ -119,9 +119,9 @@ carried, because a carried row names the symbol of a body this crate emitted; a
 defaulted method's body is the declaration's, and a call to one through a
 dependency's impl still refuses **by name** — `BUSTY002`, naming the trait and the
 crate — rather than answering `E0599` for a method rustc resolves. (An `impl` of a
-**shipped** trait — `Clone`, `Debug` — is carried by the next commit on this line;
-here it has no path this writer spells yet, so a `#[derive]` in a dependency still
-refuses.)
+**shipped** trait — `Clone`, `Debug` — is carried under the path a program writes,
+which is what makes a `#[derive]` in a dependency answerable; the writer spells
+that path for every impl that is not the floor's own.)
 
 A `mod` record is a public module path a dependent's `use` may pass *through* — it
 carries no items of its own, and without it `use dep::geo;` is a name that does not
@@ -201,8 +201,12 @@ spells them by the path a program writes:
 
 That is an ordinary `MetaTy::Ref` and `MetaTy::Adt`, not a new record kind: the
 dependent resolves the path through its own floor, and the spelling costs nothing
-because both crates' `Formatter` is the same floor type. Only this walk uses the
-spelling — a `fn` record still keeps to the surface its crate owns.
+because both crates' `Formatter` is the same floor type. **Every** walk that writes a
+type uses it — a `fn` record, an inherent method, a carried trait method, a `const`
+and a public field — because the question is the same one in each, and the reader
+resolves every one of those record kinds' paths through the floor before it decodes
+a row. So a dependency may export `pub fn e_id() -> core::any::TypeId`, and a
+dependent may call it and pass a `TypeId` back in.
 
 The value of it is that a dependent formats a value whose impl lives elsewhere:
 `println!("{:?}", s)` on a dependency's `#[derive(Debug)]` struct prints the struct,
@@ -232,6 +236,20 @@ what it buys is `PartialEq<Other>`-shaped impls only.
 
 A signature naming a *container* of a shipped type is still withheld, for the same
 reason a container of a type-parameter is.
+
+**A type's own symbol crosses with its record.** Nothing links a struct, so the
+image never needed its symbol before `TypeId` did. `TypeId::of::<T>()` folds a
+number from `T`'s mangled identity, and a *second* crate cannot derive that string:
+a def id is this compilation's. So a `struct`/`enum` record now carries the symbol
+the dependency's backend emitted, ahead of its variants:
+
+    struct	dep::E	busty_dep-<hash>_<def>
+
+(`BUSTYMETA7`, the first with this field — a v6 reader would read the symbol as a
+variant record.) The dependent registers it with the def, so both crates spelling
+`T`'s identity read one string and fold one number. That is what makes
+`dep::e_id() == TypeId::of::<dep::E>()` true across the boundary rather than a
+typing coincidence, and it is the row the corpus case and the driver test assert.
 
 An `impl` of a dependency's trait for a type **in this crate** is registered on its
 own terms: the methods and constants it declares are taken as written, because the

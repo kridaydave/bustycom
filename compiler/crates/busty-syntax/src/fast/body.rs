@@ -20,7 +20,7 @@ use super::lex::{self, Delim, Kind, Token};
 use crate::{
     ArmTree, ArrayLen, AssignExpr, BinOp, BodyTree, CallExpr, CallValueExpr, CastExpr, ClosureExpr, ClosureParamTree, ExprKind,
     ExprTree, FieldExpr, ForExpr, IfExpr, LetPatStmt, LetStmt, LoopExpr, MacroExpr, MatchExpr, MethodCallExpr,
-    ConstArgExpr, PatTree, PathExpr, PlaceTree, QualifiedPathExpr, StmtForm, StmtTree, StructLitExpr, TySrc, UnOp, UseLeaf,
+    ConstArgExpr, DynBound, PatTree, PathExpr, PlaceTree, QualifiedPathExpr, StmtForm, StmtTree, StructLitExpr, TySrc, UnOp, UseLeaf,
     WhileExpr, CfgSet,
 };
 use busty_span::{FileId, Span};
@@ -65,20 +65,33 @@ pub fn parse_body_cfg(src: &str, file: FileId, base: u32, cfg: &CfgSet) -> Resul
     // inside one — `#![cfg(..)]` — is the driver's to refuse).
     let stripped = crate::strip_block_inner_attrs(src, file, base);
     let src = stripped.0.as_str();
-    let lexed = lex::lex(src, file, base).map_err(|e| Refusal { span: Span::new(file, e.lo, 1), message: e.message })?;
-    let mut parser = Parser {
-        src: lexed.src,
-        tokens: lexed.tokens,
-        pos: 0,
-        file,
-        expr_depth: 0,
-        block_depth: 0,
-        no_struct: false,
-        stmt_pos: false,
-        base: lexed.base,
-        cfg: cfg.clone(),
+    // The one door a refused body leaves by, and so the one place a refusal is
+    // counted (`BUSTY_BODY_REFUSALS`): a count per refusal *site* would need an
+    // edit at every `return Err` in this file and would still miss the lexer's
+    // and the nested item mapper's, which are most of them.
+    super::refusals::note_attempt();
+    let outcome = match lex::lex(src, file, base) {
+        Ok(lexed) => {
+            let mut parser = Parser {
+                src: lexed.src,
+                tokens: lexed.tokens,
+                pos: 0,
+                file,
+                expr_depth: 0,
+                block_depth: 0,
+                no_struct: false,
+                stmt_pos: false,
+                base: lexed.base,
+                cfg: cfg.clone(),
+            };
+            parser.block_body()
+        }
+        Err(e) => Err(Refusal { span: Span::new(file, e.lo, 1), message: e.message }),
     };
-    parser.block_body()
+    if let Err(refusal) = &outcome {
+        super::refusals::note_refusal(src, base, refusal);
+    }
+    outcome
 }
 
 struct Parser<'a> {
@@ -1083,6 +1096,26 @@ impl<'a> Parser<'a> {
                         })
                     }
                 }
+            } else if self.starts_const_arg() {
+                // A constant written without braces: `Cell::<Mark, 3>::filled(…)`.
+                // `syn` classifies a literal as `GenericArgument::Const` by its
+                // leading token and everything else as a type, so this test is
+                // the same test, and the tree built here is the tree
+                // `const_arg_src` builds: a bare integer literal is
+                // `TySrc::Const`, every other spelling goes through the folder.
+                let expr = self.unary()?;
+                match &expr.kind {
+                    ExprKind::Int { value, .. } => match u64::try_from(value.get()) {
+                        Ok(value) => args.push(TySrc::Const(value)),
+                        Err(_) => return Err(Refusal { span: expr.span, message: "a constant this build cannot hold".to_owned() }),
+                    },
+                    _ => match const_arg_from_tree(&expr) {
+                        Some(folded) => args.push(TySrc::ConstExpr(Box::new(folded))),
+                        None => {
+                            return Err(Refusal { span: expr.span, message: "a const argument this build cannot read".to_owned() })
+                        }
+                    },
+                }
             } else {
                 args.push(self.ty()?);
             }
@@ -1092,6 +1125,26 @@ impl<'a> Parser<'a> {
         }
         self.expect_close_angle()?;
         Ok(args)
+    }
+
+    /// Whether the token at `pos` begins a const argument in `syn`'s grammar: an
+    /// integer literal, or `-`/`!` in front of one or in front of a name. A bare
+    /// name is a type argument on both sides (which of a type and a const
+    /// parameter it names is the scope's answer, not the parser's), a `{ … }`
+    /// block is the arm above, and the literals `syn` does not fold into a
+    /// constant (`true`, `'a'`, a string) are refused by `syn` too.
+    fn starts_const_arg(&self) -> bool {
+        fn foldable(p: &Parser<'_>, at: usize) -> bool {
+            match p.tokens.get(at).map(|t| t.kind) {
+                Some(Kind::Int) | Some(Kind::Ident) => true,
+                _ => false,
+            }
+        }
+        match self.cur().kind {
+            Kind::Int => true,
+            Kind::Punct => matches!(self.text(self.cur()), "-" | "!") && foldable(self, self.pos + 1),
+            _ => false,
+        }
     }
 
     fn at_close_angle(&self) -> bool {
@@ -1142,7 +1195,14 @@ impl<'a> Parser<'a> {
             }
             Kind::Str => {
                 self.bump();
-                let value = unescape_str(inner_of(self.text(tok), 1)).map_err(|m| Refusal { span: self.tok_span(tok), message: m })?;
+                let value = match unescape_str(inner_of(self.text(tok), 1)) {
+                    Ok(value) => value,
+                    // A malformed escape is a program rustc refuses, and the
+                    // sentence rustc refuses it with is the one this build can
+                    // already say; falling back to `syn` would refuse the same
+                    // program with "cannot parse string into token stream".
+                    Err(message) => return Ok(ExprTree { span: self.tok_span(tok), kind: ExprKind::Unsupported(message) }),
+                };
                 Ok(ExprTree { span: self.tok_span(tok), kind: ExprKind::Str(value) })
             }
             Kind::RawStr => {
@@ -1152,12 +1212,18 @@ impl<'a> Parser<'a> {
             }
             Kind::Byte => {
                 self.bump();
-                let byte = parse_byte(self.text(tok)).map_err(|m| Refusal { span: self.tok_span(tok), message: m })?;
+                let byte = match parse_byte(self.text(tok)) {
+                    Ok(byte) => byte,
+                    Err(message) => return Ok(ExprTree { span: self.tok_span(tok), kind: ExprKind::Unsupported(message) }),
+                };
                 Ok(ExprTree { span: self.tok_span(tok), kind: ExprKind::Int { value: (byte as i128).into(), suffix: Some(IntTy::U8) } })
             }
             Kind::ByteStr => {
                 self.bump();
-                let bytes = parse_byte_str(self.text(tok)).map_err(|m| Refusal { span: self.tok_span(tok), message: m })?;
+                let bytes = match parse_byte_str(self.text(tok)) {
+                    Ok(bytes) => bytes,
+                    Err(message) => return Ok(ExprTree { span: self.tok_span(tok), kind: ExprKind::Unsupported(message) }),
+                };
                 Ok(ExprTree { span: self.tok_span(tok), kind: ExprKind::ByteStr(bytes) })
             }
             Kind::CStr => {
@@ -1166,7 +1232,10 @@ impl<'a> Parser<'a> {
             }
             Kind::Char => {
                 self.bump();
-                let c = parse_char(self.text(tok)).map_err(|m| Refusal { span: self.tok_span(tok), message: m })?;
+                let c = match parse_char(self.text(tok)) {
+                    Ok(c) => c,
+                    Err(message) => return Ok(ExprTree { span: self.tok_span(tok), kind: ExprKind::Unsupported(message) }),
+                };
                 Ok(ExprTree { span: self.tok_span(tok), kind: ExprKind::Char(c) })
             }
             Kind::Ident => self.ident_primary(),
@@ -1702,19 +1771,12 @@ impl<'a> Parser<'a> {
         let scrutinee = self.without_struct(|p| p.expr())?;
         self.expect_open(Delim::Brace)?;
         let mut arms = Vec::new();
-        let mut guard_text: Option<String> = None;
         while !self.at_close(Delim::Brace) && !self.at_eof() {
             let arm_start = self.pos;
             let pattern = self.pattern()?;
             let guard = if self.at_kw("if") {
                 self.bump();
-                let lo = self.tok(0).lo;
-                let parsed = self.expr()?;
-                let hi = self.cur().lo;
-                if guard_text.is_none() {
-                    guard_text = Some(self.text_between(lo, hi).trim().to_owned());
-                }
-                Some(parsed)
+                Some(self.expr()?)
             } else {
                 None
             };
@@ -1726,14 +1788,6 @@ impl<'a> Parser<'a> {
         }
         self.expect_close(Delim::Brace)?;
         let span = self.span_from(start);
-        // A guarded arm is a shape this parser does not rebuild: the `syn` front
-        // end turns the whole `match` into an `Unsupported` node, and the two
-        // trees must agree node for node. The arms are still consumed here, so
-        // the refusal covers the `match` and not the statement around it, and the
-        // message carries the guard's own text — the sentence a reader acts on.
-        if let Some(guard) = guard_text {
-            return Ok(ExprTree { span, kind: ExprKind::Unsupported(format!("a `match` arm with a guard (`if {}`)", guard)) });
-        }
         Ok(ExprTree { span, kind: ExprKind::Match(Box::new(MatchExpr { scrutinee: Box::new(scrutinee), arms })) })
     }
 
@@ -1992,21 +2046,51 @@ impl<'a> Parser<'a> {
             by_ref = Some(borrow_mut);
         }
         let literal_start = self.pos;
-        let tok = self.cur();
-        if matches!(tok.kind, Kind::Int | Kind::Char | Kind::Str) {
+        // `-1`: a negated literal is one literal in a pattern, exactly as rustc
+        // reads it. A `-` before anything else stays a pattern this layer does
+        // not read and is named below.
+        let negative = self.at_punct("-")
+            && self.tokens.get(self.pos + 1).is_some_and(|next| next.kind == Kind::Int);
+        if negative {
             self.bump();
-            if let Some(range) = self.range_tail(literal_start)? {
-                return Ok(range);
-            }
-            return Ok(match tok.kind {
+        }
+        let tok = self.cur();
+        if matches!(tok.kind, Kind::Int | Kind::Byte | Kind::Char | Kind::Str) {
+            self.bump();
+            let literal = match tok.kind {
                 Kind::Int => match parse_int(self.text(tok)) {
                     Ok((value, suffix)) => {
-                        PatTree::Literal(ExprTree { span: self.tok_span(tok), kind: ExprKind::Int { value, suffix } })
+                        let value = if negative { -value.get() } else { value.get() };
+                        // A negated literal's span is the sign and the digits: `syn`
+                        // reads `-1` as one literal, and a tree whose span began at
+                        // the digit would answer a different line for it.
+                        let span = match negative {
+                            true => self.span_from(literal_start),
+                            false => self.tok_span(tok),
+                        };
+                        PatTree::Literal(ExprTree { span, kind: ExprKind::Int { value: value.into(), suffix } })
                     }
                     Err(_) => PatTree::Unsupported { what: format!("the integer literal `{}`", self.text(tok)), span: self.tok_span(tok) },
                 },
+                // `b'x'` is the `u8` literal it is everywhere else, so the pattern
+                // is the integer one and the checker matches it as that `u8`.
+                Kind::Byte => match parse_byte(self.text(tok)) {
+                    Ok(byte) => PatTree::Literal(ExprTree {
+                        span: self.tok_span(tok),
+                        kind: ExprKind::Int { value: (byte as i128).into(), suffix: Some(IntTy::U8) },
+                    }),
+                    Err(_) => PatTree::Unsupported { what: format!("the byte literal `{}`", self.text(tok)), span: self.tok_span(tok) },
+                },
+                Kind::Char => match parse_char(self.text(tok)) {
+                    Ok(c) => PatTree::Literal(ExprTree { span: self.tok_span(tok), kind: ExprKind::Char(c) }),
+                    Err(_) => PatTree::Unsupported { what: format!("the pattern `{}`", self.text(tok)), span: self.tok_span(tok) },
+                },
                 _ => PatTree::Unsupported { what: format!("the pattern `{}`", self.text(tok)), span: self.tok_span(tok) },
-            });
+            };
+            if let Some(range) = self.range_tail(literal_start, Some(literal.clone()))? {
+                return Ok(range);
+            }
+            return Ok(literal);
         }
         if tok.kind == Kind::Ident && (self.text(tok) == "true" || self.text(tok) == "false") {
             self.bump();
@@ -2014,11 +2098,11 @@ impl<'a> Parser<'a> {
             return Ok(PatTree::Literal(ExprTree { span: self.tok_span(tok), kind: ExprKind::Bool(v) }));
         }
         if self.at_punct("-") {
-            return Ok(PatTree::Unsupported { what: "a range pattern".to_owned(), span: self.tok_span(self.cur()) });
+            return Ok(PatTree::Unsupported { what: "a negated pattern bound that is not an integer literal".to_owned(), span: self.tok_span(self.cur()) });
         }
         if self.at_punct("..") || self.at_punct("..=") {
             let start = self.pos;
-            if let Some(range) = self.range_tail(start)? {
+            if let Some(range) = self.range_tail(start, None)? {
                 return Ok(range);
             }
         }
@@ -2059,7 +2143,10 @@ impl<'a> Parser<'a> {
         }
         let path_start = self.pos;
         let (segments, _leading, path_span) = self.pattern_path()?;
-        if let Some(range) = self.range_tail(path_start)? {
+        // A path bound of a range (`MIN..=MAX`) is read as the written pattern so
+        // the refusal names the bound that is not a literal rather than the range.
+        let bound = PatTree::Unsupported { what: format!("the pattern `{}`", segments.join("::")), span: path_span };
+        if let Some(range) = self.range_tail(path_start, Some(bound))? {
             return Ok(range);
         }
         if self.at_open(Delim::Paren) {
@@ -2122,22 +2209,92 @@ impl<'a> Parser<'a> {
         Ok(PatTree::Variant { path: segments, path_span, args: Vec::new(), parens: false })
     }
 
-    /// `lo ..= hi`: a range pattern, which this build refuses by name. The end of
-    /// the range is read and thrown away so that the refusal covers the whole
-    /// range, as `syn`'s `Pat::Range` span does.
-    fn range_tail(&mut self, start: usize) -> Result<Option<PatTree>, Refusal> {
+    /// `lo ..= hi` / `lo .. hi`: a range pattern. `start` is where the pattern
+    /// began and `lo` is its lower bound when that was a literal; a range with no
+    /// start (`..=5`) is named and refused, because this build's range test needs
+    /// both ends to type.
+    fn range_tail(&mut self, start: usize, lo: Option<PatTree>) -> Result<Option<PatTree>, Refusal> {
         if !self.at_punct("..") && !self.at_punct("..=") {
             return Ok(None);
         }
+        let inclusive = self.at_punct("..=");
         self.bump();
+        let Some(lo) = lo else {
+            self.skip_range_end()?;
+            let span = self.span_from(start);
+            return Ok(Some(PatTree::Unsupported { what: "a range pattern with no start bound".to_owned(), span }));
+        };
+        let bound_start = self.pos;
+        let negative = self.at_punct("-") && self.tokens.get(self.pos + 1).is_some_and(|next| next.kind == Kind::Int);
+        if negative {
+            self.bump();
+        }
         let tok = self.cur();
-        if matches!(tok.kind, Kind::Int | Kind::Char | Kind::Str) {
+        let hi = match tok.kind {
+            Kind::Int => match parse_int(self.text(tok)) {
+                Ok((value, suffix)) => {
+                    self.bump();
+                    let value = if negative { -value.get() } else { value.get() };
+                    let span = match negative {
+                        true => self.span_from(bound_start),
+                        false => self.tok_span(tok),
+                    };
+                    PatTree::Literal(ExprTree { span, kind: ExprKind::Int { value: value.into(), suffix } })
+                }
+                Err(_) => {
+                    self.bump();
+                    PatTree::Unsupported { what: format!("the integer literal `{}`", self.text(tok)), span: self.tok_span(tok) }
+                }
+            },
+            Kind::Byte => match parse_byte(self.text(tok)) {
+                Ok(byte) => {
+                    self.bump();
+                    PatTree::Literal(ExprTree {
+                        span: self.tok_span(tok),
+                        kind: ExprKind::Int { value: (byte as i128).into(), suffix: Some(IntTy::U8) },
+                    })
+                }
+                Err(_) => {
+                    self.bump();
+                    PatTree::Unsupported { what: format!("the byte literal `{}`", self.text(tok)), span: self.tok_span(tok) }
+                }
+            },
+            Kind::Char => match parse_char(self.text(tok)) {
+                Ok(c) => {
+                    self.bump();
+                    PatTree::Literal(ExprTree { span: self.tok_span(tok), kind: ExprKind::Char(c) })
+                }
+                Err(_) => {
+                    self.bump();
+                    PatTree::Unsupported { what: format!("the pattern `{}`", self.text(tok)), span: self.tok_span(tok) }
+                }
+            },
+            // A bound that names a constant is a range pattern this build does not
+            // type: rustc resolves it as a `const`, and the checker reads only
+            // literals here. The path is consumed with the rest so the refusal is
+            // about the range and not about the token after it.
+            Kind::Ident if tok.kind == Kind::Ident => {
+                let _ = self.pattern_path()?;
+                return Ok(Some(PatTree::Unsupported { what: "a range pattern whose bound names a constant".to_owned(), span: self.span_from(start) }));
+            }
+            _ => {
+                return Ok(Some(PatTree::Unsupported { what: "a range pattern with no end bound".to_owned(), span: self.span_from(start) }));
+            }
+        };
+        let span = self.span_from(start);
+        Ok(Some(PatTree::Range { lo: Box::new(lo), hi: Box::new(hi), inclusive, span }))
+    }
+
+    /// The end of a range this layer refuses: the token a reader would call the
+    /// upper bound, consumed so the refusal covers the whole range.
+    fn skip_range_end(&mut self) -> Result<(), Refusal> {
+        let tok = self.cur();
+        if matches!(tok.kind, Kind::Int | Kind::Char | Kind::Byte | Kind::Str) {
             self.bump();
         } else if tok.kind == Kind::Ident {
             let _ = self.pattern_path()?;
         }
-        let span = self.span_from(start);
-        Ok(Some(PatTree::Unsupported { what: "a range pattern".to_owned(), span }))
+        Ok(())
     }
 
     fn pattern_path(&mut self) -> Result<(Vec<String>, bool, Span), Refusal> {
@@ -2269,7 +2426,29 @@ impl<'a> Parser<'a> {
         if self.at_kw("dyn") {
             self.bump();
             let (segments, _l, _s) = self.pattern_path()?;
-            return Ok(TySrc::Dyn(segments));
+            // `dyn Trait + Send + 'a`: the bounds beside the object trait, read
+            // exactly as the `syn` front end reads them. `?Trait` and an argument
+            // list are the two shapes neither front end carries, and a `?` beside
+            // a bound is left for the `syn` fallback to refuse in one wording.
+            let mut bounds = Vec::new();
+            while self.at_punct("+") {
+                self.bump();
+                if self.cur().kind == Kind::Lifetime {
+                    let lifetime = self.bump();
+                    let text = self.text(lifetime);
+                    bounds.push(DynBound::Lifetime(text.trim_start_matches('\'').to_owned()));
+                    continue;
+                }
+                if self.at_punct("?") {
+                    return Err(Refusal {
+                        span: self.tok_span(self.cur()),
+                        message: "a `?Trait` bound on a trait object".to_owned(),
+                    });
+                }
+                let (path, _l, _s) = self.pattern_path()?;
+                bounds.push(DynBound::Trait(path));
+            }
+            return Ok(TySrc::Dyn { path: segments, bounds });
         }
         if self.at_kw("impl") {
             // One bare bound, as `dyn` reads one: a richer `impl Trait + …`
@@ -2293,12 +2472,30 @@ impl<'a> Parser<'a> {
             return Ok(TySrc::Unsupported("the type `<…>`".to_owned()));
         }
         let (trait_path, _l, _s) = self.pattern_path()?;
+        // `Tr<u8>`: the trait applied to arguments, which select the impl row the
+        // binding is read from. Lifetimes are erased here as they are everywhere
+        // else, and a list that held only those names no argument at all.
+        let mut trait_args = Vec::new();
+        if self.at_punct("<") {
+            self.bump();
+            while !self.at_close_angle() && !self.at_eof() {
+                if self.cur().kind == Kind::Lifetime {
+                    self.bump();
+                } else {
+                    trait_args.push(self.ty()?);
+                }
+                if !self.eat_punct(",") {
+                    break;
+                }
+            }
+            self.expect_close_angle()?;
+        }
         self.expect_close_angle()?;
         if !self.eat_punct("::") {
             return Ok(TySrc::Unsupported("the type `<…>`".to_owned()));
         }
         let name = self.expect_ident()?.to_owned();
-        Ok(TySrc::Qualified { self_ty: Box::new(self_ty), trait_path, name })
+        Ok(TySrc::Qualified { self_ty: Box::new(self_ty), trait_path, trait_args, name })
     }
 
     fn path_ty(&mut self) -> Result<TySrc, Refusal> {
@@ -2658,17 +2855,80 @@ fn parse_char(text: &str) -> Result<u32, String> {
 
 fn parse_byte(text: &str) -> Result<u8, String> {
     let inner = inner_of(text, 2);
-    let value = unescape_str(inner)?;
-    value.bytes().next().ok_or_else(|| format!("the byte literal `{text}`"))
+    let bytes = unescape_bytes(inner, "byte literal")?;
+    match bytes.as_slice() {
+        [] => Err("empty character literal".to_owned()),
+        [byte] => Ok(*byte),
+        _ => Err("character literal may only contain one codepoint".to_owned()),
+    }
 }
 
 fn parse_byte_str(text: &str) -> Result<Vec<u8>, String> {
     let body = &text[1..]; // drop the `b`
     if let Some(raw) = body.strip_prefix('r') {
+        // A raw byte string has no escapes at all: `br"\xff"` is the four bytes
+        // `\`, `x`, `f`, `f`, which is what its text already is.
         return Ok(raw_string_inner(raw)?.into_bytes());
     }
     let inner = inner_of(body, 1);
-    Ok(unescape_str(inner)?.into_bytes())
+    unescape_bytes(inner, "byte string literal")
+}
+
+/// A `b"…"` or `b'…'` body read as **bytes**: `\xNN` is the one byte with that
+/// value for every `NN` in 0x00..=0xFF. A `"…"` literal reads the same escape as
+/// the codepoint `U+00NN` and writes its UTF-8, which is right for a `str` and
+/// wrong for a byte string — `b"\xff"` is one byte, not `C3 BF` — so the two
+/// kinds do not share a decoder.
+///
+/// `kind` names the literal a refusal belongs to, because rustc's sentence for a
+/// non-ASCII character names it (`byte string literal`, `byte literal`); the rest
+/// of the sentences are rustc's own words for both.
+fn unescape_bytes(inner: &str, kind: &str) -> Result<Vec<u8>, String> {
+    let mut out = Vec::with_capacity(inner.len());
+    let mut chars = inner.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            if !c.is_ascii() {
+                return Err(format!("non-ASCII character in {kind}"));
+            }
+            out.push(c as u8);
+            continue;
+        }
+        let Some(esc) = chars.next() else { return Err("a byte string escape".to_owned()) };
+        match esc {
+            'n' => out.push(b'\n'),
+            'r' => out.push(b'\r'),
+            't' => out.push(b'\t'),
+            '0' => out.push(b'\0'),
+            '\\' => out.push(b'\\'),
+            '\'' => out.push(b'\''),
+            '"' => out.push(b'"'),
+            '\n' => {
+                while chars.peek().is_some_and(|c| c.is_whitespace()) {
+                    chars.next();
+                }
+            }
+            'x' => out.push(hex_escape(&mut chars)?),
+            'u' => return Err("unicode escape in byte string".to_owned()),
+            other => return Err(format!("unknown byte escape: `{other}`")),
+        }
+    }
+    Ok(out)
+}
+
+/// The byte a `\xNN` escape names, from exactly two hex digits and with no range
+/// limit: a byte literal is the one literal kind where 0x80..=0xFF is the value
+/// rather than an out-of-range escape.
+fn hex_escape(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> Result<u8, String> {
+    let mut digits = String::with_capacity(2);
+    for _ in 0..2 {
+        let Some(c) = chars.next() else { return Err("numeric character escape is too short".to_owned()) };
+        if !c.is_ascii_hexdigit() {
+            return Err(format!("invalid character in numeric character escape: `{c}`"));
+        }
+        digits.push(c);
+    }
+    Ok(u8::from_str_radix(&digits, 16).expect("two hex digits are one byte"))
 }
 
 fn raw_str_value(text: &str) -> Result<String, String> {
@@ -2708,28 +2968,35 @@ fn unescape_str(inner: &str) -> Result<String, String> {
                 }
             }
             'x' => {
-                let hi = chars.next().ok_or("a `\\x` escape")?;
-                let lo = chars.next().ok_or("a `\\x` escape")?;
-                let code = u8::from_str_radix(&format!("{hi}{lo}"), 16).map_err(|_| "a `\\x` escape".to_owned())?;
-                out.push(code as char);
+                let byte = hex_escape(&mut chars)?;
+                // A `str` escape may only name an ASCII byte: `\xff` in a string
+                // is rustc's "out of range hex escape", never `U+00FF`.
+                if byte > 0x7f {
+                    return Err("out of range hex escape".to_owned());
+                }
+                out.push(byte as char);
             }
             'u' => {
                 if chars.next() != Some('{') {
                     return Err("a `\\u` escape".to_owned());
                 }
                 let mut hex = String::new();
+                let mut closed = false;
                 for c in chars.by_ref() {
                     if c == '}' {
+                        closed = true;
                         break;
                     }
                     hex.push(c);
                 }
-                let code = u32::from_str_radix(&hex, 16).map_err(|_| "a `\\u` escape".to_owned())?;
-                if let Some(c) = char::from_u32(code) {
-                    out.push(c);
-                }
+                let code = u32::from_str_radix(&hex, 16)
+                    .ok()
+                    .filter(|_| closed)
+                    .and_then(char::from_u32)
+                    .ok_or_else(|| "invalid unicode character escape".to_owned())?;
+                out.push(code);
             }
-            other => out.push(other),
+            other => return Err(format!("unknown character escape: `{other}`")),
         }
     }
     Ok(out)

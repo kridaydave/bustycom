@@ -268,6 +268,10 @@ pub mod def_kind {
     /// type, possibly generic (`type Pair<T> = (T, T);`). A use site substitutes
     /// its arguments into the right-hand side.
     pub const ALIAS: u8 = 10;
+    /// A `union` item: a type with named fields that all start at offset 0. Its
+    /// fields are registered like a struct's, so the kind is what tells the
+    /// layout and the access rules which of the two shapes they are reading.
+    pub const UNION: u8 = 11;
 }
 
 /// A standard-library routine this build declares but does not compile: its
@@ -520,9 +524,10 @@ pub enum Intrinsic {
     /// record codegen laid out, answered 0 on the way in and non-zero when
     /// the unwind longjmps back.
     CatchSet,
-    /// `Cow::Owned(String)`: the owned aggregate — tag set, borrowed half
-    /// zeroed, the given `String` in the owned half. Appended after
-    /// `CatchSet` so no existing id moves.
+    /// `Cow::Owned(String)`'s aggregate. Retired: `Cow` is an enum, so its
+    /// `Owned` variant is built by the aggregate statement every enum variant
+    /// uses, and nothing emits this code. The position stays because `code()` is
+    /// the variant's own index — removing it would move every id after it.
     CowOwned,
     /// `str::from_utf8_unchecked(bytes) -> &str`: the same pair of words as
     /// `bytes`, with no validation — the caller has already vouched for the
@@ -635,6 +640,28 @@ pub enum Intrinsic {
     SetLen,
     /// `s.clear()`: the keys given back, the table's buffers kept.
     SetClear,
+    /// `env::current_dir() -> Result<PathBuf, Error>`: one `getcwd` into a
+    /// stack buffer, whose bytes become a `PathBuf` of its own. Appended last so
+    /// no existing id moves.
+    CurrentDir,
+    /// `thread::spawn(f)`: the closure's environment copied onto the heap, a
+    /// `pthread_create` on it, and the `JoinHandle` the two blocks make. Appended
+    /// so no existing id moves.
+    ThreadStart,
+    /// `JoinHandle::join()`: `pthread_join`, the value the thread stored, and both
+    /// blocks given back. Appended last for the same reason.
+    ThreadJoin,
+    /// `thread::sleep(d)`: one `nanosleep` over the `Duration`'s two fields.
+    ThreadSleep,
+    /// `thread::available_parallelism()`: one `sysconf(_SC_NPROCESSORS_ONLN)`.
+    AvailableParallelism,
+    /// `c.encode_utf8(dst) -> &mut str`: the scalar's UTF-8 bytes written at the
+    /// front of the caller's buffer, and the pair of words over exactly those
+    /// bytes. Lowered from the checker's own arm rather than decoded from a
+    /// registered code (as `CellGet`'s and `CellSet`'s are), so `from_code`
+    /// answers `None` here and an id that moves breaks nothing. Appended last so
+    /// no existing id moves.
+    CharEncodeUtf8,
 }
 
 impl Intrinsic {
@@ -821,6 +848,14 @@ impl Intrinsic {
             98 => Intrinsic::WriteF64Spec,
             99 => Intrinsic::WriteStrSpec,
             100 => Intrinsic::WriteBoolSpec,
+            // `env::current_dir`, then the thread surface appended after it: 127
+            // is `CurrentDir`, 128 `ThreadStart`, 129 `ThreadJoin`, 130
+            // `ThreadSleep` and 131 `AvailableParallelism`.
+            127 => Intrinsic::CurrentDir,
+            128 => Intrinsic::ThreadStart,
+            129 => Intrinsic::ThreadJoin,
+            130 => Intrinsic::ThreadSleep,
+            131 => Intrinsic::AvailableParallelism,
             // `101` and `102` are `CellGet` and `CellSet`'s enum positions, and no
             // code maps them: `from_code` answers `None` there, as it did before
             // the spec leaves were appended, because a `Cell` call is lowered from
@@ -879,12 +914,18 @@ pub struct Prelude {
     pub iter_once: DefId,
     /// `std::str::ParseIntError`: the `Err` arm of an integer `parse`.
     pub parse_error: DefId,
+    /// `core::str::FromStr`: the trait a non-integer `parse` reaches its answer
+    /// through. `None` for a surface that did not splice `std::str`.
+    pub from_str: Option<DefId>,
     /// `std::process::{Command, Output, ExitStatus}`.
     pub command: DefId,
     pub output: DefId,
     pub exit_status: DefId,
     /// `std::process::Stdio`: where a child's stream goes.
     pub stdio: DefId,
+    /// `std::thread::spawn`: the one call whose argument's captures are checked
+    /// for `Send`, since a thread is where a shared `Rc` would race.
+    pub thread_spawn: DefId,
     /// `std::ffi::{OsString, OsStr}` and `std::path::{Path, PathBuf}`: the four
     /// text-carrying types a build script's arguments are written in.
     pub os_string: DefId,
@@ -911,6 +952,11 @@ pub struct Prelude {
     /// checker needs the type because the method's answer is this one enum, and
     /// the backend needs the variant order the declaration gave it.
     pub fp_category: DefId,
+    /// The twelve `core::num` radix parsers, one per width, indexed by
+    /// [`IntTy::radix_slot`]: the body `u8::from_str_radix(…)` is rewritten into.
+    /// A width's zero is a body the prelude did not register, which the checker
+    /// refuses by name rather than calling address `0`.
+    pub from_str_radix: [DefId; 12],
 }
 
 /// A body row: its def, its HIR extent, and its statement count. Sixteen bytes,
@@ -1025,6 +1071,26 @@ impl IntTy {
 
     pub fn signed(self) -> bool {
         matches!(self, IntTy::I8 | IntTy::I16 | IntTy::I32 | IntTy::I64 | IntTy::I128 | IntTy::Isize)
+    }
+
+    /// This width's index in [`Prelude::from_str_radix`]. The order is the
+    /// declaration's, unsigned first, so the driver's registration and the
+    /// checker's lookup cannot drift apart.
+    pub fn radix_slot(self) -> usize {
+        match self {
+            IntTy::U8 => 0,
+            IntTy::U16 => 1,
+            IntTy::U32 => 2,
+            IntTy::U64 => 3,
+            IntTy::U128 => 4,
+            IntTy::Usize => 5,
+            IntTy::I8 => 6,
+            IntTy::I16 => 7,
+            IntTy::I32 => 8,
+            IntTy::I64 => 9,
+            IntTy::I128 => 10,
+            IntTy::Isize => 11,
+        }
     }
 
     /// The unsigned type of the same width: `i32`'s is `u32`, `isize`'s is
@@ -1175,6 +1241,18 @@ pub enum ElemTy {
     /// A struct or an enum of this crate. A zero-sized element cannot be held by
     /// an array here: its layout has no byte to point at.
     Adt(DefId),
+    /// `&T` / `&mut T` where `T` is a struct or an enum: the address of a value
+    /// the sequence holds rather than the value itself. One word, because this
+    /// build's `&T` is a thin pointer to a sized pointee — `OsStr` included, which
+    /// is a struct here and not rustc's unsized type — so the width is
+    /// [`Ty::Ref`]'s and not a second rule.
+    ///
+    /// It exists because a sequence whose element owns a buffer has no copy:
+    /// `v.iter()` over a `Vec<OsString>` can only hand a closure `&OsString`, and
+    /// `Vec<&OsStr>` is that same item collected. rustc spells both as its fat
+    /// `&T`; the shape is its own element here because an element is laid out in
+    /// a slot, and a slot cannot hold what it points at.
+    Ref { def: DefId, mutable: bool },
     /// `&str`: the pointer and length a string is. It is an element so that
     /// `Option<&str>` — what `Split::next` answers, and `env::var_os` — has a
     /// payload type to hold, and so that `["-c", "exit 3"]` is an array a
@@ -1205,6 +1283,13 @@ pub enum ElemTy {
     /// It is an id rather than a payload because an element is `Copy` and a
     /// container's element is not: the payload lives in the store's table.
     Vec(u32),
+    /// A nested option as an element: `Option<Option<T>>`, by the row in
+    /// [`Store::pointees`] that holds its `Ty::Option { elem }`. A tag beside a
+    /// payload is not an element shape an [`ElemTy`] can carry inline once the
+    /// payload is itself one of these, so it is held the way a vector is — an id,
+    /// because an element has to stay `Copy`. The layout is the inner option's
+    /// own: `{ i1, { i1, T } }`.
+    Option(u32),
     /// An element the checker has not settled yet: `[0; 4]`'s element is whatever
     /// the first write into it makes it, exactly as rustc infers it. Only the type
     /// checker ever holds one; finalization resolves every one of them before a
@@ -1222,6 +1307,21 @@ pub enum ElemTy {
     /// exists only in templates; instantiation substitutes the argument, so a
     /// settled `Ty::Option` never carries one.
     Param(u32),
+    /// A trait object as a payload: `Option<&dyn StdError>`, `Option<Box<dyn
+    /// Trait + Send + Sync>>`. The two words `Ty::Dyn` is — the address of the
+    /// table beside the data — and `owned` says whether this payload releases the
+    /// allocation behind it, exactly as [`Ty::Dyn::owned`] does. It is not an
+    /// `OptRef`: that element is one word with a tag beside it, and an object is
+    /// two even when it is borrowed.
+    Dyn { def: DefId, mutable: bool, owned: bool, markers: AutoTraits },
+    /// A function pointer as an element: `[fn(i32) -> i32; 2]`, `Vec<fn(..)>`,
+    /// `Option<fn(..)>`, by the row in [`Store::fn_ptrs`] that holds its
+    /// [`FnSig`]. One word, exactly as [`Ty::FnPtr`] is, and `Copy` with no
+    /// release — so a sequence of them is a sequence of addresses and the
+    /// signature travels beside the element rather than inside the slot. A
+    /// *function item* is never one: it is zero-sized and coerces to a pointer
+    /// where a pointer is expected.
+    FnPtr(u32),
 }
 
 impl ElemTy {
@@ -1233,6 +1333,9 @@ impl ElemTy {
     pub fn of(store: &mut Store, ty: Ty) -> Option<ElemTy> {
         match ty {
             Ty::Vec { elem } => Some(ElemTy::Vec(store.intern_pointee(Ty::Vec { elem }))),
+            // A nested option's payload is an element as well, and the row that
+            // names it is what the layout walk reads: `{ i1, { i1, T } }`.
+            Ty::Option { elem } => Some(ElemTy::Option(store.intern_pointee(Ty::Option { elem }))),
             other => ElemTy::inline_of(other),
         }
     }
@@ -1248,9 +1351,15 @@ impl ElemTy {
             Ty::Int(int) => Some(ElemTy::Int(int)),
             Ty::Float(float) => Some(ElemTy::Float(float)),
             Ty::Adt(def) => Some(ElemTy::Adt(def)),
+            // A borrow of a struct or an enum is an element of its own: the slot
+            // holds the address, and the value it names is the sequence's.
+            Ty::Ref { def, mutable } => Some(ElemTy::Ref { def, mutable }),
             Ty::Tuple(index) => Some(ElemTy::Tuple(index)),
             Ty::Str => Some(ElemTy::Str),
             Ty::String => Some(ElemTy::String),
+            // A function pointer is one word with no owner: `[fn(i32) -> i32; 2]`
+            // is two addresses and `v[0](3)` is a call through the one read out.
+            Ty::FnPtr(id) => Some(ElemTy::FnPtr(id)),
             // `&mut str` has no element row: `Vec<&mut str>` is not a shape the
             // corpus reaches, and an element list is a value list.
             Ty::StrMut | Ty::StrPointee => None,
@@ -1264,6 +1373,11 @@ impl ElemTy {
             // binds [`Ty::GenVar`], and finalisation replaces it with the argument
             // it settled on.
             Ty::GenVar(index) => Some(ElemTy::GenVar(index)),
+            // An object is not an element: a `Vec`'s or an array's element is a
+            // slot a container walks by `elem_size`, and a `Vec<Box<T>>` is already
+            // refused for the same reason. `ElemTy::Dyn` exists for the one shape
+            // that needs it — an `Option`'s payload — and `option_payload` builds
+            // it from the type it holds.
             _ => None,
         }
     }
@@ -1277,14 +1391,19 @@ impl ElemTy {
     /// The type an element is, for every element whose type is carried inline.
     /// `None` is a container, whose type is the store's row — the one element an
     /// element cannot hold as itself.
-    fn inline(self) -> Option<Ty> {
+    /// The type this element row stands for, when one type does: a scalar, a
+    /// struct or an enum. `None` for a container, which an element row carries
+    /// without indirection. Public because the exhaustiveness walk asks it about a
+    /// payload it has no `Store` to intern through.
+    pub fn inline(self) -> Option<Ty> {
         Some(match self {
-            ElemTy::Vec(_) => return None,
+            ElemTy::Vec(_) | ElemTy::Option(_) => return None,
             ElemTy::Bool => Ty::Bool,
             ElemTy::Char => Ty::Char,
             ElemTy::Int(int) => Ty::Int(int),
             ElemTy::Float(float) => Ty::Float(float),
             ElemTy::Adt(def) => Ty::Adt(def),
+            ElemTy::Ref { def, mutable } => Ty::Ref { def, mutable },
             ElemTy::Tuple(index) => Ty::Tuple(index),
             ElemTy::Str => Ty::Str,
             ElemTy::String => Ty::String,
@@ -1294,6 +1413,8 @@ impl ElemTy {
             ElemTy::GenVar(index) => Ty::GenVar(index),
             ElemTy::Assoc(index) => Ty::Assoc(index),
             ElemTy::Param(index) => Ty::Param(index),
+            ElemTy::Dyn { def, mutable, owned, markers } => Ty::Dyn { def, mutable, owned, markers },
+            ElemTy::FnPtr(index) => Ty::FnPtr(index),
         })
     }
 
@@ -1301,17 +1422,27 @@ impl ElemTy {
         match self.inline() {
             Some(ty) => ty,
             None => match self {
-                ElemTy::Vec(id) => store.pointee_of(id).unwrap_or(Ty::Unit),
+                ElemTy::Vec(id) | ElemTy::Option(id) => store.pointee_of(id).unwrap_or(Ty::Unit),
                 _ => unreachable!("only a container element is out of line"),
             },
         }
     }
 
-    /// Whether this element's value owns a heap block: the three-word shapes —
-    /// a `String`'s buffer, a vector's block. A `&T` whose element is one of these
-    /// is the pointee-carrying `RefTo` row, never a `PrimRef` to the first word.
+    /// Whether this element's value is carried out of line: a `String`'s or a
+    /// vector's three words, or a nested option's tag and payload. A reference to
+    /// one of these is the pointee-carrying `RefTo` row, never a `PrimRef` to the
+    /// first word — the word would be a buffer's address rather than the value —
+    /// and a whole-value read of one hands its parts to a new owner, which is what
+    /// makes it move-only.
     pub fn owns_a_block(self) -> bool {
-        matches!(self, ElemTy::String | ElemTy::Vec(_))
+        // An owned trait object's payload is an allocation the object releases
+        // through its table, so an `Option` holding one is move-only for the same
+        // reason a `Box` is. A nested option is out of line for its own reason: its
+        // width is the payload's, and a reference to it is the row that names it.
+        matches!(
+            self,
+            ElemTy::String | ElemTy::Vec(_) | ElemTy::Option(_) | ElemTy::Dyn { owned: true, .. }
+        )
     }
 
     /// Whether the checker still has to settle this element.
@@ -1329,6 +1460,7 @@ impl ElemTy {
             // built where no store is in reach: `{vec}` is the same kind of
             // placeholder `{struct}` and `{tuple}` already are.
             ElemTy::Vec(_) => "{vec}".to_owned(),
+            ElemTy::Option(_) => "{option}".to_owned(),
             other => other.ty_ignoring_store().name(),
         }
     }
@@ -1340,11 +1472,87 @@ impl ElemTy {
     }
 
     /// Every struct and enum this element names, for a module's declarations.
+    /// A borrow names the type it points at: a module holding a `Vec<&T>` names
+    /// `%adtT` for the stride its slot's `getelementptr` is indexed at.
     pub fn adt(self) -> Option<DefId> {
         match self {
-            ElemTy::Adt(def) => Some(def),
+            ElemTy::Adt(def) | ElemTy::Ref { def, .. } => Some(def),
             _ => None,
         }
+    }
+}
+
+/// The auto-trait bounds written beside a trait object's own trait: `dyn
+/// StdError + Send + Sync`. They are a promise about the value that no vtable
+/// entry answers — every type this build names holds all three, so the object
+/// keeps one shape — and they are part of the type's identity all the same:
+/// rustc's `Box<dyn Error + Send>` and `Box<dyn Error + Send + Sync>` are two
+/// types, and an `impl` written for one is not an `impl` for the other.
+///
+/// One byte, because it rides inside [`Ty`]: a three-field struct here made
+/// `Ty::Array`'s payload wide enough to take `Ty` from 16 bytes to 24 on every
+/// local and every signature, which is a memory cost this compiler cannot pay for
+/// a set of flags.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+pub struct AutoTraits(u8);
+
+impl AutoTraits {
+    const SEND: u8 = 1;
+    const SYNC: u8 = 2;
+    const UNPIN: u8 = 4;
+
+    pub fn send(self) -> bool {
+        self.0 & Self::SEND != 0
+    }
+
+    pub fn sync(self) -> bool {
+        self.0 & Self::SYNC != 0
+    }
+
+    pub fn unpin(self) -> bool {
+        self.0 & Self::UNPIN != 0
+    }
+
+    /// This set and `other`, for a bound list written over more than one marker.
+    pub fn union(self, other: AutoTraits) -> AutoTraits {
+        AutoTraits(self.0 | other.0)
+    }
+
+    /// The flags as one byte: the identity a `TypeId`'s spelling is built from.
+    pub fn bits(self) -> u8 {
+        self.0
+    }
+
+    /// The marker a written bound names, if it is one. A qualified name is the
+    /// `core::marker`/`std::marker` path; any other qualifier is a module of the
+    /// reader's and names no auto trait.
+    pub fn named(name: &str) -> Option<AutoTraits> {
+        let (qualifier, bare) = match name.rsplit_once("::") {
+            Some((qualifier, bare)) => (Some(qualifier), bare),
+            None => (None, name),
+        };
+        if qualifier.is_some_and(|head| head != "std::marker" && head != "core::marker") {
+            return None;
+        }
+        Some(match bare {
+            "Send" => AutoTraits(Self::SEND),
+            "Sync" => AutoTraits(Self::SYNC),
+            "Unpin" => AutoTraits(Self::UNPIN),
+            _ => return None,
+        })
+    }
+
+    /// The ` + Send + Sync` a diagnostic writes after the object trait, in the
+    /// order rustc's own type name lists the markers.
+    pub fn suffix(self) -> String {
+        let mut text = String::new();
+        for (written, name) in [(self.send(), "Send"), (self.sync(), "Sync"), (self.unpin(), "Unpin")] {
+            if written {
+                text.push_str(" + ");
+                text.push_str(name);
+            }
+        }
+        text
     }
 }
 
@@ -1536,9 +1744,28 @@ pub enum Ty {
     /// written through, and `owned` is whether dropping the value releases the
     /// allocation behind it.
     ///
+    /// `markers` are the auto-trait bounds written beside the object trait
+    /// (`dyn Trait + Send + Sync`). They name no method, so the table is the same
+    /// either way; they are part of the *type* all the same, because `Box<dyn
+    /// Error + Send>` and `Box<dyn Error + Send + Sync>` are two types in rustc
+    /// and an impl written for one is not an impl for the other.
+    ///
     /// The vtable is this backend's own (see [`VTableRow`]); it is not rustc's
     /// and nothing outside this compiler reads one.
-    Dyn { def: DefId, mutable: bool, owned: bool },
+    Dyn { def: DefId, mutable: bool, owned: bool, markers: AutoTraits },
+    /// `dyn Trait` itself — the object *type*, not a pointer to one. It is what a
+    /// `Deref::Target` alias names (`type Target = dyn StdError + Send + Sync;`),
+    /// what `&dyn`, `&mut dyn` and `Box<dyn>` point at, and the head of the three
+    /// [`Ty::Dyn`] spellings — as [`Ty::StrPointee`] is the head of [`Ty::Str`] —
+    /// so an `impl` block may be *for* one (`impl Display for dyn Expected`), the
+    /// only position rustc lets the bare object be named besides `Self`.
+    ///
+    /// It has no size: the value's width is the vtable's, so no layout, no place,
+    /// no field and no drop ever holds one. Every use that needs a size meets the
+    /// unsized refusal instead of a number. It exists so a *reference* to the
+    /// object type can be built from the type itself, which is the only way
+    /// `&Self::Target` is spellable when `Target` is an alias for an object.
+    DynPointee { def: DefId, markers: AutoTraits },
     /// `&T` / `&mut T` where `T` is a type that is named but is not an `Adt`: a
     /// container (`&Vec<T>`, `&String`, `&Option<T>`), an instantiation with open
     /// arguments (`&Wrapper<?0>`) or an array. The index is the pointee's row in
@@ -1621,9 +1848,13 @@ impl Ty {
             // `ty_text`.
             Ty::RefTo { mutable: false, .. } => "&{struct}".to_owned(),
             Ty::RefTo { mutable: true, .. } => "&mut {struct}".to_owned(),
+            // The object type itself has no name this method can spell — the
+            // trait's name is a `Store` row, as for `Ty::Dyn`.
+            Ty::DynPointee { .. } => "{trait}".to_owned(),
             Ty::Dyn { mutable: false, owned: false, .. } => "&dyn {trait}".to_owned(),
             Ty::Dyn { mutable: true, owned: false, .. } => "&mut dyn {trait}".to_owned(),
             Ty::Dyn { owned: true, .. } => "Box<dyn {trait}>".to_owned(),
+            Ty::DynPointee { .. } => "dyn {trait}".to_owned(),
             Ty::Opaque(_) => "impl Trait".to_owned(),
         }
     }
@@ -1638,6 +1869,18 @@ impl Ty {
 
     pub fn is_numeric(self) -> bool {
         self.is_integral() || self.is_floating()
+    }
+
+    /// Is this the text type — the `str` a parameter without a size stands for?
+    /// This build spells that type two ways and both are the same type: [`Ty::Str`]
+    /// is `&str`, the two words a value has, and [`Ty::StrPointee`] is `str` itself,
+    /// which is what a `?Sized` parameter's argument list carries. A question about
+    /// the type rather than about a value — a `Cow`'s payload, an `impl AsRef<_>` —
+    /// has to admit both, or the spelling a `?Sized` slot happens to hold answers
+    /// the same question the other way. `&mut str` is deliberately not here: it is
+    /// a view with a permission the payload never has.
+    pub fn is_text(self) -> bool {
+        matches!(self, Ty::Str | Ty::StrPointee)
     }
 }
 
@@ -1659,22 +1902,38 @@ impl Ty {
 /// payload, which `AdtLayout::members` already carries — once.
 /// The width an element's value occupies, for a caller with no store: a container
 /// element is the three words a `Vec` is, and every other element carries its type.
-pub fn elem_size(elem: ElemTy, layouts: &[(DefId, AdtLayout)], tuples: &[Box<[Ty]>]) -> u64 {
+pub fn elem_size(elem: ElemTy, layouts: &[(DefId, AdtLayout)], tuples: &[Box<[Ty]>], pointees: &[Ty]) -> u64 {
     match elem.inline() {
-        Some(ty) => size_of(ty, layouts, tuples),
-        None => 24,
+        Some(ty) => size_of(ty, layouts, tuples, pointees),
+        // A nested option is a tag beside a payload, so its width is the option's
+        // own — read from the row that names it, which is the one table an element
+        // cannot carry inline.
+        None => match elem {
+            ElemTy::Option(id) => match pointees.get(id as usize) {
+                Some(inner) => size_of(*inner, layouts, tuples, pointees),
+                None => 0,
+            },
+            // A vector is three words whatever it holds.
+            _ => 24,
+        },
     }
 }
 
 /// The alignment an element's value has, on the same rule as [`elem_size`].
-pub fn elem_align(elem: ElemTy, layouts: &[(DefId, AdtLayout)], tuples: &[Box<[Ty]>]) -> u64 {
+pub fn elem_align(elem: ElemTy, layouts: &[(DefId, AdtLayout)], tuples: &[Box<[Ty]>], pointees: &[Ty]) -> u64 {
     match elem.inline() {
-        Some(ty) => align_of(ty, layouts, tuples),
-        None => 8,
+        Some(ty) => align_of(ty, layouts, tuples, pointees),
+        None => match elem {
+            ElemTy::Option(id) => match pointees.get(id as usize) {
+                Some(inner) => align_of(*inner, layouts, tuples, pointees),
+                None => 1,
+            },
+            _ => 8,
+        },
     }
 }
 
-pub fn size_of(ty: Ty, layouts: &[(DefId, AdtLayout)], tuples: &[Box<[Ty]>]) -> u64 {
+pub fn size_of(ty: Ty, layouts: &[(DefId, AdtLayout)], tuples: &[Box<[Ty]>], pointees: &[Ty]) -> u64 {
     match ty {
         Ty::Unit | Ty::Never => 0,
         Ty::Bool => 1,
@@ -1715,20 +1974,36 @@ pub fn size_of(ty: Ty, layouts: &[(DefId, AdtLayout)], tuples: &[Box<[Ty]>]) -> 
         // `str` has no size at all — that is what an unsized type means, and it is
         // what the `Sized` rule at a call refuses. Nothing sizes one: it reaches
         // no layout and no codegen, only the substitution that turns `&T` at
-        // `T = str` back into a reference.
-        Ty::StrPointee => 0,
+        // `T = str` back into a reference. A trait object's type is the same
+        // shape of nothing: the value's width is the vtable's, and an impl's self
+        // type reaches no layout — only the receiver registration that turns its
+        // `&self` into the two-word object.
+        Ty::StrPointee | Ty::DynPointee { .. } => 0,
         Ty::Vec { .. } | Ty::String => 24,
-        Ty::Array { elem, len } => elem_size(elem, layouts, tuples).saturating_mul(len),
+        Ty::Array { elem, len } => elem_size(elem, layouts, tuples, pointees).saturating_mul(len),
         // The builtin `Option<T>` is `{ i1, T }`: a one-byte tag at the payload's
         // alignment, which is 2 bytes for an `Option<u8>`.
         Ty::Option { elem } => {
-            let align = elem_align(elem, layouts, tuples).max(1);
+            let align = elem_align(elem, layouts, tuples, pointees).max(1);
             let at = 1u64.next_multiple_of(align);
-            (at + elem_size(elem, layouts, tuples)).next_multiple_of(align)
+            (at + elem_size(elem, layouts, tuples, pointees)).next_multiple_of(align)
         }
         Ty::Adt(def) => match layouts.iter().find(|(id, _)| *id == def).map(|(_, layout)| layout) {
             // `members()` carries an enum's tag as its first member, so the layout
             // is walked exactly as it is declared and the tag is counted once.
+            // A union is the size of its largest field, rounded up to the widest
+            // alignment any of them asks for: `union U { a: [u16; 3], b: u64 }` is
+            // 8 bytes at alignment 8, and the three-byte array's tail padding is
+            // what the rounding adds.
+            Some(layout) if layout.union => {
+                let mut size = 0u64;
+                let mut align = layout.align.max(1);
+                for member in layout.members() {
+                    align = align.max(align_of(member, layouts, tuples, pointees).max(1));
+                    size = size.max(size_of(member, layouts, tuples, pointees));
+                }
+                size.next_multiple_of(align)
+            }
             Some(layout) => {
                 let mut offset = 0u64;
                 // `#[repr(align(N))]` is a floor on the whole aggregate's
@@ -1737,9 +2012,9 @@ pub fn size_of(ty: Ty, layouts: &[(DefId, AdtLayout)], tuples: &[Box<[Ty]>]) -> 
                 // exactly as it is in rustc.
                 let mut align = layout.align.max(1);
                 for member in layout.members() {
-                    let member_align = align_of(member, layouts, tuples).max(1);
+                    let member_align = align_of(member, layouts, tuples, pointees).max(1);
                     align = align.max(member_align);
-                    offset = offset.next_multiple_of(member_align) + size_of(member, layouts, tuples);
+                    offset = offset.next_multiple_of(member_align) + size_of(member, layouts, tuples, pointees);
                 }
                 offset.next_multiple_of(align)
             }
@@ -1754,9 +2029,9 @@ pub fn size_of(ty: Ty, layouts: &[(DefId, AdtLayout)], tuples: &[Box<[Ty]>]) -> 
                 let mut offset = 0u64;
                 let mut align = 1u64;
                 for member in elements.iter() {
-                    let member_align = align_of(*member, layouts, tuples).max(1);
+                    let member_align = align_of(*member, layouts, tuples, pointees).max(1);
                     align = align.max(member_align);
-                    offset = offset.next_multiple_of(member_align) + size_of(*member, layouts, tuples);
+                    offset = offset.next_multiple_of(member_align) + size_of(*member, layouts, tuples, pointees);
                 }
                 offset.next_multiple_of(align)
             }
@@ -1784,7 +2059,7 @@ pub fn size_of(ty: Ty, layouts: &[(DefId, AdtLayout)], tuples: &[Box<[Ty]>]) -> 
 
 /// How much a value of `ty` has to be aligned: an aggregate is as aligned as its
 /// most aligned member, and a reference, a pointer and a function is a word.
-pub fn align_of(ty: Ty, layouts: &[(DefId, AdtLayout)], tuples: &[Box<[Ty]>]) -> u64 {
+pub fn align_of(ty: Ty, layouts: &[(DefId, AdtLayout)], tuples: &[Box<[Ty]>], pointees: &[Ty]) -> u64 {
     match ty {
         Ty::Unit | Ty::Never => 1,
         Ty::Bool => 1,
@@ -1792,13 +2067,20 @@ pub fn align_of(ty: Ty, layouts: &[(DefId, AdtLayout)], tuples: &[Box<[Ty]>]) ->
         Ty::Int(int) => (int.bits() / 8).max(1) as u64,
         Ty::Float(FloatTy::F32) => 4,
         Ty::Float(FloatTy::F64) => 8,
-        Ty::Array { elem, .. } => elem_align(elem, layouts, tuples).max(1),
-        Ty::Option { elem } => elem_align(elem, layouts, tuples).max(1),
+        Ty::Array { elem, .. } => elem_align(elem, layouts, tuples, pointees).max(1),
+        Ty::Option { elem } => elem_align(elem, layouts, tuples, pointees).max(1),
         Ty::Adt(def) => match layouts.iter().find(|(id, _)| *id == def).map(|(_, layout)| layout) {
+            Some(layout) if layout.union => layout
+                .members()
+                .iter()
+                .map(|member| align_of(*member, layouts, tuples, pointees).max(1))
+                .max()
+                .unwrap_or(1)
+                .max(layout.align),
             Some(layout) => layout
                 .members()
                 .iter()
-                .map(|member| align_of(*member, layouts, tuples).max(1))
+                .map(|member| align_of(*member, layouts, tuples, pointees).max(1))
                 .max()
                 .unwrap_or(1)
                 .max(layout.align),
@@ -1807,7 +2089,7 @@ pub fn align_of(ty: Ty, layouts: &[(DefId, AdtLayout)], tuples: &[Box<[Ty]>]) ->
         // An aggregate is as aligned as its most aligned member, and a tuple is one.
         Ty::Tuple(index) => match tuples.get(index as usize) {
             Some(elements) => {
-                elements.iter().map(|member| align_of(*member, layouts, tuples).max(1)).max().unwrap_or(1)
+                elements.iter().map(|member| align_of(*member, layouts, tuples, pointees).max(1)).max().unwrap_or(1)
             }
             None => 1,
         },
@@ -1951,6 +2233,10 @@ pub struct VTableRow {
 pub enum AdtKind {
     Struct,
     Enum,
+    /// A `union`: every field starts at offset 0, the type is as large as its
+    /// largest field, and reading a field is the caller's promise that that
+    /// field is the one live in the bytes.
+    Union,
 }
 
 #[derive(Clone, Debug)]
@@ -2014,7 +2300,7 @@ impl AdtDef {
     /// The one variant of a struct.
     pub fn sole_variant(&self) -> Option<&VariantDef> {
         match self.kind {
-            AdtKind::Struct => self.variants.first(),
+            AdtKind::Struct | AdtKind::Union => self.variants.first(),
             AdtKind::Enum => None,
         }
     }
@@ -2077,6 +2363,9 @@ pub struct VariantLayout {
 #[derive(Clone, Debug, Default)]
 pub struct AdtLayout {
     pub has_tag: bool,
+    /// Whether this is a union: its fields all start at offset 0 and its LLVM
+    /// type is the byte array [`Self::members`] does not describe.
+    pub union: bool,
     pub variants: Vec<VariantLayout>,
     /// A floor on the type's alignment from `#[repr(align(N))]`, or 0 for none.
     /// The members decide the rest, so an aggregate is as aligned as the widest of
@@ -2114,6 +2403,13 @@ impl AdtLayout {
     pub fn llvm_index(&self, variant: u32, field: u32) -> Option<u32> {
         let layout = self.variants.get(variant as usize)?;
         let ty = *layout.fields.get(field as usize)?;
+        // Every union field lives at offset 0, so the index that identifies one is
+        // its position in the declaration rather than a slot in a struct: the
+        // backend reads it as "which field this place names", and looks the type
+        // up by it.
+        if self.union {
+            return Some(field);
+        }
         if !Self::has_slot(ty) {
             return None;
         }
@@ -2666,12 +2962,12 @@ mod tests {
         let mixed = Ty::Tuple(store.intern_tuple(&[byte, wide]));
         let single = Ty::Tuple(store.intern_tuple(&[wide]));
         let empty = Ty::Tuple(store.intern_tuple(&[]));
-        assert_eq!(size_of(wide, &[], &store.tuples), 16);
-        assert_eq!(align_of(wide, &[], &store.tuples), 16);
-        assert_eq!((size_of(pair, &[], &store.tuples), align_of(pair, &[], &store.tuples)), (32, 16));
-        assert_eq!((size_of(mixed, &[], &store.tuples), align_of(mixed, &[], &store.tuples)), (32, 16));
-        assert_eq!((size_of(single, &[], &store.tuples), align_of(single, &[], &store.tuples)), (16, 16));
-        assert_eq!((size_of(empty, &[], &store.tuples), align_of(empty, &[], &store.tuples)), (0, 1));
+        assert_eq!(size_of(wide, &[], &store.tuples, &store.pointees), 16);
+        assert_eq!(align_of(wide, &[], &store.tuples, &store.pointees), 16);
+        assert_eq!((size_of(pair, &[], &store.tuples, &store.pointees), align_of(pair, &[], &store.tuples, &store.pointees)), (32, 16));
+        assert_eq!((size_of(mixed, &[], &store.tuples, &store.pointees), align_of(mixed, &[], &store.tuples, &store.pointees)), (32, 16));
+        assert_eq!((size_of(single, &[], &store.tuples, &store.pointees), align_of(single, &[], &store.tuples, &store.pointees)), (16, 16));
+        assert_eq!((size_of(empty, &[], &store.tuples, &store.pointees), align_of(empty, &[], &store.tuples, &store.pointees)), (0, 1));
         // One element list is one type: the same pair written twice is one row.
         assert_eq!(store.intern_tuple(&[wide, narrow]), store.intern_tuple(&[wide, narrow]));
         assert_eq!(store.tuples.len(), 4);
@@ -2701,5 +2997,24 @@ mod tests {
         // above them, and this is the line that would have caught it.
         assert_eq!(Intrinsic::CellGet.code(), 101);
         assert_eq!(Intrinsic::CellSet.code(), 102);
+        assert_eq!(Intrinsic::CurrentDir.code(), 127);
+        assert_eq!(Intrinsic::CharEncodeUtf8.code(), 132);
+        assert_eq!(Intrinsic::ThreadStart.code(), 128);
+        assert_eq!(Intrinsic::AvailableParallelism.code(), 131);
+        // `from_code` is where a moved id goes wrong *quietly*: a call decodes to the
+        // wrong variant and the backend lowers the wrong instruction, which is what
+        // happened when a new pair of variants was inserted above `SetClear` and the
+        // `code == <variant> as u8` arms landed on `CellGet` and `CellSet`'s positions
+        // — a `Cell::get` became a `read(2)`. So the positions that must *not* decode
+        // are pinned as well as the ones that must, and the last variant below the
+        // append point is pinned by id.
+        assert_eq!(Intrinsic::SetClear.code(), 126);
+        assert_eq!(Intrinsic::from_code(101), None, "101 is `CellGet`'s position; an arm here steals an id that is lowered from its method");
+        assert_eq!(Intrinsic::from_code(102), None, "102 is `CellSet`'s position, for the same reason");
+        for code in 0u8..=255 {
+            if let Some(decoded) = Intrinsic::from_code(code) {
+                assert_eq!(decoded.code(), code, "`from_code({code})` answers a variant whose own id is {}", decoded.code());
+            }
+        }
     }
 }

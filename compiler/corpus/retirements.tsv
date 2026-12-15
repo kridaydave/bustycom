@@ -34,4 +34,9 @@ compiler/corpus/refusals/refcell_borrow_mut_refused.rs	compiler/corpus/src/bin/p
 compiler/corpus/refusals/refcell_replace_refused.rs	compiler/corpus/src/bin/p_refcell_counter.rs
 compiler/corpus/refusals/refcell_into_inner_refused.rs	compiler/corpus/src/bin/p_refcell_counter.rs
 compiler/corpus/refusals/guard_deref_refused.rs	compiler/corpus/src/bin/p_refcell_counter.rs
+compiler/corpus/refusals/dyn_two_bounds.rs	compiler/corpus/src/bin/p_dyn_two_bounds.rs
 compiler/corpus/refusals/option_type_parameter.rs	compiler/corpus/src/bin/p_option_of_parameter.rs
+compiler/corpus/refusals/range_pattern.rs	compiler/corpus/src/bin/p_pattern_ranges.rs
+compiler/corpus/refusals/negative_literal_pattern.rs	compiler/corpus/src/bin/p_pattern_literal_signs.rs
+compiler/corpus/refusals/match_guard.rs	compiler/corpus/src/bin/p_match_guard.rs
+compiler/corpus/refusals/vec_zero_sized_element.rs	compiler/corpus/src/bin/p_vec_of_zero_sized.rs

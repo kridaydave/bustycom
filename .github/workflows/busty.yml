@@ -349,10 +349,15 @@ jobs:
         # corpus (compiled by `selftest`'s lane, and these rows are what it is compared
         # against); `docs/`, `*.md`, `results/`, `handoffs/`, `reports/` are prose;
         # `harness/` builds the `busty` CLI, never `bustc`; `scripts/` is the measurement
-        # and gate machinery, exercised by its own tests in `selftest`'s harness lane.
+        # and gate machinery, exercised by its own tests in `selftest`'s harness lane; and
+        # `.github/` is this file and the composite actions — it changes how a delivery is
+        # run, not what the compiler allocates. A policy that reddens a change for editing
+        # the policy file is one people route around, and the lane's own health is not
+        # unguarded: every change that can move the peak still runs `memory` within
+        # minutes, so an invocation broken here fails loudly on the next compiler change.
         # `compiler/` (sources, the prelude splice, the release profile, the toolchain
-        # pin), `bench/` (the rung inputs), the workflow and the composite actions are all
-        # NOT inert, and neither is anything the list has not seen: an unknown path runs.
+        # pin) and `bench/` (the rung inputs) are NOT inert, and neither is anything the
+        # list has not seen: an unknown path runs.
         shell: bash
         run: |
           set -uo pipefail
@@ -372,7 +377,7 @@ jobs:
           while IFS= read -r path; do
             [ -n "$path" ] || continue
             case "$path" in
-              conformance/*|docs/*|harness/*|scripts/*|results/*|handoffs/*|reports/*|*.md) ;;
+              conformance/*|docs/*|harness/*|scripts/*|results/*|handoffs/*|reports/*|.github/*|*.md) ;;
               *) decide run "$path is a path whose change can move the compiler's own peak"
                  exit 0 ;;
             esac
@@ -664,7 +669,7 @@ jobs:
     # reported, and turns a silent skip into a red run — except on a landing that `settle`
     # deliberately stood down, which is not a skip but a decision, and says so.
     if: always()
-    needs: [settle, build, selftest, memory]
+    needs: [settle, build, selftest, memory, in-process]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -675,6 +680,7 @@ jobs:
           LANE_BUILD: ${{ needs.build.result }}
           LANE_SELFTEST: ${{ needs.selftest.result }}
           LANE_MEMORY: ${{ needs.memory.result }}
+          LANE_INPROCESS: ${{ needs.in-process.result }}
           PEAK: ${{ needs.build.outputs.peak }}
           PEAK_REASON: ${{ needs.build.outputs.peak_reason }}
         shell: bash
@@ -734,6 +740,23 @@ jobs:
             exit 1
           fi
           echo "every required lane for a $EVENT_NAME run reported a verdict: build=$LANE_BUILD selftest=$LANE_SELFTEST memory=$LANE_MEMORY"
+          # The LLVM arm is not one of the required lanes and nothing here may fail on it:
+          # it measures, on the second backend, what `selftest` measures on the default one,
+          # and it moved off the default pull request on 14 Dec because it was 522 s of a
+          # pull request's 1,580 runner-seconds. What this job still owes a reader is its
+          # disposition: "the LLVM arm did not run" is a fact a merge decision should see,
+          # and only the lane's own conclusion may turn it red.
+          case "$LANE_INPROCESS" in
+            success) echo "the LLVM arm measured this tree: in-process=success" ;;
+            skipped)
+              echo "::notice::the LLVM arm did not run on this $EVENT_NAME run (in-process=skipped); the nightly measures it on master, and a \`heavy\` label asks for it before a merge"
+              {
+                echo "### the LLVM arm was not measured on this tree"
+                echo ""
+                echo "\`in-process\` reports \`skipped\`: it runs on the nightly and on a dispatch against master, and on a pull request that carries the \`heavy\` label. Add that label if this change can move the LLVM backend."
+              } >> "$GITHUB_STEP_SUMMARY" ;;
+            *) echo "::notice::the LLVM arm's own lane reported in-process=$LANE_INPROCESS" ;;
+          esac
 
   llvm-cache:
     # `actions/cache` scopes an entry to the branch that saved it: a cache written on one
@@ -771,14 +794,33 @@ jobs:
     # write one record each, because the verdict step refuses to read one arm's
     # numbers as the other's.
     #
-    # Not on `labeled`/`unlabeled`: those types exist for `memory`'s `heavy` ladder,
-    # and `memory` is the only job that reads a label. With `cancel-in-progress` a
-    # label toggle would cancel this run and start it again — a reviewer labelling a
-    # pull request mid-review would destroy its verdict and pay for it twice.
+    # OFF the default pull-request path, and the measurement is why. On 14 Dec, over the 22
+    # pull-request runs that measured this lane, it cost 522 s a run at the median (85-793 s) —
+    # a third of a pull request's 1,580 runner-seconds and, more to the point, the *tail*: it
+    # outlived `build`+`selftest` in most runs, and it held a third slot at the same time
+    # as the required pair, so a run asked a five-job pool for three of them at once. Nothing
+    # needed it for a merge: branch protection wants `selftest` and `memory` by name, and
+    # #615 merged with this lane green and #589 merged through `memory` and `selftest`.
     #
-    # A pull request runs on `poopmachine` for the same reason `build` does: a warm disk
-    # and a runner nobody else is queued behind.
-    if: github.event_name == 'pull_request' && github.event.action != 'labeled' && github.event.action != 'unlabeled'
+    # So it moved rather than shrank — same two arms, same `llvm_arm_verdicts.py` bars,
+    # same artifacts, one lane. Where it runs now, and what each place catches:
+    #
+    #   nightly + dispatch  master's LLVM backend, measured daily on a quiet fleet and on
+    #                       demand (`gh workflow run busty.yml`), beside `compat`, `codegen`,
+    #                       `benchmark` and `coverage`, which are already landing-shaped work
+    #                       that moved off the pull request for the same reason;
+    #   `heavy` label       a pull request that wants the LLVM arm before merging, which is
+    #                       where a reviewer asks for it (the same label that buys `memory`'s
+    #                       deep ladder and `distance`).
+    #
+    # NOT on push, and that is a measurement rather than a preference: a landing that
+    # verifies costs `settle` 97 s + `build` 40 s + `selftest` 582 s today (~722 s), and the
+    # pool runs about five jobs at once and a landing already holds two of them. Adding
+    # 522 s to every verifying landing is the same starvation this change removes from pull
+    # requests, moved onto the trunk. A landing is caught by the nightly instead, and a
+    # landing that touches codegen is
+    # exactly the pull request that asks for `heavy`.
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'heavy'))
     runs-on: *pr-lane-runner
     # The cold `--features llvm` build links `libLLVM-23`, then one corpus run.
     timeout-minutes: 30
@@ -1042,10 +1084,14 @@ jobs:
     # exactly `selftest` and `memory`.
     # A pull request runs on `poopmachine`; master, a merge-queue entry and the
     # nightly stay on hosted `ubuntu-24.04`.
-    # Not on `labeled`/`unlabeled`: those types exist for `memory`'s `heavy` ladder
-    # and nothing here reads a label. With `cancel-in-progress`, a label toggle
-    # cancels this run and starts it again, so a pull request labelled mid-review
-    # loses the verdict it had and pays for a second one.
+    # Runs on `labeled`/`unlabeled` too, and that is a repair rather than a widening of the
+    # bar: the verdict job turns a skipped required lane into a red run, so with this guard
+    # in place *any* label toggle on a pull request started a run in which this lane skipped
+    # and `verdict` failed — which made `heavy`, the label a reviewer uses to ask for the
+    # deeper gate, a way to redden the pull request asking for it. The bar it applies here
+    # is the same bar, on the same event, and once every toggle is a full gate there is no
+    # second copy to pay for: `cancel-in-progress` replaces the superseded run, it does not
+    # bank it.
     # `always()` here is load-bearing and it is not about this job's own condition. GitHub
     # skips a job whose *transitive* `needs` was skipped, even when the job it directly
     # needs ran and succeeded: `settle` is push-only, `build` survives that with `always()`,
@@ -1056,7 +1102,7 @@ jobs:
     #
     # `needs.build.result == 'success'` is what the condition was always meant to say: run
     # when the build built, never on a red or skipped one.
-    if: always() && needs.build.result == 'success' && github.event.action != 'labeled' && github.event.action != 'unlabeled'
+    if: always() && needs.build.result == 'success'
     runs-on: ubuntu-24.04
     needs: build
     timeout-minutes: 30
@@ -1274,30 +1320,6 @@ jobs:
           python3 scripts/check_derived.py --simulate --text
           python3 scripts/check_derived.py --simulate --legacy 2>&1 | tee /tmp/legacy.txt || true
           grep -q 'conflicted in' /tmp/legacy.txt
-
-      - name: Install valgrind, which one test reads the allocator with
-        # `vec_string_release` reads valgrind's own accounting rather than a
-        # program's stdout, because a `Vec<String>` whose elements are never
-        # released prints exactly the bytes rustc prints. The test requires the
-        # tool instead of skipping when it is absent — a check that cannot be
-        # required is not a gate — so this lane installs it.
-        run: |
-          if command -v valgrind >/dev/null 2>&1; then
-            echo "valgrind is already on this runner: $(valgrind --version)"
-            exit 0
-          fi
-          # A self-hosted box is a machine, not an image: it may have no passwordless
-          # sudo, and `sudo apt-get` then dies with "a terminal is required to read the
-          # password" — which names neither the tool nor the cause. That is exactly how
-          # this lane failed on `poopmachine-3` on its first worker run, so the probe
-          # comes first and the failure says what to install.
-          if ! sudo -n true 2>/dev/null; then
-            echo "::error::valgrind is not on this runner and it has no passwordless sudo to install it. This lane needs it: vec_string_release reads valgrind's own accounting rather than a program's stdout, and a check that cannot be required is not a gate. Install valgrind on the box, or give the runner sudo, and re-run."
-            exit 2
-          fi
-          sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends valgrind
-          command -v valgrind
 
       - name: The gate, three lanes at once
         # Each lane writes its own log, so a failure is readable and the other two
@@ -1875,7 +1897,11 @@ jobs:
         # base pair did not run) are a *measurement that did not happen* -- a refusal, a
         # rung this check cannot enumerate, a missing build -- and they are reported as
         # skipped-not-passed with a warning, because a flake in this lane must not read
-        # as a 10x violation. Any other code is this job's own bug. `memory/bar` is inside the `memory/` upload below ('Keep the
+        # as a 10x violation. 6 (the host was too busy for a ratio to be claimed) is a
+        # measurement that did not happen too, and it is red on purpose: a green check
+        # over a busy-host row is a merge block clearing on a number the crew rules
+        # forbid quoting, so the lane asks for a re-run instead. Any other code is this
+        # job's own bug. `memory/bar` is inside the `memory/` upload below ('Keep the
         # peaks'), so a red bar can be read without re-running anything.
         #
         # What a violation prints is the whole enforcement: the rung, the own ratio
@@ -1920,6 +1946,12 @@ jobs:
             0) echo "::notice::the 10x bar holds on every priced rung; see memory/bar/report.txt" ;;
             2) echo "::error::the 10x bar is violated; see memory/bar/report.txt" ; exit 2 ;;
             3|4|5) echo "::warning::the bar was not measured (exit $code) -- skipped, not passed; see memory/bar/report.txt" ;;
+            # The host was too busy for a ratio to be claimed (`noise.level` not quiet, or
+            # `can_claim_differences` false). That is neither a pass nor a violation of
+            # the bar, so it is its own red: re-running this lane on a quiet runner is the
+            # fix, and a green check over a busy-host row is the reading this code exists
+            # to stop.
+            6) echo "::error::the host was too busy for a bar reading, so nothing was judged -- re-run this lane; see memory/bar/report.txt" ; exit 6 ;;
             *) echo "::error::check_bar.py exited $code, which is this job's own fault" ; exit "$code" ;;
           esac
 

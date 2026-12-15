@@ -17,6 +17,17 @@ pub struct Asm {
     pub relocs: Vec<Reloc>,
     pub labels: FxHashMap<String, u32>,
     pub fixups: Vec<(u32, String)>, // offset of rel32 field, label  (internal, filled at end)
+    /// The shallowest `[rbp - d]` the temp pool occupies on this frame, when this
+    /// pass lays one out. Every operand at or below it addresses the pool, and the
+    /// pool is the only region whose layout a later pass can move — so each such
+    /// disp32 field's position and value are kept, and `lower_define` rewrites them
+    /// instead of lowering the body a second time.
+    pub pool_top: Option<i32>,
+    /// `(byte offset of the disp32 field, the value emitted into it)`.
+    pub pool_fields: Vec<(u32, i32)>,
+    /// Where the prologue stored the frame size, when it stored it as one imm32
+    /// (`sub rsp, imm32`): the one other field a re-laid-out pool moves.
+    pub frame_imm: Option<u32>,
 }
 #[derive(Clone, PartialEq)]
 pub enum Mem { Base(u32), Rip, BaseIdxDisp(u32, u32, i32), BaseDisp(u32, i32), RipDisp(i32), Sym(String, RelocKind, i32) }
@@ -24,7 +35,17 @@ pub fn mem_sym(name: &str, kind: RelocKind, add: i32) -> Mem { Mem::Sym(name.to_
 
 impl Asm {
     pub fn new() -> Asm { Asm::default() }
-    pub fn clear(&mut self) { self.code.clear(); self.relocs.clear(); self.labels.clear(); self.fixups.clear(); }
+    pub fn clear(&mut self) {
+        self.code.clear(); self.relocs.clear(); self.labels.clear(); self.fixups.clear();
+        self.pool_top = None; self.pool_fields.clear(); self.frame_imm = None;
+    }
+    /// Record a disp32 field that addresses the pool, if this operand is one.
+    fn note_pool(&mut self, base: u32, pos: u32, d: i32) {
+        if base != RBP { return; }
+        if let Some(top) = self.pool_top {
+            if d <= top { self.pool_fields.push((pos, d)); }
+        }
+    }
     pub fn here(&self) -> u32 { self.code.len() as u32 }
     pub fn label(&mut self, name: &str) { self.labels.insert(name.to_string(), self.here()); }
     fn b(&mut self, x: u8) { self.code.push(x); }
@@ -68,8 +89,6 @@ impl Asm {
     fn op_rm_b(&mut self, prefix: &[u8], op: u8, w: bool, reg: u32, m: Mem, byte: bool) {
         for p in prefix { self.b(*p); }
         let force = byte && Self::byte_needs_rex(reg);
-        let (rb, xb) = match m { Mem::Base(b) => (false,false), Mem::BaseDisp(b,_) => (((b>>3)&1)==1,false), Mem::BaseIdxDisp(b,ix,_) => (((b>>3)&1)==1,((ix>>3)&1)==1), Mem::Rip|Mem::RipDisp(_)|Mem::Sym(..) => (false,false) };
-        let _ = rb;
         match m {
             Mem::Base(b) => {
                 let rex_b = ((b>>3)&1)==1; let rex_r = ((reg>>3)&1)==1;
@@ -91,7 +110,9 @@ impl Asm {
                 } else {
                     self.b((2<<6)|(((reg&7) as u8)<<3)|(b as u8&7));
                     if Self::needs_sib(b) { self.b(0x24); }
+                    let pos = self.here();
                     self.code.extend_from_slice(&d.to_le_bytes());
+                    self.note_pool(b, pos, d);
                 }
             }
             Mem::BaseIdxDisp(b, ix, d) => {
@@ -189,8 +210,8 @@ impl Asm {
         self.b(0x0F); self.b(op);
         match m{
             Mem::Base(b)=>{ if (b&7)==5 {self.b((1<<6)|(((reg&7) as u8)<<3)|5); self.b(0);} else if (b&7)==4 {self.b(((reg&7) as u8)<<3|4); self.b(0x24);} else {self.b(((reg&7) as u8)<<3|(b as u8&7));} }
-            Mem::BaseDisp(b,d)=>{ if d>=-128&&d<=127{self.b((1<<6)|(((reg&7) as u8)<<3)|(b as u8&7)); if (b&7)==4{self.b(0x24);} self.b(d as u8);} else {self.b((2<<6)|(((reg&7) as u8)<<3)|(b as u8&7)); if (b&7)==4{self.b(0x24);} self.code.extend_from_slice(&d.to_le_bytes());} }
-            Mem::BaseIdxDisp(b,ix,d)=>{self.b((2<<6)|(((reg&7) as u8)<<3)|4); self.b((((ix&7) as u8)<<3)|(b as u8&7)); self.code.extend_from_slice(&d.to_le_bytes());}
+            Mem::BaseDisp(b,d)=>{ if d>=-128&&d<=127{self.b((1<<6)|(((reg&7) as u8)<<3)|(b as u8&7)); if (b&7)==4{self.b(0x24);} self.b(d as u8);} else {self.b((2<<6)|(((reg&7) as u8)<<3)|(b as u8&7)); if (b&7)==4{self.b(0x24);} let pos=self.here(); self.code.extend_from_slice(&d.to_le_bytes()); self.note_pool(b,pos,d);} }
+            Mem::BaseIdxDisp(b,ix,d)=>{self.b((2<<6)|(((reg&7) as u8)<<3)|4); self.b((((ix&7) as u8)<<3)|(b as u8&7)); let pos=self.here(); self.code.extend_from_slice(&d.to_le_bytes()); self.note_pool(b,pos,d);}
             Mem::Rip=>{self.b(((reg&7) as u8)<<3|5); self.code.extend_from_slice(&0i32.to_le_bytes());}
             Mem::RipDisp(d)=>{self.b(((reg&7) as u8)<<3|5); self.code.extend_from_slice(&d.to_le_bytes());}
             Mem::Sym(n,k,a)=>{self.b(((reg&7) as u8)<<3|5); self.emit_reloc32(&n,k,a);}
@@ -200,8 +221,8 @@ impl Asm {
         let r = reg & 7;
         match m {
             Mem::Base(b) => { if (b&7)==5 { self.b((1<<6)|(((r as u8))<<3)|5); self.b(0); } else if (b&7)==4 { self.b(((r as u8))<<3|4); self.b(0x24); } else { self.b(((r as u8))<<3|(b as u8&7)); } }
-            Mem::BaseDisp(b,d) => { if d>=-128 && d<=127 { self.b((1<<6)|(((r as u8))<<3)|(b as u8&7)); if (b&7)==4 {self.b(0x24);} self.b(d as u8); } else { self.b((2<<6)|(((r as u8))<<3)|(b as u8&7)); if (b&7)==4 {self.b(0x24);} self.code.extend_from_slice(&d.to_le_bytes()); } }
-            Mem::BaseIdxDisp(b,ix,d) => { self.b((2<<6)|(((r as u8))<<3)|4); self.b((((ix&7) as u8)<<3)|(b as u8&7)); self.code.extend_from_slice(&d.to_le_bytes()); }
+            Mem::BaseDisp(b,d) => { if d>=-128 && d<=127 { self.b((1<<6)|(((r as u8))<<3)|(b as u8&7)); if (b&7)==4 {self.b(0x24);} self.b(d as u8); } else { self.b((2<<6)|(((r as u8))<<3)|(b as u8&7)); if (b&7)==4 {self.b(0x24);} let pos=self.here(); self.code.extend_from_slice(&d.to_le_bytes()); self.note_pool(b,pos,d); } }
+            Mem::BaseIdxDisp(b,ix,d) => { self.b((2<<6)|(((r as u8))<<3)|4); self.b((((ix&7) as u8)<<3)|(b as u8&7)); let pos=self.here(); self.code.extend_from_slice(&d.to_le_bytes()); self.note_pool(b,pos,d); }
             Mem::Rip => { self.b(((r as u8))<<3|5); self.code.extend_from_slice(&0i32.to_le_bytes()); }
             Mem::RipDisp(d) => { self.b(((r as u8))<<3|5); self.code.extend_from_slice(&d.to_le_bytes()); }
             Mem::Sym(n,k,a) => { self.b(((r as u8))<<3|5); self.emit_reloc32(&n,k,a); }
@@ -242,6 +263,10 @@ impl Asm {
     /// is clobbered and no label fixup is needed in the prologue.
     pub fn emit_probe_sub_rsp(&mut self, v: i32) {
         if v <= 0 { return; }
+        // One `sub rsp, imm32` is a field a re-laid-out pool can move; a page probe
+        // is a straight line of them and its *length* depends on the frame, so it
+        // is not patchable and `lower_define` falls back to a second pass for it.
+        if v > 127 && v < 4096 { self.frame_imm = Some(self.here() + 3); }
         let mut remaining = v;
         while remaining >= 4096 {
             self.sub_rsp_imm(4096);

@@ -42,7 +42,6 @@ deep_blocks.rs	BUSTY002	a block nested more than 12 levels deep
 overflow_after_if.rs	BUSTY003	this arithmetic operation will overflow `i8`
 deep_source_nesting.rs	BUSTY002	a source nested more than 2048 levels deep
 deep_unary_run.rs	BUSTY002	an expression built from a run of more than 512 prefix operators
-match_guard.rs	BUSTY002	a `match` arm with a guard
 recursive_type.rs	E0072	recursive type `Node` has infinite size
 unknown_type.rs	E0425	cannot find type `Nope` in this scope
 missing_field.rs	E0063	missing field `y` in initializer of `P`
@@ -129,7 +128,6 @@ vec_use_after_move.rs	E0382	borrow of moved value: `v`
 vec_write_in_borrowed_loop.rs	E0502	cannot borrow `v` as mutable because it is also borrowed as immutable
 vec_capture_write.rs	BUSTY002	a vector reached through a closure's environment
 vec_annotation_not_a_vector.rs	E0308	mismatched types
-vec_zero_sized_element.rs	BUSTY002	a vector of the zero-sized type
 attribute_no_mangle.rs	BUSTY002	#[no_mangle]
 attribute_repr_packed.rs	BUSTY002	#[repr(packed)]
 try_outside_result.rs	E0277	the `?` operator can only be used in a function that returns `Result`
@@ -159,7 +157,6 @@ dyn_not_object_safe.rs	E0038	cannot be made into an object
 dyn_self_return.rs	E0038	cannot be made into an object
 dyn_supertrait_missing.rs	E0277	the trait bound `Square: Named` is not satisfied
 dyn_self_by_value_call.rs	E0161	cannot move a value of type
-dyn_two_bounds.rs	BUSTY002	dyn Shape + Send
 dyn_wrong_type.rs	E0308	mismatched types
 dyn_use_after_move.rs	E0382	borrow of moved value
 dyn_self_param.rs	E0038	cannot be made into an object
@@ -235,6 +232,8 @@ higher_ranked_one_lifetime.rs	BUSTY002	higher-ranked bound whose type is impleme
 float_method_sqrt.rs	BUSTY002	a float method this build does not implement (`sqrt`)
 range_pattern.rs	BUSTY002	a range pattern is not implemented in this build
 negative_literal_pattern.rs	BUSTY002	the integer literal `- 1` is not implemented in this build
+sync_rwlock_read_refused.rs	BUSTY002	a call to `RwLock::read`
+sync_rwlock_write_refused.rs	BUSTY002	a call to `RwLock::write`
 system_time_now_refused.rs	BUSTY002	a call to `SystemTime::now`
 trim_view_of_local.rs	BUSTY002	a returned borrow of a place this function owns
 trim_view_of_temporary.rs	BUSTY002	a returned borrow of a place this function owns

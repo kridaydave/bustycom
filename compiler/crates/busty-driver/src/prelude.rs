@@ -30,6 +30,106 @@ use busty_syntax::{Frontend, ItemTree, ParsedFile};
 /// it cannot be mistaken for a defect in the program being compiled.
 pub const FILE_NAME: &str = "<std>";
 
+/// Append `text` to `into` with its comment-only lines dropped.
+///
+/// The spliced floor is 122 kB of text and a quarter of its lines are prose that
+/// documents this compiler to itself; a crate parses every one of them on every
+/// compile, and the page peak a compile pays is about 0.45 kB per spliced line.
+/// Comments stay in the source, where they are read by people; the copy a compile
+/// reads leaves them behind.
+///
+/// A line goes only when its first non-whitespace characters are `//` **and** it
+/// starts outside a string literal: `"//"` and a raw string whose body holds a
+/// comment are text the parser needs. The scan tracks raw strings (`r#"…"#` with any
+/// number of hashes) and ordinary strings with escapes, so a line inside either is
+/// kept whole.
+pub fn push_without_comment_lines(into: &mut String, text: &str) {
+    if keep_comment_lines() {
+        into.push_str(text);
+        return;
+    }
+    for_each_kept_line(text, |line| into.push_str(line));
+}
+
+/// The instrument's switch: `BUSTY_KEEP_FLOOR_COMMENTS=1` splices the text as
+/// written, so one binary can measure both arms of this change on one host.
+pub fn keep_comment_lines() -> bool {
+    std::env::var_os("BUSTY_KEEP_FLOOR_COMMENTS").is_some()
+}
+
+/// The length [`push_without_comment_lines`] will write, without writing it: the
+/// splice reserves exactly the text it is about to append, and a reservation taken
+/// from the unstripped length holds a block a quarter larger than the copy.
+pub fn without_comment_lines_len(text: &str) -> usize {
+    if keep_comment_lines() {
+        return text.len();
+    }
+    let mut len = 0usize;
+    for_each_kept_line(text, |line| len += line.len());
+    len
+}
+
+/// Every line of `text` that is not a comment line, in order.
+fn for_each_kept_line(text: &str, mut keep: impl FnMut(&str)) {
+    let mut raw_hashes: Option<usize> = None;
+    let mut in_string = false;
+    for line in text.split_inclusive('\n') {
+        let bytes = line.as_bytes();
+        let mut comment = false;
+        let mut first_code = true;
+        let mut i = 0;
+        while i < bytes.len() {
+            if let Some(hashes) = raw_hashes {
+                if bytes[i] == b'"' && (1..=hashes).all(|k| bytes.get(i + k) == Some(&b'#')) {
+                    raw_hashes = None;
+                    i += 1 + hashes;
+                    continue;
+                }
+                i += 1;
+                continue;
+            }
+            if in_string {
+                match bytes[i] {
+                    b'\\' => i += 2,
+                    b'"' => {
+                        in_string = false;
+                        i += 1;
+                    }
+                    _ => i += 1,
+                }
+                continue;
+            }
+            if first_code && !bytes[i].is_ascii_whitespace() {
+                first_code = false;
+                if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'/') {
+                    comment = true;
+                    break;
+                }
+            }
+            if bytes[i] == b'r' {
+                let mut hashes = 0;
+                let mut k = i + 1;
+                while bytes.get(k) == Some(&b'#') {
+                    hashes += 1;
+                    k += 1;
+                }
+                if bytes.get(k) == Some(&b'"') {
+                    raw_hashes = Some(hashes);
+                    i = k + 1;
+                    continue;
+                }
+            }
+            if bytes[i] == b'"' {
+                in_string = true;
+            }
+            i += 1;
+        }
+        if !comment {
+            keep(line);
+        }
+    }
+}
+
 /// The prelude's source. Every item is `pub`: a program reaches them through
 /// `use std::…`, exactly as it reaches the real library's.
 /// The standard-library surface this build declares, as fragments the splice can
@@ -40,27 +140,36 @@ pub const FILE_NAME: &str = "<std>";
 /// text is the same text one string used to hold: joined in this order it is the
 /// surface this build shipped before the split, so a fragment boundary is a place
 /// the splice may cut, never a change of what a crate sees.
-pub(crate) const FRAGMENTS: &[(&str, &str)] = &[
-    // always
-    ("", r#"
+const ALWAYS_0: &str = r#"
 pub mod std {
     // The `core::fmt` floor is its own synthesised source; a program reaches it
     // through `std::fmt` exactly as it reaches rustc's.
     pub use crate::core::fmt;
-    pub use crate::core::cmp;
-    // `std::ops` is rustc's re-export of `core::ops`, and the range surface and
+"#;
+
+const CMP_REEXPORT: &str = r#"    pub use crate::core::cmp;
+"#;
+
+const ALWAYS_1: &str = r#"    // `std::ops` is rustc's re-export of `core::ops`, and the range surface and
     // `Bound` live there: without it `std::ops::Range` resolved to a floor module
     // with nothing in it while `core::ops::Range` worked, which is a wall no
     // crate can see the shape of (`serde_core` asks for `Bound` through it).
-    pub use crate::core::ops;
-    // `std::any` is rustc's re-export of `core::any`, so `std::any::TypeId` and
+"#;
+
+const OPS_REEXPORT: &str = r#"    pub use crate::core::ops;
+"#;
+
+const ALWAYS_2: &str = r#"    // `std::any` is rustc's re-export of `core::any`, so `std::any::TypeId` and
     // `core::any::TypeId` are one type at two spellings. The module is declared in
     // `core`'s own source; re-exporting it keeps the two paths one def.
     pub use crate::core::any;
     pub use crate::core::hash;
     pub use crate::core::marker;
     pub use crate::core::iter;
-    pub use crate::core::ptr;
+    // `std::ptr`'s re-export goes in the `"ptr"` fragment's decision with the
+    // floor's `CORE_PTR`, for the reason `std::arch`'s does: an always-present
+    // `pub use crate::core::ptr;` is an import no crate asked for, and it keeps the
+    // non-null wrapper and the module's free functions in every crate's parse.
     // `std::arch` is the path a crate spells the vector modules by, and rustc's
     // `std` carries it as a re-export of `core::arch` — one declaration reached by
     // two names, not two copies of it. It is not spliced here: it goes in the
@@ -141,13 +250,26 @@ pub mod std {
         // here, so a crate reaches `std::mem::size_of` and `core::mem::size_of` for
         // the same function. `drop` stays declared above rather than re-exported
         // because its body is this module's own.
-        pub use crate::core::mem::{align_of, forget, replace, size_of, size_of_val, swap, take, ManuallyDrop, MaybeUninit};
-    }
+"#;
+
+const MEM_REEXPORT: &str = r#"        pub use crate::core::mem::{align_of, forget, replace, size_of, size_of_val, swap, take, ManuallyDrop, MaybeUninit};
+"#;
+
+const ALWAYS_3: &str = r#"    }
     /// `std::hint`: rustc re-exports `core::hint`, which is where this build
     /// declares `unreachable_unchecked`.
     pub use crate::core::hint;
 
-"#),
+"#;
+
+pub(crate) const FRAGMENTS: &[(&str, &str)] = &[
+    ("", ALWAYS_0),
+    ("cmp", CMP_REEXPORT),
+    ("", ALWAYS_1),
+    ("ops", OPS_REEXPORT),
+    ("", ALWAYS_2),
+    ("mem", MEM_REEXPORT),
+    ("", ALWAYS_3),
     // sync
     ("sync", r#"    pub mod sync {
         /// The shipped `Option`, under a name that is not the word `Option`, for
@@ -941,6 +1063,12 @@ pub mod std {
                 __busty_arc_weak_count(this)
             }
 
+            /// `Arc`'s side of the same test: one strong handle and no `Weak`
+            /// besides the implicit one.
+            pub fn get_mut(this: &mut Arc<T>) -> UpgradeResult<&mut T> {
+                __busty_arc_get_mut(this)
+            }
+
             pub fn downgrade(this: &Arc<T>) -> Weak<T> {
                 __busty_arc_downgrade(this)
             }
@@ -1237,6 +1365,10 @@ pub mod std {
             loop {}
         }
 
+        fn __busty_arc_get_mut<T>(this: &mut Arc<T>) -> UpgradeResult<&mut T> {
+            loop {}
+        }
+
         // The weak handle's four calls are the ones `std::rc`'s `Weak` stands on:
         // one block shape, so one backend arm answers both modules' stub of the
         // same name.
@@ -1304,9 +1436,8 @@ pub mod std {
     /// `Cell<T>` is `{ value: UnsafeCell<T> }` in rustc and one field here: `get`
     /// reads it and `set` writes it, both through a shared reference, and the width
     /// stored is the value's rather than a word's. `replace` is the two composed,
-    /// which is all rustc's is. `take` needs `T: Default`, which this build has no
-    /// `Default` to call, so it is **refused by name**, not modelled: its declaration
-    /// names an intrinsic with no emission.
+    /// which is all rustc's is, and `take` is `replace(T::default())` — rustc's body
+    /// — now that this build has a `Default` to call.
     ///
     /// `RefCell<T>` carries the borrow counter rustc's does — `{ borrow: Cell<isize>,
     /// value: UnsafeCell<T> }`, the count first — and the count is enforced at run
@@ -1370,8 +1501,13 @@ pub mod std {
                 old
             }
 
+            /// rustc's `take` is `replace(T::default())`, and this build now has a
+            /// `Default` to call. The `Copy` bound is this impl's rather than
+            /// rustc's: a `Cell` of a type that is not `Copy` cannot be built here
+            /// at all, so a program that could take a non-`Copy` default was never
+            /// compilable through this `Cell`.
             pub fn take(&self) -> T {
-                __busty_cell_take(self)
+                self.replace(T::default())
             }
         }
 
@@ -1380,10 +1516,6 @@ pub mod std {
         }
 
         fn __busty_cell_set<T>(this: &Cell<T>, value: T) {
-            loop {}
-        }
-
-        fn __busty_cell_take<T>(this: &Cell<T>) -> T {
             loop {}
         }
 
@@ -1825,43 +1957,62 @@ pub mod std {
 
 "#),
     // always
-    ("", r#"    pub mod alloc {
+    ("", r#"    /// `std::num`: rustc re-exports `core::num` here, and a crate reaches the
+
+"#),
+    // num
+    //
+    // `std::num` re-exports `core::num`, and that floor module is demand-only: a crate
+    // that names none of these pays for neither. The `pub use` is one line because
+    // `declared_names` reads a re-export from the line it is written on — a brace list
+    // wrapped across two declares nothing, and the fragment is then kept only by the
+    // word `num` rather than by every name it serves.
+    ("num", r#"    /// wrappers through whichever of the two paths it writes. The items stay
+    pub mod num {
+        pub use crate::core::num::{FpCategory, NonZeroI128, NonZeroI16, NonZeroI32, NonZeroI64, NonZeroI8, NonZeroIsize, NonZeroU128, NonZeroU16, NonZeroU32, NonZeroU64, NonZeroUsize, Saturating, TryFromIntError, Wrapping};
+    }
+"#),
+    // alloc
+    //
+    // The `alloc` crate's own surface, as `std` re-exports it: `Layout` and
+    // `alloc::alloc`'s three functions, `Cow`, `ToOwned`, `Borrow` and
+    // `ToString`. Every line here names `crate::__busty_alloc_crate`, so this
+    // fragment and that module have to be spliced together or neither — a
+    // re-export of a module the demand rule elided is an import no program wrote
+    // and resolution refuses it. A crate that names none of these pays for
+    // neither: `hello` was keeping 195 lines of allocator surface and two
+    // trait impls it never reached.
+    ("alloc", r#"    pub mod alloc {
         /// `std::alloc::Layout`: rustc declares it in `core::alloc` and re-exports
         /// it here and in `alloc::alloc`; this build declares it once, beside the
         /// allocator that allocates with it, so the three paths are one type.
         pub use crate::__busty_alloc_crate::alloc::Layout;
 
         pub mod borrow {
-            /// `alloc::borrow::Cow`: a borrowed or owned `B`, spelled by its
-            /// tag byte. rustc's `Cow` is an enum with the borrow in the
-            /// `Borrowed` variant; here the two shapes are a tag and two
-            /// fields, so a value is one struct either way and `as_ref`
-            /// answers this build's `&B` for the borrowed half and the owned
-            /// half's view for the other. `B` is `str` in every use this
-            /// build can lay out; the owned half carries a `String`.
-            pub struct Cow<B: ?Sized> {
-                owned_tag: bool,
-                borrowed: &B,
-                owned: String,
+            /// `alloc::borrow::Cow`: rustc's enum, two variants wide —
+            /// `Borrowed(&'a B)` and `Owned(<B as ToOwned>::Owned)`. `B` is `str`
+            /// in every use this build lays out, and the owned half is the
+            /// `String` a `str` owns, so an owned `Cow` holds one buffer. The tag
+            /// is the enum's own, which is what makes `Cow::Borrowed(s)` and
+            /// `Cow::Owned(s)` patterns a crate can write.
+            pub enum Cow<'a, B: ?Sized> {
+                Borrowed(&'a B),
+                Owned(String),
             }
 
-            // `Borrowed` is source; `Owned`'s half is the kernel's, because the
-            // borrowed field's default is the one value no source body can
-            // write for a bare `B`. The other constructors and views are the
-            // checker's, on this type by name.
-            impl<B: ?Sized> Cow<B> {
-                pub fn Borrowed(value: &B) -> Cow<B> {
-                    Cow { owned_tag: false, borrowed: value, owned: String::new() }
-                }
-
-                pub fn Owned(value: String) -> Cow<B> {
-                    __busty_cow_owned(value)
+            /// `Display`: the text of whichever half is live, which is the view
+            /// `as_ref` answers — a `Cow` is written as the string it borrows or
+            /// owns, never as the enum. rustc declares this once over
+            /// `B: Display + ToOwned + ?Sized`; the only `B` this build lays out is
+            /// `str`, so the one instantiation is the whole of it and a `Cow` of
+            /// anything else is a bound that fails rather than an answer invented.
+            impl<'a> crate::core::fmt::Display for Cow<'a, str> {
+                pub fn fmt(&self, f: &mut crate::core::fmt::Formatter) -> crate::core::fmt::Result {
+                    f.write_str(self.as_ref());
+                    crate::core::fmt::Result::Ok(())
                 }
             }
 
-            fn __busty_cow_owned<B: ?Sized>(value: String) -> Cow<B> {
-                loop {}
-            }
         }
     }
 
@@ -1878,18 +2029,6 @@ pub mod std {
         pub use crate::__busty_alloc_crate::borrow::Borrow;
     }
 
-    /// `std::num`: rustc re-exports `core::num` here, and a crate reaches the
-    /// wrappers through whichever of the two paths it writes. The items stay
-    /// declared in `core::num`, so `std::num::Wrapping` and `core::num::Wrapping`
-    /// are one type rather than two that happen to share a shape.
-    pub mod num {
-        pub use crate::core::num::{
-            FpCategory, NonZeroI128, NonZeroI16, NonZeroI32, NonZeroI64, NonZeroI8, NonZeroIsize,
-            NonZeroU128, NonZeroU16, NonZeroU32, NonZeroU64, NonZeroUsize, Saturating,
-            TryFromIntError, Wrapping,
-        };
-    }
-
     /// `std::string`: the one item rustc re-exports from `alloc::string` into this
     /// module. `String` itself is a builtin of this build, reached by its own path.
     pub mod string {
@@ -1897,6 +2036,7 @@ pub mod std {
     }
 
 "#),
+
     // rc
     ("rc", r#"
 
@@ -1932,6 +2072,17 @@ pub mod std {
             p: __ptr<T>,
         }
 
+        // The word is the block's address and the value is that block's first
+        // field, so the target of the dereference is the pointer's own pointee —
+        // the same arrangement `Arc` has.
+        impl<T> core::ops::Deref for Rc<T> {
+            type Target = T;
+
+            fn deref(&self) -> &T {
+                &*self.p
+            }
+        }
+
         impl<T> Rc<T> {
             pub fn new(value: T) -> Self {
                 __busty_rc_new(value)
@@ -1955,6 +2106,13 @@ pub mod std {
 
             pub fn ptr_eq(a: &Rc<T>, b: &Rc<T>) -> bool {
                 __busty_rc_ptr_eq(a, b)
+            }
+
+            /// The value itself while this is the only handle to it. A live
+            /// `Weak` counts as a reader and refuses the borrow, which is rustc's
+            /// rule and not a choice: it could upgrade and see the write.
+            pub fn get_mut(this: &mut Rc<T>) -> UpgradeResult<&mut T> {
+                __busty_rc_get_mut(this)
             }
         }
 
@@ -2004,6 +2162,10 @@ pub mod std {
         }
 
         fn __busty_rc_ptr_eq<T>(a: &Rc<T>, b: &Rc<T>) -> bool {
+            loop {}
+        }
+
+        fn __busty_rc_get_mut<T>(this: &mut Rc<T>) -> UpgradeResult<&mut T> {
             loop {}
         }
 
@@ -2288,8 +2450,11 @@ pub mod std {
                 loop {}
             }
 
+            /// A `File` here holds no userspace buffer: `write` is one `write(2)`
+            /// straight to the descriptor, so there is nothing left to push and
+            /// this answers what rustc's unbuffered file answers.
             pub fn flush(&mut self) -> Result<(), Error> {
-                loop {}
+                Result::Ok(())
             }
         }
 
@@ -2403,6 +2568,8 @@ pub mod std {
         use crate::core::fmt::Debug;
         use crate::core::fmt::Display;
         use crate::std::ffi::OsString;
+        use crate::std::io::Error;
+        use crate::std::path::PathBuf;
         use crate::std::result::Result;
 
         /// Why `env::var` has no value: rustc's `std::env::VarError`, both variants
@@ -2506,9 +2673,37 @@ pub mod std {
         /// The process's arguments, as rustc's `ArgsOs` hands them over one
         /// by one. Here there is no iterator protocol to hand over: the
         /// arguments are materialised where they are asked for, the same
-        /// shape a chain's source already is, and the strings point at the
-        /// process's own argument table, which outlives the program.
+        /// shape a chain's source already is.
+        ///
+        /// Each word is copied out of the C runtime's table into a block the
+        /// `OsString` owns. rustc's `OsString` borrows that table and answers an
+        /// `OsStr` view; this build's owns its text, and its release is a `free`
+        /// — so a word that pointed into `argv` would be an invalid free as soon
+        /// as the vector holding it was dropped.
         pub fn args_os() -> Vec<OsString> {
+            loop {}
+        }
+
+        /// The process's arguments, one `String` each — rustc's `args` answers an
+        /// `Args` iterator and this build has no iterator to hand out, so it
+        /// materialises the list the way [`args_os`] does and copies each word into
+        /// a string the caller owns.
+        pub fn args() -> Vec<String> {
+            let mut out: Vec<String> = Vec::new();
+            for arg in args_os() {
+                match arg.to_str() {
+                    Some(text) => out.push(String::from(text)),
+                    None => out.push(String::new()),
+                }
+            }
+            out
+        }
+
+        /// The process's working directory — rustc's signature and rustc's answer:
+        /// one `getcwd`, and the path it names owned by the value. The error is
+        /// `getcwd`'s own `errno` (a directory that was removed underneath the
+        /// process is `ENOENT`), with rustc's kind for it.
+        pub fn current_dir() -> Result<PathBuf, Error> {
             loop {}
         }
     }
@@ -2553,6 +2748,13 @@ pub mod std {
                 OsString { s: String::new() }
             }
 
+            /// rustc's takes `impl AsRef<OsStr>` and appends the bytes; this
+            /// build appends the text a `&str` carries, which is the one spelling
+            /// every caller in this tree writes.
+            pub fn push(&mut self, value: &str) {
+                self.s.push_str(value);
+            }
+
             pub fn is_empty(&self) -> bool {
                 self.s.is_empty()
             }
@@ -2569,6 +2771,13 @@ pub mod std {
         }
 
         impl OsStr {
+            /// rustc's borrows the text it is handed and answers `&OsStr`; this
+            /// build's `OsStr` owns its text, so the answer is a value that copies
+            /// the text — the same divergence `Path::new` carries.
+            pub fn new(value: &str) -> OsStr {
+                OsStr { s: String::from(value) }
+            }
+
             pub fn is_empty(&self) -> bool {
                 self.s.is_empty()
             }
@@ -2645,6 +2854,25 @@ pub mod std {
                 OsString { s: String::from(value) }
             }
         }
+
+        // rustc reaches this through `From<String>`; clap's derive writes the
+        // bound `T: Into<OsString>` over the values a user passes
+        // (`Command::new`, `#[arg(env = …)]`), and a `String` is one of them.
+        // rustc's `impl<T: AsRef<OsStr>> From<&T> for OsString` is deliberately
+        // not declared: this build coerces a `&OsStr` to `&str` at an argument
+        // position, so the two impls would answer one call and
+        // `OsString::from(both)` is `E0034` — the borrowed spelling is reached
+        // through `to_owned` instead.
+        impl From<String> for OsString {
+            pub fn from(value: String) -> OsString {
+                // The text is copied rather than the buffer moved: moving a
+                // value out of a parameter into a field is the shape this
+                // build's destructor does not yet prove, and `CString::into_bytes`
+                // names the same limit.
+                OsString { s: String::from(value.as_str()) }
+            }
+        }
+
 
         // `PartialOrd`/`Ord`/`Hash` for both spellings, in rustc's byte order:
         // clap_lex's `ParsedArg` derives all three over a `&OsStr` field, and a
@@ -3036,6 +3264,13 @@ pub mod std {
         impl PathBuf {
             pub fn new() -> PathBuf {
                 PathBuf { s: String::new() }
+            }
+
+            /// rustc's takes `impl AsRef<Path>` and appends it the way `join`
+            /// does, in place: `b` absolute replaces the path, a separator goes
+            /// between them when there is none, and nothing is trimmed.
+            pub fn push(&mut self, other: &str) {
+                self.s = joined(self.s.as_str(), other);
             }
 
             pub fn join(&self, other: &str) -> PathBuf {
@@ -3459,6 +3694,18 @@ pub mod std {
         /// carries a kind byte and the corpus reads only `is_err`.
         pub struct ParseIntError {
             kind: u8,
+        }
+
+        impl ParseIntError {
+            /// The error a radix parse answers: the same kind byte an integer
+            /// `parse` writes, because the field is this module's and the twelve
+            /// `core::num` radix parsers are not. rustc builds these inside
+            /// `core::num::from_str_radix`, whose signature this build cannot
+            /// spell — a `Result<T, ParseIntError>` over a type parameter — so the
+            /// constructor is here and those bodies call it.
+            pub fn radix_error() -> ParseIntError {
+                ParseIntError { kind: 1 }
+            }
         }
     }
 
@@ -3977,6 +4224,1449 @@ pub mod time {
         }
     }
 "#),
+    // thread
+    ("thread", r#"    /// `std::thread`: one OS thread, started on a closure's own environment.
+    ///
+    /// `spawn` copies the closure — its shim's address, and the captures it was
+    /// built over — onto the heap, because the frame it was built in is gone by
+    /// the time `pthread_create`'s thread runs. The thread calls the shim with
+    /// that copy and stores the value it answered where [`JoinHandle::join`]
+    /// reads it, so a thread's result crosses back the way rustc's does.
+    ///
+    /// **What this build does not have, stated rather than implied.**
+    /// - **No `Send`/`Sync` bound.** rustc refuses `spawn` a closure that captures a
+    ///   value which is not `Send`, and this checker has no such bound to apply:
+    ///   nothing here stops a program from sharing an `Rc` between two threads,
+    ///   which is a data race rustc rejects at compile time. A program that only
+    ///   shares plain data — integers, `String`s it cloned, a `Command` — behaves
+    ///   as rustc's does.
+    /// - **`Fn`, not `FnOnce`.** The thread body is called through a shared
+    ///   reference to the copied environment, so a closure that moves a capture out
+    ///   is refused by the ordinary `E0277` (`F: Fn() -> T` is not satisfied) where
+    ///   rustc accepts it.
+    /// - **A panic in a thread ends the process.** This build does not unwind, so
+    ///   there is nothing for `join` to catch: the panic path calls `exit`, and
+    ///   `join`'s error arm is unreachable. rustc resumes the panic in the joining
+    ///   thread.
+    /// - **`join`'s error type is [`JoinError`], not `Box<dyn Any + Send>`**, which
+    ///   carries no payload for the same reason: there is no `Any` here to hold one.
+    pub mod thread {
+        use crate::core::fmt;
+        use crate::core::fmt::Debug;
+        use crate::core::fmt::Display;
+        use crate::core::time::Duration;
+        use crate::std::io::Error;
+        use crate::std::num::NonZeroUsize;
+        use crate::std::result::Result;
+
+        /// Why a thread did not answer a value: rustc's is `Box<dyn Any + Send>`
+        /// carrying the panic, and this build cannot receive one — a panicking
+        /// thread ends the process — so it is an empty type, and `is_panic` is
+        /// unreachable in both.
+        pub struct JoinError;
+
+        impl JoinError {
+            pub fn is_panic(&self) -> bool {
+                false
+            }
+        }
+
+        impl Debug for JoinError {
+            fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("JoinError")
+            }
+        }
+
+        impl Display for JoinError {
+            fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("a thread failed to join")
+            }
+        }
+
+        /// One running thread: the kernel's handle, the block its environment lives
+        /// in, and the block its answer is written to.
+        pub struct JoinHandle<T> {
+            tid: usize,
+            job: __ptr<u8>,
+            slot: __ptr<T>,
+        }
+
+        impl<T> JoinHandle<T> {
+            /// Wait for the thread and answer what it answered. `self` is consumed,
+            /// as rustc's is: the two blocks are given back here, and the value is
+            /// moved out of the slot before it is.
+            pub fn join(self) -> Result<T, JoinError> {
+                Result::Ok(__busty_thread_join(&self))
+            }
+        }
+
+        fn __busty_thread_join<T>(handle: &JoinHandle<T>) -> T {
+            loop {}
+        }
+
+        /// Run `f` on a thread of its own and answer the handle that waits for it.
+        /// The bounds are this build's, not rustc's: see the module.
+        pub fn spawn<F, T>(f: F) -> JoinHandle<T>
+        where
+            F: Fn() -> T,
+        {
+            __busty_thread_start(f)
+        }
+
+        fn __busty_thread_start<F, T>(f: F) -> JoinHandle<T>
+        where
+            F: Fn() -> T,
+        {
+            loop {}
+        }
+
+        /// Sleep for `dur`: one `nanosleep`, and a wake that came early is retried
+        /// by the kernel's own remainder, as `std`'s does.
+        pub fn sleep(dur: Duration) {
+            loop {}
+        }
+
+        /// How many threads can run at once — rustc's `io::Result<NonZeroUsize>`,
+        /// answered from `sysconf(_SC_NPROCESSORS_ONLN)`, which is the count of
+        /// processors `std` asks for on Linux.
+        pub fn available_parallelism() -> Result<NonZeroUsize, Error> {
+            loop {}
+        }
+    }
+"#),
+
+    // core num ops
+    ("core_num_ops", r#"    /// `core::num`'s wrapper arithmetic: `Wrapping` and `Saturating` per width.
+    ///
+    /// Its own fragment because of what an impl set costs rather than what it
+    /// says: `Wrapping` and `Saturating` take `Add`, `Sub`, `Mul`, `Div`, `Rem` and
+    /// a signed `Neg`, and each of those is a width's own — 84 `impl` blocks and
+    /// ~90 method rows. Spliced into the always-on floor they were paid for by
+    /// every program, `fn main() {}` included, which is a cost no program that
+    /// never writes `Wrapping` should carry. The `pub use` below is what the
+    /// demand rule reads for the wrappers and `SERVES` is what it reads for
+    /// `from_str_radix`, whose bodies live here too: a crate that names `Wrapping`,
+    /// `Saturating` or `from_str_radix` keeps this fragment, and no other does.
+    ///
+    /// The operators are the integer's own method of that meaning — `wrapping_add`
+    /// for `Wrapping`, `saturating_add` for `Saturating` — so neither wrapper can
+    /// answer with the other's arithmetic: `Saturating(250u8) + Saturating(10u8)`
+    /// is 255 and `Wrapping(250u8) + Wrapping(10u8)` is 4. They are written per
+    /// width rather than once over `T: Add` because those methods are on the
+    /// widths and a bound cannot name them.
+    mod core_num_ops {
+        pub use crate::core::num::{Saturating, Wrapping};
+        use crate::std::str::ParseIntError;
+        /// `Wrapping<T>`'s unsigned operators: the integer's `wrapping_*` method of
+        /// the same name. There is no `Deref` — rustc 1.99 has none either, and
+        /// `*w` on a `Wrapping` is E0614 there, so adding one would accept a
+        /// program the reference refuses.
+
+        macro_rules! wrapping_unsigned {
+            ($int:ty) => {
+                impl core::ops::Add for Wrapping<$int> { type Output = Wrapping<$int>; fn add(self, other: Wrapping<$int>) -> Wrapping<$int> { Wrapping(self.0.wrapping_add(other.0)) } }
+                impl core::ops::Sub for Wrapping<$int> { type Output = Wrapping<$int>; fn sub(self, other: Wrapping<$int>) -> Wrapping<$int> { Wrapping(self.0.wrapping_sub(other.0)) } }
+                impl core::ops::Mul for Wrapping<$int> { type Output = Wrapping<$int>; fn mul(self, other: Wrapping<$int>) -> Wrapping<$int> { Wrapping(self.0.wrapping_mul(other.0)) } }
+                impl core::ops::Div for Wrapping<$int> { type Output = Wrapping<$int>; fn div(self, other: Wrapping<$int>) -> Wrapping<$int> { Wrapping(self.0.wrapping_div(other.0)) } }
+                impl core::ops::Rem for Wrapping<$int> { type Output = Wrapping<$int>; fn rem(self, other: Wrapping<$int>) -> Wrapping<$int> { Wrapping(self.0.wrapping_rem(other.0)) } }
+            };
+        }
+
+        /// The signed half: the same five operators, whose `wrapping_div` and
+        /// `wrapping_rem` answer `MIN / -1` and `MIN % -1` with `MIN` and `0`
+        /// instead of trapping, plus `Neg`.
+        macro_rules! wrapping_signed {
+            ($int:ty) => {
+                impl core::ops::Add for Wrapping<$int> { type Output = Wrapping<$int>; fn add(self, other: Wrapping<$int>) -> Wrapping<$int> { Wrapping(self.0.wrapping_add(other.0)) } }
+                impl core::ops::Sub for Wrapping<$int> { type Output = Wrapping<$int>; fn sub(self, other: Wrapping<$int>) -> Wrapping<$int> { Wrapping(self.0.wrapping_sub(other.0)) } }
+                impl core::ops::Mul for Wrapping<$int> { type Output = Wrapping<$int>; fn mul(self, other: Wrapping<$int>) -> Wrapping<$int> { Wrapping(self.0.wrapping_mul(other.0)) } }
+                impl core::ops::Div for Wrapping<$int> { type Output = Wrapping<$int>; fn div(self, other: Wrapping<$int>) -> Wrapping<$int> { Wrapping(self.0.wrapping_div(other.0)) } }
+                impl core::ops::Rem for Wrapping<$int> { type Output = Wrapping<$int>; fn rem(self, other: Wrapping<$int>) -> Wrapping<$int> { Wrapping(self.0.wrapping_rem(other.0)) } }
+                impl core::ops::Neg for Wrapping<$int> { type Output = Wrapping<$int>; fn neg(self) -> Wrapping<$int> { Wrapping(self.0.wrapping_neg()) } }
+            };
+        }
+
+        /// `Saturating<T>`'s unsigned operators: the integer's `saturating_*`
+        /// method of the same name, which answers `MAX` where a wrapping add would
+        /// answer `4`.
+        macro_rules! saturating_unsigned {
+            ($int:ty) => {
+                impl core::ops::Add for Saturating<$int> { type Output = Saturating<$int>; fn add(self, other: Saturating<$int>) -> Saturating<$int> { Saturating(self.0.saturating_add(other.0)) } }
+                impl core::ops::Sub for Saturating<$int> { type Output = Saturating<$int>; fn sub(self, other: Saturating<$int>) -> Saturating<$int> { Saturating(self.0.saturating_sub(other.0)) } }
+                impl core::ops::Mul for Saturating<$int> { type Output = Saturating<$int>; fn mul(self, other: Saturating<$int>) -> Saturating<$int> { Saturating(self.0.saturating_mul(other.0)) } }
+                impl core::ops::Div for Saturating<$int> { type Output = Saturating<$int>; fn div(self, other: Saturating<$int>) -> Saturating<$int> { Saturating(self.0.saturating_div(other.0)) } }
+                impl core::ops::Rem for Saturating<$int> { type Output = Saturating<$int>; fn rem(self, other: Saturating<$int>) -> Saturating<$int> { Saturating(self.0 % other.0) } }
+            };
+        }
+
+        /// The signed half, plus `Neg`. Negation is `saturating_mul(-1)`: this
+        /// build's integer surface has no `saturating_neg`, and the two agree on
+        /// every value of a two's-complement width, the one that matters being
+        /// `MIN` — negated `MIN` is `MAX`, not `MIN`.
+        macro_rules! saturating_signed {
+            ($int:ty) => {
+                impl core::ops::Add for Saturating<$int> { type Output = Saturating<$int>; fn add(self, other: Saturating<$int>) -> Saturating<$int> { Saturating(self.0.saturating_add(other.0)) } }
+                impl core::ops::Sub for Saturating<$int> { type Output = Saturating<$int>; fn sub(self, other: Saturating<$int>) -> Saturating<$int> { Saturating(self.0.saturating_sub(other.0)) } }
+                impl core::ops::Mul for Saturating<$int> { type Output = Saturating<$int>; fn mul(self, other: Saturating<$int>) -> Saturating<$int> { Saturating(self.0.saturating_mul(other.0)) } }
+                impl core::ops::Div for Saturating<$int> { type Output = Saturating<$int>; fn div(self, other: Saturating<$int>) -> Saturating<$int> { Saturating(self.0.saturating_div(other.0)) } }
+                impl core::ops::Rem for Saturating<$int> { type Output = Saturating<$int>; fn rem(self, other: Saturating<$int>) -> Saturating<$int> { Saturating(self.0 % other.0) } }
+                impl core::ops::Neg for Saturating<$int> { type Output = Saturating<$int>; fn neg(self) -> Saturating<$int> { Saturating(self.0.saturating_mul(-1)) } }
+            };
+        }
+
+        wrapping_unsigned!(u8);
+        wrapping_unsigned!(u16);
+        wrapping_unsigned!(u32);
+        wrapping_unsigned!(u64);
+        wrapping_unsigned!(u128);
+        wrapping_unsigned!(usize);
+        wrapping_signed!(i8);
+        wrapping_signed!(i16);
+        wrapping_signed!(i32);
+        wrapping_signed!(i64);
+        wrapping_signed!(i128);
+        wrapping_signed!(isize);
+        saturating_unsigned!(u8);
+        saturating_unsigned!(u16);
+        saturating_unsigned!(u32);
+        saturating_unsigned!(u64);
+        saturating_unsigned!(u128);
+        saturating_unsigned!(usize);
+        saturating_signed!(i8);
+        saturating_signed!(i16);
+        saturating_signed!(i32);
+        saturating_signed!(i64);
+        saturating_signed!(i128);
+        saturating_signed!(isize);
+
+        /// The magnitude a radix parse reads from `bytes[from..]`, or `None` for a
+        /// byte that is not a digit of `radix`, an empty digit string, or a value
+        /// past `limit`.
+        ///
+        /// One digit loop for all twelve widths: a digit is `0-9`, `a-z` or `A-Z`
+        /// below the radix, the accumulator is a `u128` because the widest value a
+        /// parse can read is one, and the width's own limits are the caller's
+        /// `limit`. rustc panics on a radix outside `2..=36`; this answers the
+        /// error, which is what a caller that wrote one meant.
+        fn radix_magnitude(bytes: &[u8], from: usize, radix: u32, limit: u128) -> Option<u128> {
+            if radix < 2 || radix > 36 {
+                return None;
+            }
+            let mut acc: u128 = 0;
+            let mut i: usize = from;
+            while i < bytes.len() {
+                let b = bytes[i];
+                let d: u32 = if b >= 48 && b <= 57 {
+                    (b - 48) as u32
+                } else if b >= 65 && b <= 90 {
+                    (b - 65) as u32 + 10
+                } else if b >= 97 && b <= 122 {
+                    (b - 97) as u32 + 10
+                } else {
+                    return None;
+                };
+                if d >= radix {
+                    return None;
+                }
+                let Some(scaled) = acc.checked_mul(radix as u128) else {
+                    return None;
+                };
+                let Some(summed) = scaled.checked_add(d as u128) else {
+                    return None;
+                };
+                if summed > limit {
+                    return None;
+                }
+                acc = summed;
+                i += 1;
+            }
+            if i == from {
+                return None;
+            }
+            Some(acc)
+        }
+
+        /// The twelve `from_str_radix` bodies: one per width, because the limit a
+        /// magnitude is judged against is the width's own, and a negative value's
+        /// magnitude limit is one larger than a positive one's. `$signed` is
+        /// whether the width carries a sign — a `-` read by an unsigned width is
+        /// the error rustc answers.
+        macro_rules! radix_parsers {
+            ($($name:ident($int:ty, $signed:expr, $max_pos:expr, $max_neg:expr)),* $(,)?) => {
+                $(
+                    pub fn $name(text: &str, radix: u32) -> Result<$int, ParseIntError> {
+                        let bytes = text.as_bytes();
+                        let mut from: usize = 0;
+                        let mut negative = false;
+                        if bytes.len() > 0 {
+                            if bytes[0] == 45 {
+                                negative = true;
+                                from = 1;
+                            } else if bytes[0] == 43 {
+                                from = 1;
+                            }
+                        }
+                        if negative && !$signed {
+                            return Err(ParseIntError::radix_error());
+                        }
+                        let limit: u128 = if negative { $max_neg } else { $max_pos };
+                        let Some(mag) = radix_magnitude(bytes, from, radix, limit) else {
+                            return Err(ParseIntError::radix_error());
+                        };
+                        if negative {
+                            Ok((mag as $int).wrapping_neg())
+                        } else {
+                            Ok(mag as $int)
+                        }
+                    }
+                )*
+            };
+        }
+
+        radix_parsers! {
+            radix_u8(u8, false, 255u128, 255u128),
+            radix_u16(u16, false, 65535u128, 65535u128),
+            radix_u32(u32, false, 4294967295u128, 4294967295u128),
+            radix_u64(u64, false, 18446744073709551615u128, 18446744073709551615u128),
+            radix_u128(u128, false, 340282366920938463463374607431768211455u128, 340282366920938463463374607431768211455u128),
+            radix_usize(usize, false, 18446744073709551615u128, 18446744073709551615u128),
+            radix_i8(i8, true, 127u128, 128u128),
+            radix_i16(i16, true, 32767u128, 32768u128),
+            radix_i32(i32, true, 2147483647u128, 2147483648u128),
+            radix_i64(i64, true, 9223372036854775807u128, 9223372036854775808u128),
+            radix_i128(i128, true, 170141183460469231731687303715884105727u128, 170141183460469231731687303715884105728u128),
+            radix_isize(isize, true, 9223372036854775807u128, 9223372036854775808u128),
+        }
+    }
+
+"#),
+    ("net", r#"
+    /// `std::net`: the address types, their parsers and their printing.
+    ///
+    /// rustc's `Ipv4Addr` is four octets and its `Ipv6Addr` eight big-endian
+    /// groups; so are these, because `serde_core` reads `octets()` and writes
+    /// `segments()` and a layout invented here would print a plausible address
+    /// that is not the one a crate wrote. `AddrParseError` carries the same six
+    /// families rustc's does, and its `Debug` prints them, because a test that
+    /// unwraps a failed parse prints the error.
+    ///
+    /// Every answer below is rustc's, and the corpus compares the two compilers
+    /// on a table of edge cases (`conformance/corpus/net/`): a leading zero in an
+    /// IPv4 field is refused, `::` may elide one run of zero groups and no more,
+    /// an embedded IPv4 tail fills the last two groups, a scope id is decimal and
+    /// only inside brackets, and printing compresses the longest run of zero
+    /// groups (two or more) while an IPv4-mapped address prints in dotted form.
+    pub mod net {
+        use crate::core::fmt;
+        use crate::core::fmt::Debug;
+        use crate::core::fmt::Display;
+        use crate::core::str::FromStr;
+
+        /// The digits and separators the text parsers read, named once.
+        const COLON: u8 = 58;
+        const DOT: u8 = 46;
+        const PERCENT: u8 = 37;
+        const OPEN_BRACKET: u8 = 91;
+        const CLOSE_BRACKET: u8 = 93;
+        const DIGIT_ZERO: u8 = 48;
+        const DIGIT_NINE: u8 = 57;
+
+        /// Which family of address a parse refused: rustc's `AddrParseError` carries
+        /// the same fact, and its `Debug` prints it.
+        pub struct AddrParseError {
+            kind: u8,
+        }
+
+        const KIND_IPV4: u8 = 0;
+        const KIND_IPV6: u8 = 1;
+        const KIND_IP: u8 = 2;
+        const KIND_SOCKET: u8 = 3;
+        const KIND_SOCKET_V4: u8 = 4;
+        const KIND_SOCKET_V6: u8 = 5;
+
+        /// The sentence a failed parse prints. Written into the formatter rather
+        /// than returned: a function whose answer is a borrowed text is refused by
+        /// name in this build, and `AddrParseError` is printed far more often than
+        /// it is stored.
+        fn write_kind_text(f: &mut fmt::Formatter, kind: u8) {
+            if kind == KIND_IPV4 {
+                f.write_str("invalid IPv4 address syntax");
+            } else if kind == KIND_IPV6 {
+                f.write_str("invalid IPv6 address syntax");
+            } else if kind == KIND_IP {
+                f.write_str("invalid IP address syntax");
+            } else if kind == KIND_SOCKET {
+                f.write_str("invalid socket address syntax");
+            } else if kind == KIND_SOCKET_V4 {
+                f.write_str("invalid IPv4 socket address syntax");
+            } else {
+                f.write_str("invalid IPv6 socket address syntax");
+            }
+        }
+
+        /// rustc's `Debug` for the error names the family, so this does too.
+        fn write_kind_debug(f: &mut fmt::Formatter, kind: u8) {
+            if kind == KIND_IPV4 {
+                f.write_str("AddrParseError(Ipv4)");
+            } else if kind == KIND_IPV6 {
+                f.write_str("AddrParseError(Ipv6)");
+            } else if kind == KIND_IP {
+                f.write_str("AddrParseError(Ip)");
+            } else if kind == KIND_SOCKET {
+                f.write_str("AddrParseError(Socket)");
+            } else if kind == KIND_SOCKET_V4 {
+                f.write_str("AddrParseError(SocketV4)");
+            } else {
+                f.write_str("AddrParseError(SocketV6)");
+            }
+        }
+
+        impl Display for AddrParseError {
+            fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                write_kind_text(f, self.kind);
+                fmt::Result::Ok(())
+            }
+        }
+
+        impl Debug for AddrParseError {
+            fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                write_kind_debug(f, self.kind);
+                fmt::Result::Ok(())
+            }
+        }
+
+        /// An IPv4 address: rustc's four octets, network order.
+        pub struct Ipv4Addr {
+            octets: [u8; 4],
+        }
+
+        /// An IPv6 address: rustc's eight groups, network order.
+        pub struct Ipv6Addr {
+            segments: [u16; 8],
+        }
+
+        /// Either family, as rustc's enum.
+        pub enum IpAddr {
+            V4(Ipv4Addr),
+            V6(Ipv6Addr),
+        }
+
+        /// An IPv4 address and a port.
+        pub struct SocketAddrV4 {
+            ip: Ipv4Addr,
+            port: u16,
+        }
+
+        /// An IPv6 address, a port, a flow label and a scope: rustc's four fields.
+        pub struct SocketAddrV6 {
+            ip: Ipv6Addr,
+            port: u16,
+            flowinfo: u32,
+            scope_id: u32,
+        }
+
+        /// Either socket family, as rustc's enum.
+        pub enum SocketAddr {
+            V4(SocketAddrV4),
+            V6(SocketAddrV6),
+        }
+
+        impl Copy for Ipv4Addr {}
+        impl Copy for Ipv6Addr {}
+        impl Copy for IpAddr {}
+        impl Copy for SocketAddrV4 {}
+        impl Copy for SocketAddrV6 {}
+        impl Copy for SocketAddr {}
+
+        impl Clone for Ipv4Addr {
+            fn clone(&self) -> Ipv4Addr {
+                Ipv4Addr { octets: self.octets() }
+            }
+        }
+
+        impl Clone for Ipv6Addr {
+            fn clone(&self) -> Ipv6Addr {
+                Ipv6Addr { segments: self.segments() }
+            }
+        }
+
+        impl Clone for IpAddr {
+            fn clone(&self) -> IpAddr {
+                match *self {
+                    IpAddr::V4(ref a) => IpAddr::V4(a.clone()),
+                    IpAddr::V6(ref a) => IpAddr::V6(a.clone()),
+                }
+            }
+        }
+
+        impl Clone for SocketAddrV4 {
+            fn clone(&self) -> SocketAddrV4 {
+                SocketAddrV4 { ip: self.ip.clone(), port: self.port }
+            }
+        }
+
+        impl Clone for SocketAddrV6 {
+            fn clone(&self) -> SocketAddrV6 {
+                SocketAddrV6 { ip: self.ip.clone(), port: self.port, flowinfo: self.flowinfo, scope_id: self.scope_id }
+            }
+        }
+
+        impl Clone for SocketAddr {
+            fn clone(&self) -> SocketAddr {
+                match *self {
+                    SocketAddr::V4(ref a) => SocketAddr::V4(a.clone()),
+                    SocketAddr::V6(ref a) => SocketAddr::V6(a.clone()),
+                }
+            }
+        }
+
+        impl Ipv4Addr {
+            pub const UNSPECIFIED: Ipv4Addr = Ipv4Addr { octets: [0, 0, 0, 0] };
+            pub const LOCALHOST: Ipv4Addr = Ipv4Addr { octets: [127, 0, 0, 1] };
+            pub const BROADCAST: Ipv4Addr = Ipv4Addr { octets: [255, 255, 255, 255] };
+
+            pub fn new(a: u8, b: u8, c: u8, d: u8) -> Ipv4Addr {
+                Ipv4Addr { octets: [a, b, c, d] }
+            }
+
+            pub fn octets(&self) -> [u8; 4] {
+                [self.octets[0], self.octets[1], self.octets[2], self.octets[3]]
+            }
+
+            pub fn is_unspecified(&self) -> bool {
+                self.octets[0] == 0 && self.octets[1] == 0 && self.octets[2] == 0 && self.octets[3] == 0
+            }
+
+            pub fn is_loopback(&self) -> bool {
+                self.octets[0] == 127
+            }
+
+            pub fn is_broadcast(&self) -> bool {
+                self.octets[0] == 255 && self.octets[1] == 255 && self.octets[2] == 255 && self.octets[3] == 255
+            }
+        }
+
+        impl Ipv6Addr {
+            pub const UNSPECIFIED: Ipv6Addr = Ipv6Addr { segments: [0, 0, 0, 0, 0, 0, 0, 0] };
+            pub const LOCALHOST: Ipv6Addr = Ipv6Addr { segments: [0, 0, 0, 0, 0, 0, 0, 1] };
+
+            pub fn new(a: u16, b: u16, c: u16, d: u16, e: u16, f: u16, g: u16, h: u16) -> Ipv6Addr {
+                Ipv6Addr { segments: [a, b, c, d, e, f, g, h] }
+            }
+
+            pub fn segments(&self) -> [u16; 8] {
+                [
+                    self.segments[0], self.segments[1], self.segments[2], self.segments[3],
+                    self.segments[4], self.segments[5], self.segments[6], self.segments[7],
+                ]
+            }
+
+            pub fn octets(&self) -> [u8; 16] {
+                let mut out: [u8; 16] = [0; 16];
+                let mut i = 0;
+                while i < 8 {
+                    out[i * 2] = (self.segments[i] / 256) as u8;
+                    out[i * 2 + 1] = (self.segments[i] % 256) as u8;
+                    i = i + 1;
+                }
+                out
+            }
+
+            pub fn is_unspecified(&self) -> bool {
+                let mut i = 0;
+                while i < 8 {
+                    if self.segments[i] != 0 {
+                        return false;
+                    }
+                    i = i + 1;
+                }
+                true
+            }
+
+            pub fn is_loopback(&self) -> bool {
+                let mut i = 0;
+                while i < 7 {
+                    if self.segments[i] != 0 {
+                        return false;
+                    }
+                    i = i + 1;
+                }
+                self.segments[7] == 1
+            }
+
+            /// rustc's `to_ipv4_mapped`: an IPv4-mapped address as its IPv4 form.
+            pub fn to_ipv4_mapped(&self) -> Option<Ipv4Addr> {
+                let mut i = 0;
+                while i < 5 {
+                    if self.segments[i] != 0 {
+                        return None;
+                    }
+                    i = i + 1;
+                }
+                if self.segments[5] != 0xffff {
+                    return None;
+                }
+                Some(Ipv4Addr {
+                    octets: [
+                        (self.segments[6] / 256) as u8,
+                        (self.segments[6] % 256) as u8,
+                        (self.segments[7] / 256) as u8,
+                        (self.segments[7] % 256) as u8,
+                    ],
+                })
+            }
+        }
+
+        impl SocketAddrV4 {
+            pub fn new(ip: Ipv4Addr, port: u16) -> SocketAddrV4 {
+                SocketAddrV4 { ip: ip, port: port }
+            }
+
+            pub fn ip(&self) -> Ipv4Addr {
+                self.ip
+            }
+
+            pub fn port(&self) -> u16 {
+                self.port
+            }
+        }
+
+        impl SocketAddrV6 {
+            pub fn new(ip: Ipv6Addr, port: u16, flowinfo: u32, scope_id: u32) -> SocketAddrV6 {
+                SocketAddrV6 { ip: ip, port: port, flowinfo: flowinfo, scope_id: scope_id }
+            }
+
+            pub fn ip(&self) -> Ipv6Addr {
+                self.ip
+            }
+
+            pub fn port(&self) -> u16 {
+                self.port
+            }
+
+            pub fn flowinfo(&self) -> u32 {
+                self.flowinfo
+            }
+
+            pub fn scope_id(&self) -> u32 {
+                self.scope_id
+            }
+        }
+
+        impl IpAddr {
+            pub fn is_ipv4(&self) -> bool {
+                match *self {
+                    IpAddr::V4(_) => true,
+                    IpAddr::V6(_) => false,
+                }
+            }
+
+            pub fn is_ipv6(&self) -> bool {
+                match *self {
+                    IpAddr::V4(_) => false,
+                    IpAddr::V6(_) => true,
+                }
+            }
+        }
+
+        impl SocketAddr {
+            pub fn is_ipv4(&self) -> bool {
+                match *self {
+                    SocketAddr::V4(_) => true,
+                    SocketAddr::V6(_) => false,
+                }
+            }
+
+            pub fn is_ipv6(&self) -> bool {
+                match *self {
+                    SocketAddr::V4(_) => false,
+                    SocketAddr::V6(_) => true,
+                }
+            }
+        }
+
+        impl PartialEq for Ipv4Addr {
+            fn eq(&self, other: &Ipv4Addr) -> bool {
+                self.octets[0] == other.octets[0]
+                    && self.octets[1] == other.octets[1]
+                    && self.octets[2] == other.octets[2]
+                    && self.octets[3] == other.octets[3]
+            }
+        }
+
+        impl Eq for Ipv4Addr {}
+
+        impl PartialEq for Ipv6Addr {
+            fn eq(&self, other: &Ipv6Addr) -> bool {
+                let mut i = 0;
+                while i < 8 {
+                    if self.segments[i] != other.segments[i] {
+                        return false;
+                    }
+                    i = i + 1;
+                }
+                true
+            }
+        }
+
+        impl Eq for Ipv6Addr {}
+
+        impl PartialEq for SocketAddrV4 {
+            fn eq(&self, other: &SocketAddrV4) -> bool {
+                self.ip == other.ip && self.port == other.port
+            }
+        }
+
+        impl Eq for SocketAddrV4 {}
+
+        impl PartialEq for SocketAddrV6 {
+            fn eq(&self, other: &SocketAddrV6) -> bool {
+                self.ip == other.ip && self.port == other.port && self.flowinfo == other.flowinfo
+                    && self.scope_id == other.scope_id
+            }
+        }
+
+        impl Eq for SocketAddrV6 {}
+
+        impl PartialEq for IpAddr {
+            fn eq(&self, other: &IpAddr) -> bool {
+                match *self {
+                    IpAddr::V4(ref a) => match *other {
+                        IpAddr::V4(ref b) => a == b,
+                        IpAddr::V6(_) => false,
+                    },
+                    IpAddr::V6(ref a) => match *other {
+                        IpAddr::V4(_) => false,
+                        IpAddr::V6(ref b) => a == b,
+                    },
+                }
+            }
+        }
+
+        impl Eq for IpAddr {}
+
+        impl PartialEq for SocketAddr {
+            fn eq(&self, other: &SocketAddr) -> bool {
+                match *self {
+                    SocketAddr::V4(ref a) => match *other {
+                        SocketAddr::V4(ref b) => a == b,
+                        SocketAddr::V6(_) => false,
+                    },
+                    SocketAddr::V6(ref a) => match *other {
+                        SocketAddr::V4(_) => false,
+                        SocketAddr::V6(ref b) => a == b,
+                    },
+                }
+            }
+        }
+
+        impl Eq for SocketAddr {}
+
+        fn write_dec(f: &mut fmt::Formatter, value: u8) -> fmt::Result {
+            if value >= 100 {
+                f.write_uint((value / 100) as u64);
+                f.write_uint(((value / 10) % 10) as u64);
+                f.write_uint((value % 10) as u64);
+                fmt::Result::Ok(())
+            } else if value >= 10 {
+                f.write_uint((value / 10) as u64);
+                f.write_uint((value % 10) as u64);
+                fmt::Result::Ok(())
+            } else {
+                f.write_uint(value as u64);
+                fmt::Result::Ok(())
+            }
+        }
+
+        fn write_v4_octets(f: &mut fmt::Formatter, octets: [u8; 4]) -> fmt::Result {
+            write_dec(f, octets[0]);
+            f.write_str(".");
+            write_dec(f, octets[1]);
+            f.write_str(".");
+            write_dec(f, octets[2]);
+            f.write_str(".");
+            write_dec(f, octets[3]);
+            fmt::Result::Ok(())
+        }
+
+        fn write_hex_char(f: &mut fmt::Formatter, d: u16) {
+            if d == 0 {
+                f.write_str("0");
+            } else if d == 1 {
+                f.write_str("1");
+            } else if d == 2 {
+                f.write_str("2");
+            } else if d == 3 {
+                f.write_str("3");
+            } else if d == 4 {
+                f.write_str("4");
+            } else if d == 5 {
+                f.write_str("5");
+            } else if d == 6 {
+                f.write_str("6");
+            } else if d == 7 {
+                f.write_str("7");
+            } else if d == 8 {
+                f.write_str("8");
+            } else if d == 9 {
+                f.write_str("9");
+            } else if d == 10 {
+                f.write_str("a");
+            } else if d == 11 {
+                f.write_str("b");
+            } else if d == 12 {
+                f.write_str("c");
+            } else if d == 13 {
+                f.write_str("d");
+            } else if d == 14 {
+                f.write_str("e");
+            } else {
+                f.write_str("f");
+            }
+        }
+
+        fn hex_nibble(value: u16, at: u32) -> u16 {
+            let mut v: u32 = value as u32;
+            let mut i = at;
+            while i > 0 {
+                v = v / 16;
+                i = i - 1;
+            }
+            (v % 16) as u16
+        }
+
+        fn write_hex_group(f: &mut fmt::Formatter, value: u16) -> fmt::Result {
+            let mut at = 3;
+            while at > 0 && hex_nibble(value, at) == 0 {
+                at = at - 1;
+            }
+            while at > 0 {
+                write_hex_char(f, hex_nibble(value, at));
+                at = at - 1;
+            }
+            write_hex_char(f, hex_nibble(value, 0));
+            fmt::Result::Ok(())
+        }
+
+        fn write_v6_segments(f: &mut fmt::Formatter, segments: [u16; 8]) -> fmt::Result {
+            let mut best_start = 8;
+            let mut best_len = 0;
+            let mut i = 0;
+            while i < 8 {
+                if segments[i] == 0 {
+                    let start = i;
+                    let mut j = i;
+                    while j < 8 && segments[j] == 0 {
+                        j = j + 1;
+                    }
+                    if j - start > best_len {
+                        best_len = j - start;
+                        best_start = start;
+                    }
+                    i = j;
+                } else {
+                    i = i + 1;
+                }
+            }
+            if best_len < 2 {
+                best_start = 8;
+            }
+            let mut i = 0;
+            let mut wrote = false;
+            while i < 8 {
+                if i == best_start {
+                    f.write_str("::");
+                    i = best_start + best_len;
+                    wrote = false;
+                } else {
+                    if wrote {
+                        f.write_str(":");
+                    }
+                    write_hex_group(f, segments[i]);
+                    wrote = true;
+                    i = i + 1;
+                }
+            }
+            fmt::Result::Ok(())
+        }
+
+        impl Display for Ipv4Addr {
+            fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                write_v4_octets(f, self.octets)
+            }
+        }
+
+        impl Debug for Ipv4Addr {
+            fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                write_v4_octets(f, self.octets)
+            }
+        }
+
+        impl Display for Ipv6Addr {
+            fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                match self.to_ipv4_mapped() {
+                    Some(v4) => {
+                        f.write_str("::ffff:");
+                        write_v4_octets(f, v4.octets)
+                    }
+                    None => write_v6_segments(f, self.segments),
+                }
+            }
+        }
+
+        impl Debug for Ipv6Addr {
+            fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                match self.to_ipv4_mapped() {
+                    Some(v4) => {
+                        f.write_str("::ffff:");
+                        write_v4_octets(f, v4.octets)
+                    }
+                    None => write_v6_segments(f, self.segments),
+                }
+            }
+        }
+
+        impl Display for IpAddr {
+            fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                match *self {
+                    IpAddr::V4(ref a) => write_v4_octets(f, a.octets),
+                    IpAddr::V6(ref a) => write_v6_segments(f, a.segments),
+                }
+            }
+        }
+
+        impl Debug for IpAddr {
+            fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                match *self {
+                    IpAddr::V4(ref a) => write_v4_octets(f, a.octets),
+                    IpAddr::V6(ref a) => write_v6_segments(f, a.segments),
+                }
+            }
+        }
+
+        impl Display for SocketAddrV4 {
+            fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                write_v4_octets(f, self.ip.octets);
+                f.write_str(":");
+                f.write_uint(self.port as u64);
+                fmt::Result::Ok(())
+            }
+        }
+
+        impl Debug for SocketAddrV4 {
+            fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                write_v4_octets(f, self.ip.octets);
+                f.write_str(":");
+                f.write_uint(self.port as u64);
+                fmt::Result::Ok(())
+            }
+        }
+
+        impl Display for SocketAddrV6 {
+            fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("[");
+                match self.ip.to_ipv4_mapped() {
+                    Some(v4) => {
+                        f.write_str("::ffff:");
+                        write_v4_octets(f, v4.octets);
+                    }
+                    None => { write_v6_segments(f, self.ip.segments); }
+                }
+                if self.scope_id != 0 {
+                    f.write_str("%");
+                    f.write_uint(self.scope_id as u64);
+                }
+                f.write_str("]:");
+                f.write_uint(self.port as u64);
+                fmt::Result::Ok(())
+            }
+        }
+
+        impl Debug for SocketAddrV6 {
+            fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("[");
+                match self.ip.to_ipv4_mapped() {
+                    Some(v4) => {
+                        f.write_str("::ffff:");
+                        write_v4_octets(f, v4.octets);
+                    }
+                    None => { write_v6_segments(f, self.ip.segments); }
+                }
+                if self.scope_id != 0 {
+                    f.write_str("%");
+                    f.write_uint(self.scope_id as u64);
+                }
+                f.write_str("]:");
+                f.write_uint(self.port as u64);
+                fmt::Result::Ok(())
+            }
+        }
+
+        impl Display for SocketAddr {
+            fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                match *self {
+                    SocketAddr::V4(ref a) => {
+                        write_v4_octets(f, a.ip.octets);
+                        f.write_str(":");
+                        f.write_uint(a.port as u64);
+                        fmt::Result::Ok(())
+                    }
+                    SocketAddr::V6(ref a) => {
+                        f.write_str("[");
+                        match a.ip.to_ipv4_mapped() {
+                            Some(v4) => {
+                                f.write_str("::ffff:");
+                                write_v4_octets(f, v4.octets);
+                            }
+                            None => { write_v6_segments(f, a.ip.segments); }
+                        }
+                        if a.scope_id != 0 {
+                            f.write_str("%");
+                            f.write_uint(a.scope_id as u64);
+                        }
+                        f.write_str("]:");
+                        f.write_uint(a.port as u64);
+                        fmt::Result::Ok(())
+                    }
+                }
+            }
+        }
+
+        impl Debug for SocketAddr {
+            fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                match *self {
+                    SocketAddr::V4(ref a) => {
+                        write_v4_octets(f, a.ip.octets);
+                        f.write_str(":");
+                        f.write_uint(a.port as u64);
+                        fmt::Result::Ok(())
+                    }
+                    SocketAddr::V6(ref a) => {
+                        f.write_str("[");
+                        match a.ip.to_ipv4_mapped() {
+                            Some(v4) => {
+                                f.write_str("::ffff:");
+                                write_v4_octets(f, v4.octets);
+                            }
+                            None => { write_v6_segments(f, a.ip.segments); }
+                        }
+                        if a.scope_id != 0 {
+                            f.write_str("%");
+                            f.write_uint(a.scope_id as u64);
+                        }
+                        f.write_str("]:");
+                        f.write_uint(a.port as u64);
+                        fmt::Result::Ok(())
+                    }
+                }
+            }
+        }
+
+        fn hex_value(c: u8) -> u32 {
+            if c >= DIGIT_ZERO && c <= DIGIT_NINE {
+                (c - DIGIT_ZERO) as u32
+            } else if c >= 97 && c <= 102 {
+                ((c - 97) as u32) + 10
+            } else if c >= 65 && c <= 70 {
+                ((c - 65) as u32) + 10
+            } else {
+                99
+            }
+        }
+
+        fn parse_v4_at(b: &[u8], start: usize, end: usize) -> Option<Ipv4Addr> {
+            let mut out: [u8; 4] = [0; 4];
+            let mut field = 0;
+            let mut value: u32 = 0;
+            let mut digits = 0;
+            let mut i = start;
+            while i < end {
+                let c = b[i];
+                if c == DOT {
+                    if digits == 0 {
+                        return None;
+                    }
+                    out[field] = value as u8;
+                    field = field + 1;
+                    if field > 3 {
+                        return None;
+                    }
+                    value = 0;
+                    digits = 0;
+                } else if c >= DIGIT_ZERO && c <= DIGIT_NINE {
+                    if digits == 3 {
+                        return None;
+                    }
+                    if digits == 1 && value == 0 {
+                        return None;
+                    }
+                    value = value * 10 + ((c - DIGIT_ZERO) as u32);
+                    if value > 255 {
+                        return None;
+                    }
+                    digits = digits + 1;
+                } else {
+                    return None;
+                }
+                i = i + 1;
+            }
+            if digits == 0 || field != 3 {
+                return None;
+            }
+            out[3] = value as u8;
+            Some(Ipv4Addr { octets: out })
+        }
+
+        fn parse_port(b: &[u8], start: usize, end: usize) -> Option<u16> {
+            if start >= end {
+                return None;
+            }
+            let mut value: u32 = 0;
+            let mut i = start;
+            while i < end {
+                let c = b[i];
+                if c < DIGIT_ZERO || c > DIGIT_NINE {
+                    return None;
+                }
+                value = value * 10 + ((c - DIGIT_ZERO) as u32);
+                if value > 65535 {
+                    return None;
+                }
+                i = i + 1;
+            }
+            Some(value as u16)
+        }
+
+        fn parse_v6_at(b: &[u8], start: usize, end: usize) -> Option<Ipv6Addr> {
+            if start >= end {
+                return None;
+            }
+            let mut front: [u16; 8] = [0; 8];
+            let mut back: [u16; 8] = [0; 8];
+            let mut front_n = 0;
+            let mut back_n = 0;
+            let mut in_back = false;
+            let mut saw_double = false;
+            let mut need_piece = false;
+            let mut i = start;
+            while i < end {
+                if b[i] == COLON {
+                    if i + 1 < end && b[i + 1] == COLON {
+                        if saw_double {
+                            return None;
+                        }
+                        saw_double = true;
+                        in_back = true;
+                        i = i + 2;
+                        need_piece = false;
+                    } else {
+                        return None;
+                    }
+                } else {
+                    let piece_start = i;
+                    let mut dots = 0;
+                    let mut value: u32 = 0;
+                    let mut digits = 0;
+                    while i < end && b[i] != COLON {
+                        let c = b[i];
+                        if c == DOT {
+                            dots = dots + 1;
+                        } else {
+                            let d = hex_value(c);
+                            if d > 15 {
+                                return None;
+                            }
+                            value = value * 16 + d;
+                            digits = digits + 1;
+                        }
+                        i = i + 1;
+                    }
+                    if dots > 0 {
+                        if i < end {
+                            return None;
+                        }
+                        let addr = match parse_v4_at(b, piece_start, i) {
+                            Some(v4) => v4,
+                            None => return None,
+                        };
+                        let o = addr.octets;
+                        let hi = ((o[0] as u16) * 256) + (o[1] as u16);
+                        let lo = ((o[2] as u16) * 256) + (o[3] as u16);
+                        if in_back {
+                            if back_n + 2 > 8 {
+                                return None;
+                            }
+                            back[back_n] = hi;
+                            back[back_n + 1] = lo;
+                            back_n = back_n + 2;
+                        } else {
+                            if front_n + 2 > 8 {
+                                return None;
+                            }
+                            front[front_n] = hi;
+                            front[front_n + 1] = lo;
+                            front_n = front_n + 2;
+                        }
+                    } else {
+                        if digits == 0 || digits > 4 {
+                            return None;
+                        }
+                        let group = value as u16;
+                        if in_back {
+                            if back_n + 1 > 8 {
+                                return None;
+                            }
+                            back[back_n] = group;
+                            back_n = back_n + 1;
+                        } else {
+                            if front_n + 1 > 8 {
+                                return None;
+                            }
+                            front[front_n] = group;
+                            front_n = front_n + 1;
+                        }
+                    }
+                    need_piece = false;
+                    if i < end {
+                        if i + 1 < end && b[i + 1] == COLON {
+                            if saw_double {
+                                return None;
+                            }
+                            saw_double = true;
+                            in_back = true;
+                            i = i + 2;
+                            need_piece = false;
+                        } else {
+                            i = i + 1;
+                            need_piece = true;
+                        }
+                    }
+                }
+            }
+            if need_piece {
+                return None;
+            }
+            let total = front_n + back_n;
+            if saw_double {
+                if total > 7 {
+                    return None;
+                }
+            } else if total != 8 {
+                return None;
+            }
+            let mut segments: [u16; 8] = [0; 8];
+            let mut k = 0;
+            while k < front_n {
+                segments[k] = front[k];
+                k = k + 1;
+            }
+            let back_at = 8 - back_n;
+            let mut k = 0;
+            while k < back_n {
+                segments[back_at + k] = back[k];
+                k = k + 1;
+            }
+            Some(Ipv6Addr { segments: segments })
+        }
+
+        fn close_bracket(b: &[u8], start: usize, end: usize) -> Option<usize> {
+            if start >= end || b[start] != OPEN_BRACKET {
+                return None;
+            }
+            let mut i = start + 1;
+            while i < end {
+                if b[i] == CLOSE_BRACKET {
+                    return Some(i);
+                }
+                i = i + 1;
+            }
+            None
+        }
+
+        fn parse_v6_bracketed(b: &[u8], start: usize, end: usize) -> Option<SocketAddrV6> {
+            let close = match close_bracket(b, start, end) {
+                Some(at) => at,
+                None => return None,
+            };
+            if close + 1 >= end || b[close + 1] != COLON {
+                return None;
+            }
+            let port = match parse_port(b, close + 2, end) {
+                Some(p) => p,
+                None => return None,
+            };
+            let mut percent = close;
+            let mut i = start + 1;
+            while i < close {
+                if b[i] == PERCENT {
+                    percent = i;
+                    break;
+                }
+                i = i + 1;
+            }
+            let addr = match parse_v6_at(b, start + 1, percent) {
+                Some(a) => a,
+                None => return None,
+            };
+            let mut scope: u32 = 0;
+            if percent < close {
+                let digits = match parse_scope(b, percent + 1, close) {
+                    Some(s) => s,
+                    None => return None,
+                };
+                scope = digits;
+            }
+            Some(SocketAddrV6 { ip: addr, port: port, flowinfo: 0, scope_id: scope })
+        }
+
+        fn parse_scope(b: &[u8], start: usize, end: usize) -> Option<u32> {
+            if start >= end {
+                return None;
+            }
+            let mut value: u32 = 0;
+            let mut i = start;
+            while i < end {
+                let c = b[i];
+                if c < DIGIT_ZERO || c > DIGIT_NINE {
+                    return None;
+                }
+                if value > 429496728 {
+                    return None;
+                }
+                value = value * 10 + ((c - DIGIT_ZERO) as u32);
+                i = i + 1;
+            }
+            Some(value)
+        }
+
+        fn parse_socket_v4_at(b: &[u8], start: usize, end: usize) -> Option<SocketAddrV4> {
+            let mut at = end;
+            let mut found = false;
+            let mut i = start;
+            while i < end {
+                if b[i] == COLON {
+                    at = i;
+                    found = true;
+                }
+                i = i + 1;
+            }
+            if !found || at + 1 >= end {
+                return None;
+            }
+            let ip = match parse_v4_at(b, start, at) {
+                Some(a) => a,
+                None => return None,
+            };
+            let port = match parse_port(b, at + 1, end) {
+                Some(p) => p,
+                None => return None,
+            };
+            Some(SocketAddrV4 { ip: ip, port: port })
+        }
+
+        impl FromStr for Ipv4Addr {
+            type Err = AddrParseError;
+            fn from_str(s: &str) -> Result<Ipv4Addr, AddrParseError> {
+                match parse_v4_at(s.as_bytes(), 0, s.len()) {
+                    Some(addr) => Ok(addr),
+                    None => Err(AddrParseError { kind: KIND_IPV4 }),
+                }
+            }
+        }
+
+        impl FromStr for Ipv6Addr {
+            type Err = AddrParseError;
+            fn from_str(s: &str) -> Result<Ipv6Addr, AddrParseError> {
+                match parse_v6_at(s.as_bytes(), 0, s.len()) {
+                    Some(addr) => Ok(addr),
+                    None => Err(AddrParseError { kind: KIND_IPV6 }),
+                }
+            }
+        }
+
+        impl FromStr for IpAddr {
+            type Err = AddrParseError;
+            fn from_str(s: &str) -> Result<IpAddr, AddrParseError> {
+                let b = s.as_bytes();
+                match parse_v4_at(b, 0, b.len()) {
+                    Some(addr) => Ok(IpAddr::V4(addr)),
+                    None => match parse_v6_at(b, 0, b.len()) {
+                        Some(addr) => Ok(IpAddr::V6(addr)),
+                        None => Err(AddrParseError { kind: KIND_IP }),
+                    },
+                }
+            }
+        }
+
+        impl FromStr for SocketAddrV4 {
+            type Err = AddrParseError;
+            fn from_str(s: &str) -> Result<SocketAddrV4, AddrParseError> {
+                match parse_socket_v4_at(s.as_bytes(), 0, s.len()) {
+                    Some(addr) => Ok(addr),
+                    None => Err(AddrParseError { kind: KIND_SOCKET_V4 }),
+                }
+            }
+        }
+
+        impl FromStr for SocketAddrV6 {
+            type Err = AddrParseError;
+            fn from_str(s: &str) -> Result<SocketAddrV6, AddrParseError> {
+                match parse_v6_bracketed(s.as_bytes(), 0, s.len()) {
+                    Some(addr) => Ok(addr),
+                    None => Err(AddrParseError { kind: KIND_SOCKET_V6 }),
+                }
+            }
+        }
+
+        impl FromStr for SocketAddr {
+            type Err = AddrParseError;
+            fn from_str(s: &str) -> Result<SocketAddr, AddrParseError> {
+                let b = s.as_bytes();
+                if b.len() > 0 && b[0] == OPEN_BRACKET {
+                    match parse_v6_bracketed(b, 0, b.len()) {
+                        Some(addr) => Ok(SocketAddr::V6(addr)),
+                        None => Err(AddrParseError { kind: KIND_SOCKET }),
+                    }
+                } else {
+                    match parse_socket_v4_at(b, 0, b.len()) {
+                        Some(addr) => Ok(SocketAddr::V4(addr)),
+                        None => Err(AddrParseError { kind: KIND_SOCKET }),
+                    }
+                }
+            }
+        }
+
+        impl From<[u8; 4]> for Ipv4Addr {
+            fn from(octets: [u8; 4]) -> Ipv4Addr {
+                Ipv4Addr { octets: octets }
+            }
+        }
+
+        impl From<[u8; 16]> for Ipv6Addr {
+            fn from(octets: [u8; 16]) -> Ipv6Addr {
+                let mut segments: [u16; 8] = [0; 8];
+                let mut i = 0;
+                while i < 8 {
+                    segments[i] = ((octets[i * 2] as u16) * 256) + (octets[i * 2 + 1] as u16);
+                    i = i + 1;
+                }
+                Ipv6Addr { segments: segments }
+            }
+        }
+
+        impl From<Ipv4Addr> for IpAddr {
+            fn from(addr: Ipv4Addr) -> IpAddr {
+                IpAddr::V4(addr)
+            }
+        }
+
+        impl From<Ipv6Addr> for IpAddr {
+            fn from(addr: Ipv6Addr) -> IpAddr {
+                IpAddr::V6(addr)
+            }
+        }
+    }
+"#),
 
 ];
 
@@ -3996,10 +5686,18 @@ const STD_CLOSE: &str = "}\n";
 const STD_ARCH: &str = r#"    pub use crate::core::arch;
 "#;
 
+/// `std::ptr`'s re-export, spliced exactly when the floor carries `CORE_PTR` (see
+/// [`names_ptr`] and `splice_text`'s `with_ptr`): rustc's `std` carries the module as
+/// a re-export of `core::ptr`, so a crate that names it reaches the same declaration
+/// by either path, and a crate that never does pays for neither.
+const STD_PTR: &str = r#"    pub use crate::core::ptr;
+"#;
+
 /// Every module a crate may reach without needing: the `std` modules this build
 /// declares that a program which never names them pays nothing for.
-pub const DEMANDED: [&str; 14] = [
-    "sync", "cell", "collections", "io", "fs", "env", "ffi", "path", "os", "process", "time", "rc", "backtrace", "text",
+pub const DEMANDED: [&str; 22] = [
+    "sync", "cell", "collections", "io", "fs", "env", "ffi", "path", "os", "process", "thread", "time", "rc", "backtrace",
+    "text", "net", "mem", "cmp", "ops", "core_num_ops", "alloc", "num"
 ];
 
 /// Write the surface one crate sees into `into`: every fragment every crate needs,
@@ -4009,27 +5707,34 @@ pub const DEMANDED: [&str; 14] = [
 /// ends up: assembling an owned string and adding it copied the surface twice at
 /// once and took the peak *up* by 150 kB, which is the whole point of the split
 /// spent in the wrong direction.
-pub fn splice_text(into: &mut String, demanded: &[&str], with_arch: bool) {
+pub fn splice_text(into: &mut String, demanded: &[&str], with_arch: bool, with_ptr: bool) {
     // The whole surface's length, summed from the fragments rather than written
     // down: a hand-maintained byte count of a UTF-8 text goes stale the moment
     // someone adds a declaration (and one did, within the hour, on a merge), and a
     // reservation 82 bytes short costs a doubling that stays resident for the
     // whole compile — 70 kB of the peak for a refactor that was meant to change
     // nothing.
+    // The reservation is the text that is actually written: a splice that reserved
+    // the unstripped length would hold a block a quarter larger than the copy it
+    // fills, and that slack is resident for the whole compile.
     let wanted = |name: &str| name.is_empty() || demanded.contains(&name);
-    let total = FRAGMENTS.iter().filter(|(name, _)| wanted(name)).map(|(_, body)| body.len()).sum::<usize>()
-        + if with_arch { STD_ARCH.len() } else { 0 }
-        + STD_CLOSE.len();
+    let total = FRAGMENTS.iter().filter(|(name, _)| wanted(name)).map(|(_, body)| without_comment_lines_len(body)).sum::<usize>()
+        + if with_arch { without_comment_lines_len(STD_ARCH) } else { 0 }
+        + if with_ptr { without_comment_lines_len(STD_PTR) } else { 0 }
+        + without_comment_lines_len(STD_CLOSE);
     into.reserve(total);
     for (name, body) in FRAGMENTS {
         if wanted(name) {
-            into.push_str(body);
+            push_without_comment_lines(into, body);
         }
     }
     if with_arch {
-        into.push_str(STD_ARCH);
+        push_without_comment_lines(into, STD_ARCH);
     }
-    into.push_str(STD_CLOSE);
+    if with_ptr {
+        push_without_comment_lines(into, STD_PTR);
+    }
+    push_without_comment_lines(into, STD_CLOSE);
 }
 
 /// The same text as a value, for a caller that has no map to write into.
@@ -4038,7 +5743,7 @@ pub fn splice_text(into: &mut String, demanded: &[&str], with_arch: bool) {
 /// the surface without it.
 pub fn source(demanded: &[&str]) -> String {
     let mut text = String::new();
-    splice_text(&mut text, demanded, false);
+    splice_text(&mut text, demanded, false, false);
     text
 }
 
@@ -4054,21 +5759,89 @@ pub fn every_fragment() -> impl Iterator<Item = &'static str> {
 /// public type without the demand rule learning its name.
 pub(crate) fn declared_names(body: &'static str) -> Vec<&'static str> {
     let mut out: Vec<&'static str> = Vec::new();
+    let mut push = |name: &'static str, out: &mut Vec<&'static str>| {
+        if !name.is_empty() && !out.contains(&name) {
+            out.push(name);
+        }
+    };
     for line in body.lines() {
         let line = line.trim_start();
+        // A fragment whose public face is a re-export (`pub use
+        // self::core::marker::PhantomData;`) offers the name the re-export
+        // *binds*, not the path it names. Reading only `pub struct`-shaped lines
+        // missed every one of those, so a fragment could be declared, demanded
+        // and dropped by the same scan that was supposed to see what it offers.
+        for name in re_exported_names(line) {
+            push(name, &mut out);
+        }
         let rest = ["pub struct ", "pub enum ", "pub trait ", "pub type ", "pub fn ", "pub const ", "pub mod "]
             .iter()
             .find_map(|head| line.strip_prefix(head));
         let Some(rest) = rest else { continue };
         let len = rest.find(|c: char| !(c.is_alphanumeric() || c == '_')).unwrap_or(rest.len());
         if len > 0 {
-            let name = &rest[..len];
-            if !out.contains(&name) {
-                out.push(name);
-            }
+            push(&rest[..len], &mut out);
         }
     }
     out
+}
+
+/// The names one `pub use` line binds, read from the line alone: a fragment's
+/// text is spliced whole or not at all, so this has to be true of a head with no
+/// optional half as much as of the full text, and it must not care about a
+/// `//@optional` comment beside the statement.
+///
+/// Three shapes, which are the three the floor and serde's crate root write: a
+/// bare path (`pub use crate::core::fmt;` declares `fmt`), a brace list
+/// (`pub use crate::core::mem::{size_of, ManuallyDrop};` declares both, and
+/// `{self, X}` declares the module the path names as well), and an alias
+/// (`pub use crate::std::option::Option as UpgradeResult;` declares the alias,
+/// which is the name a crate can actually write).
+fn re_exported_names(line: &'static str) -> Vec<&'static str> {
+    let Some(rest) = line.strip_prefix("pub use ") else { return Vec::new() };
+    let rest = rest.split(';').next().unwrap_or(rest).trim_end();
+    if rest.is_empty() {
+        return Vec::new();
+    }
+    let last_segment = |path: &'static str| -> &'static str { path.trim().rsplit("::").next().unwrap_or(path).trim() };
+    if let Some((_, alias)) = rest.rsplit_once(" as ") {
+        let alias = alias.trim();
+        return if alias.is_empty() { Vec::new() } else { vec![alias] };
+    }
+    let Some(open) = rest.find('{') else {
+        return vec![last_segment(rest)];
+    };
+    let Some(close) = rest.rfind('}') else { return Vec::new() };
+    let prefix = rest[..open].trim_end().trim_end_matches("::");
+    let mut out: Vec<&'static str> = Vec::new();
+    for item in rest[open + 1..close].split(',') {
+        let item = item.trim();
+        let named = match item.rsplit_once(" as ") {
+            Some((_, alias)) => alias.trim(),
+            None => item,
+        };
+        // `self` in a brace list is the module the path before the braces names.
+        let name = if named == "self" { last_segment(prefix) } else { last_segment(named) };
+        if !name.is_empty() && !out.contains(&name) {
+            out.push(name);
+        }
+    }
+    out
+}
+
+/// Names a fragment serves that it does not declare: a *method* a crate's call is
+/// rewritten into, which no `pub use` can spell.
+///
+/// The demand rule reads items, and `from_str_radix` is an associated function of
+/// the integer widths — the checker rewrites `<int>::from_str_radix(digits, radix)`
+/// into the width's body, so the crate's text names a method and the fragment that
+/// holds the bodies declares none. `core_num_ops` serves the wrapper operators
+/// through the `pub use` it carries and the radix bodies through this row.
+const SERVES: &[(&str, &[&str])] = &[("core_num_ops", &["from_str_radix"])];
+
+/// The extra names one fragment serves, or nothing when it declares all it offers.
+fn serves_of(name: &str) -> &'static [&'static str] {
+    SERVES.iter().find(|(fragment, _)| *fragment == name).map(|(_, names)| *names).unwrap_or(&[])
 }
 
 /// The demandable modules this crate's own text names.
@@ -4082,16 +5855,38 @@ pub(crate) fn declared_names(body: &'static str) -> Vec<&'static str> {
 pub fn demanded_by(words: &std::collections::HashSet<&str>, floor: &str) -> Vec<&'static str> {
     let mut kept: Vec<&'static str> = FRAGMENTS
         .iter()
-        // `text` is not decided by a word: the module it holds declares `pub mod str`, and
-        // every crate writes `&str`, so a word scan would keep it always. The criterion is a
-        // crate's own names ([`names_text`]), and `splice` carries the answer in.
+        // Two fragments are not decided by the names their text declares:
+        //
+        // - `text` holds the module `str`, and every crate writes `&str`, so a word
+        //   scan would keep it always. Its criterion is a crate's own names
+        //   ([`names_text`]), and `splice` carries that answer in.
+        // - `alloc` declares modules whose *names* (`alloc`, `borrow`, `string`) are
+        //   words a program writes for other reasons — `std::string::String` makes
+        //   every such crate "demand" it by declaration — so it is decided by its own
+        //   list below, the same list the floor's assembly reads. The two answers have
+        //   to be one answer: a prelude that re-exports `crate::__busty_alloc_crate`
+        //   for a crate whose floor elided it is an import no program wrote.
         .filter(|(name, body)| {
             !name.is_empty()
                 && *name != "text"
-                && declared_names(body).iter().any(|declared| words.contains(declared))
+                && *name != "alloc"
+                && (declared_names(body).iter().any(|declared| words.contains(declared))
+                    || serves_of(name).iter().any(|served| words.contains(served)))
         })
         .map(|(name, _)| *name)
         .collect();
+    // `alloc` is not decided by the names its text *declares* alone: a call
+    // `s.to_owned()` names no declaration at all, and the impl that answers it is
+    // in this fragment. Its own list carries both halves — see
+    // [`ALLOC_CRATE_WORDS`] — and this is the same test the floor's assembly makes.
+    if !kept.contains(&"alloc") && ALLOC_CRATE_WORDS.iter().any(|name| words.contains(name)) {
+        kept.push("alloc");
+    }
+    match alloc_crate_forced() {
+        Some(true) if !kept.contains(&"alloc") => kept.push("alloc"),
+        Some(false) => kept.retain(|name| *name != "alloc"),
+        _ => {}
+    }
     // A fragment that will be spliced keeps the modules its own text names. The
     // floor re-exports `crate::std::sync::atomic::{..}` and names
     // `crate::std::io::Utf8Error`, so a program that keeps the floor keeps both —
@@ -4103,6 +5898,30 @@ pub fn demanded_by(words: &std::collections::HashSet<&str>, floor: &str) -> Vec<
         if !kept.contains(&module) && names_module(floor, module) {
             kept.push(module);
         }
+    }
+    // The three small `core` modules have no text of their own in the fragments —
+    // it lives in `pipeline`'s floor — so the names that keep them are read from
+    // that text, and a kept fragment that names one (`ffi`'s `OsString::cmp`
+    // answers `core::cmp::Ordering`) keeps it the same way.
+    for (module, body) in SMALL_MODULE_ITEMS {
+        if kept.contains(module) {
+            continue;
+        }
+        let written = declared_names(body).iter().any(|declared| words.contains(declared));
+        let named = FRAGMENTS
+            .iter()
+            .filter(|(name, _)| name.is_empty() || kept.contains(name))
+            .any(|(_, body)| names_module(body, module));
+        if written || named {
+            kept.push(module);
+        }
+    }
+    // `#[derive(Ord)]`/`#[derive(PartialOrd)]` synthesises a `cmp` whose return
+    // type the checker reads as `Ordering` in the crate's scope, and the crate
+    // never spells that name: `compiler/corpus`'s `p54_str_order` refused with
+    // `E0425: cannot find type Ordering` until this row existed.
+    if !kept.contains(&"cmp") && (words.contains("Ord") || words.contains("PartialOrd")) {
+        kept.push("cmp");
     }
     loop {
         let mut grew = false;
@@ -4139,20 +5958,67 @@ pub fn omitted(demanded: &[&str]) -> Vec<(&'static str, &'static str)> {
         if name.is_empty() || demanded.contains(name) {
             continue;
         }
-        if let Some(module) = declared_module(body) {
+        for module in declared_modules(body) {
             out.push((module, name));
         }
     }
     out
 }
 
-/// The module a fragment's text declares: the first `pub mod` in it.
-fn declared_module(body: &'static str) -> Option<&'static str> {
-    body.lines().find_map(|line| {
-        let rest = line.trim_start().strip_prefix("pub mod ")?;
+/// The modules a fragment's text declares, one per `pub mod` at the fragment's own
+/// depth — or, for a fragment that is a path re-export rather than a declaration,
+/// the last segment of the path it re-exports.
+///
+/// *Every* module, not the first one: the `alloc` fragment declares `std::alloc`,
+/// `std::borrow` and `std::string` together with the alloc crate's own module, and a
+/// marker that named only `alloc` left the other two looking like modules this build
+/// never declared — `use std::borrow::Cow;` came back as `E0432` instead of the
+/// shipped-module refusal that says the surface is missing. Depth is what tells a
+/// fragment's own modules from the ones nested inside them (`std::alloc`'s inner
+/// `borrow` is part of `alloc`, not a sibling).
+///
+/// The `pub use crate::core::X` arm is for the re-export fragments (`core::ptr`,
+/// `mem`, `cmp`, `ops`): a re-exported module whose fragment is elided leaves a node
+/// the resolver has to answer as "the surface does not carry it", and without the row
+/// the resolver instead reported a missing item for every crate.
+fn declared_modules(body: &'static str) -> Vec<&'static str> {
+    let name_of = |rest: &'static str| {
         let len = rest.find(|c: char| !(c.is_alphanumeric() || c == '_')).unwrap_or(rest.len());
         (len > 0).then(|| &rest[..len])
-    })
+    };
+    // Two shapes a crate cannot path to: a path re-export (`core::ptr` is
+    // `pub use crate::core::ptr`) and a private module that carries an impl set
+    // (`mod core_num_ops`). A fragment that opens with one of those is that module
+    // and nothing else, whichever order the rest of its text is in.
+    let mut declared: Vec<(usize, &'static str)> = Vec::new();
+    for line in body.lines() {
+        let trimmed = line.trim_start_matches(' ');
+        if let Some(rest) = trimmed.strip_prefix("pub mod ") {
+            if let Some(name) = name_of(rest) {
+                declared.push((line.len() - trimmed.len(), name));
+                continue;
+            }
+        }
+        if declared.is_empty() {
+            // `mod ` before `pub use`: an impl-set fragment opens `mod X {` and then
+            // re-exports inside it, and it is `X` the resolver knows.
+            if let Some(rest) = trimmed.strip_prefix("mod ").or_else(|| trimmed.strip_prefix("pub use crate::core::")) {
+                if let Some(name) = name_of(rest) {
+                    return vec![name];
+                }
+            }
+        }
+    }
+    // The fragment's own modules are the shallowest ones it writes: a fragment
+    // spliced inside `std` writes them at four spaces and `time` — a root module —
+    // at none, while `sync`'s `atomic` and `collections`' two maps are a level
+    // deeper and belong to their parents.
+    match declared.iter().map(|(indent, _)| *indent).min() {
+        Some(shallowest) => {
+            declared.into_iter().filter(|(indent, _)| *indent == shallowest).map(|(_, name)| name).collect()
+        }
+        None => Vec::new(),
+    }
 }
 
 /// Whether this text names `module` by a qualified path: `crate::std::io::Error`,
@@ -4172,40 +6038,7 @@ fn names_module(body: &str, module: &str) -> bool {
 /// Whether one line's code names `module`, skipping comments and the inside of a
 /// literal: neither is something a compile resolves.
 fn line_names_module(line: &str, module: &str) -> bool {
-    let bytes = line.as_bytes();
-    let mut index = 0;
-    let mut quote = 0u8;
-    while index < bytes.len() {
-        let byte = bytes[index];
-        if quote != 0 {
-            if byte == b'\\' {
-                index += 1;
-            } else if byte == quote {
-                quote = 0;
-            }
-            index += 1;
-            continue;
-        }
-        let lifetime = byte == b'\''
-            && bytes.get(index + 1).is_some_and(|next| next.is_ascii_alphanumeric() || *next == b'_')
-            && bytes.get(index + 2) != Some(&b'\'');
-        if byte == b'"' || (byte == b'\'' && !lifetime) {
-            quote = byte;
-            index += 1;
-            continue;
-        }
-        if byte == b'/' && bytes.get(index + 1) == Some(&b'/') {
-            return false;
-        }
-        if line[index..].starts_with(module) {
-            let after = index + module.len();
-            if line[..index].ends_with("::") && line[after..].starts_with("::") {
-                return true;
-            }
-        }
-        index += 1;
-    }
-    false
+    walk_code(line, |word, between, after| word == module && between && after)
 }
 
 /// Which of the `alloc` crate's re-exported modules this crate names something from.
@@ -4243,6 +6076,66 @@ pub fn alloc_modules<'a>(texts: impl Iterator<Item = &'a str>) -> AllocModules {
     }
 }
 
+/// Whether the crate reaches the `alloc` crate's surface: `Layout` and
+/// `alloc::alloc`'s functions, `Cow`, `ToOwned`, `Borrow`, `ToString`, and the
+/// methods that surface's own impls answer.
+///
+/// The names are read from the crate's words the way [`names_rc`] reads `Rc`, and
+/// they include the *method* names (`to_owned`, `to_string`, `borrow`) as well as
+/// the declared ones: a program that writes `s.to_owned()` never says `ToOwned`,
+/// and a rule that only matched declared names would elide the impl that answers
+/// the call — a refusal invented by a memory optimisation. The match is eager in
+/// that direction on purpose: keeping the fragment for a crate that happens to hold
+/// a local called `borrow` costs text, and dropping it for one that calls
+/// `to_owned` costs correctness.
+pub fn names_alloc_crate<'a>(texts: impl Iterator<Item = &'a str>) -> bool {
+    let mut words: std::collections::HashSet<&'a str> = std::collections::HashSet::new();
+    for text in texts {
+        collect_words(text, &mut words);
+    }
+    ALLOC_CRATE_WORDS.iter().any(|name| words.contains(name))
+}
+
+/// The instrument's switch for the `alloc` crate's surface: `BUSTY_ALLOC_CRATE=on`
+/// or `=off` forces the fragment in or out, and every reader of the demand answer
+/// asks here so one binary can measure both arms of one fragment.
+///
+/// It is read in exactly two places — the floor's assembly and [`demanded_by`] —
+/// because the floor's `alloc::borrow`, `alloc::alloc` and the prelude's
+/// `std::alloc`/`std::borrow`/`std::string` re-exports are one decision: forcing
+/// the floor on and leaving the re-export out dangles an import, which is a text
+/// no program wrote.
+pub fn alloc_crate_forced() -> Option<bool> {
+    match std::env::var("BUSTY_ALLOC_CRATE").ok().as_deref() {
+        Some("on") => Some(true),
+        Some("off") => Some(false),
+        _ => None,
+    }
+}
+
+/// The identifiers that keep the `alloc` crate's surface: the names its text
+/// declares and the methods its impls answer. `to_string_lossy` is the second of
+/// those that build a `Cow` a crate never spells by name — `OsString`/`Path` answer
+/// it, and the value it hands back is this surface's `Cow`. One list, read by both the floor's
+/// assembly ([`names_alloc_crate`], over the crate's texts) and the fragment's
+/// demand ([`demanded_by`], over the same words), so the two can never disagree
+/// about whether a crate reaches it.
+pub const ALLOC_CRATE_WORDS: &[&str] = &[
+    "Layout",
+    "Cow",
+    "ToOwned",
+    "ToString",
+    "Borrow",
+    "to_owned",
+    "to_string",
+    "to_string_lossy",
+    "borrow",
+    "from_size_align_unchecked",
+    "handle_alloc_error",
+    "alloc",
+    "format",
+];
+
 /// Whether the crate reaches `Rc` or `Weak` by any spelling. One scan answers for
 /// both halves of the `std::rc` surface: the `"rc"` fragment and the floor's
 /// `alloc::rc` re-export that names it, which must be spliced together or not at
@@ -4252,12 +6145,216 @@ pub fn alloc_modules<'a>(texts: impl Iterator<Item = &'a str>) -> AllocModules {
 /// program wrote, not of every file the source map holds. A file's *name* is not a
 /// crate, and the stdin root is named `<stdin>`, so a scan that skipped names
 /// starting with `<` read nothing at all for a crate piped in on standard input.
+/// The three small `core` modules the floor used to splice into every parse:
+/// `core::{mem, cmp, ops}`. Together they are 12.7 kB, and a `fn main()` names
+/// none of them.
+///
+/// A module is kept when the crate writes one of the names its text declares
+/// (`size_of`, `Ordering`, `Range`) — the rule [`demanded_by`] applies to the `std`
+/// fragments — plus two things no crate text can say: `#[derive(Ord)]` writes a
+/// `cmp` that answers `Ordering`, and a test build wraps the crate in this
+/// compiler's harness. The `std` facade's re-exports of these modules are fragments
+/// keyed by the same names, so the module and the re-export are one decision.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SmallModules {
+    pub mem: bool,
+    pub cmp: bool,
+    pub ops: bool,
+}
+
+/// The names that keep each module, read from `pipeline`'s copy of it.
+const SMALL_MODULE_ITEMS: &[(&str, &str)] = &[
+    ("mem", crate::pipeline::CORE_MEM),
+    ("cmp", crate::pipeline::CORE_CMP),
+    ("ops", crate::pipeline::CORE_OPS),
+];
+
+/// Whether any of these texts writes a range (`..`): a `for` loop over a range
+/// *value* reaches `impl IntoIterator for Range<T>`, which lives in `core::ops`,
+/// and `0..4` spells no identifier for a word scan to see. Read from the text
+/// rather than the word set, and eager — a `..` in a comment keeps a module the
+/// crate may not need, which costs peak and never a resolution.
+pub fn names_range_syntax<'a>(texts: impl Iterator<Item = &'a str>) -> bool {
+    texts.into_iter().any(|text| text.contains(".."))
+}
+
 pub fn names_rc<'a>(texts: impl Iterator<Item = &'a str>) -> bool {
     let mut words: std::collections::HashSet<&'a str> = std::collections::HashSet::new();
     for text in texts {
         collect_words(text, &mut words);
     }
     words.contains("Rc") || words.contains("Weak")
+}
+
+/// The names a region of the floor declares for a *caller* to write: the trait an
+/// `impl` row is for and the methods it defines.
+///
+/// `declared_names` reads `pub` items, which is what a fragment of types and
+/// traits offers; a block of `impl Clone for i8 { fn clone(..) }` declares no
+/// `pub` name and is still reached by name — `x.clone()`, `u8::default()`,
+/// `#[derive(Clone)]`. Read out of the text rather than listed, so a row added to
+/// the block is a key the same day it is added.
+pub fn declared_row_names(body: &'static str) -> Vec<&'static str> {
+    let mut out: Vec<&'static str> = Vec::new();
+    for line in body.lines() {
+        let line = line.trim_start();
+        if let Some(rest) = line.strip_prefix("impl ") {
+            // `impl Trait for Type` names the trait; `impl Type { .. }` names the
+            // type. Either way the first word is what a caller writes — and the
+            // header ends at ` for ` or the body's `{`, so a path *inside* the body
+            // (`String::new()`, `hash::Hasher`) cannot answer for it.
+            let header = rest.split(" for ").next().unwrap_or(rest);
+            let header = header.split('{').next().unwrap_or(header);
+            let rest = header.trim().trim_start_matches("crate::");
+            let rest = rest.rsplit("::").next().unwrap_or(rest);
+            let len = rest.find(|c: char| !(c.is_alphanumeric() || c == '_')).unwrap_or(rest.len());
+            if len > 0 && !out.contains(&&rest[..len]) {
+                out.push(&rest[..len]);
+            }
+        }
+        let before = line.split("fn ").nth(1);
+        if let Some(rest) = before {
+            let len = rest.find(|c: char| !(c.is_alphanumeric() || c == '_')).unwrap_or(rest.len());
+            if len > 0 && !out.contains(&&rest[..len]) {
+                out.push(&rest[..len]);
+            }
+        }
+    }
+    out
+}
+
+/// Whether a floor text that was built reaches a name the scalar rows define.
+///
+/// The text arrives already stripped of comment lines, so what is scanned is exactly
+/// what a crate parses: a doc comment that mentions `u8::default()` ships nowhere and
+/// imposes nothing.
+pub fn floor_text_reaches_scalar_rows(text: &str) -> bool {
+    floor_body_reaches_scalar_rows(text)
+}
+
+/// Whether a spliced `std` fragment reaches a name the scalar rows define.
+///
+/// The floor is not the only text a body lives in: `Cell::take` is in the `cell`
+/// fragment, and a crate that names `Cell` splices that fragment's bodies whether
+/// or not it ever writes `default`. Closing the demand set over the floor alone
+/// leaves exactly this hole, so the closure reads both sets.
+pub fn fragment_bodies_reach_scalar_rows(demanded: &[&'static str]) -> bool {
+    FRAGMENTS
+        .iter()
+        .filter(|(name, _)| name.is_empty() || demanded.contains(name))
+        .any(|(_, body)| floor_body_reaches_scalar_rows(body))
+}
+
+/// Whether the crate writes any of `keys`, by the same word scan the other `core`
+/// flags use: a name is demanded by the crate that spells it.
+pub fn names_words<'a>(texts: impl Iterator<Item = &'a str>, keys: &'static [&'static str]) -> bool {
+    let mut words: std::collections::HashSet<&'a str> = std::collections::HashSet::new();
+    for text in texts {
+        collect_words(text, &mut words);
+    }
+    keys.iter().any(|key| words.contains(key))
+}
+
+/// Whether one spliced floor body reaches a name the scalar `Clone`/`Default`/`Hash`
+/// rows define.
+///
+/// The floor's own bodies are written in this build's Rust and call these rows:
+/// `Cell::take` is `self.replace(T::default())`. A crate that never writes
+/// `default` still type-checks that body when it calls `take`, so the demand for the
+/// rows has to flow from the *spliced text*, not only from the crate's words.
+pub fn floor_body_reaches_scalar_rows(body: &str) -> bool {
+    let keys = declared_row_names(crate::pipeline::CORE_SCALAR_ROWS);
+    if keys.is_empty() {
+        return false;
+    }
+    // A *call* on a primitive or a type parameter is what reaches a scalar row:
+    // `T::default()`, `u8::default()`, `self.start.clone()` where the field is `T`.
+    // A declaration (`fn clone(&self)`, `pub mod hash`) and a trait-method call on a
+    // named receiver (`self.as_str().hash(state)`) do not, and treating them as
+    // demands is what made this closure cost every crate the rows back.
+    let mut hit = false;
+    for_each_kept_line(body, |line| {
+        if hit {
+            return;
+        }
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("mod ") || trimmed.starts_with("pub mod ") || trimmed.starts_with("impl ") {
+            return;
+        }
+        // A `fn` line names its own method; the *body* after the parameter list is
+        // what can call a row, and a one-line body has to be read too.
+        let mut scan = line;
+        if let Some(rest) = trimmed.strip_prefix("pub fn ").or_else(|| trimmed.strip_prefix("fn ")) {
+            scan = match rest.find(')') {
+                Some(close) => &rest[close..],
+                None => "",
+            };
+        }
+        hit = keys.iter().any(|key| calls_a_scalar(scan, key));
+    });
+    hit
+}
+
+/// Whether `line` calls `key` on a primitive type or a type parameter.
+fn calls_a_scalar(line: &str, key: &str) -> bool {
+    const PRIMITIVES: [&str; 17] = [
+        "u8", "u16", "u32", "u64", "u128", "usize", "i8", "i16", "i32", "i64", "i128", "isize", "bool",
+        "char", "f32", "f64", "String",
+    ];
+    let mut from = 0;
+    while let Some(at) = line[from..].find(key) {
+        let i = from + at;
+        from = i + key.len();
+        let after = line[i + key.len()..].trim_start();
+        if !after.starts_with('(') && !after.starts_with("::") {
+            continue;
+        }
+        let before = line[..i].trim_end();
+        // `T::default()`, `u8::default()`: a path whose last segment is the key.
+        if let Some(receiver) = before.strip_suffix("::") {
+            let name = receiver
+                .rsplit(|c: char| !(c.is_alphanumeric() || c == '_'))
+                .next()
+                .unwrap_or("");
+            let type_like = name.len() == 1 && name.chars().next().is_some_and(|c| c.is_ascii_uppercase());
+            if type_like || PRIMITIVES.contains(&name) {
+                return true;
+            }
+            continue;
+        }
+        // `self.start.clone()`: a method call whose receiver is a field, so the
+        // question is the field's type — only a primitive field name can be read
+        // from the text, and a `T` field is caught by the `T::` form above when the
+        // body is written that way.
+        if before.ends_with('.') {
+            let receiver = before.trim_end_matches('.').trim_end();
+            let field = receiver.rsplit('.').next().unwrap_or("");
+            if PRIMITIVES.contains(&field) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Whether the crate writes a name the scalar rows answer.
+///
+/// The rows are 70 lines of `impl Clone`/`Default`/`Hash` over the primitives, and
+/// a crate that writes none of the names they define — `hello` is one — has no
+/// call they could answer. Eager in the safe direction: a crate with a local
+/// called `hash` keeps them, which costs memory and never costs a resolution.
+pub fn names_scalar_rows<'a>(texts: impl Iterator<Item = &'a str>) -> bool {
+    let keys = declared_row_names(crate::pipeline::CORE_SCALAR_ROWS);
+    let mut words: std::collections::HashSet<&'a str> = std::collections::HashSet::new();
+    for text in texts {
+        collect_words(text, &mut words);
+    }
+    // A spliced *fragment* can carry a body that calls a row this scan cannot see,
+    // because the call is in text the crate never wrote: `Cell::take` is
+    // `self.replace(T::default())`. That is a closure over what is spliced, not a
+    // word this list can hold — it lives in `fragment_bodies_reach_scalar_rows`, and
+    // naming `Cell` here was the special case it replaced.
+    keys.iter().any(|key| words.contains(key))
 }
 
 /// Whether the crate reaches the atomics, by any spelling: an `Atomic*` type, the
@@ -4308,6 +6405,26 @@ pub fn names_arch<'a>(texts: impl Iterator<Item = &'a str>) -> bool {
             || (*word).starts_with("__m") && word.len() > 3
             || (*word).starts_with("_mm_")
     })
+}
+
+/// Whether the crate reaches `core::ptr`: the non-null wrapper and the module's free
+/// functions, `std::ptr`'s re-export of it, and the `addr_of!`/`addr_of_mut!` folds.
+///
+/// The words are the module and the one type it declares. Everything else in the
+/// module answers to a name a crate reaches only through those: `ptr::read(…)` and
+/// `use core::ptr;` write `ptr`, and `NonNull::from(…)` writes `NonNull`. A raw
+/// pointer's own methods — `add`, `offset`, `is_null`, `addr`, `cast_const`,
+/// `read`, `write` — are the checker's arms and need no floor text, so a crate that
+/// writes one and never names `ptr` or `NonNull` keeps nothing, which is the point.
+/// The macro's path writes `ptr` too (`ptr::addr_of!`), so a crate whose only use is
+/// the fold keeps the module as well — over-keeping by a compile's parse and never
+/// under-keeping a name resolution.
+pub fn names_ptr<'a>(texts: impl Iterator<Item = &'a str>) -> bool {
+    let mut words: std::collections::HashSet<&'a str> = std::collections::HashSet::new();
+    for text in texts {
+        collect_words(text, &mut words);
+    }
+    words.contains("ptr") || words.contains("NonNull")
 }
 
 /// Whether the crate reaches the case-mapping table: `char::to_uppercase`,
@@ -4445,6 +6562,167 @@ fn code_names(text: &str, word: &str) -> bool {
     false
 }
 
+/// Whether the crate names `core::iter::ExactSizeIterator`.
+///
+/// The trait is one declaration in the floor's `core::iter`, and a crate that
+/// never writes its name parses nothing of it: always-spliced, the pair cost
+/// `hello` +38 kB of page peak over 40 paired reps (8/40 negative), which is a
+/// large share of the row's margin. The wall it closes is real — `anyhow`
+/// implements it — so the trait is spliced for a crate that names it rather than
+/// dropped.
+pub fn names_exact_size<'a>(texts: impl Iterator<Item = &'a str>) -> bool {
+    texts.into_iter().any(|text| code_names(text, "ExactSizeIterator"))
+}
+
+/// Whether the crate names `alloc::vec::IntoIter`, the owned walk of a vector.
+///
+/// The name is rustc's type, which this build states as an alias to the `Vec` it
+/// already carries, so a crate that never writes it keeps the empty `alloc::vec`
+/// module `use alloc::vec::Vec;` still needs and nothing else.
+pub fn names_vec_into_iter<'a>(texts: impl Iterator<Item = &'a str>) -> bool {
+    texts.into_iter().any(|text| code_names(text, "IntoIter"))
+}
+
+
+/// Whether the crate names `core::hint`'s surface.
+///
+/// Two functions whose bodies are promises rather than work, and a crate that writes
+/// neither resolves nothing in the module.
+pub fn names_hint<'a>(texts: impl Iterator<Item = &'a str>) -> bool {
+    const WORDS: &[&str] = &["black_box", "unreachable_unchecked", "hint"];
+    texts.into_iter().any(|text| WORDS.iter().any(|word| code_names(text, word)))
+}
+
+/// Whether the crate names `core::marker`'s surface: the two auto traits a crate binds
+/// with `impl Send for`, and `PhantomData`.
+///
+/// Eager in the safe direction for the words a crate writes without meaning the traits
+/// (`Send`/`Sync` in a doc comment are skipped, one in a signature is a bound this
+/// module has to answer).
+pub fn names_marker<'a>(texts: impl Iterator<Item = &'a str>) -> bool {
+    const WORDS: &[&str] = &["PhantomData", "Send", "Sync", "marker", "thread", "spawn"];
+    let mut words: std::collections::HashSet<&'a str> = std::collections::HashSet::new();
+    for text in texts {
+        collect_words(text, &mut words);
+    }
+    WORDS.iter().any(|name| words.contains(name))
+}
+
+/// Whether the crate formats a value with `{:?}`, or names a macro that formats its
+/// arguments that way.
+///
+/// The scalar `Debug` impls have no name a crate must spell: `println!("{:?}", x)` reaches
+/// the impl for `x`'s type through the placeholder alone, and `assert_eq!` formats both
+/// sides through `Debug` in an expansion this compiler writes. So the scan reads the
+/// placeholders inside string literals as well as the names.
+pub fn names_debug_format<'a>(texts: impl Iterator<Item = &'a str>) -> bool {
+    const WORDS: &[&str] = &["assert_eq", "assert_ne", "dbg"];
+    texts.into_iter().any(|text| WORDS.iter().any(|word| code_names(text, word)) || formats_debug(text))
+}
+
+/// Whether a text's string literals carry a `?` placeholder: `{:?}`, `{:#?}`, `{0:?}`,
+/// `{x:?}`, `{:>8?}`. `{{` is an escaped brace and opens no placeholder.
+fn formats_debug(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] != b'"' {
+            index += 1;
+            continue;
+        }
+        let start = index + 1;
+        index += 1;
+        while index < bytes.len() {
+            match bytes[index] {
+                b'\\' => index += 2,
+                b'"' => break,
+                _ => index += 1,
+            }
+        }
+        if placeholder_asks_debug(&text[start..index.min(text.len())]) {
+            return true;
+        }
+        index += 1;
+    }
+    false
+}
+
+/// Whether one literal's placeholders ask for `Debug`: the spec between a `:` and its
+/// closing `}` carries a `?`.
+fn placeholder_asks_debug(literal: &str) -> bool {
+    let bytes = literal.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] != b'{' {
+            index += 1;
+            continue;
+        }
+        if bytes.get(index + 1) == Some(&b'{') {
+            index += 2;
+            continue;
+        }
+        let Some(close) = literal[index..].find('}') else { return false };
+        let placeholder = &literal[index + 1..index + close];
+        if let Some((_, spec)) = placeholder.split_once(':') {
+            if spec.contains('?') {
+                return true;
+            }
+        }
+        index += close + 1;
+    }
+    false
+}
+
+
+/// Whether the crate names an item `core::num` declares.
+///
+/// The module is the two wrappers, the twelve `NonZero` members, the float kinds and
+/// the conversion error: 204 lines spliced into every crate, and a crate that names
+/// none of them has nothing in it to resolve. `hello` is such a crate.
+///
+/// A word scan rather than a declaration walk, because the answer feeds the floor's
+/// own splice (`Floor::num`) and the surface's `std::num` is decided by the same
+/// names — see [`NUM_NAMES`] for the two entries that are not the module's own
+/// declarations.
+pub fn names_num<'a>(texts: impl Iterator<Item = &'a str>) -> bool {
+    let mut words: std::collections::HashSet<&'a str> = std::collections::HashSet::new();
+    for text in texts {
+        collect_words(text, &mut words);
+    }
+    NUM_NAMES.iter().any(|name| words.contains(name))
+}
+
+/// The names a crate spells to reach `core::num`. Every item the module declares
+/// `pub`, and `the_num_names_cover_every_item_the_module_declares` in the pipeline
+/// fails on one it gains without the scan learning it.
+///
+/// Two entries are not declarations of the module. `classify` is a float's own
+/// method and answers a `FpCategory`, so `1.5f32.classify()` reaches the module
+/// without writing the enum's name. `from_str_radix` is an integer's associated
+/// function: it is a row the checker answers today, and the radix parsers are
+/// declared in `core::num` by the impl-set split (#763), so a crate that writes the
+/// call keeps the module whether or not that landing is in.
+pub const NUM_NAMES: &[&str] = &[
+    "FpCategory",
+    "NonZeroI128",
+    "NonZeroI16",
+    "NonZeroI32",
+    "NonZeroI64",
+    "NonZeroI8",
+    "NonZeroIsize",
+    "NonZeroU128",
+    "NonZeroU16",
+    "NonZeroU32",
+    "NonZeroU64",
+    "NonZeroU8",
+    "NonZeroUsize",
+    "Saturating",
+    "TryFromIntError",
+    "Wrapping",
+    "classify",
+    "from_str_radix",
+];
+
 /// Whether the crate reaches the `proc_macro` crate. `extern crate proc_macro;` is
 /// the only item that binds it — rustc keeps `proc_macro` out of the extern prelude
 /// of a crate that is not itself a proc-macro build, so a bare `proc_macro::…` path
@@ -4473,6 +6751,12 @@ pub fn names_text<'a>(texts: impl Iterator<Item = &'a str>) -> bool {
 /// item the splice left out — and `the_text_names_cover_every_item_the_module_declares`
 /// in the pipeline fails on it.
 pub const TEXT_NAMES: &[&str] = &[
+    // `String::from_utf8` and its unchecked sibling are floor functions in
+    // `core::string_bytes`, and they name `std::str::Utf8Error`: a crate that calls
+    // one reaches the text surface. `from_utf8`/`from_utf8_unchecked` are already
+    // listed below with the rest of the bytes the module declares; only the type
+    // is new here.
+    "FromUtf8Error",
     "FromStr",
     "ParseError",
     "ParseIntError",
@@ -4501,7 +6785,7 @@ pub const TEXT_NAMES: &[&str] = &[
 /// The fragments whose own text names `std::str`, and which therefore cannot be spliced
 /// without it. `path` reads `crate::std::str::from_utf8` to answer a component's text
 /// without copying it; a test holds this list to the fragments' text.
-pub const TEXT_DEPENDENTS: &[&str] = &["path"];
+pub const TEXT_DEPENDENTS: &[&str] = &["path", "core_num_ops"];
 
 pub fn names_proc_macro<'a>(texts: impl Iterator<Item = &'a str>) -> bool {
     let mut words: std::collections::HashSet<&'a str> = std::collections::HashSet::new();
@@ -4648,6 +6932,19 @@ pub const PROC_MACRO_CRATE: &str = r#"
         impl fmt::Debug for TokenStream {
             fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
                 f.write_str("TokenStream []")
+            }
+        }
+
+        /// `impl FromStr for TokenStream`: rustc has it on stable, so a bound that
+        /// asks for it — `proc-macro2`'s `trait FromStr2: FromStr<Err = LexError>`
+        /// — is provable here. Calling it goes through `from_str_checked`, which
+        /// outside a procedural macro is the same panic rustc's own bridge gives:
+        /// compiling and panicking, never a fabricated stream.
+        impl core::str::FromStr for TokenStream {
+            type Err = LexError;
+
+            fn from_str(src: &str) -> core::result::Result<TokenStream, LexError> {
+                TokenStream::from_str_checked(src)
             }
         }
 
@@ -4851,6 +7148,17 @@ pub const PROC_MACRO_CRATE: &str = r#"
             }
         }
 
+        /// `impl FromStr for Literal`, for the same reason as the stream's: rustc
+        /// has it and `proc-macro2`'s `FromStr2` bound requires it. Reaching the
+        /// parse outside a procedural macro is the panic every bridge member gives.
+        impl core::str::FromStr for Literal {
+            type Err = LexError;
+
+            fn from_str(repr: &str) -> core::result::Result<Literal, LexError> {
+                Literal::from_str_checked(repr)
+            }
+        }
+
         /// `proc_macro::Span`: an opaque token, and `Copy` so the spans of a stream
         /// can travel with the tokens they belong to.
         #[derive(Clone, Copy)]
@@ -4941,21 +7249,85 @@ pub const PROC_MACRO_CRATE: &str = r#"
 
 "#;
 
-/// Every identifier in one file's text, borrowed from it.
+/// Every identifier one file's **code** writes, borrowed from it.
+///
+/// A comment and the inside of a literal are not code, and a compile resolves
+/// nothing in either: a doc comment that says "``// `std::process::exit` is this
+/// build's `__busty_exit` ``" names no path, and `let s = "process io fs";` names no
+/// module. Counting them was two bugs in one — 1,190 of the corpus's 1,441 cases
+/// carried a demand set their program did not have, because a case's `//` header is
+/// prose about the item the case depends on, and every real crate's doc comments
+/// pull in the surface they mention. The scan is still deliberately eager about
+/// *identifiers* (`names_module`'s note): a program with a local called `exit` keeps
+/// a module it did not need, which costs memory and never costs a resolution.
 pub fn collect_words<'a>(text: &'a str, out: &mut std::collections::HashSet<&'a str>) {
-    let bytes = text.as_bytes();
+    for line in text.lines() {
+        walk_code(line, |word, _, _| {
+            out.insert(word);
+            false
+        });
+    }
+}
+
+/// Walk one line's code, handing each identifier and whether it is written between
+/// `::` on either side to `visit`; `visit` answers whether to stop.
+///
+/// One scanner for both questions the demand rule asks of a line — "which
+/// identifiers does it write" and "does it name `::module::`" — so a construct that
+/// stops being code (a comment, a literal, and in a bigger walk a block comment)
+/// stops being either, and cannot be one and not the other.
+fn walk_code<'a>(line: &'a str, mut visit: impl FnMut(&'a str, bool, bool) -> bool) -> bool {
+    let bytes = line.as_bytes();
     let mut index = 0;
     while index < bytes.len() {
-        if bytes[index].is_ascii_alphanumeric() || bytes[index] == b'_' {
+        let byte = bytes[index];
+        if byte == b'"' || (byte == b'\'' && !starts_a_lifetime(bytes, index)) {
+            index = skip_literal(bytes, index);
+            continue;
+        }
+        if byte == b'/' && bytes.get(index + 1) == Some(&b'/') {
+            return false;
+        }
+        if byte.is_ascii_alphanumeric() || byte == b'_' {
             let start = index;
             while index < bytes.len() && (bytes[index].is_ascii_alphanumeric() || bytes[index] == b'_') {
                 index += 1;
             }
-            out.insert(&text[start..index]);
+            let before = line[..start].ends_with("::");
+            let after = line[index..].starts_with("::");
+            if visit(&line[start..index], before, after) {
+                return true;
+            }
             continue;
         }
         index += 1;
     }
+    false
+}
+
+/// Whether the quote at `at` opens a lifetime (`&'a str`) rather than a char
+/// literal, which the two bytes after it decide: a `'` followed by an identifier
+/// that is not closed by a second `'` is a lifetime.
+fn starts_a_lifetime(bytes: &[u8], at: usize) -> bool {
+    let named = bytes.get(at + 1).is_some_and(|next| next.is_ascii_alphanumeric() || *next == b'_');
+    named && bytes.get(at + 2) != Some(&b'\'')
+}
+
+/// The index just past the literal that opens at `at`, escapes included.
+fn skip_literal(bytes: &[u8], at: usize) -> usize {
+    let quote = bytes[at];
+    let mut index = at + 1;
+    while index < bytes.len() {
+        if bytes[index] == b'\\' {
+            index += 2;
+            continue;
+        }
+        if bytes[index] == quote {
+            return index + 1;
+        }
+        index += 1;
+    }
+    index
 }
 
 /// Every word the crate's own files write, or `None` when one of their texts can
@@ -5032,6 +7404,7 @@ pub fn splice(
     items: &mut Vec<ItemTree>,
     demanded: Vec<&'static str>,
     with_arch: bool,
+    with_ptr: bool,
 ) -> Option<(busty_span::FileId, Vec<&'static str>)> {
     // The demand set arrives from the caller: it is computed before the floor is built,
     // because the floor's `core::str` and the surface's `std::str` are one decision and the
@@ -5040,13 +7413,25 @@ pub fn splice(
         diags.error(busty_diag::Code::UNSUPPORTED, busty_span::Span::DUMMY, "more than 65,535 source files");
         return None;
     };
+    let report = std::env::var_os("BUSTY_PRELUDE_REPORT").is_some();
+    let t_splice = std::time::Instant::now();
     let Some(held) = sources.get_mut(file) else { return None };
-    splice_text(&mut held.src, &demanded, with_arch);
+    splice_text(&mut held.src, &demanded, with_arch, with_ptr);
     let Some(text) = sources.get(file).map(|held| held.src.as_str()) else { return None };
     let ParsedFile { items: mut declared, .. } = match frontend.parse_file(file, text, diags) {
         Some(parsed) => parsed,
         None => return None,
     };
+    if report {
+        // Assembled and parsed, not one of them: the clock starts before `splice_text`,
+        // and a number that measured only the assembly read 11 µs for 256 lines.
+        eprintln!(
+            "busty-prelude: surface {} bytes {} lines assemble+parse {:?}",
+            text.len(),
+            text.lines().count(),
+            t_splice.elapsed()
+        );
+    }
     declared.append(items);
     *items = declared;
     // The demand set travels back with the file: the driver records the modules it
@@ -5147,6 +7532,21 @@ pub fn classify(
     let str_from_utf8_unchecked = item(str_mod, "from_utf8_unchecked", false);
     let env_var_os = item(env_mod, "var_os", false);
     let env_args_os = item(env_mod, "args_os", false);
+    let env_current_dir = item(env_mod, "current_dir", false);
+    // The thread surface's three leaves and the free functions over them. A crate
+    // that never names `thread` splices none of it, and every lookup is absent
+    // rather than missing.
+    let thread_mod = spliced("thread").ok().flatten();
+    let thread_spawn = thread_mod.map(|module| item(Some(module), "spawn", false)).unwrap_or(0);
+    let (thread_join, thread_start, thread_sleep, parallelism) = match thread_mod {
+        Some(module) => (
+            item(Some(module), "__busty_thread_join", false),
+            item(Some(module), "__busty_thread_start", false),
+            item(Some(module), "sleep", false),
+            item(Some(module), "available_parallelism", false),
+        ),
+        None => (0, 0, 0, 0),
+    };
     let (Ok(process_mod), Ok(ffi_mod), Ok(path_mod)) = (spliced("process"), spliced("ffi"), spliced("path")) else {
         diags.not_built(span, "a prelude module the crate reaches did not register");
         return false;
@@ -5154,6 +7554,13 @@ pub fn classify(
     let split = item(str_mod, "Split", true);
     let split_by = item(str_mod, "SplitBy", true);
     let parse_error = item(str_mod, "ParseIntError", true);
+    // `FromStr` is what a `parse` into a type this build has no width for reaches:
+    // a missing row is `None`, because a surface without `std::str` spliced has no
+    // trait for a call to reach and no program to refuse.
+    let from_str = match item(str_mod, "FromStr", true) {
+        0 => None,
+        def => Some(def),
+    };
     let command = item(process_mod, "Command", true);
     let output = item(process_mod, "Output", true);
     let exit_status = item(process_mod, "ExitStatus", true);
@@ -5168,17 +7575,15 @@ pub fn classify(
     let cstr = item(ffi_mod, "CStr", true);
     let path = item(path_mod, "Path", true);
     let path_buf = item(path_mod, "PathBuf", true);
-    let maybe_uninit = module(0, "core")
-        .and_then(|core| module(core, "mem"))
-        .map(|mem_mod| item(Some(mem_mod), "MaybeUninit", true))
-        .unwrap_or(0);
+    // `core::mem` is spliced only when the crate reaches it (see
+    // [`SmallModules`]), so its node can exist and hold nothing: a name looked up
+    // in it then answers like a module the splice never stood up.
+    let mem_mod = module(0, "core").and_then(|core| module(core, "mem")).filter(|found| !res.is_unspliced(*found));
+    let maybe_uninit = item(mem_mod, "MaybeUninit", true);
     // `core::mem::ManuallyDrop` is a declared type the backend gives one rule to —
     // no release through it, whatever the payload owns — and the one method it does
     // not build is named in the table below.
-    let manually_drop = module(0, "core")
-        .and_then(|core| module(core, "mem"))
-        .map(|mem_mod| item(Some(mem_mod), "ManuallyDrop", true))
-        .unwrap_or(0);
+    let manually_drop = item(mem_mod, "ManuallyDrop", true);
     // `core::num::FpCategory`: declared under `core::num` and re-exported at
     // `std::num`, so the two spellings are one enum. `classify` answers it, which
     // is why the checker needs the def and not just the name.
@@ -5186,6 +7591,27 @@ pub fn classify(
         .and_then(|core| module(core, "num"))
         .map(|num_mod| item(Some(num_mod), "FpCategory", true))
         .unwrap_or(0);
+    // `core::num`'s twelve radix parsers, in `IntTy::radix_slot`'s order. The
+    // checker rewrites `<int>::from_str_radix(digits, radix)` into a call of the
+    // one the receiver's width names, so each is looked up by name once here
+    // rather than by path at every call site.
+    let from_str_radix = {
+        let names = [
+            "radix_u8", "radix_u16", "radix_u32", "radix_u64", "radix_u128", "radix_usize",
+            "radix_i8", "radix_i16", "radix_i32", "radix_i64", "radix_i128", "radix_isize",
+        ];
+        let mut slots = [0u32; 12];
+        // The bodies live in the `core_num_ops` fragment, so they are looked up
+        // where that fragment declares its module — a crate that never names
+        // `Wrapping`, `Saturating` or `from_str_radix` has no such module and every
+        // slot stays zero, which the checker refuses by name.
+        if let Some(ops_mod) = module(0, "std").and_then(|std| module(std, "core_num_ops")) {
+            for (slot, name) in names.iter().enumerate() {
+                slots[slot] = item(Some(ops_mod), name, false);
+            }
+        }
+        slots
+    };
     // `core::cell`'s two operations are the backend's: a load and a store through a
     // shared reference. The other two names in that module are declared and left
     // unbound on purpose, so calling one refuses by name.
@@ -5374,6 +7800,11 @@ pub fn classify(
         (core_from_utf8_unchecked.unwrap_or(0), Intrinsic::StrFromUtf8Unchecked.code()),
         (env_var_os, Intrinsic::EnvVarOs.code()),
         (env_args_os, Intrinsic::ArgsOs.code()),
+        (env_current_dir, Intrinsic::CurrentDir.code()),
+        (thread_join, Intrinsic::ThreadJoin.code()),
+        (thread_start, Intrinsic::ThreadStart.code()),
+        (thread_sleep, Intrinsic::ThreadSleep.code()),
+        (parallelism, Intrinsic::AvailableParallelism.code()),
         (str_eq, Intrinsic::StrEq.code()),
         (process_exit, Intrinsic::ProcessExit.code()),
         (termination_exit, Intrinsic::ProcessExit.code()),
@@ -5423,10 +7854,12 @@ pub fn classify(
         split_by,
         iter_once,
         parse_error,
+        from_str,
         command,
         output,
         exit_status,
         stdio,
+        thread_spawn,
         os_string,
         os_str,
         path,
@@ -5437,6 +7870,7 @@ pub fn classify(
         err: err_variant as u32,
         some: some_variant as u32,
         fp_category,
+        from_str_radix,
     });
     store.intrinsics = intrinsics;
     store.not_built = not_built;
@@ -5472,7 +7906,7 @@ mod tests {
     fn the_splice_reserves_exactly_the_text_it_writes() {
         for demanded in [&DEMANDED[..], &DEMANDED[..0], &DEMANDED[..3]] {
             let mut text = String::new();
-            splice_text(&mut text, demanded, false);
+            splice_text(&mut text, demanded, false, false);
             assert_eq!(text.capacity(), text.len(), "the splice reserved {} bytes for {} of text", text.capacity(), text.len());
         }
     }
@@ -5491,11 +7925,67 @@ mod tests {
         assert!(with.len() > without.len());
     }
 
+    /// A fragment of `impl` blocks has no `pub struct` to declare, so the demand
+    /// rule learns what it serves from its `pub use` line: `core_num_ops` carries
+    /// `Wrapping` and `Saturating` and nothing else, and a crate that names neither
+    /// must not pay its 84 rows.
+    #[test]
+    fn a_fragment_of_impls_is_demanded_by_the_names_its_pub_use_serves() {
+        let mut words = std::collections::HashSet::new();
+        collect_words("fn main() { println!(\"hi\"); }", &mut words);
+        let quiet = demanded_by(&words, "");
+        assert!(!quiet.contains(&"core_num_ops"), "the impl fragment was kept for a crate that names nothing");
+
+        let mut words = std::collections::HashSet::new();
+        collect_words("use std::num::Wrapping;\nfn main() { let _ = Wrapping(1u8); }", &mut words);
+        assert!(demanded_by(&words, "").contains(&"core_num_ops"), "`Wrapping` did not demand its impls");
+
+        // The other half of the pair, through the path a crate writes it by.
+        let mut words = std::collections::HashSet::new();
+        collect_words("use core::num::Saturating;\n", &mut words);
+        assert!(demanded_by(&words, "").contains(&"core_num_ops"), "`Saturating` did not demand its impls");
+
+        // And the fragment really is the one that carries them.
+        let with = source(&["core_num_ops"]);
+        assert!(with.contains("impl core::ops::Add for Wrapping<$int>"), "the operators are not in the fragment");
+        assert!(with.contains("wrapping_unsigned!(u8);"), "the unsigned widths are not instantiated");
+        assert!(with.contains("saturating_signed!(isize);"), "the signed widths are not instantiated");
+        assert!(with.contains("pub use crate::core::num::{Saturating, Wrapping};"), "the fragment does not declare what it serves");
+        let without = source(&[]);
+        assert!(!without.contains("impl core::ops::Add for Wrapping<$int>"), "the operators spliced for a crate that names nothing");
+    }
+
     /// The two halves of the `std::rc` decision — the `"rc"` fragment and the
     /// floor's `alloc::rc` re-export — are answered by one scan of what the crate
     /// wrote. Asked by text and not by file name: the stdin root is `<stdin>`, so a
     /// scan that filtered names read nothing at all for a crate piped in, and `Rc`
     /// was invisible to it.
+    #[test]
+    fn names_scalar_rows_reads_the_names_its_rows_answer() {
+        // The keys come out of the text, so a row added to the block is a key the
+        // same day: `Clone`, `Default` and `Hash` are the three trait positions.
+        let keys = declared_row_names(crate::pipeline::CORE_SCALAR_ROWS);
+        for key in ["Clone", "Default", "Hash", "clone", "default", "hash"] {
+            assert!(keys.contains(&key), "the scalar rows define `{key}` and it is not a key");
+        }
+        // A crate that writes one of them keeps the rows; one that writes none is
+        // `hello`, which is why the block is spliced conditionally at all.
+        assert!(names_scalar_rows(std::iter::once("#[derive(Clone)]\nstruct S;\n")));
+        assert!(names_scalar_rows(std::iter::once("fn f() -> u8 { u8::default() }\n")));
+        assert!(names_scalar_rows(std::iter::once("use std::hash::Hasher;\nfn g(s: &mut u8) {}\n")));
+        assert!(!names_scalar_rows(std::iter::once("fn main() { println!(\"hello\"); }\n")));
+        // Eager the safe way: a local that happens to be called `hash` keeps them.
+        assert!(names_scalar_rows(std::iter::once("fn main() { let hash = 1; println!(\"{}\", hash); }\n")));
+        // A crate that reaches `core::cell` does *not* keep them by this scan: the
+        // name the rows answer is in the fragment's own `Cell::take` body, which the
+        // crate never writes. That demand is the closure's — see
+        // `fragment_bodies_reach_scalar_rows` and its test — so naming `Cell` here
+        // would be the special case the closure replaced.
+        assert!(!names_scalar_rows(std::iter::once("use std::cell::Cell;\nfn main() { let c = Cell::new(1u8); }\n")));
+        assert!(!names_scalar_rows(std::iter::once("fn f(c: &core::cell::Cell<u8>) { c.take(); }\n")));
+        assert!(!names_scalar_rows(Vec::new().into_iter()));
+    }
+
     #[test]
     fn names_rc_reads_the_crate_text_whatever_the_file_is_called() {
         assert!(names_rc(std::iter::once("use std::rc::Rc;\nfn main() {}\n")));
@@ -5545,12 +8035,78 @@ mod tests {
         assert!(names_debug(std::iter::once("fn f<'a>(x: &'a str) -> core::fmt::Debug { }\n")));
     }
 
+    /// A fragment offers what a `pub use` binds, not the path it names. Read only
+    /// through `pub struct`-shaped lines, a fragment whose public face is
+    /// re-exports declared nothing, so the demand scan that keeps or drops it could
+    /// not see the one name a crate writes.
+    #[test]
+    fn a_re_export_declares_the_name_it_binds() {
+        // The shapes the floor writes: a bare path, a brace list (with `self`), an
+        // alias, and a path with no braces at all.
+        let text: &'static str = "pub use crate::core::marker::PhantomData;\n\
+             pub use crate::core::mem::{align_of, ManuallyDrop, MaybeUninit};\n\
+             pub use crate::std::option::Option as UpgradeResult;\n\
+             pub use crate::core::marker::{self, Copy};\n";
+        let names = declared_names(text);
+        for expected in ["PhantomData", "align_of", "ManuallyDrop", "MaybeUninit", "UpgradeResult", "marker", "Copy"] {
+            assert!(names.contains(&expected), "`{expected}` is bound by the text but not declared: {names:?}");
+        }
+        // A comment is not a declaration, and a `//@optional` marker beside a
+        // statement changes nothing about what that statement binds.
+        let commented: &'static str = "// pub use crate::core::path::Path;\n\
+             pub use crate::core::fmt::Debug; //@optional\n";
+        let names = declared_names(commented);
+        assert!(names.contains(&"Debug"), "a `//@optional` marker hid the statement beside it: {names:?}");
+        assert!(!names.contains(&"Path"), "a commented-out re-export was read as a declaration");
+    }
+
+    /// The demand scan is what the test above protects, in the direction that
+    /// matters: a crate that writes a re-exported name keeps the fragment, and a
+    /// crate that writes something else does not.
+    #[test]
+    fn a_crate_naming_a_re_export_keeps_its_fragment() {
+        let fragment: &'static str = "pub use crate::core::marker::PhantomData;\n";
+        let mut words: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        words.insert("PhantomData");
+        assert!(declared_names(fragment).iter().any(|declared| words.contains(declared)));
+        let mut other: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        other.insert("println");
+        assert!(!declared_names(fragment).iter().any(|declared| other.contains(declared)));
+    }
+
     /// A path written in prose is not a reference. The floor explains its
     /// divergences by naming the path they are about — ``// `std::process::exit` is
     /// this build's `__busty_exit` `` — and a scan that read those sentences as
     /// references kept `process` (and the `ffi` import `process` itself writes)
     /// spliced into every crate: 551 lines of surface that a three-line `fn main()`
     /// parsed and laid out on every compile because a comment talked about them.
+    #[test]
+    fn a_comment_or_a_literal_names_no_module_and_keeps_no_fragment() {
+        // The two-line repro (BUST-352): one program, and the same program with a
+        // comment that names five modules. The comment is prose about the code, and a
+        // case's `//` header is the same prose — which is how a header kept the
+        // fragment its program needed and a corpus case read green by hand and red
+        // through the rig. A literal is prose for the same reason: nothing in either
+        // is something a compile resolves.
+        let mut words = std::collections::HashSet::new();
+        collect_words(
+            "// process io fs, and `std::path::Path` in a sentence\nfn main() { println!(\"x\"); }\n",
+            &mut words,
+        );
+        assert!(demanded_by(&words, "").is_empty(), "{words:?}");
+
+        let mut words = std::collections::HashSet::new();
+        collect_words("fn main() { let s = \"process io fs\"; println!(\"{}\", s); }\n", &mut words);
+        assert!(!words.contains("process"), "{words:?}");
+        assert!(demanded_by(&words, "").is_empty(), "{words:?}");
+
+        // The same word written as code is the reference the rule is about, and the
+        // scan stays eager about it: a local named `process` keeps `process`.
+        let mut words = std::collections::HashSet::new();
+        collect_words("fn main() { let process = 1; println!(\"{}\", process); }\n", &mut words);
+        assert!(demanded_by(&words, "").contains(&"process"), "{words:?}");
+    }
+
     #[test]
     fn a_path_in_a_comment_keeps_no_module() {
         assert!(!names_module("// `std::process::exit` is a sentence\n", "process"));
@@ -5589,6 +8145,31 @@ mod tests {
     /// A name in the demand list that no fragment answers would silently splice
     /// nothing; a fragment that is neither always-on nor demandable would splice
     /// always while looking optional.
+    /// The floor's comment strip keeps every line that is code, including a line
+    /// that *looks* like a comment because it sits inside a string.
+    #[test]
+    fn a_comment_strip_keeps_strings_and_drops_prose() {
+        let text = concat!(
+            "// a comment\n",
+            "    /// doc prose\n",
+            "let url = \"http://example.invalid/a//b\"; // trailing\n",
+            "let raw = r#\"line one\n",
+            "// not a comment: it is inside the raw string\n",
+            "line three\"#;\n",
+            "let escaped = \"a quote: \\\" then // still text\";\n",
+            "// last comment\n",
+        );
+        let mut out = String::new();
+        push_without_comment_lines(&mut out, text);
+        assert!(!out.contains("doc prose"), "a doc-comment line survived: {out:?}");
+        assert!(!out.contains("a comment\n"), "a comment line survived: {out:?}");
+        assert!(out.contains("\"http://example.invalid/a//b\""), "a string was cut: {out:?}");
+        assert!(out.contains("// not a comment: it is inside the raw string"), "a raw string line was cut: {out:?}");
+        assert!(out.contains("then // still text"), "an escaped quote broke the scan: {out:?}");
+        assert!(!out.contains("last comment"), "a trailing comment survived: {out:?}");
+        assert_eq!(without_comment_lines_len(text), out.len(), "the length and the append disagree");
+    }
+
     #[test]
     fn every_demand_name_is_a_fragment_and_every_fragment_says_whether_it_is_demanded() {
         for name in DEMANDED {
@@ -5606,14 +8187,13 @@ mod tests {
         // the module it left out.
         for name in DEMANDED {
             let body = FRAGMENTS.iter().find(|(fragment, _)| *fragment == name).expect("checked above").1;
-            if name == "text" {
-                // The one fragment whose demand name is not its module's: `str` is a word every
-                // crate writes, so the flag is `text` and [`names_text`] decides it. `omitted`
-                // still records the module the text declares, which is the resolver's question.
-                assert_eq!(declared_module(body), Some("str"), "the `text` fragment's module");
-                continue;
-            }
-            assert_eq!(declared_module(body), Some(name), "the `{name}` fragment's module");
+            // `text` is the one fragment whose demand name is not its module's: `str` is
+            // a word every crate writes, so the flag is `text` while `omitted` records the
+            // module the text declares, which is the resolver's question.
+            let want = if name == "text" { "str" } else { name };
+            assert_eq!(declared_modules(body).first().copied(), Some(want), "the `{name}` fragment's first module");
         }
     }
 }
+
+

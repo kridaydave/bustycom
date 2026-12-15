@@ -180,8 +180,16 @@ impl Code {
     /// An assignment to a binding that was not declared `mut`.
     pub const ASSIGN_TO_IMMUTABLE: Code = Code("E0384");
     /// An operation rustc requires an `unsafe` block for: a raw-pointer read or
-    /// write, or a call to one of the `unsafe` methods this build has.
+    /// write, an access to a union field, or a call to one of the `unsafe`
+    /// methods this build has.
     pub const UNSAFE_OP: Code = Code("E0133");
+    /// A union field whose type is not `Copy` and is not wrapped in
+    /// `ManuallyDrop`: rustc's "field must implement `Copy` or be wrapped in
+    /// `ManuallyDrop<...>` to be used in a union".
+    pub const UNION_FIELD_NOT_COPY: Code = Code("E0740");
+    /// A union expression that initialises no field or more than one: rustc's
+    /// "union expressions should have exactly one field".
+    pub const UNION_FIELD_COUNT: Code = Code("E0784");
     /// A `*x` on a type that is not an address, and an `as` between types that
     /// have no conversion.
     pub const INVALID_DEREF: Code = Code("E0614");
@@ -371,6 +379,9 @@ impl Code {
     /// `X` cannot be made into an object". This build's table holds methods and
     /// nothing else, so every rule it enforces is rustc's own or narrower.
     pub const OBJECT_UNSAFE: Code = Code("E0038");
+    /// `dyn A + B` with a trait beside the object's own: rustc's E0225, "only
+    /// auto traits can be used as additional traits in a trait object".
+    pub const NON_AUTO_TRAIT_BOUND: Code = Code("E0225");
     /// A move of a value whose size is not known: calling a by-value method
     /// through a trait object, where rustc's E0161 is "cannot move a value of
     /// type `dyn X`: the size ... cannot be statically determined".
@@ -501,6 +512,10 @@ impl Code {
     /// the type it landed in. It carries one here so a build system can classify
     /// it like every other refusal.
     pub const LITERAL_OUT_OF_RANGE: Code = Code("BUSTY003");
+    /// A range pattern whose lower bound is above its upper bound: rustc's
+    /// `E0030`, which is its own code because the error is about the pair of
+    /// bounds rather than about either one.
+    pub const RANGE_BOUND_ORDER: Code = Code("E0030");
     /// A proc macro failed: it panicked, emitted an error diagnostic, produced
     /// tokens that are not items, or the host that was running it died. Distinct
     /// from `BUSTY002`, which is this compiler not implementing what was asked.

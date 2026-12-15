@@ -13,11 +13,7 @@ use elf64::*;
 use lower::*;
 
 pub struct NativeBackend {
-    triple: String,
-    #[allow(dead_code)]
-    opt_level: u8,
-    prefix: String,
-    // The LLVM-text shell `module_text_for_native` reads through, built
+    // The LLVM-text shell this backend reads its module text through, built
     // once: rebuilding it (and cloning the triple/prefix strings) on every
     // item was pure per-item overhead.
     shell: super::LlvmBackend,
@@ -25,20 +21,11 @@ pub struct NativeBackend {
     // `build_object` before the next item overwrites it, so the capacity
     // is allocated once for the whole crate instead of per item.
     buf: String,
-    text: Vec<u8>,
-    rodata: Vec<u8>,
-    data: Vec<u8>,
-    relas_text: Vec<Reloc>,
-    relas_rodata: Vec<Reloc>,
-    relas_data: Vec<Reloc>,
-    syms: Vec<Symbol>,
 }
 impl NativeBackend {
     pub fn new(triple: impl Into<String>, opt_level: u8, prefix: impl Into<String>) -> NativeBackend {
-        let triple: String = triple.into();
-        let prefix: String = prefix.into();
-        let shell = super::LlvmBackend::new(triple.clone(), opt_level, prefix.clone());
-        NativeBackend { triple, opt_level, prefix, shell, buf: String::new(), text: Vec::new(), rodata: Vec::new(), data: Vec::new(), relas_text: Vec::new(), relas_rodata: Vec::new(), relas_data: Vec::new(), syms: Vec::new() }
+        let shell = super::LlvmBackend::new(triple.into(), opt_level, prefix.into());
+        NativeBackend { shell, buf: String::new() }
     }
     pub fn with_llvm(triple: impl Into<String>, opt_level: u8, prefix: impl Into<String>) -> NativeBackend { Self::new(triple, opt_level, prefix) }
 }
@@ -74,23 +61,32 @@ pub fn build_object_from_module(mut module: Module) -> Result<Vec<u8>, String> {
     let layouts = Layouts { named: std::mem::take(&mut module.named) };
     // Borrowed views over the parsed module: lowering only reads
     // signatures, so no per-item deep clone of every declare/define.
-    let mut declares: FxHashMap<&str, &Declare> = FxHashMap::default();
+    let mut declares: FxHashMap<&str, &Declare> = FxHashMap::with_capacity_and_hasher(module.declares.len(), Default::default());
     for d in &module.declares { declares.insert(d.name.as_str(), d); }
-    let mut defines_sig: FxHashMap<&str, (&Ty, Vec<&Ty>, bool)> = FxHashMap::default();
+    let mut defines_sig: FxHashMap<&str, (&Ty, Vec<&Ty>, bool)> = FxHashMap::with_capacity_and_hasher(module.defines.len(), Default::default());
     for d in &module.defines {
         let ps: Vec<&Ty> = d.params.iter().map(|(t, _)| t).collect();
         defines_sig.insert(d.name.as_str(), (&d.ret, ps, false));
     }
-    let globals_set: FxHashSet<String> = module.globals.iter().map(|g| g.name.clone()).collect();
+    // The object's own names, borrowed from the module and indexed once: which of
+    // them are globals (the lowerer's question about a call target) and which the
+    // object carries at all (the symbol pass's question about a reference). The
+    // symbol table used to answer the second with a `(section, offset)` map whose
+    // values nobody read, plus a linear scan of every symbol already emitted for
+    // each referenced name; both are one hash lookup into this set.
+    let mut globals_set: FxHashSet<&str> = FxHashSet::with_capacity_and_hasher(module.globals.len(), Default::default());
+    let mut carries: FxHashSet<&str> = FxHashSet::with_capacity_and_hasher(module.globals.len() + module.defines.len(), Default::default());
+    for g in &module.globals {
+        globals_set.insert(g.name.as_str());
+        carries.insert(g.name.as_str());
+    }
 
     let mut text: Vec<u8> = Vec::new();
     let mut rodata: Vec<u8> = Vec::new();
-    let mut data: Vec<u8> = Vec::new();
     let mut relas_text: Vec<Reloc> = Vec::new();
     let mut relas_rodata: Vec<Reloc> = Vec::new();
     let mut relas_data: Vec<Reloc> = Vec::new();
-    let mut syms: Vec<Symbol> = Vec::new();
-    let mut sym_off: FxHashMap<&str, (usize, u64)> = FxHashMap::default(); // name -> (section idx-user, offset); keys borrow `module`
+    let mut syms: Vec<Symbol> = Vec::with_capacity(module.globals.len() + module.defines.len() + module.declares.len());
 
     // sections (user order): 0=.text 1=.rodata 2=.data 3=.bss 4=.note.GNU-stack
     // globals first: classify
@@ -107,7 +103,7 @@ pub fn build_object_from_module(mut module: Module) -> Result<Vec<u8>, String> {
         sec_buf.extend(emit_global_init(g, &layouts, &mut relas_rodata, &mut relas_data, sec_idx)?);
         for r in relas_rodata.iter_mut().skip(before_ro) { r.offset += off as u32; }
         for r in relas_data.iter_mut().skip(before_data) { r.offset += off as u32; }
-        sym_off.insert(g.name.as_str(), (sec_idx, off));
+        carries.insert(g.name.as_str());
         let bind = if is_weak { STB_WEAK } else if g.linkage == "private" || g.linkage == "internal" { STB_LOCAL } else { STB_GLOBAL };
         syms.push(Symbol { name: g.name.clone(), bind, ty: STT_OBJECT, section: Some(sec_idx), value: off, size: global_size(g, &layouts), weak: is_weak });
     }
@@ -124,7 +120,7 @@ pub fn build_object_from_module(mut module: Module) -> Result<Vec<u8>, String> {
         let base = text.len() as u32;
         text.extend_from_slice(&lowered.code);
         for mut r in lowered.relocs { r.offset += base; relas_text.push(r); }
-        sym_off.insert(def.name.as_str(), (0, off));
+        carries.insert(def.name.as_str());
         let bind = if def.linkage == "linkonce_odr" { STB_WEAK } else if def.linkage == "internal" || def.linkage == "private" { STB_LOCAL } else { STB_GLOBAL };
         syms.push(Symbol { name: def.name.clone(), bind, ty: STT_FUNC, section: Some(0), value: off, size: lowered.func_size, weak: def.linkage == "linkonce_odr" });
     }
@@ -132,10 +128,9 @@ pub fn build_object_from_module(mut module: Module) -> Result<Vec<u8>, String> {
     let mut referenced: FxHashSet<&str> = FxHashSet::default();
     for r in relas_text.iter().chain(relas_rodata.iter()).chain(relas_data.iter()) { referenced.insert(r.sym.as_str()); }
     for name in referenced {
-        if sym_off.contains_key(name) { continue; }
-        if syms.iter().any(|s| s.name == name) { continue; }
+        if carries.contains(name) { continue; }
         // function or object? decides STT; use declare lookup
-        let ty = if declares.contains_key(name) { STT_FUNC } else if module.globals.iter().any(|g| g.name == name) { STT_OBJECT } else { STT_FUNC };
+        let ty = if declares.contains_key(name) { STT_FUNC } else if globals_set.contains(name) { STT_OBJECT } else { STT_FUNC };
         syms.push(Symbol { name: name.to_string(), bind: STB_GLOBAL, ty, section: None, value: 0, size: 0, weak: false });
     }
     // Also ensure every declare that is called gets a symbol even if reloc recorded under canonical name (calls already reloc). Done via relas.

@@ -74,154 +74,6 @@ pub mod core {
     /// names the backend matches, like every other intrinsic in the prelude.
     /// `forget` is a marker too, and the marker is an empty emission on purpose:
     /// the value left its scope by being passed here.
-    pub mod mem {
-        pub fn size_of<T>() -> usize {
-            __busty_size_of::<T>()
-        }
-
-        pub fn size_of_val<T>(value: &T) -> usize {
-            __busty_size_of_val(value)
-        }
-
-        pub fn align_of<T>() -> usize {
-            __busty_align_of::<T>()
-        }
-
-        pub fn swap<T>(a: &mut T, b: &mut T) {
-            __busty_swap(a, b)
-        }
-
-        pub fn replace<T>(dest: &mut T, src: T) -> T {
-            __busty_replace(dest, src)
-        }
-
-        pub fn take<T>(dest: &mut T) -> T {
-            __busty_take(dest)
-        }
-
-        pub fn forget<T>(value: T) {
-            __busty_forget(value)
-        }
-
-        /// `mem::drop` runs the destructor a scope's end would have run. The value
-        /// moves into `__busty_release`, which is where this build emits it: an
-        /// empty body would drop it as a live local of *this* frame, one call too
-        /// late for the caller to have given it up.
-        pub fn drop<T>(value: T) {
-            __busty_release(value)
-        }
-
-        /// A slot a value is written into after the slot itself exists, which is
-        /// what a buffer is: `MaybeUninit<[u8; 24]>::uninit()` is 24 bytes the
-        /// program owns and has not written yet.
-        ///
-        /// The field is a plain `T` because this build has no union and no
-        /// `ManuallyDrop`: `uninit()` writes zeros and `assume_init` moves the
-        /// field out. Nothing here suppresses a drop that rustc would too — this
-        /// build's drop glue runs for a `Box`, a `Vec` and a `String`, and a
-        /// `MaybeUninit<Box<T>>` that is dropped drops its payload where rustc's
-        /// does not. `compiler/corpus/README.md` names that divergence; no case
-        /// depends on it.
-        pub struct MaybeUninit<T> {
-            value: T,
-        }
-
-        // `core::mem::MaybeUninit` is `Copy` exactly when its payload is, which is
-        // the bound rustc's own impl carries: itoa's `Buffer` holds
-        // `[MaybeUninit<u8>; 40]` as a field and implements `Copy`, and without this
-        // the field is not copyable and the impl is `E0204`.
-        impl<T: Copy> Copy for MaybeUninit<T> {}
-
-        impl<T: Copy> Clone for MaybeUninit<T> {
-            fn clone(&self) -> MaybeUninit<T> {
-                MaybeUninit { value: self.value }
-            }
-        }
-
-        impl<T> MaybeUninit<T> {
-            pub fn uninit() -> Self {
-                __busty_uninit()
-            }
-
-            pub fn write(&mut self, value: T) {
-                self.value = value;
-            }
-
-            pub fn assume_init(self) -> T {
-                self.value
-            }
-        }
-
-        /// `core::mem::ManuallyDrop`: a `T` that is never dropped.
-        ///
-        /// The type is one field and its size and alignment are the payload's, which
-        /// is what makes it a cast's shape: `ErrorImpl<ManuallyDrop<E>>` is
-        /// `ErrorImpl<E>` laid out. What it is *for* is the release it declines —
-        /// the payload leaves by a move out of `into_inner` or by being read through
-        /// a pointer, and the owner releases it itself, so the end of a scope must
-        /// free nothing. `codegen`'s `needs_glue` answers no for this def whatever
-        /// the payload owns, which is the one rule the field's own type cannot state.
-        pub struct ManuallyDrop<T> {
-            value: T,
-        }
-
-        impl<T> ManuallyDrop<T> {
-            pub fn new(value: T) -> Self {
-                ManuallyDrop { value }
-            }
-
-            /// Declared with rustc's own signature — the payload by value and not
-            /// `self`, which is why `m.into_inner()` is a miss in rustc too — and
-            /// not built: handing the field out by value is the one move this build
-            /// does not lower (`MaybeUninit::assume_init` of a `Copy` payload is a
-            /// read and is here; a non-`Copy` one is refused the same way). The
-            /// registrar names the call in its table, so a program that makes it
-            /// hears `ManuallyDrop::into_inner` and not a move it cannot make.
-            pub fn into_inner(slot: ManuallyDrop<T>) -> T {
-                __busty_manually_drop_into_inner_not_built()
-            }
-        }
-
-        fn __busty_manually_drop_into_inner_not_built<T>() -> T {
-            loop {}
-        }
-
-        fn __busty_size_of<T>() -> usize {
-            loop {}
-        }
-
-        fn __busty_size_of_val<T>(value: &T) -> usize {
-            loop {}
-        }
-
-        fn __busty_align_of<T>() -> usize {
-            loop {}
-        }
-
-        fn __busty_swap<T>(a: &mut T, b: &mut T) {
-            loop {}
-        }
-
-        fn __busty_replace<T>(dest: &mut T, src: T) -> T {
-            loop {}
-        }
-
-        fn __busty_take<T>(dest: &mut T) -> T {
-            loop {}
-        }
-
-        fn __busty_forget<T>(value: T) {
-            loop {}
-        }
-
-        fn __busty_release<T>(value: T) {
-            loop {}
-        }
-
-        fn __busty_uninit<T>() -> T {
-            loop {}
-        }
-    }
 
     /// `core::any`: the one name in this module a crate reaches for, which is
     /// `TypeId`.
@@ -815,12 +667,13 @@ const CORE_PRELUDE_AFTER_ARCH: &str = r#"
 
 "#;
 
-/// Every scalar's full case mapping (`CaseMap`, the two tables, and the
-/// single-offset helpers they answer from): 102 uppercase and one lowercase scalar
-/// expand to a sequence, and nothing else in `core::char` reads it. Spliced only for
-/// a crate that names `to_uppercase`, `to_lowercase` or `CaseMap` — #669 put it in
-/// every crate's parse, where `hello` paid ~350 kB of page peak for a table it never
-/// touches.
+/// Every scalar's full case mapping (`CaseMap` and the four tables it searches —
+/// a pair table and a sequence table per direction, 3,037 scalars in 25.5 kB of
+/// text): nothing else in `core::char` reads it. Spliced only for a crate that
+/// names `to_uppercase`, `to_lowercase` or `CaseMap` — #669 put it in every
+/// crate's parse, where `hello` paid ~350 kB of page peak for a table it never
+/// touches, and #722 took it out; the size of the table is then a cost only the
+/// crates that map text pay.
 const CORE_CASEMAP: &str = r#"        /// One scalar's full case mapping, as rustc's `ToUppercase` and
         /// `ToLowercase` iterators carry it: one, two or three scalars, in
         /// order. `char::to_uppercase` and `char::to_lowercase` answer this
@@ -836,6 +689,14 @@ const CORE_CASEMAP: &str = r#"        /// One scalar's full case mapping, as rus
         /// writes every scalar of the expansion, `next` walks them and `count`
         /// says how many are left, so `println!("{}", 'ß'.to_uppercase())`
         /// prints `SS` and `'ß'.to_uppercase().count()` is 2.
+        ///
+        /// Both directions answer out of a pair table and a row table of their
+        /// own — every scalar rustc maps to something other than itself, one
+        /// scalar in a pair and a sequence in a row — so a scalar in no table
+        /// is one rustc maps to itself. The single-scalar part used to be four
+        /// hand-written offset blocks, and every other scripts' letters (Latin
+        /// Extended-A and -B, Armenian, Georgian, Cherokee, the fullwidth forms
+        /// and 2,600 more) came back unchanged where rustc maps them.
         pub struct CaseMap {
             c0: char,
             c1: char,
@@ -862,57 +723,15 @@ const CORE_CASEMAP: &str = r#"        /// One scalar's full case mapping, as rus
                 (self.n - self.pos) as usize
             }
 
-            /// `char::to_uppercase`: a scalar the table below records maps to
-            /// the expansion it records (the whole of rustc's `SpecialCasing`
-            /// entries with more than one scalar — ß, the ligatures, the Greek
-            /// iota-subscript and dialytika shapes, `İ`'s companion rules);
-            /// every other scalar takes `upper_scalar`, the single-offset
-            /// blocks, and comes back unchanged outside them.
+            /// `char::to_uppercase`: the expansion the upper tables record for
+            /// this scalar, or the scalar itself.
             pub fn upper(c: char) -> CaseMap {
-                let n = c as u32;
-                let mut i = 0usize;
-                while i < UPPER_KEY.len() {
-                    let key = UPPER_KEY[i];
-                    if key == n {
-                        return CaseMap {
-                            c0: scalar(UPPER_0[i]),
-                            c1: scalar(UPPER_1[i]),
-                            c2: scalar(UPPER_2[i]),
-                            n: UPPER_N[i],
-                            pos: 0,
-                        };
-                    }
-                    if key > n {
-                        break;
-                    }
-                    i += 1;
-                }
-                CaseMap { c0: upper_scalar(c), c1: c, c2: c, n: 1, pos: 0 }
+                case_map(UPPER_PAIRS, UPPER_ROWS, c)
             }
 
-            /// `char::to_lowercase`, the same shape: one scalar in rustc's
-            /// table maps to more than one (`İ` to `i` and U+0307), and the
-            /// rest take `lower_scalar`.
+            /// `char::to_lowercase`, the same table rule.
             pub fn lower(c: char) -> CaseMap {
-                let n = c as u32;
-                let mut i = 0usize;
-                while i < LOWER_KEY.len() {
-                    let key = LOWER_KEY[i];
-                    if key == n {
-                        return CaseMap {
-                            c0: scalar(LOWER_0[i]),
-                            c1: scalar(LOWER_1[i]),
-                            c2: scalar(LOWER_2[i]),
-                            n: LOWER_N[i],
-                            pos: 0,
-                        };
-                    }
-                    if key > n {
-                        break;
-                    }
-                    i += 1;
-                }
-                CaseMap { c0: lower_scalar(c), c1: c, c2: c, n: 1, pos: 0 }
+                case_map(LOWER_PAIRS, LOWER_ROWS, c)
             }
         }
 
@@ -939,171 +758,432 @@ const CORE_CASEMAP: &str = r#"        /// One scalar's full case mapping, as rus
             }
         }
 
-        /// The one-scalar part of the case mappings below: the contiguous
-        /// blocks where a scalar's mapping is one offset — ASCII, Latin-1
-        /// supplement, Greek and Cyrillic — plus the few singled-out scalars
-        /// whose pair is one scalar (`ı` to `I`, `ſ` to `S`). A letter outside
-        /// those blocks that has a case (Armenian, Georgian, Cherokee,
-        /// fullwidth Latin) comes back unchanged here where rustc maps it:
-        /// that is a named divergence, and it is why `is_lowercase_char`
-        /// answers over the same blocks.
-        fn lower_scalar(c: char) -> char {
+        /// The mapping a direction's two tables record for `c`: the pair table
+        /// when the expansion is one scalar, the row table when it is a sequence,
+        /// and `c` alone when neither has it — which is rustc's answer for the
+        /// same scan.
+        ///
+        /// The pair table is searched first because it holds the 2,934 scalars a
+        /// program meets in ordinary text; a row is one of the 103 whose expansion
+        /// is a sequence, and a scalar in neither is unmapped.
+        fn case_map(pairs: &str, rows: &str, c: char) -> CaseMap {
             let n = c as u32;
-            if n >= 65 && n <= 90 {
-                return char::from_u32(n + 32).unwrap();
+            if let Some(i) = case_index(pairs, 8, n) {
+                return CaseMap {
+                    c0: scalar(case_slot(pairs.as_bytes(), i * 8 + 4)),
+                    c1: c,
+                    c2: c,
+                    n: 1,
+                    pos: 0,
+                };
             }
-            if n >= 0xC0 && n <= 0xDE && n != 0xD7 {
-                return char::from_u32(n + 32).unwrap();
+            if let Some(i) = case_index(rows, 17, n) {
+                let at = i * 17;
+                let bytes = rows.as_bytes();
+                return CaseMap {
+                    c0: scalar(case_slot(bytes, at + 4)),
+                    c1: scalar(case_slot(bytes, at + 8)),
+                    c2: scalar(case_slot(bytes, at + 12)),
+                    n: case_digit(bytes[at + 16]) as u8,
+                    pos: 0,
+                };
             }
-            if n >= 0x391 && n <= 0x3A1 {
-                return char::from_u32(n + 32).unwrap();
-            }
-            if n >= 0x3A3 && n <= 0x3A9 {
-                return char::from_u32(n + 32).unwrap();
-            }
-            if n >= 0x410 && n <= 0x42F {
-                return char::from_u32(n + 32).unwrap();
-            }
-            if n >= 0x400 && n <= 0x40F {
-                return char::from_u32(n + 80).unwrap();
-            }
-            c
+            CaseMap { c0: c, c1: c, c2: c, n: 1, pos: 0 }
         }
 
-        fn upper_scalar(c: char) -> char {
-            let n = c as u32;
-            if n >= 97 && n <= 122 {
-                return char::from_u32(n - 32).unwrap();
+        /// Where `n`'s key sits in one sorted table of `width`-character rows, or
+        /// `None`. Binary search: a program that case maps a string searches once
+        /// per scalar, and the wider table is 1,478 rows.
+        fn case_index(table: &str, width: usize, n: u32) -> Option<usize> {
+            let bytes = table.as_bytes();
+            let mut lo = 0usize;
+            let mut hi = bytes.len() / width;
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2;
+                let key = case_slot(bytes, mid * width);
+                if key == n {
+                    return Some(mid);
+                }
+                if key < n {
+                    lo = mid + 1;
+                } else {
+                    hi = mid;
+                }
             }
-            if n >= 0xE0 && n <= 0xFE && n != 0xF7 {
-                return char::from_u32(n - 32).unwrap();
-            }
-            if n >= 0x3B1 && n <= 0x3C1 {
-                return char::from_u32(n - 32).unwrap();
-            }
-            if n >= 0x3C3 && n <= 0x3CB {
-                return char::from_u32(n - 32).unwrap();
-            }
-            if n == 0x3C2 {
-                return 'Σ';
-            }
-            if n >= 0x430 && n <= 0x44F {
-                return char::from_u32(n - 32).unwrap();
-            }
-            if n >= 0x450 && n <= 0x45F {
-                return char::from_u32(n - 80).unwrap();
-            }
-            if n == 0x131 {
-                return 'I';
-            }
-            if n == 0x17F {
-                return 'S';
-            }
-            c
+            None
         }
 
-        // Every scalar whose upper- or lower-case mapping in rustc 1.99's
-        // `SpecialCasing` holds more than one scalar, as the sorted key and the
-        // three slots the expansion fills (`N` is how many are live). A scan
-        // walks the keys in order and stops at the first that is not smaller,
-        // so a scalar outside the table pays the whole 102 comparisons only
-        // when it is above the last key; ASCII and Latin-1, the scalars a
-        // program maps most, pay two.
+        /// One six-bit digit of the alphabet the tables are written in.
+        fn case_digit(b: u8) -> u32 {
+            if b >= 65 && b <= 90 {
+                return (b - 65) as u32;
+            }
+            if b >= 97 && b <= 122 {
+                return (b - 71) as u32;
+            }
+            if b >= 48 && b <= 57 {
+                return (b + 4) as u32;
+            }
+            if b == 43 {
+                return 62;
+            }
+            63
+        }
+
+        /// A scalar out of four digits of a packed table row: 21 bits, six to a
+        /// digit, high digit first.
+        fn case_slot(bytes: &[u8], at: usize) -> u32 {
+            (case_digit(bytes[at]) << 18)
+                | (case_digit(bytes[at + 1]) << 12)
+                | (case_digit(bytes[at + 2]) << 6)
+                | case_digit(bytes[at + 3])
+        }
+
+        // The mapping, as data: every scalar rustc 1.99 maps to something other
+        // than itself. A *pair* is a one-scalar mapping, eight characters — the key
+        // and its target, 21 bits each in four base-64 characters — and a *row* is
+        // a sequence, seventeen: key, three slots, and how many are live. One entry
+        // per scalar rather than one rule per block, because a block is an
+        // arithmetic guess: Latin Extended-B has 44 holes in its offsets, Cherokee's
+        // letters map into a second block (U+13A0 to U+AB70) rather than by an
+        // offset, and `ẞ`'s lowercase is neither.
         //
-        // The data is 1.7 KB of `.rodata` in every binary that carries the
-        // floor, and it replaces no allocation: nothing here is heap, and the
-        // scan is one resident page at most.
-
-        static UPPER_KEY: [u32; 102] = [
-            0xDF, 0x149, 0x1F0, 0x390, 0x3B0, 0x587, 0x1E96, 0x1E97, 0x1E98, 0x1E99, 0x1E9A, 0x1F50,
-            0x1F52, 0x1F54, 0x1F56, 0x1F80, 0x1F81, 0x1F82, 0x1F83, 0x1F84, 0x1F85, 0x1F86, 0x1F87, 0x1F88,
-            0x1F89, 0x1F8A, 0x1F8B, 0x1F8C, 0x1F8D, 0x1F8E, 0x1F8F, 0x1F90, 0x1F91, 0x1F92, 0x1F93, 0x1F94,
-            0x1F95, 0x1F96, 0x1F97, 0x1F98, 0x1F99, 0x1F9A, 0x1F9B, 0x1F9C, 0x1F9D, 0x1F9E, 0x1F9F, 0x1FA0,
-            0x1FA1, 0x1FA2, 0x1FA3, 0x1FA4, 0x1FA5, 0x1FA6, 0x1FA7, 0x1FA8, 0x1FA9, 0x1FAA, 0x1FAB, 0x1FAC,
-            0x1FAD, 0x1FAE, 0x1FAF, 0x1FB2, 0x1FB3, 0x1FB4, 0x1FB6, 0x1FB7, 0x1FBC, 0x1FC2, 0x1FC3, 0x1FC4,
-            0x1FC6, 0x1FC7, 0x1FCC, 0x1FD2, 0x1FD3, 0x1FD6, 0x1FD7, 0x1FE2, 0x1FE3, 0x1FE4, 0x1FE6, 0x1FE7,
-            0x1FF2, 0x1FF3, 0x1FF4, 0x1FF6, 0x1FF7, 0x1FFC, 0xFB00, 0xFB01, 0xFB02, 0xFB03, 0xFB04, 0xFB05,
-            0xFB06, 0xFB13, 0xFB14, 0xFB15, 0xFB16, 0xFB17,
-        ];
-
-        static UPPER_0: [u32; 102] = [
-            0x53, 0x2BC, 0x4A, 0x399, 0x3A5, 0x535, 0x48, 0x54, 0x57, 0x59, 0x41, 0x3A5,
-            0x3A5, 0x3A5, 0x3A5, 0x1F08, 0x1F09, 0x1F0A, 0x1F0B, 0x1F0C, 0x1F0D, 0x1F0E, 0x1F0F, 0x1F08,
-            0x1F09, 0x1F0A, 0x1F0B, 0x1F0C, 0x1F0D, 0x1F0E, 0x1F0F, 0x1F28, 0x1F29, 0x1F2A, 0x1F2B, 0x1F2C,
-            0x1F2D, 0x1F2E, 0x1F2F, 0x1F28, 0x1F29, 0x1F2A, 0x1F2B, 0x1F2C, 0x1F2D, 0x1F2E, 0x1F2F, 0x1F68,
-            0x1F69, 0x1F6A, 0x1F6B, 0x1F6C, 0x1F6D, 0x1F6E, 0x1F6F, 0x1F68, 0x1F69, 0x1F6A, 0x1F6B, 0x1F6C,
-            0x1F6D, 0x1F6E, 0x1F6F, 0x1FBA, 0x391, 0x386, 0x391, 0x391, 0x391, 0x1FCA, 0x397, 0x389,
-            0x397, 0x397, 0x397, 0x399, 0x399, 0x399, 0x399, 0x3A5, 0x3A5, 0x3A1, 0x3A5, 0x3A5,
-            0x1FFA, 0x3A9, 0x38F, 0x3A9, 0x3A9, 0x3A9, 0x46, 0x46, 0x46, 0x46, 0x46, 0x53,
-            0x53, 0x544, 0x544, 0x544, 0x54E, 0x544,
-        ];
-
-        static UPPER_1: [u32; 102] = [
-            0x53, 0x4E, 0x30C, 0x308, 0x308, 0x552, 0x331, 0x308, 0x30A, 0x30A, 0x2BE, 0x313,
-            0x313, 0x313, 0x313, 0x399, 0x399, 0x399, 0x399, 0x399, 0x399, 0x399, 0x399, 0x399,
-            0x399, 0x399, 0x399, 0x399, 0x399, 0x399, 0x399, 0x399, 0x399, 0x399, 0x399, 0x399,
-            0x399, 0x399, 0x399, 0x399, 0x399, 0x399, 0x399, 0x399, 0x399, 0x399, 0x399, 0x399,
-            0x399, 0x399, 0x399, 0x399, 0x399, 0x399, 0x399, 0x399, 0x399, 0x399, 0x399, 0x399,
-            0x399, 0x399, 0x399, 0x399, 0x399, 0x399, 0x342, 0x342, 0x399, 0x399, 0x399, 0x399,
-            0x342, 0x342, 0x399, 0x308, 0x308, 0x342, 0x308, 0x308, 0x308, 0x313, 0x342, 0x308,
-            0x399, 0x399, 0x399, 0x342, 0x342, 0x399, 0x46, 0x49, 0x4C, 0x46, 0x46, 0x54,
-            0x54, 0x546, 0x535, 0x53B, 0x546, 0x53D,
-        ];
-
-        static UPPER_2: [u32; 102] = [
-            0, 0, 0, 0x301, 0x301, 0, 0, 0, 0, 0, 0, 0,
-            0x300, 0x301, 0x342, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-            0, 0, 0, 0, 0, 0, 0, 0x399, 0, 0, 0, 0,
-            0, 0x399, 0, 0x300, 0x301, 0, 0x342, 0x300, 0x301, 0, 0, 0x342,
-            0, 0, 0, 0, 0x399, 0, 0, 0, 0, 0x49, 0x4C, 0,
-            0, 0, 0, 0, 0, 0,
-        ];
-
-        static UPPER_N: [u8; 102] = [
-            2, 2, 2, 3, 3, 2, 2, 2, 2, 2, 2, 2,
-            3, 3, 3, 2, 2, 2, 2, 2, 2, 2, 2, 2,
-            2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
-            2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
-            2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
-            2, 2, 2, 2, 2, 2, 2, 3, 2, 2, 2, 2,
-            2, 3, 2, 3, 3, 2, 3, 3, 3, 2, 2, 3,
-            2, 2, 2, 2, 3, 2, 2, 2, 2, 3, 3, 2,
-            2, 2, 2, 2, 2, 2,
-        ];
-
-        static LOWER_KEY: [u32; 1] = [
-            0x130,
-        ];
-
-        static LOWER_0: [u32; 1] = [
-            0x69,
-        ];
-
-        static LOWER_1: [u32; 1] = [
-            0x307,
-        ];
-
-        static LOWER_2: [u32; 1] = [
-            0,
-        ];
-
-        static LOWER_N: [u8; 1] = [
-            2,
-        ];
+        // Pairs and rows are separate tables because the text is what a compile
+        // pays for: the floor is parsed and checked on every compile, so 52 kB of
+        // table in one shape measured +450 kB of pages on the `hello` row, and this
+        // 25 kB in two shapes measures inside the instrument's floor. `.rodata` in a
+        // program that calls either method is the same either way (~25 kB), and
+        // nothing at all in one that does not, the tables being dead code with the
+        // method.
+        //
+        // Generated by `scripts/case_sweep.py --emit-table`, which reads them out of
+        // rustc's own iterators; `scripts/case_sweep.py` is also the differential
+        // that compares this floor against rustc over every scalar, so an entry that
+        // drifts from the generator is a difference it prints. Neither the tables
+        // nor the search may be edited by hand.
+        static UPPER_PAIRS: &str = "\
+            AABhAABBAABiAABCAABjAABDAABkAABEAABlAABFAABmAABGAABnAABHAABoAABIAABpAABJAABqAABKAABr\
+            AABLAABsAABMAABtAABNAABuAABOAABvAABPAABwAABQAABxAABRAAByAABSAABzAABTAAB0AABUAAB1AABV\
+            AAB2AABWAAB3AABXAAB4AABYAAB5AABZAAB6AABaAAC1AAOcAADgAADAAADhAADBAADiAADCAADjAADDAADk\
+            AADEAADlAADFAADmAADGAADnAADHAADoAADIAADpAADJAADqAADKAADrAADLAADsAADMAADtAADNAADuAADO\
+            AADvAADPAADwAADQAADxAADRAADyAADSAADzAADTAAD0AADUAAD1AADVAAD2AADWAAD4AADYAAD5AADZAAD6\
+            AADaAAD7AADbAAD8AADcAAD9AADdAAD+AADeAAD.AAF4AAEBAAEAAAEDAAECAAEFAAEEAAEHAAEGAAEJAAEI\
+            AAELAAEKAAENAAEMAAEPAAEOAAERAAEQAAETAAESAAEVAAEUAAEXAAEWAAEZAAEYAAEbAAEaAAEdAAEcAAEf\
+            AAEeAAEhAAEgAAEjAAEiAAElAAEkAAEnAAEmAAEpAAEoAAErAAEqAAEtAAEsAAEvAAEuAAExAABJAAEzAAEy\
+            AAE1AAE0AAE3AAE2AAE6AAE5AAE8AAE7AAE+AAE9AAFAAAE.AAFCAAFBAAFEAAFDAAFGAAFFAAFIAAFHAAFL\
+            AAFKAAFNAAFMAAFPAAFOAAFRAAFQAAFTAAFSAAFVAAFUAAFXAAFWAAFZAAFYAAFbAAFaAAFdAAFcAAFfAAFe\
+            AAFhAAFgAAFjAAFiAAFlAAFkAAFnAAFmAAFpAAFoAAFrAAFqAAFtAAFsAAFvAAFuAAFxAAFwAAFzAAFyAAF1\
+            AAF0AAF3AAF2AAF6AAF5AAF8AAF7AAF+AAF9AAF.AABTAAGAAAJDAAGDAAGCAAGFAAGEAAGIAAGHAAGMAAGL\
+            AAGSAAGRAAGVAAH2AAGZAAGYAAGaAAI9AAGbAKfcAAGeAAIgAAGhAAGgAAGjAAGiAAGlAAGkAAGoAAGnAAGt\
+            AAGsAAGwAAGvAAG0AAGzAAG2AAG1AAG5AAG4AAG9AAG8AAG.AAH3AAHFAAHEAAHGAAHEAAHIAAHHAAHJAAHH\
+            AAHLAAHKAAHMAAHKAAHOAAHNAAHQAAHPAAHSAAHRAAHUAAHTAAHWAAHVAAHYAAHXAAHaAAHZAAHcAAHbAAHd\
+            AAGOAAHfAAHeAAHhAAHgAAHjAAHiAAHlAAHkAAHnAAHmAAHpAAHoAAHrAAHqAAHtAAHsAAHvAAHuAAHyAAHx\
+            AAHzAAHxAAH1AAH0AAH5AAH4AAH7AAH6AAH9AAH8AAH.AAH+AAIBAAIAAAIDAAICAAIFAAIEAAIHAAIGAAIJ\
+            AAIIAAILAAIKAAINAAIMAAIPAAIOAAIRAAIQAAITAAISAAIVAAIUAAIXAAIWAAIZAAIYAAIbAAIaAAIdAAIc\
+            AAIfAAIeAAIjAAIiAAIlAAIkAAInAAImAAIpAAIoAAIrAAIqAAItAAIsAAIvAAIuAAIxAAIwAAIzAAIyAAI8\
+            AAI7AAI.ACx+AAJAACx.AAJCAAJBAAJHAAJGAAJJAAJIAAJLAAJKAAJNAAJMAAJPAAJOAAJQACxvAAJRACxt\
+            AAJSACxwAAJTAAGBAAJUAAGGAAJWAAGJAAJXAAGKAAJZAAGPAAJbAAGQAAJcAKerAAJgAAGTAAJhAKesAAJj\
+            AAGUAAJkAKfLAAJlAKeNAAJmAKeqAAJoAAGXAAJpAAGWAAJqAKeuAAJrACxiAAJsAKetAAJvAAGcAAJxACxu\
+            AAJyAAGdAAJ1AAGfAAJ9ACxkAAKAAAGmAAKCAKfFAAKDAAGpAAKHAKexAAKIAAGuAAKJAAJEAAKKAAGxAAKL\
+            AAGyAAKMAAJFAAKSAAG3AAKdAKeyAAKeAKewAANFAAOZAANxAANwAANzAANyAAN3AAN2AAN7AAP9AAN8AAP+\
+            AAN9AAP.AAOsAAOGAAOtAAOIAAOuAAOJAAOvAAOKAAOxAAORAAOyAAOSAAOzAAOTAAO0AAOUAAO1AAOVAAO2\
+            AAOWAAO3AAOXAAO4AAOYAAO5AAOZAAO6AAOaAAO7AAObAAO8AAOcAAO9AAOdAAO+AAOeAAO.AAOfAAPAAAOg\
+            AAPBAAOhAAPCAAOjAAPDAAOjAAPEAAOkAAPFAAOlAAPGAAOmAAPHAAOnAAPIAAOoAAPJAAOpAAPKAAOqAAPL\
+            AAOrAAPMAAOMAAPNAAOOAAPOAAOPAAPQAAOSAAPRAAOYAAPVAAOmAAPWAAOgAAPXAAPPAAPZAAPYAAPbAAPa\
+            AAPdAAPcAAPfAAPeAAPhAAPgAAPjAAPiAAPlAAPkAAPnAAPmAAPpAAPoAAPrAAPqAAPtAAPsAAPvAAPuAAPw\
+            AAOaAAPxAAOhAAPyAAP5AAPzAAN.AAP1AAOVAAP4AAP3AAP7AAP6AAQwAAQQAAQxAAQRAAQyAAQSAAQzAAQT\
+            AAQ0AAQUAAQ1AAQVAAQ2AAQWAAQ3AAQXAAQ4AAQYAAQ5AAQZAAQ6AAQaAAQ7AAQbAAQ8AAQcAAQ9AAQdAAQ+\
+            AAQeAAQ.AAQfAARAAAQgAARBAAQhAARCAAQiAARDAAQjAAREAAQkAARFAAQlAARGAAQmAARHAAQnAARIAAQo\
+            AARJAAQpAARKAAQqAARLAAQrAARMAAQsAARNAAQtAAROAAQuAARPAAQvAARQAAQAAARRAAQBAARSAAQCAART\
+            AAQDAARUAAQEAARVAAQFAARWAAQGAARXAAQHAARYAAQIAARZAAQJAARaAAQKAARbAAQLAARcAAQMAARdAAQN\
+            AAReAAQOAARfAAQPAARhAARgAARjAARiAARlAARkAARnAARmAARpAARoAARrAARqAARtAARsAARvAARuAARx\
+            AARwAARzAARyAAR1AAR0AAR3AAR2AAR5AAR4AAR7AAR6AAR9AAR8AAR.AAR+AASBAASAAASLAASKAASNAASM\
+            AASPAASOAASRAASQAASTAASSAASVAASUAASXAASWAASZAASYAASbAASaAASdAAScAASfAASeAAShAASgAASj\
+            AASiAASlAASkAASnAASmAASpAASoAASrAASqAAStAASsAASvAASuAASxAASwAASzAASyAAS1AAS0AAS3AAS2\
+            AAS5AAS4AAS7AAS6AAS9AAS8AAS.AAS+AATCAATBAATEAATDAATGAATFAATIAATHAATKAATJAATMAATLAATO\
+            AATNAATPAATAAATRAATQAATTAATSAATVAATUAATXAATWAATZAATYAATbAATaAATdAATcAATfAATeAAThAATg\
+            AATjAATiAATlAATkAATnAATmAATpAAToAATrAATqAATtAATsAATvAATuAATxAATwAATzAATyAAT1AAT0AAT3\
+            AAT2AAT5AAT4AAT7AAT6AAT9AAT8AAT.AAT+AAUBAAUAAAUDAAUCAAUFAAUEAAUHAAUGAAUJAAUIAAULAAUK\
+            AAUNAAUMAAUPAAUOAAURAAUQAAUTAAUSAAUVAAUUAAUXAAUWAAUZAAUYAAUbAAUaAAUdAAUcAAUfAAUeAAUh\
+            AAUgAAUjAAUiAAUlAAUkAAUnAAUmAAUpAAUoAAUrAAUqAAUtAAUsAAUvAAUuAAVhAAUxAAViAAUyAAVjAAUz\
+            AAVkAAU0AAVlAAU1AAVmAAU2AAVnAAU3AAVoAAU4AAVpAAU5AAVqAAU6AAVrAAU7AAVsAAU8AAVtAAU9AAVu\
+            AAU+AAVvAAU.AAVwAAVAAAVxAAVBAAVyAAVCAAVzAAVDAAV0AAVEAAV1AAVFAAV2AAVGAAV3AAVHAAV4AAVI\
+            AAV5AAVJAAV6AAVKAAV7AAVLAAV8AAVMAAV9AAVNAAV+AAVOAAV.AAVPAAWAAAVQAAWBAAVRAAWCAAVSAAWD\
+            AAVTAAWEAAVUAAWFAAVVAAWGAAVWABDQAByQABDRAByRABDSABySABDTAByTABDUAByUABDVAByVABDWAByW\
+            ABDXAByXABDYAByYABDZAByZABDaAByaABDbABybABDcABycABDdABydABDeAByeABDfAByfABDgABygABDh\
+            AByhABDiAByiABDjAByjABDkABykABDlABylABDmABymABDnABynABDoAByoABDpABypABDqAByqABDrAByr\
+            ABDsABysABDtABytABDuAByuABDvAByvABDwABywABDxAByxABDyAByyABDzAByzABD0ABy0ABD1ABy1ABD2\
+            ABy2ABD3ABy3ABD4ABy4ABD5ABy5ABD6ABy6ABD9ABy9ABD+ABy+ABD.ABy.ABP4ABPwABP5ABPxABP6ABPy\
+            ABP7ABPzABP8ABP0ABP9ABP1AByAAAQSAByBAAQUAByCAAQeAByDAAQhAByEAAQiAByFAAQiAByGAAQqAByH\
+            AARiAByIAKZKAByKAByJAB15AKd9AB19ACxjAB2OAKfGAB4BAB4AAB4DAB4CAB4FAB4EAB4HAB4GAB4JAB4I\
+            AB4LAB4KAB4NAB4MAB4PAB4OAB4RAB4QAB4TAB4SAB4VAB4UAB4XAB4WAB4ZAB4YAB4bAB4aAB4dAB4cAB4f\
+            AB4eAB4hAB4gAB4jAB4iAB4lAB4kAB4nAB4mAB4pAB4oAB4rAB4qAB4tAB4sAB4vAB4uAB4xAB4wAB4zAB4y\
+            AB41AB40AB43AB42AB45AB44AB47AB46AB49AB48AB4.AB4+AB5BAB5AAB5DAB5CAB5FAB5EAB5HAB5GAB5J\
+            AB5IAB5LAB5KAB5NAB5MAB5PAB5OAB5RAB5QAB5TAB5SAB5VAB5UAB5XAB5WAB5ZAB5YAB5bAB5aAB5dAB5c\
+            AB5fAB5eAB5hAB5gAB5jAB5iAB5lAB5kAB5nAB5mAB5pAB5oAB5rAB5qAB5tAB5sAB5vAB5uAB5xAB5wAB5z\
+            AB5yAB51AB50AB53AB52AB55AB54AB57AB56AB59AB58AB5.AB5+AB6BAB6AAB6DAB6CAB6FAB6EAB6HAB6G\
+            AB6JAB6IAB6LAB6KAB6NAB6MAB6PAB6OAB6RAB6QAB6TAB6SAB6VAB6UAB6bAB5gAB6hAB6gAB6jAB6iAB6l\
+            AB6kAB6nAB6mAB6pAB6oAB6rAB6qAB6tAB6sAB6vAB6uAB6xAB6wAB6zAB6yAB61AB60AB63AB62AB65AB64\
+            AB67AB66AB69AB68AB6.AB6+AB7BAB7AAB7DAB7CAB7FAB7EAB7HAB7GAB7JAB7IAB7LAB7KAB7NAB7MAB7P\
+            AB7OAB7RAB7QAB7TAB7SAB7VAB7UAB7XAB7WAB7ZAB7YAB7bAB7aAB7dAB7cAB7fAB7eAB7hAB7gAB7jAB7i\
+            AB7lAB7kAB7nAB7mAB7pAB7oAB7rAB7qAB7tAB7sAB7vAB7uAB7xAB7wAB7zAB7yAB71AB70AB73AB72AB75\
+            AB74AB77AB76AB79AB78AB7.AB7+AB8AAB8IAB8BAB8JAB8CAB8KAB8DAB8LAB8EAB8MAB8FAB8NAB8GAB8O\
+            AB8HAB8PAB8QAB8YAB8RAB8ZAB8SAB8aAB8TAB8bAB8UAB8cAB8VAB8dAB8gAB8oAB8hAB8pAB8iAB8qAB8j\
+            AB8rAB8kAB8sAB8lAB8tAB8mAB8uAB8nAB8vAB8wAB84AB8xAB85AB8yAB86AB8zAB87AB80AB88AB81AB89\
+            AB82AB8+AB83AB8.AB9AAB9IAB9BAB9JAB9CAB9KAB9DAB9LAB9EAB9MAB9FAB9NAB9RAB9ZAB9TAB9bAB9V\
+            AB9dAB9XAB9fAB9gAB9oAB9hAB9pAB9iAB9qAB9jAB9rAB9kAB9sAB9lAB9tAB9mAB9uAB9nAB9vAB9wAB+6\
+            AB9xAB+7AB9yAB.IAB9zAB.JAB90AB.KAB91AB.LAB92AB.aAB93AB.bAB94AB.4AB95AB.5AB96AB.qAB97\
+            AB.rAB98AB.6AB99AB.7AB+wAB+4AB+xAB+5AB++AAOZAB.QAB.YAB.RAB.ZAB.gAB.oAB.hAB.pAB.lAB.s\
+            ACFOACEyACFwACFgACFxACFhACFyACFiACFzACFjACF0ACFkACF1ACFlACF2ACFmACF3ACFnACF4ACFoACF5\
+            ACFpACF6ACFqACF7ACFrACF8ACFsACF9ACFtACF+ACFuACF.ACFvACGEACGDACTQACS2ACTRACS3ACTSACS4\
+            ACTTACS5ACTUACS6ACTVACS7ACTWACS8ACTXACS9ACTYACS+ACTZACS.ACTaACTAACTbACTBACTcACTCACTd\
+            ACTDACTeACTEACTfACTFACTgACTGACThACTHACTiACTIACTjACTJACTkACTKACTlACTLACTmACTMACTnACTN\
+            ACToACTOACTpACTPACwwACwAACwxACwBACwyACwCACwzACwDACw0ACwEACw1ACwFACw2ACwGACw3ACwHACw4\
+            ACwIACw5ACwJACw6ACwKACw7ACwLACw8ACwMACw9ACwNACw+ACwOACw.ACwPACxAACwQACxBACwRACxCACwS\
+            ACxDACwTACxEACwUACxFACwVACxGACwWACxHACwXACxIACwYACxJACwZACxKACwaACxLACwbACxMACwcACxN\
+            ACwdACxOACweACxPACwfACxQACwgACxRACwhACxSACwiACxTACwjACxUACwkACxVACwlACxWACwmACxXACwn\
+            ACxYACwoACxZACwpACxaACwqACxbACwrACxcACwsACxdACwtACxeACwuACxfACwvACxhACxgACxlAAI6ACxm\
+            AAI+ACxoACxnACxqACxpACxsACxrACxzACxyACx2ACx1ACyBACyAACyDACyCACyFACyEACyHACyGACyJACyI\
+            ACyLACyKACyNACyMACyPACyOACyRACyQACyTACySACyVACyUACyXACyWACyZACyYACybACyaACydACycACyf\
+            ACyeACyhACygACyjACyiACylACykACynACymACypACyoACyrACyqACytACysACyvACyuACyxACywACyzACyy\
+            ACy1ACy0ACy3ACy2ACy5ACy4ACy7ACy6ACy9ACy8ACy.ACy+ACzBACzAACzDACzCACzFACzEACzHACzGACzJ\
+            ACzIACzLACzKACzNACzMACzPACzOACzRACzQACzTACzSACzVACzUACzXACzWACzZACzYACzbACzaACzdACzc\
+            ACzfACzeACzhACzgACzjACziACzsACzrACzuACztACzzACzyAC0AABCgAC0BABChAC0CABCiAC0DABCjAC0E\
+            ABCkAC0FABClAC0GABCmAC0HABCnAC0IABCoAC0JABCpAC0KABCqAC0LABCrAC0MABCsAC0NABCtAC0OABCu\
+            AC0PABCvAC0QABCwAC0RABCxAC0SABCyAC0TABCzAC0UABC0AC0VABC1AC0WABC2AC0XABC3AC0YABC4AC0Z\
+            ABC5AC0aABC6AC0bABC7AC0cABC8AC0dABC9AC0eABC+AC0fABC.AC0gABDAAC0hABDBAC0iABDCAC0jABDD\
+            AC0kABDEAC0lABDFAC0nABDHAC0tABDNAKZBAKZAAKZDAKZCAKZFAKZEAKZHAKZGAKZJAKZIAKZLAKZKAKZN\
+            AKZMAKZPAKZOAKZRAKZQAKZTAKZSAKZVAKZUAKZXAKZWAKZZAKZYAKZbAKZaAKZdAKZcAKZfAKZeAKZhAKZg\
+            AKZjAKZiAKZlAKZkAKZnAKZmAKZpAKZoAKZrAKZqAKZtAKZsAKaBAKaAAKaDAKaCAKaFAKaEAKaHAKaGAKaJ\
+            AKaIAKaLAKaKAKaNAKaMAKaPAKaOAKaRAKaQAKaTAKaSAKaVAKaUAKaXAKaWAKaZAKaYAKabAKaaAKcjAKci\
+            AKclAKckAKcnAKcmAKcpAKcoAKcrAKcqAKctAKcsAKcvAKcuAKczAKcyAKc1AKc0AKc3AKc2AKc5AKc4AKc7\
+            AKc6AKc9AKc8AKc.AKc+AKdBAKdAAKdDAKdCAKdFAKdEAKdHAKdGAKdJAKdIAKdLAKdKAKdNAKdMAKdPAKdO\
+            AKdRAKdQAKdTAKdSAKdVAKdUAKdXAKdWAKdZAKdYAKdbAKdaAKddAKdcAKdfAKdeAKdhAKdgAKdjAKdiAKdl\
+            AKdkAKdnAKdmAKdpAKdoAKdrAKdqAKdtAKdsAKdvAKduAKd6AKd5AKd8AKd7AKd.AKd+AKeBAKeAAKeDAKeC\
+            AKeFAKeEAKeHAKeGAKeMAKeLAKeRAKeQAKeTAKeSAKeUAKfEAKeXAKeWAKeZAKeYAKebAKeaAKedAKecAKef\
+            AKeeAKehAKegAKejAKeiAKelAKekAKenAKemAKepAKeoAKe1AKe0AKe3AKe2AKe5AKe4AKe7AKe6AKe9AKe8\
+            AKe.AKe+AKfBAKfAAKfDAKfCAKfIAKfHAKfKAKfJAKfNAKfMAKfPAKfOAKfRAKfQAKfTAKfSAKfVAKfUAKfX\
+            AKfWAKfZAKfYAKfbAKfaAKf2AKf1AKtTAKezAKtwABOgAKtxABOhAKtyABOiAKtzABOjAKt0ABOkAKt1ABOl\
+            AKt2ABOmAKt3ABOnAKt4ABOoAKt5ABOpAKt6ABOqAKt7ABOrAKt8ABOsAKt9ABOtAKt+ABOuAKt.ABOvAKuA\
+            ABOwAKuBABOxAKuCABOyAKuDABOzAKuEABO0AKuFABO1AKuGABO2AKuHABO3AKuIABO4AKuJABO5AKuKABO6\
+            AKuLABO7AKuMABO8AKuNABO9AKuOABO+AKuPABO.AKuQABPAAKuRABPBAKuSABPCAKuTABPDAKuUABPEAKuV\
+            ABPFAKuWABPGAKuXABPHAKuYABPIAKuZABPJAKuaABPKAKubABPLAKucABPMAKudABPNAKueABPOAKufABPP\
+            AKugABPQAKuhABPRAKuiABPSAKujABPTAKukABPUAKulABPVAKumABPWAKunABPXAKuoABPYAKupABPZAKuq\
+            ABPaAKurABPbAKusABPcAKutABPdAKuuABPeAKuvABPfAKuwABPgAKuxABPhAKuyABPiAKuzABPjAKu0ABPk\
+            AKu1ABPlAKu2ABPmAKu3ABPnAKu4ABPoAKu5ABPpAKu6ABPqAKu7ABPrAKu8ABPsAKu9ABPtAKu+ABPuAKu.\
+            ABPvAP9BAP8hAP9CAP8iAP9DAP8jAP9EAP8kAP9FAP8lAP9GAP8mAP9HAP8nAP9IAP8oAP9JAP8pAP9KAP8q\
+            AP9LAP8rAP9MAP8sAP9NAP8tAP9OAP8uAP9PAP8vAP9QAP8wAP9RAP8xAP9SAP8yAP9TAP8zAP9UAP80AP9V\
+            AP81AP9WAP82AP9XAP83AP9YAP84AP9ZAP85AP9aAP86AQQoAQQAAQQpAQQBAQQqAQQCAQQrAQQDAQQsAQQE\
+            AQQtAQQFAQQuAQQGAQQvAQQHAQQwAQQIAQQxAQQJAQQyAQQKAQQzAQQLAQQ0AQQMAQQ1AQQNAQQ2AQQOAQQ3\
+            AQQPAQQ4AQQQAQQ5AQQRAQQ6AQQSAQQ7AQQTAQQ8AQQUAQQ9AQQVAQQ+AQQWAQQ.AQQXAQRAAQQYAQRBAQQZ\
+            AQRCAQQaAQRDAQQbAQREAQQcAQRFAQQdAQRGAQQeAQRHAQQfAQRIAQQgAQRJAQQhAQRKAQQiAQRLAQQjAQRM\
+            AQQkAQRNAQQlAQROAQQmAQRPAQQnAQTYAQSwAQTZAQSxAQTaAQSyAQTbAQSzAQTcAQS0AQTdAQS1AQTeAQS2\
+            AQTfAQS3AQTgAQS4AQThAQS5AQTiAQS6AQTjAQS7AQTkAQS8AQTlAQS9AQTmAQS+AQTnAQS.AQToAQTAAQTp\
+            AQTBAQTqAQTCAQTrAQTDAQTsAQTEAQTtAQTFAQTuAQTGAQTvAQTHAQTwAQTIAQTxAQTJAQTyAQTKAQTzAQTL\
+            AQT0AQTMAQT1AQTNAQT2AQTOAQT3AQTPAQT4AQTQAQT5AQTRAQT6AQTSAQT7AQTTAQWXAQVwAQWYAQVxAQWZ\
+            AQVyAQWaAQVzAQWbAQV0AQWcAQV1AQWdAQV2AQWeAQV3AQWfAQV4AQWgAQV5AQWhAQV6AQWjAQV8AQWkAQV9\
+            AQWlAQV+AQWmAQV.AQWnAQWAAQWoAQWBAQWpAQWCAQWqAQWDAQWrAQWEAQWsAQWFAQWtAQWGAQWuAQWHAQWv\
+            AQWIAQWwAQWJAQWxAQWKAQWzAQWMAQW0AQWNAQW1AQWOAQW2AQWPAQW3AQWQAQW4AQWRAQW5AQWSAQW7AQWU\
+            AQW8AQWVAQzAAQyAAQzBAQyBAQzCAQyCAQzDAQyDAQzEAQyEAQzFAQyFAQzGAQyGAQzHAQyHAQzIAQyIAQzJ\
+            AQyJAQzKAQyKAQzLAQyLAQzMAQyMAQzNAQyNAQzOAQyOAQzPAQyPAQzQAQyQAQzRAQyRAQzSAQySAQzTAQyT\
+            AQzUAQyUAQzVAQyVAQzWAQyWAQzXAQyXAQzYAQyYAQzZAQyZAQzaAQyaAQzbAQybAQzcAQycAQzdAQydAQze\
+            AQyeAQzfAQyfAQzgAQygAQzhAQyhAQziAQyiAQzjAQyjAQzkAQykAQzlAQylAQzmAQymAQznAQynAQzoAQyo\
+            AQzpAQypAQzqAQyqAQzrAQyrAQzsAQysAQztAQytAQzuAQyuAQzvAQyvAQzwAQywAQzxAQyxAQzyAQyyAQ1w\
+            AQ1QAQ1xAQ1RAQ1yAQ1SAQ1zAQ1TAQ10AQ1UAQ11AQ1VAQ12AQ1WAQ13AQ1XAQ14AQ1YAQ15AQ1ZAQ16AQ1a\
+            AQ17AQ1bAQ18AQ1cAQ19AQ1dAQ1+AQ1eAQ1.AQ1fAQ2AAQ1gAQ2BAQ1hAQ2CAQ1iAQ2DAQ1jAQ2EAQ1kAQ2F\
+            AQ1lARjAARigARjBARihARjCARiiARjDARijARjEARikARjFARilARjGARimARjHARinARjIARioARjJARip\
+            ARjKARiqARjLARirARjMARisARjNARitARjOARiuARjPARivARjQARiwARjRARixARjSARiyARjTARizARjU\
+            ARi0ARjVARi1ARjWARi2ARjXARi3ARjYARi4ARjZARi5ARjaARi6ARjbARi7ARjcARi8ARjdARi9ARjeARi+\
+            ARjfARi.AW5gAW5AAW5hAW5BAW5iAW5CAW5jAW5DAW5kAW5EAW5lAW5FAW5mAW5GAW5nAW5HAW5oAW5IAW5p\
+            AW5JAW5qAW5KAW5rAW5LAW5sAW5MAW5tAW5NAW5uAW5OAW5vAW5PAW5wAW5QAW5xAW5RAW5yAW5SAW5zAW5T\
+            AW50AW5UAW51AW5VAW52AW5WAW53AW5XAW54AW5YAW55AW5ZAW56AW5aAW57AW5bAW58AW5cAW59AW5dAW5+\
+            AW5eAW5.AW5fAW67AW6gAW68AW6hAW69AW6iAW6+AW6jAW6.AW6kAW7AAW6lAW7BAW6mAW7CAW6nAW7DAW6o\
+            AW7EAW6pAW7FAW6qAW7GAW6rAW7HAW6sAW7IAW6tAW7JAW6uAW7KAW6vAW7LAW6wAW7MAW6xAW7NAW6yAW7O\
+            AW6zAW7PAW60AW7QAW61AW7RAW62AW7SAW63AW7TAW64AekiAekAAekjAekBAekkAekCAeklAekDAekmAekE\
+            AeknAekFAekoAekGAekpAekHAekqAekIAekrAekJAeksAekKAektAekLAekuAekMAekvAekNAekwAekOAekx\
+            AekPAekyAekQAekzAekRAek0AekSAek1AekTAek2AekUAek3AekVAek4AekWAek5AekXAek6AekYAek7AekZ\
+            Aek8AekaAek9AekbAek+AekcAek.AekdAelAAekeAelBAekfAelCAekgAelDAekh";
+        static UPPER_ROWS: &str = "\
+            AADfAABTAABTAAAACAAFJAAK8AABOAAAACAAHwAABKAAMMAAAACAAOQAAOZAAMIAAMBDAAOwAAOlAAMIAAMB\
+            DAAWHAAU1AAVSAAAACAB6WAABIAAMxAAAACAB6XAABUAAMIAAAACAB6YAABXAAMKAAAACAB6ZAABZAAMKAAA\
+            ACAB6aAABBAAK+AAAACAB9QAAOlAAMTAAAACAB9SAAOlAAMTAAMADAB9UAAOlAAMTAAMBDAB9WAAOlAAMTAA\
+            NCDAB+AAB8IAAOZAAAACAB+BAB8JAAOZAAAACAB+CAB8KAAOZAAAACAB+DAB8LAAOZAAAACAB+EAB8MAAOZA\
+            AAACAB+FAB8NAAOZAAAACAB+GAB8OAAOZAAAACAB+HAB8PAAOZAAAACAB+IAB8IAAOZAAAACAB+JAB8JAAOZ\
+            AAAACAB+KAB8KAAOZAAAACAB+LAB8LAAOZAAAACAB+MAB8MAAOZAAAACAB+NAB8NAAOZAAAACAB+OAB8OAAO\
+            ZAAAACAB+PAB8PAAOZAAAACAB+QAB8oAAOZAAAACAB+RAB8pAAOZAAAACAB+SAB8qAAOZAAAACAB+TAB8rAA\
+            OZAAAACAB+UAB8sAAOZAAAACAB+VAB8tAAOZAAAACAB+WAB8uAAOZAAAACAB+XAB8vAAOZAAAACAB+YAB8oA\
+            AOZAAAACAB+ZAB8pAAOZAAAACAB+aAB8qAAOZAAAACAB+bAB8rAAOZAAAACAB+cAB8sAAOZAAAACAB+dAB8t\
+            AAOZAAAACAB+eAB8uAAOZAAAACAB+fAB8vAAOZAAAACAB+gAB9oAAOZAAAACAB+hAB9pAAOZAAAACAB+iAB9\
+            qAAOZAAAACAB+jAB9rAAOZAAAACAB+kAB9sAAOZAAAACAB+lAB9tAAOZAAAACAB+mAB9uAAOZAAAACAB+nAB\
+            9vAAOZAAAACAB+oAB9oAAOZAAAACAB+pAB9pAAOZAAAACAB+qAB9qAAOZAAAACAB+rAB9rAAOZAAAACAB+sA\
+            B9sAAOZAAAACAB+tAB9tAAOZAAAACAB+uAB9uAAOZAAAACAB+vAB9vAAOZAAAACAB+yAB+6AAOZAAAACAB+z\
+            AAORAAOZAAAACAB+0AAOGAAOZAAAACAB+2AAORAANCAAAACAB+3AAORAANCAAOZDAB+8AAORAAOZAAAACAB.\
+            CAB.KAAOZAAAACAB.DAAOXAAOZAAAACAB.EAAOJAAOZAAAACAB.GAAOXAANCAAAACAB.HAAOXAANCAAOZDAB\
+            .MAAOXAAOZAAAACAB.SAAOZAAMIAAMADAB.TAAOZAAMIAAMBDAB.WAAOZAANCAAAACAB.XAAOZAAMIAANCDA\
+            B.iAAOlAAMIAAMADAB.jAAOlAAMIAAMBDAB.kAAOhAAMTAAAACAB.mAAOlAANCAAAACAB.nAAOlAAMIAANCD\
+            AB.yAB.6AAOZAAAACAB.zAAOpAAOZAAAACAB.0AAOPAAOZAAAACAB.2AAOpAANCAAAACAB.3AAOpAANCAAOZ\
+            DAB.8AAOpAAOZAAAACAPsAAABGAABGAAAACAPsBAABGAABJAAAACAPsCAABGAABMAAAACAPsDAABGAABGAAB\
+            JDAPsEAABGAABGAABMDAPsFAABTAABUAAAACAPsGAABTAABUAAAACAPsTAAVEAAVGAAAACAPsUAAVEAAU1AA\
+            AACAPsVAAVEAAU7AAAACAPsWAAVOAAVGAAAACAPsXAAVEAAU9AAAAC";
+        static LOWER_PAIRS: &str = "\
+            AABBAABhAABCAABiAABDAABjAABEAABkAABFAABlAABGAABmAABHAABnAABIAABoAABJAABpAABKAABqAABL\
+            AABrAABMAABsAABNAABtAABOAABuAABPAABvAABQAABwAABRAABxAABSAAByAABTAABzAABUAAB0AABVAAB1\
+            AABWAAB2AABXAAB3AABYAAB4AABZAAB5AABaAAB6AADAAADgAADBAADhAADCAADiAADDAADjAADEAADkAADF\
+            AADlAADGAADmAADHAADnAADIAADoAADJAADpAADKAADqAADLAADrAADMAADsAADNAADtAADOAADuAADPAADv\
+            AADQAADwAADRAADxAADSAADyAADTAADzAADUAAD0AADVAAD1AADWAAD2AADYAAD4AADZAAD5AADaAAD6AADb\
+            AAD7AADcAAD8AADdAAD9AADeAAD+AAEAAAEBAAECAAEDAAEEAAEFAAEGAAEHAAEIAAEJAAEKAAELAAEMAAEN\
+            AAEOAAEPAAEQAAERAAESAAETAAEUAAEVAAEWAAEXAAEYAAEZAAEaAAEbAAEcAAEdAAEeAAEfAAEgAAEhAAEi\
+            AAEjAAEkAAElAAEmAAEnAAEoAAEpAAEqAAErAAEsAAEtAAEuAAEvAAEyAAEzAAE0AAE1AAE2AAE3AAE5AAE6\
+            AAE7AAE8AAE9AAE+AAE.AAFAAAFBAAFCAAFDAAFEAAFFAAFGAAFHAAFIAAFKAAFLAAFMAAFNAAFOAAFPAAFQ\
+            AAFRAAFSAAFTAAFUAAFVAAFWAAFXAAFYAAFZAAFaAAFbAAFcAAFdAAFeAAFfAAFgAAFhAAFiAAFjAAFkAAFl\
+            AAFmAAFnAAFoAAFpAAFqAAFrAAFsAAFtAAFuAAFvAAFwAAFxAAFyAAFzAAF0AAF1AAF2AAF3AAF4AAD.AAF5\
+            AAF6AAF7AAF8AAF9AAF+AAGBAAJTAAGCAAGDAAGEAAGFAAGGAAJUAAGHAAGIAAGJAAJWAAGKAAJXAAGLAAGM\
+            AAGOAAHdAAGPAAJZAAGQAAJbAAGRAAGSAAGTAAJgAAGUAAJjAAGWAAJpAAGXAAJoAAGYAAGZAAGcAAJvAAGd\
+            AAJyAAGfAAJ1AAGgAAGhAAGiAAGjAAGkAAGlAAGmAAKAAAGnAAGoAAGpAAKDAAGsAAGtAAGuAAKIAAGvAAGw\
+            AAGxAAKKAAGyAAKLAAGzAAG0AAG1AAG2AAG3AAKSAAG4AAG5AAG8AAG9AAHEAAHGAAHFAAHGAAHHAAHJAAHI\
+            AAHJAAHKAAHMAAHLAAHMAAHNAAHOAAHPAAHQAAHRAAHSAAHTAAHUAAHVAAHWAAHXAAHYAAHZAAHaAAHbAAHc\
+            AAHeAAHfAAHgAAHhAAHiAAHjAAHkAAHlAAHmAAHnAAHoAAHpAAHqAAHrAAHsAAHtAAHuAAHvAAHxAAHzAAHy\
+            AAHzAAH0AAH1AAH2AAGVAAH3AAG.AAH4AAH5AAH6AAH7AAH8AAH9AAH+AAH.AAIAAAIBAAICAAIDAAIEAAIF\
+            AAIGAAIHAAIIAAIJAAIKAAILAAIMAAINAAIOAAIPAAIQAAIRAAISAAITAAIUAAIVAAIWAAIXAAIYAAIZAAIa\
+            AAIbAAIcAAIdAAIeAAIfAAIgAAGeAAIiAAIjAAIkAAIlAAImAAInAAIoAAIpAAIqAAIrAAIsAAItAAIuAAIv\
+            AAIwAAIxAAIyAAIzAAI6ACxlAAI7AAI8AAI9AAGaAAI+ACxmAAJBAAJCAAJDAAGAAAJEAAKJAAJFAAKMAAJG\
+            AAJHAAJIAAJJAAJKAAJLAAJMAAJNAAJOAAJPAANwAANxAANyAANzAAN2AAN3AAN.AAPzAAOGAAOsAAOIAAOt\
+            AAOJAAOuAAOKAAOvAAOMAAPMAAOOAAPNAAOPAAPOAAORAAOxAAOSAAOyAAOTAAOzAAOUAAO0AAOVAAO1AAOW\
+            AAO2AAOXAAO3AAOYAAO4AAOZAAO5AAOaAAO6AAObAAO7AAOcAAO8AAOdAAO9AAOeAAO+AAOfAAO.AAOgAAPA\
+            AAOhAAPBAAOjAAPDAAOkAAPEAAOlAAPFAAOmAAPGAAOnAAPHAAOoAAPIAAOpAAPJAAOqAAPKAAOrAAPLAAPP\
+            AAPXAAPYAAPZAAPaAAPbAAPcAAPdAAPeAAPfAAPgAAPhAAPiAAPjAAPkAAPlAAPmAAPnAAPoAAPpAAPqAAPr\
+            AAPsAAPtAAPuAAPvAAP0AAO4AAP3AAP4AAP5AAPyAAP6AAP7AAP9AAN7AAP+AAN8AAP.AAN9AAQAAARQAAQB\
+            AARRAAQCAARSAAQDAARTAAQEAARUAAQFAARVAAQGAARWAAQHAARXAAQIAARYAAQJAARZAAQKAARaAAQLAARb\
+            AAQMAARcAAQNAARdAAQOAAReAAQPAARfAAQQAAQwAAQRAAQxAAQSAAQyAAQTAAQzAAQUAAQ0AAQVAAQ1AAQW\
+            AAQ2AAQXAAQ3AAQYAAQ4AAQZAAQ5AAQaAAQ6AAQbAAQ7AAQcAAQ8AAQdAAQ9AAQeAAQ+AAQfAAQ.AAQgAARA\
+            AAQhAARBAAQiAARCAAQjAARDAAQkAAREAAQlAARFAAQmAARGAAQnAARHAAQoAARIAAQpAARJAAQqAARKAAQr\
+            AARLAAQsAARMAAQtAARNAAQuAAROAAQvAARPAARgAARhAARiAARjAARkAARlAARmAARnAARoAARpAARqAARr\
+            AARsAARtAARuAARvAARwAARxAARyAARzAAR0AAR1AAR2AAR3AAR4AAR5AAR6AAR7AAR8AAR9AAR+AAR.AASA\
+            AASBAASKAASLAASMAASNAASOAASPAASQAASRAASSAASTAASUAASVAASWAASXAASYAASZAASaAASbAAScAASd\
+            AASeAASfAASgAAShAASiAASjAASkAASlAASmAASnAASoAASpAASqAASrAASsAAStAASuAASvAASwAASxAASy\
+            AASzAAS0AAS1AAS2AAS3AAS4AAS5AAS6AAS7AAS8AAS9AAS+AAS.AATAAATPAATBAATCAATDAATEAATFAATG\
+            AATHAATIAATJAATKAATLAATMAATNAATOAATQAATRAATSAATTAATUAATVAATWAATXAATYAATZAATaAATbAATc\
+            AATdAATeAATfAATgAAThAATiAATjAATkAATlAATmAATnAAToAATpAATqAATrAATsAATtAATuAATvAATwAATx\
+            AATyAATzAAT0AAT1AAT2AAT3AAT4AAT5AAT6AAT7AAT8AAT9AAT+AAT.AAUAAAUBAAUCAAUDAAUEAAUFAAUG\
+            AAUHAAUIAAUJAAUKAAULAAUMAAUNAAUOAAUPAAUQAAURAAUSAAUTAAUUAAUVAAUWAAUXAAUYAAUZAAUaAAUb\
+            AAUcAAUdAAUeAAUfAAUgAAUhAAUiAAUjAAUkAAUlAAUmAAUnAAUoAAUpAAUqAAUrAAUsAAUtAAUuAAUvAAUx\
+            AAVhAAUyAAViAAUzAAVjAAU0AAVkAAU1AAVlAAU2AAVmAAU3AAVnAAU4AAVoAAU5AAVpAAU6AAVqAAU7AAVr\
+            AAU8AAVsAAU9AAVtAAU+AAVuAAU.AAVvAAVAAAVwAAVBAAVxAAVCAAVyAAVDAAVzAAVEAAV0AAVFAAV1AAVG\
+            AAV2AAVHAAV3AAVIAAV4AAVJAAV5AAVKAAV6AAVLAAV7AAVMAAV8AAVNAAV9AAVOAAV+AAVPAAV.AAVQAAWA\
+            AAVRAAWBAAVSAAWCAAVTAAWDAAVUAAWEAAVVAAWFAAVWAAWGABCgAC0AABChAC0BABCiAC0CABCjAC0DABCk\
+            AC0EABClAC0FABCmAC0GABCnAC0HABCoAC0IABCpAC0JABCqAC0KABCrAC0LABCsAC0MABCtAC0NABCuAC0O\
+            ABCvAC0PABCwAC0QABCxAC0RABCyAC0SABCzAC0TABC0AC0UABC1AC0VABC2AC0WABC3AC0XABC4AC0YABC5\
+            AC0ZABC6AC0aABC7AC0bABC8AC0cABC9AC0dABC+AC0eABC.AC0fABDAAC0gABDBAC0hABDCAC0iABDDAC0j\
+            ABDEAC0kABDFAC0lABDHAC0nABDNAC0tABOgAKtwABOhAKtxABOiAKtyABOjAKtzABOkAKt0ABOlAKt1ABOm\
+            AKt2ABOnAKt3ABOoAKt4ABOpAKt5ABOqAKt6ABOrAKt7ABOsAKt8ABOtAKt9ABOuAKt+ABOvAKt.ABOwAKuA\
+            ABOxAKuBABOyAKuCABOzAKuDABO0AKuEABO1AKuFABO2AKuGABO3AKuHABO4AKuIABO5AKuJABO6AKuKABO7\
+            AKuLABO8AKuMABO9AKuNABO+AKuOABO.AKuPABPAAKuQABPBAKuRABPCAKuSABPDAKuTABPEAKuUABPFAKuV\
+            ABPGAKuWABPHAKuXABPIAKuYABPJAKuZABPKAKuaABPLAKubABPMAKucABPNAKudABPOAKueABPPAKufABPQ\
+            AKugABPRAKuhABPSAKuiABPTAKujABPUAKukABPVAKulABPWAKumABPXAKunABPYAKuoABPZAKupABPaAKuq\
+            ABPbAKurABPcAKusABPdAKutABPeAKuuABPfAKuvABPgAKuwABPhAKuxABPiAKuyABPjAKuzABPkAKu0ABPl\
+            AKu1ABPmAKu2ABPnAKu3ABPoAKu4ABPpAKu5ABPqAKu6ABPrAKu7ABPsAKu8ABPtAKu9ABPuAKu+ABPvAKu.\
+            ABPwABP4ABPxABP5ABPyABP6ABPzABP7ABP0ABP8ABP1ABP9AByJAByKAByQABDQAByRABDRABySABDSAByT\
+            ABDTAByUABDUAByVABDVAByWABDWAByXABDXAByYABDYAByZABDZAByaABDaABybABDbABycABDcABydABDd\
+            AByeABDeAByfABDfABygABDgAByhABDhAByiABDiAByjABDjABykABDkABylABDlABymABDmABynABDnAByo\
+            ABDoABypABDpAByqABDqAByrABDrABysABDsABytABDtAByuABDuAByvABDvABywABDwAByxABDxAByyABDy\
+            AByzABDzABy0ABD0ABy1ABD1ABy2ABD2ABy3ABD3ABy4ABD4ABy5ABD5ABy6ABD6ABy9ABD9ABy+ABD+ABy.\
+            ABD.AB4AAB4BAB4CAB4DAB4EAB4FAB4GAB4HAB4IAB4JAB4KAB4LAB4MAB4NAB4OAB4PAB4QAB4RAB4SAB4T\
+            AB4UAB4VAB4WAB4XAB4YAB4ZAB4aAB4bAB4cAB4dAB4eAB4fAB4gAB4hAB4iAB4jAB4kAB4lAB4mAB4nAB4o\
+            AB4pAB4qAB4rAB4sAB4tAB4uAB4vAB4wAB4xAB4yAB4zAB40AB41AB42AB43AB44AB45AB46AB47AB48AB49\
+            AB4+AB4.AB5AAB5BAB5CAB5DAB5EAB5FAB5GAB5HAB5IAB5JAB5KAB5LAB5MAB5NAB5OAB5PAB5QAB5RAB5S\
+            AB5TAB5UAB5VAB5WAB5XAB5YAB5ZAB5aAB5bAB5cAB5dAB5eAB5fAB5gAB5hAB5iAB5jAB5kAB5lAB5mAB5n\
+            AB5oAB5pAB5qAB5rAB5sAB5tAB5uAB5vAB5wAB5xAB5yAB5zAB50AB51AB52AB53AB54AB55AB56AB57AB58\
+            AB59AB5+AB5.AB6AAB6BAB6CAB6DAB6EAB6FAB6GAB6HAB6IAB6JAB6KAB6LAB6MAB6NAB6OAB6PAB6QAB6R\
+            AB6SAB6TAB6UAB6VAB6eAADfAB6gAB6hAB6iAB6jAB6kAB6lAB6mAB6nAB6oAB6pAB6qAB6rAB6sAB6tAB6u\
+            AB6vAB6wAB6xAB6yAB6zAB60AB61AB62AB63AB64AB65AB66AB67AB68AB69AB6+AB6.AB7AAB7BAB7CAB7D\
+            AB7EAB7FAB7GAB7HAB7IAB7JAB7KAB7LAB7MAB7NAB7OAB7PAB7QAB7RAB7SAB7TAB7UAB7VAB7WAB7XAB7Y\
+            AB7ZAB7aAB7bAB7cAB7dAB7eAB7fAB7gAB7hAB7iAB7jAB7kAB7lAB7mAB7nAB7oAB7pAB7qAB7rAB7sAB7t\
+            AB7uAB7vAB7wAB7xAB7yAB7zAB70AB71AB72AB73AB74AB75AB76AB77AB78AB79AB7+AB7.AB8IAB8AAB8J\
+            AB8BAB8KAB8CAB8LAB8DAB8MAB8EAB8NAB8FAB8OAB8GAB8PAB8HAB8YAB8QAB8ZAB8RAB8aAB8SAB8bAB8T\
+            AB8cAB8UAB8dAB8VAB8oAB8gAB8pAB8hAB8qAB8iAB8rAB8jAB8sAB8kAB8tAB8lAB8uAB8mAB8vAB8nAB84\
+            AB8wAB85AB8xAB86AB8yAB87AB8zAB88AB80AB89AB81AB8+AB82AB8.AB83AB9IAB9AAB9JAB9BAB9KAB9C\
+            AB9LAB9DAB9MAB9EAB9NAB9FAB9ZAB9RAB9bAB9TAB9dAB9VAB9fAB9XAB9oAB9gAB9pAB9hAB9qAB9iAB9r\
+            AB9jAB9sAB9kAB9tAB9lAB9uAB9mAB9vAB9nAB+IAB+AAB+JAB+BAB+KAB+CAB+LAB+DAB+MAB+EAB+NAB+F\
+            AB+OAB+GAB+PAB+HAB+YAB+QAB+ZAB+RAB+aAB+SAB+bAB+TAB+cAB+UAB+dAB+VAB+eAB+WAB+fAB+XAB+o\
+            AB+gAB+pAB+hAB+qAB+iAB+rAB+jAB+sAB+kAB+tAB+lAB+uAB+mAB+vAB+nAB+4AB+wAB+5AB+xAB+6AB9w\
+            AB+7AB9xAB+8AB+zAB.IAB9yAB.JAB9zAB.KAB90AB.LAB91AB.MAB.DAB.YAB.QAB.ZAB.RAB.aAB92AB.b\
+            AB93AB.oAB.gAB.pAB.hAB.qAB96AB.rAB97AB.sAB.lAB.4AB94AB.5AB95AB.6AB98AB.7AB99AB.8AB.z\
+            ACEmAAPJACEqAABrACErAADlACEyACFOACFgACFwACFhACFxACFiACFyACFjACFzACFkACF0ACFlACF1ACFm\
+            ACF2ACFnACF3ACFoACF4ACFpACF5ACFqACF6ACFrACF7ACFsACF8ACFtACF9ACFuACF+ACFvACF.ACGDACGE\
+            ACS2ACTQACS3ACTRACS4ACTSACS5ACTTACS6ACTUACS7ACTVACS8ACTWACS9ACTXACS+ACTYACS.ACTZACTA\
+            ACTaACTBACTbACTCACTcACTDACTdACTEACTeACTFACTfACTGACTgACTHACThACTIACTiACTJACTjACTKACTk\
+            ACTLACTlACTMACTmACTNACTnACTOACToACTPACTpACwAACwwACwBACwxACwCACwyACwDACwzACwEACw0ACwF\
+            ACw1ACwGACw2ACwHACw3ACwIACw4ACwJACw5ACwKACw6ACwLACw7ACwMACw8ACwNACw9ACwOACw+ACwPACw.\
+            ACwQACxAACwRACxBACwSACxCACwTACxDACwUACxEACwVACxFACwWACxGACwXACxHACwYACxIACwZACxJACwa\
+            ACxKACwbACxLACwcACxMACwdACxNACweACxOACwfACxPACwgACxQACwhACxRACwiACxSACwjACxTACwkACxU\
+            ACwlACxVACwmACxWACwnACxXACwoACxYACwpACxZACwqACxaACwrACxbACwsACxcACwtACxdACwuACxeACwv\
+            ACxfACxgACxhACxiAAJrACxjAB19ACxkAAJ9ACxnACxoACxpACxqACxrACxsACxtAAJRACxuAAJxACxvAAJQ\
+            ACxwAAJSACxyACxzACx1ACx2ACx+AAI.ACx.AAJAACyAACyBACyCACyDACyEACyFACyGACyHACyIACyJACyK\
+            ACyLACyMACyNACyOACyPACyQACyRACySACyTACyUACyVACyWACyXACyYACyZACyaACybACycACydACyeACyf\
+            ACygACyhACyiACyjACykACylACymACynACyoACypACyqACyrACysACytACyuACyvACywACyxACyyACyzACy0\
+            ACy1ACy2ACy3ACy4ACy5ACy6ACy7ACy8ACy9ACy+ACy.ACzAACzBACzCACzDACzEACzFACzGACzHACzIACzJ\
+            ACzKACzLACzMACzNACzOACzPACzQACzRACzSACzTACzUACzVACzWACzXACzYACzZACzaACzbACzcACzdACze\
+            ACzfACzgACzhACziACzjACzrACzsACztACzuACzyACzzAKZAAKZBAKZCAKZDAKZEAKZFAKZGAKZHAKZIAKZJ\
+            AKZKAKZLAKZMAKZNAKZOAKZPAKZQAKZRAKZSAKZTAKZUAKZVAKZWAKZXAKZYAKZZAKZaAKZbAKZcAKZdAKZe\
+            AKZfAKZgAKZhAKZiAKZjAKZkAKZlAKZmAKZnAKZoAKZpAKZqAKZrAKZsAKZtAKaAAKaBAKaCAKaDAKaEAKaF\
+            AKaGAKaHAKaIAKaJAKaKAKaLAKaMAKaNAKaOAKaPAKaQAKaRAKaSAKaTAKaUAKaVAKaWAKaXAKaYAKaZAKaa\
+            AKabAKciAKcjAKckAKclAKcmAKcnAKcoAKcpAKcqAKcrAKcsAKctAKcuAKcvAKcyAKczAKc0AKc1AKc2AKc3\
+            AKc4AKc5AKc6AKc7AKc8AKc9AKc+AKc.AKdAAKdBAKdCAKdDAKdEAKdFAKdGAKdHAKdIAKdJAKdKAKdLAKdM\
+            AKdNAKdOAKdPAKdQAKdRAKdSAKdTAKdUAKdVAKdWAKdXAKdYAKdZAKdaAKdbAKdcAKddAKdeAKdfAKdgAKdh\
+            AKdiAKdjAKdkAKdlAKdmAKdnAKdoAKdpAKdqAKdrAKdsAKdtAKduAKdvAKd5AKd6AKd7AKd8AKd9AB15AKd+\
+            AKd.AKeAAKeBAKeCAKeDAKeEAKeFAKeGAKeHAKeLAKeMAKeNAAJlAKeQAKeRAKeSAKeTAKeWAKeXAKeYAKeZ\
+            AKeaAKebAKecAKedAKeeAKefAKegAKehAKeiAKejAKekAKelAKemAKenAKeoAKepAKeqAAJmAKerAAJcAKes\
+            AAJhAKetAAJsAKeuAAJqAKewAAKeAKexAAKHAKeyAAKdAKezAKtTAKe0AKe1AKe2AKe3AKe4AKe5AKe6AKe7\
+            AKe8AKe9AKe+AKe.AKfAAKfBAKfCAKfDAKfEAKeUAKfFAAKCAKfGAB2OAKfHAKfIAKfJAKfKAKfLAAJkAKfM\
+            AKfNAKfOAKfPAKfQAKfRAKfSAKfTAKfUAKfVAKfWAKfXAKfYAKfZAKfaAKfbAKfcAAGbAKf1AKf2AP8hAP9B\
+            AP8iAP9CAP8jAP9DAP8kAP9EAP8lAP9FAP8mAP9GAP8nAP9HAP8oAP9IAP8pAP9JAP8qAP9KAP8rAP9LAP8s\
+            AP9MAP8tAP9NAP8uAP9OAP8vAP9PAP8wAP9QAP8xAP9RAP8yAP9SAP8zAP9TAP80AP9UAP81AP9VAP82AP9W\
+            AP83AP9XAP84AP9YAP85AP9ZAP86AP9aAQQAAQQoAQQBAQQpAQQCAQQqAQQDAQQrAQQEAQQsAQQFAQQtAQQG\
+            AQQuAQQHAQQvAQQIAQQwAQQJAQQxAQQKAQQyAQQLAQQzAQQMAQQ0AQQNAQQ1AQQOAQQ2AQQPAQQ3AQQQAQQ4\
+            AQQRAQQ5AQQSAQQ6AQQTAQQ7AQQUAQQ8AQQVAQQ9AQQWAQQ+AQQXAQQ.AQQYAQRAAQQZAQRBAQQaAQRCAQQb\
+            AQRDAQQcAQREAQQdAQRFAQQeAQRGAQQfAQRHAQQgAQRIAQQhAQRJAQQiAQRKAQQjAQRLAQQkAQRMAQQlAQRN\
+            AQQmAQROAQQnAQRPAQSwAQTYAQSxAQTZAQSyAQTaAQSzAQTbAQS0AQTcAQS1AQTdAQS2AQTeAQS3AQTfAQS4\
+            AQTgAQS5AQThAQS6AQTiAQS7AQTjAQS8AQTkAQS9AQTlAQS+AQTmAQS.AQTnAQTAAQToAQTBAQTpAQTCAQTq\
+            AQTDAQTrAQTEAQTsAQTFAQTtAQTGAQTuAQTHAQTvAQTIAQTwAQTJAQTxAQTKAQTyAQTLAQTzAQTMAQT0AQTN\
+            AQT1AQTOAQT2AQTPAQT3AQTQAQT4AQTRAQT5AQTSAQT6AQTTAQT7AQVwAQWXAQVxAQWYAQVyAQWZAQVzAQWa\
+            AQV0AQWbAQV1AQWcAQV2AQWdAQV3AQWeAQV4AQWfAQV5AQWgAQV6AQWhAQV8AQWjAQV9AQWkAQV+AQWlAQV.\
+            AQWmAQWAAQWnAQWBAQWoAQWCAQWpAQWDAQWqAQWEAQWrAQWFAQWsAQWGAQWtAQWHAQWuAQWIAQWvAQWJAQWw\
+            AQWKAQWxAQWMAQWzAQWNAQW0AQWOAQW1AQWPAQW2AQWQAQW3AQWRAQW4AQWSAQW5AQWUAQW7AQWVAQW8AQyA\
+            AQzAAQyBAQzBAQyCAQzCAQyDAQzDAQyEAQzEAQyFAQzFAQyGAQzGAQyHAQzHAQyIAQzIAQyJAQzJAQyKAQzK\
+            AQyLAQzLAQyMAQzMAQyNAQzNAQyOAQzOAQyPAQzPAQyQAQzQAQyRAQzRAQySAQzSAQyTAQzTAQyUAQzUAQyV\
+            AQzVAQyWAQzWAQyXAQzXAQyYAQzYAQyZAQzZAQyaAQzaAQybAQzbAQycAQzcAQydAQzdAQyeAQzeAQyfAQzf\
+            AQygAQzgAQyhAQzhAQyiAQziAQyjAQzjAQykAQzkAQylAQzlAQymAQzmAQynAQznAQyoAQzoAQypAQzpAQyq\
+            AQzqAQyrAQzrAQysAQzsAQytAQztAQyuAQzuAQyvAQzvAQywAQzwAQyxAQzxAQyyAQzyAQ1QAQ1wAQ1RAQ1x\
+            AQ1SAQ1yAQ1TAQ1zAQ1UAQ10AQ1VAQ11AQ1WAQ12AQ1XAQ13AQ1YAQ14AQ1ZAQ15AQ1aAQ16AQ1bAQ17AQ1c\
+            AQ18AQ1dAQ19AQ1eAQ1+AQ1fAQ1.AQ1gAQ2AAQ1hAQ2BAQ1iAQ2CAQ1jAQ2DAQ1kAQ2EAQ1lAQ2FARigARjA\
+            ARihARjBARiiARjCARijARjDARikARjEARilARjFARimARjGARinARjHARioARjIARipARjJARiqARjKARir\
+            ARjLARisARjMARitARjNARiuARjOARivARjPARiwARjQARixARjRARiyARjSARizARjTARi0ARjUARi1ARjV\
+            ARi2ARjWARi3ARjXARi4ARjYARi5ARjZARi6ARjaARi7ARjbARi8ARjcARi9ARjdARi+ARjeARi.ARjfAW5A\
+            AW5gAW5BAW5hAW5CAW5iAW5DAW5jAW5EAW5kAW5FAW5lAW5GAW5mAW5HAW5nAW5IAW5oAW5JAW5pAW5KAW5q\
+            AW5LAW5rAW5MAW5sAW5NAW5tAW5OAW5uAW5PAW5vAW5QAW5wAW5RAW5xAW5SAW5yAW5TAW5zAW5UAW50AW5V\
+            AW51AW5WAW52AW5XAW53AW5YAW54AW5ZAW55AW5aAW56AW5bAW57AW5cAW58AW5dAW59AW5eAW5+AW5fAW5.\
+            AW6gAW67AW6hAW68AW6iAW69AW6jAW6+AW6kAW6.AW6lAW7AAW6mAW7BAW6nAW7CAW6oAW7DAW6pAW7EAW6q\
+            AW7FAW6rAW7GAW6sAW7HAW6tAW7IAW6uAW7JAW6vAW7KAW6wAW7LAW6xAW7MAW6yAW7NAW6zAW7OAW60AW7P\
+            AW61AW7QAW62AW7RAW63AW7SAW64AW7TAekAAekiAekBAekjAekCAekkAekDAeklAekEAekmAekFAeknAekG\
+            AekoAekHAekpAekIAekqAekJAekrAekKAeksAekLAektAekMAekuAekNAekvAekOAekwAekPAekxAekQAeky\
+            AekRAekzAekSAek0AekTAek1AekUAek2AekVAek3AekWAek4AekXAek5AekYAek6AekZAek7AekaAek8Aekb\
+            Aek9AekcAek+AekdAek.AekeAelAAekfAelBAekgAelCAekhAelD";
+        static LOWER_ROWS: &str = "\
+            AAEwAABpAAMHAAAAC";
 
 "#;
 
 /// The rest of the floor, after the demand-only case-mapping block.
-const CORE_PRELUDE_AFTER_CASEMAP: &str = r#"
-        /// `is_alphanumeric` answer with here, over exactly the blocks
-        /// `lower_scalar`/`upper_scalar` cover (ASCII, Latin-1 supplement,
-        /// Greek, Cyrillic, plus `ı`/`ſ`) and ASCII digits for alphanumeric: a
-        /// letter outside those blocks — CJK, Arabic, Hebrew — reads as
-        /// non-alphanumeric here where rustc counts it, which is the same
-        /// named divergence as the single-offset blocks above.
+const CORE_PRELUDE_AFTER_CASEMAP: &str = r#"        /// The case predicates `char::is_lowercase` / `is_uppercase` /
+        /// `is_alphanumeric` answer with here, over four blocks (ASCII, the
+        /// Latin-1 supplement, Greek, Cyrillic) plus `ı`/`ſ`, and ASCII digits
+        /// for alphanumeric. That list is narrower than `CaseMap`, which answers
+        /// what rustc answers for every scalar: a letter outside these blocks —
+        /// Armenian's, Georgian's, Cherokee's, a CJK ideograph, an Arabic letter
+        /// — reads as non-alphanumeric here where rustc counts it. Closing the
+        /// predicate wants rustc's property table, which is a second table
+        /// answering a second question; the mapping and the predicate are
+        /// separate units, and this one is the mapping.
         pub fn is_lowercase_char(c: char) -> bool {
             let n = c as u32;
             (n >= 97 && n <= 122)
@@ -1166,7 +1246,18 @@ const CORE_PRELUDE_AFTER_CASEMAP: &str = r#"
         pub trait Write {
             fn write_str(&mut self, s: &str) -> Result;
 
-            fn write_char(&mut self, c: char) -> Result;
+            /// rustc's provided `write_char`: one scalar, encoded as UTF-8 by
+            /// appending it to a string, then handed to `write_str`. A sink that
+            /// writes only `write_str` — which is every sink in rustc's own tree —
+            /// omits this method, and a call to it on such a sink runs this body
+            /// instantiated at that type (`anyhow`'s `Indented` is one). The
+            /// declaration has to carry the body for that to hold: an impl owes
+            /// only what the declaration did not provide.
+            fn write_char(&mut self, c: char) -> Result {
+                let mut text = String::new();
+                text.push(c);
+                self.write_str(text.as_str())
+            }
 
             fn write_fmt(&mut self, args: Arguments<'_>) -> Result {
                 self.write_str(args.text.as_str())
@@ -1176,8 +1267,9 @@ const CORE_PRELUDE_AFTER_CASEMAP: &str = r#"
         /// `impl Write for String`: rustc's sink for text built up in memory, and
         /// the receiver a crate renders into before it hands the bytes on. Both
         /// methods append and answer `Ok(())`, which is the `fmt::Result` a `?`
-        /// after the call propagates; rustc provides `write_char` on the trait and
-        /// this build declares it required, so the impl writes it.
+        /// after the call propagates. `write_char` is provided by the declaration
+        /// above, but this impl writes it anyway: `push` appends a scalar without
+        /// the intermediate string the provided body builds.
         impl Write for String {
             fn write_str(&mut self, s: &str) -> Result {
                 self.push_str(s);
@@ -1468,8 +1560,14 @@ const CORE_FMT_BUILDERS: &str = r#"
 /// used to end on. Spliced whether or not the builders were, so a crate that names
 /// `Debug` sees the floor it always saw and one that names neither loses only the
 /// builders.
-const CORE_PRELUDE_AFTER_FMT: &str = r#"
-        /// `impl Debug for` the scalars and the two text types, which are what a
+/// The scalar `Debug` impls and the two macros that write the integer ones.
+///
+/// Reached from a *format string* rather than a name: `println!("{:?}", x)` needs the
+/// impl for `x`'s type while the crate spells nothing a name scan can read. The gate is
+/// the builders' decision — a `#[derive(Debug)]` formats its fields through them — plus
+/// a scan of the crate's literals for a `?` placeholder and of its text for the macros
+/// that format their arguments with one.
+const CORE_DEBUG_IMPLS: &str = r#"        /// `impl Debug for` the scalars and the two text types, which are what a
         /// builder's `field` takes most often.
         ///
         /// rustc reaches these through a leaf the placeholder itself selects
@@ -1539,8 +1637,10 @@ const CORE_PRELUDE_AFTER_FMT: &str = r#"
                 f.write_str_debug(self.as_bytes());
                 Result::Ok(())
             }
-        }
-    }
+        }"#;
+
+/// [`CORE_PRELUDE_AFTER_FMT`] after the scalar `Debug` impls: the close of `core::fmt`.
+const CORE_PRELUDE_AFTER_FMT: &str = r#"    }
 "#;
 
 /// `core::str`'s module: the `FromStr` impls, the scalar iterators and `ParseError`.
@@ -1556,6 +1656,8 @@ const CORE_STR: &str = r#"
     /// `ParseError` below. A parser in a crate answers it with its own error type,
     /// which is how `semver`'s `Version` implements it.
     pub mod str {
+        use crate::std::result::Result;
+
         pub struct ParseError {
             pub code: i64,
         }
@@ -1800,6 +1902,35 @@ const CORE_STR: &str = r#"
                 self.index += 1;
                 Some(byte)
             }
+
+            /// How many bytes are left, which is rustc's `ExactSizeIterator::len`
+            /// for this type: a byte step consumes exactly one, so the count is the
+            /// text's remaining length and needs no walk. It is written here as an
+            /// inherent method as well as the trait's, because `core::str` is
+            /// spliced for every crate that names text while the trait is spliced
+            /// only for a crate that names `ExactSizeIterator` — and `proc-macro2`
+            /// asks `s.bytes().len()` without ever writing that name.
+            pub fn len(&self) -> usize {
+                self.text.len() - self.index
+            }
+        }
+
+        /// `Bytes` is an `Iterator` over `u8`, which is what `collect`, `map` and
+        /// a generic consumer ask of it; the inherent `next` above is the step. A
+        /// `for` loop over one already walked the inherent method, and rustc spells
+        /// the same walk through this impl, so the item type is the only thing the
+        /// two spellings do not share.
+        impl<'a> Iterator for Bytes<'a> {
+            type Item = u8;
+
+            fn next(&mut self) -> Option<u8> {
+                if self.index >= self.text.len() {
+                    return None;
+                }
+                let byte = self.text.as_bytes()[self.index];
+                self.index += 1;
+                Some(byte)
+            }
         }
 
         /// A one-step lookahead over char indices: `peek` caches the next
@@ -1912,21 +2043,58 @@ const CORE_STR: &str = r#"
     }"#;
 
 /// [`CORE_PRELUDE_AFTER_FMT`] after the `core::str` module.
-const CORE_PRELUDE_AFTER_STR: &str = r#"
-
-    /// `core::num`: the non-zero integer wrappers, `Wrapping` and the float kinds.
+/// `core::num`: the integer wrappers, the float kinds and the conversion error.
+///
+/// Split out of the part that carried it and spliced between that part's halves. The
+/// part also carries `core`'s closing braces: pushed after the whole of it, `pub mod
+/// num` sits at the crate root and every `core::num` name refuses while the floor's
+/// bytes look right.
+const CORE_NUM: &str = r#"    /// `core::num`: the non-zero integer wrappers, `Wrapping`, `Saturating` and
+    /// the float kinds.
     ///
-    /// `NonZeroU8`, `NonZeroU64` and `NonZeroUsize` are plain structs over their integer: a
-    /// build of them is an ordinary value with a field, `get` reads it back, and
-    /// `new` answers `None` for zero. rustc's versions carry a niche optimisation
-    /// this build's layouts do not; `compiler/corpus/README.md` names that.
-    /// `NonZeroU8` is the one `proc-macro2`'s literal escaper reaches
-    /// (`src/rustc_literal_escaper.rs`: the byte half of an escape comes back as
-    /// `NonZeroU8::new(byte)` and is read with `get()`).
+    /// `NonZero*` is one shape written twelve times: a private field of the
+    /// integer, `new_unchecked`, `new` answering `None` for zero, `get`, and the
+    /// bit reads the crates call on a wrapper as they call them on the integer.
+    /// rustc's versions carry a niche optimisation this build's layouts do not;
+    /// `compiler/corpus/README.md` names that. `serde_core` names all twelve
+    /// (`src/ser/impls.rs`: `nonzero_integers! { NonZeroI8, … }`, and
+    /// `src/de/impls.rs`: `impl<'de> Deserialize<'de> for num::NonZeroI8`), and
+    /// `proc-macro2`'s literal escaper keeps the byte half of an escape in a
+    /// `NonZeroU8` (`src/rustc_literal_escaper.rs`), so a member declared with a
+    /// method another lacks is a wall for the crate that reads it.
+    ///
+    /// `Wrapping` and `Saturating` are rustc's tuple structs over the integer —
+    /// `Wrapping(v)`, `Saturating(v)`, and `self.0` — and their operators are
+    /// **not** the same answer as each other, which is why both are here: a crate
+    /// that writes `Saturating(250u8) + Saturating(10u8)` means `255` and one that
+    /// writes `Wrapping(250u8) + Wrapping(10u8)` means `4`. Each operator is the
+    /// integer's own method of that meaning (`saturating_add`, `wrapping_add`), so
+    /// neither wrapper can answer with the other's arithmetic and the two cannot
+    /// drift apart. The operators are written once per width rather than once over
+    /// `T: Add`, because `wrapping_add` and `saturating_add` are on the widths and a
+    /// bound cannot name them; the width is the transcription's only parameter.
+    ///
+    /// The twelve `radix_*` functions are what `<int>::from_str_radix` is rewritten
+    /// into: one digit loop over a `u128` magnitude, and one judgement per width of
+    /// what that width can hold — `csv`'s `deserialize_int` is the demander, at
+    /// `<$inttype>::from_str_radix(digits, 16)`. They are declared here rather than
+    /// lowered as an intrinsic because a parse is a loop over digits and the
+    /// front end reads Rust.
     pub mod num {
-        pub struct Wrapping<T> {
-            pub value: T,
-        }
+
+        /// `core::num::Wrapping<T>`: rustc's tuple struct over its integer. A
+        /// crate writes `Wrapping(v)` and reads the value back through `.0`
+        /// (`serde_core`'s `Serialize for Wrapping<T>` is `self.0.serialize(..)`),
+        /// and `clap_builder` writes the type as `std::num::Wrapping<T>` in an
+        /// impl header.
+        #[derive(Copy, Clone)]
+        pub struct Wrapping<T>(pub T);
+
+        /// `core::num::Saturating<T>`: rustc's tuple struct over its integer.
+        /// `serde_core` builds one from a visit (`Ok(Saturating(v))`) and reads
+        /// `self.0` back, and `clap_builder` writes the type in an impl header.
+        #[derive(Copy, Clone)]
+        pub struct Saturating<T>(pub T);
 
         /// `core::num::FpCategory`: the five kinds `f32`/`f64` values fall into,
         /// in rustc's declaration order because the tag `classify` answers is an
@@ -1941,125 +2109,20 @@ const CORE_PRELUDE_AFTER_STR: &str = r#"
             Normal,
         }
 
-        /// rustc's `Saturating<T>` is a tuple struct over its integer: a crate
-        /// constructs it as `Saturating(v)` and reads the value back through `.0`,
-        /// which is the whole surface `serde_core` reaches (`impl<T: Serialize>
-        /// Serialize for Saturating<T>` reads `self.0`). The arithmetic that
-        /// saturates — `Add`, `Sub`, `Mul`, `Div`, `Rem`, `Not`, the bitwise ops —
-        /// is **not** declared: a crate that writes `a + b` meets the ordinary
-        /// `E0277 no implementation for Saturating<u8>: Add` rather than a
-        /// wrapping add that quietly answers the wrong number.
-        pub struct Saturating<T>(pub T);
+        /// The wrapper operators — `Add`, `Sub`, `Mul`, `Div`, `Rem` and a signed
+        /// `Neg` for `Wrapping` and `Saturating`, per width — live in the
+        /// `core_num_ops` fragment (`prelude.rs`) rather than here: an impl set is
+        /// 84 rows and ~90 methods, and the always-spliced floor is paid for by
+        /// every program, `fn main() {}` included. The fragment is kept when a crate
+        /// names `Wrapping` or `Saturating`, which is the only way to reach one.
 
-        #[derive(Copy, Clone)]
-        pub struct NonZeroU8 {
-            value: u8,
-        }
-
-        impl NonZeroU8 {
-            pub fn new_unchecked(value: u8) -> NonZeroU8 {
-                NonZeroU8 { value }
-            }
-
-            pub fn new(value: u8) -> Option<NonZeroU8> {
-                if value == 0 {
-                    None
-                } else {
-                    Some(NonZeroU8 { value })
-                }
-            }
-
-            pub fn get(&self) -> u8 {
-                self.value
-            }
-
-            pub fn leading_zeros(&self) -> u32 {
-                self.value.leading_zeros()
-            }
-
-            pub fn trailing_zeros(&self) -> u32 {
-                self.value.trailing_zeros()
-            }
-        }
-
-        #[derive(Copy, Clone)]
-        pub struct NonZeroU64 {
-            value: u64,
-        }
-
-        impl NonZeroU64 {
-            /// The value is promised non-zero by the caller; there is no check in
-            /// rustc's version either.
-            pub fn new_unchecked(value: u64) -> NonZeroU64 {
-                NonZeroU64 { value }
-            }
-
-            pub fn new(value: u64) -> Option<NonZeroU64> {
-                if value == 0 {
-                    None
-                } else {
-                    Some(NonZeroU64 { value })
-                }
-            }
-
-            pub fn get(&self) -> u64 {
-                self.value
-            }
-
-            pub fn leading_zeros(&self) -> u32 {
-                self.value.leading_zeros()
-            }
-
-            pub fn trailing_zeros(&self) -> u32 {
-                self.value.trailing_zeros()
-            }
-        }
-
-        #[derive(Copy, Clone)]
-        pub struct NonZeroUsize {
-            value: usize,
-        }
-
-        impl NonZeroUsize {
-            pub fn new_unchecked(value: usize) -> NonZeroUsize {
-                NonZeroUsize { value }
-            }
-
-            pub fn new(value: usize) -> Option<NonZeroUsize> {
-                if value == 0 {
-                    None
-                } else {
-                    Some(NonZeroUsize { value })
-                }
-            }
-
-            pub fn get(&self) -> usize {
-                self.value
-            }
-
-            pub fn leading_zeros(&self) -> u32 {
-                self.value.leading_zeros()
-            }
-
-            pub fn trailing_zeros(&self) -> u32 {
-                self.value.trailing_zeros()
-            }
-        }
-
-        /// The rest of the family, which is one shape written nine times: a
-        /// private field of the integer, `new_unchecked`, `new` answering `None`
-        /// for zero, and `get`. `serde_core` names all twelve
-        /// (`src/ser/impls.rs`: `nonzero_integers! { NonZeroI8, … }`, and
-        /// `src/de/impls.rs`: `impl<'de> Deserialize<'de> for num::NonZeroI8`), so
-        /// a member declared with a method another lacks is a wall for a crate
-        /// that reads that member's value rather than a cheap one.
-        ///
-        /// One transcription writes the nine because the members are one shape:
-        /// hand-copying the block is how `NonZeroU16` and `NonZeroI16` drift a
-        /// width or a zero check apart. The body builds `Self { value }` rather
-        /// than `$name { value }`, so no struct literal in the transcription has a
-        /// metavariable for its head — a brace after one is read by position
-        /// (`compiler/corpus/README.md`, the macro section) rather than by grammar.
+        /// The twelve members of the `NonZero*` family, one transcription: the
+        /// members are one shape, and hand-copying the block is how `NonZeroU16`
+        /// and `NonZeroI16` drift a width or a zero check apart. The body builds
+        /// `Self { value }` rather than `$name { value }`, so no struct literal in
+        /// the transcription has a metavariable for its head — a brace after one is
+        /// read by position (`compiler/corpus/README.md`, the macro section) rather
+        /// than by grammar.
         macro_rules! nonzero_integers {
             ($($name:ident($int:ty)),* $(,)?) => {
                 $(
@@ -2087,6 +2150,18 @@ const CORE_PRELUDE_AFTER_STR: &str = r#"
                             self.value
                         }
 
+                        pub fn leading_zeros(&self) -> u32 {
+                            self.value.leading_zeros()
+                        }
+
+                        pub fn trailing_zeros(&self) -> u32 {
+                            self.value.trailing_zeros()
+                        }
+
+                        pub fn count_ones(&self) -> u32 {
+                            self.value.count_ones()
+                        }
+
                         fn build(value: $int) -> $name {
                             Self { value }
                         }
@@ -2096,9 +2171,12 @@ const CORE_PRELUDE_AFTER_STR: &str = r#"
         }
 
         nonzero_integers! {
+            NonZeroU8(u8),
             NonZeroU16(u16),
             NonZeroU32(u32),
+            NonZeroU64(u64),
             NonZeroU128(u128),
+            NonZeroUsize(usize),
             NonZeroI8(i8),
             NonZeroI16(i16),
             NonZeroI32(i32),
@@ -2107,6 +2185,10 @@ const CORE_PRELUDE_AFTER_STR: &str = r#"
             NonZeroIsize(isize),
         }
 
+        /// The twelve `from_str_radix` bodies live in the `core_num_ops`
+        /// fragment: a crate that never writes `from_str_radix` should not pay for
+        /// a digit loop per width, and the checker looks the body up there by the
+        /// width the receiver names.
         /// `core::num::TryFromIntError`: the `Err` payload of every integer
         /// conversion that can lose a value, so `u8::try_from(300i32)` answers
         /// `Result<u8, TryFromIntError>` and a crate may name that type in an
@@ -2117,34 +2199,20 @@ const CORE_PRELUDE_AFTER_STR: &str = r#"
         pub struct TryFromIntError {
             _private: u8,
         }
-    }
+    }"#;
 
-    /// `core::borrow`: rustc declares `Borrow` in `core` and re-exports it at
-    /// `alloc::borrow` and `std::borrow`, so a crate may write any of the three
-    /// paths. This build declares the trait once in the `alloc` crate's `borrow`
-    /// module; this is the `core` spelling of that one trait, added because
-    /// serde_json reads `use core::borrow::Borrow;` (`src/map.rs:19`).
-    pub mod borrow {
-        pub use crate::__busty_alloc_crate::borrow::Borrow;
-    }
-
-    /// `core::ptr`: the non-null pointer wrapper.
-    ///
-    /// A `NonNull<T>` is one address, which this build stores as `*mut u8` and
-    /// instantiates by any type: the pointer's pointee type is not carried, so
-    /// `NonNull<u8>` and `NonNull<u64>` are the same eight bytes. `new_unchecked`
-    /// takes the `*mut u8` a cast produced, `new` answers `None` for a null address,
-    /// and `as_ptr`/`as_mut_ptr` hand the address back. `ptr::read`, `ptr::write`
-    /// and the rest of the module's functions are not declared: a raw pointer to a
-    /// type parameter is a shape this build does not lay out.
-    pub mod ptr {
+/// [`CORE_PRELUDE_AFTER_FMT`] after the `core::str` module.
+/// `core::ptr`: the non-null wrapper and the module's free functions, spliced for a
+/// crate that names `ptr` or `NonNull` (see `names_ptr`).
+///
+const CORE_PTR: &str = r#"pub mod ptr {
         pub struct NonNull<T> {
-            pointer: *mut u8,
+            pointer: *mut T,
         }
 
         // Copy and Clone by hand rather than by derive: the derive adds `T: Copy`
         // to the impl, and the pointer is the only field — a `NonNull<NotCopy>` is
-        // still two words that copy.
+        // still one word that copies.
         impl<T> Copy for NonNull<T> {}
 
         impl<T> Clone for NonNull<T> {
@@ -2153,12 +2221,33 @@ const CORE_PRELUDE_AFTER_STR: &str = r#"
             }
         }
 
+        // `NonNull::from(&x)` / `from(&mut x)`: rustc's two `From` impls, which is
+        // how anyhow builds every pointer it holds (`NonNull::from(Box::leak(p))`).
+        impl<T> From<&T> for NonNull<T> {
+            fn from(reference: &T) -> NonNull<T> {
+                NonNull { pointer: reference as *const T as *mut T }
+            }
+        }
+
+        impl<T> From<&mut T> for NonNull<T> {
+            fn from(reference: &mut T) -> NonNull<T> {
+                NonNull { pointer: reference as *mut T }
+            }
+        }
+
         impl<T> NonNull<T> {
-            pub fn new_unchecked(pointer: *mut u8) -> NonNull<T> {
+            /// The aligned address of a pointer that is never dereferenced: rustc
+            /// uses the pointee's alignment as the witness that the pointer is
+            /// non-null, and this build keeps that witness the same address.
+            pub fn dangling() -> NonNull<T> {
+                NonNull { pointer: core::mem::align_of::<T>() as *mut T }
+            }
+
+            pub fn new_unchecked(pointer: *mut T) -> NonNull<T> {
                 NonNull { pointer }
             }
 
-            pub fn new(pointer: *mut u8) -> Option<NonNull<T>> {
+            pub fn new(pointer: *mut T) -> Option<NonNull<T>> {
                 if pointer as usize == 0 {
                     None
                 } else {
@@ -2166,23 +2255,82 @@ const CORE_PRELUDE_AFTER_STR: &str = r#"
                 }
             }
 
-            pub fn as_ptr(&self) -> *mut u8 {
+            pub fn as_ptr(&self) -> *mut T {
                 self.pointer
             }
 
-            pub fn as_mut_ptr(&mut self) -> *mut u8 {
+            pub fn as_mut_ptr(&self) -> *mut T {
                 self.pointer
+            }
+
+            /// The address, as rustc's `NonZero<usize>`: the wrapper is
+            /// non-null by construction, so the answer is the value that says so
+            /// rather than a `usize` the caller would have to re-check.
+            pub fn addr(&self) -> core::num::NonZeroUsize {
+                core::num::NonZeroUsize::new_unchecked(self.pointer.addr())
+            }
+
+            /// The pointee, borrowed for as long as the wrapper is: the caller
+            /// promises the pointer outlives the borrow and points at a live `T`.
+            pub unsafe fn as_ref(&self) -> &T {
+                unsafe { &*self.pointer }
+            }
+
+            pub unsafe fn as_mut(&mut self) -> &mut T {
+                unsafe { &mut *self.pointer }
+            }
+
+            /// The same address pointing at a `U`. A pointer here is one word and
+            /// carries no pointee type, so the rename moves nothing.
+            pub fn cast<U>(self) -> NonNull<U> {
+                let address = self.pointer as usize;
+                NonNull { pointer: address as *mut U }
+            }
+
+            pub unsafe fn add(self, count: usize) -> NonNull<T> {
+                unsafe { NonNull { pointer: self.pointer.add(count) } }
+            }
+
+            pub unsafe fn sub(self, count: usize) -> NonNull<T> {
+                unsafe { NonNull { pointer: self.pointer.sub(count) } }
+            }
+
+            pub unsafe fn offset(self, count: isize) -> NonNull<T> {
+                unsafe { NonNull { pointer: self.pointer.offset(count) } }
             }
         }
-    }
 
+        /// The zero address, as a `*const T`: nothing is stored at it, and the
+        /// only thing a caller may do with it here is compare it.
+        pub fn null<T>() -> *const T {
+            0 as *const T
+        }
+
+        pub fn null_mut<T>() -> *mut T {
+            0 as *mut T
+        }
+
+        /// Two raw pointers for the same address. On a sized `T` that is the whole
+        /// of rustc's comparison, which is what a crate means when it asks whether
+        /// two of its own pointers name the same place.
+        pub fn eq<T>(a: *const T, b: *const T) -> bool {
+            a as usize == b as usize
+        }
+    }
+"#;
+
+/// The floor, from `core::usize` on.
+/// `core::usize` and `core::isize`.
+const CORE_PRELUDE_AFTER_PTR: &str = r#"
     /// `core::usize` and `core::isize`: the modules rustc re-exports the
     /// primitives' constants under, so `use core::usize;` names one.
     pub mod usize {}
 
     pub mod isize {}
+"#;
 
-    /// `core::hint`: `unreachable_unchecked` is undefined behaviour in rustc,
+/// `core::hint`: the two functions whose bodies are promises rather than work.
+const CORE_HINT: &str = r#"    /// `core::hint`: `unreachable_unchecked` is undefined behaviour in rustc,
     /// which is a promise this build cannot keep — the branch that calls it
     /// diverges here rather than falling through, so a program that reaches
     /// it stops instead of continuing on invented values.
@@ -2211,88 +2359,6 @@ const CORE_PRELUDE_AFTER_STR: &str = r#"
     // `core::cmp::Ordering`: the three answers a derived `Ord` gives. It is a
     // nominal enum of its own — `Less`, `Equal`, `Greater`, in the order rustc
     // declares them — so a `match` over one is a `match` over an ordinary enum.
-    pub mod cmp {
-        #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-        pub enum Ordering {
-            Less,
-            Equal,
-            Greater,
-        }
-
-        /// rustc's `Reverse<T>`: a transparent newtype whose ordering is the
-        /// **opposite** of its payload's, which is the whole of what it is for —
-        /// `max_by_key(|x| Reverse(x.n))` is a minimum. Its comparisons are
-        /// written out rather than derived on purpose: a derived `PartialOrd`
-        /// would compile and compare forwards, which is a silent wrong answer
-        /// where a missing type is a refusal. The four comparisons are what this
-        /// build's `PartialOrd` requires of an impl (`partial_cmp`'s
-        /// `Option<Ordering>` is not the shape a trait here asks for).
-        #[repr(transparent)]
-        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-        pub struct Reverse<T>(pub T);
-
-        impl<T: PartialOrd> PartialOrd for Reverse<T> {
-            fn lt(&self, other: &Reverse<T>) -> bool {
-                other.0 < self.0
-            }
-            fn le(&self, other: &Reverse<T>) -> bool {
-                other.0 <= self.0
-            }
-            fn gt(&self, other: &Reverse<T>) -> bool {
-                other.0 > self.0
-            }
-            fn ge(&self, other: &Reverse<T>) -> bool {
-                other.0 >= self.0
-            }
-        }
-
-        impl<T: Ord> Ord for Reverse<T> {
-            // The three answers from the two comparisons rather than from
-            // `T::cmp`: a builtin `Ord` here is materialised per type and the
-            // method is not callable on a parameter (`no method named `cmp` found
-            // for u8` was the first shape tried), while `<` and `>` are.
-            fn cmp(&self, other: &Reverse<T>) -> Ordering {
-                if other.0 < self.0 {
-                    Ordering::Less
-                } else if other.0 > self.0 {
-                    Ordering::Greater
-                } else {
-                    Ordering::Equal
-                }
-            }
-        }
-
-    /// rustc's `core::cmp::min`: the lesser of two values, by `Ord`. Its body
-    /// is rustc's own — the second one is answered when it is strictly less
-    /// than the first, so two equal values give back the *first* — because a
-    /// caller can observe which of two equal-but-not-identical values it got
-    /// (`min(&a, &b)` on two equal strings hands back `a`).
-    ///
-    /// The comparison is a borrow, which is what makes this body expressible
-    /// at all: both parameters are read and one of them is returned, and `T`
-    /// is not `Copy`. `min_by`, `min_by_key` and their `max` counterparts are
-    /// not here — each takes a closure through a `FnMut` bound whose shape
-    /// this build has no row for, and a name it cannot answer is refused
-    /// rather than approximated.
-    pub fn min<T: Ord>(v1: T, v2: T) -> T {
-        if v2 < v1 {
-            v2
-        } else {
-            v1
-        }
-    }
-
-    /// rustc's `core::cmp::max`: the greater of two values, by `Ord`. The first
-    /// is answered unless it is strictly less than the second, so two equal
-    /// values give back the *first* here too.
-    pub fn max<T: Ord>(v1: T, v2: T) -> T {
-        if v1 < v2 {
-            v2
-        } else {
-            v1
-        }
-    }
-}
 
     // `core::ops`: the range types and the bound that describes them.
     //
@@ -2310,147 +2376,13 @@ const CORE_PRELUDE_AFTER_STR: &str = r#"
     // fields: a `for` loop over one toggles that flag in rustc, and this build
     // never iterates a range *value*, so the field is declared to make the layout
     // and the constructor's shape the same and is never read.
-    pub mod ops {
-        pub enum Bound<T> {
-            Included(T),
-            Excluded(T),
-            Unbounded,
-        }
+"#;
 
-        pub trait RangeBounds<T> {
-            fn start_bound(&self) -> Bound<&T>;
-            fn end_bound(&self) -> Bound<&T>;
-        }
-
-        pub struct Range<T> {
-            pub start: T,
-            pub end: T,
-        }
-
-        pub struct RangeFrom<T> {
-            pub start: T,
-        }
-
-        pub struct RangeTo<T> {
-            pub end: T,
-        }
-
-        pub struct RangeToInclusive<T> {
-            pub end: T,
-        }
-
-        pub struct RangeInclusive<T> {
-            start: T,
-            end: T,
-            exhausted: bool,
-        }
-
-        // The value half of `RangeInclusive`: rustc's own methods, over rustc's
-        // own three fields. `start`/`end` answer the endpoints the literal was
-        // written with, `is_empty` is rustc's `!(start <= end)` (not `start >
-        // end`, because the two differ for a `NaN` and rustc's is the first), and
-        // `contains` is the range check a kernel writes against a const bound —
-        // `Float::FIXED_DEC_EXP.contains(&dec_exp)` in `zmij` is this one.
-        //
-        // The bound is `PartialOrd + Copy` where rustc's `contains` is generic
-        // over the item's type too: this build has no generic comparison across
-        // two different types, so `contains` takes `&T` and a range over a type
-        // that is not `Copy` refuses at the bound rather than answering.
-        //
-        // `into_inner` is **not** here: its return is `(T, T)`, and a tuple of a
-        // generic parameter comes back from an inherent method unsubstituted in
-        // this build (`a` prints as `{type parameter}`), so declaring it would be
-        // a method that type-checks and answers the wrong type. It stays absent
-        // and is refused by its own name, which is the honest half of a
-        // `RangeInclusive`.
-        impl<T: PartialOrd + Copy> RangeInclusive<T> {
-            pub fn start(&self) -> &T {
-                &self.start
-            }
-
-            pub fn end(&self) -> &T {
-                &self.end
-            }
-
-            pub fn is_empty(&self) -> bool {
-                !(self.start <= self.end)
-            }
-
-            pub fn contains(&self, item: &T) -> bool {
-                !self.is_empty() && self.start <= *item && *item <= self.end
-            }
-        }
-
-        impl<T: Clone> Clone for RangeInclusive<T> {
-            fn clone(&self) -> RangeInclusive<T> {
-                RangeInclusive { start: self.start.clone(), end: self.end.clone(), exhausted: self.exhausted }
-            }
-        }
-
-        pub struct RangeFull {}
-
-        impl<T> RangeBounds<T> for Range<T> {
-            fn start_bound(&self) -> Bound<&T> {
-                Bound::Included(&self.start)
-            }
-
-            fn end_bound(&self) -> Bound<&T> {
-                Bound::Excluded(&self.end)
-            }
-        }
-
-        impl<T> RangeBounds<T> for RangeFrom<T> {
-            fn start_bound(&self) -> Bound<&T> {
-                Bound::Included(&self.start)
-            }
-
-            fn end_bound(&self) -> Bound<&T> {
-                Bound::Unbounded
-            }
-        }
-
-        impl<T> RangeBounds<T> for RangeTo<T> {
-            fn start_bound(&self) -> Bound<&T> {
-                Bound::Unbounded
-            }
-
-            fn end_bound(&self) -> Bound<&T> {
-                Bound::Excluded(&self.end)
-            }
-        }
-
-        impl<T> RangeBounds<T> for RangeToInclusive<T> {
-            fn start_bound(&self) -> Bound<&T> {
-                Bound::Unbounded
-            }
-
-            fn end_bound(&self) -> Bound<&T> {
-                Bound::Included(&self.end)
-            }
-        }
-
-        impl<T> RangeBounds<T> for RangeInclusive<T> {
-            fn start_bound(&self) -> Bound<&T> {
-                Bound::Included(&self.start)
-            }
-
-            fn end_bound(&self) -> Bound<&T> {
-                Bound::Included(&self.end)
-            }
-        }
-
-        impl<T> RangeBounds<T> for RangeFull {
-            fn start_bound(&self) -> Bound<&T> {
-                Bound::Unbounded
-            }
-
-            fn end_bound(&self) -> Bound<&T> {
-                Bound::Unbounded
-            }
-        }
-    }
-
-    // `core::marker`: the auto traits a crate binds with an `unsafe impl`. rustc
+/// `core::marker`: the two auto traits and `PhantomData`.
+///
+/// Spliced for a crate that names one of them, or whose demand keeps `thread`/`sync` —
+/// those fragments bound a parameter with `Send`/`Sync` in their own text.
+const CORE_MARKER: &str = r#"    // `core::marker`: the auto traits a crate binds with an `unsafe impl`. rustc
     // derives both for every type whose fields are likewise, so an `unsafe impl`
     // exists to *remove* that implicit promise rather than add one; this build has
     // no threads, so the promise cannot be broken here and cannot be checked here.
@@ -2483,8 +2415,10 @@ const CORE_PRELUDE_AFTER_STR: &str = r#"
             }
         }
     }
+"#;
 
-    // `core::iter`: the trait a `for` loop and `Vec::from_iter` name. rustc's
+/// [`CORE_PRELUDE_AFTER_PTR`] after the `core::marker` module: `core::iter`.
+const CORE_PRELUDE_AFTER_MARKER: &str = r#"    // `core::iter`: the trait a `for` loop and `Vec::from_iter` name. rustc's
     // `IntoIterator` has an item and an iterator type; this build declares both so a
     // bound like `I: IntoIterator<Item = T>` resolves and an associated-type binding
     // on it can be checked, and answers the impls from the shapes its `for` lowering
@@ -2534,7 +2468,33 @@ const CORE_PRELUDE_AFTER_STR: &str = r#"
         pub trait DoubleEndedIterator: Iterator {
             fn next_back(&mut self) -> Option<Self::Item>;
         }
+"#;
 
+/// `core::iter::ExactSizeIterator`, spliced only for a crate that names it.
+///
+/// It sits between `DoubleEndedIterator` and `FusedIterator` in `core::iter`, so
+/// the two halves of that module are one const on either side of this one: the
+/// splice point is a place the text may be cut, never a change of what a crate
+/// that names the trait sees. `hello` names neither this trait nor the iterator
+/// type below, and always-spliced the pair cost it **+38 kB** of page peak over 40
+/// paired reps (8/40 negative) plus two rows in `prelude_rows` — which is most of
+/// the margin this row has.
+const CORE_EXACT_SIZE_ITER: &str = r#"
+        /// `core::iter::ExactSizeIterator`: the iterator that knows its remaining
+        /// length, with `len` as the required method and `Iterator` as rustc's
+        /// supertrait — an `impl ExactSizeIterator for T` with no `impl Iterator for
+        /// T` beside it is the bound failure rustc reports. `anyhow`'s `Chain`
+        /// answers `len` by counting its linked chain or handing it to the buffered
+        /// vector's own, which is what makes it the crate that names this trait.
+        ///
+        /// rustc provides `len`'s body (`self.size_hint().0`); this build refuses a
+        /// trait method with a body, so an impl writes it — which is what anyhow
+        /// writes, so both compilers accept the same source.
+        pub trait ExactSizeIterator: Iterator {
+            fn len(&self) -> usize;
+        }
+"#;
+const CORE_PRELUDE_AFTER_EXACT_SIZE_ITER: &str = r#"
         /// `core::iter::FusedIterator`: a marker, and only a marker. It promises
         /// that a spent iterator keeps answering `None`; this build makes no use of
         /// the promise, and a bound on it is satisfied by an `impl` that writes
@@ -2562,6 +2522,35 @@ const CORE_PRELUDE_AFTER_STR: &str = r#"
             }
         }
 
+        /// `core::iter::Fuse`: the adapter a walk names when it must keep answering
+        /// `None` once it is spent, holding the iterator it fuses. Like `Rev`, it is
+        /// a declaration and not a lowering of its own: a chain in this build is a
+        /// sequence walked once, so it already stops at the first `None` and the
+        /// adapter adds no instruction — `.fuse()` is the checker's step, and the
+        /// value it builds is the chain's own vector.
+        ///
+        /// The struct is here because `serde_core` names it as a *type*: a field of
+        /// `SeqDeserializer` and one of `MapDeserializer` are `iter::Fuse<I>`, and a
+        /// path to a type nothing declares is refused before the constructor that
+        /// builds one is ever reached.
+        ///
+        /// `new` is private because `core`'s own is `pub(crate)`: `.fuse()` is the
+        /// only constructor a crate outside `core` can name, and a program that
+        /// writes `Fuse::new(..)` is refused here with the same `E0624` rustc gives
+        /// it. `into_inner` is public in `core` and is here.
+        pub struct Fuse<I> {
+            iter: I,
+        }
+
+        impl<I> Fuse<I> {
+            fn new(iter: I) -> Self {
+                Fuse { iter }
+            }
+
+            pub fn into_inner(self) -> I {
+                self.iter
+            }
+        }
 
         /// One value, as a vector of one — rustc's `iter::once` in the materialised
         /// model this build's adapters use: a build script chains it with the
@@ -2966,7 +2955,6 @@ const CORE_PRELUDE_AFTER_HASHES: &str = r#"
             fn hash<H: Hasher>(&self, state: &mut H);
         }
 
-
         /// `impl Hash for str`: rustc's own impl, and the one a crate reaches when
         /// it hashes a string it only borrows — `self.as_str().hash(state)`. `str`
         /// here is the `&str` view this build spells as one value, so this impl is
@@ -2994,6 +2982,20 @@ const CORE_PRELUDE_AFTER_HASHES: &str = r#"
         }
     }
 
+"#;
+
+/// The scalar leaves' own `Clone`, `Default` and `Hash` rows, spliced only for a crate
+/// that names one of them.
+///
+/// They are the impls rustc's core writes one by one, and what a generic body
+/// dispatches to when its parameter settles on a number — a derived `Clone` over
+/// `T` clones through `T`'s impl at the instantiation. A crate that writes none of
+/// `Clone`, `Default`, `Hash`, `clone`, `default` or `hash` has no call a row here
+/// could answer, and paid for 70 lines of them on every compile: `hello` is that
+/// crate. The keys are the names this text declares
+/// ([`crate::prelude::declared_row_names`]), read out of it rather than written
+/// down, so a row added here cannot go unlisted.
+pub(crate) const CORE_SCALAR_ROWS: &str = r#"
     // The scalar leaves' own `Clone`, `Default` and `Hash`: the impls rustc's
     // core writes one by one. They are what a generic body dispatches to when
     // its parameter settles on a number — a derived `Clone` over `T` clones
@@ -3056,6 +3058,9 @@ const CORE_PRELUDE_AFTER_HASHES: &str = r#"
     impl crate::core::hash::Hash for bool { fn hash<H: crate::core::hash::Hasher>(&self, state: &mut H) { state.write_u8(*self as u8); } }
     impl crate::core::hash::Hash for char { fn hash<H: crate::core::hash::Hasher>(&self, state: &mut H) { state.write_u32(*self as u32); } }
 
+"#;
+
+const CORE_PRELUDE_AFTER_SCALARS: &str = r#"
     // `core::error::Error`: the trait an error type is, and the one a program
     // names when it returns `Box<dyn Error>`. Its `description` is rustc's own
     // pre-1.42 method — the superseded spelling of `source` — kept because it is
@@ -3064,7 +3069,18 @@ const CORE_PRELUDE_AFTER_HASHES: &str = r#"
     // flattened supertrait's.
     pub mod error {
         pub trait Error: Debug + Display {
-            fn description(&self) -> &str;
+            /// Provided, as rustc's is: an `impl Error` that writes nothing still
+            /// has a `description` for its vtable, which is what makes
+            /// `impl StdError for Wrap {}` coercible to a `&dyn Error`. Declared
+            /// here as a body rather than a requirement because the requirement
+            /// refused a program rustc builds.
+            fn description(&self) -> &str {
+                "description() is deprecated; use Display"
+            }
+
+            fn source(&self) -> Option<&dyn Error> {
+                None
+            }
         }
     }
 
@@ -3128,16 +3144,47 @@ const CORE_PRELUDE_AFTER_HASHES: &str = r#"
 /// it always was, in the place `core::sync` has always been declared: the block is
 /// spliced back between these two texts when a crate names an atomic, and left out
 /// of the floor when it does not.
-const CORE_PRELUDE_AFTER_SYNC: &str = r#"
+const CORE_PRELUDE_AFTER_SYNC: &str = r#"}
+"#;
+
+/// The two `core` modules that are re-exports of the `alloc` crate: `Layout` and
+/// `Borrow`. Spliced only for a crate that reaches the alloc crate's surface, and
+/// inside `core`'s braces because that is where the modules are.
+///
+/// rustc declares `Layout` in `core::alloc` and `Borrow` in `core::borrow`, and
+/// this build declares both once beside the allocator — so each re-export has to be
+/// spliced with the alloc crate's text or not at all.
+const CORE_ALLOC_REEXPORTS: &str = r#"
     /// `core::alloc::Layout`: a size and an alignment, declared beside the
     /// allocator that allocates with it so one item serves `core::alloc`,
     /// `alloc::alloc` and `std::alloc`.
     pub mod alloc {
         pub use crate::__busty_alloc_crate::alloc::Layout;
     }
-}
 
-/// The `alloc` crate's surface, bound by an `extern crate alloc;` in the crate
+    /// `core::borrow`: rustc declares `Borrow` in `core` and re-exports it at
+    /// `alloc::borrow` and `std::borrow`, so a crate may write any of the three
+    /// paths. This build declares the trait once in the `alloc` crate's `borrow`
+    /// module; this is the `core` spelling of that one trait, added because
+    /// serde_json reads `use core::borrow::Borrow;` (`src/map.rs:19`).
+    pub mod borrow {
+        pub use crate::__busty_alloc_crate::borrow::Borrow;
+    }
+"#;
+
+/// What a crate that does not reach the `alloc` crate's surface gets in its place:
+/// a module with the name and nothing in it, so `extern crate alloc;` still binds
+/// something and a name inside it is refused by the shipped-module sentence rather
+/// than reported unresolved.
+const ALLOC_CRATE_EMPTY: &str = r#"
+pub mod __busty_alloc_crate {}
+
+"#;
+
+/// The `alloc` crate's surface, opened. Its members are [`ALLOC_CRATE_MEMBERS`] and
+/// its closing brace is [`ALLOC_CRATE_CLOSE`], because the demand-only `rc`, `sync`,
+/// `collections` and `ffi` modules are spliced between them.
+const ALLOC_CRATE_BASE: &str = r#"/// The `alloc` crate's surface, bound by an `extern crate alloc;` in the crate
 /// being compiled. It is a module of the crate root with an internal name, and the
 /// `extern crate` item binds the name `alloc` to it, so a crate that never writes
 /// the item cannot reach it — rustc's rule for a sysroot crate that is not in the
@@ -3147,9 +3194,32 @@ pub mod __busty_alloc_crate {
     /// `String` and `Box` are imported from. The three types are builtins of this
     /// compiler rather than declarations here, so a `use` of one binds the name the
     /// prelude already provides.
-    pub mod vec {}
+"#;
 
+/// `alloc::vec::IntoIter`, the owned walk of a vector, spliced only for a crate
+/// that names the type: `hello` names no iterator type and must not parse the
+/// alias. The empty module is what a crate that names only `Vec` reaches, and it
+/// is the module `use alloc::vec::Vec;` needs to exist.
+const ALLOC_VEC_MODULE: &str = r#"    pub mod vec {}
+"#;
+
+const ALLOC_VEC_INTO_ITER: &str = r#"    pub mod vec {
+        /// `alloc::vec::IntoIter`: rustc's owned walk over a vector. This build's
+        /// iterator *is* the sequence it materialised — a chain carries a `Vec`,
+        /// not a cursor — so the name is an alias to that vector rather than a
+        /// second representation of it: `Vec::into_iter()` already answers a
+        /// `Vec`, and `next`/`next_back`/`len` on the value are the vector's own
+        /// takes from the front and the back and its own length. `anyhow` writes
+        /// the type in a field (`ChainState::Buffered`), which is why the name has
+        /// to resolve rather than only the methods.
+        pub type IntoIter<T> = Vec<T>;
+    }
+"#;
+
+const CORE_PRELUDE_AFTER_ALLOC_VEC: &str = r#"
     pub mod string {
+        use crate::std::result::Result;
+
         /// `alloc::string::ToString`: declared so the import resolves; the
         /// blanket `Display` impl rustc gives it is not written here, because
         /// a `&self` receiver on a type parameter is refused at resolve in
@@ -3158,9 +3228,65 @@ pub mod __busty_alloc_crate {
         pub trait ToString {
             fn to_string(&self) -> String;
         }
+
     }
 
     pub mod boxed {}
+"#;
+
+/// The `alloc::string` constructors that take a byte buffer, and the failure they
+/// report. Spliced only when the crate reaches the text surface: `FromUtf8Error`
+/// names `std::str::Utf8Error`, and `std::str` is demand-gated (#703), so this
+/// block and `wants.text` are one decision — a crate that calls
+/// `String::from_utf8` writes `from_utf8`, which is in `TEXT_NAMES`.
+const ALLOC_STRING_BYTES: &str = r#"    pub mod string_bytes {
+        use crate::std::result::Result;
+
+        /// `alloc::string::FromUtf8Error`: the buffer that was not text, and
+        /// where its text ran out. rustc moves the buffer out of the failed
+        /// `String` and hands it back here, which is how a caller retries with a
+        /// lossy read.
+        pub struct FromUtf8Error {
+            bytes: Vec<u8>,
+            error: crate::std::str::Utf8Error,
+        }
+
+        impl FromUtf8Error {
+            /// The bytes the conversion was given, back in the caller's hands.
+            pub fn into_bytes(self) -> Vec<u8> {
+                self.bytes
+            }
+
+            /// The same bytes, borrowed.
+            pub fn as_bytes(&self) -> &[u8] {
+                &self.bytes
+            }
+
+            /// Where inside them the text stopped being UTF-8.
+            pub fn utf8_error(&self) -> crate::std::str::Utf8Error {
+                self.error
+            }
+        }
+
+        /// `String::from_utf8`: the buffer's text, checked. rustc moves the
+        /// allocation into the answer and this build copies its bytes into a
+        /// `String` of its own — the same value and the same failure for every
+        /// program that does not read the allocation by address.
+        pub fn from_utf8(bytes: Vec<u8>) -> Result<String, FromUtf8Error> {
+            match crate::std::str::from_utf8(&bytes) {
+                Result::Ok(text) => Result::Ok(String::from(text)),
+                Result::Err(error) => Result::Err(FromUtf8Error { bytes: bytes, error: error }),
+            }
+        }
+
+        /// `String::from_utf8_unchecked`: the caller has vouched that the bytes
+        /// are text. rustc reuses the allocation; this build copies the bytes,
+        /// for the reason `from_utf8` above does.
+        pub unsafe fn from_utf8_unchecked(bytes: Vec<u8>) -> String {
+            let text = crate::std::str::from_utf8_unchecked(&bytes);
+            String::from(text)
+        }
+    }
 "#;
 
 /// The `alloc` crate's `rc` module, spliced only when `std::rc` is.
@@ -3249,9 +3375,404 @@ const CORE_ATOMIC: &str = r#"
 /// Every field is a demand-only part of the floor whose import somebody has to
 /// decide for: the floor may not name a module the demand rule can elide, so each
 /// of these is spliced exactly when the crate's own words say it is wanted.
-#[derive(Clone, Copy, Debug, Default)]
+///
+/// `core::mem`, spliced only when the crate reaches it: 5067 bytes of floor that a
+/// program naming none of it should not parse. Cut out of the floor by the demand
+/// split; the text is unchanged.
+pub(crate) const CORE_MEM: &str = r#"    pub mod mem {
+        pub fn size_of<T>() -> usize {
+            __busty_size_of::<T>()
+        }
+
+        pub fn size_of_val<T>(value: &T) -> usize {
+            __busty_size_of_val(value)
+        }
+
+        pub fn align_of<T>() -> usize {
+            __busty_align_of::<T>()
+        }
+
+        pub fn swap<T>(a: &mut T, b: &mut T) {
+            __busty_swap(a, b)
+        }
+
+        pub fn replace<T>(dest: &mut T, src: T) -> T {
+            __busty_replace(dest, src)
+        }
+
+        pub fn take<T>(dest: &mut T) -> T {
+            __busty_take(dest)
+        }
+
+        pub fn forget<T>(value: T) {
+            __busty_forget(value)
+        }
+
+        /// `mem::drop` runs the destructor a scope's end would have run. The value
+        /// moves into `__busty_release`, which is where this build emits it: an
+        /// empty body would drop it as a live local of *this* frame, one call too
+        /// late for the caller to have given it up.
+        pub fn drop<T>(value: T) {
+            __busty_release(value)
+        }
+
+        /// A slot a value is written into after the slot itself exists, which is
+        /// what a buffer is: `MaybeUninit<[u8; 24]>::uninit()` is 24 bytes the
+        /// program owns and has not written yet.
+        ///
+        /// The field is a plain `T` because this build has no union and no
+        /// `ManuallyDrop`: `uninit()` writes zeros and `assume_init` moves the
+        /// field out. Nothing here suppresses a drop that rustc would too — this
+        /// build's drop glue runs for a `Box`, a `Vec` and a `String`, and a
+        /// `MaybeUninit<Box<T>>` that is dropped drops its payload where rustc's
+        /// does not. `compiler/corpus/README.md` names that divergence; no case
+        /// depends on it.
+        pub struct MaybeUninit<T> {
+            value: T,
+        }
+
+        // `core::mem::MaybeUninit` is `Copy` exactly when its payload is, which is
+        // the bound rustc's own impl carries: itoa's `Buffer` holds
+        // `[MaybeUninit<u8>; 40]` as a field and implements `Copy`, and without this
+        // the field is not copyable and the impl is `E0204`.
+        impl<T: Copy> Copy for MaybeUninit<T> {}
+
+        impl<T: Copy> Clone for MaybeUninit<T> {
+            fn clone(&self) -> MaybeUninit<T> {
+                MaybeUninit { value: self.value }
+            }
+        }
+
+        impl<T> MaybeUninit<T> {
+            pub fn uninit() -> Self {
+                __busty_uninit()
+            }
+
+            pub fn write(&mut self, value: T) {
+                self.value = value;
+            }
+
+            pub fn assume_init(self) -> T {
+                self.value
+            }
+        }
+
+        /// `core::mem::ManuallyDrop`: a `T` that is never dropped.
+        ///
+        /// The type is one field and its size and alignment are the payload's, which
+        /// is what makes it a cast's shape: `ErrorImpl<ManuallyDrop<E>>` is
+        /// `ErrorImpl<E>` laid out. What it is *for* is the release it declines —
+        /// the payload leaves by a move out of `into_inner` or by being read through
+        /// a pointer, and the owner releases it itself, so the end of a scope must
+        /// free nothing. `codegen`'s `needs_glue` answers no for this def whatever
+        /// the payload owns, which is the one rule the field's own type cannot state.
+        pub struct ManuallyDrop<T> {
+            value: T,
+        }
+
+        impl<T> ManuallyDrop<T> {
+            pub fn new(value: T) -> Self {
+                ManuallyDrop { value }
+            }
+
+            /// Declared with rustc's own signature — the payload by value and not
+            /// `self`, which is why `m.into_inner()` is a miss in rustc too — and
+            /// not built: handing the field out by value is the one move this build
+            /// does not lower (`MaybeUninit::assume_init` of a `Copy` payload is a
+            /// read and is here; a non-`Copy` one is refused the same way). The
+            /// registrar names the call in its table, so a program that makes it
+            /// hears `ManuallyDrop::into_inner` and not a move it cannot make.
+            pub fn into_inner(slot: ManuallyDrop<T>) -> T {
+                __busty_manually_drop_into_inner_not_built()
+            }
+        }
+
+        fn __busty_manually_drop_into_inner_not_built<T>() -> T {
+            loop {}
+        }
+
+        fn __busty_size_of<T>() -> usize {
+            loop {}
+        }
+
+        fn __busty_size_of_val<T>(value: &T) -> usize {
+            loop {}
+        }
+
+        fn __busty_align_of<T>() -> usize {
+            loop {}
+        }
+
+        fn __busty_swap<T>(a: &mut T, b: &mut T) {
+            loop {}
+        }
+
+        fn __busty_replace<T>(dest: &mut T, src: T) -> T {
+            loop {}
+        }
+
+        fn __busty_take<T>(dest: &mut T) -> T {
+            loop {}
+        }
+
+        fn __busty_forget<T>(value: T) {
+            loop {}
+        }
+
+        fn __busty_release<T>(value: T) {
+            loop {}
+        }
+
+        fn __busty_uninit<T>() -> T {
+            loop {}
+        }
+    }
+"#;
+
+/// `core::cmp`, spliced only when the crate reaches it: 3351 bytes of floor that a
+/// program naming none of it should not parse. Cut out of the floor by the demand
+/// split; the text is unchanged.
+pub(crate) const CORE_CMP: &str = r#"    pub mod cmp {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+        pub enum Ordering {
+            Less,
+            Equal,
+            Greater,
+        }
+
+        /// rustc's `Reverse<T>`: a transparent newtype whose ordering is the
+        /// **opposite** of its payload's, which is the whole of what it is for —
+        /// `max_by_key(|x| Reverse(x.n))` is a minimum. Its comparisons are
+        /// written out rather than derived on purpose: a derived `PartialOrd`
+        /// would compile and compare forwards, which is a silent wrong answer
+        /// where a missing type is a refusal. The four comparisons are what this
+        /// build's `PartialOrd` requires of an impl (`partial_cmp`'s
+        /// `Option<Ordering>` is not the shape a trait here asks for).
+        #[repr(transparent)]
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+        pub struct Reverse<T>(pub T);
+
+        impl<T: PartialOrd> PartialOrd for Reverse<T> {
+            fn lt(&self, other: &Reverse<T>) -> bool {
+                other.0 < self.0
+            }
+            fn le(&self, other: &Reverse<T>) -> bool {
+                other.0 <= self.0
+            }
+            fn gt(&self, other: &Reverse<T>) -> bool {
+                other.0 > self.0
+            }
+            fn ge(&self, other: &Reverse<T>) -> bool {
+                other.0 >= self.0
+            }
+        }
+
+        impl<T: Ord> Ord for Reverse<T> {
+            // The three answers from the two comparisons rather than from
+            // `T::cmp`: a builtin `Ord` here is materialised per type and the
+            // method is not callable on a parameter (`no method named `cmp` found
+            // for u8` was the first shape tried), while `<` and `>` are.
+            fn cmp(&self, other: &Reverse<T>) -> Ordering {
+                if other.0 < self.0 {
+                    Ordering::Less
+                } else if other.0 > self.0 {
+                    Ordering::Greater
+                } else {
+                    Ordering::Equal
+                }
+            }
+        }
+
+    /// rustc's `core::cmp::min`: the lesser of two values, by `Ord`. Its body
+    /// is rustc's own — the second one is answered when it is strictly less
+    /// than the first, so two equal values give back the *first* — because a
+    /// caller can observe which of two equal-but-not-identical values it got
+    /// (`min(&a, &b)` on two equal strings hands back `a`).
+    ///
+    /// The comparison is a borrow, which is what makes this body expressible
+    /// at all: both parameters are read and one of them is returned, and `T`
+    /// is not `Copy`. `min_by`, `min_by_key` and their `max` counterparts are
+    /// not here — each takes a closure through a `FnMut` bound whose shape
+    /// this build has no row for, and a name it cannot answer is refused
+    /// rather than approximated.
+    pub fn min<T: Ord>(v1: T, v2: T) -> T {
+        if v2 < v1 {
+            v2
+        } else {
+            v1
+        }
+    }
+
+    /// rustc's `core::cmp::max`: the greater of two values, by `Ord`. The first
+    /// is answered unless it is strictly less than the second, so two equal
+    /// values give back the *first* here too.
+    pub fn max<T: Ord>(v1: T, v2: T) -> T {
+        if v1 < v2 {
+            v2
+        } else {
+            v1
+        }
+    }
+}
+"#;
+
+/// `core::ops`, spliced only when the crate reaches it: 4288 bytes of floor that a
+/// program naming none of it should not parse. Cut out of the floor by the demand
+/// split; the text is unchanged.
+pub(crate) const CORE_OPS: &str = r#"    pub mod ops {
+        pub enum Bound<T> {
+            Included(T),
+            Excluded(T),
+            Unbounded,
+        }
+
+        pub trait RangeBounds<T> {
+            fn start_bound(&self) -> Bound<&T>;
+            fn end_bound(&self) -> Bound<&T>;
+        }
+
+        pub struct Range<T> {
+            pub start: T,
+            pub end: T,
+        }
+
+        pub struct RangeFrom<T> {
+            pub start: T,
+        }
+
+        pub struct RangeTo<T> {
+            pub end: T,
+        }
+
+        pub struct RangeToInclusive<T> {
+            pub end: T,
+        }
+
+        pub struct RangeInclusive<T> {
+            start: T,
+            end: T,
+            exhausted: bool,
+        }
+
+        // The value half of `RangeInclusive`: rustc's own methods, over rustc's
+        // own three fields. `start`/`end` answer the endpoints the literal was
+        // written with, `is_empty` is rustc's `!(start <= end)` (not `start >
+        // end`, because the two differ for a `NaN` and rustc's is the first), and
+        // `contains` is the range check a kernel writes against a const bound —
+        // `Float::FIXED_DEC_EXP.contains(&dec_exp)` in `zmij` is this one.
+        //
+        // The bound is `PartialOrd + Copy` where rustc's `contains` is generic
+        // over the item's type too: this build has no generic comparison across
+        // two different types, so `contains` takes `&T` and a range over a type
+        // that is not `Copy` refuses at the bound rather than answering.
+        //
+        // `into_inner` is **not** here: its return is `(T, T)`, and a tuple of a
+        // generic parameter comes back from an inherent method unsubstituted in
+        // this build (`a` prints as `{type parameter}`), so declaring it would be
+        // a method that type-checks and answers the wrong type. It stays absent
+        // and is refused by its own name, which is the honest half of a
+        // `RangeInclusive`.
+        impl<T: PartialOrd + Copy> RangeInclusive<T> {
+            pub fn start(&self) -> &T {
+                &self.start
+            }
+
+            pub fn end(&self) -> &T {
+                &self.end
+            }
+
+            pub fn is_empty(&self) -> bool {
+                !(self.start <= self.end)
+            }
+
+            pub fn contains(&self, item: &T) -> bool {
+                !self.is_empty() && self.start <= *item && *item <= self.end
+            }
+        }
+
+        impl<T: Clone> Clone for RangeInclusive<T> {
+            fn clone(&self) -> RangeInclusive<T> {
+                RangeInclusive { start: self.start.clone(), end: self.end.clone(), exhausted: self.exhausted }
+            }
+        }
+
+        pub struct RangeFull {}
+
+        impl<T> RangeBounds<T> for Range<T> {
+            fn start_bound(&self) -> Bound<&T> {
+                Bound::Included(&self.start)
+            }
+
+            fn end_bound(&self) -> Bound<&T> {
+                Bound::Excluded(&self.end)
+            }
+        }
+
+        impl<T> RangeBounds<T> for RangeFrom<T> {
+            fn start_bound(&self) -> Bound<&T> {
+                Bound::Included(&self.start)
+            }
+
+            fn end_bound(&self) -> Bound<&T> {
+                Bound::Unbounded
+            }
+        }
+
+        impl<T> RangeBounds<T> for RangeTo<T> {
+            fn start_bound(&self) -> Bound<&T> {
+                Bound::Unbounded
+            }
+
+            fn end_bound(&self) -> Bound<&T> {
+                Bound::Excluded(&self.end)
+            }
+        }
+
+        impl<T> RangeBounds<T> for RangeToInclusive<T> {
+            fn start_bound(&self) -> Bound<&T> {
+                Bound::Unbounded
+            }
+
+            fn end_bound(&self) -> Bound<&T> {
+                Bound::Included(&self.end)
+            }
+        }
+
+        impl<T> RangeBounds<T> for RangeInclusive<T> {
+            fn start_bound(&self) -> Bound<&T> {
+                Bound::Included(&self.start)
+            }
+
+            fn end_bound(&self) -> Bound<&T> {
+                Bound::Included(&self.end)
+            }
+        }
+
+        impl<T> RangeBounds<T> for RangeFull {
+            fn start_bound(&self) -> Bound<&T> {
+                Bound::Unbounded
+            }
+
+            fn end_bound(&self) -> Bound<&T> {
+                Bound::Unbounded
+            }
+        }
+    }
+"#;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Floor {
+    /// The `alloc` crate's whole surface: `Layout`, `alloc::alloc`, `ToOwned`,
+    /// `Borrow`, `ToString`, the impls that answer them and the `core`/`std`
+    /// re-exports that name them. One flag, because a crate that reaches any part
+    /// of it reaches the module the others are re-exported from.
+    pub alloc_crate: bool,
     pub alloc_rc: bool,
+    /// `core::{mem, cmp, ops}`: the three small modules a crate that names none of
+    /// their items does not parse (see `prelude::SmallModules`).
+    pub mem: bool,
+    pub cmp: bool,
+    pub ops: bool,
     pub atomic: bool,
     pub arch: bool,
     pub casemap: bool,
@@ -3260,26 +3781,63 @@ pub(crate) struct Floor {
     /// `core::str` and the surface's `std::str` copy of it: one decision, because that
     /// fragment re-exports this module.
     pub text: bool,
+    /// `core::ptr`'s `NonNull` and free functions, and `std::ptr`'s re-export.
+    pub ptr: bool,
     /// `core::fmt`'s `Debug` builders and `Formatter::pad`, which a derive's body
     /// reaches without the crate naming the method it calls.
     pub builders: bool,
+    /// `core::num`, `core::hint` and `core::marker`: modules a crate that names none of
+    /// their items resolves nothing in.
+    pub num: bool,
+    pub hint: bool,
+    pub marker: bool,
+    /// The scalar `Debug` impls, which are reached from a format string and not a name.
+    pub debug_format: bool,
+    /// The scalar `Clone`/`Default`/`Hash` rows, which a call reaches by name:
+    /// `x.clone()`, `u8::default()`, a `#[derive(Hash)]`.
+    pub scalar_rows: bool,
     pub proc_macro: bool,
+    /// `core::iter::ExactSizeIterator`: a trait a crate names, not one every compile
+    /// should parse. Always spliced, the pair cost `hello` +38 kB of page peak over
+    /// 40 paired reps (8/40 negative) and two floor rows in the phase stamps; the
+    /// splice takes both back.
+    pub exact_size: bool,
+    /// `alloc::vec::IntoIter`, the owned walk of a vector: only a crate that writes
+    /// the type parses it.
+    pub vec_into_iter: bool,
     pub alloc: crate::prelude::AllocModules,
 }
 
 impl Floor {
+    /// The blocks this floor is built from, in splice order.
+    ///
+    /// One list, used by both the splice and the demand closure: a block that is
+    /// spliced is a block whose bodies can be reached, and the two questions have
+    /// to be asked of the same set or the closure protects a text nobody parsed.
     /// Every part, for a crate whose text can no longer be scanned: the superset is
     /// what such a crate is given rather than a surface an unread file halves.
     fn every() -> Floor {
         Floor {
+            alloc_crate: true,
             alloc_rc: true,
+            mem: true,
+            cmp: true,
+            ops: true,
             atomic: true,
             arch: true,
             casemap: true,
             hash: true,
+            ptr: true,
             builders: true,
+            scalar_rows: true,
             text: true,
+            num: true,
+            hint: true,
+            marker: true,
+            debug_format: true,
             proc_macro: true,
+            exact_size: true,
+            vec_into_iter: true,
             alloc: crate::prelude::AllocModules { sync: true, collections: true, ffi: true },
         }
     }
@@ -3294,76 +3852,224 @@ impl Floor {
 /// program wrote them — so each re-export and the module it reaches have to be
 /// decided together, by the same word scan that decides the fragment. A crate that
 /// never names `Rc`, `Weak` or an atomic pays for none of them.
+/// Each part of the floor with its text and whether `wants` splices it, in the order
+/// [`core_prelude`] writes them: the report a floor landing reads its own cost from.
+fn floor_parts(wants: Floor) -> Vec<(&'static str, &'static str, bool)> {
+    // The `alloc` crate's surface is one decision, and the parts inside it are only
+    // spliced when it is: `alloc_rc`, `alloc_sync`, `alloc_collections` and
+    // `alloc_ffi` all name `crate::__busty_alloc_crate`, which the elided arm
+    // replaces with an empty module. Reporting one of them as spliced for a crate
+    // that got `ALLOC_CRATE_EMPTY` would price text no crate parses.
+    let with_alloc = wants.alloc_crate;
+    vec![
+        ("core", CORE_PRELUDE, true),
+        ("arch", CORE_ARCH, wants.arch),
+        ("casemap", CORE_CASEMAP, wants.casemap),
+        ("builders", CORE_FMT_BUILDERS, wants.builders),
+        ("str", CORE_STR, wants.text),
+        ("num", CORE_NUM, wants.num),
+        ("hint", CORE_HINT, wants.hint),
+        ("marker", CORE_MARKER, wants.marker),
+        ("debug", CORE_DEBUG_IMPLS, wants.builders || wants.debug_format),
+        ("exact_size", CORE_EXACT_SIZE_ITER, wants.exact_size),
+        ("hashers", CORE_HASHERS, wants.hash),
+        ("scalars", CORE_SCALAR_ROWS, wants.scalar_rows),
+        ("atomic", CORE_ATOMIC, wants.atomic),
+        ("alloc_reexports", CORE_ALLOC_REEXPORTS, with_alloc),
+        ("alloc_base", ALLOC_CRATE_BASE, with_alloc),
+        ("alloc_vec_into_iter", ALLOC_VEC_INTO_ITER, with_alloc && wants.vec_into_iter),
+        ("alloc_vec_module", ALLOC_VEC_MODULE, with_alloc && !wants.vec_into_iter),
+        ("alloc_empty", ALLOC_CRATE_EMPTY, !with_alloc),
+        ("alloc_rc", ALLOC_CRATE_RC, with_alloc && wants.alloc_rc),
+        ("alloc_sync", ALLOC_CRATE_SYNC, with_alloc && wants.alloc.sync),
+        ("alloc_collections", ALLOC_CRATE_COLLECTIONS, with_alloc && wants.alloc.collections),
+        ("alloc_ffi", ALLOC_CRATE_FFI, with_alloc && wants.alloc.ffi),
+        ("alloc_members", ALLOC_CRATE_MEMBERS, with_alloc),
+        ("alloc_close", ALLOC_CRATE_CLOSE, with_alloc),
+        ("proc_macro", crate::prelude::PROC_MACRO_CRATE, wants.proc_macro),
+    ]
+}
+
+/// The floor text a crate is built with, with the demand set closed over it.
+///
+/// A spliced body imposes what its text calls: `Cell::take` is
+/// `self.replace(T::default())`, so a crate that writes `Cell` and `take` and never
+/// writes `Default` still needs the scalar `Default` rows. The closure reads the
+/// text that was actually built rather than a second list of blocks — the same pass
+/// that assembles the floor answers the question, so a block added to the splice is
+/// read by the closure the same day, with nothing to keep in step.
 pub(crate) fn core_prelude(wants: Floor) -> String {
+    if wants.scalar_rows {
+        return splice_floor(wants);
+    }
+    let text = splice_floor(wants);
+    if !crate::prelude::floor_text_reaches_scalar_rows(&text) {
+        return text;
+    }
+    splice_floor(Floor { scalar_rows: true, ..wants })
+}
+
+/// One pass of the splice, with the scalar rows exactly as `wants` says.
+fn splice_floor(wants: Floor) -> String {
+    let stripped = |body: &str| crate::prelude::without_comment_lines_len(body);
     let mut text = String::with_capacity(
-        CORE_PRELUDE.len()
-            + CORE_PRELUDE_AFTER_ARCH.len()
-            + CORE_PRELUDE_AFTER_CASEMAP.len()
-            + if wants.builders { CORE_FMT_BUILDERS.len() } else { 0 }
-            + CORE_PRELUDE_AFTER_FMT.len()
-            + CORE_PRELUDE_AFTER_STR.len()
-            + if wants.text { CORE_STR.len() } else { 0 }
-            + CORE_PRELUDE_AFTER_HASHES.len()
-            + if wants.casemap { CORE_CASEMAP.len() } else { 0 }
-            + if wants.hash { CORE_HASHERS.len() } else { 0 }
-            + CORE_PRELUDE_AFTER_SYNC.len()
-            + if wants.arch { CORE_ARCH.len() } else { 0 }
-            + if wants.alloc_rc { ALLOC_CRATE_RC.len() } else { 0 }
-            + if wants.atomic { CORE_ATOMIC.len() } else { 0 }
-            + if wants.alloc.sync { ALLOC_CRATE_SYNC.len() } else { 0 }
-            + if wants.alloc.collections { ALLOC_CRATE_COLLECTIONS.len() } else { 0 }
-            + if wants.alloc.ffi { ALLOC_CRATE_FFI.len() } else { 0 }
-            + if wants.proc_macro { crate::prelude::PROC_MACRO_CRATE.len() } else { 0 }
-            + CORE_PRELUDE_TAIL.len(),
+        stripped(CORE_PRELUDE)
+            + if wants.mem { stripped(CORE_MEM) } else { 0 }
+            + if wants.cmp { stripped(CORE_CMP) } else { 0 }
+            + if wants.ops { stripped(CORE_OPS) } else { 0 }
+            + stripped(CORE_PRELUDE_AFTER_ARCH)
+            + stripped(CORE_PRELUDE_AFTER_CASEMAP)
+            + if wants.builders { stripped(CORE_FMT_BUILDERS) } else { 0 }
+            + if wants.builders || wants.debug_format { stripped(CORE_DEBUG_IMPLS) } else { 0 }
+            + stripped(CORE_PRELUDE_AFTER_FMT)
+            + if wants.num { stripped(CORE_NUM) } else { 0 }
+            + if wants.text { stripped(CORE_STR) } else { 0 }
+            + if wants.ptr { stripped(CORE_PTR) } else { 0 }
+            + stripped(CORE_PRELUDE_AFTER_PTR)
+            + if wants.hint { stripped(CORE_HINT) } else { 0 }
+            + if wants.marker { stripped(CORE_MARKER) } else { 0 }
+            + stripped(CORE_PRELUDE_AFTER_MARKER)
+            + if wants.exact_size { stripped(CORE_EXACT_SIZE_ITER) } else { 0 }
+            + stripped(CORE_PRELUDE_AFTER_EXACT_SIZE_ITER)
+            + if wants.text { stripped(CORE_STR) } else { 0 }
+            + if wants.text { stripped(ALLOC_STRING_BYTES) } else { 0 }
+            + if wants.scalar_rows { stripped(CORE_SCALAR_ROWS) } else { 0 }
+            + stripped(CORE_PRELUDE_AFTER_SCALARS)
+            + if wants.casemap { stripped(CORE_CASEMAP) } else { 0 }
+            + if wants.hash { stripped(CORE_HASHERS) } else { 0 }
+            + stripped(CORE_PRELUDE_AFTER_SYNC)
+            + if wants.arch { stripped(CORE_ARCH) } else { 0 }
+            + if wants.alloc_crate {
+                stripped(CORE_ALLOC_REEXPORTS)
+                    + stripped(ALLOC_CRATE_BASE)
+                    + if wants.vec_into_iter { stripped(ALLOC_VEC_INTO_ITER) } else { stripped(ALLOC_VEC_MODULE) }
+                    + stripped(CORE_PRELUDE_AFTER_ALLOC_VEC)
+                    + stripped(ALLOC_CRATE_MEMBERS)
+                    + stripped(ALLOC_CRATE_CLOSE)
+            } else {
+                stripped(ALLOC_CRATE_EMPTY)
+            }
+            + if wants.alloc_crate && wants.alloc_rc { stripped(ALLOC_CRATE_RC) } else { 0 }
+            + if wants.atomic { stripped(CORE_ATOMIC) } else { 0 }
+            + if wants.alloc_crate && wants.alloc.sync { stripped(ALLOC_CRATE_SYNC) } else { 0 }
+            + if wants.alloc_crate && wants.alloc.collections { stripped(ALLOC_CRATE_COLLECTIONS) } else { 0 }
+            + if wants.alloc_crate && wants.alloc.ffi { stripped(ALLOC_CRATE_FFI) } else { 0 }
+            + if wants.proc_macro { stripped(crate::prelude::PROC_MACRO_CRATE) } else { 0 },
     );
-    text.push_str(CORE_PRELUDE);
+    crate::prelude::push_without_comment_lines(&mut text, CORE_PRELUDE);
+    // `core::{mem, cmp, ops}`: modules a `fn main()` that names none of their items
+    // should not parse. Their text is inside `pub mod core`, so it goes before the
+    // const that closes that module.
+    if wants.mem {
+        crate::prelude::push_without_comment_lines(&mut text, CORE_MEM);
+    }
+    if wants.cmp {
+        crate::prelude::push_without_comment_lines(&mut text, CORE_CMP);
+    }
+    if wants.ops {
+        crate::prelude::push_without_comment_lines(&mut text, CORE_OPS);
+    }
     if wants.arch {
-        text.push_str(CORE_ARCH);
+        crate::prelude::push_without_comment_lines(&mut text, CORE_ARCH);
     }
-    text.push_str(CORE_PRELUDE_AFTER_ARCH);
+    crate::prelude::push_without_comment_lines(&mut text, CORE_PRELUDE_AFTER_ARCH);
     if wants.casemap {
-        text.push_str(CORE_CASEMAP);
+        crate::prelude::push_without_comment_lines(&mut text, CORE_CASEMAP);
     }
-    text.push_str(CORE_PRELUDE_AFTER_CASEMAP);
+    crate::prelude::push_without_comment_lines(&mut text, CORE_PRELUDE_AFTER_CASEMAP);
     if wants.builders {
-        text.push_str(CORE_FMT_BUILDERS);
+        crate::prelude::push_without_comment_lines(&mut text, CORE_FMT_BUILDERS);
     }
-    text.push_str(CORE_PRELUDE_AFTER_FMT);
+    // The scalar `Debug` impls are reached from a format string, so they follow the
+    // builders' decision and the placeholder scan together.
+    if wants.builders || wants.debug_format {
+        crate::prelude::push_without_comment_lines(&mut text, CORE_DEBUG_IMPLS);
+    }
+    crate::prelude::push_without_comment_lines(&mut text, CORE_PRELUDE_AFTER_FMT);
+    // `core::num` is a member of `pub mod core`, and the part that carried it carries
+    // that module's closing braces: it is spliced between the halves, never after them.
+    if wants.num {
+        crate::prelude::push_without_comment_lines(&mut text, CORE_NUM);
+    }
     if wants.text {
-        text.push_str(CORE_STR);
+        crate::prelude::push_without_comment_lines(&mut text, CORE_STR);
+        crate::prelude::push_without_comment_lines(&mut text, ALLOC_STRING_BYTES);
     }
-    text.push_str(CORE_PRELUDE_AFTER_STR);
+    if wants.ptr {
+        crate::prelude::push_without_comment_lines(&mut text, CORE_PTR);
+    }
+    crate::prelude::push_without_comment_lines(&mut text, CORE_PRELUDE_AFTER_PTR);
+    if wants.hint {
+        crate::prelude::push_without_comment_lines(&mut text, CORE_HINT);
+    }
+    if wants.marker {
+        crate::prelude::push_without_comment_lines(&mut text, CORE_MARKER);
+    }
+    crate::prelude::push_without_comment_lines(&mut text, CORE_PRELUDE_AFTER_MARKER);
+    if wants.exact_size {
+        crate::prelude::push_without_comment_lines(&mut text, CORE_EXACT_SIZE_ITER);
+    }
+    crate::prelude::push_without_comment_lines(&mut text, CORE_PRELUDE_AFTER_EXACT_SIZE_ITER);
     if wants.hash {
-        text.push_str(CORE_HASHERS);
+        crate::prelude::push_without_comment_lines(&mut text, CORE_HASHERS);
     }
-    text.push_str(CORE_PRELUDE_AFTER_HASHES);
+    crate::prelude::push_without_comment_lines(&mut text, CORE_PRELUDE_AFTER_HASHES);
+    // The scalar rows sit where the one floor text had them, between the trait and
+    // `str` impl above and the rest of the floor below, so the splice order is the
+    // text order a crate saw before the split. They go through the same
+    // comment-stripping push every other block does: a block spliced with its
+    // comments costs the pages the strip was landed to save.
+    if wants.scalar_rows {
+        crate::prelude::push_without_comment_lines(&mut text, CORE_SCALAR_ROWS);
+    }
+    crate::prelude::push_without_comment_lines(&mut text, CORE_PRELUDE_AFTER_SCALARS);
     if wants.atomic {
-        text.push_str(CORE_ATOMIC);
+        crate::prelude::push_without_comment_lines(&mut text, CORE_ATOMIC);
     }
-    text.push_str(CORE_PRELUDE_AFTER_SYNC);
-    if wants.alloc_rc {
-        text.push_str(ALLOC_CRATE_RC);
+    // `core::alloc` and `core::borrow` are the alloc crate's own declarations
+    // re-exported, so they go with the alloc crate's text — before `core`'s
+    // closing brace, which is where the modules sit.
+    if wants.alloc_crate {
+        crate::prelude::push_without_comment_lines(&mut text, CORE_ALLOC_REEXPORTS);
     }
-    if wants.alloc.sync {
-        text.push_str(ALLOC_CRATE_SYNC);
+    crate::prelude::push_without_comment_lines(&mut text, CORE_PRELUDE_AFTER_SYNC);
+    if !wants.alloc_crate {
+        crate::prelude::push_without_comment_lines(&mut text, ALLOC_CRATE_EMPTY);
+    } else {
+        crate::prelude::push_without_comment_lines(&mut text, ALLOC_CRATE_BASE);
+        if wants.vec_into_iter {
+            crate::prelude::push_without_comment_lines(&mut text, ALLOC_VEC_INTO_ITER);
+        } else {
+            crate::prelude::push_without_comment_lines(&mut text, ALLOC_VEC_MODULE);
+        }
+        crate::prelude::push_without_comment_lines(&mut text, CORE_PRELUDE_AFTER_ALLOC_VEC);
+        if wants.alloc_rc {
+            crate::prelude::push_without_comment_lines(&mut text, ALLOC_CRATE_RC);
+        }
+        if wants.alloc.sync {
+            crate::prelude::push_without_comment_lines(&mut text, ALLOC_CRATE_SYNC);
+        }
+        if wants.alloc.collections {
+            crate::prelude::push_without_comment_lines(&mut text, ALLOC_CRATE_COLLECTIONS);
+        }
+        if wants.alloc.ffi {
+            crate::prelude::push_without_comment_lines(&mut text, ALLOC_CRATE_FFI);
+        }
+        crate::prelude::push_without_comment_lines(&mut text, ALLOC_CRATE_MEMBERS);
+        crate::prelude::push_without_comment_lines(&mut text, ALLOC_CRATE_CLOSE);
     }
-    if wants.alloc.collections {
-        text.push_str(ALLOC_CRATE_COLLECTIONS);
-    }
-    if wants.alloc.ffi {
-        text.push_str(ALLOC_CRATE_FFI);
-    }
-    text.push_str(CORE_PRELUDE_TAIL);
     // After the tail, because the tail's last line closes `__busty_alloc_crate`:
     // this module is a root of the crate, not a member of the `alloc` surface.
     if wants.proc_macro {
-        text.push_str(crate::prelude::PROC_MACRO_CRATE);
+        crate::prelude::push_without_comment_lines(&mut text, crate::prelude::PROC_MACRO_CRATE);
     }
     text
 }
 
-/// The rest of the floor, after the `rc` module.
-const CORE_PRELUDE_TAIL: &str = r#"
+/// The `alloc` crate's own modules: `fmt`, `borrow` (`ToOwned` and `Borrow` with
+/// their impls) and `alloc` itself (`Layout`, `alloc`, `dealloc`,
+/// `handle_alloc_error`, and the three raw leaves the emitter calls).
+const ALLOC_CRATE_MEMBERS: &str = r#"
     /// `alloc::fmt`: the formatter surface re-exported from `core::fmt`, which
     /// is where this build declares it. heck's wrappers write through it.
     pub mod fmt {
@@ -3393,7 +4099,10 @@ const CORE_PRELUDE_TAIL: &str = r#"
 
         /// `impl ToOwned for String`: rustc's answer is `Self`, and the value it
         /// writes is this build's `String` copy — which is what a `String` already
-        /// is, one owned buffer.
+        /// is, one owned buffer. It stays in this module rather than in a block of
+        /// its own: the demand closure reads calls, and `self.clone()` is a method
+        /// call on a named receiver, so this body no longer turns the scalar rows on
+        /// for a crate that cannot reach it.
         impl ToOwned for String {
             type Owned = String;
             fn to_owned(&self) -> String {
@@ -3497,7 +4206,10 @@ const CORE_PRELUDE_TAIL: &str = r#"
 
         fn __busty_raw_alloc_error(size: usize) {
             loop {}
-        }
+        }"#;
+
+/// The two braces that close `alloc::alloc` and the alloc crate's module.
+const ALLOC_CRATE_CLOSE: &str = r#"
     }
 }
 
@@ -4170,6 +4882,17 @@ pub struct Session {
     /// the crate root before the std prelude. Its rows are the compiler's, not the
     /// program's, for the same reason the std prelude's are.
     pub core_file: Option<busty_span::FileId>,
+    /// What the splice would cost this crate, taken out of the compile.
+    ///
+    /// `BUSTY_ABLATE_PRELUDE=1` splices neither synthesised source, so a crate
+    /// compiled twice in one interleaved session — once with this set and once
+    /// without — prices the prelude's own per-compile wall and pages as a paired
+    /// delta instead of an attribution model. A crate that names what the prelude
+    /// holds then refuses where it named it, which is the measurement's bound rather
+    /// than a defect: `hello` refuses at its formatting macro. Nothing in a build
+    /// sets it; it is the instrument `scripts/` reads, beside `BUSTY_PHASE_STAMPS`
+    /// and `BUSTY_STOP_AFTER`.
+    pub ablate_prelude: bool,
     /// The files the crate is made of — its root and every file a `mod name;`
     /// named — in the order they were read. A synthesised source is not one of
     /// them: this is the text `names_the_prelude` reads to decide whether the
@@ -4276,7 +4999,6 @@ impl LoweredBody {
             + self.span.map(|_| std::mem::size_of::<busty_syntax::BodySpan>() as u64).unwrap_or(0)
     }
 }
-
 
 /// Which backend `BUSTY_BACKEND` selects. One reader for the variable, so
 /// `--print=busty-backend` cannot name a backend a build would not use.
@@ -4390,6 +5112,7 @@ impl Session {
             stamps: PhaseStamps::from_env(),
             prelude_file: None,
             core_file: None,
+            ablate_prelude: std::env::var_os("BUSTY_ABLATE_PRELUDE").is_some(),
             crate_files: Vec::new(),
             items_checked: 0,
             objects: 0,
@@ -4695,7 +5418,7 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
         .as_deref()
         .filter(|path| path.as_os_str() != "-")
         .and_then(|path| path.parent().map(Path::to_path_buf));
-    if !load_modules(s, inv, &mut parsed.items, root_dir.as_deref(), 0) {
+    if !load_modules(s, inv, &mut parsed.items, root_dir.as_deref(), root_dir.as_deref(), 0) {
         s.stamps.stamp(Phase::Parse, &s.store, &s.preludes());
         return finish(s, inv, input_path.as_deref());
     }
@@ -4722,7 +5445,7 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
     // text (a few hundred kB of rodata) on the one crate shape that can never
     // use it, and the empty crate's peak is exactly that faulting.
     let mut demanded: Vec<&'static str> = Vec::new();
-    if inv.test || (!parsed.items.is_empty() && names_the_prelude(s)) {
+    if !s.ablate_prelude && (inv.test || (!parsed.items.is_empty() && names_the_prelude(s))) {
         // The floor's `alloc::rc` re-export names `crate::std::rc`, so it is spliced
         // exactly when this crate reaches `std::rc` — the same word scan that keeps
         // the `"rc"` fragment. Both or neither: an always-present `pub use` of a
@@ -4739,32 +5462,96 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
             Some(texts) => {
                 let mut texts = texts.into_iter();
                 Floor {
+                    // Set below from the demand set, which needs a floor to read.
+                    mem: false,
+                    cmp: false,
+                    ops: false,
+                    alloc_crate: crate::prelude::names_alloc_crate(texts.clone()),
                     alloc_rc: crate::prelude::names_rc(texts.clone()),
                     atomic: crate::prelude::names_atomic(texts.clone()),
                     arch: crate::prelude::names_arch(texts.clone()),
                     casemap: crate::prelude::names_casemap(texts.clone()),
                     hash: crate::prelude::names_hasher(texts.clone()),
+                    ptr: crate::prelude::names_ptr(texts.clone()),
                     builders: crate::prelude::names_debug(texts.clone()),
+                    scalar_rows: crate::prelude::names_scalar_rows(texts.clone()),
                     // Decided once the surface demand is known, just below: the floor's
                     // `core::str` and the surface's `std::str` are one decision.
                     text: false,
+                    exact_size: crate::prelude::names_exact_size(texts.clone()),
+                    num: crate::prelude::names_num(texts.clone()),
+                    hint: crate::prelude::names_hint(texts.clone()),
+                    marker: crate::prelude::names_marker(texts.clone()),
+                    debug_format: crate::prelude::names_debug_format(texts.clone()),
+                    vec_into_iter: crate::prelude::names_vec_into_iter(texts.clone()),
                     proc_macro: crate::prelude::names_proc_macro(texts.clone()),
                     alloc: crate::prelude::alloc_modules(texts),
                 }
             }
             None => Floor::every(),
         };
+        // A test build wraps the crate in this compiler's own harness, which no
+        // crate text describes; it keeps the superset.
+        let mut wants = match inv.test {
+            true => Floor { mem: true, cmp: true, ops: true, ..wants },
+            false => wants,
+        };
+        // `alloc::vec::IntoIter` is a member of the crate's own module, so a crate
+        // that names the iterator type needs the module that declares it — otherwise
+        // the vec fragment is gated on and the module it lives in is not spliced.
+        let wants = Floor { alloc_crate: wants.alloc_crate || wants.vec_into_iter, ..wants };
+        // The demand answer, forced by the instrument when a paired row needs both
+        // arms of one fragment from one binary: `BUSTY_ALLOC_CRATE=on|off` is the
+        // switch, and nothing else reads it. Forced first, so the plain floor the text
+        // decision prices below is the one this compile will actually splice.
+        let mut wants = match crate::prelude::alloc_crate_forced() {
+            Some(forced) => Floor { alloc_crate: forced, ..wants },
+            None => wants,
+        };
         // The floor's `core::str` and the surface's `std::str` are spliced together or not
         // at all, and the surface's demand is read from the crate's own words — so the
         // answer is taken against a floor without `core::str` and carried into both.
         let crate_files_now = s.crate_files.clone();
         let named = crate::prelude::demand(&s.sources, &crate_files_now, &core_prelude(wants));
+        // `core::{mem, cmp, ops}` are decided by the same demand set the `std`
+        // re-exports are, and only after it is computed: a fragment this crate keeps
+        // can name one (`ffi`'s `OsString::cmp` answers `core::cmp::Ordering`), and
+        // a module elided while its re-export stands is an import no program wrote.
+        wants.mem = named.contains(&"mem");
+        wants.cmp = named.contains(&"cmp");
+        // A range value walked by a `for` reaches `impl IntoIterator for Range<T>`,
+        // and the literal that builds it (`0..4`) is no word the scan can see.
+        wants.ops = named.contains(&"ops") || crate_texts(s).is_some_and(|t| crate::prelude::names_range_syntax(t.into_iter()));
+        // The surface's `std::num` is `pub use crate::core::num::{..}`, so the two are
+        // one decision: a crate that keeps that fragment keeps the floor module it
+        // names. `named` is the wider answer — a spliced fragment can name the module
+        // without the crate writing any of its names — so it decides, as for `text`.
+        wants.num = wants.num || named.contains(&"num");
+        // `thread` and `sync` bound a parameter with `Send`/`Sync` in their own text
+        // (`spawn<F: FnOnce() + Send>`), so the crate keeps those traits without ever
+        // writing their names.
+        wants.marker = wants.marker || named.iter().any(|module| *module == "thread" || *module == "sync");
         let text = match crate_texts(s) {
             Some(texts) => crate::prelude::names_text(texts.into_iter()),
             None => true,
-        } || named.iter().any(|module| crate::prelude::TEXT_DEPENDENTS.contains(module));
+        }
+            // The `proc_macro` surface declares `impl FromStr for TokenStream` and
+            // `for Literal`, so a crate that names `proc_macro` is spliced with the
+            // one floor module that trait lives in — the fragment's own text names
+            // `core::str::FromStr`, and a floor fragment may not name a module the
+            // demand rule can elide. `proc-macro2` is the crate that needs both, and
+            // it reads text everywhere, so this costs it nothing.
+            || wants.proc_macro
+            || named.iter().any(|module| crate::prelude::TEXT_DEPENDENTS.contains(module));
         let demanded_now = crate::prelude::close_text(named, text);
         wants.text = text;
+        // The closure runs over the floor *and* the spliced `std` fragments: a floor
+        // body is not the only one a crate type-checks (`Cell::take` lives in the
+        // `cell` fragment), and a fragment spliced for its type can carry a body that
+        // calls a row the crate never names.
+        if !wants.scalar_rows && crate::prelude::fragment_bodies_reach_scalar_rows(&demanded_now) {
+            wants.scalar_rows = true;
+        }
         let floor = core_prelude(wants);
         if let Some(prelude_file) = s.sources.add("<core>".to_owned(), floor.clone()) {
             s.core_file = Some(prelude_file);
@@ -4775,7 +5562,24 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
             // a prelude that fails to parse cannot leave the census paused for the rest
             // of the compile and halve every count after it.
             busty_syntax::census::pause();
+            let t_floor = std::time::Instant::now();
             let parsed_prelude = s.frontend.parse_file(prelude_file, &floor, &mut s.diags);
+            if std::env::var_os("BUSTY_PRELUDE_REPORT").is_some() {
+                eprintln!(
+                    "busty-prelude: floor {} bytes {} lines parse {:?}",
+                    floor.len(),
+                    floor.lines().count(),
+                    t_floor.elapsed()
+                );
+                // Per fragment, because the floor is the sum of its parts and a landing
+                // adds to one of them: a reader pricing a change needs the part that
+                // grew, not the total it was already paying.
+                for (name, body, spliced) in floor_parts(wants) {
+                    if spliced {
+                        eprintln!("busty-prelude: part {name} {} lines", body.lines().count());
+                    }
+                }
+            }
             busty_syntax::census::resume();
             s.account_parse(before_prelude);
             match parsed_prelude {
@@ -4808,7 +5612,7 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
         // census for the same reason the prelude is: the rows are about the crate.
         busty_syntax::census::pause();
         let spliced =
-            crate::prelude::splice(sources, &**frontend, diags, &mut parsed.items, demanded_now, wants.arch);
+            crate::prelude::splice(sources, &**frontend, diags, &mut parsed.items, demanded_now, wants.arch, wants.ptr);
         busty_syntax::census::resume();
         match spliced {
             Some((file, asked)) => {
@@ -5508,6 +6312,15 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
         // thousand items keeps RSS tracking live heap instead. Cost is a
         // trim walk per few thousand items — noise against an item's
         // check+codegen.
+        //
+        // The cadence is for the big rungs and does nothing for the small ones:
+        // at `portable:2k` (154 items) it never fires, and firing it every 256, 64
+        // or 16 items there reads +40, +40 and +88 kB against the shipped row
+        // while `portable:20k` gains 52, 180 and 208 kB (measured, BUST-434). So
+        // this call is not what holds the peak below a few thousand items — the
+        // arena is sized by the parse phase's own peak (1,931 kB on `2k`, against
+        // 432 kB live when parse ends), and `malloc_trim` cannot return free space
+        // in the interior of an arena, only its tail.
         if position % 4096 == 0 {
             crate::trim_heap();
             // A body parsed through the `syn` fallback leaves its text in
@@ -5688,7 +6501,6 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
     if s.stop_at(StopBoundary::Items) {
         return finish(s, inv, input_path.as_deref());
     }
-
 
     // 8. Artifacts: metadata, dep-info, and the link.
     if inv.emit.metadata {
@@ -6020,16 +6832,26 @@ fn shipped_def(store: &Store, preludes: &[FileId], def: DefId) -> bool {
 /// type this image cannot spell is left out rather than written wrong, and its
 /// name is recorded as withheld with the shape that stopped it, so a dependent
 /// that reaches for it is told why instead of "cannot find".
-/// The defs a signature of this walk mentions that the **compiler ships**: the
-/// floor's own types, which the image spells by their canonical path rather than
-/// withholding the row. A signature here names a type or a reference to one, and a
-/// container of a shipped type is left to the ordinary spelling — it is the two
-/// shapes `Debug` needs (`&mut Formatter<'_>`, and `Result<(), Error>` by value)
-/// that this answers.
-fn shipped_defs_in(ty: Ty) -> Vec<busty_store::DefId> {
-    match ty {
-        Ty::Adt(def) | Ty::Ref { def, .. } => vec![def],
-        _ => Vec::new(),
+/// The path a program writes for a def the **compiler ships**: `core::any::TypeId`,
+/// `core::fmt::Formatter`.
+///
+/// A shipped type is the floor's, not this crate's, so the image publishes no
+/// record for it — but a signature may still name one, and the spelling a
+/// dependent can resolve is the path, not a def id. The dependent reads it through
+/// its own floor, so the two crates' `TypeId` is one type by construction rather
+/// than by agreement about a hash. That is the same rule `Debug::fmt`'s
+/// `&mut Formatter<'_>` already took (#688); this answers it for every signature
+/// walk, not the trait one alone.
+fn shipped_path(res: &busty_resolve::Resolution, store: &Store, def: DefId) -> Option<String> {
+    let name = store.defs.get(def as usize).and_then(|row| store.get_str(row.name))?;
+    // The path has to be one a *reader* can resolve from its own crate root, which
+    // means it has to name a module: a shipped item is declared inside one, and a
+    // def this build never placed in a module (`module_of` answers the crate root)
+    // has no path a reader could write. Answering `None` here leaves it withheld,
+    // which is what the image did for every shipped type before this unit.
+    match res.module_name(res.module_of(def)).as_str() {
+        "the crate root" => None,
+        path => Some(format!("{path}::{name}")),
     }
 }
 
@@ -6119,15 +6941,54 @@ fn metadata_image(
         let natural = layout
             .members()
             .iter()
-            .map(|member| busty_store::align_of(*member, &res.layouts, &store.tuples))
+            .map(|member| busty_store::align_of(*member, &res.layouts, &store.tuples, &store.pointees))
             .max()
             .unwrap_or(1);
         layout.align > natural
     };
+    // The floor's own types, by the path a program writes them with. A signature or
+    // a public field may name one — this crate's `TypeId` is the floor's — and the
+    // dependent resolves the path through its own floor, so the row costs no new
+    // record kind. Read here, before any row is spelled: naming a def borrows the
+    // resolver and the store one way, spelling a row borrows them another.
+    // Answered on demand, per def, and never for a table of the whole floor: a crate
+    // that publishes nothing — `hello` — names no shipped type and so allocates no
+    // string here at all, which is what keeps this spelling off a graded row.
+    //
+    // A shipped instance — `MaybeUninit<u8>` — is not spelled by its template's
+    // path: the path carries no type arguments, so writing one down would say
+    // `MaybeUninit` of nothing. The image withholds it, exactly as it did before a
+    // shipped path could be written at all, and a private field of one is carried
+    // by its layout instead.
+    // Only a crate that publishes something can have a signature or a public field
+    // that names one of them, and the table costs a string per shipped struct — for
+    // a crate that publishes nothing (`hello`) it is pure weight on a graded row.
+    // So the scan below is skipped whole when no module entry is public, which is
+    // the same set of crates the walk below writes nothing for.
+    let publishes = !candidates.is_empty()
+        || modules.iter().any(|module| {
+            module.values.iter().any(|entry| matches!(entry.vis, busty_syntax::Vis::Public) && !entry.imported)
+                || module.types.iter().any(|entry| matches!(entry.vis, busty_syntax::Vis::Public) && !entry.imported)
+        });
+    let shipped_paths: Vec<(DefId, String)> = if !publishes {
+        Vec::new()
+    } else {
+        res.adts
+            .iter()
+            // A shipped instance — `MaybeUninit<u8>` — is not spelled by its
+            // template's path: the path carries no type arguments, so writing one
+            // down would say `MaybeUninit` of nothing. The image withholds it,
+            // exactly as it did before a shipped path could be written at all, and a
+            // private field of one is carried by its layout instead.
+            .filter(|(def, _)| shipped_def(store, preludes, *def) && res.instance(*def).is_none())
+            .filter_map(|(def, _)| shipped_path(res, store, *def).map(|path| (*def, path)))
+            .collect()
+    };
+    let shipped_name = |def: DefId| shipped_paths.iter().find(|(id, _)| *id == def).map(|(_, path)| path.clone());
     let mut kept: Vec<(DefId, String)> = candidates.iter().filter(|(def, _)| !aligned_beyond_natural(*def)).cloned().collect();
     loop {
         let snapshot = kept.clone();
-        let name = |def: DefId| snapshot.iter().find(|(id, _)| *id == def).map(|(_, path)| path.clone());
+        let name = |def: DefId| snapshot.iter().find(|(id, _)| *id == def).map(|(_, path)| path.clone()).or_else(|| shipped_name(def));
         let mut keep: Vec<bool> = Vec::with_capacity(kept.len());
         for (def, _) in &kept {
             // A **private** field is representable however its type is spelled: what
@@ -6196,16 +7057,21 @@ fn metadata_image(
             ));
         }
     }
+    // Only a represented ADT, or a type the compiler ships, may appear in a
+    // published signature: a `pub fn` returning a type the image does not carry is
+    // left out, and a dependent sees "cannot find".
+    let published_name = |def: DefId| adt_name(def).or_else(|| shipped_name(def));
     // Structs first: a function's signature is encoded against this list.
     for (def, path) in &kept {
-        if let Some(structure) = meta_struct_of(res, *def, path, &adt_name, &*store) {
+        if let Some(mut structure) = meta_struct_of(res, *def, path, &published_name, &*store) {
+            // The type's own symbol, which nothing links but a second crate cannot
+            // derive: `TypeId::of::<T>()` folds a type's identity from it in both
+            // crates, so a `TypeId` made here and one made where the type is
+            // declared answer one number.
+            structure.symbol = busty_codegen::item_symbol(&prefix, *def);
             index.structs.push(structure);
         }
     }
-    // Only a represented ADT may appear in a published signature: a `pub fn`
-    // returning a type the image does not carry is left out, and a dependent
-    // sees "cannot find".
-    let published_name = |def: DefId| adt_name(def);
     for (module_id, (module, path)) in modules.iter().zip(module_paths.iter()).enumerate() {
         let Some(module_path) = path else { continue };
         // An item inside a private module is not part of the surface, however it
@@ -6599,34 +7465,8 @@ fn metadata_image(
         .collect();
     // A signature inside a trait impl may name a type the **compiler ships** —
     // `Debug`'s `fn fmt(&self, f: &mut Formatter<'_>) -> Result<(), Error>` is the
-    // one that matters, and `Formatter` and `Result` are the floor's, not this
-    // crate's. The image spells such a type by the path a program writes
-    // (`core::fmt::Formatter`), which the dependent resolves through its own floor,
-    // so the row is one more `MetaTy::Adt` and no new record kind. Only this walk
-    // uses the fallback: a `fn` record's signatures keep to the surface this crate
-    // owns.
-    //
-    // Read before the rows are spelled: naming a shipped def borrows the resolver
-    // and the store one way, and spelling a row's signature borrows them another.
-    let mut shipped_paths: Vec<(busty_store::DefId, String)> = Vec::new();
-    for (impl_def, trait_def, self_ty, _, _) in &spelled_traits {
-        for method in res.methods.with_head(*self_ty) {
-            if method.impl_def != *impl_def || method.trait_def != Some(*trait_def) || method.provided.is_some() {
-                continue;
-            }
-            for ty in method.sig.params.iter().chain([&method.sig.ret]) {
-                for def in shipped_defs_in(*ty) {
-                    if !shipped_paths.iter().any(|(id, _)| *id == def) {
-                        let Some(path) = res.item_path_of(store, def) else { continue };
-                        shipped_paths.push((def, path));
-                    }
-                }
-            }
-        }
-    }
-    let name_of = |def: busty_store::DefId| {
-        published_name(def).or_else(|| shipped_paths.iter().find(|(id, _)| *id == def).map(|(_, path)| path.clone()))
-    };
+    // one that matters. `published_name` answers the path (`core::fmt::Formatter`)
+    // from `shipped_paths`, which every signature walk shares now.
     for (impl_def, trait_def, self_ty, trait_path, self_name) in spelled_traits {
         let rows: Vec<busty_resolve::Method> = res
             .methods
@@ -6660,7 +7500,7 @@ fn metadata_image(
             let mut params = Vec::with_capacity(method.sig.params.len());
             let mut spelled = true;
             for param in written {
-                match normalize(res, store, *param).and_then(|ty| ty_to_meta(ty, &name_of, store)) {
+                match normalize(res, store, *param).and_then(|ty| ty_to_meta(ty, &published_name, store)) {
                     Some(meta) => params.push(meta),
                     None => {
                         spelled = false;
@@ -6668,7 +7508,7 @@ fn metadata_image(
                     }
                 }
             }
-            let ret = normalize(res, store, method.sig.ret).and_then(|ty| ty_to_meta(ty, &name_of, store));
+            let ret = normalize(res, store, method.sig.ret).and_then(|ty| ty_to_meta(ty, &published_name, store));
             let Some(ret) = ret.filter(|_| spelled) else { continue };
             index.trait_methods.push(busty_meta::MetaTraitMethod {
                 trait_path: trait_path.clone(),
@@ -7001,9 +7841,17 @@ fn meta_struct_of<F: Fn(DefId) -> Option<String>>(
     let adt = res.adt(def)?;
     let mut structure = busty_meta::MetaStruct {
         path: path.to_owned(),
+        symbol: String::new(),
         kind: match adt.kind {
             busty_store::AdtKind::Struct => busty_meta::MetaKind::Struct,
             busty_store::AdtKind::Enum => busty_meta::MetaKind::Enum,
+            // A union does not cross this boundary. The image carries a struct's
+            // member list and an enum's tag, and a union is neither: its readers
+            // need "every field at offset 0" and the rule that reading one is
+            // unsafe, so a dependent that found it here would lay it out as a
+            // struct. Withholding it makes a use of the type a `cannot find type`,
+            // which is this build's word for a surface it does not have.
+            busty_store::AdtKind::Union => return None,
         },
         variants: Vec::new(),
     };
@@ -7020,8 +7868,8 @@ fn meta_struct_of<F: Fn(DefId) -> Option<String>>(
             let ty = match ty_to_meta(field.ty, adt_name, store) {
                 Some(ty) => ty,
                 None if !public => busty_meta::MetaTy::Opaque {
-                    size: busty_store::size_of(field.ty, &res.layouts, &store.tuples),
-                    align: busty_store::align_of(field.ty, &res.layouts, &store.tuples),
+                    size: busty_store::size_of(field.ty, &res.layouts, &store.tuples, &store.pointees),
+                    align: busty_store::align_of(field.ty, &res.layouts, &store.tuples, &store.pointees),
                 },
                 None => return None,
             };
@@ -7053,6 +7901,7 @@ fn ty_to_meta(
             ElemTy::Int(int) => Some(MetaTy::Primitive(int.name().to_owned())),
             ElemTy::Float(float) => Some(MetaTy::Primitive(float.name().to_owned())),
             ElemTy::Adt(def) => adt_name(def).map(MetaTy::Adt),
+            ElemTy::Ref { def, mutable } => adt_name(def).map(|path| MetaTy::Ref { path, mutable }),
             ElemTy::Str => Some(MetaTy::Str),
             ElemTy::String => Some(MetaTy::String),
             // A byte-slice payload is written as the slice it is, so a cross-crate
@@ -7072,6 +7921,18 @@ fn ty_to_meta(
             // writer does not hold: a signature that names one is kept out of the
             // image rather than written down wrong.
             ElemTy::Vec(_) => None,
+            // A nested option's row *is* a type this writer can spell, and a
+            // `Option<Option<T>>` in a signature is one a dependent has to
+            // recognise, so it is written down rather than dropped.
+            ElemTy::Option(id) => ty_to_meta(*store.pointees.get(id as usize)?, adt_name, store),
+            // A trait object names the method table a dependent cannot read and a
+            // private field of one is carried by its size and alignment like every
+            // other opaque field.
+            ElemTy::Dyn { .. } => None,
+            // Nor does the image spell a function pointer — the same gap a
+            // `fn(..)` in a signature has — so a signature holding one as an
+            // element stays out of the public surface.
+            ElemTy::FnPtr(_) => None,
         }
     };
     match ty {
@@ -7098,7 +7959,6 @@ fn ty_to_meta(
         _ => None,
     }
 }
-
 
 /// The prefix every item symbol of this crate shares: the crate's own artifact
 /// stem, so two crates linked into one binary never collide on `busty_0`, and
@@ -7335,6 +8195,7 @@ struct Pending {
 enum PendingShape {
     Struct(Box<busty_syntax::StructTree>),
     Enum(Box<busty_syntax::EnumTree>),
+    Union(Box<busty_syntax::StructTree>),
 }
 
 impl PendingShape {
@@ -7342,6 +8203,7 @@ impl PendingShape {
         match self {
             PendingShape::Struct(structure) => crate::derive::Shape::Struct(structure),
             PendingShape::Enum(enumeration) => crate::derive::Shape::Enum(enumeration),
+            PendingShape::Union(structure) => crate::derive::Shape::Union(structure),
         }
     }
 }
@@ -7372,6 +8234,17 @@ fn expand_derives(items: &mut Vec<ItemTree>, inv: &Invocation, diags: &mut Diags
                 derives: structure.derives.clone(),
                 input: Some(structure.input.clone()),
                 shape: PendingShape::Struct(Box::new(structure.clone())),
+                depth: 0,
+            }),
+            // A union carries derives like a struct, and its `Clone`/`Copy` pair
+            // is what memchr's `SearcherKind` writes. `input` is left empty so a
+            // proc-macro derive on a union is refused by name: this build's own
+            // derives read the shape, and a foreign expander is handed a struct's
+            // tokens only.
+            ItemData::Union(structure) if !structure.derives.is_empty() => Some(Pending {
+                derives: structure.derives.clone(),
+                input: None,
+                shape: PendingShape::Union(Box::new(structure.clone())),
                 depth: 0,
             }),
             ItemData::Enum(enumeration) if !enumeration.derives.is_empty() => Some(Pending {
@@ -7587,6 +8460,7 @@ fn refuse_item(item: &ItemTree) -> Option<(Span, String)> {
     match item.kind {
         busty_syntax::ItemKind::Fn
         | busty_syntax::ItemKind::Struct
+        | busty_syntax::ItemKind::Union
         | busty_syntax::ItemKind::Enum
         | busty_syntax::ItemKind::Trait
         | busty_syntax::ItemKind::Impl
@@ -7603,10 +8477,10 @@ fn refuse_item(item: &ItemTree) -> Option<(Span, String)> {
     let what = item.kind.describe();
     let refused = match &item.origin {
         Some(origin) => format!(
-            "{origin} produced {what}, which this build does not implement; a crate here holds functions, structs, enums, modules, imports and inherent impls"
+            "{origin} produced {what}, which this build does not implement; a crate here holds functions, structs, unions, enums, traits, impl blocks, modules, imports, constants, statics, type aliases, macro definitions and invocations, and `extern crate` items"
         ),
         None => format!(
-            "{what} is not implemented in this build; a crate here holds functions, structs, enums, modules, imports and inherent impls"
+            "{what} is not implemented in this build; a crate here holds functions, structs, unions, enums, traits, impl blocks, modules, imports, constants, statics, type aliases, macro definitions and invocations, and `extern crate` items"
         ),
     };
     Some((item.span, refused))
@@ -7772,6 +8646,20 @@ fn lower(s: &mut Session, items: &mut [ItemTree]) {
                 });
                 s.store.push_hir(HirNode { kind: hir_kind::STRUCT_ITEM, span: item.span, def });
             }
+            // A union's row is a struct's: registration pairs the two walks by the
+            // item's span, and its def kind is what says the fields share offset 0.
+            ItemData::Union(structure) => {
+                let name = s.store.intern_str(&structure.name);
+                let def = s.store.add_def(DefRow {
+                    span_lo: item.span.lo,
+                    file: item.span.file,
+                    name,
+                    kind: def_kind::UNION,
+                    sig: 0,
+                    parent: 0,
+                });
+                s.store.push_hir(HirNode { kind: hir_kind::STRUCT_ITEM, span: item.span, def });
+            }
             ItemData::Enum(enumeration) => {
                 let name = s.store.intern_str(&enumeration.name);
                 let def = s.store.add_def(DefRow {
@@ -7893,6 +8781,17 @@ fn compact_tree(items: &mut Vec<ItemTree>) {
                 compact_attrs(&mut structure.attrs);
                 // What a derive macro was handed, and which derives asked for it:
                 // expansion has already produced their items.
+                structure.derives = Vec::new();
+                structure.input = String::new();
+            }
+            ItemData::Union(structure) => {
+                structure.name.shrink_to_fit();
+                structure.fields.shrink_to_fit();
+                for field in &mut structure.fields {
+                    compact_field(field);
+                }
+                compact_generics(&mut structure.generics);
+                compact_attrs(&mut structure.attrs);
                 structure.derives = Vec::new();
                 structure.input = String::new();
             }
@@ -8137,18 +9036,34 @@ fn compact_ty(ty: &mut busty_syntax::TySrc) {
             }
             compact_ty(ret);
         }
-        TySrc::Qualified { self_ty, trait_path, name } => {
+        TySrc::Qualified { self_ty, trait_path, trait_args, name } => {
             compact_ty(self_ty);
             trait_path.shrink_to_fit();
             for segment in trait_path.iter_mut() {
                 segment.shrink_to_fit();
             }
+            trait_args.shrink_to_fit();
+            for arg in trait_args.iter_mut() {
+                compact_ty(arg);
+            }
             name.shrink_to_fit();
         }
-        TySrc::Dyn(path) => {
+        TySrc::Dyn { path, bounds } => {
             path.shrink_to_fit();
             for segment in path.iter_mut() {
                 segment.shrink_to_fit();
+            }
+            bounds.shrink_to_fit();
+            for bound in bounds.iter_mut() {
+                match bound {
+                    busty_syntax::DynBound::Lifetime(name) => name.shrink_to_fit(),
+                    busty_syntax::DynBound::Trait(segments) => {
+                        segments.shrink_to_fit();
+                        for segment in segments.iter_mut() {
+                            segment.shrink_to_fit();
+                        }
+                    }
+                }
             }
         }
         TySrc::Tuple(elements) => {
@@ -8506,24 +9421,18 @@ fn prelude_words() -> &'static std::collections::HashSet<&'static str> {
             .chain(std::iter::once(CORE_FMT_BUILDERS))
             .chain(std::iter::once(CORE_PRELUDE_AFTER_FMT))
             .chain(std::iter::once(CORE_HASHERS))
+            .chain(std::iter::once(CORE_PTR))
             .chain(std::iter::once(CORE_PRELUDE_AFTER_HASHES))
-            .chain(std::iter::once(CORE_PRELUDE_TAIL))
+            .chain(std::iter::once(CORE_ALLOC_REEXPORTS))
+            .chain(std::iter::once(ALLOC_CRATE_BASE))
+            .chain(std::iter::once(ALLOC_CRATE_MEMBERS))
+            .chain(std::iter::once(ALLOC_CRATE_CLOSE))
             .chain(crate::prelude::every_fragment());
+        // One scanner for this question too: `collect_words` is the answer the
+        // demand rule reads, and a second walk here drifted from it the moment the
+        // first learned to skip comments and literals.
         for source in surface {
-            let bytes = source.as_bytes();
-            let mut index = 0;
-            while index < bytes.len() {
-                let byte = bytes[index];
-                if byte.is_ascii_alphanumeric() || byte == b'_' {
-                    let start = index;
-                    while index < bytes.len() && (bytes[index].is_ascii_alphanumeric() || bytes[index] == b'_') {
-                        index += 1;
-                    }
-                    words.insert(&source[start..index]);
-                    continue;
-                }
-                index += 1;
-            }
+            crate::prelude::collect_words(source, &mut words);
         }
         words
     })
@@ -8531,7 +9440,22 @@ fn prelude_words() -> &'static std::collections::HashSet<&'static str> {
 
 /// Read every `mod name;` under `items` into the module that declares it, and
 /// recurse into the files this pulls in.
-fn load_modules(s: &mut Session, inv: &Invocation, items: &mut [ItemTree], dir: Option<&Path>, depth: usize) -> bool {
+///
+/// `dir` is where a `mod name;` is looked up by name (`name.rs` / `name/mod.rs`).
+/// `attr_dir` is where a `#[path = "..."]` is resolved, and it is a different
+/// directory: rustc reads a `#[path]` outside an inline block relative to the file
+/// that carries the attribute, not the module directory the by-name search uses —
+/// `a.rs`'s `#[path = "b.rs"] mod inner;` names `b.rs` beside it, while its own
+/// `mod leaf;` names `a/leaf.rs`. Inside an inline block the two coincide, because
+/// the block's module directory is what rustc joins.
+fn load_modules(
+    s: &mut Session,
+    inv: &Invocation,
+    items: &mut [ItemTree],
+    dir: Option<&Path>,
+    attr_dir: Option<&Path>,
+    depth: usize,
+) -> bool {
     let mut ok = true;
     for item in items.iter_mut() {
         let ItemData::Mod(tree) = &mut item.data else { continue };
@@ -8539,16 +9463,16 @@ fn load_modules(s: &mut Session, inv: &Invocation, items: &mut [ItemTree], dir: 
         if tree.attrs.has("path") && tree.items.is_none() {
             // `#[path = "..."]` moves the file this `mod` names: it is read
             // relative to the directory of the file that declares the module
-            // (`dir` here), exactly where rustc looks — proc-macro2's
+            // (`attr_dir` here), exactly where rustc looks — proc-macro2's
             // `#[path = "wrapper.rs"] mod imp;` beside its `lib.rs` is the
             // shape. A path this build cannot read out of the attribute keeps
             // the refusal by name rather than reading the wrong file. Every
             // other attribute is the resolver's to judge, because `#[cfg]`
             // was already decided when the item was parsed.
             let named = tree.attrs.get("path").and_then(|attr| path_attr_value(&attr.args));
-            match (named, dir) {
-                (Some(rel), Some(dir)) => {
-                    if load_module_at(s, tree, item.span, dir.join(rel), depth).is_none() {
+            match (named, attr_dir) {
+                (Some(rel), Some(attr_dir)) => {
+                    if load_module_at(s, tree, item.span, attr_dir.join(rel), depth).is_none() {
                         ok = false;
                         continue;
                     }
@@ -8582,12 +9506,27 @@ fn load_modules(s: &mut Session, inv: &Invocation, items: &mut [ItemTree], dir: 
         // file's stem directory); an inline module adds a directory named after
         // itself below the file that declares it, which is what makes
         // `mod inner { pub mod leaf; }` in `src/main.rs` read `src/inner/leaf.rs`.
-        let child_dir = match &tree.file {
-            Some(file) => module_dir_of(Path::new(file)),
-            None => dir.map(|dir| dir.join(&name)),
+        // A module a `#[path]` named is not a by-name module file at all: rustc
+        // looks for its children in the directory holding that file, not in one
+        // named after its stem (`#[path = "x/impl.rs"] mod x;`'s `mod y;` is
+        // `x/y.rs`), and a `#[path]` inside it is joined onto the same directory.
+        let (child_dir, child_attr_dir) = match &tree.file {
+            Some(file) => {
+                let file = Path::new(file);
+                let parent = file.parent().map(Path::to_path_buf);
+                if tree.attrs.has("path") {
+                    (parent.clone(), parent)
+                } else {
+                    (module_dir_of(file), parent)
+                }
+            }
+            None => {
+                let nested = dir.map(|dir| dir.join(&name));
+                (nested.clone(), nested)
+            }
         };
         let Some(nested) = &mut tree.items else { continue };
-        ok &= load_modules(s, inv, nested, child_dir.as_deref(), depth + 1);
+        ok &= load_modules(s, inv, nested, child_dir.as_deref(), child_attr_dir.as_deref(), depth + 1);
     }
     ok
 }
@@ -9099,6 +10038,7 @@ fn item_kind(kind: busty_syntax::ItemKind) -> u8 {
     match kind {
         busty_syntax::ItemKind::Fn => def_kind::FN,
         busty_syntax::ItemKind::Struct => def_kind::STRUCT,
+        busty_syntax::ItemKind::Union => def_kind::UNION,
         _ => def_kind::OTHER,
     }
 }
@@ -9106,7 +10046,7 @@ fn item_kind(kind: busty_syntax::ItemKind) -> u8 {
 fn item_hir_kind(kind: busty_syntax::ItemKind) -> u8 {
     match kind {
         busty_syntax::ItemKind::Fn => hir_kind::FN_ITEM,
-        busty_syntax::ItemKind::Struct => hir_kind::STRUCT_ITEM,
+        busty_syntax::ItemKind::Struct | busty_syntax::ItemKind::Union => hir_kind::STRUCT_ITEM,
         _ => hir_kind::OTHER_ITEM,
     }
 }
@@ -9516,13 +10456,21 @@ mod tests {
     use busty_codegen::{Backend, CodegenItem, Object};
     use std::ffi::OsString;
 
+    /// A floor that carries the `alloc` crate's surface and nothing else demand-only.
+    ///
+    /// The surface used to be spliced into every floor, so a test that varies one
+    /// other part holds it at that pre-split default instead of restating it.
+    fn alloc_surface() -> Floor {
+        Floor { alloc_crate: true, ..Floor::default() }
+    }
+
     /// The floor's `alloc::rc` re-export and the `"rc"` fragment are one decision.
     /// The re-export names `crate::std::rc`, so a crate handed the re-export must
     /// keep the module it names, and a crate that names neither pays for neither.
     #[test]
     fn the_rc_re_export_and_the_rc_module_are_spliced_together() {
-        let with = core_prelude(Floor { alloc_rc: true, ..Floor::default() });
-        let without = core_prelude(Floor::default());
+        let with = core_prelude(Floor { alloc_rc: true, ..alloc_surface() });
+        let without = core_prelude(alloc_surface());
         assert!(with.contains("pub use crate::std::rc::Rc"), "the demanded floor lacks the `alloc::rc` re-export");
         assert!(!without.contains("crate::std::rc"), "the elided floor still names `std::rc`");
 
@@ -9533,7 +10481,7 @@ mod tests {
         let mut words = std::collections::HashSet::new();
         crate::prelude::collect_words(crate_text, &mut words);
         assert!(
-            crate::prelude::demanded_by(&words, &core_prelude(Floor { alloc_rc: true, ..Floor::default() })).contains(&"rc"),
+            crate::prelude::demanded_by(&words, &core_prelude(Floor { alloc_rc: true, ..alloc_surface() })).contains(&"rc"),
             "the floor re-exports `crate::std::rc` but `rc` was demanded away"
         );
 
@@ -9542,7 +10490,7 @@ mod tests {
         assert!(!crate::prelude::names_rc(std::iter::once(plain)));
         let mut none = std::collections::HashSet::new();
         crate::prelude::collect_words(plain, &mut none);
-        assert!(!crate::prelude::demanded_by(&none, &core_prelude(Floor::default())).contains(&"rc"));
+        assert!(!crate::prelude::demanded_by(&none, &core_prelude(alloc_surface())).contains(&"rc"));
     }
 
     /// The `core::sync::atomic` re-export and the `"sync"` fragment are one
@@ -9553,8 +10501,8 @@ mod tests {
     /// atomics, `Mutex`, `RwLock` and their kernel stubs it never mentions.
     #[test]
     fn the_atomic_re_export_and_the_sync_module_are_spliced_together() {
-        let with = core_prelude(Floor { atomic: true, ..Floor::default() });
-        let without = core_prelude(Floor::default());
+        let with = core_prelude(Floor { atomic: true, ..alloc_surface() });
+        let without = core_prelude(alloc_surface());
         assert!(with.contains("pub use crate::std::sync::atomic::{"), "the demanded floor lacks the atomic re-export");
         assert!(!without.contains("crate::std::sync"), "the elided floor still names `std::sync`");
 
@@ -9569,7 +10517,7 @@ mod tests {
         let mut words = std::collections::HashSet::new();
         crate::prelude::collect_words("use std::sync::atomic::AtomicUsize;\n", &mut words);
         assert!(
-            crate::prelude::demanded_by(&words, &core_prelude(Floor { atomic: true, ..Floor::default() }))
+            crate::prelude::demanded_by(&words, &core_prelude(Floor { atomic: true, ..alloc_surface() }))
                 .contains(&"sync"),
             "the floor re-exports `crate::std::sync::atomic` but `sync` was demanded away"
         );
@@ -9601,8 +10549,8 @@ mod tests {
     /// `RandomState` and re-export `DefaultHasher`.
     #[test]
     fn the_hashers_are_spliced_only_when_a_crate_names_one() {
-        let with = core_prelude(Floor { hash: true, ..Floor::default() });
-        let without = core_prelude(Floor::default());
+        let with = core_prelude(Floor { hash: true, ..alloc_surface() });
+        let without = core_prelude(alloc_surface());
         assert!(with.contains("pub struct SipHasher13 {"), "the demanded floor lacks `SipHasher13`");
         assert!(with.contains("pub struct Fnv {"), "the demanded floor lacks `Fnv`");
         assert!(with.contains("pub struct RandomState;"), "the demanded floor lacks `RandomState`");
@@ -9628,8 +10576,8 @@ mod tests {
     /// side of it is the floor it always was, in the order it has.
     #[test]
     fn the_debug_builders_and_pad_are_spliced_only_when_a_crate_reaches_them() {
-        let with = core_prelude(Floor { builders: true, ..Floor::default() });
-        let without = core_prelude(Floor::default());
+        let with = core_prelude(Floor { builders: true, ..alloc_surface() });
+        let without = core_prelude(alloc_surface());
         for builder in [
             "pub fn pad(",
             "pub fn debug_struct(",
@@ -9646,7 +10594,7 @@ mod tests {
         // The rest of `pub mod fmt` is not the builders' to lose: `Formatter` itself,
         // the impls a `T: Debug` parameter needs, and the `Hasher` trait the text
         // after them ends on.
-        for kept in ["pub struct Formatter {", "macro_rules! debug_int {", "impl Display for str {", "pub trait Hasher {"] {
+        for kept in ["pub struct Formatter {", "impl Display for str {", "pub trait Hasher {"] {
             assert!(without.contains(kept), "the elided floor lost `{kept}`");
         }
 
@@ -9655,7 +10603,10 @@ mod tests {
         let at = |text: &str, needle: &str| text.find(needle).unwrap_or_else(|| panic!("`{needle}` is missing"));
         assert!(at(&with, "pub fn write_char(") < at(&with, "pub fn pad("));
         assert!(at(&with, "pub fn pad(") < at(&with, "macro_rules! debug_int {"));
-        assert!(at(&without, "pub fn write_char(") < at(&without, "macro_rules! debug_int {"));
+        // The scalar `Debug` impls are a part of their own now, and the builders keep
+        // them: a derive formats its fields through them.
+        assert!(without.contains("pub fn write_char("));
+        assert!(!without.contains("macro_rules! debug_int {"));
     }
 
     /// The `proc_macro` crate is spliced only for a crate that names it, and the
@@ -9664,8 +10615,8 @@ mod tests {
     /// surface, and every other crate pays nothing for it.
     #[test]
     fn the_proc_macro_crate_is_spliced_only_when_a_crate_names_it() {
-        let with = core_prelude(Floor { proc_macro: true, ..Floor::default() });
-        let without = core_prelude(Floor::default());
+        let with = core_prelude(Floor { proc_macro: true, ..alloc_surface() });
+        let without = core_prelude(alloc_surface());
         assert!(with.contains("pub mod __busty_proc_macro_crate"), "the demanded floor lacks the `proc_macro` crate");
         assert!(with.contains("pub fn is_available() -> bool"), "the `proc_macro` crate lacks `is_available`");
         assert!(!without.contains("__busty_proc_macro_crate"), "the elided floor still declares `proc_macro`");
@@ -9684,6 +10635,55 @@ mod tests {
         assert!(!crate::prelude::names_proc_macro(std::iter::once("use proc_macro2::TokenStream;\n")));
     }
 
+    /// The `alloc` crate's surface is one decision, and every spelling of it is on
+    /// the same side of that decision: the `core::alloc`/`core::borrow` re-exports,
+    /// the crate's own modules and the `std` re-exports that name them — because a
+    /// re-export of a module the floor elided is an import no program wrote.
+    #[test]
+    fn the_alloc_crate_surface_is_spliced_only_for_a_crate_that_names_it() {
+        let with = core_prelude(alloc_surface());
+        let without = core_prelude(Floor::default());
+        for kept in [
+            "pub mod __busty_alloc_crate {",
+            "pub use crate::__busty_alloc_crate::alloc::Layout;",
+            "pub use crate::std::borrow::Cow;",
+            "pub trait ToOwned {",
+            "impl ToOwned for str {",
+            "pub trait ToString {",
+        ] {
+            assert!(with.contains(kept), "the demanded floor lacks `{kept}`");
+        }
+        assert!(
+            without.contains("pub mod __busty_alloc_crate {}"),
+            "the elided floor has to bind the crate's name, or `extern crate alloc;` is unresolved"
+        );
+        for gone in [
+            "crate::__busty_alloc_crate::alloc",
+            "pub use crate::std::borrow::Cow;",
+            "pub trait ToOwned {",
+            "pub trait ToString {",
+            "pub struct Cow<B: ?Sized>",
+        ] {
+            assert!(!without.contains(gone), "the elided floor still carries `{gone}`");
+        }
+
+        // A call names no declaration at all: `s.to_owned()` is the impl in this
+        // fragment answering a method the crate never spells `ToOwned`, so a rule
+        // that read only the declared names would elide the thing that answers it.
+        assert!(crate::prelude::names_alloc_crate(std::iter::once("fn f(s: &str) { let _ = s.to_owned(); }\n")));
+        let mut words = std::collections::HashSet::new();
+        crate::prelude::collect_words("fn f(s: &str) { let _ = s.to_owned(); }\n", &mut words);
+        assert!(
+            crate::prelude::demanded_by(&words, &without).contains(&"alloc"),
+            "the floor elided the `alloc` surface but the crate calls one of its impls"
+        );
+        let quiet = "fn main() { println!(\"hello, rustc\"); }\n";
+        assert!(!crate::prelude::names_alloc_crate(std::iter::once(quiet)));
+        let mut none = std::collections::HashSet::new();
+        crate::prelude::collect_words(quiet, &mut none);
+        assert!(!crate::prelude::demanded_by(&none, &without).contains(&"alloc"));
+    }
+
     /// Three more re-exports that name a demand-only `std` fragment, under the same
     /// rule as `alloc::rc`: spliced when the crate names something in them, elided
     /// when it does not, so a crate that never mentions a map pays for no map.
@@ -9697,12 +10697,12 @@ mod tests {
             "pub use crate::std::collections::{BTreeMap, BTreeSet, LinkedList, VecDeque};",
             "pub use crate::std::ffi::CString;",
         ];
-        let floor = core_prelude(Floor::default());
+        let floor = core_prelude(alloc_surface());
         for line in elided {
             assert!(!floor.contains(line), "the elided floor still carries `{line}`");
         }
 
-        let floor = core_prelude(Floor { alloc: AllocModules { sync: true, collections: true, ffi: true }, ..Floor::default() });
+        let floor = core_prelude(Floor { alloc: AllocModules { sync: true, collections: true, ffi: true }, ..alloc_surface() });
         for line in elided {
             assert!(floor.contains(line), "the demanded floor lacks `{line}`");
         }
@@ -9716,7 +10716,7 @@ mod tests {
         let mut words = std::collections::HashSet::new();
         crate::prelude::collect_words(crate_text, &mut words);
         assert!(
-            crate::prelude::demanded_by(&words, &core_prelude(Floor { alloc: wanted, ..Floor::default() })).contains(&"sync"),
+            crate::prelude::demanded_by(&words, &core_prelude(Floor { alloc: wanted, ..alloc_surface() })).contains(&"sync"),
             "the floor re-exports `crate::std::sync` but `sync` was demanded away"
         );
         let plain = "fn main() { println!(\"hi\"); }\n";
@@ -9740,12 +10740,20 @@ mod tests {
             crate::prelude::collect_words(text, &mut in_head);
         }
         let mut in_tail = std::collections::HashSet::new();
-        crate::prelude::collect_words(CORE_PRELUDE_TAIL, &mut in_tail);
+        crate::prelude::collect_words(ALLOC_CRATE_MEMBERS, &mut in_tail);
         let only_tail: Vec<&&str> = in_tail.difference(&in_head).collect();
-        assert!(only_tail.len() >= 10, "the tail declares only {} words the head and fragments do not", only_tail.len());
+        // The count is a guard against a vacuous test, not a fact about the tail: it
+        // read 10 while the scan counted words inside comments, and 9 once it stopped,
+        // because the tenth was a word the tail's prose carried.
+        assert!(only_tail.len() >= 6, "the tail declares only {} words the head and fragments do not", only_tail.len());
         let words = prelude_words();
         for word in &only_tail {
             assert!(words.contains(*word), "`{word}` is declared after the `rc` module and the scan does not read it");
+        }
+        // Named as well as counted, so the test cannot pass by the tail having
+        // nothing the head lacks: these two are its own code.
+        for word in ["__busty_raw_alloc_error", "handle_alloc_error"] {
+            assert!(in_tail.contains(word) && words.contains(word), "`{word}` is the tail's own and the scan does not read it");
         }
     }
 
@@ -10244,8 +11252,11 @@ mod tests {
 
     /// A refusal about an item a macro produced names the macro and its crate. The
     /// item's span is the invocation's, so the origin is the only record of who
-    /// wrote it — and a program whose refusal says "a `union` item" and nothing
-    /// else sends its reader looking for a `union` in a file that has none.
+    /// wrote it — and a program whose refusal says "an item of a kind this front
+    /// end does not name" and nothing else sends its reader looking for a shape in
+    /// a file that has none. A `union` was the example this was written on; it is a
+    /// surface this build now compiles, so the example is the one kind left that no
+    /// reader can act on without the origin.
     #[test]
     fn a_derive_that_writes_a_module_stamps_the_items_inside_it() {
         let at = Span::new(busty_span::FileId(0), 0, 1);
@@ -10290,21 +11301,21 @@ mod tests {
             attrs: Default::default(),
             dir: None,
             span: at,
-            kind: busty_syntax::ItemKind::Union,
+            kind: busty_syntax::ItemKind::Opaque,
             tokens: Default::default(),
             data: ItemData::Other,
             origin: Some("`#[derive(Unsupported)]` from crate `mymac`".to_owned()),
             scope: None,
         };
-        let (span, message) = refuse_item(&produced).expect("a `union` item is refused");
+        let (span, message) = refuse_item(&produced).expect("an item of no named kind is refused");
         assert_eq!(span, at);
         assert!(message.contains("`#[derive(Unsupported)]` from crate `mymac`"), "{message}");
-        assert!(message.contains("a `union` item"), "{message}");
+        assert!(message.contains("an item of a kind this front end does not name"), "{message}");
 
         let written = ItemTree { origin: None, ..produced };
-        let (_, message) = refuse_item(&written).expect("a `union` item is refused");
+        let (_, message) = refuse_item(&written).expect("an item of no named kind is refused");
         assert!(!message.contains("produced"), "{message}");
-        assert!(message.contains("a `union` item"), "{message}");
+        assert!(message.contains("an item of a kind this front end does not name"), "{message}");
     }
 
     /// A signature qualifier is carried from the source and refused by name.
@@ -10773,8 +11784,12 @@ mod tests {
     /// (`HashMap` written, so `collections` came with the surface), declared and left
     /// out (the same module in a crate that never names it), never declared at all
     /// (`std::nosuchmod`, whose answer is the ordinary `E0433`), and a shipped name
-    /// no fragment declares (`std::net`, which the floor answers as the surface this
-    /// build owes so a crate is told the truth about a typo).
+    /// no fragment declares — which the floor answers as the surface this build owes,
+    /// so a crate is told the truth about a typo. That row's example is **derived**,
+    /// not written down: it was `std::net` until the net surface landed and
+    /// `std::thread` until #764 gave it one, and a hardcoded name is stale the moment
+    /// the next fragment lands. The candidate is the first shipped module the prelude
+    /// has no text for.
     #[test]
     fn a_module_the_splice_left_out_does_not_resolve() {
         let inv = inv_for(&write_crate("fn main() {}\n"), "--emit=metadata");
@@ -10795,8 +11810,14 @@ mod tests {
         assert_eq!(missing.message, "could not find `nosuchmod` in `std`");
         // A shipped name no fragment declares is still walkable: naming it is how a
         // crate asks what this build has, and the answer is the surface it owes.
-        let owed = path(&s.store, &res, &["std", "net"]).expect("`net` is a surface this build owes");
-        assert_eq!(res.module_name(owed), "std::net");
+        let declared: Vec<&str> = crate::prelude::omitted(&[]).into_iter().map(|(module, _)| module).collect();
+        let owed_name = ["task", "prelude", "alloc", "ascii", "char", "hint", "marker", "ptr"]
+            .into_iter()
+            .find(|name| !declared.contains(name))
+            .expect("every candidate shipped module has a fragment, so this row has no example");
+        let owed = path(&s.store, &res, &["std", owed_name])
+            .unwrap_or_else(|miss| panic!("`std::{owed_name}` is a surface this build owes: {}", miss.message));
+        assert_eq!(res.module_name(owed), format!("std::{owed_name}"));
 
         // The same module in a crate that names it: one module, spliced, and the
         // question above answers with it.
@@ -10815,7 +11836,7 @@ mod tests {
         let file = s.sources.add("probe.rs".to_owned(), source.to_owned()).expect("one source");
         let mut parsed = s.frontend.parse_file(file, source, &mut s.diags).expect("the crate parses");
         let demand = crate::prelude::close_text(crate::prelude::demand(&s.sources, &[file], CORE_PRELUDE), true);
-        let (_, demanded) = crate::prelude::splice(&mut s.sources, &*s.frontend, &mut s.diags, &mut parsed.items, demand, false)
+        let (_, demanded) = crate::prelude::splice(&mut s.sources, &*s.frontend, &mut s.diags, &mut parsed.items, demand, true, true)
             .expect("the prelude splices");
         lower(s, &mut parsed.items);
         let mut res = busty_resolve::register(
@@ -10843,6 +11864,47 @@ mod tests {
     /// ships, and an item inside one of them that has not been built yet is refused
     /// by its full path instead of the class refusal that stopped every crate that
     /// imported anything at all.
+    #[test]
+    fn the_scalar_rows_are_spliced_only_when_the_crate_names_one() {
+        // The flag decides the text directly, and the closure is what decides the flag
+        // when the crate's own words do not: `splice_floor` is the one pass, so asking
+        // it is asking the text a crate would parse.
+        let with = core_prelude(Floor { scalar_rows: true, ..Floor::default() });
+        let without = core_prelude(Floor::default());
+        assert!(with.contains("impl Default for u8"));
+        assert!(!without.contains("impl Default for u8"));
+        // And the same question asked of the built text, which is how the closure asks
+        // it: a floor with no addressee does not reach a row. (`with` does not either —
+        // the rows *declare* `default`, they do not call it — which is why the flag is
+        // what carries the answer once the closure has decided it.)
+        assert!(!crate::prelude::floor_text_reaches_scalar_rows(&without));
+    }
+
+    #[test]
+    fn the_floor_demand_closes_over_the_text_it_splices() {
+        // The closure reads the built text, not a list of blocks: whatever the splice
+        // produced is what gets asked. The floor's own blocks no longer call a scalar
+        // row — the two that did are gated — so the floor alone closes to `false`, and
+        // the demand that matters arrives from a spliced `std` fragment, whose bodies
+        // are scanned by the same predicate.
+        assert!(!crate::prelude::floor_text_reaches_scalar_rows(&core_prelude(Floor::default())));
+        assert!(
+            crate::prelude::fragment_bodies_reach_scalar_rows(&["cell"]),
+            "the `cell` fragment's bodies call `T::default()`"
+        );
+        assert!(!crate::prelude::fragment_bodies_reach_scalar_rows(&[]));
+        // The predicate is about calls on a primitive or a type parameter, not
+        // declarations and not trait methods on a named receiver. The one-line
+        // spelling stays in the test: a line-prefix skip reads nothing here.
+        assert!(crate::prelude::floor_text_reaches_scalar_rows("fn take(&self) -> T { self.replace(T::default()) }"));
+        assert!(crate::prelude::floor_text_reaches_scalar_rows("let z = u8::default();"));
+        assert!(!crate::prelude::floor_text_reaches_scalar_rows("fn clone(&self) -> MaybeUninit<T> { *self }"));
+        assert!(!crate::prelude::floor_text_reaches_scalar_rows("let v = self.as_str().hash(state);"));
+        assert!(!crate::prelude::floor_text_reaches_scalar_rows(
+            "fn get(&self) -> T { self.value }\n/// `default` is named here, in prose only\n"
+        ));
+    }
+
     #[test]
     fn the_core_floor_resolves_a_module_and_refuses_an_item() {
         let path = write_crate(
@@ -11527,5 +12589,28 @@ mod tests {
         assert!(cache.get(2).is_some(), "the body just parsed was dropped");
         assert!(cache.get(1).is_none(), "a body larger than the bound kept the window's others");
         assert_eq!(cache.entries.len(), 1, "one over-bound body is one entry");
+    }
+    /// The prelude's own per-compile cost is measurable as a paired delta, and the
+    /// ablation is the instrument that takes it: with it on, a crate that names
+    /// nothing the prelude holds still splices neither synthesised source and carries
+    /// no prelude rows, while a crate that names the formatting floor refuses where
+    /// it named it. Both halves are what a measurement needs — the bound, and the
+    /// refusal that says a `println!` cannot be priced this way.
+    #[test]
+    fn the_ablation_splices_nothing_and_a_crate_that_names_the_prelude_refuses() {
+        let plain = write_crate("fn main() { let mut x = 1u64; x = x.wrapping_add(2u64); if x == 0u64 { x = 1u64; } }\n");
+        let inv = inv_for(&plain, "--emit=metadata");
+        let mut s = session_with(&inv);
+        s.ablate_prelude = true;
+        assert_eq!(compile(&inv, &mut s), Status::Success, "{}", first_error(&s).message);
+        assert!(s.prelude_file.is_none() && s.core_file.is_none(), "an ablated run spliced a synthesised source");
+        assert!(s.store.prelude.is_none(), "an ablated run recorded a prelude table");
+
+        let hello = write_crate("fn main() { println!(\"hello, rustc\"); }\n");
+        let inv = inv_for(&hello, "--emit=metadata");
+        let mut s = session_with(&inv);
+        s.ablate_prelude = true;
+        assert_eq!(compile(&inv, &mut s), Status::Failure, "a `println!` compiled with no formatting floor");
+        assert!(first_error(&s).message.contains("core::fmt"), "got: {}", first_error(&s).message);
     }
 }

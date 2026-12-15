@@ -92,19 +92,23 @@ pub fn registry(name: &str) -> Registered {
 pub enum Shape<'a> {
     Struct(&'a StructTree),
     Enum(&'a EnumTree),
+    /// A union. Its fields are a struct's, but it has no literal that names every
+    /// field, so `Clone` is a copy of the bytes and every other derive that would
+    /// have to read a field is refused by name.
+    Union(&'a StructTree),
 }
 
 impl Shape<'_> {
     fn name(&self) -> &str {
         match self {
-            Shape::Struct(structure) => &structure.name,
+            Shape::Struct(structure) | Shape::Union(structure) => &structure.name,
             Shape::Enum(enumeration) => &enumeration.name,
         }
     }
 
     fn generics(&self) -> &GenericsTree {
         match self {
-            Shape::Struct(structure) => &structure.generics,
+            Shape::Struct(structure) | Shape::Union(structure) => &structure.generics,
             Shape::Enum(enumeration) => &enumeration.generics,
         }
     }
@@ -176,6 +180,22 @@ pub fn expand(shape: &Shape, derives: &[Derive]) -> Result<String, (Builtin, Ref
                 )));
             }
             _ => {}
+        }
+    }
+    // A union has no literal that names every field, so the derives that would
+    // have to read one — `Debug` prints the fields, `PartialEq` compares them,
+    // `Default` builds them — are refused by name rather than written into an
+    // impl that reads a field nobody promised is live. `Copy` is a marker and
+    // `Clone` is a copy of the bytes, which is what rustc's own expansion of the
+    // pair is for a union.
+    if matches!(shape, Shape::Union(_)) {
+        for builtin in &requested {
+            if !matches!(builtin, Builtin::Clone | Builtin::Copy) {
+                return Err((*builtin, Refusal::not_built(format!(
+                    "a `#[derive({})]` on a union: this build writes `Clone` and `Copy` for a union, and every other derive would have to read a field nobody promised is live",
+                    builtin.name()
+                ))));
+            }
         }
     }
     let mut source = String::new();
@@ -348,7 +368,7 @@ fn describe(ty: &TySrc) -> String {
 
 fn struct_fields<'a>(shape: &'a Shape<'_>) -> Vec<&'a FieldTree> {
     match shape {
-        Shape::Struct(structure) => structure.fields.iter().collect(),
+        Shape::Struct(structure) | Shape::Union(structure) => structure.fields.iter().collect(),
         Shape::Enum(_) => Vec::new(),
     }
 }
@@ -392,6 +412,15 @@ fn clone_impl(shape: &Shape) -> Result<String, Refusal> {
     let (generics, self_ty) = generics_of(shape, "Clone")?;
     if let Shape::Enum(enumeration) = shape {
         return clone_enum(enumeration, &generics, &self_ty);
+    }
+    // A union cannot be built field by field — one field is live and nothing says
+    // which — so a clone is the value itself, which is a copy and so needs the
+    // type to be `Copy`, exactly the obligation rustc's own expansion of
+    // `#[derive(Clone)]` on a union carries.
+    if let Shape::Union(_) = shape {
+        return Ok(format!(
+            "impl{generics} Clone for {self_ty} {{\n    fn clone(&self) -> {self_ty} {{\n        *self\n    }}\n}}\n"
+        ));
     }
     let exprs = map_fields(shape, |field| clone_value(shape.name(), &field.ty, &place("self", field)))?;
     let body = struct_literal(shape, &exprs)?;
@@ -567,8 +596,9 @@ fn partial_eq_impl(shape: &Shape) -> Result<String, Refusal> {
     }
     let mut lines = Vec::new();
     let mut names = Names::default();
+    let params: Vec<String> = shape.generics().params.iter().filter(|param| !param.is_const).map(|param| param.name.clone()).collect();
     for field in struct_fields(shape) {
-        eq_value(shape.name(), &field.ty, &place("self", field), &place("other", field), &mut lines, 0, &mut names)?;
+        eq_value(shape.name(), &field.ty, &place("self", field), &place("other", field), &mut lines, 0, &mut names, &params)?;
     }
     let body = match lines.is_empty() {
         true => "        true".to_owned(),
@@ -596,6 +626,7 @@ fn eq_value(
     lines: &mut Vec<String>,
     depth: usize,
     names: &mut Names,
+    params: &[String],
 ) -> Result<(), Refusal> {
     let pad = " ".repeat(8 + depth * 4);
     if let Some(container) = container_of(ty) {
@@ -610,14 +641,14 @@ fn eq_value(
                 lines.push(format!("{pad}if {left}.len() != {right}.len() {{ return false; }}"));
                 lines.push(format!("{pad}let mut {index}: usize = 0;"));
                 lines.push(format!("{pad}while {index} < {left}.len() {{"));
-                eq_value(holder, inner, &format!("{left}[{index}]"), &format!("{right}[{index}]"), lines, depth + 1, names)?;
+                eq_value(holder, inner, &format!("{left}[{index}]"), &format!("{right}[{index}]"), lines, depth + 1, names, params)?;
                 lines.push(format!("{pad}    {index} = {index} + 1;"));
                 lines.push(format!("{pad}}}"));
             }
             Container::Array(_, len) => {
                 comparable(holder, inner, "PartialEq")?;
                 for index in 0..len {
-                    eq_value(holder, inner, &format!("{left}[{index}]"), &format!("{right}[{index}]"), lines, depth, names)?;
+                    eq_value(holder, inner, &format!("{left}[{index}]"), &format!("{right}[{index}]"), lines, depth, names, params)?;
                 }
             }
             Container::Option(_) => {
@@ -628,7 +659,7 @@ fn eq_value(
                 lines.push(format!("{pad}match {left} {{"));
                 lines.push(format!("{pad}    Some({a}) => match {right} {{"));
                 lines.push(format!("{pad}        Some({b}) => {{"));
-                eq_value(holder, inner, &a, &b, lines, depth + 2, names)?;
+                eq_value(holder, inner, &a, &b, lines, depth + 2, names, params)?;
                 lines.push(format!("{pad}        }}"));
                 lines.push(format!("{pad}        None => {{}}"));
                 lines.push(format!("{pad}    }},"));
@@ -636,7 +667,7 @@ fn eq_value(
                 lines.push(format!("{pad}}}"));
             }
             Container::Boxed(_) => {
-                eq_value(holder, inner, &format!("(*{left})"), &format!("(*{right})"), lines, depth, names)?;
+                eq_value(holder, inner, &format!("(*{left})"), &format!("(*{right})"), lines, depth, names, params)?;
             }
         }
         return Ok(());
@@ -653,7 +684,22 @@ fn eq_value(
             Ok(())
         }
         TySrc::Ref { of, .. } if !matches!(**of, TySrc::Str) => {
-            eq_value(holder, of, &format!("(*{left})"), &format!("(*{right})"), lines, depth, names)
+            eq_value(holder, of, &format!("(*{left})"), &format!("(*{right})"), lines, depth, names, params)
+        }
+        // A named type's value is compared through its place, not out of it:
+        // `self.items[i]` is behind `&self`, and an element that owns a buffer
+        // cannot be read out of an index at all (`E0507`), while `&a != &b` is the
+        // element's own `PartialEq` forwarded — the same shape the reference arm
+        // above writes. A scalar, a reference and a type parameter keep the direct
+        // spelling: a parameter's `==` is its bound's, and a borrow of it is not the
+        // same comparison.
+        TySrc::Named(name) if !params.contains(name) => {
+            lines.push(format!("{pad}if &({left}) != &({right}) {{ return false; }}"));
+            Ok(())
+        }
+        TySrc::Path(_) => {
+            lines.push(format!("{pad}if &({left}) != &({right}) {{ return false; }}"));
+            Ok(())
         }
         _ => {
             lines.push(format!("{pad}if {left} != {right} {{ return false; }}"));
@@ -743,6 +789,9 @@ fn eq_impl(shape: &Shape) -> Result<String, Refusal> {
                 }
             }
         }
+        // `expand` refuses this derive on a union before any impl is written; the
+        // arm is here so the match says so rather than guessing at a field.
+        Shape::Union(_) => return Err(Refusal::not_built("a `#[derive(Eq)]` on a union")),
     }
     Ok(format!("impl{generics} Eq for {self_ty} {{}}\n"))
 }
@@ -1172,6 +1221,7 @@ fn debug_body(shape: &Shape) -> Result<String, Refusal> {
     let mut lines = Vec::new();
     let mut names = Names::default();
     match shape {
+        Shape::Union(_) => return Err(Refusal::not_built("a `#[derive(Debug)]` on a union")),
         Shape::Struct(structure) => {
             for field in &structure.fields {
                 debug_check(&structure.name, &field.ty)?;
@@ -1190,7 +1240,7 @@ fn debug_body(shape: &Shape) -> Result<String, Refusal> {
                     if structure.style == FieldsStyle::Named {
                         lines.push(format!("        f.write_str({:?});", format!("{}: ", field.describe())));
                     }
-                    debug_value(&field.ty, &place("self", field), &mut lines, 2, &mut names)?;
+                    debug_value(&structure.name, &field.ty, &place("self", field), &mut lines, 2, &mut names)?;
                 }
                 lines.push(format!("        f.write_str({close:?});"));
             }
@@ -1225,7 +1275,7 @@ fn debug_body(shape: &Shape) -> Result<String, Refusal> {
                         if variant.style == FieldsStyle::Named {
                             arm.push(format!("                f.write_str({:?});", format!("{}: ", field.describe())));
                         }
-                        debug_value(&field.ty, &format!("v{}", field.index), &mut arm, 4, &mut names)?;
+                        debug_value(&enumeration.name, &field.ty, &format!("v{}", field.index), &mut arm, 4, &mut names)?;
                     }
                     arm.push(format!("                f.write_str({close:?});"));
                 }
@@ -1378,6 +1428,7 @@ fn debug_check(holder: &str, ty: &TySrc) -> Result<(), Refusal> {
 /// container is printed element by element between its own brackets, so a `Vec`
 /// comes out `[1, 2]` and an `Option` `Some(1)` or `None`.
 fn debug_value(
+    holder: &str,
     ty: &TySrc,
     place: &str,
     lines: &mut Vec<String>,
@@ -1393,7 +1444,7 @@ fn debug_value(
             lines.push(format!("{pad}let mut {first}: bool = true;"));
             lines.push(format!("{pad}for {item} in {place}.iter() {{"));
             lines.push(format!("{pad}    if {first} {{ {first} = false; }} else {{ f.write_str(\", \"); }}"));
-            debug_value(inner, &item, lines, depth + 1, names)?;
+            debug_value(holder, inner, &item, lines, depth + 1, names)?;
             lines.push(format!("{pad}}}"));
             lines.push(format!("{pad}f.write_str(\"]\");"));
         }
@@ -1403,7 +1454,7 @@ fn debug_value(
                 if index > 0 {
                     lines.push(format!("{pad}f.write_str(\", \");"));
                 }
-                debug_value(inner, &format!("{place}[{index}]"), lines, depth, names)?;
+                debug_value(holder, inner, &format!("{place}[{index}]"), lines, depth, names)?;
             }
             lines.push(format!("{pad}f.write_str(\"]\");"));
         }
@@ -1412,14 +1463,14 @@ fn debug_value(
             lines.push(format!("{pad}match {place} {{"));
             lines.push(format!("{pad}    Some({item}) => {{"));
             lines.push(format!("{pad}        f.write_str(\"Some(\");"));
-            debug_value(inner, &item, lines, depth + 2, names)?;
+            debug_value(holder, inner, &item, lines, depth + 2, names)?;
             lines.push(format!("{pad}        f.write_str(\")\");"));
             lines.push(format!("{pad}    }}"));
             lines.push(format!("{pad}    None => {{ f.write_str(\"None\"); }}"));
             lines.push(format!("{pad}}}"));
         }
         Some(Container::Boxed(inner)) => {
-            debug_value(inner, &format!("(*{place})"), lines, depth, names)?;
+            debug_value(holder, inner, &format!("(*{place})"), lines, depth, names)?;
         }
         None => match ty {
             // An array of non-literal length walks by `iter()`, the vector's
@@ -1431,7 +1482,7 @@ fn debug_value(
                 lines.push(format!("{pad}let mut {first}: bool = true;"));
                 lines.push(format!("{pad}for {item} in {place}.iter() {{"));
                 lines.push(format!("{pad}    if {first} {{ {first} = false; }} else {{ f.write_str(\", \"); }}"));
-                debug_value(elem, &item, lines, depth + 1, names)?;
+                debug_value(holder, elem, &item, lines, depth + 1, names)?;
                 lines.push(format!("{pad}}}"));
                 lines.push(format!("{pad}f.write_str(\"]\");"));
             }
@@ -1442,18 +1493,21 @@ fn debug_value(
                 lines.push(format!("{pad}write!(f, \"{{:?}}\", {place});"));
             }
             TySrc::Ref { of, .. } if !matches!(**of, TySrc::Str) => {
-                debug_value(of, &format!("(*{place})"), lines, depth, names)?;
+                debug_value(holder, of, &format!("(*{place})"), lines, depth, names)?;
             }
             // `PhantomData<T>`'s `{:?}` is `PhantomData<` + the argument's type
-            // name + `>`: no value is read, because there is none. `debug_check`
-            // has already refused a name the source cannot spell, so the text is
-            // in hand here.
-            _ if phantom_argument(ty).is_some() => {
-                let inner = phantom_argument(ty).expect("a `PhantomData` field");
-                let text = type_name_text(inner).expect("`debug_check` refused the name");
-                lines.push(format!("{pad}f.write_str({:?});", format!("PhantomData<{text}>")));
-            }
-            _ => lines.push(format!("{pad}write!(f, \"{{:?}}\", {place});")),
+            // name + `>`: no value is read, because there is none. The text is
+            // `phantom_debug_text`'s answer and it is *asked* here rather than
+            // assumed: the struct path runs `debug_check` over every field before
+            // this walk, and the enum path does not (its guard is
+            // `binds_through_ref`), so a variant payload of
+            // `Option<PhantomData<Foo>>` arrives at a type argument whose name
+            // only resolution knows. That is a refusal with the struct path's own
+            // message, not an assertion about a check that did not run.
+            _ => match phantom_debug_text(holder, ty)? {
+                Some(text) => lines.push(format!("{pad}f.write_str({:?});", format!("PhantomData<{text}>"))),
+                None => lines.push(format!("{pad}write!(f, \"{{:?}}\", {place});")),
+            },
         },
     }
     Ok(())
@@ -1560,6 +1614,7 @@ fn hash_impl(shape: &Shape) -> Result<String, Refusal> {
                 hash_value(shape.name(), &field.ty, &place("self", field), &mut lines, 2, &mut names)?;
             }
         }
+        Shape::Union(_) => return Err(Refusal::not_built("a `#[derive(Hash)]` on a union")),
         Shape::Enum(enumeration) => {
             let mut arms = Vec::new();
             for (index, variant) in enumeration.variants.iter().enumerate() {
