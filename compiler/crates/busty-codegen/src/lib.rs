@@ -415,6 +415,7 @@ impl<'a> CodegenItem<'a> {
                     },
                     Rvalue::PtrOffset { value, count } => vec![value, count],
                     Rvalue::PtrCopy { src, dst, count, .. } => vec![src, dst, count],
+                    Rvalue::PtrWriteBytes { dst, value, count } => vec![dst, value, count],
                     Rvalue::OptionSome(value) => vec![value],
                     Rvalue::OptionUnwrapOr { option, default } => vec![option, default],
                     Rvalue::FloatMethod { value, .. } | Rvalue::FloatFromBits { value, .. } => vec![value],
@@ -1799,6 +1800,9 @@ impl LlvmBackend {
                     }
                     Rvalue::PtrCopy { .. } if !needed_libc.contains(&"llvm.memcpy") => {
                         needed_libc.push("llvm.memcpy");
+                    }
+                    Rvalue::PtrWriteBytes { .. } if !needed_libc.contains(&"llvm.memset") => {
+                        needed_libc.push("llvm.memset");
                     }
                     _ => {}
                 }
@@ -4024,6 +4028,36 @@ impl LlvmBackend {
                             ));
                         }
                     }
+                    Rvalue::PtrWriteBytes { dst, value, count } => {
+                        let (to, _) = value_of(item, dst, &mut temps, &mut ir)?;
+                        let (val, _) = value_of(item, value, &mut temps, &mut ir)?;
+                        let (n, _) = value_of(item, count, &mut temps, &mut ir)?;
+                        let elem = match dest_ty {
+                            Ty::Unit => match operand_ty(item, dst) {
+                                Some(Ty::RawPtr { elem, .. }) => elem,
+                                _ => ElemTy::Int(busty_store::IntTy::U8),
+                            },
+                            Ty::RawPtr { elem, .. } => elem,
+                            other => {
+                                return Err(format!("a fill of a `{}`, which is not a raw pointer", other.name()))
+                            }
+                        };
+                        // The count is in elements of the pointee, so the length
+                        // is scaled here exactly as `PtrCopy`'s is: a
+                        // `write_bytes::<u32>(p, 0, 2)` fills eight bytes. The
+                        // fill byte itself is never scaled — it is a `u8` at
+                        // every pointee width.
+                        let size = elem_bytes(item, elem);
+                        let bytes = temps.next();
+                        if size == 1 {
+                            ir.push_str(&format!("  %{bytes} = mul i64 {n}, 1\n"));
+                        } else {
+                            ir.push_str(&format!("  %{bytes} = mul i64 {n}, {size}\n"));
+                        }
+                        ir.push_str(&format!(
+                            "  call void @llvm.memset.p0.i64(ptr {to}, i8 {val}, i64 %{bytes}, i1 false)\n"
+                        ));
+                    }
                     Rvalue::Use(operand) => {
                         // The same copy through an operand: a wide aggregate is
                         // bytes in one place and bytes in the other, never an SSA
@@ -5062,6 +5096,11 @@ fn scan_rvalue_uses(rvalue: &Rvalue, site: u32, uses: &mut Vec<Vec<u32>>) -> boo
         Rvalue::PtrCopy { src, dst, count, .. } => {
             note(src, site, uses);
             note(dst, site, uses);
+            note(count, site, uses);
+        }
+        Rvalue::PtrWriteBytes { dst, value, count } => {
+            note(dst, site, uses);
+            note(value, site, uses);
             note(count, site, uses);
         }
         Rvalue::Call { callee, args } => {
@@ -12186,6 +12225,7 @@ fn libc_declaration(name: &str) -> &'static str {
         "llvm.umin" => "declare i64 @llvm.umin.i64(i64, i64)\n",
         "llvm.memcpy" => "declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)\n",
         "llvm.memmove" => "declare void @llvm.memmove.p0.p0.i64(ptr, ptr, i64, i1)\n",
+        "llvm.memset" => "declare void @llvm.memset.p0.i64(ptr, i8, i64, i1)\n",
         "open" => "declare i32 @open(ptr noundef, i32 noundef, i32 noundef)\n",
         "close" => "declare i32 @close(i32 noundef)\n",
         "read" => "declare i64 @read(i32 noundef, ptr noundef, i64 noundef)\n",

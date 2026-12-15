@@ -481,6 +481,11 @@ pub enum TExprKind {
     /// from `src` to `dst`. `overlapping` is the `copy` spelling, whose regions
     /// may overlap (a `memmove`); the other promises they do not (a `memcpy`).
     PtrCopy { src: Box<TExpr>, dst: Box<TExpr>, count: Box<TExpr>, overlapping: bool },
+    /// `ptr::write_bytes(dst, val, count)`: `count` elements of `dst`'s pointee
+    /// replaced by the byte `val`. The count is in **elements**, so the memory
+    /// written is `count * size_of::<T>()` bytes — a `write_bytes::<u32>(.., n)`
+    /// fills `n` words, which is a `memset` whose length is not `n`.
+    PtrWriteBytes { dst: Box<TExpr>, value: Box<TExpr>, count: Box<TExpr> },
     /// `[a, b, c]`: every element, in source order.
     Array(Vec<TExpr>),
     /// `[value; len]`: one value, repeated a length the checker folded.
@@ -2227,6 +2232,11 @@ fn shift_expr(expr: &mut TExpr) {
         TExprKind::PtrCopy { src, dst, count, .. } => {
             shift_expr(src);
             shift_expr(dst);
+            shift_expr(count);
+        }
+        TExprKind::PtrWriteBytes { dst, value, count } => {
+            shift_expr(dst);
+            shift_expr(value);
             shift_expr(count);
         }
         TExprKind::Index { base, index } => {
@@ -12235,6 +12245,50 @@ self.is_place(base)
                     ty: Ty::Unit,
                     span,
                     kind: TExprKind::PtrCopy { src: Box::new(src), dst: Box::new(dst), count: Box::new(count), overlapping },
+                });
+            }
+            // `ptr::write_bytes(dst, val, count)` is the third of the family. Its
+            // count is in elements of the pointee — rustc's own
+            // `write_bytes::<u32>(p, 0, 2)` zeroes both words, not two bytes — and
+            // its fill is a `u8` whatever the pointee is, so the element width
+            // scales the length rather than the value. The destination must be
+            // `*mut`: a `*const` is rustc's E0596, as it is for `ptr::write`.
+            if item == "write_bytes" && args.len() == 3 && (qualifier.iter().map(String::as_str).collect::<Vec<_>>() == ["ptr"] || qualifier.iter().map(String::as_str).collect::<Vec<_>>() == ["core", "ptr"] || qualifier.iter().map(String::as_str).collect::<Vec<_>>() == ["std", "ptr"]) {
+                if !type_args_ok(self, callee_span) {
+                    return Err(());
+                }
+                self.require_unsafe(span, "a call to `ptr::write_bytes`")?;
+                let dst = self.check_expr(&args[0], None)?;
+                let (elem, mutable) = match self.representative(dst.ty) {
+                    Ty::RawPtr { elem, mutable } => (elem.ty(self.store), mutable),
+                    other => {
+                        self.diags.error(
+                            Code::TYPE_MISMATCH,
+                            span,
+                            format!("mismatched types: expected a raw pointer, found `{}`", self.shown(other)),
+                        );
+                        return Err(());
+                    }
+                };
+                if !mutable {
+                    // `write_bytes` takes a `*mut T`, so a `*const` here is
+                    // rustc's E0308 "types differ in mutability" — not the
+                    // E0594 an assignment behind a shared reference is.
+                    self.diags.error(
+                        Code::TYPE_MISMATCH,
+                        span,
+                        format!("mismatched types: expected `*mut {}`, found `*const {}`", elem.name(), elem.name()),
+                    );
+                    return Err(());
+                }
+                let value = self.check_expr(&args[1], Some(Ty::Int(IntTy::U8)))?;
+                let value = self.coerce(span, Ty::Int(IntTy::U8), value)?;
+                let count = self.check_expr(&args[2], Some(Ty::Int(IntTy::Usize)))?;
+                let count = self.coerce(span, Ty::Int(IntTy::Usize), count)?;
+                return Ok(TExpr {
+                    ty: Ty::Unit,
+                    span,
+                    kind: TExprKind::PtrWriteBytes { dst: Box::new(dst), value: Box::new(value), count: Box::new(count) },
                 });
             }
             // `Shape::Circle(…)` is a constructor and `Point::new(…)` an
@@ -37476,6 +37530,11 @@ impl Finalize<'_> {
             TExprKind::PtrCopy { src, dst, count, .. } => {
                 self.expr(src, false);
                 self.expr(dst, false);
+                self.expr(count, false);
+            }
+            TExprKind::PtrWriteBytes { dst, value, count } => {
+                self.expr(dst, false);
+                self.expr(value, false);
                 self.expr(count, false);
             }
             TExprKind::Fmt { target, parts } => {
