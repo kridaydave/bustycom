@@ -11,7 +11,7 @@
 //! shape it met. A wrong value is worse than a refusal, and a program this build
 //! accepts must be one rustc evaluates the same way.
 
-use busty_store::{AdtKind, ConstData, DefId, FieldName, IntTy, Store, Ty};
+use busty_store::{AdtKind, ConstData, DefId, ElemTy, FieldName, IntTy, Store, Ty};
 use busty_syntax::{BodyTree, ExprKind, ExprTree, StmtForm, UnOp};
 
 use crate::{LenMiss, LenVal, ModuleId, Namespace, Resolution};
@@ -19,8 +19,18 @@ use crate::{LenMiss, LenVal, ModuleId, Namespace, Resolution};
 /// How deep one `const fn` body may call another while folding a `static`.
 const MAX_DEPTH: usize = 64;
 
+/// One name this evaluation holds: its value, and — when the value came from a
+/// struct literal — that struct's fields in declaration order, which is the order
+/// the aggregate's members are in. The list is what turns `x.field` into an index
+/// without asking the type checker about a value this evaluation built itself.
+#[derive(Clone)]
+struct Binding {
+    value: ConstData,
+    fields: Option<Vec<String>>,
+}
+
 /// The parameters and bindings one evaluation has values for, innermost last.
-type Env = Vec<(String, ConstData)>;
+type Env = Vec<(String, Binding)>;
 
 /// What the initialiser is written in: its module, and — inside a `const fn` of an
 /// `impl` — the type `Self` names, so `Self::splat64(..)` resolves the way
@@ -123,7 +133,25 @@ fn statements(
                     return Err(LenMiss::Refused("a `let` with no initializer in a `const fn`".to_owned()));
                 };
                 let value = expr(store, res, ctx, init, env, seen, depth)?;
-                env.push((payload.name.clone(), value));
+                let fields = struct_fields(store, res, ctx, init);
+                env.push((payload.name.clone(), Binding { value, fields }));
+            }
+            // A `const` declared inside the body (`const STRIDE: u32 =
+            // POW10_MINOR.len() as u32;` in `zmij`'s `compute`). Its value is the
+            // initialiser's, folded where the body is, and the name is a binding of
+            // this evaluation from here on.
+            StmtForm::Item(item) => {
+                if let busty_syntax::ItemData::Const(constant) = &item.data {
+                    let Some(init) = &constant.value else {
+                        return Err(LenMiss::Refused(format!(
+                            "a `const {}` with no initialiser, which a `static` cannot hold",
+                            constant.name
+                        )));
+                    };
+                    let value = expr(store, res, ctx, init, env, seen, depth)?;
+                    let fields = struct_fields(store, res, ctx, init);
+                    env.push((constant.name.clone(), Binding { value, fields }));
+                }
             }
             StmtForm::Expr(e) => match &e.kind {
                 // `x = v` and `x += v`: a write to a binding this evaluation holds.
@@ -195,17 +223,37 @@ fn write_place(
     if place.derefs != 0 {
         return Err(LenMiss::Refused(format!("a write through `*{}`", place.base)));
     }
+    let Some((_, slot)) = env.iter_mut().rev().find(|(name, _)| name == &place.base) else {
+        return Err(LenMiss::Refused(format!("a write to `{}`, which is not a binding of this evaluation", place.base)));
+    };
+    // `result.lo = v`: one field of a struct this evaluation built, at the position
+    // its literal declared.
     if !place.fields.is_empty() {
-        return Err(LenMiss::Refused(format!("a write to a field of `{}`", place.base)));
+        let [busty_store::FieldName::Named(name)] = place.fields.as_slice() else {
+            return Err(LenMiss::Refused(format!("a write to a field of `{}`", place.base)));
+        };
+        let at = slot
+            .fields
+            .as_ref()
+            .and_then(|fields| fields.iter().position(|declared| declared == name));
+        let Some(at) = at else {
+            return Err(LenMiss::Refused(format!("a write to `{}.{name}`, which this evaluation cannot place", place.base)));
+        };
+        match &mut slot.value {
+            ConstData::Agg(members) | ConstData::Variant(_, members) => match members.get_mut(at) {
+                Some(cell) => {
+                    *cell = value;
+                    return Ok(());
+                }
+                None => return Err(LenMiss::Refused(format!("a write to `{}.{name}`, past the end of the aggregate", place.base))),
+            },
+            _ => return Err(LenMiss::Refused(format!("a write to `{}.{name}` of a value that is not a struct", place.base))),
+        }
     }
     let _ = ctx;
-    match env.iter_mut().rev().find(|(name, _)| name == &place.base) {
-        Some((_, slot)) => {
-            *slot = value;
-            Ok(())
-        }
-        None => Err(LenMiss::Refused(format!("a write to `{}`, which is not a binding of this evaluation", place.base))),
-    }
+    slot.value = value;
+    slot.fields = None;
+    Ok(())
 }
 
 /// `a[i] = v`: the element replaced in the aggregate the binding holds. A repeat
@@ -239,7 +287,7 @@ fn write_index(
     let Some((_, slot)) = env.iter_mut().rev().find(|(bound, _)| bound == name) else {
         return Err(LenMiss::Refused(format!("a write to `{name}`, which is not a binding of this evaluation")));
     };
-    match slot {
+    match &mut slot.value {
         ConstData::Agg(members) => match members.get_mut(at) {
             Some(cell) => {
                 *cell = element;
@@ -258,7 +306,7 @@ fn write_index(
             }
             let mut members = vec![(**value).clone(); *len as usize];
             members[at] = element;
-            *slot = ConstData::Agg(members);
+            slot.value = ConstData::Agg(members);
             Ok(())
         }
         _ => Err(LenMiss::Refused(format!("a write to an element of `{name}`, which is not an array this evaluation built"))),
@@ -283,11 +331,29 @@ fn expr(
         // type's answer, so the fold carries them and the emitter places them.
         ExprKind::Str(text) => Ok(ConstData::Bytes(text.as_bytes().to_vec())),
         ExprKind::ByteStr(bytes) => Ok(ConstData::Bytes(bytes.clone())),
-        // `*b"…"`: the array itself, byte by byte.
-        ExprKind::Unary(UnOp::Deref, inner) => match expr(store, res, ctx, inner, env, seen, depth)? {
-            ConstData::Bytes(bytes) => Ok(ConstData::Agg(bytes.into_iter().map(|byte| ConstData::Int(i128::from(byte), IntTy::U8)).collect())),
-            _ => Err(LenMiss::Refused("a dereference of a value that is not a literal's bytes".to_owned())),
-        },
+        // `*ARR.as_ptr().add(k)`: one element of an array constant, read through
+        // the address it carries. It is `ARR[k]` and nothing else — the address is
+        // the array's own and the offset is a constant — so the fold reads the
+        // element rather than modelling an address. `zmij`'s table generator reads
+        // its two seed arrays exactly this way.
+        ExprKind::Unary(UnOp::Deref, inner) => {
+            if let Some((array, index)) = pointer_index(inner) {
+                let base = expr(store, res, ctx, array, env, seen, depth)?;
+                let at = expr(store, res, ctx, index, env, seen, depth)?;
+                let (ConstData::Agg(members) | ConstData::Variant(_, members), ConstData::Int(at, _)) = (&base, &at) else {
+                    return Err(LenMiss::Refused("an index through a pointer into a value that is not an array this evaluation built".to_owned()));
+                };
+                let at = usize::try_from(*at).map_err(|_| LenMiss::Refused("a negative index".to_owned()))?;
+                return members
+                    .get(at)
+                    .cloned()
+                    .ok_or_else(|| LenMiss::Refused(format!("an index of {at}, past the end of the array")));
+            }
+            match expr(store, res, ctx, inner, env, seen, depth)? {
+                ConstData::Bytes(bytes) => Ok(ConstData::Agg(bytes.into_iter().map(|byte| ConstData::Int(i128::from(byte), IntTy::U8)).collect())),
+                _ => Err(LenMiss::Refused("a dereference of a value that is not a literal's bytes".to_owned())),
+            }
+        }
         // A reference to anything but a literal's bytes has nowhere to point: this
         // build places byte literals in read-only data and nothing else. A
         // reference to a named constant or static is rustc's own E0013 and says so.
@@ -310,7 +376,7 @@ fn expr(
         // is not one — a module-level constant or a unit variant such as `None`.
         ExprKind::Path(payload) if payload.segments.len() == 1 => {
             match env.iter().rev().find(|(name, _)| name == &payload.segments[0]) {
-                Some((_, value)) => Ok(value.clone()),
+                Some((_, binding)) => Ok(binding.value.clone()),
                 None => path_value(store, res, ctx, &payload.segments, seen, depth),
             }
         }
@@ -326,7 +392,14 @@ fn expr(
                 let right = expr(store, res, ctx, right, env, seen, depth)?;
                 binary(ctx, *op, &left, &right)
             })();
-            folded.or_else(|_| scalar(store, res, ctx, e))
+            // A failure of the fold is reported, not the failure of the scalar
+            // fallback: the fallback reads the whole expression as a constant, so a
+            // local in it answers "`x` is not a constant in scope" — a sentence
+            // about a different question than the one that failed.
+            match folded {
+                Ok(value) => Ok(value),
+                Err(primary) => scalar(store, res, ctx, e).map_err(|_| primary),
+            }
         }
         ExprKind::Unary(op @ (UnOp::Neg | UnOp::Not), inner) => {
             let folded = (|| {
@@ -342,7 +415,14 @@ fn expr(
                 };
                 typed(negated, ctx.hint)
             })();
-            folded.or_else(|_| scalar(store, res, ctx, e))
+            // A failure of the fold is reported, not the failure of the scalar
+            // fallback: the fallback reads the whole expression as a constant, so a
+            // local in it answers "`x` is not a constant in scope" — a sentence
+            // about a different question than the one that failed.
+            match folded {
+                Ok(value) => Ok(value),
+                Err(primary) => scalar(store, res, ctx, e).map_err(|_| primary),
+            }
         }
         ExprKind::Cast(cast) => {
             let folded = (|| {
@@ -351,7 +431,14 @@ fn expr(
                 let target = cast_int(&cast.ty).unwrap_or(ctx.hint);
                 crate::len_cast(value, &cast.ty).and_then(|value| typed(value, target))
             })();
-            folded.or_else(|_| scalar(store, res, ctx, e))
+            // A failure of the fold is reported, not the failure of the scalar
+            // fallback: the fallback reads the whole expression as a constant, so a
+            // local in it answers "`x` is not a constant in scope" — a sentence
+            // about a different question than the one that failed.
+            match folded {
+                Ok(value) => Ok(value),
+                Err(primary) => scalar(store, res, ctx, e).map_err(|_| primary),
+            }
         }
         // A branch is a block, and a block with no tail is `()`: `if x == 0 { y +=
         // 1; }` in a `const fn` body is the statement form, and folding it as a
@@ -367,6 +454,9 @@ fn expr(
             },
             _ => Err(LenMiss::Refused("an `if` whose condition is not a `bool`".to_owned())),
         },
+        // `unsafe { … }` is a scope and nothing else: the checker polices what runs
+        // in it, and the fold reads the block inside.
+        ExprKind::Unsafe(inner) => expr(store, res, ctx, inner, env, seen, depth),
         // A block in expression position is its tail, or `()` when it has none: the
         // `else { … }` of a statement-shaped `if` is exactly that.
         ExprKind::Block(block) => block_value(store, res, ctx, block, env, seen, depth),
@@ -448,6 +538,23 @@ fn expr(
                 }
             })
         }
+        // `h.lo`: a named field of a struct this evaluation built. The aggregate is
+        // in declaration order, and the position is the one the value's own field
+        // list names — recorded when the struct literal that built it was folded,
+        // so no type has to be consulted for a value this evaluation made.
+        ExprKind::Field(payload) => {
+            let base = expr(store, res, ctx, &payload.base, env, seen, depth)?;
+            let at = field_at(store, res, ctx, env, &payload.base, &payload.field).ok_or_else(|| {
+                LenMiss::Refused(format!("the field `{}`, which this evaluation cannot place", payload.field.describe()))
+            })?;
+            match base {
+                ConstData::Agg(members) | ConstData::Variant(_, members) => members
+                    .get(at)
+                    .cloned()
+                    .ok_or_else(|| LenMiss::Refused(format!("the field `{}`, past the end of the aggregate", payload.field.describe()))),
+                _ => Err(LenMiss::Refused(format!("the field `{}` of a value that is not a struct", payload.field.describe()))),
+            }
+        }
         // `[K, 2][1]`: an index into an array this evaluation already built.
         ExprKind::Index { base, index } => {
             let base = expr(store, res, ctx, base, env, seen, depth)?;
@@ -470,6 +577,117 @@ fn expr(
             "`{other:?}` in a `static` this build evaluates"
         ))),
     }
+}
+
+/// The field names a struct literal declares, in declaration order — the order its
+/// aggregate's members are in. `None` for any other initialiser: a value this
+/// evaluation did not see built has no field list, and a field of it is refused by
+/// name rather than guessed.
+fn struct_fields(store: &mut Store, res: &mut Resolution, ctx: Ctx, init: &ExprTree) -> Option<Vec<String>> {
+    // `unsafe { … }` and `{ … }` are scopes around the expression that has the
+    // shape, so they are peeled before it is read.
+    let init = peel(init);
+    // `if c { T { … } } else { T { … } }` has one type across both branches, so
+    // either branch names it.
+    if let ExprKind::If(payload) = &init.kind {
+        return payload
+            .then
+            .tail
+            .as_deref()
+            .and_then(|then| struct_fields(store, res, ctx, then))
+            .or_else(|| payload.otherwise.as_deref().and_then(|other| struct_fields(store, res, ctx, other)));
+    }
+    // A call names its own return type: `let result = Self::compute(i);` is a
+    // struct the callee declares, and its fields are that type's.
+    if let ExprKind::Call(call) = &init.kind {
+        let def = res
+            .item_path(store, ctx.module, &call.callee, false, Namespace::Value, call.callee_span)
+            .ok()
+            .or_else(|| associated_fn(store, res, ctx, &call.callee, call.callee_span));
+        if let Some(def) = def {
+            if let Some(Ty::Adt(element)) = res.sig(def).map(|sig| sig.ret) {
+                return fields_of(res, element);
+            }
+        }
+    }
+    // A literal names its own type.
+    if let ExprKind::StructLit(literal) = &init.kind {
+        let def = res.item_path(store, ctx.module, &literal.path, false, Namespace::Type, literal.path_span).ok()?;
+        return fields_of(res, def);
+    }
+    // `*ARR.as_ptr().add(k)` is one element of `ARR`, and `ARR`'s declared type is
+    // the element's: `zmij` reads its table of 128-bit significands this way, then
+    // asks for `.hi` and `.lo` of what it read.
+    if let ExprKind::Unary(UnOp::Deref, inner) = &init.kind {
+        if let Some((array, _)) = pointer_index(inner) {
+            if let ExprKind::Path(payload) = &array.kind {
+                let def = res.item_path(store, ctx.module, &payload.segments, false, Namespace::Value, busty_span::Span::DUMMY).ok()?;
+                let item = res.value_item(def)?;
+                if let Ty::Array { elem: ElemTy::Adt(element), .. } = item.ty {
+                    return fields_of(res, element);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// The expression inside single-statement scopes: `unsafe { x }` and `{ x }` are
+/// the expression that carries the shape.
+fn peel(mut init: &ExprTree) -> &ExprTree {
+    loop {
+        let next = match &init.kind {
+            ExprKind::Unsafe(inner) => inner.as_ref(),
+            ExprKind::Block(block) if block.stmts.is_empty() => match &block.tail {
+                Some(tail) => tail.as_ref(),
+                None => return init,
+            },
+            _ => return init,
+        };
+        init = next;
+    }
+}
+
+/// A struct's field names in declaration order.
+fn fields_of(res: &Resolution, def: DefId) -> Option<Vec<String>> {
+    let adt = res.adt(def)?;
+    Some(adt.variants.first()?.fields.iter().filter_map(|field| field.name.clone()).collect())
+}
+
+/// The position of `field` in the aggregate the base expression built: the field
+/// list a struct literal recorded for the binding, or the literal's own.
+fn field_at(
+    store: &mut Store,
+    res: &mut Resolution,
+    ctx: Ctx,
+    env: &Env,
+    base: &ExprTree,
+    field: &busty_store::FieldName,
+) -> Option<usize> {
+    let busty_store::FieldName::Named(name) = field else { return None };
+    if let ExprKind::Path(payload) = &base.kind {
+        if payload.segments.len() == 1 {
+            if let Some((_, binding)) = env.iter().rev().find(|(bound, _)| bound == &payload.segments[0]) {
+                return binding.fields.as_ref()?.iter().position(|declared| declared == name);
+            }
+        }
+    }
+    let _ = (store, res, ctx);
+    None
+}
+
+/// `*ARR.as_ptr().add(k)`: the array and the index, when the expression is exactly
+/// that chain — an array constant's own address plus a constant offset.
+fn pointer_index<'a>(inner: &'a ExprTree) -> Option<(&'a ExprTree, &'a ExprTree)> {
+    let ExprKind::MethodCall(add) = &inner.kind else { return None };
+    if add.name != "add" || add.args.len() != 1 {
+        return None;
+    }
+    let ExprKind::MethodCall(as_ptr) = &add.receiver.kind else { return None };
+    if as_ptr.name != "as_ptr" || !as_ptr.args.is_empty() {
+        return None;
+    }
+    Some((&as_ptr.receiver, &add.args[0]))
 }
 
 /// A method call over a value this evaluation holds.
@@ -628,6 +846,12 @@ fn binary(ctx: Ctx, op: busty_syntax::BinOp, left: &ConstData, right: &ConstData
     };
     let (ua, ub) = (a as u128, b as u128);
     let answer = match op {
+        // The bit-preserving operators at the unsigned width: `u128 * u128` is
+        // `2**64 * 2**64` for a 128-bit multiply, which overflows the signed
+        // carrier and is exactly what `umul128` asks for.
+        BinOp::Add => ua.wrapping_add(ub) as i128,
+        BinOp::Sub => ua.wrapping_sub(ub) as i128,
+        BinOp::Mul => ua.wrapping_mul(ub) as i128,
         BinOp::Div => ua.checked_div(ub).map(|v| v as i128).ok_or_else(|| LenMiss::Refused("a division by zero".to_owned()))?,
         BinOp::Rem => ua.checked_rem(ub).map(|v| v as i128).ok_or_else(|| LenMiss::Refused("a remainder by zero".to_owned()))?,
         BinOp::Shr => match u32::try_from(ub) {
@@ -773,7 +997,13 @@ fn call_value(
             (_, value) => value,
         })
         .collect();
-    let mut inner: Env = function.params.iter().cloned().zip(args).collect();
+    let mut inner: Env = function
+        .params
+        .iter()
+        .cloned()
+        .zip(args)
+        .map(|(name, value)| (name, Binding { value, fields: None }))
+        .collect();
     // Inside the callee `Self` names its own impl's type; a free function has none.
     // The callee's own signature decides its arithmetic: a `u32` static holding
     // `clamp(-8) as u32` must fold `x < 0` and `x / 2` at the `i64` the function
