@@ -11928,6 +11928,17 @@ fn expand_macro(
         }
         return Some(ExprKind::AddrOfRaw { mutable, inner: Box::new(operand.clone()) });
     }
+    // `is_x86_feature_detected!("avx2")` and its siblings ask the machine the
+    // program *runs* on, so the answer is not a fact about this build. rustc expands
+    // them into a `std_detect` query cached once per process; a compiler that settled
+    // one here would be answering for whichever host happened to compile the crate,
+    // and `false` is as wrong as `true` for a program that prints it. Refused by
+    // name, and the sentence names the question this build *can* answer, because a
+    // reader who wrote this is usually choosing a code path rather than a value.
+    if matches!(path.last().map(String::as_str), Some("is_x86_feature_detected") | Some("is_aarch64_feature_detected")) {
+        refuse(diags, format!("`{dotted}!` asks the machine the program runs on which CPU features it has, and the answer is not known when the crate is compiled: this build has no run-time feature detection, so it refuses the query rather than settling it here (a `cfg!(target_feature = \"…\")` is the question it can answer)"));
+        return None;
+    }
     // The whole path, not its last segment: `nosuchmodule::println!` compiled and
     // printed when only the tail was checked, which is acceptance of a path this
     // compiler cannot resolve (rustc's E0433).
