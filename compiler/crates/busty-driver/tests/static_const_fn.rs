@@ -1,0 +1,208 @@
+//! A `const fn` call in a `static` (or `const`) initialiser.
+//!
+//! rustc evaluates a `const fn`'s body where the constant is declared. This build
+//! built the initialiser where the constant was read — which is the same value only
+//! if the call is a constant expression at all — and refused the call outright, so
+//! every crate that computes a table in a `const fn` was unbuildable: `zmij`'s
+//! `static STATIC_DATA: Data = Data { div100: Data::splat32(DIV100_SIG), … }` was
+//! its first wall and its only error.
+//!
+//! What these tests pin is the value, against rustc's, and not the shape of the
+//! fix: each program prints something a zeroed static cannot print, so a static
+//! that was defaulted rather than initialised is a failing assertion rather than a
+//! silent `0`. The call that is *not* a `const fn` stays refused, because that is
+//! what separates a constant from a body.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+fn bustc() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_bustc"))
+}
+
+fn scratch(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("bustc-static-const-fn-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("a scratch directory");
+    dir
+}
+
+/// Build one program with `compiler` and run it: `(stdout, stderr)`.
+fn build_and_run(compiler: &Path, source: &str, name: &str) -> (String, String) {
+    let dir = scratch(name);
+    let file = dir.join("main.rs");
+    std::fs::write(&file, source).expect("the program");
+    let out = dir.join("out");
+    std::fs::create_dir_all(&out).expect("an output directory");
+    let built = Command::new(compiler)
+        .args(["--crate-name", "probe", "--edition=2021", "--crate-type", "bin", "--emit=link"])
+        .arg("--out-dir")
+        .arg(&out)
+        .arg(&file)
+        .output()
+        .expect("the compiler runs");
+    let stderr = String::from_utf8_lossy(&built.stderr).into_owned();
+    assert!(
+        built.status.success(),
+        "{} refused the program:\n{stderr}",
+        compiler.display()
+    );
+    let ran = Command::new(out.join("probe")).output().expect("the program runs");
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(
+        ran.status.success(),
+        "the program exited {:?}:\n{}",
+        ran.status.code(),
+        String::from_utf8_lossy(&ran.stderr)
+    );
+    (String::from_utf8_lossy(&ran.stdout).into_owned(), stderr)
+}
+
+/// The stdout both compilers must produce from one program.
+fn same_as_rustc(source: &str, name: &str) -> String {
+    let (ours, _) = build_and_run(&bustc(), source, name);
+    let (theirs, _) = build_and_run(Path::new("rustc"), source, &format!("{name}-rustc"));
+    assert_eq!(ours, theirs, "`{name}` printed differently than under rustc");
+    ours
+}
+
+/// `(exit code, stderr)` for a program expected to be refused before it runs.
+fn refuse(source: &str, name: &str) -> (Option<i32>, String) {
+    let dir = scratch(name);
+    let file = dir.join("main.rs");
+    std::fs::write(&file, source).expect("the program");
+    let out = dir.join("out");
+    std::fs::create_dir_all(&out).expect("an output directory");
+    let built = Command::new(bustc())
+        .args(["--crate-name", "probe", "--edition=2021", "--crate-type", "bin", "--emit=link"])
+        .arg("--out-dir")
+        .arg(&out)
+        .arg(&file)
+        .output()
+        .expect("bustc runs");
+    let _ = std::fs::remove_dir_all(&dir);
+    (built.status.code(), String::from_utf8_lossy(&built.stderr).into_owned())
+}
+
+/// A scalar `static` whose initialiser is a `const fn` call: the value read at run
+/// time is the one the body computes, in both item kinds and at both widths.
+#[test]
+fn a_scalar_static_initialised_by_a_const_fn_reads_the_computed_value() {
+    let out = same_as_rustc(
+        r#"
+const fn double(x: u32) -> u32 {
+    x * 2
+}
+
+const fn square(x: u64) -> u64 {
+    x * x
+}
+
+static DOUBLED: u32 = double(21);
+const SQUARED: u64 = square(3_000_001);
+
+fn main() {
+    println!("{}", DOUBLED);
+    println!("{}", SQUARED);
+}
+"#,
+        "scalar",
+    );
+    assert_eq!(out, "42\n9000006000001\n");
+}
+
+/// The `zmij` shape: an associated `const fn` reached through the type, which calls
+/// another one through `Self`. The value is a shifted splat, so nothing but the
+/// evaluated body prints it.
+#[test]
+fn a_const_fn_that_calls_another_through_self_is_evaluated() {
+    let out = same_as_rustc(
+        r#"
+struct Data;
+
+impl Data {
+    const fn splat64(x: u64) -> u128 {
+        ((x as u128) << 64) | x as u128
+    }
+
+    const fn splat32(x: u32) -> u128 {
+        Self::splat64(((x as u64) << 32) | x as u64)
+    }
+}
+
+const SIG: u32 = 0x51eb_851f;
+
+static SPLAT: u128 = Data::splat32(SIG);
+
+fn main() {
+    println!("{}", SPLAT >> 96);
+    println!("{}", SPLAT as u64);
+}
+"#,
+        "through-self",
+    );
+    assert_eq!(out, "1374389535\n5902958106164036895\n");
+}
+
+/// A `static` whose *fields* are `const fn` calls, which is where `zmij`'s table
+/// lives: the aggregate is not a scalar, so the value the program reads is the one
+/// the checker built from the initialiser.
+#[test]
+fn a_struct_static_with_const_fn_fields_is_built_from_them() {
+    let out = same_as_rustc(
+        r#"
+struct Table {
+    a: u64,
+    b: u32,
+}
+
+impl Table {
+    const fn pack(a: u8, b: u8) -> u64 {
+        ((a as u64) << 8) | b as u64
+    }
+
+    const fn new() -> Table {
+        Table { a: Self::pack(3, 4), b: Self::pack(5, 6) as u32 }
+    }
+}
+
+static TABLE: Table = Table { a: Table::pack(1, 2), b: 7 };
+
+fn main() {
+    println!("{}", TABLE.a);
+    println!("{}", TABLE.b);
+    let made = Table::new();
+    println!("{}", made.a);
+    println!("{}", made.b);
+}
+"#,
+        "struct-fields",
+    );
+    assert_eq!(out, "258\n7\n772\n1286\n");
+}
+
+/// A call to a function that is not a `const fn` is still not a constant
+/// expression: that is the boundary the accepted call must not widen.
+#[test]
+fn a_call_to_a_plain_function_in_a_static_is_still_refused() {
+    let (code, stderr) = refuse(
+        r#"
+fn double(x: u32) -> u32 {
+    x * 2
+}
+
+static DOUBLED: u32 = double(21);
+
+fn main() {
+    println!("{}", DOUBLED);
+}
+"#,
+        "plain-call",
+    );
+    assert_ne!(code, Some(0), "a call to a plain function was accepted:\n{stderr}");
+    assert!(stderr.contains("BUSTY002"), "with this build's code for it:\n{stderr}");
+    assert!(
+        stderr.contains("`DOUBLED` is initialised with a call"),
+        "and the refusal names what it is:\n{stderr}"
+    );
+}
