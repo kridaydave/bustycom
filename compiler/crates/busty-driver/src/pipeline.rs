@@ -3321,7 +3321,7 @@ const ALLOC_CRATE_SYNC: &str = r#"
 
 const ALLOC_CRATE_COLLECTIONS: &str = r#"
     pub mod collections {
-        pub use crate::std::collections::{BTreeMap, BTreeSet, LinkedList, VecDeque};
+        pub use crate::std::collections::{BTreeMap, BTreeSet, BinaryHeap, LinkedList, VecDeque};
 
         /// `alloc::collections::btree_map`: the submodule `BTreeMap`'s entry lives in.
         /// serde_json imports the path itself — `use alloc::collections::{btree_map,
@@ -10714,7 +10714,7 @@ mod tests {
         // `std::sync::atomic`, so the module path alone would prove nothing.
         let elided = [
             "pub use crate::std::sync::Arc;",
-            "pub use crate::std::collections::{BTreeMap, BTreeSet, LinkedList, VecDeque};",
+            "pub use crate::std::collections::{BTreeMap, BTreeSet, BinaryHeap, LinkedList, VecDeque};",
             "pub use crate::std::ffi::CString;",
         ];
         let floor = core_prelude(alloc_surface());
