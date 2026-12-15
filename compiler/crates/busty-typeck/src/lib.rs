@@ -1614,8 +1614,9 @@ fn uncovered_value(
         // those payload patterns are alternatives for one value, so the arms naming
         // `Some` are unioned and asked once. The payload's type comes off `elem`
         // through the store because a payload can itself be out of line (a nested
-        // option), which an inline element cannot say.
-        Ty::Option { elem } => {
+        // option), which an inline element cannot say. `Option<&T>` is the
+        // `OptRef` shape and is the same two tags.
+        Ty::Option { elem } | Ty::OptRef { elem, .. } => {
             let mut some = covered.iter().any(|cover| matches!(cover, Cover::Variant(0)));
             if !some {
                 let mut inner: Vec<Cover> = Vec::new();
@@ -3894,6 +3895,19 @@ impl ComparisonOperand {
     }
 }
 
+/// What a name in a `let` head is when it is not a new binding: roughly rustc's
+/// answer to "may this identifier pattern be a binding here?".
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LetHead {
+    /// A unit variant or a unit struct: the head is a pattern over that value, and
+    /// the pattern checker decides `E0005`, `E0308`, or none of them. The word is
+    /// what rustc's `E0530` calls the construct a `mut` binding would shadow.
+    Pattern(&'static str),
+    /// A tuple variant or a tuple struct: a binding may not take the name at all,
+    /// so the statement is `E0530` with or without `mut`.
+    Shadowed(&'static str),
+}
+
 impl<'a> Checker<'a> {
     /// A checker for one item's code, with no locals yet: a function's body
     /// declares its parameters next, a constant's initialiser declares none.
@@ -4080,6 +4094,49 @@ impl<'a> Checker<'a> {
             }
         }
         self.res.variant_binding(self.module, name)
+    }
+
+    /// What a bare name in a `let` head is, when it is not a new binding.
+    ///
+    /// A single identifier is a binding until resolution says otherwise, and the
+    /// front end cannot tell the two apart: it parses `let None = a;` as one name.
+    /// rustc reads that head as a *pattern* when the name resolves to a unit
+    /// variant or a unit struct, which is what makes `let None = a;` an `E0005`
+    /// and `let U = n;` an `E0308` where a binding would compile a statement that
+    /// does nothing. A name a binding may not take at all — a tuple variant, a
+    /// tuple struct, or the built-in `Some`/`Ok`/`Err` — is `E0530` instead, with
+    /// or without `mut`.
+    ///
+    /// A constant is the fifth such name and is not here: this build matches on no
+    /// constant pattern anywhere yet, so the `let` head is not the layer that could
+    /// start.
+    fn let_head_pattern(&self, name: &str) -> Option<LetHead> {
+        if name == "None" {
+            return Some(LetHead::Pattern("unit variant"));
+        }
+        if let Some((variant_enum, index)) = self.variant_binding_of(name) {
+            let tuple = self
+                .res
+                .adt(variant_enum)
+                .and_then(|adt| adt.variants.get(index as usize))
+                .is_some_and(|variant| variant.tuple);
+            return Some(if tuple { LetHead::Shadowed("tuple variant") } else { LetHead::Pattern("unit variant") });
+        }
+        // `Some`, `Ok` and `Err` are the prelude's constructors and are not items a
+        // module binds, so resolution above cannot see them; a crate that does name
+        // one (`fn Some()`) shadows the prelude and is a binding again.
+        if matches!(name, "Some" | "Ok" | "Err") && self.res.lookup_value(self.store, self.module, name).is_none() {
+            return Some(LetHead::Shadowed("tuple variant"));
+        }
+        let adt = self.res.adt(self.lookup_type(name)?)?;
+        if adt.kind != AdtKind::Struct {
+            return None;
+        }
+        match adt.variants.first() {
+            Some(variant) if variant.tuple => Some(LetHead::Shadowed("tuple struct")),
+            Some(variant) if variant.fields.is_empty() => Some(LetHead::Pattern("unit struct")),
+            _ => None,
+        }
     }
 
     /// The enum and variant a *path* names, when the last segment is a variant
@@ -6941,8 +6998,56 @@ self.is_place(base)
             // hoisted it before lowering); the statement binds nothing.
             StmtForm::Item(_) => Ok(TStmt::Item),
             StmtForm::Let(payload) => {
-                let LetStmt { name, mutable, ty, init, .. } = &**payload;
+                let LetStmt { name, name_span, mutable, ty, init, .. } = &**payload;
 {
+                // A bare name is a binding until resolution says otherwise, and a
+                // name that resolves to a unit variant or a struct makes the whole
+                // head a *pattern* — `let None = a;` is `E0005` and `let U = n;`
+                // the `E0308` of a pattern over the wrong type. The front end parses
+                // both shapes as one identifier, so the statement goes to the
+                // pattern path here, where those codes are decided. A `mut` binding
+                // can never be a pattern: rustc refuses it as `E0530`, and a
+                // binding written with no initialiser has no value to match.
+                if ty.is_none() {
+                    match self.let_head_pattern(name) {
+                        // A name a binding may not take at all — a tuple variant,
+                        // a tuple struct, a built-in constructor — and a `mut`
+                        // binding over a pattern name: rustc's `E0530`, which names
+                        // the construct the name already belongs to.
+                        Some(LetHead::Shadowed(what)) => {
+                            self.diags.error(
+                                Code::SHADOWED_STRUCT,
+                                *name_span,
+                                format!("let bindings cannot shadow {what}s: `{name}` already names one"),
+                            );
+                            return Err(());
+                        }
+                        Some(LetHead::Pattern(what)) if *mutable => {
+                            self.diags.error(
+                                Code::SHADOWED_STRUCT,
+                                *name_span,
+                                format!("let bindings cannot shadow {what}s: `{name}` already names one"),
+                            );
+                            return Err(());
+                        }
+                        Some(LetHead::Pattern(_)) => {
+                            if let Some(init) = init {
+                                let pattern = PatTree::Binding {
+                                    name: name.clone(),
+                                    mutable: false,
+                                    by_ref: None,
+                                    span: *name_span,
+                                };
+                                let rewritten = StmtTree {
+                                    span: stmt.span,
+                                    form: StmtForm::LetPat(Box::new(LetPatStmt { pattern, init: init.clone(), otherwise: None })),
+                                };
+                                return self.check_stmt(&rewritten);
+                            }
+                        }
+                        None => {}
+                    }
+                }
                 // A binding is a place with a size, so an annotation that holds the
                 // unsized type by value is `E0277` in rustc — `let x: Option<CStr> =
                 // None;` and `let c: CStr = make();` both — and there is no place
@@ -25944,8 +26049,12 @@ self.is_place(base)
                 }
                 // `None` against this build's `Option` names its empty tag: the
                 // parser reads a bare path as a binding, and rustc's answer is a
-                // pattern rather than a shadowing binding.
-                if name == "None" && matches!(self.representative(scrutinee_ty), Ty::Option { .. }) && !*mutable {
+                // pattern rather than a shadowing binding. `Option<&T>` is the
+                // `OptRef` shape and carries the same tag.
+                if name == "None"
+                    && matches!(self.representative(scrutinee_ty), Ty::Option { .. } | Ty::OptRef { .. })
+                    && !*mutable
+                {
                     return Ok(TPat::OptionNone);
                 }
                 // A bare name a `use` bound to an enum's variant — one named by
@@ -25973,6 +26082,20 @@ self.is_place(base)
                         parens: false,
                     };
                     return self.check_pattern(&variant, scrutinee_ty, whole_ty, scrutinee_local, mode, known_len);
+                }
+                // A bare `None` over anything but an `Option` is still that unit
+                // variant — every module has it in scope through the prelude — and
+                // no value of the scrutinee's type is it: rustc's `E0308` rather
+                // than a binding that quietly takes the name. `None` is not in the
+                // resolution table above (it is not a variant any module bound),
+                // which is why the `Option` case is answered here by hand.
+                if name == "None" && !*mutable {
+                    self.diags.error(
+                        Code::TYPE_MISMATCH,
+                        *span,
+                        "mismatched types: `None` is interpreted as a unit variant, not a new binding".to_owned(),
+                    );
+                    return Err(());
                 }
                 // A binding named the same as a variant of the matched type covers
                 // every value and swallows the arms after it, which is a program
@@ -27091,9 +27214,21 @@ self.is_place(base)
                     }
                     let mut pattern = pattern;
                     retarget_locals(&mut pattern, &retarget);
-                    // The alternative's own locals are gone: nothing reads them,
-                    // and the body resolves each name to the shared local.
-                    self.locals.truncate(mark);
+                    // The alternative's own *named* locals are gone: nothing reads
+                    // them, and the body resolves each name to the shared local. A
+                    // payload slot it created without a name (`Some(1)`'s tag
+                    // payload, the `_` of a tuple element) is another matter: this
+                    // alternative's own tests read it, and the first alternative
+                    // has no counterpart to retarget it onto. It stays alive —
+                    // truncating it leaves the tree naming a local that no longer
+                    // exists, which is the panic `let (Some(1) | Some(2)) = a;` and
+                    // `match a { Some(1) | Some(2) => … }` used to reach.
+                    let unshared_payload = pattern_locals(&pattern)
+                        .into_iter()
+                        .any(|local| self.locals[local as usize].name.is_empty());
+                    if !unshared_payload {
+                        self.locals.truncate(mark);
+                    }
                     checked.push(pattern);
                 }
                 Ok(TPat::Or(checked))
