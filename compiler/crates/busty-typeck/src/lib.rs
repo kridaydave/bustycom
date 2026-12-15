@@ -8300,7 +8300,7 @@ self.is_place(base)
                     // `owns_a_block` answers a question about a variant's own width,
                     // so a tuple or a struct that owns *through its fields* passed it
                     // and the payload copy freed a buffer twice.
-                    if !comparable_elem(elem) && !self.copy_is_a_second_owner(elem.ty(self.store), 0) {
+                    if !comparable_elem(elem) && !self.comparison_copy_owns(elem.ty(self.store)) {
                         return Some(self.option_nested_comparison(op, left, right, elem, span));
                     }
                     // A payload this build cannot compare *out of a copy* — a text
@@ -9591,6 +9591,21 @@ self.is_place(base)
         Some(Ok((Ty::Bool, TExprKind::Block(block))))
     }
 
+    /// Whether a comparison may read this type into a slot of its own.
+    ///
+    /// A comparison of a nested shape reads a payload or a position into a slot, and
+    /// that slot releases what it holds, so the question is whether the copy would be
+    /// a second owner — [`Self::copy_is_a_second_owner`]'s question — plus the one
+    /// shape that walk answers for its *element* and not for the header: a `Vec`'s
+    /// and a `Box`'s own words are the buffer, so a copy of either names it whatever
+    /// the element is. `layout_owns` answers `false` for `Vec<u8>` because it recurses
+    /// to `u8`, which is right for the sequence chains it was written for — changing
+    /// it there refused a collect case that copies a wider element — and wrong for a
+    /// copy this layer makes and releases.
+    fn comparison_copy_owns(&self, ty: Ty) -> bool {
+        matches!(self.representative(ty), Ty::Vec { .. } | Ty::Box(_)) || self.copy_is_a_second_owner(ty, 0)
+    }
+
     /// `a < b` and `a == b` on two `Option`s whose payload has no instruction of
     /// its own: the tag decides an empty side, and two set ones are their payloads'
     /// own comparison — which is `comparison_call` again, so a nested tuple, array
@@ -9725,7 +9740,7 @@ self.is_place(base)
         // `[String; N]` refuses by name because a `String` position would be freed
         // while the array still names it.
         let scalar_position = matches!(left_elem, ElemTy::Int(_) | ElemTy::Float(_) | ElemTy::Bool | ElemTy::Char);
-        if !scalar_position && self.copy_is_a_second_owner(left_elem.ty(self.store), 0) {
+        if !scalar_position && self.comparison_copy_owns(left_elem.ty(self.store)) {
             refusal(
                 self.diags,
                 span,
@@ -21771,13 +21786,6 @@ self.is_place(base)
                         .any(|variant| variant.fields.iter().any(|field| self.layout_owns(*field, depth + 1, copied)))
                 })
             }
-            // A `Vec`'s and a `Box`'s own words are the buffer: a *copy* of the
-            // header names it, so the copy is a second owner whatever the element
-            // is — `Vec<u8>` is the shape this answers `false` for if the walk only
-            // recurses into the element, and the copy then freed a buffer the
-            // sequence still held. The question below is about the element, which is
-            // what a value that is not a copy may answer for.
-            Ty::Vec { .. } | Ty::Box(_) if copied => true,
             Ty::Option { elem } | Ty::Vec { elem } => self.layout_owns(elem.ty(self.store), depth + 1, copied),
             Ty::Array { elem, .. } | Ty::Slice { elem, .. } => self.layout_owns(elem.ty(self.store), depth + 1, copied),
             Ty::Tuple(index) => self
