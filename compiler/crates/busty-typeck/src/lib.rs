@@ -2699,6 +2699,31 @@ fn pattern_literals(pattern: &TPat) -> Vec<(i128, Span)> {
     }
 }
 
+/// The loop surfaces take a `for` head as the one name (or the two names of a
+/// pair) they bind while they walk. This is the head shape that answers them —
+/// a bare name, a `mut` one, `_`, or a tuple of two bare names — and `None` for
+/// every other head, which is a pattern the binder in `check_pattern` lowers.
+/// A `ref x` head is not one of these, because a binding by reference is a
+/// pattern question and not a name the loop can bind by value.
+fn simple_for_head(
+    head: &PatTree,
+) -> Option<(Option<(String, Span, bool)>, Option<(String, Span, bool)>)> {
+    fn name(pattern: &PatTree) -> Option<(String, Span, bool)> {
+        match pattern {
+            PatTree::Binding { name, mutable, by_ref: None, span } => Some((name.clone(), *span, *mutable)),
+            _ => None,
+        }
+    }
+    match head {
+        PatTree::Wild => Some((None, None)),
+        PatTree::Binding { by_ref: None, .. } => name(head).map(|binding| (Some(binding), None)),
+        PatTree::Tuple { elems, .. } if elems.len() == 2 => {
+            Some((Some(name(&elems[0])?), Some(name(&elems[1])?)))
+        }
+        _ => None,
+    }
+}
+
 /// Every local a pattern binds, once each: an or-pattern's alternatives write the
 /// same locals, so the local they share is one binding.
 pub fn pattern_locals(pattern: &TPat) -> Vec<LocalId> {
@@ -22833,8 +22858,7 @@ self.is_place(base)
         let desugared = ExprTree {
             span,
             kind: ExprKind::For(Box::new(ForExpr {
-                binding: Some((item.to_owned(), span, false)),
-                second: None,
+                head: PatTree::Binding { name: item.to_owned(), mutable: false, by_ref: None, span },
                 iter: Box::new(walk.clone()),
                 body: BodyTree {
                     stmts: vec![StmtTree { span, form: StmtForm::Expr(pushed) }],
@@ -23577,14 +23601,52 @@ self.is_place(base)
         )))
     }
 
-    fn check_for(
-        &mut self,
-        binding: &Option<(String, Span, bool)>,
-        second: &Option<(String, Span, bool)>,
-        iter: &ExprTree,
-        body: &BodyTree,
-        span: Span,
-    ) -> Result<TExpr, ()> {        // `for (i, x) in it.enumerate()` over a value with its own `impl Iterator`:
+    /// `for PAT in iter { body }` where the head destructures the item: the loop
+    /// binds the item to a name only the desugaring can write and the head becomes
+    /// a `match` arm over it, which is rustc's own desugaring
+    /// (`loop { match it.next() { Some(PAT) => body, None => break } }`). The
+    /// reference, tuple and struct patterns are therefore `check_pattern`'s work
+    /// once, and nothing about a head is decided twice.
+    fn for_head_pattern(&mut self, head: &PatTree, iter: &ExprTree, body: &BodyTree, span: Span) -> Result<TExpr, ()> {
+        let item = "<the item of this for loop>";
+        let read = ExprTree {
+            span,
+            kind: ExprKind::Path(Box::new(PathExpr { segments: vec![item.to_owned()], span })),
+        };
+        let destructured = ExprTree {
+            span,
+            kind: ExprKind::Match(Box::new(MatchExpr {
+                scrutinee: Box::new(read),
+                arms: vec![ArmTree {
+                    pattern: head.clone(),
+                    guard: None,
+                    body: ExprTree { span, kind: ExprKind::Block(Box::new(body.clone())) },
+                    span,
+                }],
+            })),
+        };
+        let desugared = ExprTree {
+            span,
+            kind: ExprKind::For(Box::new(ForExpr {
+                head: PatTree::Binding { name: item.to_owned(), mutable: false, by_ref: None, span },
+                iter: Box::new(iter.clone()),
+                body: BodyTree { stmts: Vec::new(), tail: Some(Box::new(destructured)) },
+            })),
+        };
+        self.check_expr(&desugared, Some(Ty::Unit))
+    }
+
+    fn check_for(&mut self, head: &PatTree, iter: &ExprTree, body: &BodyTree, span: Span) -> Result<TExpr, ()> {
+        // A `for` head is a pattern. The shapes below are the loops that bind a
+        // bare name — or a pair of them — while they walk, so they read those names
+        // out of the head; every other head (`for &b in bytes`, `for (i, &b) in
+        // bytes.iter().enumerate()`) is destructured by the binder `match` uses
+        // rather than by a second copy of it here.
+        let Some((binding, second)) = simple_for_head(head) else {
+            return self.for_head_pattern(head, iter, body, span);
+        };
+        let (binding, second) = (&binding, &second);
+        // `for (i, x) in it.enumerate()` over a value with its own `impl Iterator`:
         // there is no adapter value to hold the pair, so the loop is the pair built
         // where it reads it. Answered before any builtin shape, because the receiver
         // is the user's iterator and not a sequence this build walks.
@@ -33283,9 +33345,9 @@ self.function_item_of(segments)
                 (elem.ty(self.store), TExprKind::Index { base, index: Box::new(index) })
             }
             ExprKind::For(payload) => {
-                let ForExpr { binding, second, iter, body } = &**payload;
+                let ForExpr { head, iter, body } = &**payload;
 {
-                return self.check_for(binding, second, iter, body, span)
+                return self.check_for(head, iter, body, span)
             }
             }
             ExprKind::IndexAssign { base, index, value } => {
