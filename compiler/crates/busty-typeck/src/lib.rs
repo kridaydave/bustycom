@@ -5642,7 +5642,7 @@ impl<'a> Checker<'a> {
         match &e.kind {
             TExprKind::Int(value) => {
                 if let Ty::Int(int) = e.ty {
-                    if !fits_int(int, *value) {
+                    if !int.holds_literal(*value) {
                         self.diags.error(Code::LITERAL_OUT_OF_RANGE, e.span, format!("literal out of range for `{}`: {value}", int.name()));
                     }
                 }
@@ -5663,7 +5663,7 @@ impl<'a> Checker<'a> {
                 let value = self.static_value(inner)?;
                 let negated = -value;
                 if let Ty::Int(int) = e.ty {
-                    if !fits_int(int, negated) {
+                    if !int.holds_literal(negated) {
                         self.diags.error(Code::LITERAL_OUT_OF_RANGE, e.span, format!("literal out of range for `{}`: -{value}", int.name()));
                     }
                 }
@@ -5674,49 +5674,60 @@ impl<'a> Checker<'a> {
                 let right = self.static_value(right)?;
                 let Ty::Int(int) = e.ty else { return None };
                 let bits = int.bits();
-                let (mask, signed) = (if bits == 128 { u128::MAX } else { (1u128 << bits) - 1 }, int.signed());
-                let as_wide = |v: i128| if signed { v as u128 } else { (v as u128) & mask };
-                let (a, b) = (as_wide(left), as_wide(right));
-                let result: Option<u128> = match op {
-                    busty_syntax::BinOp::Add => a.checked_add(b),
-                    busty_syntax::BinOp::Sub => a.checked_sub(b),
-                    busty_syntax::BinOp::Mul => a.checked_mul(b),
-                    busty_syntax::BinOp::Div => a.checked_div(b),
-                    busty_syntax::BinOp::Rem => a.checked_rem(b),
-                    busty_syntax::BinOp::Shl => match u32::try_from(b) {
-                        Ok(shift) if shift < bits => Some((a << shift) & mask),
-                        _ => {
-                            self.diags.error(
-                                Code::LITERAL_OUT_OF_RANGE,
-                                e.span,
-                                format!("this arithmetic operation will overflow `{}`: a shift by {}", int.name(), b),
-                            );
-                            return None;
-                        }
-                    },
-                    busty_syntax::BinOp::Shr => match u32::try_from(b) {
-                        Ok(shift) if shift < bits => Some(if signed { (a as i128 >> shift) as u128 } else { a >> shift }),
-                        _ => {
-                            self.diags.error(
-                                Code::LITERAL_OUT_OF_RANGE,
-                                e.span,
-                                format!("this arithmetic operation will overflow `{}`: a shift by {}", int.name(), b),
-                            );
-                            return None;
-                        }
-                    },
-                    _ => None,
+                let mask = if bits == 128 { u128::MAX } else { (1u128 << bits) - 1 };
+                // A signed type is folded signed and an unsigned one unsigned: the
+                // point of the check is the width, not the carrier.
+                let result: Option<i128> = if int.signed() {
+                    let (a, b) = (left, right);
+                    match op {
+                        busty_syntax::BinOp::Add => a.checked_add(b),
+                        busty_syntax::BinOp::Sub => a.checked_sub(b),
+                        busty_syntax::BinOp::Mul => a.checked_mul(b),
+                        busty_syntax::BinOp::Div => a.checked_div(b),
+                        busty_syntax::BinOp::Rem => a.checked_rem(b),
+                        busty_syntax::BinOp::Shl => match u32::try_from(b as u128) {
+                            Ok(shift) if shift < bits => Some(a.checked_shl(shift).unwrap_or(a)),
+                            _ => None,
+                        },
+                        busty_syntax::BinOp::Shr => match u32::try_from(b as u128) {
+                            Ok(shift) if shift < bits => Some(a >> shift),
+                            _ => None,
+                        },
+                        _ => None,
+                    }
+                } else {
+                    let (a, b) = ((left as u128) & mask, (right as u128) & mask);
+                    match op {
+                        busty_syntax::BinOp::Add => a.checked_add(b).map(|v| v as i128),
+                        busty_syntax::BinOp::Sub => a.checked_sub(b).map(|v| v as i128),
+                        busty_syntax::BinOp::Mul => a.checked_mul(b).map(|v| v as i128),
+                        busty_syntax::BinOp::Div => a.checked_div(b).map(|v| v as i128),
+                        busty_syntax::BinOp::Rem => a.checked_rem(b).map(|v| v as i128),
+                        busty_syntax::BinOp::Shl => match u32::try_from(b) {
+                            Ok(shift) if shift < bits => Some(((a << shift) & mask) as i128),
+                            _ => None,
+                        },
+                        busty_syntax::BinOp::Shr => match u32::try_from(b) {
+                            Ok(shift) if shift < bits => Some((a >> shift) as i128),
+                            _ => None,
+                        },
+                        _ => None,
+                    }
                 };
-                let Some(result) = result else {
-                    self.diags.error(Code::LITERAL_OUT_OF_RANGE, e.span, format!("this arithmetic operation will overflow `{}`", int.name()));
-                    return None;
-                };
-                let fits = if bits == 128 { true } else { result & !mask == 0 };
+                let fits = result.is_some_and(|value| int.holds_literal(value));
                 if !fits {
-                    self.diags.error(Code::LITERAL_OUT_OF_RANGE, e.span, format!("this arithmetic operation will overflow `{}`", int.name()));
+                    let suffix = match op {
+                        busty_syntax::BinOp::Shl | busty_syntax::BinOp::Shr => format!(": a shift by {}", right),
+                        _ => String::new(),
+                    };
+                    self.diags.error(
+                        Code::LITERAL_OUT_OF_RANGE,
+                        e.span,
+                        format!("this arithmetic operation will overflow `{}`{suffix}", int.name()),
+                    );
                     return None;
                 }
-                Some(result as i128)
+                result
             }
             TExprKind::Cast { value, to } => self.static_value(value).map(|value| match to {
                 Ty::Int(int) => {
@@ -5764,7 +5775,7 @@ impl<'a> Checker<'a> {
             }
             TExprKind::Int(value) => {
                 if let Ty::Int(int) = e.ty {
-                    if !fits_int(int, *value) {
+                    if !int.holds_literal(*value) {
                         self.diags.error(Code::LITERAL_OUT_OF_RANGE, e.span, format!("literal out of range for `{}`: {value}", int.name()));
                     }
                 }
