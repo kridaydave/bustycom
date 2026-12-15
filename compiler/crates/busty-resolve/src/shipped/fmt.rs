@@ -43,4 +43,7 @@ pub(super) fn locate(store: &Store, res: &Resolution, out: &mut Builtins) {
     out.char_is_lower = value(store, res, &["core", "fmt", "is_lowercase_char"]);
     out.char_is_upper = value(store, res, &["core", "fmt", "is_uppercase_char"]);
     out.char_is_alphanumeric = value(store, res, &["core", "fmt", "is_alphanumeric_char"]);
+    out.char_width_utf8 = value(store, res, &["core", "char_pred", "len_utf8"]);
+    out.char_width_utf16 = value(store, res, &["core", "char_pred", "len_utf16"]);
+    out.char_digit = value(store, res, &["core", "char_pred", "to_digit"]);
 }

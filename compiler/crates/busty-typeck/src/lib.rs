@@ -3048,6 +3048,41 @@ fn comparable_elem(elem: ElemTy) -> bool {
 /// negation, which is how rustc derives the four operators from two; `!=` is
 /// equality against false.
 ///
+/// The scalar ranges rustc's ASCII and `White_Space` predicates answer with.
+///
+/// Every set here is the whole of the class, not a block of it: the ASCII classes
+/// are exactly ASCII, and `White_Space` is sixteen ranges in Unicode's own table
+/// (`Space_Separator` is not the same question — `U+00A0` and `U+2007` answer
+/// `is_whitespace` and `U+200B` does not).
+fn char_class(name: &str) -> Option<&'static [(u32, u32)]> {
+    Some(match name {
+        "is_ascii_digit" => &[(0x30, 0x39)],
+        "is_ascii_alphabetic" => &[(0x41, 0x5a), (0x61, 0x7a)],
+        "is_ascii_alphanumeric" => &[(0x30, 0x39), (0x41, 0x5a), (0x61, 0x7a)],
+        "is_ascii_lowercase" => &[(0x61, 0x7a)],
+        "is_ascii_uppercase" => &[(0x41, 0x5a)],
+        // `b' '`, `\t`, `\n`, `\x0C`, `\r` — and not `\x0B`.
+        "is_ascii_whitespace" => &[(0x09, 0x0a), (0x0c, 0x0d), (0x20, 0x20)],
+        "is_ascii_control" => &[(0x0, 0x1f), (0x7f, 0x7f)],
+        "is_ascii_punctuation" => &[(0x21, 0x2f), (0x3a, 0x40), (0x5b, 0x60), (0x7b, 0x7e)],
+        "is_ascii_hexdigit" => &[(0x30, 0x39), (0x41, 0x46), (0x61, 0x66)],
+        "is_ascii_graphic" => &[(0x21, 0x7e)],
+        "is_whitespace" => &[
+            (0x09, 0x0d),
+            (0x20, 0x20),
+            (0x85, 0x85),
+            (0xa0, 0xa0),
+            (0x1680, 0x1680),
+            (0x2000, 0x200a),
+            (0x2028, 0x2029),
+            (0x202f, 0x202f),
+            (0x205f, 0x205f),
+            (0x3000, 0x3000),
+        ],
+        _ => return None,
+    })
+}
+
 /// One function for a tuple and an array both: the two shapes differ only in how
 /// a position is addressed, and that is the caller's part.
 fn comparison_chain(op: BinOp, span: Span, pairs: &[(TExpr, Option<TExpr>)]) -> TExpr {
@@ -5314,6 +5349,29 @@ impl<'a> Checker<'a> {
 
     /// How a still-open variable prints in a diagnostic: rustc writes the
     /// fallback, and so does this.
+    /// `c` inside any of `ranges`, as the boolean expression the ranges mean:
+    /// `(c <= hi && lo <= c) || …`. A `char` compares against a `u32` limit the
+    /// same way `char::is_ascii` already does, so no cast is written.
+    fn char_in_ranges(&mut self, receiver: TExpr, span: Span, ranges: &[(u32, u32)]) -> TExpr {
+        let combine = |left: TExpr, op: BinOp, right: TExpr| TExpr {
+            ty: Ty::Bool,
+            span,
+            kind: TExprKind::Binary(op, Box::new(left), Box::new(right)),
+        };
+        let limit = |n: u32| TExpr { ty: Ty::Int(busty_store::IntTy::U32), span, kind: TExprKind::Int(n as i128) };
+        let mut acc: Option<TExpr> = None;
+        for (lo, hi) in ranges {
+            let at_most = combine(receiver.clone(), BinOp::Le, limit(*hi));
+            let at_least = combine(limit(*lo), BinOp::Le, receiver.clone());
+            let inside = combine(at_most, BinOp::And, at_least);
+            acc = Some(match acc {
+                None => inside,
+                Some(previous) => combine(previous, BinOp::Or, inside),
+            });
+        }
+        acc.unwrap_or(TExpr { ty: Ty::Bool, span, kind: TExprKind::Bool(false) })
+    }
+
     fn shown(&self, ty: Ty) -> String {
         match self.representative(ty) {
             Ty::IntVar(_) => IntTy::I32.name().to_owned(),
@@ -16896,6 +16954,48 @@ self.is_place(base)
                     kind: TExprKind::Binary(BinOp::Le, Box::new(receiver_expr), Box::new(limit)),
                 });
             }
+            // The rest of rustc's `char` classes. Each is a union of scalar
+            // ranges, and every range here is rustc's own rather than an
+            // approximation: the ASCII classes are ASCII, and `is_whitespace` is
+            // the Unicode `White_Space` property, whose sixteen ranges are the
+            // whole of it. (`is_lowercase`/`is_uppercase`/`is_alphanumeric` below
+            // are the ones that are still narrower than rustc's property tables.)
+            Ty::Char if args.is_empty() && char_class(name).is_some() => {
+                let ranges = char_class(name).unwrap_or(&[]);
+                return Ok(self.char_in_ranges(receiver_expr, span, ranges));
+            }
+            // `char::is_control`: the C0 and C1 control blocks.
+            Ty::Char if name == "is_control" && args.is_empty() => {
+                return Ok(self.char_in_ranges(receiver_expr, span, &[(0x0, 0x1f), (0x7f, 0x9f)]));
+            }
+            // `char::len_utf8` / `len_utf16` and `char::to_digit`: the floor's own
+            // arithmetic, called by name.
+            Ty::Char if matches!(name, "len_utf8" | "len_utf16") && args.is_empty() => {
+                let callee = match name {
+                    "len_utf8" => self.res.builtins.char_width_utf8,
+                    _ => self.res.builtins.char_width_utf16,
+                };
+                let Some(callee) = callee else { return Err(()) };
+                let arg = self.coerce(span, Ty::Char, receiver_expr)?;
+                return Ok(TExpr {
+                    ty: Ty::Int(IntTy::Usize),
+                    span,
+                    kind: TExprKind::Call { callee, inst: Vec::new(), args: vec![arg] },
+                });
+            }
+            Ty::Char if name == "to_digit" && args.len() == 1 => {
+                let Some(callee) = self.res.builtins.char_digit else { return Err(()) };
+                let arg = self.coerce(span, Ty::Char, receiver_expr)?;
+                let radix_ty = Ty::Int(busty_store::IntTy::U32);
+                let radix = self.check_expr(&args[0], Some(radix_ty))?;
+                let radix = self.coerce(span, radix_ty, radix)?;
+                let answer = Ty::Option { elem: ElemTy::Int(busty_store::IntTy::U32) };
+                return Ok(TExpr {
+                    ty: answer,
+                    span,
+                    kind: TExprKind::Call { callee, inst: Vec::new(), args: vec![arg, radix] },
+                });
+            }
             // `char::is_lowercase` / `is_uppercase` / `is_alphanumeric`: the
             // floor's predicates over the same blocks its case mappings cover
             // (see `core::fmt::is_lowercase_char` for the named divergence).
@@ -20923,7 +21023,7 @@ self.is_place(base)
     /// `c.len_utf8()`: the floor's `core::str::char_len_utf8`, the width the
     /// scalar's own encoding takes.
     fn char_len_utf8_call(&mut self, receiver: &ExprTree, span: Span) -> Result<Option<TExpr>, ()> {
-        let Some(helper) = self.res.builtins.char_len_utf8 else { return Ok(None) };
+        let Some(helper) = self.res.builtins.char_width_utf8 else { return Ok(None) };
         let receiver_expr = self.check_expr(receiver, None)?;
         if self.representative(receiver_expr.ty) != Ty::Char {
             return Ok(None);
