@@ -1612,6 +1612,93 @@ class LimitTest(unittest.TestCase):
             del os.environ["CONFORMANCE_BUILD_TIMEOUT_S"]
 
 
+class ReferenceRefTest(unittest.TestCase):
+    """The base a branch gate reads master's floor from is the base it is testing.
+
+    A pull request is checked out as a merge commit, so `HEAD^1` is the base tip and
+    master's floor is read from `--master-ref`. A ref that has fallen behind that base
+    gates an older, weaker floor under master's name; the check fires only on a merge
+    ref, because on a push to master a lagging `origin/master` is an ordinary shallow
+    fetch rather than a different question.
+    """
+
+    def git(self, *args):
+        return subprocess.run(["git", *args], cwd=self.root, check=True, capture_output=True,
+                              text=True, env=dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@e",
+                                                  GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@e")).stdout.strip()
+
+    def repo(self, merge=True, base_state="same"):
+        """A repo whose HEAD is the merge ref GitHub builds for a pull request.
+
+        `base_state` moves `origin/master` relative to that merge ref's first parent:
+        `same` is a fetched base, `behind` is an older master, `ahead` is a master the
+        pull request does not contain.
+        """
+        self.root = tempfile.mkdtemp(prefix="merge-ref-")
+        self.addCleanup(shutil.rmtree, self.root, True)
+        subprocess.run(["git", "init", "-q", "-b", "master"], cwd=self.root, check=True, capture_output=True)
+        self.git("commit", "-q", "--allow-empty", "-m", "ancient")
+        ancient = self.git("rev-parse", "HEAD")
+        self.git("commit", "-q", "--allow-empty", "-m", "base")
+        base = self.git("rev-parse", "HEAD")
+        self.git("checkout", "-q", "-b", "feature")
+        self.git("commit", "-q", "--allow-empty", "-m", "the head")
+        head = self.git("rev-parse", "HEAD")
+        self.git("checkout", "-q", "master")
+        self.git("commit", "-q", "--allow-empty", "-m", "base advances")
+        ahead = self.git("rev-parse", "HEAD")
+        if merge:
+            tree = self.git("rev-parse", base + "^{tree}")
+            merged = self.git("commit-tree", tree, "-p", base, "-p", head, "-m", "merge ref")
+            self.git("update-ref", "HEAD", merged)
+        else:
+            self.git("checkout", "-q", "feature")
+        self.git("update-ref", "refs/remotes/origin/master",
+                 {"same": base, "behind": ancient, "ahead": ahead}[base_state])
+        return base, ahead
+
+    def test_a_fetched_base_is_the_base(self):
+        self.repo(base_state="same")
+        self.assertEqual(conformance.reference_problems("origin/master", self.root), [])
+
+    def test_a_base_that_fell_behind_the_merge_ref_is_refused(self):
+        self.repo(base_state="behind")
+        problems = conformance.reference_problems("origin/master", self.root)
+        self.assertTrue(problems, "a floor read from a base older than the merge ref passed as master's")
+        self.assertIn("behind", problems[0])
+        self.assertIn("--master-ref HEAD^1", problems[0])
+
+    def test_a_ref_that_does_not_hold_the_merge_base_is_refused(self):
+        self.repo(base_state="ahead")
+        problems = conformance.reference_problems("origin/master", self.root)
+        self.assertTrue(problems)
+        self.assertIn("another branch's", problems[0])
+
+    def test_a_push_to_master_is_not_a_merge_ref(self):
+        """On a push the base is the checkout itself, and a shallow fetch is not a stale base."""
+        self.repo(merge=False, base_state="behind")
+        self.assertEqual(conformance.reference_problems("origin/master", self.root), [])
+
+    def test_naming_the_merge_base_is_never_stale(self):
+        self.repo(base_state="behind")
+        self.assertEqual(conformance.reference_problems("HEAD^1", self.root), [])
+
+    def test_the_gate_stops_before_measuring_on_a_stale_base(self):
+        calls = []
+        original = conformance.reference_problems, conformance.measure
+        conformance.reference_problems = lambda ref="origin/master": ["the base moved"]
+        conformance.measure = lambda *a, **k: calls.append(1) or {}
+        out = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(out):
+                code = conformance.main(["--gate", "--json", "--bustc", sys.executable])
+        finally:
+            conformance.reference_problems, conformance.measure = original
+        self.assertEqual(code, 2, "a gate against a stale base exited 0")
+        self.assertEqual(calls, [], "the gate measured a corpus before refusing a stale base")
+        self.assertIn("the base moved", out.getvalue())
+
+
 class WriteRefusalTest(unittest.TestCase):
     """`--write` refuses a run whose reference never produced a result, before it writes."""
 
