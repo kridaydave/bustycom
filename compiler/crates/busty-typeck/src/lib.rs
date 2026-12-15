@@ -3078,6 +3078,30 @@ fn is_container_name(name: &str) -> bool {
     matches!(name, "Vec" | "String" | "Option")
 }
 
+/// The shapes this build answers a trait's method for from its own dispatch rather
+/// than from an impl row: the containers it models as shapes, text, the scalars,
+/// and the aggregates it clones element by element. A declared type is not one —
+/// its traits are its impls.
+fn builtin_trait_shape(ty: Ty) -> bool {
+    matches!(
+        ty,
+        Ty::String
+            | Ty::Str
+            | Ty::Vec { .. }
+            | Ty::Slice { .. }
+            | Ty::Array { .. }
+            | Ty::Option { .. }
+            | Ty::Box(_)
+            | Ty::BoxSlice { .. }
+            | Ty::Int(_)
+            | Ty::Bool
+            | Ty::Char
+            | Ty::Float(_)
+            | Ty::Unit
+            | Ty::Tuple(_)
+    )
+}
+
 /// Whether `ty` is the container a bare `name` denotes.
 fn is_named_container(name: &str, ty: Ty) -> bool {
     match name {
@@ -10675,7 +10699,7 @@ self.is_place(base)
             // method — the one `v.len()` makes, which is why an inherent name still
             // wins over a trait one — with the element the receiver settles, which
             // `Vec`'s bare name cannot.
-            if qualifier.len() == 1 && !args.is_empty() {
+            if qualifier.len() == 1 {
                 if let Some(call) = self.container_path_call(&qualifier[0], item, args, callee_span, hint, span)? {
                     return Ok(call);
                 }
@@ -12731,6 +12755,13 @@ self.is_place(base)
     /// — and that is the call `v.len()` makes, which is what keeps an inherent
     /// name ahead of a trait one. A receiver of another type is not this call, and
     /// the readings after this one answer it as they did.
+    ///
+    /// This form does **no autoref**: the declared receiver is already written, so
+    /// a `&self` method called on a `Vec` is `E0308` — `Vec::len(v)` does not
+    /// compile under rustc either — and only a written `&`/`&mut` reaches the
+    /// method. The `&mut` case dispatches on the place the borrow names, because
+    /// that is the receiver the method's own autoref rebuilds; a `&` is read as
+    /// written.
     fn container_path_call(
         &mut self,
         name: &str,
@@ -12743,32 +12774,83 @@ self.is_place(base)
         if !is_container_name(name) || self.lookup_type(name).is_some() {
             return Ok(None);
         }
-        let (receiver, rest) = args.split_first().expect("a call with an argument");
-        // `Vec::push(&mut v, 4)`: the call is the container's method on the place
-        // the written borrow names, and the method's own receiver rebuilds that
-        // borrow. A place read through a written `&` is the same call — `len` on
-        // one reads it through the reference either way.
-        let receiver = match &receiver.kind {
-            ExprKind::Ref { inner, .. } => &**inner,
-            _ => receiver,
+        let Some((receiver, rest)) = args.split_first() else {
+            self.diags.error(
+                Code::WRONG_ARG_COUNT,
+                callee_span,
+                "this function takes 1 argument but 0 were supplied".to_owned(),
+            );
+            return Err(());
         };
-        let receiver_ty = self.probe_rolled_back(|checker| {
-            checker.check_expr(receiver, None).ok().map(|found| {
-                let subject = checker.reference_pointee(found.ty).unwrap_or(found.ty);
-                checker.representative(subject)
-            })
-        });
-        if !receiver_ty.is_some_and(|ty| is_named_container(name, ty)) {
+        let receiver_ty = self.probe_rolled_back(|checker| checker.check_expr(receiver, None).ok().map(|found| found.ty));
+        let Some(receiver_ty) = receiver_ty else { return Ok(None) };
+        let Some(mutable) = self.reference_mutability(receiver_ty) else {
+            // The container itself where its `&self` receiver belongs: rustc's
+            // E0308, and the reason this call form takes an argument rather than
+            // a place.
+            if is_named_container(name, self.representative(receiver_ty)) {
+                self.diags.error(
+                    Code::TYPE_MISMATCH,
+                    span,
+                    format!(
+                        "mismatched types: expected `&{ty}`, found `{ty}`",
+                        ty = self.shown(self.representative(receiver_ty))
+                    ),
+                );
+                return Err(());
+            }
+            return Ok(None);
+        };
+        let Some(pointee) = self.reference_pointee(receiver_ty) else { return Ok(None) };
+        if !is_named_container(name, pointee) {
             return Ok(None);
         }
+        let dispatch = match (mutable, &receiver.kind) {
+            (true, ExprKind::Ref { inner, .. }) => &**inner,
+            _ => receiver,
+        };
         // The call the method spelling makes, and only if that spelling answers:
         // a name the container does not have is read by the paths below as it
         // was, rather than reported as a method this build then claims is
         // missing.
-        if self.probe_rolled_back(|c| c.check_method_call(receiver, item, callee_span, &[], rest, span, hint).is_ok()) {
-            return self.check_method_call(receiver, item, callee_span, &[], rest, span, hint).map(Some);
+        if self.probe_rolled_back(|c| c.check_method_call(dispatch, item, callee_span, &[], rest, span, hint).is_ok()) {
+            return self.check_method_call(dispatch, item, callee_span, &[], rest, span, hint).map(Some);
+        }
+        // A `&` written where the method wants `&mut`: the name is the container's
+        // and its receiver is the one the method declares, so the argument is the
+        // mismatch — `Vec::push(&v, 2)` is E0308 and not "no such method".
+        if !mutable {
+            let place = match &receiver.kind {
+                ExprKind::Ref { inner, .. } => &**inner,
+                _ => receiver,
+            };
+            if self.probe_rolled_back(|c| c.check_method_call(place, item, callee_span, &[], rest, span, hint).is_ok()) {
+                self.diags.error(
+                    Code::TYPE_MISMATCH,
+                    span,
+                    format!(
+                        "mismatched types: expected `&mut {ty}`, found `{found}`",
+                        ty = self.shown(pointee),
+                        found = self.shown(receiver_ty)
+                    ),
+                );
+                return Err(());
+            }
         }
         Ok(None)
+    }
+
+    /// Whether `ty` is a reference, and whether it is a mutable one. `None` for a
+    /// type that is not a reference at all.
+    fn reference_mutability(&self, ty: Ty) -> Option<bool> {
+        match self.representative(ty) {
+            Ty::Ref { mutable, .. }
+            | Ty::AppRef { mutable, .. }
+            | Ty::PrimRef { mutable, .. }
+            | Ty::RefTo { mutable, .. }
+            | Ty::GenRef { mutable, .. } => Some(mutable),
+            _ => None,
+        }
     }
 
     /// `Point::new(…)` or `Shape::Circle(…)`: an associated item reached through a
@@ -12827,8 +12909,18 @@ self.is_place(base)
             );
             return Err(());
         };
+        // The borrow this call's own receiver check takes is the same one the
+        // bridge below re-takes when it re-checks the receiver, so the bridge
+        // starts from the borrows the call found rather than the ones it made.
+        let borrows_before = self.borrows.len();
         let receiver_expr = self.check_expr(receiver_arg, None)?;
         let receiver_ty = self.representative(receiver_expr.ty);
+        // The reference written here is the call's receiver and not a binding: it
+        // lives for the call, exactly as the one a method call's autoref builds
+        // does. Keeping the note would make the receiver's place borrowed for the
+        // rest of the block — `Clone::clone(&inner)` followed by a read of
+        // `inner.name` reported E0505 on a program rustc runs.
+        self.borrows.truncate(borrows_before);
         // A receiver that is already an object of this trait dispatches through
         // its table, exactly as a method call on it does. In `Expected::fmt(self,
         // f)` with `self: &dyn Expected` the name is the object's own method, not
@@ -12844,15 +12936,34 @@ self.is_place(base)
                 return self.check_dyn_call(trait_def, mutable, owned, receiver_expr, receiver_arg, local, item, callee_span, rest, span);
             }
         }
-        // `Self` is what a reference receiver points at: rustc unifies the
-        // declared `&Self` with the argument's `&String` and settles `Self =
-        // String`, so `Clone::clone(&s)` clones the string and not the reference.
-        let already_ref =
-            matches!(receiver_ty, Ty::Ref { .. } | Ty::AppRef { .. } | Ty::PrimRef { .. } | Ty::RefTo { .. });
+        // This form does no autoref: the declared receiver is already written as
+        // the first argument, so `Self` is what that reference points at — rustc
+        // unifies the declared `&Self` with the argument's `&String` and settles
+        // `Self = String`, which is why `Clone::clone(&s)` clones the string —
+        // and an argument that is not the reference the method declares is
+        // `E0308`. `Clone::clone(s)` and `Clone::clone(5)` do not compile under
+        // rustc, and a `&self` method handed a `&mut` reads through it.
+        let already_ref = self.reference_mutability(receiver_ty);
         let subject = match (receiver_kind, already_ref) {
             (busty_syntax::ReceiverKind::Value, _) => receiver_ty,
-            (_, false) => receiver_ty,
-            (_, true) => self.reference_pointee(receiver_ty).unwrap_or(receiver_ty),
+            (busty_syntax::ReceiverKind::MutRef, Some(false)) => {
+                let pointee = self.shown(self.reference_pointee(receiver_ty).unwrap_or(receiver_ty));
+                self.diags.error(
+                    Code::TYPE_MISMATCH,
+                    span,
+                    format!("mismatched types: expected `&mut {pointee}`, found `{}`", self.shown(receiver_ty)),
+                );
+                return Err(());
+            }
+            (_, Some(_)) => self.reference_pointee(receiver_ty).unwrap_or(receiver_ty),
+            (_, None) => {
+                self.diags.error(
+                    Code::TYPE_MISMATCH,
+                    span,
+                    format!("mismatched types: expected `&{ty}`, found `{ty}`", ty = self.shown(receiver_ty)),
+                );
+                return Err(());
+            }
         };
         let (callee, inst) = match self.applicable_method(subject, item, callee_span, true) {
             Lookup::Found(method, inst) if method.trait_def == Some(trait_def) => (method.def, inst),
@@ -12870,10 +12981,26 @@ self.is_place(base)
                 // receiver that spelling is read on is what the written `&` points
                 // at, because that is `Self`: `Clone::clone(&s)` clones the string,
                 // where `(&s).clone()` would clone the reference.
+                //
+                // A declared type is answered by its impls alone. A type with an
+                // inherent `clone` and no `Clone` impl is rustc's E0277, and the
+                // method spelling answering it is not the trait's answer.
+                if !builtin_trait_shape(self.representative(subject)) {
+                    self.diags.error(
+                        Code::TRAIT_NOT_IMPLEMENTED,
+                        callee_span,
+                        format!(
+                            "the trait bound `{}: {trait_name}` is not satisfied: `{trait_name}::{item}` has no impl for it",
+                            self.shown(subject)
+                        ),
+                    );
+                    return Err(());
+                }
                 let lowered = match (&receiver_arg.kind, already_ref) {
-                    (ExprKind::Ref { inner, .. }, true) => (**inner).clone(),
+                    (ExprKind::Ref { inner, .. }, Some(_)) => (**inner).clone(),
                     _ => receiver_arg.clone(),
                 };
+                self.borrows.truncate(borrows_before);
                 if self.probe_rolled_back(|c| c.check_method_call(&lowered, item, callee_span, &[], rest, span, hint).is_ok()) {
                     return self.check_method_call(&lowered, item, callee_span, &[], rest, span, hint);
                 }
@@ -12892,22 +13019,9 @@ self.is_place(base)
             return Err(());
         };
         let shape = self.shape_of_sig(&found.sig, &inst);
-        // The receiver borrows the way the declared receiver says, exactly as a
-        // method call's does; a receiver already written as that reference is
-        // taken as it stands.
-        let autoref = match (receiver_kind, already_ref) {
-            (busty_syntax::ReceiverKind::Value, _) => None,
-            (busty_syntax::ReceiverKind::Ref, true) => None,
-            (busty_syntax::ReceiverKind::Ref, false) => Some(false),
-            (busty_syntax::ReceiverKind::MutRef, true) => None,
-            (busty_syntax::ReceiverKind::MutRef, false) => {
-                if self.is_place(receiver_arg) {
-                    let (place, _) = self.check_place(receiver_arg)?;
-                    self.check_place_can_write(&place, span, false)?;
-                }
-                Some(true)
-            }
-        };
+        // The receiver is the argument, already written as the reference the
+        // method declares: nothing is taken here, so no autoref is lowered.
+        let autoref = None;
         let args_sig = FnSig { unsafety: shape.unsafety,
             params: shape.params.iter().skip(1).copied().collect(),
             ret: shape.ret,
@@ -21593,6 +21707,7 @@ self.is_place(base)
         let saved_moves = self.move_flags();
         let saved_inits = self.init_flags();
         let saved_reads = self.param_reads.clone();
+        let saved_borrows = self.borrows.clone();
         let saved_vars = self.vars.clone();
         let saved_generic = self.generic.clone();
         let saved_locals = self.locals.len();
@@ -21601,6 +21716,11 @@ self.is_place(base)
         self.restore_move_flags(&saved_moves);
         self.restore_init_flags(&saved_inits);
         self.param_reads = saved_reads;
+        // A probe that checked a place borrowed it. That borrow was the probe's
+        // question and not the caller's answer, so it goes back with the rest:
+        // `Clone::clone(&inner)` checked a derived field through `&` inside a
+        // probe and then reported `E0505` on its own real check.
+        self.borrows = saved_borrows;
         self.vars = saved_vars;
         self.generic = saved_generic;
         self.diags.rewind(mark);
