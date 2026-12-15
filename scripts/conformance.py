@@ -119,8 +119,8 @@ END = "<!-- /conformance:scoreboard -->"
 KINDS = ("pass", "refuse", "error")
 # A case is one file, or a directory of files for a crate with modules. The
 # directory's root source — the one the header lives in — is this name, and every
-# other `.rs` file in it has to be reachable from the root through `mod name;` or
-# an item-level `include!`.
+# other `.rs` file in it has to be reachable from the root through `mod name;`, a
+# `#[path]` on one, or an item-level `include!`.
 CASE_ROOT = "main.rs"
 # A case that ships its own `Cargo.toml` at its root declares its own layout: cargo
 # reads that file instead of the one this rig generates, and every file the case
@@ -131,6 +131,15 @@ CASE_ROOT = "main.rs"
 CASE_MANIFEST = "Cargo.toml"
 # A `mod` declaration as the reachability scan reads it, with an optional visibility.
 MOD_DECL = re.compile(r"\bmod\s+([A-Za-z_][A-Za-z0-9_]*)\s*([;{])")
+# A `mod name;` whose file the `#[path = "..."]` beside it names, with any other
+# attributes between the two and any visibility in front of the module. The value is
+# matched with escapes so a `\'` or `\\` does not end it early.
+PATH_MOD = re.compile(
+    r'#\[path\s*=\s*"((?:[^"\\]|\\.)*)"\]'
+    r'(?:\s*#\[[^\[\]]*\])*'
+    r'\s*(?:pub(?:\s*\([^()]*\))?\s+)?'
+    r'mod\s+([A-Za-z_][A-Za-z0-9_]*)\s*;'
+)
 # The same name after `mod`, for the scanner below.
 MOD_AHEAD = re.compile(r"\bmod\s+([A-Za-z_][A-Za-z0-9_]*)")
 # An `include!`, `include_str!` or `include_bytes!` with the two arguments a case
@@ -274,7 +283,9 @@ def strip_comments(text):
 
 def module_files(text):
     """Every `mod name;` in a source that loads a file, with the inline modules it
-    sits inside: `mod inner { pub mod leaf; }` is `(("inner",), "leaf")`.
+    sits inside and any `#[path]` that moves it: `mod inner { pub mod leaf; }` is
+    `(("inner",), "leaf", None)`, and `#[path = "b.rs"] mod a;` is
+    `((), "a", "b.rs")`.
 
     A single pass over the text: a string or char literal's braces are skipped, an
     inline `mod name {` pushes a directory level and its closing brace pops it.
@@ -284,6 +295,12 @@ def module_files(text):
     stack = []  # one entry per open brace: the inline module's name, or None
     i = 0
     while i < len(text):
+        match = PATH_MOD.match(text, i)
+        if match:
+            inherited = tuple(level for level in stack if level)
+            found.append((inherited, match.group(2), match.group(1)))
+            i = match.end(0)
+            continue
         char = text[i]
         if char == "\"":
             # A string literal: skip to its end, escapes included.
@@ -326,7 +343,7 @@ def module_files(text):
         if match and (i == 0 or not (text[i - 1].isalnum() or text[i - 1] == "_")):
             name, terminator = match.group(1), match.group(2)
             if terminator == ";":
-                found.append((tuple(level for level in stack if level), name))
+                found.append((tuple(level for level in stack if level), name, None))
                 i = match.end(0)
             else:
                 # Stop just before the brace: the `{` branch opens the level, so the
@@ -542,13 +559,22 @@ def case_files(directory):
     # rather than a crate staged on the strength of its name.
     declared = {""} | declared_crates(directory, text)
     # What the crate loads: the root, then every `mod name;` in a file already
-    # reached, resolved as `name.rs` or `name/mod.rs` beside the declaring place —
-    # where the declaring place of an inline module is a directory named after it,
-    # because rustc follows the module's own path — and every path an item-level
-    # `include!`/`include_str!`/`include_bytes!` in a reached file names, resolved
-    # from that file's own directory and not from a module's. One pass reaches a
-    # fixpoint because a file can only declare or include something once it is read.
-    reached = {root}
+    # reached, resolved as `name.rs` or `name/mod.rs` in the declaring module's
+    # directory — where the declaring place of an inline module is a directory named
+    # after it, because rustc follows the module's own path — and every path an
+    # item-level `include!`/`include_str!`/`include_bytes!` in a reached file names,
+    # resolved from that file's own directory and not from a module's. One pass
+    # reaches a fixpoint because a file can only declare or include something once it
+    # is read.
+    #
+    # `reached` carries each file's module directory, because rustc derives it from
+    # the declaration and not from the file's name: a `mod name;` puts the module in
+    # `<declaring dir>/<name>/`, while a `#[path = "..."]` module sits in the
+    # directory that file is in, whatever its stem is (`#[path = "x/impl.rs"] mod x;`
+    # has its `mod y;` at `x/y.rs`, not `x/impl/y.rs`). A `#[path]` is itself read
+    # against the directory of the file that carries it — the rule the compiler
+    # implements, and the one `a.rs`'s `#[path = "b.rs"] mod inner;` turns on.
+    reached = {root: os.path.dirname(root)}
     frontier = [root]
     while frontier:
         current = frontier.pop()
@@ -558,27 +584,27 @@ def case_files(directory):
             continue
         text_here = text[current]
         source = strip_comments(text_here)
-        # The module's own directory: the crate root uses its own, `mod.rs` its own,
-        # and any other module file a directory named after its stem — the rule the
-        # compiler and rustc share, so `shapes.rs`'s `mod point;` is
-        # `shapes/point.rs` while the root's is beside `main.rs`.
-        name = os.path.basename(current)
-        base = os.path.dirname(current)
-        # The case's own root file is the crate root wherever its name says it is;
-        # a module file called `main.rs` deep in the tree is a module like any
-        # other, so the exclusion is the path, not the name.
-        if current != root and name != "mod.rs":
-            base = os.path.join(base, os.path.splitext(name)[0])
-        for prefix, name in module_files(source):
-            where = os.path.join(base, *prefix) if prefix else base
+        module_dir = reached[current]
+        for prefix, name, attribute in module_files(source):
+            where = os.path.join(module_dir, *prefix) if prefix else module_dir
+            if attribute is not None:
+                # Outside an inline block a `#[path]` roots at the declaring file's
+                # own directory; inside one, at the module directory, which is where
+                # a by-name `mod` would search.
+                declaring = os.path.dirname(current) if not prefix else where
+                candidate = os.path.normpath(os.path.join(declaring, attribute))
+                if candidate in text and candidate not in reached:
+                    reached[candidate] = os.path.dirname(candidate)
+                    frontier.append(candidate)
+                continue
             for candidate in (os.path.join(where, name + ".rs"), os.path.join(where, name, "mod.rs")):
                 if candidate in text and candidate not in reached:
-                    reached.add(candidate)
+                    reached[candidate] = os.path.join(where, name)
                     frontier.append(candidate)
         for rel in included_files(text_here):
             candidate = os.path.normpath(os.path.join(os.path.dirname(current), rel))
             if (candidate in text or candidate in blobs) and candidate not in reached:
-                reached.add(candidate)
+                reached[candidate] = os.path.dirname(candidate)
                 frontier.append(candidate)
     # Every file is the root, a module a reached file declares, a fixture a reached
     # file names, or a declared crate's manifest. Anything else is refused: a case
@@ -595,7 +621,7 @@ def case_files(directory):
                         "fixture only when a reached file names it in `include!`, `include_str!` or "
                         "`include_bytes!`"
                         % (os.path.relpath(os.path.join(directory, relative), ROOT), CASE_ROOT, CASE_MANIFEST))
-    invisible = sorted(set(text) - reached - {CASE_MANIFEST})
+    invisible = sorted(set(text) - set(reached) - {CASE_MANIFEST})
     if invisible and CASE_MANIFEST not in text:
         raise CaseError("%s: %s is not reachable from `%s` through a `mod` declaration or an `include!`, so "
                         "neither compiler would compile it"
@@ -1294,10 +1320,12 @@ def binary_identity(bustc):
     edit, and a gate whose numbers did not move cannot tell an author which tree
     they are about. Naming the binary beside the verdict answers that in one line;
     `stale` is the other half, because a source newer than the binary means the
-    build covered a tree this verdict is not about. It is a note, never a failure:
-    a shard that reuses a published artifact is honest about reading work somebody
-    else built, and the field is outside `MEASUREMENT` so a re-run on the same tree
-    does not restamp the committed record.
+    build covered a tree this verdict is not about. Every artifact carries this
+    block and `binary_problems` fails a run whose binary is older than its tree — a
+    field only `--text` printed meant the mode CI runs (`--gate --shard … --json`)
+    published a verdict about a binary nothing in the record named. It is outside
+    `MEASUREMENT`, so a re-run on the same tree does not restamp the committed
+    record.
     """
     try:
         with open(bustc, "rb") as f:
@@ -1315,6 +1343,28 @@ def binary_identity(bustc):
                           if newest is not None else None),
         "stale": newest is not None and newest > written,
     }
+
+
+def binary_problems(artifact):
+    """The compiler this run was measured by, and whether the tree is newer than it.
+
+    A run that cannot say which binary it used is not a run about a tree, and one whose
+    binary is older than a source describes a tree nobody built — the shape a build that
+    printed `Finished` leaves behind when cargo restored an artifact instead of producing
+    one. `build_manifest.py` refuses that at the producer in CI; this refuses it here, so
+    a gate run by hand against a stale target is red rather than green.
+    """
+    binary = artifact.get("binary")
+    if not isinstance(binary, dict) or not binary.get("md5") or not binary.get("written"):
+        return ["this run records no `binary` with a path, an md5 and a write time: a verdict is a claim "
+                "about a tree, and nothing in the artifact says which compiler measured it"]
+    if not binary.get("stale"):
+        return []
+    return ["%s (md5 %s) was written %s, and %s in this tree is newer: a build that printed `Finished` can "
+            "leave a binary older than the sources, and a verdict from it describes a tree nobody built. "
+            "Rebuild it (`cd compiler && cargo build -p busty-driver --bin bustc`) and re-run"
+            % (binary.get("path"), binary.get("md5"), binary.get("written"),
+               binary.get("newest_source"))]
 
 
 def gate_of(floor, totals, rows=(), floor_path=FLOOR, tight=False):
@@ -1617,6 +1667,7 @@ def measure(corpus=CORPUS, bustc=BUSTC, shard=None):
             "bustc_sha256": (digest_of(bustc) or "absent")[:16],
         },
         "host": platform.node(),
+        "binary": binary_identity(bustc),
         "measured_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "run_s": round(elapsed, 1),
         "totals": totals,
@@ -2329,6 +2380,14 @@ def union_of(paths, corpus=CORPUS):
     compilers = {json.dumps(record.get("compilers"), sort_keys=True) for _, record in records}
     if len(compilers) != 1:
         problems.append("these records measured different compilers: a union of two builds is not one run")
+    binaries = {json.dumps(record.get("binary"), sort_keys=True) for _, record in records}
+    if len(binaries) != 1:
+        problems.append("these records were measured by different binaries (%s): a union of two builds is not "
+                        "one run" % ", ".join(str(b.get("md5")) if isinstance(b, dict) else "none"
+                                              for b in (record.get("binary") for _, record in records)))
+    for path, record in records:
+        for problem in binary_problems(record):
+            problems.append("%s: %s" % (_label(path, "a shard record"), problem))
     rows, seen = [], {}
     for path, record in records:
         declared = set(record["shard"].get("categories") or [])
@@ -2363,6 +2422,7 @@ def union_of(paths, corpus=CORPUS):
         "interface": heads["interface"] + " (run as %d shards and unioned)" % count,
         "subject": {"corpus": repo_path(corpus), "cases": len(rows), "sha256": corpus_digest},
         "compilers": heads["compilers"],
+        "binary": heads.get("binary"),
         "host": heads.get("host"),
         "measured_at": max(record.get("measured_at") or "" for _, record in records),
         "run_s": round(sum(record.get("run_s") or 0 for _, record in records), 1),
@@ -2372,7 +2432,7 @@ def union_of(paths, corpus=CORPUS):
         "notes": heads["notes"],
         "shards": [{"index": record["shard"]["index"], "cases": record["shard"].get("cases"),
                     "categories": record["shard"].get("categories"), "host": record.get("host"),
-                    "run_s": record.get("run_s")}
+                    "binary": record.get("binary"), "run_s": record.get("run_s")}
                    for _, record in sorted(records, key=lambda pair: pair[1]["shard"]["index"])],
     }
     return merged
@@ -2785,6 +2845,7 @@ def main(argv=None):
                 # regression wherever it is measured.
                 problems = regressions(artifact, committed, floor, args.floor, args.master_ref,
                                        totals=False, missing=False)
+                problems.extend(binary_problems(artifact))
                 problems.extend(host_failures(artifact))
                 problems.extend("%s: the reference compiler no longer does what this case records (%s) — this is a "
                                 "corpus decision, not a `--write`" % (row["case"], row.get("detail", ""))
@@ -2798,7 +2859,7 @@ def main(argv=None):
                 if args.text:
                     return report(not problems, problems, artifact, text=True,
                                   extra={"reference": artifact["reference"],
-                                         "binary": binary_identity(subject_path(args.bustc))})
+                                         "binary": artifact.get("binary")})
                 print(json.dumps(artifact, indent=2))
                 return 0 if not problems else 2
             changed = not same_measurement(artifact, before)
@@ -2816,7 +2877,8 @@ def main(argv=None):
                 artifact["gate"] = gate_of(floor, artifact["totals"], artifact["cases"], args.floor,
                                            tight=args.write and args.as_writer)
             if args.write:
-                problems = host_failures(artifact) or persist(artifact, args.page, args.artifact, args.corpus, floor)
+                problems = (binary_problems(artifact) + host_failures(artifact)
+                            or persist(artifact, args.page, args.artifact, args.corpus, floor))
                 if problems:
                     return report(False, problems, artifact, text=args.text)
                 # The artifact records reality whether or not the floor is met; the
@@ -2840,8 +2902,9 @@ def main(argv=None):
                     except OSError as e:
                         problems = ["%s: %s" % (_label(args.page, "README.md"), e)]
                         return report(False, problems, artifact, text=args.text)
-                problems = gate(artifact, committed, floor, args.floor, fresh=args.as_writer,
-                                tight=args.as_writer, page_text=page_text)
+                problems = binary_problems(artifact)
+                problems += gate(artifact, committed, floor, args.floor, fresh=args.as_writer,
+                                 tight=args.as_writer, page_text=page_text)
                 if not args.as_writer:
                     # A branch is judged on master's guarantees rather than on its
                     # own copies of the artifacts: the record in its tree is its
@@ -2858,7 +2921,7 @@ def main(argv=None):
                 if args.text:
                     return report(not problems, problems, artifact, text=True,
                                   extra={"reference": artifact["reference"],
-                                         "binary": binary_identity(subject_path(args.bustc))})
+                                         "binary": artifact.get("binary")})
                 print(json.dumps(artifact, indent=2))
                 return 0 if not problems else 2
             if args.text:
