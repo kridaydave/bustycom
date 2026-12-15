@@ -201,3 +201,5 @@ p_bytes_double_ended	`str::Bytes` is a `DoubleEndedIterator`: `next_back` shares
 p_chars_consumer_methods	`count`, `last`, `nth` and `size_hint` on the text iterators, the consumers rustc provides on `Iterator`
 p_char_indices_backward_walk	`str::CharIndices` from the back: the index `next_back` reports is the byte offset a front walk gives
 p_text_iterator_chain	`bytes()`/`chars()`/`char_indices()` as iterator chain heads — `count`, `collect`, `map`, and the byte offset in the pair
+labelled_loop_outer_exit	`break 'a` / `continue 'a` leave the loop the label names, from a `while` inside a `for` and a `for` inside a `while`, with the unlabelled jumps still innermost
+p_compound_assign_call_index	`a[f()] op= b` reads the place once, `+=` and `|=` through a call index

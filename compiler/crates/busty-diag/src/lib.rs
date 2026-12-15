@@ -209,6 +209,9 @@ impl Code {
     pub const CANNOT_DEREF: Code = Code("E0614");
     /// A name that resolves to nothing.
     pub const NAME_NOT_FOUND: Code = Code("E0425");
+    /// A `break 'a` / `continue 'a` whose label no enclosing loop carries:
+    /// rustc's own code, and its own words.
+    pub const UNDECLARED_LABEL: Code = Code("E0426");
     /// A constant the compiler had to evaluate and could not: rustc's `E0080`,
     /// which is what an immediate outside its range is.
     pub const CONST_EVAL_FAILED: Code = Code("E0080");
