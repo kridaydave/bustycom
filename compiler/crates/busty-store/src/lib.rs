@@ -1511,11 +1511,18 @@ impl ElemTy {
             // binds [`Ty::GenVar`], and finalisation replaces it with the argument
             // it settled on.
             Ty::GenVar(index) => Some(ElemTy::GenVar(index)),
-            // An object is not an element: a `Vec`'s or an array's element is a
-            // slot a container walks by `elem_size`, and a `Vec<Box<T>>` is already
-            // refused for the same reason. `ElemTy::Dyn` exists for the one shape
-            // that needs it — an `Option`'s payload — and `option_payload` builds
-            // it from the type it holds.
+            // A *borrowed* object is an element: `Vec<&dyn Trait>`,
+            // `[&dyn Trait; 2]`, `vec::IntoIter<&dyn Trait>`. The slot holds the
+            // two words `Ty::Dyn` already is — the value's address beside its
+            // table's — so the element row is the same row an `Option`'s payload
+            // uses, and `elem_size` reads 16 through it. A sequence of them
+            // releases nothing per element: the object it points at is the
+            // borrower's.
+            Ty::Dyn { def, mutable, owned: false, markers } => Some(ElemTy::Dyn { def, mutable, owned: false, markers }),
+            // An *owning* object (`Box<dyn Trait>`) is still not an element: giving
+            // one up releases the allocation behind it through the vtable, and a
+            // container's element walk has no release to run. `Vec<Box<dyn E>>`
+            // is refused by name rather than copied into two owners.
             _ => None,
         }
     }

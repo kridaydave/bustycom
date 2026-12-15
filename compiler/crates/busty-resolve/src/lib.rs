@@ -16361,6 +16361,40 @@ fn zero_sized_uses_are_plain(store: &Store, res: &Resolution, diags: &mut Diags)
     plain
 }
 
+/// [`ty_of`] for a signature position: a type that fails to form with no
+/// sentence of its own is a construct this build does not have, not an invariant
+/// of the compiler. Without this, a parameter or return type whose *instantiation*
+/// failed silently (`vec::IntoIter<Box<dyn E>>`: a container element this build
+/// has no row for) left the item with no registered signature, and the body's
+/// check answered `BUSTY001 registration and lowering disagree` — an internal code
+/// on a program a user can write. The sentence is under the code for a surface
+/// this build does not have.
+fn ty_of_in_signature(
+    store: &mut Store,
+    res: &mut Resolution,
+    module: ModuleId,
+    src: &TySrc,
+    scope: &Scope<'_>,
+    what: &str,
+    span: Span,
+    diags: &mut Diags,
+) -> Option<Ty> {
+    let mut scratch = Diags::new();
+    let built = ty_of(store, res, module, src, scope, what, span, &mut scratch);
+    let reported = scratch.has_errors();
+    for diagnostic in scratch.items() {
+        diags.push(diagnostic.clone());
+    }
+    if built.is_none() && !reported {
+        diags.error(
+            Code::UNSUPPORTED,
+            span,
+            format!("{what} cannot be built in this build: a type it names was refused where it was declared"),
+        );
+    }
+    built
+}
+
 fn signature_of(
     store: &mut Store,
     res: &mut Resolution,
@@ -16377,16 +16411,8 @@ fn signature_of(
         params.push(receiver);
     }
     for param in &f.params {
-        let ty = ty_of(
-            store,
-            res,
-            module,
-            &param.ty,
-            scope,
-            &format!("the type of parameter `{}` of `{}`", param.name, f.name),
-            param.span,
-            diags,
-        )?;
+        let what = format!("the type of parameter `{}` of `{}`", param.name, f.name);
+        let ty = ty_of_in_signature(store, res, module, &param.ty, scope, &what, param.span, diags)?;
         params.push(ty);
         if !matches!(param.ty, TySrc::Named(_) | TySrc::Path(_)) {
             if let Some(name) = written_type_holds_unsized(store, res, module, &param.ty, param.span) {
@@ -16458,7 +16484,10 @@ fn signature_of(
             res.opaques.push(OpaqueInfo { owner, bounds: resolved, span: f.name_span, settled: None });
             Ty::Opaque(id)
         }
-        _ => ty_of(store, res, module, &f.ret, scope, &format!("the return type of `{}`", f.name), f.name_span, diags)?,
+        _ => {
+            let what = format!("the return type of `{}`", f.name);
+            ty_of_in_signature(store, res, module, &f.ret, scope, &what, f.name_span, diags)?
+        }
     };
     // A function returning a reference is a lifetime-annotated program, and this
     // build checks no lifetimes: a `&local` returned from a body would dangle, and
