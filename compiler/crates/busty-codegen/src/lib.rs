@@ -1269,13 +1269,21 @@ fn const_data_ir(
             let chosen_variant = tag.unwrap_or(0);
             for (index, variant) in layout.variants.iter().enumerate() {
                 let chosen = index as u32 == chosen_variant;
-                for (field, field_ty) in variant.fields.iter().enumerate() {
+                // The members are written in the order the type declares them, which
+                // for a `repr(Rust)` struct is rustc's alignment order and not the
+                // order the fields were written in. A constant laid out in
+                // declaration order against a type declared in member order is a
+                // static whose bytes are read as different fields: `struct Table {
+                // data: [u16; 4], count: u32 }` put `count` where `data[0]` is read.
+                for field in layout.member_order(index as u32, item.layouts, item.tuples, item.pointees) {
+                    let field = field as usize;
+                    let field_ty = variant.fields[field];
                     match (chosen, payload.get(field)) {
                         (true, Some(value)) => {
-                            let (member_ty, member) = const_data_ir(item, *field_ty, value, arrays, written)?;
+                            let (member_ty, member) = const_data_ir(item, field_ty, value, arrays, written)?;
                             members.push(format!("{member_ty} {member}"));
                         }
-                        _ => members.push(zero_member(item, *field_ty)),
+                        _ => members.push(zero_member(item, field_ty)),
                     }
                 }
             }

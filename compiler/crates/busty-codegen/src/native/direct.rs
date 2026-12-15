@@ -349,10 +349,16 @@ impl Builder<'_, '_> {
                 let chosen_variant = tag.unwrap_or(0);
                 for (index, variant) in layout.variants.iter().enumerate() {
                     let chosen = index as u32 == chosen_variant;
-                    for (field, field_ty) in variant.fields.iter().enumerate() {
+                    // Members in the order the type declares them: a repr(Rust)
+                    // struct's are rustc's alignment order, not the order the fields
+                    // were written in, and a constant laid out in written order
+                    // against that declaration reads as different fields.
+                    for field in layout.member_order(index as u32, self.item.layouts, self.item.tuples, self.item.pointees) {
+                        let field = field as usize;
+                        let field_ty = variant.fields[field];
                         match (chosen, payload.get(field)) {
-                            (true, Some(value)) => members.push(self.const_data(*field_ty, value)?),
-                            _ => members.push((self.ty(*field_ty), Init::Zero)),
+                            (true, Some(value)) => members.push(self.const_data(field_ty, value)?),
+                            _ => members.push((self.ty(field_ty), Init::Zero)),
                         }
                     }
                 }
