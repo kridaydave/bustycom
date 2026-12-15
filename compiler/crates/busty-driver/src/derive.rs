@@ -29,7 +29,7 @@
 //! names the derive and the reason rather than the absence of a proc-macro crate.
 
 use busty_diag::Code;
-use busty_syntax::{ArrayLen, Derive, EnumTree, FieldTree, FieldsStyle, GenericsTree, StructTree, TySrc};
+use busty_syntax::{ArrayLen, Derive, EnumTree, FieldTree, FieldsStyle, GenericsTree, StructTree, TySrc, VariantTree};
 
 /// One derive this compiler generates itself.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1492,19 +1492,57 @@ fn debug_value(
     Ok(())
 }
 
+/// `impl Default for E`: the variant `#[default]` marks, by its own path.
+///
+/// The mark is the whole answer — rustc reads no field of the default variant and
+/// asks for none — so the rules here are the two rustc applies to the mark itself:
+/// exactly one variant carries it, and that variant is a unit one.
+fn enum_default_impl(enumeration: &EnumTree, generics: &str, self_ty: &str) -> Result<String, Refusal> {
+    let mut marked: Option<&VariantTree> = None;
+    for variant in &enumeration.variants {
+        if !variant.default {
+            continue;
+        }
+        if let Some(first) = marked {
+            return Err(Refusal::new(
+                Code::DEFAULT_VARIANT_MISPLACED,
+                format!(
+                    "multiple declared defaults: `{}` and `{}` both carry `#[default]`, and `{}` needs exactly one",
+                    first.name, variant.name, enumeration.name
+                ),
+            ));
+        }
+        marked = Some(variant);
+    }
+    let Some(variant) = marked else {
+        return Err(Refusal::new(
+            Code::NO_DEFAULT_VARIANT,
+            format!(
+                "`#[derive(Default)]` on enum with no `#[default]`: `{}` needs a unit variant marked with `#[default]`",
+                enumeration.name
+            ),
+        ));
+    };
+    if variant.style != FieldsStyle::Unit || !variant.fields.is_empty() {
+        return Err(Refusal::new(
+            Code::DEFAULT_VARIANT_MISPLACED,
+            format!(
+                "the `#[default]` attribute may only be used on unit enum variants, and `{}::{}` has fields",
+                enumeration.name, variant.name
+            ),
+        ));
+    }
+    Ok(format!(
+        "impl{generics} Default for {self_ty} {{\n    fn default() -> {self_ty} {{\n        {self_ty}::{}\n    }}\n}}\n",
+        variant.name
+    ))
+}
+
 /// `impl Default for S`: each field's zero value, in declaration order.
 fn default_impl(shape: &Shape) -> Result<String, Refusal> {
     let (generics, self_ty) = generics_of(shape, "Default")?;
     if let Shape::Enum(enumeration) = shape {
-        // rustc refuses the same program: which variant is the empty one is what
-        // `#[default]` says, and a `#[derive(Default)]` without it is its E0665.
-        return Err(Refusal::new(
-            Code::NO_DEFAULT_VARIANT,
-            format!(
-                "`#[derive(Default)]` on enum `{}` with no `#[default]`: which variant is the empty one is what `#[default]` says, and this build reads no variant attribute",
-                enumeration.name
-            ),
-        ));
+        return enum_default_impl(enumeration, &generics, &self_ty);
     }
     let exprs = map_fields(shape, |field| default_of(shape, field))?;
     let body = struct_literal(shape, &exprs)?;

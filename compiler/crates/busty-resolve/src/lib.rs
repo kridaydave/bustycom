@@ -9286,6 +9286,14 @@ fn classify(attr: &busty_syntax::Attr, shape: Shape<'_>) -> Verdict {
         "cfg" | "cfg_attr" => Verdict::Refused(
             "a `#[cfg]`/`#[cfg_attr]` this build could not read, so it cannot decide whether the item exists",
         ),
+        // `#[default]` is the `#[derive(Default)]` helper, and only a derive on
+        // the enum reads it — the one on a variant of an enum that derives
+        // `Default` is carried as that variant's flag and never reaches here. What
+        // arrives is the mark beside no such derive, which rustc calls an
+        // attribute it cannot find.
+        "default" => Verdict::Refused(
+            "a `#[default]` with no `#[derive(Default)]` on the enum it marks: `default` is that derive's own attribute",
+        ),
         _ => Verdict::Refused("an attribute this build has not classified"),
     }
 }

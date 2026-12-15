@@ -883,6 +883,12 @@ pub struct VariantTree {
     /// An explicit discriminant (`Red = 3`) changes the tag's value and the
     /// ordering; a `match` over it would be wrong if it were dropped.
     pub discriminant: bool,
+    /// `#[default]` was written on this variant. It is a `#[derive(Default)]`
+    /// helper attribute, so it decides nothing about the variant itself and is
+    /// read only by the derive that answers with it — which is why it is carried
+    /// here as a flag rather than in the item's attribute list, where the
+    /// resolver would judge it as an attribute nobody classified.
+    pub default: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -6375,11 +6381,22 @@ fn enum_tree<S: SpanSource>(
     file: FileId,
     cfg: &CfgSet,
 ) -> EnumTree {
+    let derives = derives_of(&e.attrs, lines, file, cfg);
+    let derives_default = derives.iter().any(|derive| derive.name == "Default");
     let mut variants = Vec::new();
     for variant in &e.variants {
         // A `#[cfg]` on a variant decides whether the variant exists, the same
         // decision an item's own predicate makes.
-        let Some(variant_attrs) = attrs_of(&variant.attrs, cfg) else { continue };
+        let Some(mut variant_attrs) = attrs_of(&variant.attrs, cfg) else { continue };
+        // `#[default]` belongs to the variant, not to the item, so it is carried
+        // as the flag a `#[derive(Default)]` on this enum reads rather than
+        // judged as an item attribute. Beside no such derive nothing reads it,
+        // and rustc calls it an attribute it cannot find; the resolver says that
+        // with a sentence about this spelling instead of "not classified".
+        let default = variant_attrs.list.iter().any(|attr| attr.path == "default");
+        if default && derives_default {
+            variant_attrs.list.retain(|attr| attr.path != "default");
+        }
         attrs.list.extend(variant_attrs.list);
         let (style, fields) = fields_tree(&variant.fields, lines, file, cfg, &mut attrs);
         variants.push(VariantTree {
@@ -6388,9 +6405,9 @@ fn enum_tree<S: SpanSource>(
             style,
             fields,
             discriminant: variant.discriminant.is_some(),
+            default,
         });
     }
-    let derives = derives_of(&e.attrs, lines, file, cfg);
     EnumTree {
         name: e.ident.to_string(),
         name_span: lines.span_of(e.ident.span(), file),
