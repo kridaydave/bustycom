@@ -2623,7 +2623,233 @@ const CORE_PRELUDE_AFTER_MARKER: &str = r#"    // `core::iter`: the trait a `for
         /// before writing the trait).
         pub trait Iterator {
             type Item;
+
             fn next(&mut self) -> Option<Self::Item>;
+
+            /// rustc's provided default: a walk that does not override it estimates
+            /// nothing.
+            fn size_hint(&self) -> (usize, Option<usize>) {
+                (0, None)
+            }
+
+            /// rustc's provided `count`: the walk, counted. rustc writes it as
+            /// `self.fold(0, |count, _| count + 1)`, and this body is that loop with
+            /// `fold` written out — a `fold` here would be the same walk through a
+            /// closure bound, and the loop is the whole of both.
+            fn count(mut self) -> usize
+            where
+                Self: Sized,
+            {
+                let mut n: usize = 0;
+                loop {
+                    match self.next() {
+                        Some(_) => n = n + 1,
+                        None => return n,
+                    }
+                }
+            }
+
+            /// rustc's provided `last`: every item, keeping the final one.
+            fn last(mut self) -> Option<Self::Item>
+            where
+                Self: Sized,
+            {
+                let mut last = None;
+                loop {
+                    match self.next() {
+                        Some(x) => last = Some(x),
+                        None => return last,
+                    }
+                }
+            }
+
+            /// rustc's provided `nth`: skip `n` items and answer the one after
+            /// them. `nth(0)` is `next()`.
+            fn nth(&mut self, n: usize) -> Option<Self::Item> {
+                let mut left = n;
+                loop {
+                    if left == 0 {
+                        return self.next();
+                    }
+                    match self.next() {
+                        Some(_) => left = left - 1,
+                        None => return None,
+                    }
+                }
+            }
+
+            /// rustc's provided `fold`: every item, into an accumulator. rustc
+            /// writes it as a `try_fold`, and the loop is what `try_fold` reduces
+            /// to for an iterator whose `next` cannot fail.
+            fn fold<B, F>(mut self, init: B, mut f: F) -> B
+            where
+                Self: Sized,
+                F: FnMut(B, Self::Item) -> B,
+            {
+                let mut acc = init;
+                loop {
+                    match self.next() {
+                        Some(x) => acc = f(acc, x),
+                        None => return acc,
+                    }
+                }
+            }
+
+            /// rustc's provided `reduce`: `fold` over the first item, answering
+            /// `None` for an empty walk.
+            fn reduce<F>(mut self, mut f: F) -> Option<Self::Item>
+            where
+                Self: Sized,
+                F: FnMut(Self::Item, Self::Item) -> Self::Item,
+            {
+                let first = match self.next() {
+                    Some(x) => x,
+                    None => return None,
+                };
+                let mut acc = first;
+                loop {
+                    match self.next() {
+                        Some(x) => acc = f(acc, x),
+                        None => return Some(acc),
+                    }
+                }
+            }
+
+            fn for_each<F>(mut self, mut f: F)
+            where
+                Self: Sized,
+                F: FnMut(Self::Item),
+            {
+                loop {
+                    match self.next() {
+                        Some(x) => f(x),
+                        None => return,
+                    }
+                }
+            }
+
+            fn any<F>(&mut self, mut f: F) -> bool
+            where
+                Self: Sized,
+                F: FnMut(Self::Item) -> bool,
+            {
+                loop {
+                    match self.next() {
+                        Some(x) => {
+                            if f(x) {
+                                return true;
+                            }
+                        }
+                        None => return false,
+                    }
+                }
+            }
+
+            fn all<F>(&mut self, mut f: F) -> bool
+            where
+                Self: Sized,
+                F: FnMut(Self::Item) -> bool,
+            {
+                loop {
+                    match self.next() {
+                        Some(x) => {
+                            if !f(x) {
+                                return false;
+                            }
+                        }
+                        None => return true,
+                    }
+                }
+            }
+
+            fn find<P>(&mut self, mut predicate: P) -> Option<Self::Item>
+            where
+                Self: Sized,
+                P: FnMut(&Self::Item) -> bool,
+            {
+                loop {
+                    match self.next() {
+                        Some(x) => {
+                            if predicate(&x) {
+                                return Some(x);
+                            }
+                        }
+                        None => return None,
+                    }
+                }
+            }
+
+            fn position<P>(&mut self, mut predicate: P) -> Option<usize>
+            where
+                Self: Sized,
+                P: FnMut(Self::Item) -> bool,
+            {
+                let mut n: usize = 0;
+                loop {
+                    match self.next() {
+                        Some(x) => {
+                            if predicate(x) {
+                                return Some(n);
+                            }
+                            n = n + 1;
+                        }
+                        None => return None,
+                    }
+                }
+            }
+
+            /// rustc's provided `max`: the last of the equally greatest items.
+            fn max(mut self) -> Option<Self::Item>
+            where
+                Self: Sized,
+                Self::Item: PartialOrd,
+            {
+                let mut best = None;
+                loop {
+                    match self.next() {
+                        Some(x) => {
+                            best = match best {
+                                Some(b) => {
+                                    if b > x {
+                                        Some(b)
+                                    } else {
+                                        Some(x)
+                                    }
+                                }
+                                None => Some(x),
+                            }
+                        }
+                        None => return best,
+                    }
+                }
+            }
+
+            /// rustc's provided `min`: the first of the equally least items, which
+            /// is why it keeps the earlier one where `max` keeps the later.
+            fn min(mut self) -> Option<Self::Item>
+            where
+                Self: Sized,
+                Self::Item: PartialOrd,
+            {
+                let mut best = None;
+                loop {
+                    match self.next() {
+                        Some(x) => {
+                            best = match best {
+                                Some(b) => {
+                                    if x < b {
+                                        Some(x)
+                                    } else {
+                                        Some(b)
+                                    }
+                                }
+                                None => Some(x),
+                            }
+                        }
+                        None => return best,
+                    }
+                }
+            }
         }
 
         /// rustc's declaration carries a bound on `IntoIter`, and the bound is
