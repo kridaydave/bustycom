@@ -4,9 +4,8 @@
 //
 // `for (i, b) in s.as_bytes().iter().enumerate()`: the chain's item is the pair
 // `(usize, &u8)`, and the loop binds both names from one walk of the sequence —
-// `i` by value, and `b` as the element `iter()` hands it, so `*b` reads the byte.
-// This build carries the element by value, which is the same byte, and `*b` reads
-// the value the binding holds.
+// `i` by value, and `b` as the element `iter()` hands it — a `&u8`, which is what
+// this build's chain carries too, so `*b` is the byte in both.
 //
 // anstyle's `DisplayBuffer::write_str` writes exactly this loop, and it was the wall
 // behind its coherence wall: `src/color.rs:580`, `BUSTY002`.

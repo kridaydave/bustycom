@@ -2761,6 +2761,36 @@ impl Resolution {
         self.traits.iter().find(|decl| decl.builtin && decl.name == name).map(|decl| decl.def)
     }
 
+    /// The def of a trait rustc's prelude carries, by its bare name, made on
+    /// demand. `None` for a name the prelude does not name.
+    ///
+    /// A prelude trait reaches a `Trait::method(…)` path with no `use` to bind it
+    /// and no `impl` to materialise its row first — `Default::default()`,
+    /// `ToString::to_string(&v)`. The prelude flag is the whole gate: `Borrow` is
+    /// not in it, so a bare `Borrow::borrow` stays the `E0433` rustc reports.
+    pub fn prelude_trait_def(&mut self, store: &mut Store, name: &str) -> Option<DefId> {
+        if !prelude_trait_name(name) {
+            return None;
+        }
+        Some(ensure_builtin_trait(store, self, name))
+    }
+
+    /// The receiver shape of one member of a trait, when the trait names that
+    /// member: `Some(None)` for an associated function that takes no receiver.
+    ///
+    /// A provided member the row does not declare still belongs to the trait, and
+    /// the area carrying the trait writes rustc's own signature for it — the same
+    /// table an `impl` override is judged against. `ToString::to_string` is one.
+    pub fn trait_member_receiver(
+        &mut self,
+        store: &mut Store,
+        trait_def: DefId,
+        item: &str,
+    ) -> Option<Option<ReceiverKind>> {
+        let decl = self.trait_of(trait_def)?.clone();
+        trait_member_signature(store, self, &decl, item).map(|(receiver, _, _)| receiver)
+    }
+
     /// What a subject yields under `IntoIterator`, for the shapes this build's `for`
     /// lowering walks directly: a `Vec<T>` and a `[T; N]` yield their element. Those
     /// shapes are the trait's impls here — there is no `impl` block to write them in,
@@ -2778,6 +2808,16 @@ impl Resolution {
             _ => None,
         }
     }
+
+/// The element a sequence carries, read out of the store's pointee table: the
+/// shapes [`Resolution::builtin_iter_item`] cannot answer without a `Store` —
+/// a reference an element row names (`Vec<&i64>`), a container of containers.
+fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
+    match ty {
+        Ty::Vec { elem } | Ty::Array { elem, .. } => Some(elem.ty(store)),
+        _ => None,
+    }
+}
 
     /// The element a range *value* iterates, when `ty` is one of the floor's range
     /// types rustc walks: `Range<T>`, `RangeFrom<T>` and `RangeInclusive<T>`. The
@@ -4268,6 +4308,13 @@ impl Resolution {
             let is_iter = self.traits.iter().any(|decl| decl.def == trait_def && decl.name == "Iterator");
             if (is_into_iter || is_iter) && name == "Item" {
                 if let Some(item) = self.builtin_iter_item(self_ty) {
+                    return vec![item];
+                }
+                // An element row carried out of line — a reference landed by a
+                // chain (`Vec<&i64>`), a container of containers — is named by the
+                // store's pointee table, which `builtin_iter_item` has no `Store`
+                // to read and this question does.
+                if let Some(item) = Self::elem_item(store, self_ty) {
                     return vec![item];
                 }
                 // A range's item is its bound: rustc's `Range<i64>` walks `i64`,
@@ -6701,6 +6748,13 @@ fn comparable_shape(store: &Store, res: &Resolution, ty: Ty) -> bool {
         // A container as an element: its row holds the inner element, which this
         // comparison does not read — the same rule the projection arm takes.
         ElemTy::Vec(_) => false,
+        // A reference names its pointee in the row, and is comparable exactly when
+        // that is — `&Self::Item` against `&u8` is the same question as
+        // `Self::Item` against `u8`.
+        ElemTy::RefTo(id) => store
+            .pointees
+            .get(id as usize)
+            .is_some_and(|inner| comparable_shape(store, res, *inner)),
         // A nested option is comparable exactly when what it holds is: the row
         // names the inner option, whose payload is compared by the same walk.
         ElemTy::Option(id) => store
@@ -15181,7 +15235,10 @@ fn ty_of(
                 }
             }
         }
-        TySrc::Slice { mutable, of } => {
+        // A bare `[T]` is read as the slice's pair here because the two are one
+        // shape; the positions that need a size refuse it from the written type,
+        // which is the only place that knows the `&` was left off.
+        TySrc::Slice { mutable, of, .. } => {
             let inner = ty_of(store, res, module, of, scope, what, span, diags)?;
             match ElemTy::of(store, inner) {
                 Some(ElemTy::Adt(def)) if res.layout(def).is_some_and(|layout| layout.is_zst()) => {
