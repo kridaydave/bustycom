@@ -20,8 +20,10 @@
 //! the rest of rustc's versions of them is absent. What else is absent is named in
 //! `compiler/corpus/README.md` beside the surface that is present, with the
 //! reason: `Vec` and `String` (so `fs::read` and `read_to_string` have no return
-//! type here), `Path`/`PathBuf` (so a directory entry's name is a `&str`),
-//! `Iterator` (`for` walks a `ReadDir` directly), and `Drop for File`.
+//! type here), `Path`/`PathBuf` (so a directory entry's name is a `&str`), and
+//! `Iterator` (`for` walks a `ReadDir` directly). `Drop for File` is not on that
+//! list any more: the type releases its descriptor through a destructor of its
+//! own, and a program that opens files in a loop keeps its descriptors.
 
 use busty_diag::Diags;
 use busty_syntax::{Frontend, ItemTree, ParsedFile};
@@ -2262,6 +2264,25 @@ pub(crate) const FRAGMENTS: &[(&str, &str)] = &[
             fd: i64,
         }
 
+        /// One `close`, on the descriptor a `File` owns. Declared and never
+        /// compiled: a call to it is the backend's `close(2)`, and the value's
+        /// destructor below is its only caller.
+        fn __busty_close(fd: i64) {
+            loop {}
+        }
+
+        /// A `File` gives its descriptor back when the value is dropped — at the
+        /// end of the binding's scope, or at an explicit `drop`, never before the
+        /// last `read`, `write` or `seek` that borrowed it. The one thing the type
+        /// owns is that number, so the destructor is the whole of its release:
+        /// nothing is buffered here (`write` is one `write(2)`) and there is no
+        /// other resource to hand back.
+        impl Drop for File {
+            fn drop(&mut self) {
+                __busty_close(self.fd)
+            }
+        }
+
         impl File {
             pub fn open(path: &str) -> Result<File, Error> {
                 loop {}
@@ -2285,8 +2306,11 @@ pub(crate) const FRAGMENTS: &[(&str, &str)] = &[
                 loop {}
             }
 
+            /// One `write(2)` per call and no buffer between them, so there is
+            /// nothing left to push out: the bytes are the kernel's when `write`
+            /// returns, which is why this answers `Ok(())` instead of a call.
             pub fn flush(&mut self) -> Result<(), Error> {
-                loop {}
+                Result::Ok(())
             }
         }
 
@@ -7354,6 +7378,11 @@ pub fn classify(
     // reach it without widening every other `&[u8]` parameter (TBE-380).
     let fs_write = item(fs, "write", false);
     let fs_read_dir = item(fs, "read_dir", false);
+    // `File`'s destructor hands its descriptor back through this one call. It is a
+    // declared item rather than a method of the type because the destructor takes
+    // the descriptor by value, and an item named `__busty_` is how the prelude says
+    // "this surface is the backend's".
+    let fs_close = item(fs, "__busty_close", false);
     let str_from_utf8 = item(str_mod, "from_utf8", false);
     let str_from_utf8_unchecked = item(str_mod, "from_utf8_unchecked", false);
     let env_var_os = item(env_mod, "var_os", false);
@@ -7624,6 +7653,7 @@ pub fn classify(
         (fs_remove_file, Intrinsic::FsRemoveFile.code()),
         (fs_write, Intrinsic::FsWrite.code()),
         (fs_read_dir, Intrinsic::FsReadDir.code()),
+        (fs_close, Intrinsic::FileClose.code()),
         (str_from_utf8, Intrinsic::StrFromUtf8.code()),
         (str_from_utf8_unchecked, Intrinsic::StrFromUtf8Unchecked.code()),
         (core_from_utf8_unchecked.unwrap_or(0), Intrinsic::StrFromUtf8Unchecked.code()),

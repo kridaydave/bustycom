@@ -96,6 +96,8 @@ pub fn declarations(intrinsic: Intrinsic) -> &'static [&'static str] {
         Intrinsic::FileRead => &["read"],
         Intrinsic::FileWrite => &["write"],
         Intrinsic::FileSeek => &["lseek"],
+        // The one call a `File`'s destructor makes.
+        Intrinsic::FileClose => &["close"],
         Intrinsic::MetadataLen | Intrinsic::MetadataIsFile | Intrinsic::MetadataIsDir => &[],
         Intrinsic::DirEntryFileName => &["strlen"],
         Intrinsic::ReadDirNext => &["readdir", "llvm.memcpy", "strlen", "__errno_location"],
@@ -544,6 +546,17 @@ pub fn emit(
             let count = temps.next();
             ir.push_str(&format!("  %{count} = call i64 @{call}(i32 {fd}, ptr {data}, i64 {len})\n"));
             store_raw(item, dest, dest_ty, &count, ir);
+            Ok(())
+        }
+        // `close(fd)`: the descriptor a `File` owns, given back. The argument is
+        // the field itself and not a receiver — the value's glue is the only
+        // caller, and it sits outside the borrow the last `read` or `write` held —
+        // so the number is narrowed here rather than loaded off a `&mut self`.
+        Intrinsic::FileClose => {
+            let (fd, _) = value_of(item, &args.first().cloned().unwrap_or(Operand::Unit), temps, ir)?;
+            let narrow = temps.next();
+            ir.push_str(&format!("  %{narrow} = trunc i64 {fd} to i32\n"));
+            ir.push_str(&format!("  call i32 @close(i32 %{narrow})\n"));
             Ok(())
         }
         Intrinsic::FileSeek => {

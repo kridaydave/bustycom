@@ -3770,6 +3770,7 @@ impl LlvmBackend {
                                 | Intrinsic::FileRead
                                 | Intrinsic::FileWrite
                                 | Intrinsic::FileSeek
+                                | Intrinsic::FileClose
                                 | Intrinsic::MetadataLen
                                 | Intrinsic::MetadataIsFile
                                 | Intrinsic::MetadataIsDir
