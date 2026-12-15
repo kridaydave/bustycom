@@ -639,6 +639,31 @@ def case_files(directory):
             [(name, blobs[name]) for name in sorted(blobs)])
 
 
+def header_prose(content):
+    """Whether a header comment line is prose rather than a `key = value` declaration.
+
+    A header comment may quote the shape a case is about — `// let mut v = Vec::new();`,
+    `// type A2 = Foo<u8>` — and the reader used to take the text before any `=` for a
+    key, so a quoted assignment refused the whole run with `` `let mut v` is not a case
+    key``. Three cases in one evening died on that.
+
+    The predicate is the key table's own shape, and it fails closed in the direction that
+    matters:
+
+    - **a candidate with whitespace inside it is prose.** Every key in `CASE_KEYS` is an
+      identifier-shaped token, so a key with a space in it is a sentence. The tests hold
+      that premise instead of assuming it: a key added to `CASE_KEYS` with whitespace in
+      it fails them, because a header could then never declare it.
+    - **everything else is a declaration**, and goes to the `CASE_KEYS` allow-list, which
+      still refuses `stdot` and `exits` as unknown keys rather than reading them as
+      comments. Ignoring prose loses no typo to silence.
+    """
+    key, separator, _ = content.partition("=")
+    if not separator:
+        return True
+    return any(character.isspace() for character in key.strip())
+
+
 def parse_case(path):
     """One case: its header, the source below the `// ---` line, and for a case
     directory the files the root's `mod` declarations and `include!`s reach.
@@ -692,7 +717,7 @@ def parse_case(path):
                 blank_ended_header = i + 1
             break
         content = stripped[2:].strip()
-        if "=" not in content:
+        if header_prose(content):
             continue
         key, _, value = content.partition("=")
         key = key.strip()

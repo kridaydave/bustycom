@@ -879,15 +879,42 @@ class WriterWorkflowTest(unittest.TestCase):
         self.assertIn("github.event_name == 'workflow_dispatch'", guard,
                       "the rehearsal door is not the one other way in")
 
-    def test_a_tree_whose_selftest_ran_and_failed_is_never_measured(self):
+    def test_a_red_selftest_is_admitted_only_on_the_record_this_writer_rewrites(self):
         # `needs: [build, selftest]` was the old coupling, and `memory` was never in it.
-        # Asked of the triggering run by name, a red `selftest` is the one conclusion that
-        # refuses: nothing this writer publishes may describe a tree known to be broken.
+        # Asked of the triggering run by name, a red `selftest` used to be an outright
+        # refusal — and with `--gate` refusing a record that is not the corpus, that
+        # refused every tree there is: the record drifts, `selftest` goes red on the
+        # drift, and the one job that can re-record sits behind it. The refusal moved to
+        # a question about the run's own conformance record, and every red that is not
+        # the record is still refused.
         text = self.read("derive.yml")
-        self.assertIn('gate="$(asked selftest)"', text,
-                      "the writer does not ask the triggering run for its `selftest`")
-        self.assertIn('if [ "$gate" = "failure" ]; then', text,
-                      "the writer does not refuse a tree whose `selftest` failed")
+        self.assertNotIn('gate="$(asked selftest)"', text,
+                         "the writer is back to one verdict for every reason a lane can fail")
+        self.assertNotIn('if [ "$gate" = "failure" ]; then', text,
+                         "the writer refuses every red `selftest` again, which is the loop")
+        self.assertIn("if: steps.source.outputs.verdict == 'failure'", text,
+                      "nothing asks a red `selftest` what it failed on")
+        self.assertIn("name: conformance-run-${{ steps.source.outputs.sha }}", text,
+                      "the run's own conformance record is not the evidence")
+        self.assertIn("scripts/derive_admit.py --record", text,
+                      "the admission question is not asked")
+        self.assertLess(text.index("scripts/derive_admit.py --record"),
+                        text.index("name: Measure master, write the scoreboard"),
+                        "a tree is measured before the admission question is asked")
+
+    def test_a_rehearsal_measures_the_tree_it_names_with_even_no_run(self):
+        # A dispatch names a tree and not a run. `--status success` here refused the tree
+        # the operator named whenever master's push run had been cancelled — which on a
+        # landing night is almost every master run, since `settle` stands down and the
+        # next landing supersedes it. An absent run is the build-it-here path the
+        # cancelled door already has, and the landing step says no verdict came with it.
+        text = self.read("derive.yml")
+        self.assertNotIn("no successful busty run built $sha", text,
+                         "a rehearsal still needs a successful run for the tree it names")
+        self.assertIn("--json databaseId,conclusion", text,
+                      "the rehearsal lookup does not fall back past a run that did not succeed")
+        self.assertIn("measuring it here, with a build made here and no verdict", text,
+                      "an absent run is not named as the build-it-here path")
 
     def test_the_build_is_optional_and_the_tree_is_built_when_it_is_absent(self):
         # A landing cancels the push run before it, and on a night of twenty-six landings
@@ -919,7 +946,7 @@ class WriterWorkflowTest(unittest.TestCase):
         # already running is never touched.
         text = self.read("derive.yml")
         group = self.section(text, "concurrency:", "\npermissions:")
-        self.assertIn("group: derive-master", group,
+        self.assertIn("derive-master", group,
                       "the writer is no longer one serialised lane")
         self.assertIn("cancel-in-progress: false", group,
                       "a later landing can cancel a measurement again")
@@ -927,6 +954,19 @@ class WriterWorkflowTest(unittest.TestCase):
                 if line.strip().startswith("cancel-in-progress:")]
         self.assertEqual(keys, ["cancel-in-progress: false"],
                          "the file states a second concurrency key: %s" % keys)
+
+    def test_a_rehearsal_is_not_cancelled_by_the_next_landing(self):
+        # A dispatch names the tree it measures and is run when the automatic lane is
+        # jammed. In one group it never started: run 49557788970, dispatched on master's
+        # tip at 14:02Z, was cancelled two minutes later by a landing's trigger, because
+        # GitHub keeps one pending run per group and a newer run takes it. The rehearsal
+        # is the one trigger whose tree is a person's decision rather than the newest
+        # landing's, so it gets a group of its own.
+        group = self.section(self.read("derive.yml"), "concurrency:", "\npermissions:")
+        self.assertIn("github.event_name == 'workflow_dispatch'", group,
+                      "a rehearsal shares the landing group and is superseded by the next one")
+        self.assertIn("format('derive-rehearsal-{0}', github.run_id)", group,
+                      "a rehearsal is not keyed to its own run")
 
     def test_it_measures_with_the_build_that_run_made(self):
         text = self.read("derive.yml")

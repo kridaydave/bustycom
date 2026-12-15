@@ -1428,10 +1428,27 @@ jobs:
     #
     # `needs.build.result == 'success'` is what the condition was always meant to say: run
     # when the build built, never on a red or skipped one.
+    #
+    # The cap is 60 and not 30, and the sentence this proves is the point: **a threshold
+    # tuned for an idle box kills a lane that is working on a saturated one.** This is a
+    # 20-minute instrument (the corpus alone is 1,809 cases) whose three lanes share the box
+    # with two other jobs, so the wall it pays is not the wall an idle laptop pays. Measured
+    # step by step on 15 Dec: with the box to itself the gate's three lanes take 6.5-8.7 min,
+    # and under three-way contention the same step took **26.2 min** — past 30 minus the ~4
+    # min of checkout, `rust-env` and the build handoff that the cap also covers, so that run
+    # was killed by its own timeout with no lane failing and nothing named (run 49527716689,
+    # step `The gate, three lanes at once`, 12:44:57Z to 13:11:07Z). The next one finished in
+    # 24.8 min, 13 s inside the deadline, so this wall was landing on working lanes twice in
+    # one hour. 60 leaves 2.3x the worst observed gate.
+    #
+    # `build` stays at 20 and `refuse-freshness` at 40 because neither is anywhere near its
+    # cap: measured over the same window on the same box, `build` is 0.7 min (worst of five,
+    # 1.8) and `refuse-freshness` 0.2 min, so a raise there would buy a longer hang on a
+    # wedged lane, not a lane back.
     if: always() && needs.build.result == 'success'
     runs-on: *pr-lane-runner
     needs: build
-    timeout-minutes: 30
+    timeout-minutes: 60
     env:
       # `harness/tests/test_denominator.py` holds two tests that measure a live
       # process tree against absolute thresholds: they allocate 120-200 MiB and
