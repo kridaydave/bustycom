@@ -997,15 +997,10 @@ fn option_payload_place(place: &Place) -> Place {
 /// `&&Option<T>` matches the option itself and a payload borrowed out of it is the
 /// payload's own address rather than the address of a pointer to it.
 fn scrutinee_derefs(store: &Store, ty: Ty) -> Vec<Projection> {
-    let mut projections = Vec::new();
-    let mut ty = ty;
-    // The layer map is the checker's own, so the projection the patterns are
-    // matched in is the type the checker typed them against.
-    while let Some(pointee) = busty_typeck::pattern_pointee_once(store, ty) {
-        projections.push(Projection::Deref);
-        ty = pointee;
-    }
-    projections
+    // The layer map is the checker's own — one walk in `busty-store`, so the
+    // projection the patterns are matched in is the type the checker typed them
+    // against and the backend's reads are at the same depth.
+    store.pattern_layers(ty).iter().map(|_| Projection::Deref).collect()
 }
 
 /// Whether a pattern takes the matched value over: some binding of it by value
@@ -6789,7 +6784,7 @@ impl Builder<'_> {
         }
         for projection in &place.projections {
             match projection {
-                Projection::Deref => ty = busty_typeck::pattern_pointee_once(self.store, ty).unwrap_or(ty),
+                Projection::Deref => ty = busty_store::reference_layer(ty, &self.store.pointees).map_or(ty, |layer| layer.ty),
                 // A scalar test is made against the pattern's own place, whose only
                 // projections are the dereferences above; a field has its own local.
                 _ => {}

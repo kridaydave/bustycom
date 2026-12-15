@@ -1532,28 +1532,6 @@ pub enum SliceTest {
     AtLeast(u64),
 }
 
-/// The type one reference layer names: what a reader that emits exactly one
-/// dereference is looking at. `None` means the type is not a reference.
-///
-/// This is the one answer the checker and MIR share. [`Checker::pattern_pointee`]
-/// asks it once per layer to type a pattern, MIR's `scrutinee_derefs` asks it to
-/// emit that many dereferences, and MIR's `pattern_value` asks it to type the value
-/// a pattern's scalar test compares — so a shape cannot be a reference to one of
-/// them and its pointee to another.
-pub fn pattern_pointee_once(store: &Store, ty: Ty) -> Option<Ty> {
-    match ty {
-        Ty::Ref { def, .. } => Some(Ty::Adt(def)),
-        // `&5`, `&true`, `&'a'`, `&(1, 2)` and `&E`: the value the address names,
-        // laid out where the pointer says. This answers the layer, not whether a
-        // pattern may be matched through it — which shapes a pattern reads through
-        // is [`Checker::pattern_pointee`]'s decision, and keeping that decision in
-        // one place is what stops a scalar's verdict landing on a view's place.
-        Ty::PrimRef { elem, .. } => Some(elem.ty(store)),
-        Ty::AppRef { app, .. } => Some(Ty::App(app)),
-        Ty::RefTo { pointee, .. } => store.pointee_of(pointee),
-        _ => None,
-    }
-}
 
 /// Whether a pattern covers every value of its scrutinee's type, so a `let` may
 /// bind it without an `else` clause. A `match` does not ask this: it asks the
@@ -12270,48 +12248,14 @@ self.is_place(base)
     /// borrow the scrutinee is. `None` means the scrutinee is not a reference and
     /// its patterns match it as it is.
     fn pattern_pointee(&self, ty: Ty) -> Option<(Ty, BindMode)> {
-        let mut ty = self.representative(ty);
-        let mut mode = BindMode::Value;
-        let mut peeled = false;
-        loop {
-            // A value carried inline — a tuple, a scalar — is a `PrimRef`, and the
-            // value behind it is the pointee its element names: `match &(a, b)`
-            // matches the tuple itself, as `match &opt` matches the option.
-            let (pointee, step) = match ty {
-                Ty::Ref { def, mutable } => (Ty::Adt(def), BindMode::of(mutable)),
-                Ty::AppRef { app, mutable } => (Ty::App(app), BindMode::of(mutable)),
-                Ty::RefTo { pointee, mutable } => match self.store.pointee_of(pointee) {
-                    Some(pointee) => (self.representative(pointee), BindMode::of(mutable)),
-                    None => break,
-                },
-                // A value carried inline — a tuple, a struct, an `Option`, a scalar
-                // — is a `PrimRef`, and what is behind it is the pointee its element
-                // names: `match &(a, b)` matches the tuple itself, as `match &opt`
-                // matches the option. A structural shape's tests walk the place the
-                // dereference names (`Discriminant`, `OptionTag`) or need no test at
-                // all; a scalar's verdict is a literal or a range, and MIR's
-                // `pattern_value` reads that test through the same dereference into a
-                // temporary, so a peel leaves the comparison on the value rather than
-                // on the address. A view (`&str`, `&[u8]`) and a header behind a
-                // second pointer (`&String`, `&Vec<T>`) are not peeled: what their
-                // pointer names is a buffer, and reading two or three words out of it
-                // is not the value.
-                Ty::PrimRef { elem, mutable } => match self.representative(elem.ty(self.store)) {
-                    pointee @ (Ty::Adt(_) | Ty::Tuple(_) | Ty::Option { .. } | Ty::Bool | Ty::Char | Ty::Int(_) | Ty::Float(_)) => {
-                        (pointee, BindMode::of(mutable))
-                    }
-                    _ => break,
-                },
-                _ => break,
-            };
-            mode = mode.and(step);
-            ty = pointee;
-            peeled = true;
-        }
-        match peeled {
-            true => Some((ty, mode)),
-            false => None,
-        }
+        let layers = self.store.pattern_layers(self.representative(ty));
+        let last = layers.last()?;
+        // The mode only ever narrows: the outermost reference sets it, a `&mut`
+        // underneath a `&` leaves it shared, and a `&` underneath a `&mut` takes
+        // the mutability away — which is why `&&mut T` and `&T` under a `&mut`
+        // both bind `&T`.
+        let mode = layers.iter().fold(BindMode::Value, |mode, layer| mode.and(BindMode::of(layer.mutable)));
+        Some((self.representative(last.ty), mode))
     }
 
     /// The type one reference layer names, for a reader that emits exactly one
@@ -12322,7 +12266,7 @@ self.is_place(base)
     /// [`pattern_pointee_once`], which MIR shares: one answer to what a reference
     /// names, wherever the question is asked.
     fn pattern_pointee_once(&self, ty: Ty) -> Option<Ty> {
-        pattern_pointee_once(self.store, self.representative(ty)).map(|pointee| self.representative(pointee))
+        self.store.reference_layers(self.representative(ty)).first().map(|layer| self.representative(layer.ty))
     }
 
     /// The expected signature a call's parameters hand a closure written as the
