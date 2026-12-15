@@ -12502,6 +12502,14 @@ self.is_place(base)
             return Ok(None);
         }
         let (receiver, rest) = args.split_first().expect("a call with an argument");
+        // `Vec::push(&mut v, 4)`: the call is the container's method on the place
+        // the written borrow names, and the method's own receiver rebuilds that
+        // borrow. A place read through a written `&` is the same call — `len` on
+        // one reads it through the reference either way.
+        let receiver = match &receiver.kind {
+            ExprKind::Ref { inner, .. } => &**inner,
+            _ => receiver,
+        };
         let receiver_ty = self.probe_rolled_back(|checker| {
             checker.check_expr(receiver, None).ok().map(|found| {
                 let subject = checker.reference_pointee(found.ty).unwrap_or(found.ty);
