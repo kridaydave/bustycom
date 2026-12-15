@@ -1526,6 +1526,51 @@ Result::Ok(())
 const CORE_PRELUDE_AFTER_FMT: &str = r#"}
 "#;
 
+/// `alloc`'s rows for the box: one `PartialEq` and one `Clone` that forward to
+/// the pointee, and the text box's own `Clone`.
+///
+/// These are the three rows rustc writes, and they are *one per trait* rather
+/// than one per trait and pointee shape because a box's self type matches
+/// generically: `impl<T: PartialEq> PartialEq for Box<T>` answers
+/// `Box<str>: PartialEq`, `Box<i32>: PartialEq` and `Box<Box<str>>: PartialEq`
+/// through the pointee the subject carries. What made that impossible until now
+/// was the bound solver — `implementers_of` filed a box impl under the one
+/// pointee it was written with and `match_template_in` had no arm to read a
+/// pointee at all — not a missing row, so spelling `impl PartialEq for
+/// Box<str>` here would have papered over the arm and still refused `Box<i32>`.
+///
+/// `impl Clone for Box<str>` is a row of its own for rustc's own reason: `str`
+/// is not `Clone` (this build answers the same, see `marker_on_text`), so the
+/// generic row cannot reach the text box. Its body takes the `&str` view the box
+/// owns rather than reading the block out of `*self`, which this build refuses as
+/// a value read through a reference.
+///
+/// Spliced only for a crate that names `Box`: a bound on a boxed type is a
+/// question only a crate that writes one can ask, and `hello` names none.
+const CORE_BOX_ROWS: &str = r#"/// `impl PartialEq for Box<T>`: rustc's forwarding comparison, so two boxes are
+/// equal when the values they own are.
+impl<T: PartialEq> PartialEq for Box<T> {
+fn eq(&self, other: &Box<T>) -> bool {
+(**self) == (**other)
+}
+}
+/// `impl Clone for Box<T>`: the pointee is cloned where it lies and the copy is
+/// a block of its own, which is rustc's `Box::new((*self).clone())`.
+impl<T: Clone> Clone for Box<T> {
+fn clone(&self) -> Box<T> {
+Box::new((**self).clone())
+}
+}
+/// `impl Clone for Box<str>`: `str` is not `Clone`, so rustc writes this row by
+/// hand and so does this floor. The copy is a fresh block of the same bytes.
+impl Clone for Box<str> {
+fn clone(&self) -> Box<str> {
+let text: &str = self;
+Box::from(text)
+}
+}
+"#;
+
 /// `core::str`'s module: the `FromStr` impls, the scalar iterators and `ParseError`.
 ///
 /// Split out of [`CORE_PRELUDE_AFTER_FMT`] the way [`CORE_ARCH`] and the case map were,
@@ -4040,6 +4085,10 @@ pub(crate) struct Floor {
     pub marker: bool,
     /// The scalar `Debug` impls, which are reached from a format string and not a name.
     pub debug_format: bool,
+    /// `alloc`'s rows for the box — `PartialEq` and `Clone` forwarding to the
+    /// pointee, and the text box's own `Clone`. Only a crate that names `Box` can
+    /// ask a bound on one, and `hello` names none.
+    pub box_rows: bool,
     /// The scalar `Clone`/`Default`/`Hash` rows, which a call reaches by name:
     /// `x.clone()`, `u8::default()`, a `#[derive(Hash)]`.
     pub scalar_rows: bool,
@@ -4095,6 +4144,7 @@ impl Floor {
             hint: true,
             marker: true,
             debug_format: true,
+            box_rows: true,
             proc_macro: true,
             exact_size: true,
             slice_iter: true,
@@ -4134,6 +4184,7 @@ fn floor_parts(wants: Floor) -> Vec<(&'static str, &'static str, bool)> {
         ("hint", CORE_HINT, wants.hint),
         ("marker", CORE_MARKER, wants.marker),
         ("debug", CORE_DEBUG_IMPLS, wants.builders || wants.debug_format),
+        ("box_rows", CORE_BOX_ROWS, wants.box_rows),
         ("exact_size", CORE_EXACT_SIZE_ITER, wants.exact_size),
         ("slice_iter", CORE_SLICE_ITER, wants.slice_iter),
         ("hashers", CORE_HASHERS, wants.hash),
@@ -4187,6 +4238,7 @@ fn splice_floor(wants: Floor) -> String {
             + if wants.builders { stripped(CORE_FMT_BUILDERS) } else { 0 }
             + if wants.builders || wants.debug_format { stripped(CORE_DEBUG_IMPLS) } else { 0 }
             + stripped(CORE_PRELUDE_AFTER_FMT)
+            + if wants.box_rows { stripped(CORE_BOX_ROWS) } else { 0 }
             + if wants.num { stripped(CORE_NUM) } else { 0 }
             + if wants.text { stripped(CORE_STR) } else { 0 }
             + if wants.ptr { stripped(CORE_PTR) } else { 0 }
@@ -4253,6 +4305,11 @@ fn splice_floor(wants: Floor) -> String {
         crate::prelude::push_without_comment_lines(&mut text, CORE_DEBUG_IMPLS);
     }
     crate::prelude::push_without_comment_lines(&mut text, CORE_PRELUDE_AFTER_FMT);
+    // `alloc`'s box rows sit at `core`'s top level, beside the scalar rows: they
+    // are impls over a builtin type, not members of any of the modules above.
+    if wants.box_rows {
+        crate::prelude::push_without_comment_lines(&mut text, CORE_BOX_ROWS);
+    }
     // `core::num` is a member of `pub mod core`, and the part that carried it carries
     // that module's closing braces: it is spliced between the halves, never after them.
     if wants.num {
@@ -5770,6 +5827,7 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
                     hint: crate::prelude::names_hint(texts.clone()),
                     marker: crate::prelude::names_marker(texts.clone()),
                     debug_format: crate::prelude::names_debug_format(texts.clone()),
+                    box_rows: crate::prelude::names_boxed(texts.clone()),
                     vec_into_iter: crate::prelude::names_vec_into_iter(texts.clone()),
                     proc_macro: crate::prelude::names_proc_macro(texts.clone()),
                     alloc: crate::prelude::alloc_modules(texts),
