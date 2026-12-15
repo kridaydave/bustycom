@@ -6074,6 +6074,120 @@ pub fn declared_row_names(body: &'static str) -> Vec<&'static str> {
     out
 }
 
+/// Whether a floor text that was built reaches a name the scalar rows define.
+///
+/// The text arrives already stripped of comment lines, so what is scanned is exactly
+/// what a crate parses: a doc comment that mentions `u8::default()` ships nowhere and
+/// imposes nothing.
+pub fn floor_text_reaches_scalar_rows(text: &str) -> bool {
+    floor_body_reaches_scalar_rows(text)
+}
+
+/// Whether a spliced `std` fragment reaches a name the scalar rows define.
+///
+/// The floor is not the only text a body lives in: `Cell::take` is in the `cell`
+/// fragment, and a crate that names `Cell` splices that fragment's bodies whether
+/// or not it ever writes `default`. Closing the demand set over the floor alone
+/// leaves exactly this hole, so the closure reads both sets.
+pub fn fragment_bodies_reach_scalar_rows(demanded: &[&'static str]) -> bool {
+    FRAGMENTS
+        .iter()
+        .filter(|(name, _)| name.is_empty() || demanded.contains(name))
+        .any(|(_, body)| floor_body_reaches_scalar_rows(body))
+}
+
+/// Whether the crate writes any of `keys`, by the same word scan the other `core`
+/// flags use: a name is demanded by the crate that spells it.
+pub fn names_words<'a>(texts: impl Iterator<Item = &'a str>, keys: &'static [&'static str]) -> bool {
+    let mut words: std::collections::HashSet<&'a str> = std::collections::HashSet::new();
+    for text in texts {
+        collect_words(text, &mut words);
+    }
+    keys.iter().any(|key| words.contains(key))
+}
+
+/// Whether one spliced floor body reaches a name the scalar `Clone`/`Default`/`Hash`
+/// rows define.
+///
+/// The floor's own bodies are written in this build's Rust and call these rows:
+/// `Cell::take` is `self.replace(T::default())`. A crate that never writes
+/// `default` still type-checks that body when it calls `take`, so the demand for the
+/// rows has to flow from the *spliced text*, not only from the crate's words.
+pub fn floor_body_reaches_scalar_rows(body: &str) -> bool {
+    let keys = declared_row_names(crate::pipeline::CORE_SCALAR_ROWS);
+    if keys.is_empty() {
+        return false;
+    }
+    // A *call* on a primitive or a type parameter is what reaches a scalar row:
+    // `T::default()`, `u8::default()`, `self.start.clone()` where the field is `T`.
+    // A declaration (`fn clone(&self)`, `pub mod hash`) and a trait-method call on a
+    // named receiver (`self.as_str().hash(state)`) do not, and treating them as
+    // demands is what made this closure cost every crate the rows back.
+    let mut hit = false;
+    for_each_kept_line(body, |line| {
+        if hit {
+            return;
+        }
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("mod ") || trimmed.starts_with("pub mod ") || trimmed.starts_with("impl ") {
+            return;
+        }
+        // A `fn` line names its own method; the *body* after the parameter list is
+        // what can call a row, and a one-line body has to be read too.
+        let mut scan = line;
+        if let Some(rest) = trimmed.strip_prefix("pub fn ").or_else(|| trimmed.strip_prefix("fn ")) {
+            scan = match rest.find(')') {
+                Some(close) => &rest[close..],
+                None => "",
+            };
+        }
+        hit = keys.iter().any(|key| calls_a_scalar(scan, key));
+    });
+    hit
+}
+
+/// Whether `line` calls `key` on a primitive type or a type parameter.
+fn calls_a_scalar(line: &str, key: &str) -> bool {
+    const PRIMITIVES: [&str; 17] = [
+        "u8", "u16", "u32", "u64", "u128", "usize", "i8", "i16", "i32", "i64", "i128", "isize", "bool",
+        "char", "f32", "f64", "String",
+    ];
+    let mut from = 0;
+    while let Some(at) = line[from..].find(key) {
+        let i = from + at;
+        from = i + key.len();
+        let after = line[i + key.len()..].trim_start();
+        if !after.starts_with('(') && !after.starts_with("::") {
+            continue;
+        }
+        let before = line[..i].trim_end();
+        // `T::default()`, `u8::default()`: a path whose last segment is the key.
+        if let Some(receiver) = before.strip_suffix("::") {
+            let name = receiver
+                .rsplit(|c: char| !(c.is_alphanumeric() || c == '_'))
+                .next()
+                .unwrap_or("");
+            let type_like = name.len() == 1 && name.chars().next().is_some_and(|c| c.is_ascii_uppercase());
+            if type_like || PRIMITIVES.contains(&name) {
+                return true;
+            }
+            continue;
+        }
+        // `self.start.clone()`: a method call whose receiver is a field, so the
+        // question is the field's type — only a primitive field name can be read
+        // from the text, and a `T` field is caught by the `T::` form above when the
+        // body is written that way.
+        if before.ends_with('.') {
+            let receiver = before.trim_end_matches('.').trim_end();
+            let field = receiver.rsplit('.').next().unwrap_or("");
+            if PRIMITIVES.contains(&field) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Whether the crate writes a name the scalar rows answer.
 ///
 /// The rows are 70 lines of `impl Clone`/`Default`/`Hash` over the primitives, and
@@ -6086,13 +6200,12 @@ pub fn names_scalar_rows<'a>(texts: impl Iterator<Item = &'a str>) -> bool {
     for text in texts {
         collect_words(text, &mut words);
     }
-    // A spliced fragment may not name a row another gated block carries: the `cell`
-    // fragment's own `Cell::take` body is `self.replace(T::default())`, so a crate
-    // that reaches `core::cell` needs the scalar `Default` rows whether or not it
-    // writes the name itself.
+    // A spliced *fragment* can carry a body that calls a row this scan cannot see,
+    // because the call is in text the crate never wrote: `Cell::take` is
+    // `self.replace(T::default())`. That is a closure over what is spliced, not a
+    // word this list can hold — it lives in `fragment_bodies_reach_scalar_rows`, and
+    // naming `Cell` here was the special case it replaced.
     keys.iter().any(|key| words.contains(key))
-        || words.contains("Cell")
-        || words.contains("cell")
 }
 
 /// Whether the crate reaches the atomics, by any spelling: an `Atomic*` type, the
@@ -7711,11 +7824,13 @@ mod tests {
         assert!(!names_scalar_rows(std::iter::once("fn main() { println!(\"hello\"); }\n")));
         // Eager the safe way: a local that happens to be called `hash` keeps them.
         assert!(names_scalar_rows(std::iter::once("fn main() { let hash = 1; println!(\"{}\", hash); }\n")));
-        // A crate that reaches `core::cell` keeps them: the `cell` fragment's own
-        // `Cell::take` body calls `T::default()`, and a program that only writes
-        // `c.get()` / `c.take()` never spells the name the rows answer.
-        assert!(names_scalar_rows(std::iter::once("use std::cell::Cell;\nfn main() { let c = Cell::new(1u8); }\n")));
-        assert!(names_scalar_rows(std::iter::once("fn f(c: &core::cell::Cell<u8>) { c.take(); }\n")));
+        // A crate that reaches `core::cell` does *not* keep them by this scan: the
+        // name the rows answer is in the fragment's own `Cell::take` body, which the
+        // crate never writes. That demand is the closure's — see
+        // `fragment_bodies_reach_scalar_rows` and its test — so naming `Cell` here
+        // would be the special case the closure replaced.
+        assert!(!names_scalar_rows(std::iter::once("use std::cell::Cell;\nfn main() { let c = Cell::new(1u8); }\n")));
+        assert!(!names_scalar_rows(std::iter::once("fn f(c: &core::cell::Cell<u8>) { c.take(); }\n")));
         assert!(!names_scalar_rows(Vec::new().into_iter()));
     }
 
@@ -7928,3 +8043,5 @@ mod tests {
         }
     }
 }
+
+

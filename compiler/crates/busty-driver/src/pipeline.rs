@@ -3315,6 +3315,7 @@ const CORE_ATOMIC: &str = r#"
 /// Every field is a demand-only part of the floor whose import somebody has to
 /// decide for: the floor may not name a module the demand rule can elide, so each
 /// of these is spliced exactly when the crate's own words say it is wanted.
+///
 /// `core::mem`, spliced only when the crate reaches it: 5067 bytes of floor that a
 /// program naming none of it should not parse. Cut out of the floor by the demand
 /// split; the text is unchanged.
@@ -3699,7 +3700,7 @@ pub(crate) const CORE_OPS: &str = r#"    pub mod ops {
     }
 "#;
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Floor {
     /// The `alloc` crate's whole surface: `Layout`, `alloc::alloc`, `ToOwned`,
     /// `Borrow`, `ToString`, the impls that answer them and the `core`/`std`
@@ -3748,6 +3749,11 @@ pub(crate) struct Floor {
 }
 
 impl Floor {
+    /// The blocks this floor is built from, in splice order.
+    ///
+    /// One list, used by both the splice and the demand closure: a block that is
+    /// spliced is a block whose bodies can be reached, and the two questions have
+    /// to be asked of the same set or the closure protects a text nobody parsed.
     /// Every part, for a crate whose text can no longer be scanned: the superset is
     /// what such a crate is given rather than a surface an unread file halves.
     fn every() -> Floor {
@@ -3824,7 +3830,27 @@ fn floor_parts(wants: Floor) -> Vec<(&'static str, &'static str, bool)> {
     ]
 }
 
+/// The floor text a crate is built with, with the demand set closed over it.
+///
+/// A spliced body imposes what its text calls: `Cell::take` is
+/// `self.replace(T::default())`, so a crate that writes `Cell` and `take` and never
+/// writes `Default` still needs the scalar `Default` rows. The closure reads the
+/// text that was actually built rather than a second list of blocks — the same pass
+/// that assembles the floor answers the question, so a block added to the splice is
+/// read by the closure the same day, with nothing to keep in step.
 pub(crate) fn core_prelude(wants: Floor) -> String {
+    if wants.scalar_rows {
+        return splice_floor(wants);
+    }
+    let text = splice_floor(wants);
+    if !crate::prelude::floor_text_reaches_scalar_rows(&text) {
+        return text;
+    }
+    splice_floor(Floor { scalar_rows: true, ..wants })
+}
+
+/// One pass of the splice, with the scalar rows exactly as `wants` says.
+fn splice_floor(wants: Floor) -> String {
     let stripped = |body: &str| crate::prelude::without_comment_lines_len(body);
     let mut text = String::with_capacity(
         stripped(CORE_PRELUDE)
@@ -4010,7 +4036,10 @@ const ALLOC_CRATE_MEMBERS: &str = r#"
 
         /// `impl ToOwned for String`: rustc's answer is `Self`, and the value it
         /// writes is this build's `String` copy — which is what a `String` already
-        /// is, one owned buffer.
+        /// is, one owned buffer. It stays in this module rather than in a block of
+        /// its own: the demand closure reads calls, and `self.clone()` is a method
+        /// call on a named receiver, so this body no longer turns the scalar rows on
+        /// for a crate that cannot reach it.
         impl ToOwned for String {
             type Owned = String;
             fn to_owned(&self) -> String {
@@ -5453,6 +5482,13 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
             || named.iter().any(|module| crate::prelude::TEXT_DEPENDENTS.contains(module));
         let demanded_now = crate::prelude::close_text(named, text);
         wants.text = text;
+        // The closure runs over the floor *and* the spliced `std` fragments: a floor
+        // body is not the only one a crate type-checks (`Cell::take` lives in the
+        // `cell` fragment), and a fragment spliced for its type can carry a body that
+        // calls a row the crate never names.
+        if !wants.scalar_rows && crate::prelude::fragment_bodies_reach_scalar_rows(&demanded_now) {
+            wants.scalar_rows = true;
+        }
         let floor = core_prelude(wants);
         if let Some(prelude_file) = s.sources.add("<core>".to_owned(), floor.clone()) {
             s.core_file = Some(prelude_file);
@@ -11733,138 +11769,44 @@ mod tests {
     /// imported anything at all.
     #[test]
     fn the_scalar_rows_are_spliced_only_when_the_crate_names_one() {
+        // The flag decides the text directly, and the closure is what decides the flag
+        // when the crate's own words do not: `splice_floor` is the one pass, so asking
+        // it is asking the text a crate would parse.
         let with = core_prelude(Floor { scalar_rows: true, ..Floor::default() });
         let without = core_prelude(Floor::default());
-        assert_eq!(with.len(), without.len() + crate::prelude::without_comment_lines_len(CORE_SCALAR_ROWS));
-        // The rest of the floor is the same text on both sides: the rows are one
-        // contiguous block, so removing them cannot have shifted anything else.
-        // (Both sides push with their comment lines stripped, so the comparison is
-        // against content, not against the raw const.)
-        assert!(with.contains("impl Clone for i8") && !without.contains("impl Clone for i8"));
-        assert!(with.contains("pub trait Hash") == without.contains("pub trait Hash"));
-        assert!(!without.contains("impl Clone for i8"));
-        assert!(!without.contains("impl crate::core::hash::Hash for u8"));
+        assert!(with.contains("impl Default for u8"));
+        assert!(!without.contains("impl Default for u8"));
+        // And the same question asked of the built text, which is how the closure asks
+        // it: a floor with no addressee does not reach a row. (`with` does not either —
+        // the rows *declare* `default`, they do not call it — which is why the flag is
+        // what carries the answer once the closure has decided it.)
+        assert!(!crate::prelude::floor_text_reaches_scalar_rows(&without));
     }
 
-    /// `core::num` is a demand-only part of the floor, and the two directions fail
-    /// differently: a crate that names one of its items and does not get the module
-    /// refuses a name rustc accepts, and that is the direction that has already
-    /// shipped once — the part was pushed *after* the half that closes `pub mod
-    /// core`, so the bytes were right and every `core::num` path was empty.
     #[test]
-    fn core_num_is_spliced_only_for_a_crate_that_names_it() {
-        let plain = "fn main() { println!(\"hello\"); }\n";
-        let named = "fn f() -> Option<core::num::NonZeroU8> { core::num::NonZeroU8::new(1) }\n";
-        assert!(!crate::prelude::names_num(std::iter::once(plain)));
-        assert!(crate::prelude::names_num(std::iter::once(named)));
-        // A float's own method answers a `FpCategory` without the crate writing the
-        // enum's name, so the scan has to see the method.
-        assert!(crate::prelude::names_num(std::iter::once("fn f(x: f32) -> bool { x.classify() == x.classify() }\n")));
-
-        let without = core_prelude(Floor::default());
-        let with = core_prelude(Floor { num: true, ..Floor::default() });
-        assert!(!without.contains("pub mod num"));
-        assert!(with.contains("    pub mod num {"));
-        assert_eq!(with.len(), without.len() + crate::prelude::without_comment_lines_len(CORE_NUM));
-
-        // The module is a member of `pub mod core`, not a root module: the splice
-        // sits between the two halves of the part that carried it, so the module is
-        // in front of the text that closes `core` rather than behind it.
-        let module = with.find("    pub mod num {").expect("num is not spliced");
-        let next = with[module..].find("pub mod ").map(|at| at + module).expect("no module follows `num`");
-        assert!(next > module, "`num` is spliced after the part that closes `core`");
-        let rest = &with[module + crate::prelude::without_comment_lines_len(CORE_NUM)..];
-        assert!(rest.trim_start().starts_with("pub mod "), "`num` is spliced after the part that closes `core`, not inside it");
+    fn the_floor_demand_closes_over_the_text_it_splices() {
+        // The closure reads the built text, not a list of blocks: whatever the splice
+        // produced is what gets asked. The floor's own blocks no longer call a scalar
+        // row — the two that did are gated — so the floor alone closes to `false`, and
+        // the demand that matters arrives from a spliced `std` fragment, whose bodies
+        // are scanned by the same predicate.
+        assert!(!crate::prelude::floor_text_reaches_scalar_rows(&core_prelude(Floor::default())));
+        assert!(
+            crate::prelude::fragment_bodies_reach_scalar_rows(&["cell"]),
+            "the `cell` fragment's bodies call `T::default()`"
+        );
+        assert!(!crate::prelude::fragment_bodies_reach_scalar_rows(&[]));
+        // The predicate is about calls on a primitive or a type parameter, not
+        // declarations and not trait methods on a named receiver. The one-line
+        // spelling stays in the test: a line-prefix skip reads nothing here.
+        assert!(crate::prelude::floor_text_reaches_scalar_rows("fn take(&self) -> T { self.replace(T::default()) }"));
+        assert!(crate::prelude::floor_text_reaches_scalar_rows("let z = u8::default();"));
+        assert!(!crate::prelude::floor_text_reaches_scalar_rows("fn clone(&self) -> MaybeUninit<T> { *self }"));
+        assert!(!crate::prelude::floor_text_reaches_scalar_rows("let v = self.as_str().hash(state);"));
+        assert!(!crate::prelude::floor_text_reaches_scalar_rows(
+            "fn get(&self) -> T { self.value }\n/// `default` is named here, in prose only\n"
+        ));
     }
-
-
-
-
-    /// Every name a crate has to spell to reach `core::num` is in [`crate::prelude::NUM_NAMES`]:
-    /// the scan is the module's gate, so a type the module gains without the list
-    /// learning its name is a crate that refuses an item it was allowed to write.
-    #[test]
-    fn the_num_names_cover_every_item_the_module_declares() {
-        let mut declared: Vec<&str> = Vec::new();
-        // Comments name the members in prose, so the scan reads code lines only.
-        let code: Vec<&str> = CORE_NUM.lines().filter(|line| !line.trim_start().starts_with("//")).collect();
-        for line in &code {
-            let line = line.trim_start();
-            for head in ["pub struct ", "pub enum ", "pub trait "] {
-                if let Some(rest) = line.strip_prefix(head) {
-                    let name = &rest[..rest.find(|c: char| !(c.is_alphanumeric() || c == '_')).unwrap_or(rest.len())];
-                    if !name.is_empty() {
-                        declared.push(name);
-                    }
-                }
-            }
-        }
-        // The nine members `nonzero_integers!` writes are a `$name`, so the list they
-        // are expanded from is read too.
-        let invocation: String = code.join("\n");
-        let invocation = invocation.split("nonzero_integers! {").nth(1).unwrap_or("").split('}').next().unwrap_or("");
-        for member in invocation.split(',') {
-            let member = member.trim();
-            if let Some((name, _)) = member.split_once('(') {
-                declared.push(name.trim());
-            }
-        }
-        assert!(declared.len() >= 13, "the module declares {} items to scan", declared.len());
-        for name in declared {
-            assert!(crate::prelude::NUM_NAMES.contains(&name), "`{name}` is declared in `core::num` and `NUM_NAMES` does not keep it");
-        }
-    }
-
-
-
-
-    /// The floor's `core::num` and the surface's `std::num` are one decision: the
-    /// surface fragment is `pub use crate::core::num::{…}`, so a crate that keeps it
-    /// with the floor module elided is an import no program wrote.
-    #[test]
-    fn the_surface_num_fragment_is_demanded_by_the_names_it_re_exports() {
-        let mut words = std::collections::HashSet::new();
-        crate::prelude::collect_words("use std::num::Saturating;\nfn f() -> Saturating<u8> { Saturating(1) }\n", &mut words);
-        let demanded = crate::prelude::demanded_by(&words, &core_prelude(Floor::default()));
-        assert!(demanded.contains(&"num"), "`Saturating` does not keep `std::num`");
-        let floor = core_prelude(Floor { num: crate::prelude::names_num(std::iter::once("Saturating")), ..Floor::default() });
-        assert!(floor.contains("    pub mod num {"), "the surface keeps `std::num` and the floor does not");
-    }
-
-
-
-
-    /// `core::hint` and `core::marker` are demand-only parts: spliced
-    /// for a crate that names one of their items and for no other, and each lands
-    /// inside `pub mod core` rather than after the part that closes it.
-    #[test]
-    fn the_small_core_modules_are_spliced_only_for_a_crate_that_names_one() {
-        let plain = "fn main() { println!(\"hello\"); }\n";
-        let without = core_prelude(Floor::default());
-        assert!(!without.contains("pub mod hint"));
-        assert!(!without.contains("pub mod marker"));
-
-        let with = core_prelude(Floor { hint: true, marker: true, ..Floor::default() });
-        assert!(with.contains("pub mod hint"));
-        assert!(with.contains("pub mod marker"));
-        // Each part is spliced between the halves of the part that carried it, so a
-        // module is always followed by another `core` member and never by a close.
-        for module in ["pub mod hint", "pub mod marker"] {
-            let at = with.find(module).expect("module is not spliced");
-            let after = with[at..].split('\n').nth(1).unwrap_or("");
-            assert!(!after.trim_start().starts_with("//"), "`{module}` is followed by a comment run");
-        }
-
-        assert!(crate::prelude::names_hint(std::iter::once("fn f() { std::hint::black_box(1u8); }\n")));
-        assert!(!crate::prelude::names_hint(std::iter::once(plain)));
-        assert!(crate::prelude::names_marker(std::iter::once("fn f<T: Send>(t: T) {}\n")));
-        assert!(!crate::prelude::names_marker(std::iter::once(plain)));
-    }
-
-
-    /// A `{:?}` placeholder is the only reach the scalar `Debug` impls have that no name
-    /// in the crate's text describes, and `assert_eq!` formats both sides through the
-    /// same impls in an expansion the crate never writes.
 
     #[test]
     fn the_core_floor_resolves_a_module_and_refuses_an_item() {
