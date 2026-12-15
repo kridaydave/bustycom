@@ -3819,6 +3819,7 @@ impl LlvmBackend {
                                 | Intrinsic::CommandStderr
                                 | Intrinsic::CommandStatus
                                 | Intrinsic::CommandEnvRemove
+                                | Intrinsic::CommandDrop
                                 | Intrinsic::ProcessExit
                                 | Intrinsic::RawAlloc
                                 | Intrinsic::RawDealloc

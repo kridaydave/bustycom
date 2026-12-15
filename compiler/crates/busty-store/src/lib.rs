@@ -640,6 +640,13 @@ pub enum Intrinsic {
     /// answers `None` here and an id that moves breaks nothing. Appended last so
     /// no existing id moves.
     CharEncodeUtf8,
+    /// `Command`'s description given back: the block `Command::new` allocated, the
+    /// program's copy, and every argument and environment word appended to it. One
+    /// `free` per word and two for the description's own fields, run from the
+    /// value's destructor. Until this existed nothing gave any of it back, so a
+    /// `Command` leaked its whole argument list — a block and a copy per word, per
+    /// `Command` the program ever built. Appended last so no existing id moves.
+    CommandDrop,
 }
 
 impl Intrinsic {
@@ -834,6 +841,7 @@ impl Intrinsic {
             129 => Intrinsic::ThreadJoin,
             130 => Intrinsic::ThreadSleep,
             131 => Intrinsic::AvailableParallelism,
+            133 => Intrinsic::CommandDrop,
             // `101` and `102` are `CellGet` and `CellSet`'s enum positions, and no
             // code maps them: `from_code` answers `None` there, as it did before
             // the spec leaves were appended, because a `Cell` call is lowered from
