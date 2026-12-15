@@ -2123,19 +2123,22 @@ const CORE_STR: &str = r#"
         }
 
         /// A one-step lookahead over char indices: `peek` caches the next
-        /// item by value (a borrowed peek cannot be spelled here), `next`
-        /// hands the cache back first.
+        /// item and hands it out as a borrow of the cache, `next` hands the
+        /// cache back first.
         pub struct PeekableCharIndices<'a> {
             inner: CharIndices<'a>,
             peeked: Option<(usize, char)>,
         }
 
         impl<'a> PeekableCharIndices<'a> {
-            pub fn peek(&mut self) -> Option<(usize, char)> {
+            pub fn peek(&mut self) -> Option<&(usize, char)> {
                 if self.peeked.is_none() {
                     self.peeked = self.inner.next();
                 }
-                self.peeked
+                match &self.peeked {
+                    Some(ref pair) => Some(pair),
+                    None => None,
+                }
             }
 
             pub fn next(&mut self) -> Option<(usize, char)> {
@@ -2156,11 +2159,14 @@ const CORE_STR: &str = r#"
         }
 
         impl<'a> PeekableChars<'a> {
-            pub fn peek(&mut self) -> Option<char> {
+            pub fn peek(&mut self) -> Option<&char> {
                 if self.peeked.is_none() {
                     self.peeked = self.inner.next();
                 }
-                self.peeked
+                match &self.peeked {
+                    Some(ref c) => Some(c),
+                    None => None,
+                }
             }
 
             pub fn next(&mut self) -> Option<char> {
