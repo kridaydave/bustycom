@@ -5551,6 +5551,121 @@ impl<'a> Checker<'a> {
     /// enters a body: a negated unsigned operand (E0600) and a literal that does
     /// not fit the type it lands in (`BUSTY003`).
     fn check_static_literals(&mut self, e: &TExpr) {
+        let _ = self.static_value(e);
+    }
+
+    /// Fold the integer arithmetic a `static`'s initialiser writes, **at its declared
+    /// width**, and report rustc's overflow as this build's `BUSTY003`: `200 + 100`
+    /// for a `u8` is not 300-with-a-tag, it is a value nothing can hold.
+    fn static_value(&mut self, e: &TExpr) -> Option<i128> {
+        match &e.kind {
+            TExprKind::Int(value) => {
+                if let Ty::Int(int) = e.ty {
+                    if !fits_int(int, *value) {
+                        self.diags.error(Code::LITERAL_OUT_OF_RANGE, e.span, format!("literal out of range for `{}`: {value}", int.name()));
+                    }
+                }
+                Some(*value)
+            }
+            TExprKind::Unary(UnOp::Neg, inner) => {
+                if let Ty::Int(int) = e.ty {
+                    if !int.signed() {
+                        // Negation is signed arithmetic: `-1` for a `u32` is E0600.
+                        self.diags.error(
+                            Code::BAD_UNARY_OPERAND,
+                            e.span,
+                            format!("cannot apply unary operator `-` to type `{}`", int.name()),
+                        );
+                        return None;
+                    }
+                }
+                let value = self.static_value(inner)?;
+                let negated = -value;
+                if let Ty::Int(int) = e.ty {
+                    if !fits_int(int, negated) {
+                        self.diags.error(Code::LITERAL_OUT_OF_RANGE, e.span, format!("literal out of range for `{}`: -{value}", int.name()));
+                    }
+                }
+                Some(negated)
+            }
+            TExprKind::Binary(op, left, right) => {
+                let left = self.static_value(left)?;
+                let right = self.static_value(right)?;
+                let Ty::Int(int) = e.ty else { return None };
+                let bits = int.bits();
+                let (mask, signed) = (if bits == 128 { u128::MAX } else { (1u128 << bits) - 1 }, int.signed());
+                let as_wide = |v: i128| if signed { v as u128 } else { (v as u128) & mask };
+                let (a, b) = (as_wide(left), as_wide(right));
+                let result: Option<u128> = match op {
+                    busty_syntax::BinOp::Add => a.checked_add(b),
+                    busty_syntax::BinOp::Sub => a.checked_sub(b),
+                    busty_syntax::BinOp::Mul => a.checked_mul(b),
+                    busty_syntax::BinOp::Div => a.checked_div(b),
+                    busty_syntax::BinOp::Rem => a.checked_rem(b),
+                    busty_syntax::BinOp::Shl => match u32::try_from(b) {
+                        Ok(shift) if shift < bits => Some((a << shift) & mask),
+                        _ => {
+                            self.diags.error(
+                                Code::LITERAL_OUT_OF_RANGE,
+                                e.span,
+                                format!("this arithmetic operation will overflow `{}`: a shift by {}", int.name(), b),
+                            );
+                            return None;
+                        }
+                    },
+                    busty_syntax::BinOp::Shr => match u32::try_from(b) {
+                        Ok(shift) if shift < bits => Some(if signed { (a as i128 >> shift) as u128 } else { a >> shift }),
+                        _ => {
+                            self.diags.error(
+                                Code::LITERAL_OUT_OF_RANGE,
+                                e.span,
+                                format!("this arithmetic operation will overflow `{}`: a shift by {}", int.name(), b),
+                            );
+                            return None;
+                        }
+                    },
+                    _ => None,
+                };
+                let Some(result) = result else {
+                    self.diags.error(Code::LITERAL_OUT_OF_RANGE, e.span, format!("this arithmetic operation will overflow `{}`", int.name()));
+                    return None;
+                };
+                let fits = if bits == 128 { true } else { result & !mask == 0 };
+                if !fits {
+                    self.diags.error(Code::LITERAL_OUT_OF_RANGE, e.span, format!("this arithmetic operation will overflow `{}`", int.name()));
+                    return None;
+                }
+                Some(result as i128)
+            }
+            TExprKind::Cast { value, to } => self.static_value(value).map(|value| match to {
+                Ty::Int(int) => {
+                    let bits = int.bits();
+                    let mask = if bits == 128 { u128::MAX } else { (1u128 << bits) - 1 };
+                    let truncated = (value as u128) & mask;
+                    if int.signed() && bits < 128 && (truncated >> (bits - 1)) & 1 == 1 {
+                        (truncated | !mask) as i128
+                    } else {
+                        truncated as i128
+                    }
+                }
+                _ => value,
+            }),
+            TExprKind::Struct { fields, .. } | TExprKind::Tuple(fields) | TExprKind::Array(fields) => {
+                for field in fields {
+                    self.check_static_literals(field);
+                }
+                None
+            }
+            TExprKind::Some(inner) => {
+                self.check_static_literals(inner);
+                None
+            }
+            _ => None,
+        }
+    }
+
+    #[allow(dead_code)]
+    fn check_static_literals_old(&mut self, e: &TExpr) {
         match &e.kind {
             TExprKind::Unary(UnOp::Neg, inner) => {
                 if let (TExprKind::Int(value), Ty::Int(int)) = (&inner.kind, e.ty) {
