@@ -3313,6 +3313,18 @@ impl Resolution {
                 }
                 None => elem,
             },
+            // A function pointer's element holds a signature, and that signature
+            // carries the template's parameters: `Vec<fn(T) -> T>` under `T = u8`
+            // is a vector of `fn(u8) -> u8`, re-interned as its own row exactly
+            // as [`Ty::FnPtr`] substitutes.
+            ElemTy::FnPtr(id) => match store.fn_ptrs.get(id as usize).cloned() {
+                Some(sig) => {
+                    let params: Vec<Ty> = sig.params.iter().map(|param| self.subst_shape(store, *param, args)).collect();
+                    let ret = self.subst_shape(store, sig.ret, args);
+                    ElemTy::FnPtr(store.intern_fn_ptr(FnSig { unsafety: sig.unsafety, params, ret }))
+                }
+                None => elem,
+            },
             // `T::Item` as a payload: the binding the `impl` gives it at the self
             // type this instantiation names — the normalisation `subst_ty` already
             // performs for a declared type.
@@ -4265,7 +4277,7 @@ impl Resolution {
         if self.traits.iter().any(|decl| decl.def == trait_def && decl.name == "Display") {
             if let Some(cow) = self.builtins.cow {
                 if let Some((template, args)) = self.decompose(ty) {
-                    if template == cow && args.len() == 1 && args[0] == Ty::Str {
+                    if template == cow && args.len() == 1 && args[0].is_text() {
                         return true;
                     }
                 }
@@ -6221,6 +6233,9 @@ fn comparable_shape(store: &Store, res: &Resolution, ty: Ty) -> bool {
         // compare: every object of `dyn Tr` is that shape, so it compares as
         // itself.
         ElemTy::Dyn { .. } => true,
+        // A function pointer is concrete whatever its signature, like a scalar:
+        // both sides named the same address type or the impls differ.
+        ElemTy::FnPtr(_) => true,
     };
     match ty {
         Ty::Param(_) | Ty::ParamRef { .. } | Ty::GenVar(_) | Ty::GenRef { .. } => false,

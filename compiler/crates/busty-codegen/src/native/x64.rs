@@ -99,8 +99,6 @@ impl Asm {
     fn op_rm_b(&mut self, prefix: &[u8], op: u8, w: bool, reg: u32, m: Mem, byte: bool) {
         for p in prefix { self.b(*p); }
         let force = byte && Self::byte_needs_rex(reg);
-        let (rb, xb) = match m { Mem::Base(b) => (false,false), Mem::BaseDisp(b,_) => (((b>>3)&1)==1,false), Mem::BaseIdxDisp(b,ix,_) => (((b>>3)&1)==1,((ix>>3)&1)==1), Mem::Rip|Mem::RipDisp(_)|Mem::Sym(..) => (false,false) };
-        let _ = rb;
         match m {
             Mem::Base(b) => {
                 let rex_b = ((b>>3)&1)==1; let rex_r = ((reg>>3)&1)==1;
