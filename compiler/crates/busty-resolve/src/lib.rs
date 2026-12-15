@@ -1149,7 +1149,7 @@ fn open_head(head: Ty) -> bool {
             | Ty::ConstParam(_)
     ) || matches!(
         head,
-        Ty::Array { elem, .. } | Ty::Vec { elem } | Ty::Option { elem } | Ty::RawPtr { elem, .. }
+        Ty::Array { elem, .. } | Ty::Vec { elem } | Ty::Option { elem } | Ty::RawPtr { elem, .. } | Ty::Slice { elem, .. }
             if elem.is_open()
     )
         // Every `Ty::Box` is a blanket head: its pointee is a row in the store, and
@@ -5204,6 +5204,16 @@ impl Resolution {
             },
             Ty::Array { elem, len } => match actual {
                 Ty::Array { elem: theirs, len: their_len } if their_len == len => {
+                    self.match_template_elem(elem, theirs, binds)
+                }
+                _ => false,
+            },
+            // `impl<T> Serialize for [T]` against a receiver of `&[M]`: the
+            // element binds the impl's parameter exactly as a vector's does, the
+            // same call and not a slice-shaped special case. The mutability has to
+            // agree, because `&[T]` and `&mut [T]` are two impls rustc keeps apart.
+            Ty::Slice { elem, mutable } => match actual {
+                Ty::Slice { elem: theirs, mutable: their_mutable } if their_mutable == mutable => {
                     self.match_template_elem(elem, theirs, binds)
                 }
                 _ => false,
@@ -11302,29 +11312,20 @@ fn reference_pointee(ty: Ty) -> bool {
 }
 
 /// Whether this type is a container the header cannot key a call against even
-/// though its element is one of the enclosing item's parameters: a slice
-/// (`&[A]`), whose receiver is a two-word view no settled self type equals, or an
-/// array whose length is that parameter (`[A; N]`, which would need one impl to
-/// answer for every length). The element is an [`ElemTy`] and no receiver's head
-/// equals the open shape, so [`register_impl`] refuses the header by name.
+/// though its element is one of the enclosing item's parameters: an array whose
+/// length is that parameter (`[A; N]`, which would need one impl to answer for
+/// every length, and nothing here keys a call on a const).
 ///
-/// A vector or an option of the parameter is not one of these any more: each has
-/// a template arm in [`Resolution::match_template_in`] and a blanket head in
-/// [`open_head`], so a call settles which impl it means — `impl<T> Serialize for
-/// Option<T>` is serde's own header. A box never was: its pointee is a `Ty` row
-/// rather than an element, so `Box<A>` is keyed by `candidate_fits` like any other
-/// pointer.
-fn open_container_element(store: &Store, ty: Ty) -> bool {
-    match ty {
-        Ty::Slice { elem, .. } => elem.is_open(),
-        // `[T; 9]` is not one of these: its element is inline and its length is
-        // part of the type, so the header is a template a call settles (see the
-        // array arm in [`Resolution::match_template_in`]). A length that is the
-        // impl's own const parameter is still refused — one impl would have to
-        // answer for every length, and nothing here keys a call on a const.
-        Ty::ArrayParam { .. } => true,
-        _ => false,
-    }
+/// Nothing else is one any more. A vector, an option or a slice of the parameter
+/// has a template arm in [`Resolution::match_template_in`], so a call settles
+/// which impl it means — `impl<T> Serialize for Option<T>` and `impl<T>
+/// Serialize for [T]` are serde's own headers. The slice needed its receiver
+/// spelled as well as its template arm, because a slice's `&self` is the
+/// two-word view (`Ty::Slice`) rather than a reference to a settled self type. A
+/// box never was one: its pointee is a `Ty` row rather than an element, so
+/// `Box<A>` is keyed by `candidate_fits` like any other pointer.
+fn open_container_element(ty: Ty) -> bool {
+    matches!(ty, Ty::ArrayParam { .. })
 }
 
 /// Whether a reference type names a type parameter anywhere inside it: `S<T>` does,
@@ -16705,15 +16706,11 @@ fn register_impl(
         }
         None => return,
     };
-    // `impl<A> Mk for Vec<A>`: a trait impl whose self type is a container naming
-    // the impl's own parameter as its element. A method is reached through the head
-    // of its self type, and a container has no template row to key an open shape
-    // against — the element is an `ElemTy`, which holds a parameter but no
-    // instantiation slot — so no call settles this block and every caller of it is
-    // told the method does not exist (`E0599`). Refused at the header, naming the
-    // shape: `impl<T: Clone> ToOwned for Vec<T>` is exactly this and is the one
-    // this build cannot answer.
-    if trait_def.is_some() && open_container_element(store, self_ty) {
+    // `impl<A> Mk for [A; N]`: a trait impl whose self type is an array whose length
+    // is the impl's own const parameter. One block would have to answer for every
+    // length and nothing here keys a call on a const, so the header is refused by
+    // name rather than registered for a call that can never settle it.
+    if trait_def.is_some() && open_container_element(self_ty) {
         refusal(diags, tree.self_ty_span, &format!("a trait `impl` for {}", res.ty_name(self_ty)));
         return;
     }
@@ -17247,6 +17244,16 @@ fn register_impl(
                     // never be called, and the numbers below would give it a `&str`
                     // that its body cannot write through.
                     (ReceiverKind::Ref, Ty::Str) | (ReceiverKind::Ref, Ty::StrMut) | (ReceiverKind::Ref, Ty::StrPointee) => Ty::Str,
+                    // `impl Serialize for [T]`: a slice's self type is already the
+                    // two-word view (`Ty::Slice` is the spelling of `&[T]` here), so
+                    // the borrow its methods take is that same view — the rule
+                    // `str`'s receiver follows. The `&self` this replaces was a
+                    // reference to the view (`&&[T]`), a shape with no `len` and no
+                    // index behind it, so a slice impl could not read its own
+                    // receiver: `self.len()` was `E0599` under either spelling of
+                    // the header.
+                    (ReceiverKind::Ref, Ty::Slice { elem, .. }) => Ty::Slice { elem, mutable: false },
+                    (ReceiverKind::MutRef, Ty::Slice { elem, .. }) => Ty::Slice { elem, mutable: true },
                     // `impl Display for dyn Expected`: a borrow of the object is
                     // the two-word value a `&dyn Trait` parameter already is, so
                     // the receiver is that row and the body's `Expected::fmt(self,
