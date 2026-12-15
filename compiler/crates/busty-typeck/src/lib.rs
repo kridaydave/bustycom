@@ -8295,8 +8295,28 @@ self.is_place(base)
                 // an owning payload copied out of it is the double free `&OsStr`
                 // already paid for.
                 if let Some(elem) = self.unify_elem(left_elem, right_elem) {
-                    if !comparable_elem(elem) && !elem.owns_a_block() {
+                    // The gate is "would a copy of this payload be a second owner",
+                    // not "does the payload's own variant own a block":
+                    // `owns_a_block` answers a question about a variant's own width,
+                    // so a tuple or a struct that owns *through its fields* passed it
+                    // and the payload copy freed a buffer twice.
+                    if !comparable_elem(elem) && !self.copy_is_a_second_owner(elem.ty(self.store), 0) {
                         return Some(self.option_nested_comparison(op, left, right, elem, span));
+                    }
+                    // A payload this build cannot compare *out of a copy* — a text
+                    // payload has no kind here, and one that owns a buffer through its
+                    // fields cannot be read out of the option at all — is refused by
+                    // name so the reason is on the refusal.
+                    if !comparable_elem(elem) {
+                        refusal(
+                            self.diags,
+                            span,
+                            &format!(
+                                "a comparison between two options of `{}` (the payload is read out of the option, and this build's payload comparisons are a number, `bool`, `char`, a float, a tuple or an array that copies nothing)",
+                                self.shown(elem.ty(self.store))
+                            ),
+                        );
+                        return Some(Err(()));
                     }
                 }
                 if let Some(elem) = self.unify_elem(left_elem, right_elem).filter(|elem| comparable_elem(*elem)) {
@@ -9699,24 +9719,18 @@ self.is_place(base)
         // takes. An element shape with no comparison at all is refused by name rather
         // than compared by its bytes. (`[[u8; 2]; 2]` is not reachable here: this
         // build's `ElemTy` has no array element, which is a different wall.)
-        if !matches!(
-            left_elem,
-            ElemTy::Int(_)
-                | ElemTy::Float(_)
-                | ElemTy::Bool
-                | ElemTy::Char
-                | ElemTy::Str
-                | ElemTy::Bytes
-                | ElemTy::String
-                | ElemTy::Tuple(_)
-                | ElemTy::Option(_)
-                | ElemTy::Vec(_)
-        ) {
+        // A position is read into a slot of its own, and that slot releases what it
+        // holds, so the recursion is gated on "would a copy of this position be a
+        // second owner" — `[&str; N]` (a borrow pair) and `[(u8, u8); N]` compare,
+        // `[String; N]` refuses by name because a `String` position would be freed
+        // while the array still names it.
+        let scalar_position = matches!(left_elem, ElemTy::Int(_) | ElemTy::Float(_) | ElemTy::Bool | ElemTy::Char);
+        if !scalar_position && self.copy_is_a_second_owner(left_elem.ty(self.store), 0) {
             refusal(
                 self.diags,
                 span,
                 &format!(
-                    "an equality or ordering comparison between two arrays of `{}`",
+                    "an equality or ordering comparison between two arrays of `{}` (a position that owns a buffer cannot be compared out of a copy of the array)",
                     self.shown(left_elem.ty(self.store))
                 ),
             );
