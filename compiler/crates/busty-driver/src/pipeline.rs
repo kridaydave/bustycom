@@ -1839,9 +1839,10 @@ const CORE_STR: &str = r#"
 
         /// `core::str::CharIndices`: the byte index and scalar at each step of
         /// a text, with the unconsumed remainder under `as_str`. A struct of
-        /// the text and the two ends of what is left, walked by its own `next` —
-        /// there is no `Iterator` trait here for it to implement, so `next` is an
-        /// inherent method and a `for` loop over one is not its shape. The window
+        /// the text and the two ends of what is left, an `Iterator` over the pair
+        /// below — the walk a `for` loop and a bound both reach — and the step is
+        /// the scalar's own **byte** length, so the index counts bytes: in `"éa"`
+        /// the `a` sits at 2, and not at 1. The window
         /// has two bounds rather than one because a step from either end must
         /// leave the other alone: `next` moves `index` up, `next_back` moves
         /// `end` down, and `index >= end` is what "spent" means to both.
@@ -1857,14 +1858,12 @@ const CORE_STR: &str = r#"
                 &self.text[self.index..self.end]
             }
 
+            /// The one step, written once: this inherent spelling and the
+            /// `Iterator` impl below are the same walk, so the method every
+            /// existing caller names forwards to the impl rather than repeating
+            /// its body.
             pub fn next(&mut self) -> Option<(usize, char)> {
-                if self.index >= self.end {
-                    return None;
-                }
-                let start = self.index;
-                let (c, len) = decode_at(self.text, start);
-                self.index += len;
-                Some((start, c))
+                super::iter::Iterator::next(self)
             }
 
             /// rustc's `DoubleEndedIterator::next_back`: the scalar whose bytes
@@ -1934,6 +1933,25 @@ const CORE_STR: &str = r#"
             }
         }
 
+        /// `CharIndices` is an `Iterator` whose item is the **byte** index of each
+        /// scalar and the scalar itself — the index a lexer records when it reports
+        /// where a token began, so it counts bytes and not `char`s. The inherent
+        /// `next` above takes the same step; this impl is what a generic consumer
+        /// bounded by `Iterator` asks for, and rustc spells the walk this way.
+        impl<'a> Iterator for CharIndices<'a> {
+            type Item = (usize, char);
+
+            fn next(&mut self) -> Option<(usize, char)> {
+                if self.index >= self.end {
+                    return None;
+                }
+                let start = self.index;
+                let (c, len) = decode_at(self.text, start);
+                self.index += len;
+                Some((start, c))
+            }
+        }
+
         /// `core::str::Chars`: the scalars of a text, one per step, in the same
         /// window `CharIndices` keeps.
         #[derive(Clone, Debug)]
@@ -1948,13 +1966,9 @@ const CORE_STR: &str = r#"
                 &self.text[self.index..self.end]
             }
 
+            /// The one step, written once, forwarded to the `Iterator` impl below.
             pub fn next(&mut self) -> Option<char> {
-                if self.index >= self.end {
-                    return None;
-                }
-                let (c, len) = decode_at(self.text, self.index);
-                self.index += len;
-                Some(c)
+                super::iter::Iterator::next(self)
             }
 
             /// rustc's `DoubleEndedIterator::next_back`: the scalar ending at
@@ -2011,6 +2025,22 @@ const CORE_STR: &str = r#"
             pub fn size_hint(&self) -> (usize, Option<usize>) {
                 let len = self.end - self.index;
                 ((len + 3) / 4, Some(len))
+            }
+        }
+
+        /// `Chars` is an `Iterator` over the text's scalars, one per step: the same
+        /// step the inherent `next` takes, written as the impl a bound on
+        /// `Iterator` with `Item` of `char` resolves to.
+        impl<'a> Iterator for Chars<'a> {
+            type Item = char;
+
+            fn next(&mut self) -> Option<char> {
+                if self.index >= self.end {
+                    return None;
+                }
+                let (c, len) = decode_at(self.text, self.index);
+                self.index += len;
+                Some(c)
             }
         }
 
