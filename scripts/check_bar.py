@@ -571,43 +571,93 @@ def _inherited(change, own_kb, base_kb, bar):
                change.get("paired_reps"), bar))
 
 
+def _host_readings(noise):
+    """The host as this sweep found it, and as it left it -- two different questions.
+
+    `host.noise` in the artifact is the reading taken *after* the sweep, and a sweep is
+    work: on a 2-vCPU graded box a 40-rep run of `tier:10k` lifts the 1-minute load to
+    1.8-2.4 by itself, so the after-reading calls our own measurement "busy" on a host
+    nobody else touched. Measured on `cox.local` (medium, 2 vCPU, `1369e5026`): `before`
+    read `quiet` at load 0.22, `after` read `busy` at 1.84, and the A/A taken immediately
+    after read 1.000. Charging the row for that would refuse every honest graded run.
+
+    So the host a verdict judges is the one the sweep *found*: `noise.before` when the
+    artifact carries it, and the single reading when it does not. The after-reading is
+    kept for the note a reader gets when the run itself moved the box.
+    """
+    before = noise.get("before") or {}
+    return {"level": before.get("level") or noise.get("level"),
+            "load": before.get("load") or noise.get("load"),
+            "flags": noise.get("flags") or [] if not before else [],
+            "claimable": noise.get("can_claim_differences"),
+            "after": (before.get("level") is not None and (
+                noise.get("level"), noise.get("load") or {}) or None)}
+
+
 def _host_problems(payload):
-    """Why a row taken on a busy host is not a bar reading, or None.
+    """Why a row taken on a host that was already busy is not a bar reading, or None.
 
     The bar is a ratio of two peaks taken in one session, and a host doing other work
-    moves both of them: the harness records `noise.level`, `can_claim_differences` and
-    the 1-minute load for this reason, and `judge()` read none of them -- it priced a
-    sweep taken at load 19.58 with `can_claim_differences: false` and exited 0, which is
-    a merge block clearing over a number the crew rules forbid quoting. The artefact
-    records it either way, so the only question is whether the verdict reads it.
+    moves both: the harness records `noise.level`, `can_claim_differences` and the
+    1-minute load for this reason, and `judge()` read none of them -- it priced a sweep
+    taken at load 19.58 with `can_claim_differences: false` and exited 0, which is a
+    merge block clearing over a number the crew rules forbid quoting.
 
-    A busy host is not a violation of the bar and not a shortfall either, so this is its
-    own exit code (6): the honest answer is to re-run the lane on a quiet host, and a
-    caller can tell that apart from a tree that is short (2) without parsing a message.
+    The reading that decides is the one taken **before** the sweep (see `_host_readings`),
+    because the sweep loads the box itself. A row refused here is not a violation of the
+    bar and not a shortfall, so it has its own exit code (6): the honest answer is to
+    re-run on a host that was quiet when the lane started.
     """
     host = (payload or {}).get("host") or {}
     noise = host.get("noise") or {}
-    level = noise.get("level")
-    claimable = noise.get("can_claim_differences")
-    if not level:
+    if not noise:
         return ("not measurable: the artifact does not record the host's noise, so there is "
                 "no evidence this sweep was taken on a host a ratio can be claimed from")
-    if level == "quiet" and claimable is not False:
+    found = _host_readings(noise)
+    level = found["level"]
+    if not level:
+        return ("not measurable: the artifact records no noise level for the host it was "
+                "taken on, so there is no evidence a ratio can be claimed from it")
+    claimable = found["claimable"]
+    has_before = bool((noise.get("before") or {}).get("level"))
+    if level == "quiet" and (has_before or claimable is not False):
         return None
-    load = noise.get("load") or {}
-    # The harness's own flag sentence already quotes the load when there is one; the
-    # fallback exists for an artifact that recorded the reading without the flags.
-    where = next((f for f in (noise.get("flags") or []) if "load" in f), "")
+    load = found["load"] or {}
+    where = next((f for f in (found["flags"] or []) if "load" in f), "")
     if not where and load.get("load1") is not None:
         where = ("load %s on %s threads%s" % (load.get("load1"),
                                               load.get("threads") or "an unrecorded number of",
                                               " (%.1fx)" % load["normalized"]
                                               if load.get("normalized") else ""))
-    return ("not measurable: the host read `%s` when this sweep ran%s, and a ratio is "
+    return ("not measurable: the host read `%s` before this sweep started%s, and a ratio is "
             "judged only on a host whose own noise reading says a difference can be "
-            "claimed. Nothing is in doubt about the peaks -- re-run this lane on a quiet "
-            "host rather than reading this one"
+            "claimed. Nothing is in doubt about the peaks -- re-run this lane on a host that "
+            "was quiet when it began rather than reading this one"
             % (level, " -- " + where if where else ""))
+
+
+def _host_note(payload):
+    """The reader's note when this run moved the host under itself, or None.
+
+    Not a refusal: the peaks are still peaks. But a 40-rep sweep on two cores lifts the
+    1-minute load by itself, and a reader comparing this row to one taken on an idle box
+    should know that the `busy` reading in the artifact is the sweep's own work rather
+    than a neighbour's.
+    """
+    noise = ((payload or {}).get("host") or {}).get("noise") or {}
+    after = noise.get("after") or (noise.get("level"), noise.get("load") or {})
+    if not after or not isinstance(after, tuple):
+        return None
+    level, load = after[0], after[1] or {}
+    found = _host_readings(noise)
+    if found["level"] == "quiet" and level and level != "quiet":
+        return ("the host was `quiet` when this sweep began and read `%s` when it finished"
+                "%s -- a forty-rep run on this machine is enough work to raise its own "
+                "1-minute load, so the closing reading describes the measurement, not a "
+                "neighbour"
+                % (level, " (load %s on %s threads)" % (load.get("load1"), load.get("threads"))
+                   if load.get("load1") is not None else ""))
+    return None
 
 
 def _produced_kb(row):
@@ -951,6 +1001,7 @@ def judge(payload, recorded=None, exempt=None, bar=BAR, against=None):
 
     problems = _provenance_problems(payload) + problems
     return {"ok": not problems, "bar": bar, "basis": BASIS, "priced": len(priced),
+            "host_note": _host_note(payload),
             "skipped": skipped, "problems": problems, "rows": out_rows,
             "not_covered": not_covered, "undecided": undecided,
             # Pairs the gate would not read because their two sides came from two host
@@ -1162,6 +1213,8 @@ def main(argv=None):
              "reps": (payload or {}).get("reps"), "warmup": (payload or {}).get("warmup")}
     if args.text:
         print("measured on %s" % class_sentence(host_class(payload)))
+        if verdict.get("host_note"):
+            print("host: %s" % verdict["host_note"])
         for pair in verdict.get("refused_ends") or ():
             print("refused ratio: %s" % pair)
         for pair in verdict.get("refused_pairs") or ():

@@ -948,13 +948,17 @@ class TheGatePricesWhatItNames(unittest.TestCase):
         payload["host"]["noise"].update({"can_claim_differences": False,
                                          "load": {"load1": 19.58, "threads": 4, "normalized": 4.9},
                                          "flags": ["load 19.58 on 4 threads (4.9x); other work "
-                                                   "is running"]})
+                                                   "is running"],
+                                         # The host as the sweep found it, which is the
+                                         # reading the verdict judges.
+                                         "before": {"level": "busy",
+                                                    "load": {"load1": 19.63, "threads": 4}}})
         verdict = check_bar.judge(payload)
         self.assertFalse(verdict["ok"], "a busy host was priced and passed")
         self.assertTrue(verdict.get("unmeasurable"))
         message = " ".join(verdict["problems"])
         self.assertIn("not measurable", message)
-        self.assertIn("load 19.58", message)
+        self.assertIn("load 19.63", message)
         self.assertIn("re-run", message)
         self.assertEqual(check_bar._report(False, verdict["problems"], False,
                                            dict(verdict)), 6,
@@ -986,6 +990,21 @@ class TheGatePricesWhatItNames(unittest.TestCase):
     def test_a_quiet_host_that_produced_its_artifact_still_passes(self):
         verdict = check_bar.judge(_payload([_row(own=10.81)]))
         self.assertTrue(verdict["ok"], verdict["problems"])
+
+    def test_the_sweeps_own_load_does_not_refuse_an_honest_row(self):
+        # Measured on cox.local, 1369e5026: quiet (0.22) before the sweep, busy (1.84)
+        # after it, A/A 1.000 immediately after. A 40-rep run on two cores is enough work
+        # to raise its own 1-minute load, so the closing reading describes the measurement.
+        payload = _payload([_row(own=11.84)], noise="busy")
+        payload["host"]["noise"].update({"can_claim_differences": False,
+                                         "load": {"load1": 1.84, "threads": 2, "normalized": 0.92},
+                                         "flags": ["load 1.84 on 2 threads (0.92x); other work "
+                                                   "is running"],
+                                         "before": {"level": "quiet",
+                                                    "load": {"load1": 0.22, "threads": 2}}})
+        verdict = check_bar.judge(payload)
+        self.assertTrue(verdict["ok"], verdict["problems"])
+        self.assertIn("when this sweep began", verdict["host_note"] or "")
 
     def test_the_lane_goes_red_when_the_host_was_busy(self):
         with open(self.WORKFLOW) as f:
