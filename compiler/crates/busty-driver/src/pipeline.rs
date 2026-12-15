@@ -2419,6 +2419,58 @@ PhantomData
 }
 "#;
 
+/// `core::slice::Iter`: the borrowed walk of a slice, as a value a program can
+/// name, hold in a field and step.
+///
+/// `Iter<'a, T>` is the cursor `str::Chars` already is for text — a view and an
+/// offset — and its `next` is source rather than a lowering, so a `for` loop over
+/// one is the same call a hand-written `loop { match it.next() }` makes. The item
+/// is `&'a T`, which what rustc answers: a slice's iterator copies nothing.
+///
+/// The checker builds this value where a sequence's own `.iter()` is written in a
+/// position that names the type (`iter.rs`'s `slice_iter_value`), so `.iter()` on a
+/// place names this instead of materialising a copy of the sequence; every other
+/// `.iter()` keeps the lowering it had. `proc-macro2`'s `RcVec::iter` and syn's
+/// `Punctuated` both write the type in a signature, which is the wall this clears.
+///
+/// Spliced only for a crate that names `Iter`, like every other core module whose
+/// items a crate has to spell.
+const CORE_SLICE_ITER: &str = r#"    pub mod slice {
+        /// `core::slice::Iter`: a slice and the offset the next `&T` sits at.
+        pub struct Iter<'a, T> {
+            data: &'a [T],
+            at: usize,
+        }
+
+        impl<'a, T> Iter<'a, T> {
+            /// The rest of the slice: what `as_str` is to `Chars`.
+            pub fn as_slice(&self) -> &'a [T] {
+                &self.data[self.at..]
+            }
+
+            /// How many elements are left.
+            pub fn len(&self) -> usize {
+                self.data.len() - self.at
+            }
+        }
+
+        /// The walk a `for` loop drives: each turn is one `next`, and the item is
+        /// the element where it sits rather than a copy.
+        impl<'a, T> core::iter::Iterator for Iter<'a, T> {
+            type Item = &'a T;
+
+            fn next(&mut self) -> Option<&'a T> {
+                if self.at >= self.data.len() {
+                    return None;
+                }
+                let item = &self.data[self.at];
+                self.at += 1;
+                Some(item)
+            }
+        }
+    }
+"#;
+
 /// [`CORE_PRELUDE_AFTER_PTR`] after the `core::marker` module: `core::iter`.
 const CORE_PRELUDE_AFTER_MARKER: &str = r#"// `core::iter`: the trait a `for` loop and `Vec::from_iter` name. rustc's
 // `IntoIterator` has an item and an iterator type; this build declares both so a
@@ -3904,6 +3956,10 @@ pub(crate) struct Floor {
     /// `alloc::vec::IntoIter`, the owned walk of a vector: only a crate that writes
     /// the type parses it.
     pub vec_into_iter: bool,
+    /// `core::slice::Iter`, the borrowed walk of a slice: named in a signature by
+    /// `proc-macro2`'s `RcVec::iter` and syn's `Punctuated`, and parsed by no crate
+    /// that does not write it.
+    pub slice_iter: bool,
     pub alloc: crate::prelude::AllocModules,
     /// Whether this crate is a `--crate-type proc-macro` build. It is the one
     /// thing that decides *which* `proc_macro` surface is spliced: outside a
@@ -3943,6 +3999,7 @@ impl Floor {
             proc_macro: true,
             exact_size: true,
             vec_into_iter: true,
+            slice_iter: true,
             alloc: crate::prelude::AllocModules { sync: true, collections: true, ffi: true },
             proc_macro_build: false,
         }
@@ -3979,6 +4036,7 @@ fn floor_parts(wants: Floor) -> Vec<(&'static str, &'static str, bool)> {
         ("debug", CORE_DEBUG_IMPLS, wants.builders || wants.debug_format),
         ("exact_size", CORE_EXACT_SIZE_ITER, wants.exact_size),
         ("hashers", CORE_HASHERS, wants.hash),
+        ("slice_iter", CORE_SLICE_ITER, wants.slice_iter),
         ("scalars", CORE_SCALAR_ROWS, wants.scalar_rows),
         ("atomic", CORE_ATOMIC, wants.atomic),
         ("alloc_reexports", CORE_ALLOC_REEXPORTS, with_alloc),
@@ -4043,6 +4101,7 @@ fn splice_floor(wants: Floor) -> String {
             + stripped(CORE_PRELUDE_AFTER_SCALARS)
             + if wants.casemap { stripped(CORE_CASEMAP) } else { 0 }
             + if wants.hash { stripped(CORE_HASHERS) } else { 0 }
+            + if wants.slice_iter { stripped(CORE_SLICE_ITER) } else { 0 }
             + stripped(CORE_PRELUDE_AFTER_SYNC)
             + if wants.arch { stripped(CORE_ARCH) } else { 0 }
             + if wants.alloc_crate {
@@ -4120,6 +4179,9 @@ fn splice_floor(wants: Floor) -> String {
         crate::prelude::push_without_comment_lines(&mut text, CORE_HASHERS);
     }
     crate::prelude::push_without_comment_lines(&mut text, CORE_PRELUDE_AFTER_HASHES);
+    if wants.slice_iter {
+        crate::prelude::push_without_comment_lines(&mut text, CORE_SLICE_ITER);
+    }
     // The scalar rows sit where the one floor text had them, between the trait and
     // `str` impl above and the rest of the floor below, so the splice order is the
     // text order a crate saw before the split. They go through the same
@@ -5597,6 +5659,7 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
                     // `core::str` and the surface's `std::str` are one decision.
                     text: false,
                     exact_size: crate::prelude::names_exact_size(texts.clone()),
+                    slice_iter: crate::prelude::names_slice_iter(texts.clone()),
                     num: crate::prelude::names_num(texts.clone()),
                     hint: crate::prelude::names_hint(texts.clone()),
                     marker: crate::prelude::names_marker(texts.clone()),
