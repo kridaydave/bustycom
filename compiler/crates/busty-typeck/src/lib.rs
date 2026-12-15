@@ -4144,6 +4144,45 @@ impl<'a> Checker<'a> {
         }
     }
 
+    /// A bare-name `let` head that is a pattern and has no initialiser: the
+    /// annotation is still the type it is read against, so `let None: Option<u8>;`
+    /// is rustc's `E0005` and `let U: u8;` its `E0308`. A pattern that covers the
+    /// whole annotation (`let U: U;`) binds nothing and is accepted, which is why
+    /// the caller keeps a binding path for it.
+    ///
+    /// The pattern is judged against a local typed as the annotation and holding
+    /// nothing: no value is written to match, and nothing is lowered from it.
+    fn check_let_head_without_value(&mut self, name: &str, span: Span, declared: Ty) -> Result<(), ()> {
+        let whole_ty = self.representative(declared);
+        let scrutinee = self.locals.len() as LocalId;
+        self.locals.push(LocalDecl {
+            name: "<scrutinee>".to_owned(),
+            ty: whole_ty,
+            mutable: false,
+            param: false,
+            span,
+            scope: *self.scopes.last().unwrap_or(&0),
+            moved: false,
+            moved_paths: Vec::new(),
+            init: true,
+            assigned: true,
+            untyped: false,
+        });
+        let pattern = PatTree::Binding { name: name.to_owned(), mutable: false, by_ref: None, span };
+        let checked = self.check_pattern(&pattern, whole_ty, whole_ty, scrutinee, BindMode::Value, None);
+        self.locals.truncate(scrutinee as usize);
+        let checked = checked?;
+        if !covers_every_value(self.res, self.store, &checked, whole_ty) {
+            self.diags.error(
+                Code::REFUTABLE_LET,
+                span,
+                "refutable pattern in local binding: `let` bindings require an irrefutable pattern".to_owned(),
+            );
+            return Err(());
+        }
+        Ok(())
+    }
+
     /// The enum and variant a *path* names, when the last segment is a variant
     /// some module bound: one answer for the bare name and for a module-qualified
     /// `m::V`, since a variant a module imported is a value under that module.
@@ -7011,47 +7050,70 @@ self.is_place(base)
                 // the `E0308` of a pattern over the wrong type. The front end parses
                 // both shapes as one identifier, so the statement goes to the
                 // pattern path here, where those codes are decided. A `mut` binding
-                // can never be a pattern: rustc refuses it as `E0530`, and a
-                // binding written with no initialiser has no value to match.
-                if ty.is_none() {
-                    match self.let_head_pattern(name) {
-                        // A name a binding may not take at all — a tuple variant,
-                        // a tuple struct, a built-in constructor — and a `mut`
-                        // binding over a pattern name: rustc's `E0530`, which names
-                        // the construct the name already belongs to.
-                        Some(LetHead::Shadowed(what)) => {
-                            self.diags.error(
-                                Code::SHADOWED_STRUCT,
-                                *name_span,
-                                format!("let bindings cannot shadow {what}s: `{name}` already names one"),
-                            );
-                            return Err(());
-                        }
-                        Some(LetHead::Pattern(what)) if *mutable => {
-                            self.diags.error(
-                                Code::SHADOWED_STRUCT,
-                                *name_span,
-                                format!("let bindings cannot shadow {what}s: `{name}` already names one"),
-                            );
-                            return Err(());
-                        }
-                        Some(LetHead::Pattern(_)) => {
-                            if let Some(init) = init {
-                                let pattern = PatTree::Binding {
-                                    name: name.clone(),
-                                    mutable: false,
-                                    by_ref: None,
-                                    span: *name_span,
-                                };
-                                let rewritten = StmtTree {
-                                    span: stmt.span,
-                                    form: StmtForm::LetPat(Box::new(LetPatStmt { pattern, init: init.clone(), otherwise: None })),
-                                };
-                                return self.check_stmt(&rewritten);
-                            }
-                        }
-                        None => {}
+                // can never be a pattern: rustc refuses it as `E0530`. A binding
+                // written with no initialiser has no value to match.
+                //
+                // A written type is no shelter from any of it: it is the type the
+                // pattern is read against, which is why `let None: Option<u8> = a;`
+                // is the same `E0005` and `let mut None: Option<u8> = a;` the same
+                // `E0530` as their unannotated spellings.
+                let declared = match ty {
+                    None => None,
+                    Some(ty) => match self.ty_of(ty, stmt.span) {
+                        Some(ty) => Some(ty),
+                        None => return Err(()),
+                    },
+                };
+                match self.let_head_pattern(name) {
+                    // A name a binding may not take at all — a tuple variant,
+                    // a tuple struct, a built-in constructor — and a `mut`
+                    // binding over a pattern name: rustc's `E0530`, which names
+                    // the construct the name already belongs to.
+                    Some(LetHead::Shadowed(what)) => {
+                        self.diags.error(
+                            Code::SHADOWED_STRUCT,
+                            *name_span,
+                            format!("let bindings cannot shadow {what}s: `{name}` already names one"),
+                        );
+                        return Err(());
                     }
+                    Some(LetHead::Pattern(what)) if *mutable => {
+                        self.diags.error(
+                            Code::SHADOWED_STRUCT,
+                            *name_span,
+                            format!("let bindings cannot shadow {what}s: `{name}` already names one"),
+                        );
+                        return Err(());
+                    }
+                    Some(LetHead::Pattern(_)) => match (init, declared) {
+                        (Some(init), _) => {
+                            let pattern = PatTree::Binding {
+                                name: name.clone(),
+                                mutable: false,
+                                by_ref: None,
+                                span: *name_span,
+                            };
+                            let rewritten = StmtTree {
+                                span: stmt.span,
+                                form: StmtForm::LetPat(Box::new(LetPatStmt {
+                                    pattern,
+                                    ty: ty.clone(),
+                                    init: init.clone(),
+                                    otherwise: None,
+                                })),
+                            };
+                            return self.check_stmt(&rewritten);
+                        }
+                        // `let U: U;` binds nothing and is a pattern that covers
+                        // its own type; `let None: Option<u8>;` is `E0005` and
+                        // `let U: u8;` `E0308`, decided against the annotation
+                        // because no value is written to match.
+                        (None, Some(declared)) => {
+                            self.check_let_head_without_value(name, *name_span, declared)?;
+                        }
+                        (None, None) => {}
+                    },
+                    None => {}
                 }
                 // A binding is a place with a size, so an annotation that holds the
                 // unsized type by value is `E0277` in rustc — `let x: Option<CStr> =
@@ -7071,13 +7133,6 @@ self.is_place(base)
                         return Err(());
                     }
                 }
-                let declared = match ty {
-                    None => None,
-                    Some(ty) => match self.ty_of(ty, stmt.span) {
-                        Some(ty) => Some(ty),
-                        None => return Err(()),
-                    },
-                };
                 // `let x;` — the binding exists now and holds nothing; an
                 // assignment in a later statement of the block (or of a branch
                 // every path takes) is what fills it, and reading it before then
@@ -7147,16 +7202,59 @@ self.is_place(base)
             }
             }
             StmtForm::LetPat(payload) => {
-                let LetPatStmt { pattern, init, otherwise } = &**payload;
+                let LetPatStmt { pattern, ty, init, otherwise } = &**payload;
 {
+                // A `let … else` head is a pattern, and its `else` is exactly what
+                // makes a refutable one legal — `let None = a else { return; };`
+                // compiles. The name alone is another matter: one that belongs to
+                // a constructor is no binding's to take, and an `else` clause does
+                // not make it one. rustc decides that before the pattern is read,
+                // as `E0530`, and answers the tuple-struct spelling with the `let`
+                // sentence the pattern path would have given the `match` one.
+                if let PatTree::Binding { name, mutable, span, .. } = pattern {
+                    match self.let_head_pattern(name) {
+                        Some(LetHead::Shadowed(what)) => {
+                            self.diags.error(
+                                Code::SHADOWED_STRUCT,
+                                *span,
+                                format!("let bindings cannot shadow {what}s: `{name}` already names one"),
+                            );
+                            return Err(());
+                        }
+                        Some(LetHead::Pattern(what)) if *mutable => {
+                            self.diags.error(
+                                Code::SHADOWED_STRUCT,
+                                *span,
+                                format!("let bindings cannot shadow {what}s: `{name}` already names one"),
+                            );
+                            return Err(());
+                        }
+                        _ => {}
+                    }
+                }
                 // `let _ = expr;` binds nothing, and rustc's wildcard moves
                 // nothing either: the value a temporary holds is dropped where the
                 // statement ends, and a *place* is left untouched and usable. The
                 // move flags are put back so nothing is recorded as moved; MIR
                 // decides what to emit for each of the two shapes.
+                // A written type is the pattern's type as much as the
+                // initialiser's, and a bare pattern head reaches here with one:
+                // `let None: Option<u8> = a;` matches against the annotation, not
+                // against whatever `a` happens to be.
+                let declared = match ty {
+                    None => None,
+                    Some(ty) => match self.ty_of(ty, stmt.span) {
+                        Some(ty) => Some(ty),
+                        None => return Err(()),
+                    },
+                };
                 let wildcard = matches!(pattern, PatTree::Wild);
                 let before = self.move_flags();
-                let init = self.check_expr(init, None)?;
+                let init = self.check_expr(init, declared)?;
+                let init = match declared {
+                    Some(want) => self.coerce(stmt.span, want, init)?,
+                    None => init,
+                };
                 if wildcard {
                     // A wildcard cannot fail, so its clause can never run — but
                     // rustc still requires it to diverge, and a block that
@@ -27272,10 +27370,17 @@ self.is_place(base)
                     // truncating it leaves the tree naming a local that no longer
                     // exists, which is the panic `let (Some(1) | Some(2)) = a;` and
                     // `match a { Some(1) | Some(2) => … }` used to reach.
-                    let unshared_payload = pattern_locals(&pattern)
-                        .into_iter()
-                        .any(|local| self.locals[local as usize].name.is_empty());
-                    if !unshared_payload {
+                    //
+                    // The keep is per local, and a named one in the same alternative
+                    // keeps its slot but not its name: a name left standing beside a
+                    // kept slot would shadow the shared binding the tree now reads.
+                    // `Some((1, x) | (x, 2))` — which rustc accepts — is the shape
+                    // where that local would win.
+                    if self.locals[mark..].iter().any(|local| local.name.is_empty()) {
+                        for local in &mut self.locals[mark..] {
+                            local.name.clear();
+                        }
+                    } else {
                         self.locals.truncate(mark);
                     }
                     checked.push(pattern);
