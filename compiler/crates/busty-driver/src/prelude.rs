@@ -5687,6 +5687,19 @@ pub fn names_range_syntax<'a>(texts: impl Iterator<Item = &'a str>) -> bool {
     texts.into_iter().any(|text| text.contains(".."))
 }
 
+/// Whether the crate names `Box`: the one shape a bound on a boxed type can be
+/// about. The box is a builtin type of this compiler rather than a floor
+/// declaration, so its impl rows are spliced by this scan rather than by a
+/// module a crate imports — and `hello`, which names no box, pays for none of
+/// them.
+pub fn names_boxed<'a>(texts: impl Iterator<Item = &'a str>) -> bool {
+    let mut words: std::collections::HashSet<&'a str> = std::collections::HashSet::new();
+    for text in texts {
+        collect_words(text, &mut words);
+    }
+    words.contains("Box")
+}
+
 pub fn names_rc<'a>(texts: impl Iterator<Item = &'a str>) -> bool {
     let mut words: std::collections::HashSet<&'a str> = std::collections::HashSet::new();
     for text in texts {

@@ -1835,6 +1835,9 @@ fn register_environment(
             transparent: false,
             // A tuple this build synthesises has no `repr` to read an alignment from.
             align: 0,
+            // Nor an order to derive one from: its slots are the order it was
+            // built in, and its layout is this build's own either way.
+            c_order: true,
         },
     );
 }
@@ -5025,7 +5028,7 @@ impl<'a> Checker<'a> {
                 }
                 continue;
             }
-            let answer = self.res.bound_answer(ty, bound.trait_def, &bound.args, &[]);
+            let answer = self.res.bound_answer(self.store, ty, bound.trait_def, &bound.args, &[]);
             let name = self.res.trait_name(self.store, bound.trait_def);
             if let Some((code, message)) = bound_failure(answer, self.shown(ty), name) {
                 self.diags.error(code, info.span, message);
@@ -6633,7 +6636,7 @@ impl<'a> Checker<'a> {
     /// instance, which a call to a function never does.
     fn report_broken_bounds(&mut self, template: DefId, args: &[Ty], span: Span) -> bool {
         let params = self.res.params(template).to_vec();
-        let broken = self.res.broken_bounds_with(self.store, template, args);
+        let broken = self.res.broken_bounds(self.store, template, args);
         let found = broken.into_iter().find(|(arg, bound, _)| bound_really_broken(self.res, self.store, *arg, *bound));
         let Some((arg, bound, bound_args)) = found else {
             return true;
@@ -6666,7 +6669,7 @@ impl<'a> Checker<'a> {
         span: Span,
         params: &[busty_resolve::GenericParam],
     ) -> bool {
-        let answer = self.res.bound_answer(arg, bound, bound_args, args);
+        let answer = self.res.bound_answer(self.store, arg, bound, bound_args, args);
         let name = self.res.bound_name(bound, bound_args, params);
         let Some((code, message)) = bound_failure(answer, self.shown(arg), name) else {
             return false;
@@ -7052,7 +7055,26 @@ impl<'a> Checker<'a> {
     }
 
     fn layout_index(&self, def: DefId, variant: u32, field: u32) -> Option<u32> {
-        self.res.layout(def).and_then(|layout| layout.llvm_index(variant, field))
+        self.res
+            .layout(def)
+            .and_then(|layout| layout.llvm_index(variant, field, &self.res.layouts, &self.store.tuples, &self.store.pointees))
+    }
+
+    /// The def whose layout decides a field's slot, given a type and the template
+    /// `decompose` read out of it.
+    ///
+    /// `decompose` answers the *template*, which is the right def to read a field's
+    /// name and declared type from — but a repr(Rust) payload's member order is a
+    /// function of its settled field types, and a template's parameters are not
+    /// settled: `H<T> { a: u8, b: T, c: u16 }` orders `b` first whatever `T` is,
+    /// while `H<u32>` orders `c` first. A slot read from the template is then a slot
+    /// the aggregate the backend declares does not have, so the type's own
+    /// instantiation answers whenever it has a layout.
+    fn slot_def(&self, ty: Ty, template: DefId) -> DefId {
+        match self.representative(ty) {
+            Ty::Adt(def) if def != template && self.res.layout(def).is_some() => def,
+            _ => template,
+        }
     }
 
     /// Whether a path's first segment puts it in associated-type position: `Self`
@@ -7267,7 +7289,14 @@ impl<'a> Checker<'a> {
             );
             return Err(());
         }
-        let Some(llvm) = self.layout_index(def, 0, index) else { return Err(()) };
+        // The place carries the field's **declared** index, not its slot: a
+        // repr(Rust) payload's member order is a function of its settled field
+        // types, and this type may still hold an inference variable
+        // (`let a = One { s1: 3, v1: 7u8 }; a.s1` is read before `V` settles), so a
+        // slot baked here would be a guess the backend's settled layout can
+        // disagree with. Codegen maps the declared index onto the member, where
+        // the type is final.
+        let llvm = index;
         let declared = adt.variants[0].fields[index as usize].ty;
         // A field declared `&'a T` may be read at an instantiation that still holds
         // the open variable: a call settles the impl's parameter from its argument,
@@ -9063,7 +9092,7 @@ self.is_place(base)
         let want_name = self.res.ty_name(want);
         // A bound that re-asks itself is not a subject that implements nothing:
         // rustc names the cycle (E0275) and never reaches the binding question.
-        let answer = self.res.bound_answer(arg, trait_def, &[], &[]);
+        let answer = self.res.bound_answer(self.store, arg, trait_def, &[], &[]);
         if let Some(reported) = bound_failure(answer, arg_name.clone(), trait_name.clone()) {
             return reported;
         }
@@ -12640,6 +12669,9 @@ self.is_place(base)
         if !self.judge_intrinsic_call(def, &settled.0, span) {
             return Err(());
         }
+        if !self.refuse_unordered_tuple_size(def, &settled_inst, span) {
+            return Err(());
+        }
         Ok(settled)
     }
 
@@ -12667,6 +12699,49 @@ self.is_place(base)
             },
             _ => false,
         }
+    }
+
+    /// `size_of` on a tuple whose repr(Rust) layout this build does not produce.
+    ///
+    /// A tuple is a `repr(Rust)` struct whose fields are numbered, so rustc
+    /// reorders its elements by alignment exactly as it reorders a struct's
+    /// fields: `(u8, u64, u16)` is 16 bytes there and 24 here. This build lays a
+    /// tuple out in declaration order and reads it back the same way, so the
+    /// program itself is consistent and the only place the difference shows is the
+    /// number `size_of` prints — which is why the call is refused rather than
+    /// answered with a size rustc never gives. A tuple whose two orders agree
+    /// (`(u8, u64)` is 16 either way) is answered, and a struct's fields *are*
+    /// laid out the way rustc does, so this is the one shape that has to refuse.
+    fn refuse_unordered_tuple_size(&mut self, def: DefId, inst: &[Ty], span: Span) -> bool {
+        let name = self.store.def_name(def).unwrap_or_default().to_owned();
+        // The prelude's own `size_of`/`size_of_val`, not a crate's function of the
+        // same name: the file says which library a def belongs to.
+        let in_prelude = self.store.defs.get(def as usize).is_some_and(|row| self.prelude.contains(&row.file));
+        if !in_prelude || !matches!(name.as_str(), "size_of" | "size_of_val") {
+            return true;
+        }
+        let Some(ty) = inst.first().copied() else { return true };
+        let ty = self.settled(ty);
+        // `size_of_val` takes `&T`, and the intrinsic's table is read by the size
+        // this call asks for: the pointee is the type being sized.
+        let sized = match self.reference_pointee(ty) {
+            Some(pointee) if name == "size_of_val" => pointee,
+            _ => ty,
+        };
+        let layouts = &self.res.layouts;
+        let (tuples, pointees) = (&self.store.tuples, &self.store.pointees);
+        if !busty_store::size_disagrees_with_rustc(sized, layouts, tuples, pointees) {
+            return true;
+        }
+        let shown = self.shown(sized);
+        self.diags.error(
+            Code::UNSUPPORTED,
+            span,
+            format!(
+                "`{name}` of {shown}, which rustc lays out in a different order: a tuple's elements are stored in declaration order in this build and sorted by alignment in rustc, so the answer here would be a size rustc never gives. A struct's fields are laid out the way rustc does, so a struct with the same fields is sized correctly"
+            ),
+        );
+        false
     }
 
     /// The rules an intrinsic's *instantiation* has to keep, which a signature
@@ -13390,7 +13465,7 @@ self.is_place(base)
             );
             return Err(());
         };
-        if !self.res.implements(concrete, trait_def) {
+        if !self.res.implements(self.store, concrete, trait_def) {
             let trait_name = self.res.trait_name(self.store, trait_def);
             let ty_name = self.shown(concrete);
             self.diags.error(
@@ -21380,7 +21455,7 @@ self.is_place(base)
             }
         }
         let Some(from_def) = self.res.builtin_trait_def("From") else { return Ok(None) };
-        if !self.res.implements_args(target, from_def, &[recv_ty], &[], &[]) {
+        if !self.res.implements_args(self.store, target, from_def, &[recv_ty], &[], &[]) {
             return Ok(None);
         }
         let Some((method, inst)) = self.conversion_method(target, from_def, &[recv_ty], "from", span) else {
@@ -21714,7 +21789,7 @@ self.is_place(base)
             self.diags.rewind(mark);
             return Ok(None);
         };
-        if !self.res.implements_args(base_ty, asref_def, &[target], &[], &[]) {
+        if !self.res.implements_args(self.store, base_ty, asref_def, &[target], &[], &[]) {
             self.diags.rewind(mark);
             return Ok(None);
         }
@@ -24847,7 +24922,10 @@ self.is_place(base)
                     for projection in &place.projections {
                         let TProjection::Field(index) = projection else { break };
                         let next = match self.representative(ty) {
-                            Ty::Adt(def) => self.res.layout(def).and_then(|layout| layout.field_ty(*index)),
+                            Ty::Adt(def) => self
+                                .res
+                                .layout(def)
+                                .and_then(|layout| layout.field_ty(*index, &self.res.layouts, &self.store.tuples, &self.store.pointees)),
                             _ => None,
                         };
                         let Some(next) = next else { break };
@@ -25419,6 +25497,9 @@ self.is_place(base)
             }],
             transparent: false,
             align: 0,
+            // A closure's environment is synthesised here and never read by
+            // `size_of`: its slots are the order the captures were added in.
+            c_order: true,
         });
         // The env pointer's type: `Ty::Ptr` over the environment's own type, which
         // is what lets a capture be an ordinary `Deref, Field, Deref` place.
@@ -27758,7 +27839,10 @@ self.is_place(base)
                         }
                     }
                     let next = match self.representative(ty) {
-                        Ty::Adt(def) => self.res.layout(def).and_then(|layout| layout.field_ty(*index)),
+                        Ty::Adt(def) => self
+                            .res
+                            .layout(def)
+                            .and_then(|layout| layout.field_ty(*index, &self.res.layouts, &self.store.tuples, &self.store.pointees)),
                         _ => None,
                     };
                     if let Some(next) = next {
@@ -29260,7 +29344,7 @@ self.is_place(base)
                     );
                     return Err(());
                 }
-                let layout = self.res.layout(def).ok_or(())?.clone();
+                let layout = self.res.layout(self.slot_def(scrutinee_ty, def)).ok_or(())?.clone();
                 let tagged = self.res.adt(def).is_none_or(|adt| adt.variants.len() > 1);
                 let mut bindings = Vec::new();
                 let mut nested: Vec<VariantField> = Vec::new();
@@ -29271,7 +29355,15 @@ self.is_place(base)
                         Some(at) if written >= *at => written + skipped,
                         _ => written,
                     };
-                    let slot = layout.llvm_index(variant, index as u32).ok_or(())?;
+                    // The member index for a tagged enum (its payload holds the
+                    // tag's place too), and the declared index for a struct, whose
+                    // members codegen orders.
+                    let slot = match layout.has_tag {
+                        true => layout
+                            .llvm_index(variant, index as u32, &self.res.layouts, &self.store.tuples, &self.store.pointees)
+                            .ok_or(())?,
+                        false => index as u32,
+                    };
                     let mut projections = Vec::new();
                     if mode != BindMode::Value {
                         projections.push(TProjection::Deref);
@@ -29375,7 +29467,7 @@ self.is_place(base)
                     return Err(());
                 }
                 let Some(field_tys) = self.variant_field_tys(def, &inst, variant) else { return Err(()) };
-                let layout = self.res.layout(def).ok_or(())?.clone();
+                let layout = self.res.layout(self.slot_def(scrutinee_ty, def)).ok_or(())?.clone();
                 let mut bindings = Vec::with_capacity(fields.len());
                 let nested: Vec<VariantField> = Vec::new();
                 let mut seen = vec![false; declared.fields.len()];
@@ -29403,7 +29495,12 @@ self.is_place(base)
                     }
                     seen[index] = true;
                     let ty = field_tys[index];
-                    let slot = layout.llvm_index(variant, index as u32).ok_or(())?;
+                    let slot = match layout.has_tag {
+                        true => layout
+                            .llvm_index(variant, index as u32, &self.res.layouts, &self.store.tuples, &self.store.pointees)
+                            .ok_or(())?,
+                        false => index as u32,
+                    };
                     match subpattern {
                         PatTree::Wild => {}
                         PatTree::Binding { name, mutable, by_ref: written, span } => {
@@ -32801,9 +32898,18 @@ self.function_item_of(segments)
                                         .first()
                                         .is_some_and(|variant| variant.fields.is_empty() && !variant.tuple && !variant.named);
                                 if unit {
-                                    let inst: Vec<Ty> = (0..self.res.params(value).len())
-                                        .map(|_| self.fresh_generic(span))
-                                        .collect();
+                                    // A generic unit struct's value is an
+                                    // instantiation whose arguments the context
+                                    // supplies: `W { h: ::std::marker::PhantomData }`
+                                    // on a field declared `PhantomData<u8>` is the
+                                    // field's argument, exactly as the bare spelling
+                                    // is. One open generic per parameter is what
+                                    // settles the ones nothing names.
+                                    let params = self.res.params(value).len();
+                                    let inst: Vec<Ty> = match expected.map(|ty| self.decompose(self.representative(ty))) {
+                                        Some(Some((want, args))) if want == value && args.len() == params => args,
+                                        _ => (0..params).map(|_| self.fresh_generic(span)).collect(),
+                                    };
                                     let ty = if inst.is_empty() {
                                         Ty::Adt(value)
                                     } else {
@@ -34464,7 +34570,14 @@ self.function_item_of(segments)
                 let mut fields = Vec::with_capacity(checked.len());
                 for (index, slot) in held.into_iter().enumerate() {
                     let ty = variant_def.fields[index].ty;
-                    let at = layout.llvm_index(variant, index as u32).ok_or(())?;
+                    // A struct's place names the field by its declared index and
+                    // codegen maps it onto the member; an enum's by its member index.
+                    let at = match layout.has_tag {
+                        true => layout
+                            .llvm_index(variant, index as u32, &self.res.layouts, &self.store.tuples, &self.store.pointees)
+                            .ok_or(())?,
+                        false => index as u32,
+                    };
                     let mut place = match slot {
                         Some(local) => TPlace { local, projections: Vec::new() },
                         None => {
@@ -35792,7 +35905,7 @@ impl Finalize<'_> {
                 if self.reported_bounds.contains(&id) {
                     return ty;
                 }
-                for (arg, bound, bound_args) in self.res.broken_bounds(def, &args) {
+                for (arg, bound, bound_args) in self.res.broken_bounds(self.store, def, &args) {
                     if !bound_really_broken(self.res, self.store, arg, bound) {
                         continue;
                     }
@@ -36090,7 +36203,7 @@ impl Finalize<'_> {
                 // names the cycle (E0275) instead of saying the type does not
                 // implement the trait (E0277), and a program it reports that way
                 // gets the same sentence here.
-                let answer = self.res.bound_answer(*arg, bound, bound_args, &args);
+                let answer = self.res.bound_answer(self.store, *arg, bound, bound_args, &args);
                 if answer == busty_resolve::BoundAnswer::Overflow {
                     let name = self.res.bound_name(bound, bound_args, &params);
                     if let Some((code, message)) = bound_failure(answer, self.res.ty_name(*arg), name) {
@@ -38005,7 +38118,7 @@ fn failing_member(
     bound_args: &[Ty],
     subst: &[Ty],
 ) -> Option<(Ty, Ty)> {
-    let holds = |member: Ty| res.bound_holds_in(member, bound, bound_args, subst);
+    let holds = |member: Ty| res.bound_holds_in(store, member, bound, bound_args, subst);
     match ty {
         Ty::Tuple(index) => store.tuple_of(index)?.iter().copied().find_map(|member| {
             if holds(member) {
@@ -38040,7 +38153,7 @@ fn report_unmet_bound(
     // so it is refused by name, naming the lifetime the impl wrote and the binder
     // the use asked for.
     if let Some(lifetime) = res.higher_ranked_breaks(arg, bound) {
-        if res.bound_holds_in(arg, bound, bound_args, subst) {
+        if res.bound_holds_in(store, arg, bound, bound_args, subst) {
             let name = res.bound_name(bound, &settled_bound_args(res, bound_args, subst), params);
             refusal(
                 diags,
