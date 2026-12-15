@@ -25645,6 +25645,27 @@ self.is_place(base)
                     );
                     return Err(());
                 }
+                // A `&p` pattern takes a shared borrow, so a writable one does not
+                // match it: rustc's `match r { &x => .. }` over `r: &mut u8` is
+                // `E0308`. The mutability is on the spelling the pattern sees, or —
+                // when the scrutinee was walked before the arms saw it — on the
+                // scrutinee's own type, which is what `whole_ty` carries.
+                let writable = match self.representative(scrutinee_ty) {
+                    Ty::Ref { mutable, .. } | Ty::PrimRef { mutable, .. } | Ty::RefTo { mutable, .. } | Ty::OptRef { mutable, .. } => mutable,
+                    _ if deref => match self.representative(whole_ty) {
+                        Ty::Ref { mutable, .. } | Ty::PrimRef { mutable, .. } | Ty::RefTo { mutable, .. } => mutable,
+                        _ => false,
+                    },
+                    _ => false,
+                };
+                if writable {
+                    self.diags.error(
+                        Code::TYPE_MISMATCH,
+                        *span,
+                        "mismatched types: a `&` pattern takes a shared borrow, and the value matched here is a `&mut`",
+                    );
+                    return Err(());
+                }
                 // A reference scrutinee is walked before the patterns see it —
                 // `match r` hands its arms the value behind `r`, which is what the
                 // caller's `deref` flag says — so a spelling that still names the
@@ -25682,7 +25703,7 @@ self.is_place(base)
                         Code::MOVE_OUT_OF_REF,
                         *span,
                         format!(
-                            "cannot move out of a shared reference: a `&` pattern binds the pointee `{}` by value, and the borrow keeps the owner",
+                            "cannot move out of a shared reference: this `&` pattern reads the pointee `{}` out of the borrow and that pointee is not `Copy`, so the read would leave two owners of what it holds",
                             self.shown(pointee)
                         ),
                     );
