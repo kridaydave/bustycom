@@ -23,10 +23,13 @@
 //!   opaque parser and no backtracking; this module backtracks, which accepts
 //!   some ambiguous matchers rustc rejects and never rejects one it accepts.
 //! - **Hygiene**: a rename rather than a syntax context. The names a transcriber
-//!   *binds* (a `let` binding, a `fn` parameter, a closure parameter) are made
-//!   unique per expansion, so
+//!   *binds* (a `let` binding, a `fn` parameter, a closure parameter, a loop
+//!   label) are made unique per expansion, so
 //!   they cannot be shadowed by — or shadow — a name at the call site, which is
-//!   what rustc's mixed-site hygiene gives those same names. Field, method and
+//!   what rustc's mixed-site hygiene gives those same names. A label is renamed
+//!   together with every `break`/`continue` in the same transcriber that names
+//!   it, so a loop a transcriber wraps around a caller's tokens is one the caller
+//!   cannot break out of by name. Field, method and
 //!   path names are not renamed (they are not bindings), and a name bound in a
 //!   *pattern* is refused by name rather than renamed, because renaming it means
 //!   rewriting the arm it belongs to. `compiler/corpus/README.md` says which.
@@ -1719,6 +1722,50 @@ impl Renamer {
                     out.push(items[at].clone());
                     at += 1;
                 }
+                // A loop label is a name a transcriber *binds*, exactly as a `let`
+                // is, and rustc's mixed-site hygiene gives it the definition's
+                // context: the `'outer` in `'outer: loop { … }` a transcriber writes
+                // is invisible to a `break 'outer` the call site wrote, and a
+                // `break 'outer` the transcriber writes reaches only a label the
+                // transcriber also wrote. This build carries no context, so the name
+                // carries it instead: a label the transcriber defines is made unique
+                // per expansion and every `break`/`continue` in the same transcriber
+                // that names it is rewritten to the fresh name. A label the
+                // transcriber does not define keeps its spelling and resolves where
+                // the program's text puts it, which is where every free name in a
+                // transcriber already resolves.
+                Transcriber::Token(TokenTree::Punct(tick))
+                    if tick.as_char() == '\''
+                        && matches!(items.get(at + 1), Some(Transcriber::Token(TokenTree::Ident(_)))) =>
+                {
+                    let Some(Transcriber::Token(TokenTree::Ident(written))) = items.get(at + 1) else { unreachable!() };
+                    // A definition is `'name:` in front of a loop's head. A lifetime
+                    // anywhere else — `&'a u8`, `fn f<'a>`, the bound in `where 'a:
+                    // 'b` — names a type and keeps its spelling.
+                    let defines = matches!(items.get(at + 2), Some(Transcriber::Token(TokenTree::Punct(colon))) if colon.as_char() == ':')
+                        && matches!(items.get(at + 3), Some(Transcriber::Token(TokenTree::Ident(head))) if matches!(head.to_string().as_str(), "loop" | "while" | "for"));
+                    // A label a jump names. `'name` on a `break` or a `continue` is
+                    // always a label, never a lifetime.
+                    let jump = at.checked_sub(1).and_then(|back| items.get(back));
+                    let uses = matches!(jump, Some(Transcriber::Token(TokenTree::Ident(word))) if matches!(word.to_string().as_str(), "break" | "continue"));
+                    // Labels live in `scope` under their own `'`, which no identifier
+                    // can spell, so a label and a local of the same name keep apart.
+                    let key = format!("'{written}");
+                    if defines {
+                        let fresh = self.name(written);
+                        scope.push((key, fresh.to_string()));
+                        out.push(items[at].clone());
+                        out.push(Transcriber::Token(TokenTree::Ident(fresh)));
+                        at += 2;
+                        continue;
+                    }
+                    out.push(items[at].clone());
+                    match uses.then(|| scope.iter().rev().find(|(name, _)| name == &key).map(|(_, fresh)| fresh.clone())).flatten() {
+                        Some(fresh) => out.push(Transcriber::Token(TokenTree::Ident(proc_macro2::Ident::new(&fresh, written.span())))),
+                        None => out.push(items[at + 1].clone()),
+                    }
+                    at += 2;
+                }
                 Transcriber::Token(TokenTree::Ident(word)) if word == "fn" => {
                     out.push(items[at].clone());
                     at += 1;
@@ -2187,6 +2234,39 @@ mod tests {
         assert_eq!(
             expand("macro_rules! m { ($s:expr) => {{ let go = $s.go(); go }} }", "s").unwrap(),
             "{ let go__macro0_1 = s . go () ; go__macro0_1 }"
+        );
+    }
+
+    #[test]
+    fn a_label_a_transcriber_defines_is_renamed_and_its_jumps_move_with_it() {
+        // `'outer` is the transcriber's own name, so it moves with the expansion:
+        // a `break 'outer` the *call site* wrote no longer names it, which is
+        // rustc's E0426, and the expansion's own `break 'outer` still does.
+        assert_eq!(
+            expand("macro_rules! m { ($($b:tt)*) => { 'outer: loop { $($b)* } } }", "break 'outer;").unwrap(),
+            "'outer__macro0_1 : loop { break 'outer ; }"
+        );
+        // A label the transcriber only *reads* is a free name, like every other
+        // free name in a transcriber: it keeps its spelling and resolves where the
+        // call site put it.
+        assert_eq!(
+            expand("macro_rules! m { () => { loop { break 'other; } } }", "").unwrap(),
+            "loop { break 'other ; }"
+        );
+        // A label and a local of the same name are different names, and both move.
+        assert_eq!(
+            expand("macro_rules! m { ($v:expr) => {{ let x = $v; 'x: loop { break 'x; } }} }", "1").unwrap(),
+            "{ let x__macro0_1 = 1 ; 'x__macro0_2 : loop { break 'x__macro0_2 ; } }"
+        );
+        // A lifetime is not a label: a struct's own name, a reference and a
+        // `where` bound keep their spelling, because none of them is a loop's head.
+        assert_eq!(
+            expand("macro_rules! m { () => { struct S<'a> { r: &'a u8 } } }", "").unwrap(),
+            "struct S <'a > { r : &'a u8 }"
+        );
+        assert_eq!(
+            expand("macro_rules! m { () => { fn f<'a, 'b>() where 'a: 'b {} } }", "").unwrap(),
+            "fn f <'a , 'b > () where 'a : 'b { }"
         );
     }
 

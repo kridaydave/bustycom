@@ -411,8 +411,27 @@ class SimulationTest(unittest.TestCase):
         self.assertFalse(result["ok"], "the old layout merged cleanly, so nothing here was ever a conflict")
         for order in result["orders"]:
             with self.subTest(into=order["into"]):
-                self.assertTrue(order["conflicts"], "no conflict reported where the old layout had them")
-                self.assertIn("conformance/floor.json", order["conflicts"])
+                self.assertEqual([path for path in check_derived.PRE_CHANGE_SHARED
+                                  if path not in order["conflicts"]], [],
+                                 "the old layout stopped conflicting in a file it shared")
+        self.assertEqual(check_derived.control_problems(result), [],
+                         "the control's own verdict refuses the layout it is the control for")
+
+    def test_the_control_refuses_a_layout_that_stopped_conflicting(self):
+        """The control is a claim, so it has to be able to fail.
+
+        `--simulate --legacy` exits 0 in CI, and a mode that exits 0 on every tree is
+        a mode that proves nothing — the phrase it replaced (`grep -q 'conflicted in'`)
+        passed on any conflict at all. One of the four files dropping out of one order
+        is enough for the control to refuse, and it names the file.
+        """
+        result = check_derived.simulate(legacy=True)
+        result["orders"][0]["conflicts"].remove("conformance/floor.json")
+        problems = check_derived.control_problems(result)
+        self.assertTrue(any("conformance/floor.json" in problem for problem in problems), problems)
+        result["carried"] = []
+        self.assertTrue(any("carries conformance/floor.json" in problem
+                            for problem in check_derived.control_problems(result)), problems)
 
 
 class MasterPushRuleTest(unittest.TestCase):

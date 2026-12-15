@@ -275,6 +275,11 @@ pub enum Rvalue {
     /// `ptr::copy[_nonoverlapping](src, dst, count)`; `overlapping` is the
     /// `copy` spelling, whose regions may overlap.
     PtrCopy { src: Operand, dst: Operand, count: Operand, overlapping: bool },
+    /// `ptr::write_bytes(dst, val, count)`: `count` elements of the pointee set
+    /// to the byte `val`. The count is in elements, so the length handed to a
+    /// `memset` is `count * size_of::<T>()` — the same scaling `PtrCopy` does,
+    /// with a value in place of a source.
+    PtrWriteBytes { dst: Operand, value: Operand, count: Operand },
     Call { callee: Callee, args: Vec<Operand> },
     /// A struct or enum value. `variant` is `Some` for an enum constructor, and
     /// `fields` are the payload in declaration order; codegen places each field
@@ -600,6 +605,7 @@ fn operands_of(rvalue: &Rvalue) -> Vec<&Operand> {
         },
         Rvalue::PtrOffset { value, count } => vec![value, count],
         Rvalue::PtrCopy { src, dst, count, .. } => vec![src, dst, count],
+        Rvalue::PtrWriteBytes { dst, value, count } => vec![dst, value, count],
         Rvalue::ArrayLiteral(items) => items.iter().collect(),
         Rvalue::ArrayRepeat { value, .. } => vec![value],
         Rvalue::Index { index, .. } | Rvalue::ElementRef { index, .. } => vec![index],
@@ -1319,6 +1325,13 @@ impl Builder<'_> {
                     };
                     let payload = self.temp(payload_ty);
                     self.assign(payload, Rvalue::OptionPayload(Operand::Copy(held)));
+                    // A payload that is itself a reference — `Option<&T>` where the
+                    // element row is a reference — prints the value behind it too:
+                    // rustc writes `Some(10)`, and an address is not that.
+                    let behind = match borrowed {
+                        true => None,
+                        false => elem.pointee(self.store),
+                    };
                     match (borrowed, elem) {
                         // A struct's Debug is a `fmt` call that borrows the value,
                         // and the payload *is* the address that names it, so the
@@ -1327,17 +1340,19 @@ impl Builder<'_> {
                         (true, ElemTy::Adt(def)) => {
                             self.write_adt_debug(formatter, Operand::Copy(payload), *def)?
                         }
-                        _ => {
-                            let payload = match borrowed {
-                                true => {
-                                    let read = self.temp(elem.ty(self.store));
-                                    self.assign(read, Rvalue::Deref(Operand::Copy(payload)));
-                                    read
-                                }
-                                false => payload,
-                            };
-                            self.write_debug_payload(formatter, Operand::Copy(payload), elem.ty(self.store))?;
+                        (true, _) => {
+                            let read = self.temp(elem.ty(self.store));
+                            self.assign(read, Rvalue::Deref(Operand::Copy(payload)));
+                            self.write_debug_payload(formatter, Operand::Copy(read), elem.ty(self.store))?;
                         }
+                        (false, _) => match behind {
+                            Some(behind) => {
+                                let read = self.temp(behind.ty(self.store));
+                                self.assign(read, Rvalue::Deref(Operand::Copy(payload)));
+                                self.write_debug_payload(formatter, Operand::Copy(read), behind.ty(self.store))?;
+                            }
+                            None => self.write_debug_payload(formatter, Operand::Copy(payload), elem.ty(self.store))?,
+                        },
                     }
                     self.append_lit(formatter, ")");
                     self.terminate(Terminator::Goto(join));
@@ -1779,6 +1794,17 @@ impl Builder<'_> {
         Ok(())
     }
 
+    /// The type a reference names, for a printer that must write what is behind
+    /// one rather than the address. `None` for a type that is not a reference.
+    fn debug_pointee(&self, ty: Ty) -> Option<Ty> {
+        match ty {
+            Ty::PrimRef { elem, .. } => Some(elem.ty(self.store)),
+            Ty::RefTo { pointee, .. } => self.store.pointee_of(pointee),
+            Ty::Ref { def, .. } => Some(Ty::Adt(def)),
+            _ => None,
+        }
+    }
+
     /// A struct's own Debug at a `{:?}` this build lowers itself: rustc's
     /// `Debug::fmt` takes `&self`, so the reference handed in is the argument —
     /// the struct is formatted where it lives rather than through a copy of it.
@@ -1797,6 +1823,14 @@ impl Builder<'_> {
     }
 
     fn write_debug_payload(&mut self, formatter: Operand, operand: Operand, ty: Ty) -> Result<(), ()> {
+        // A payload that is a reference prints the value behind it — rustc's
+        // `Debug for &T` forwards to `T`, so `{:?}` of a `Vec<&u8>` is the bytes
+        // and `Some(10)` is the number, never an address.
+        if let Some(behind) = self.debug_pointee(ty) {
+            let read = self.temp(behind);
+            self.assign(read, Rvalue::Deref(operand));
+            return self.write_debug_payload(formatter, Operand::Copy(read), behind);
+        }
         match ty {
             Ty::Bool => self.intrinsic(Intrinsic::WriteBool, vec![formatter, operand]),
             Ty::Int(int) => {
@@ -3555,6 +3589,14 @@ impl Builder<'_> {
                 self.assign(temp, Rvalue::PtrCopy { src, dst, count, overlapping: *overlapping });
                 Ok(Operand::Copy(temp))
             }
+            TExprKind::PtrWriteBytes { dst, value, count } => {
+                let dst = self.lower_expr(dst)?;
+                let value = self.lower_expr(value)?;
+                let count = self.lower_expr(count)?;
+                let temp = self.temp(expr.ty);
+                self.assign(temp, Rvalue::PtrWriteBytes { dst, value, count });
+                Ok(Operand::Copy(temp))
+            }
             TExprKind::Borrow { place, .. } => {
                 let temp = self.temp(expr.ty);
                 self.assign(temp, Rvalue::Borrow(self.place(place)));
@@ -4306,10 +4348,15 @@ impl Builder<'_> {
                     operands.push(self.lower_expr(arg)?);
                 }
                 let value = self.lower_expr(callee)?;
-                let callee = match callee_ty {
-                    Ty::FnItem(def) => Callee::Func(def),
-                    Ty::FnPtr(_) => Callee::Ptr(value),
-                    Ty::Closure(_) => Callee::Closure(value),
+                // An operand that *is* a function's own address is that function:
+                // the coercion from the item to a pointer moved no byte, so the
+                // call is the direct one — and the direct one is the shape a
+                // `static` holding a function's address reads as.
+                let callee = match (callee_ty, &value) {
+                    (_, Operand::FnAddr(def)) => Callee::Func(*def),
+                    (Ty::FnItem(def), _) => Callee::Func(def),
+                    (Ty::FnPtr(_), _) => Callee::Ptr(value),
+                    (Ty::Closure(_), _) => Callee::Closure(value),
                     _ => return Err(()),
                 };
                 let temp = self.temp(expr.ty);
@@ -5051,10 +5098,13 @@ impl Builder<'_> {
     /// A callable's MIR callee, from its checked type. The same three shapes
     /// `OptionFilter`'s lowering reads.
     fn callable_callee(&self, callee: Operand, ty: Ty) -> Result<Callee, ()> {
-        Ok(match ty {
-            Ty::FnItem(def) => Callee::Func(def),
-            Ty::FnPtr(_) => Callee::Ptr(callee),
-            Ty::Closure(_) => Callee::Closure(callee),
+        Ok(match (ty, &callee) {
+            // The same rule as the value call's: an operand that is a function's
+            // own address is the function.
+            (_, Operand::FnAddr(def)) => Callee::Func(*def),
+            (Ty::FnItem(def), _) => Callee::Func(def),
+            (Ty::FnPtr(_), _) => Callee::Ptr(callee),
+            (Ty::Closure(_), _) => Callee::Closure(callee),
             _ => return Err(()),
         })
     }
@@ -7363,6 +7413,11 @@ pub fn borrow_check(mir: &mut MirBody, diags: &mut Diags) -> bool {
                         Rvalue::PtrCopy { src, dst, count, .. } => {
                             read.extend(operand_local(src));
                             read.extend(operand_local(dst));
+                            read.extend(operand_local(count));
+                        }
+                        Rvalue::PtrWriteBytes { dst, value, count } => {
+                            read.extend(operand_local(dst));
+                            read.extend(operand_local(value));
                             read.extend(operand_local(count));
                         }
                         Rvalue::MakeSlice { place, .. } => read.push(place.local),

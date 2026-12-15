@@ -944,6 +944,15 @@ jobs:
         # for: how much this job staged, and what the disk looked like after. The
         # build tree goes too — the tar above is what the gate reads, so nothing
         # here has to survive this job.
+        #
+        # The removal is `scripts/remove_scratch.sh`, because this step is not the
+        # measurement and a nonzero from it used to be the lane's whole verdict:
+        # `rm -rf` racing a writer that has not drained yet exits 1 with `Directory
+        # not empty`, and this step runs under `-eo pipefail`. Run 49534863658's
+        # `selftest` read red that way thirty seconds after reporting
+        # `833 cases: 764 passed, 69 refused, 0 failed`. The script retries, and a
+        # directory that survives the retries is a warning naming the lane and this
+        # path — a leftover on a self-hosted runner is not a fact about the tree.
         if: always() && steps.scratch.outcome == 'success'
         shell: bash
         run: |
@@ -956,10 +965,7 @@ jobs:
             # is a red lane on any scratch root holding more than twenty entries, which is
             # every corpus lane's — measured on the box, run 49491198266.
             find "$root" -mindepth 1 -maxdepth 1 -printf '   %f\n' | head -20 || true
-            case "$root" in
-              */busty-tmp-*|*/busty-target-*) rm -rf -- "$root" ;;
-              *) echo "::error::refusing to remove '$root': not a scratch root this job made"; exit 2 ;;
-            esac
+            bash scripts/remove_scratch.sh "$root"
           done
           if [ -f "$BUSTY_BUILD_TAR" ]; then
             echo "handoff kept for the gate: $(du -h "$BUSTY_BUILD_TAR" | cut -f1)"
@@ -1768,8 +1774,13 @@ jobs:
           python3 scripts/check_derived.py --check --base "$base" --text $publisher
           python3 scripts/check_derived.py --mutate --text
           python3 scripts/check_derived.py --simulate --text
-          python3 scripts/check_derived.py --simulate --legacy 2>&1 | tee /tmp/legacy.txt || true
-          grep -q 'conflicted in' /tmp/legacy.txt
+          # The control: the pre-change layout, rebuilt on purpose, green only while the
+          # four files it shared still conflict in both orders. It says `control:` on
+          # every line and carries its own verdict, so this log cannot read as a red
+          # `--simulate` above it — the `grep -q 'conflicted in'` this replaces passed on
+          # any conflict at all, and its unlabelled output sent two threads hunting a
+          # trunk red that master never had.
+          python3 scripts/check_derived.py --simulate --legacy --text
 
       - name: The gate, three lanes at once
         # Each lane writes its own log, so a failure is readable and the other two
@@ -1941,6 +1952,15 @@ jobs:
         # and the `du`/`df` lines are the readings a reviewer asks for: how much
         # this job staged, and what the disk looked like after. This job is the last
         # consumer of the run's build, so the tar goes with it.
+        #
+        # The removal is `scripts/remove_scratch.sh`, for the reason it documents and
+        # this lane is the one that found: run 49534863658's `selftest` reported
+        # `833 cases: 764 passed, 69 refused, 0 failed` and then read red on
+        # `rm: cannot remove '.../conformance-tqb1e2ic': Directory not empty`, a
+        # `cargo` child still writing as the rig's `TemporaryDirectory` was emptied.
+        # A writer that is draining finishes in seconds, so the script retries, and a
+        # directory that survives the retries is a warning naming this lane, not this
+        # job's verdict.
         if: always() && steps.scratch.outcome == 'success'
         shell: bash
         run: |
@@ -1953,10 +1973,7 @@ jobs:
             # is a red lane on any scratch root holding more than twenty entries, which is
             # every corpus lane's — measured on the box, run 49491198266.
             find "$root" -mindepth 1 -maxdepth 1 -printf '   %f\n' | head -20 || true
-            case "$root" in
-              */busty-tmp-*|*/busty-target-*) rm -rf -- "$root" ;;
-              *) echo "::error::refusing to remove '$root': not a scratch root this job made"; exit 2 ;;
-            esac
+            bash scripts/remove_scratch.sh "$root"
           done
           if [ -f "$BUSTY_BUILD_TAR" ]; then
             ls -l "$BUSTY_BUILD_TAR"

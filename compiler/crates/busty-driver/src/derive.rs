@@ -451,8 +451,9 @@ fn clone_value(holder: &str, ty: &TySrc, place: &str) -> Result<String, Refusal>
             return Err(nested_container(holder, "Clone", ty));
         }
         return Ok(match container {
-            // The chain's item is a value, so an element this build copies is
-            // pushed as it is and one it does not is cloned through its own impl.
+            // The chain's item is the reference `iter()` hands, so an element this
+            // build copies is taken out of it by `cloned` and one it does not is
+            // cloned through its own impl.
             // A text element is cloned into a new buffer element by element: the
             // chain's item would be a `String` read out of a borrowed sequence,
             // which this build refuses, so the copy is the index walk a `push`
@@ -460,6 +461,10 @@ fn clone_value(holder: &str, ty: &TySrc, place: &str) -> Result<String, Refusal>
             Container::Vec(_) if is_string(inner) => format!(
                 "{{ let mut __c: Vec<String> = Vec::new(); let mut __i: usize = 0; while __i < {place}.len() {{ let __e = &{place}[__i]; __c.push(String::from(__e.as_str())); __i = __i + 1; }} __c }}"
             ),
+            // `iter()`'s item is a reference now, so an element this build copies
+            // is taken out of it by `cloned` — rustc's `map(|v| v.clone())` written
+            // the way this build spells it.
+            Container::Vec(_) if copied(inner) => format!("{place}.iter().cloned().collect()"),
             Container::Vec(_) => format!("{place}.iter().map(|v| {}).collect()", clone_element(holder, inner, "v")?),
             Container::Option(_) => format!(
                 "{{ let __r = &{place}; match __r {{ Some(v) => Some({}), None => None }} }}",
