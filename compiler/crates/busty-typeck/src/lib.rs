@@ -6658,6 +6658,22 @@ self.is_place(base)
         }
     }
 
+    /// Whether a name in this body stands for a value with no bytes: a unit
+    /// struct's own value (`Z`, which is how rustc spells the value of a struct
+    /// with no fields). Such a value has no storage to fill and nothing a slot
+    /// would fail to release, so `let r = &Z;` can have the slot rustc's
+    /// temporary-lifetime extension gives it at no cost. A constant, a call and a
+    /// variant with a tag are not this shape: each has bytes or runs something,
+    /// and the temporary-lifetime rule stays exactly as it was for them.
+    fn zero_sized_value_path(&self, expr: &ExprTree) -> bool {
+        let ExprKind::Path(payload) = &expr.kind else { return false };
+        let Some(def) = self.try_value_path(&payload.segments, payload.span) else { return false };
+        let Some(adt) = self.res.adt(def) else { return false };
+        let unit = adt.kind == AdtKind::Struct
+            && adt.variants.first().is_some_and(|variant| variant.fields.is_empty() && !variant.tuple && !variant.named);
+        unit && self.res.layout(def).is_some_and(|layout| layout.is_zst())
+    }
+
     /// Whether the enclosing body declares this name, which is what makes it a
     /// capture inside a closure.
     fn captured_name(&self, name: &str) -> bool {
@@ -16544,6 +16560,26 @@ self.is_place(base)
                         kind: TExprKind::OptionAsRef { place },
                     });
                 }
+                // `o.as_mut()`: the payload's address as a *mutable* view, the dual of
+                // `as_ref`. The place is the same one; what makes it a mutable borrow is
+                // the result's `OptRef { mutable: true }` and the writability check on
+                // the place, so a `&Option<T>` receiver cannot hand out `&mut T`.
+                if let ("as_mut", 0) = (name, args.len()) {
+                    let Some(place) = option_ref_place(&receiver_expr) else {
+                        refusal(
+                            self.diags,
+                            span,
+                            "`as_mut` on an `Option` that is not a place (the borrow would outlive the option)",
+                        );
+                        return Err(());
+                    };
+                    self.check_place_can_write(&place, span, false)?;
+                    return Ok(TExpr {
+                        ty: Ty::OptRef { elem, mutable: true },
+                        span,
+                        kind: TExprKind::OptionAsRef { place },
+                    });
+                }
                 if let ("unwrap", 0) = (name, args.len()) {
                     self.consume_option_receiver(receiver_local, Ty::Option { elem }, span)?;
                     return Ok(TExpr {
@@ -17893,7 +17929,14 @@ self.is_place(base)
         // when the view is read — rustc's E0716 for the same program. A slice
         // return is where that mistake would be easiest to make, because the two
         // words it hands back are just an address and a length.
-        if matches!(args_sig.ret, Ty::Slice { .. }) && receiver_local.is_none() && !self.is_place(receiver) {
+        // A receiver that is a *view* of a place is that place: `o.as_os_str()`
+        // answers a borrow of `o`, so `.as_bytes()` on it has the same something to
+        // point at as a two-step `let s = o.as_os_str(); s.as_bytes()`. What the
+        // rule refuses is a view of a value this build materialised for the
+        // statement, and [`Self::receiver_place`] answers exactly that question —
+        // a local, a read of a place, or a borrow of one is a place; a call's own
+        // value is not.
+        if matches!(args_sig.ret, Ty::Slice { .. }) && self.receiver_place(&receiver_expr).is_none() {
             refusal(
                 self.diags,
                 span,
@@ -26305,12 +26348,26 @@ self.is_place(base)
             // its `E0507` and is refused here by name rather than copied into a
             // second owner.
             PatTree::Reference { pattern, mutable: written_mut, span } => {
-                // The scrutinee is itself a reference this build already reads
-                // through — `&P { .. }` over a `&P` — so the written `&` names the
-                // reference the binding mode consumed. A binding under it would
-                // then take a copy of what the borrow still owns, so the shape is
-                // refused by name rather than given a second owner.
-                if deref {
+                // `whole_ty` is the scrutinee's own type: the entry point peels a
+                // reference for the binding mode, so `scrutinee_ty` here is already
+                // the pointee and it is `whole_ty` that still names the reference
+                // this written `&` consumes.
+                let Some(pointee) = self.reference_pointee(whole_ty).or_else(|| self.reference_pointee(scrutinee_ty)) else {
+                    self.diags.error(
+                        Code::TYPE_MISMATCH,
+                        *span,
+                        format!("mismatched types: expected `{}`, found a reference pattern", self.shown(scrutinee_ty)),
+                    );
+                    return Err(());
+                };
+                // `&P { .. }` over a `&P`: a named struct's fields bound out of a
+                // place the borrow still owns is a copy of what the reference
+                // keeps. rustc runs it — a `Copy` struct's fields can be read out
+                // of the borrow — and this build refuses it by name rather than
+                // give the bindings a second owner, which is the widening this
+                // arm does not carry. A binding, a wildcard and a tuple pointee
+                // all bind what the borrow names and are matched below.
+                if matches!(self.representative(pointee), Ty::Adt(_)) {
                     refusal(
                         self.diags,
                         *span,
@@ -26321,14 +26378,6 @@ self.is_place(base)
                     );
                     return Err(());
                 }
-                let Some(pointee) = self.reference_pointee(scrutinee_ty) else {
-                    self.diags.error(
-                        Code::TYPE_MISMATCH,
-                        *span,
-                        format!("mismatched types: expected `{}`, found a reference pattern", self.shown(scrutinee_ty)),
-                    );
-                    return Err(());
-                };
                 // `&mut P` requires a mutable reference; `&P` reads either.
                 let mutable_ref = match self.representative(scrutinee_ty) {
                     Ty::Ref { mutable, .. }
@@ -26371,7 +26420,7 @@ self.is_place(base)
                     untyped: false,
                 });
                 let local = (self.locals.len() - 1) as LocalId;
-                let inner = self.check_pattern(pattern, pointee, pointee, local, false, None)?;
+                let inner = self.check_pattern(pattern, pointee, pointee, local, BindMode::Value, None)?;
                 let covers_all = covers_every_value(self.res, self.store, &inner, pointee);
                 Ok(TPat::RefDeref { local, inner: Box::new(inner), covers_all })
             }
@@ -30315,13 +30364,33 @@ self.function_item_of(segments)
                 let QualifiedPathExpr { self_ty: inner, trait_path, name, .. } = &**payload;
 {
                 let base = self.ty_of(inner, span).ok_or(())?;
-                // `<u8>::MAX`: no trait is named, so a primitive's own constant is
-                // the value — the qualified spelling of `u8::MAX` below, read from
-                // the same table.
                 if trait_path.is_empty() {
+                    // `<u8>::MAX`: no trait is named, so a primitive's own constant is
+                    // the value — the qualified spelling of `u8::MAX` below, read from
+                    // the same table.
                     if let Some(bound) = busty_store::primitive_const(self.representative(base), name) {
                         return self.primitive_const_expr(bound, span, expected);
                     }
+                    // `<Point>::K`: still no trait, so the constant is the type's own —
+                    // the qualified spelling of `Point::K`, which is the same read the
+                    // two-segment path makes. A name with no trait and no owner is the
+                    // type's missing constant and not a trait that was never written,
+                    // so it is refused as one.
+                    let written = format!("<{}>::{name}", inner.spelling());
+                    return match self.assoc_const_read(base, None, name, &written, span)? {
+                        Some(found) => Ok(found),
+                        None => {
+                            self.diags.error(
+                                Code::NO_METHOD,
+                                span,
+                                format!(
+                                    "no associated function or constant named `{name}` found for type `{}` in the current scope",
+                                    self.shown(base)
+                                ),
+                            );
+                            Err(())
+                        }
+                    };
                 }
                 let Some(trait_def) = self.res.trait_path(self.store, self.module, &trait_path.join("::")) else {
                     self.diags.error(
@@ -31188,7 +31257,16 @@ self.function_item_of(segments)
                     // mutability is not what the slot's life depends on: a `&mut`
                     // slot holds nothing that needs a drop, exactly as an immutable
                     // one does not.
-                    if (self.temp_ref_ok || literal || array || matches!(inner.kind, ExprKind::StructLit { .. }) || call_borrow) && !through_read {
+                    // A name whose value has no bytes — a unit struct's own value
+                    // (`let r = &Z;`), never a call — is rustc's temporary-lifetime
+                    // extension for free: the slot holds nothing and releases
+                    // nothing, so the reason the widening is otherwise confined to
+                    // an argument position ("the slot is never dropped") cannot
+                    // bite. Whether the named value has bytes is a question about
+                    // its type, so it is asked of the resolver here rather than
+                    // read off the syntax.
+                    let unit_value = self.zero_sized_value_path(inner);
+                    if (self.temp_ref_ok || literal || array || unit_value || matches!(inner.kind, ExprKind::StructLit { .. }) || call_borrow) && !through_read {
                         // The expected reference's pointee settles an unsuffixed
                         // literal (`unwrap_or(&0)` against `&i64`): checked with
                         // no expectation it stays an open variable and has no
@@ -31205,17 +31283,16 @@ self.function_item_of(segments)
                         let value = self.check_expr(inner, pointee_hint)?;
                         let referent = self.representative(value.ty);
                         let borrowed = match referent {
-                            Ty::Adt(def) => {
-                                if self.res.layout(def).is_some_and(|layout| layout.is_zst()) {
-                                    refusal(
-                                        self.diags,
-                                        span,
-                                        &format!("a reference to the zero-sized type `{}`", self.shown(referent)),
-                                    );
-                                    return Err(());
-                                }
-                                Some(Ty::Ref { def, mutable: *mutable })
-                            }
+                            // A zero-sized struct's value has no bytes to place and
+                            // nothing to drop, so the slot the widening gives it is
+                            // free and the borrow is the one-word reference a `&z`
+                            // of a place already is — `let r = &Z;` and `take(&Z)`
+                            // are rustc's shapes, and a slot that is never dropped
+                            // loses nothing it holds. Which other zero-sized shapes
+                            // this build builds (`Box<Z>`, `Vec<Z>`, `[Z; N]`, a
+                            // call passing one by value) is each of their own
+                            // units' question; a borrow needs none of them.
+                            Ty::Adt(def) => Some(Ty::Ref { def, mutable: *mutable }),
                             Ty::App(app) => Some(Ty::AppRef { app, mutable: *mutable }),
                             Ty::Option { .. } => Some(Ty::RefTo {
                                 pointee: self.store.intern_pointee(referent),
@@ -31478,9 +31555,10 @@ self.function_item_of(segments)
                 // pass or an identity read, so nothing here has to dereference it
                 // and the borrow needs no refusal. What a `*r` of a non-`Copy`
                 // pointee asks for is a move out of a borrow, which is refused
-                // further up with its own sentence. The other shapes keep their
-                // guards: `Box<Z>`, `Vec<Z>`, `[Z; N]` and a call passing one by
-                // value each need a size this build does not give a ZST.
+                // further up with its own sentence. A `&mut` borrow of a fresh
+                // value (`&mut Z`, `&mut ()`) is the same word: the slot it names
+                // is a temporary, and nothing is ever written through it that the
+                // statement would lose.
                 if *mutable {
                     self.check_place_can_write(&place, inner.span, false)?;
                 }
@@ -34819,6 +34897,11 @@ fn not_constant(store: &busty_store::Store, expr: &TExpr) -> Option<&'static str
         // A `&mut` promises a place to write, and read-only data is not one.
         TExprKind::TempRef { mutable: true, .. } => Some("a mutable reference"),
         TExprKind::Unary(_, inner) | TExprKind::Some(inner) => not_constant(store, inner),
+        // `f64::EPSILON` read from the primitive table: `from_bits` of its own
+        // pattern, whose only operand is the integer the pattern is. A float
+        // primitive's value constant is a value, so a `const` initialised with one
+        // is a constant — the bits it is built from are, and nothing runs.
+        TExprKind::FloatFromBits { value, .. } => not_constant(store, value),
         // `f64::MANTISSA_DIGITS as i32`: a conversion of a constant is a constant,
         // and rustc accepts it wherever a constant is allowed. Without this arm an
         // associated constant whose initialiser casts a primitive's own count — the

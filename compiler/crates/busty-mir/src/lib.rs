@@ -1408,6 +1408,28 @@ impl Builder<'_> {
                     // of whatever the pointee holds, and the statement's release of
                     // that copy would free what the original still owns.
                     let reference = match (&value.kind, value.ty) {
+                        // An element read out of a sequence: `println!("{:?}", v[0])`
+                        // is `Deref(IndexRef)` — the address of the slot, then the
+                        // pointee. The borrow is that address, so the element is
+                        // formatted where the sequence holds it. Copying the pointee
+                        // out first made the statement the owner of a buffer the
+                        // vector still names, and the vector's own release freed it
+                        // again: `free(): double free detected in tcache 2`.
+                        (TExprKind::Deref(inner), Ty::Adt(def))
+                            if matches!(inner.kind, TExprKind::IndexRef { .. }) =>
+                        {
+                            let TExprKind::IndexRef { base, index, .. } = &inner.kind else {
+                                unreachable!("guarded above")
+                            };
+                            let base = self.place(base);
+                            let index = self.lower_expr(index)?;
+                            let address = self.temp(inner.ty);
+                            self.assign(address, Rvalue::ElementRef { base, index });
+                            let element = Place { local: address, projections: vec![Projection::Deref] };
+                            let reference = self.temp(Ty::Ref { def, mutable: false });
+                            self.assign(reference, Rvalue::Borrow(element));
+                            Operand::Copy(reference)
+                        }
                         (TExprKind::Deref(inner), Ty::Adt(def)) if self.is_place_expr(inner) => {
                             let mut place = self.receiver_place(inner)?.0;
                             place.projections.push(Projection::Deref);
@@ -6738,6 +6760,11 @@ impl Builder<'_> {
                 bindings.iter().any(|(_, local, by_ref)| !*by_ref && takes(local))
                     || nested.iter().any(|field| self.pattern_takes_payload(&field.inner))
             }
+            // A written `&P` reads the pointee into a local through the borrow and
+            // matches the inner pattern against that: nothing is taken out of the
+            // scrutinised place, and the checker refuses a non-`Copy` pointee by
+            // name (`E0507`), so every binding under this arm is a copy.
+            TPat::RefDeref { .. } => false,
             TPat::Slice { bindings, .. } => bindings.iter().any(|(_, local)| takes(local)),
             TPat::Or(alternatives) => alternatives.iter().any(|alternative| self.pattern_takes_payload(alternative)),
             TPat::Wild | TPat::Bool(_) | TPat::Int { .. } | TPat::IntRange { .. } | TPat::OptionNone => false,
