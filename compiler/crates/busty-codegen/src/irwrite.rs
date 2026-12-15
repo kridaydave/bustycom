@@ -86,15 +86,7 @@ pub(crate) fn ty(out: &mut String, item: &CodegenItem<'_>, ty: Ty) {
         Ty::RefTo { .. } => out.push_str("ptr"),
         // The raw pointer beside it: `*const CStr` is the same pair.
         Ty::RawPtr { .. } => out.push_str(fat_ref(item, ty).then_some("{ ptr, i64 }").unwrap_or("ptr")),
-        // A reference to a value carried inline: one word, or the pair its
-        // pointee has no size for — `&dyn Trait` is `{ ptr, ptr }` and `&str` is
-        // `{ ptr, i64 }`, exactly the widths `busty_store::size_of` measures.
-        Ty::PrimRef { elem, .. } => out.push_str(match elem {
-            busty_store::ElemTy::Dyn { .. } => "{ ptr, ptr }",
-            busty_store::ElemTy::Str | busty_store::ElemTy::Bytes => "{ ptr, i64 }",
-            busty_store::ElemTy::Adt(def) if busty_store::no_size(Ty::Adt(def), item.layouts) => "{ ptr, i64 }",
-            _ => "ptr",
-        }),
+        Ty::PrimRef { .. } => out.push_str("ptr"),
         // `Option<&T>` is the reference itself, and `Option<&mut T>` the same: the
         // null data word is its `None`. A raw pointer's null is a value, so
         // `Option<*const T>` keeps its tag beside the address.

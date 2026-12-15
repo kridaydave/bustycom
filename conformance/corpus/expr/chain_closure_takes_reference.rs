@@ -5,11 +5,14 @@
 // ---
 // A chain's closure may declare its parameter as a *reference* — `filter(|n: &u16|
 // *n % 2 == 1)` — which is what rustc's `Iterator` methods hand it, and which is how
-// everyone writes them. This build carries an item by value, so a closure that
-// declared a pointer used to be called with the value: the body then dereferenced a
-// payload that was never an address. Over `u16` that crashed the program (SIGSEGV,
-// no diagnostic); over `&&str` and `&Item` it read a neighbouring word and answered
-// wrongly, which is worse than the crash because the answer looked plausible.
+// everyone writes them. A chain carries the item rustc carries, so `iter()` over a
+// borrowed sequence hands `&T` and the step above — `map` — hands what its closure
+// answered; a closure that declares a pointer is passed one. Before that rule, a
+// closure that declared a pointer was called with the value: the body then
+// dereferenced a payload that was never an address. Over `u16` that crashed the
+// program (SIGSEGV, no diagnostic); over `&&str` and `&Item` it read a neighbouring
+// word and answered wrongly, which is worse than the crash because the answer
+// looked plausible.
 //
 // The rule is now "the closure's declared parameter decides how the item is passed",
 // so every spelling below runs and matches rustc: `map`, `filter`, `any` and `all`

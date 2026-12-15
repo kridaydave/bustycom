@@ -7562,8 +7562,12 @@ fn block_tree_at<S: SpanSource>(block: &syn::Block, lines: &S, file: FileId, dep
     let mut tail = None;
     // A block's last expression with no semicolon is its value. syn keeps it as a
     // `Stmt::Expr` with `None` for the semicolon, so it is moved out here rather
-    // than typed as a statement whose value is dropped.
-    if let Some(syn::Stmt::Expr(expr, None)) = block.stmts.last().filter(|s| stmt_keeps(lines, s)) {
+    // than typed as a statement whose value is dropped. "Last" is the last
+    // *surviving* statement, not the last one written: a `#[cfg(any())]` block after
+    // the kept one is gone in rustc too, so the kept block becomes the tail —
+    // `{ #[cfg(all())] { true } #[cfg(any())] { false } }` is `true`, and taking
+    // `block.stmts.last()` left the body with no value at all.
+    if let Some(syn::Stmt::Expr(expr, None)) = block.stmts.iter().rev().find(|s| stmt_keeps(lines, s)) {
         let tree = expr_tree(expr, lines, file);
         stmts.pop();
         tail = Some(Box::new(tree));
@@ -8304,14 +8308,26 @@ fn expr_tree_at<S: SpanSource>(expr: &syn::Expr, lines: &S, file: FileId) -> Exp
             // checker asks, and the tree carries both facts to it.
             let compound = binop(op);
             let mut tree = expr_tree(&desugared, lines, file);
+            // The desugared node is this layer's own construction, and its
+            // `eq_token` carries a default span, so `syn` cannot join it to the two
+            // operands and the node's span collapses to the left one's. The written
+            // expression is the one whose span this node has: `mixed += a * 10 + n`
+            // is nineteen bytes in both front ends, not the five of `mixed`.
+            tree.span = span;
             if let (Some(compound), ExprKind::Assign(payload)) = (compound, &tree.kind) {
                 let AssignExpr { place, value, compound: _ } = &**payload;
+                // The operand's own node is the desugared `a op b`, which is this
+                // layer's construction and carries the same default-span operator,
+                // so it takes the written expression's span for the same reason the
+                // node above does.
+                let mut value = value.clone();
+                value.span = span;
                 tree = ExprTree {
                     span: tree.span,
                     kind: ExprKind::Assign(Box::new(AssignExpr {
                         place: place.clone(),
                         compound: Some(compound),
-                        value: value.clone(),
+                        value,
                     })),
                 };
             }
