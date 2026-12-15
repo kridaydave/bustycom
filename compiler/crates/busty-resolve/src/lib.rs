@@ -13220,6 +13220,27 @@ fn layout_is_known(res: &Resolution, store: &Store, ty: Ty) -> bool {
     }
 }
 
+/// One of a float's integer-valued constants, by the type's own name and the
+/// constant's: the counts rustc gives `RADIX`, `MANTISSA_DIGITS`, `DIGITS` and the
+/// four exponents. `None` for anything else, including the type's float values,
+/// which no length can be.
+fn float_count(ty: &str, name: &str) -> Option<i64> {
+    let wide = match busty_store::FloatTy::from_name(ty)? {
+        busty_store::FloatTy::F64 => true,
+        busty_store::FloatTy::F32 => false,
+    };
+    Some(match name {
+        "RADIX" => i64::from(if wide { f64::RADIX } else { f32::RADIX }),
+        "MANTISSA_DIGITS" => i64::from(if wide { f64::MANTISSA_DIGITS } else { f32::MANTISSA_DIGITS }),
+        "DIGITS" => i64::from(if wide { f64::DIGITS } else { f32::DIGITS }),
+        "MAX_EXP" => i64::from(if wide { f64::MAX_EXP } else { f32::MAX_EXP }),
+        "MIN_EXP" => i64::from(if wide { f64::MIN_EXP } else { f32::MIN_EXP }),
+        "MAX_10_EXP" => i64::from(if wide { f64::MAX_10_EXP } else { f32::MAX_10_EXP }),
+        "MIN_10_EXP" => i64::from(if wide { f64::MIN_10_EXP } else { f32::MIN_10_EXP }),
+        _ => return None,
+    })
+}
+
 /// A path in a length expression: a module-level `const` (`TAIL_BYTES`,
 /// `self::LIMIT`, `crate::limits::MAX`, or a name a `use` brought in), folded from
 /// its own initialiser in the module that declared it.
@@ -13242,6 +13263,15 @@ fn len_path_value(
                 "MAX" => return Ok(LenVal::Int(int.max())),
                 "BITS" => return Ok(LenVal::Int(int.bits() as i128)),
                 _ => {}
+            }
+        }
+        // A float's own counts, which are integers: `[u8; f64::MAX_10_EXP as usize]`
+        // and zmij's `[u64; f64::MAX_10_EXP - Self::MIN_DEC_EXP + 1]`. The value is
+        // the one the checker gives the same spelling in a body, so a length and a
+        // `println!` cannot disagree about it.
+        if busty_store::FloatTy::from_name(&segments[0]).is_some() {
+            if let Some(count) = float_count(&segments[0], &segments[1]) {
+                return Ok(LenVal::Int(count as i128));
             }
         }
     }

@@ -189,6 +189,7 @@ p_pattern_ranges	`lo..=hi` and `lo..hi` patterns over an integer, a `char` and a
 p_pattern_literal_signs	a pattern's own literal forms: the negated integer `-1`, the `char` `'x'` and `'\n'`, and the `u8` byte literal `b'.'`
 p_match_guard	`match` arms with a guard: `pattern if condition => …` over a binding (`b if b.is_ascii()`), three guarded arms in a row on one `Option`, a variant payload the guard reads and a second arm that binds it again when the guard is false, and a guard on a nested pattern's own binding — the program `refusals/match_guard.rs` became
 float_to_int_saturates	`as` from a float: `1e300 as i64` and `NaN as i64` at the edges, `300.9 as u8` and `-300.9 as u8` at a narrow one, `-1.0 as u32`, and two fractional values that must still truncate toward zero
+float_own_constants	`f64`'s and `f32`'s own constants: the seven counts folded into an array length, and the four values, each with rustc's number
 p_vec_of_zero_sized	`Vec<Empty>` of a zero-sized element: the length is the count, no buffer exists, and `push`/`pop` move the count alone
 supertrait_obligation_on_scalar	`trait Label: Display` implemented for `u32`/`u64`/`char`: the supertrait obligation asks the same question every bound asks, beside the associated types the impls bind
 p_bytes_iterator_and_len	`str::Bytes` satisfies `I: Iterator<Item = u8>`, and `ExactSizeIterator::len` steps down as the walk consumes bytes
