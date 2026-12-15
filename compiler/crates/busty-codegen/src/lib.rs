@@ -411,7 +411,7 @@ impl<'a> CodegenItem<'a> {
                     Rvalue::StrRepeat { base, count } => vec![base, count],
                     Rvalue::StrFind { base, pat } => vec![base, pat],
                     Rvalue::StrJoin { sep, .. } => vec![sep],
-                    Rvalue::VecEq { .. } => Vec::new(),
+                    Rvalue::VecEq { .. } | Rvalue::VecOrd { .. } => Vec::new(),
                     Rvalue::StrToString(operand) | Rvalue::CowView(operand) | Rvalue::StrTrim(operand) | Rvalue::CowIntoOwned(operand) => vec![operand],
                     Rvalue::StrTest { base, pat, .. } => vec![base, pat],
                     Rvalue::BTreeInsert { key, value, .. } => vec![key, value],
@@ -1491,7 +1491,7 @@ impl LlvmBackend {
                 if matches!(rvalue, Rvalue::StrJoin { .. }) {
                     uses_str_join = true;
                 }
-                if matches!(rvalue, Rvalue::VecEq { .. }) {
+                if matches!(rvalue, Rvalue::VecEq { .. } | Rvalue::VecOrd { .. }) {
                     uses_vec_eq = true;
                 }
                 if matches!(rvalue, Rvalue::StrReplace { .. }) {
@@ -1887,6 +1887,7 @@ impl LlvmBackend {
         }
         if uses_vec_eq {
             declares.push_str("declare i32 @busty_vec_eq(ptr noundef, i64 noundef, ptr noundef, i64 noundef, i64 noundef, i64 noundef)\n");
+            declares.push_str("declare i32 @busty_vec_cmp(ptr noundef, i64 noundef, ptr noundef, i64 noundef, i64 noundef, i64 noundef)\n");
         }
         if uses_elem_eq {
             declares.push_str("declare i32 @busty_elem_eq(ptr noundef, ptr noundef, i64 noundef, i64 noundef)\n");
@@ -2849,6 +2850,9 @@ impl LlvmBackend {
                     }
                     Rvalue::VecEq { left, right, stride, kind } => {
                         emit_vec_eq(item, *dest, left, right, *stride, *kind, &mut temps, &mut ir)?;
+                    }
+                    Rvalue::VecOrd { left, right, stride, kind, op } => {
+                        emit_vec_ord(item, *dest, left, right, *stride, *kind, *op, &mut temps, &mut ir)?;
                     }
                     Rvalue::StrTrim(base) => {
                         emit_str_trim(item, *dest, base, &mut temps, &mut ir)?;
@@ -8841,6 +8845,44 @@ fn emit_vec_eq(
     ));
     let answer = temps.next();
     ir.push_str(&format!("  %{answer} = icmp ne i32 %{equal}, 0\n"));
+    ir.push_str(&format!("  store i1 %{answer}, ptr %l{}\n", dest.0));
+    Ok(())
+}
+
+/// `a < b` over two sequences: the same walk `emit_vec_eq` makes, answered as a
+/// sign against zero. `2` is the runtime's "no order for this pair" — a `NaN` in
+/// either element — and every one of the four operators is false there, which is
+/// what a `Vec<f64>` is: `PartialOrd` and not `Ord`.
+fn emit_vec_ord(
+    item: &CodegenItem<'_>,
+    dest: Local,
+    left: &Place,
+    right: &Place,
+    stride: u64,
+    kind: u8,
+    op: BinOp,
+    temps: &mut TempCounter,
+    ir: &mut String,
+) -> Result<(), String> {
+    let (a, a_len, _) = sequence_parts(item, left, temps, ir)?;
+    let (b, b_len, _) = sequence_parts(item, right, temps, ir)?;
+    let sign = temps.next();
+    ir.push_str(&format!(
+        "  %{sign} = call i32 @busty_vec_cmp(ptr noundef {a}, i64 {a_len}, ptr noundef {b}, i64 {b_len}, i64 {stride}, i64 {kind})\n"
+    ));
+    let predicate = match op {
+        BinOp::Lt => "slt",
+        BinOp::Le => "sle",
+        BinOp::Gt => "sgt",
+        BinOp::Ge => "sge",
+        other => return Err(format!("`{other:?}` over two sequences")),
+    };
+    let ordered = temps.next();
+    ir.push_str(&format!("  %{ordered} = icmp {predicate} i32 %{sign}, 0\n"));
+    let answerable = temps.next();
+    ir.push_str(&format!("  %{answerable} = icmp ne i32 %{sign}, 2\n"));
+    let answer = temps.next();
+    ir.push_str(&format!("  %{answer} = and i1 %{ordered}, %{answerable}\n"));
     ir.push_str(&format!("  store i1 %{answer}, ptr %l{}\n", dest.0));
     Ok(())
 }

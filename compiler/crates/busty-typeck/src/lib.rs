@@ -549,6 +549,10 @@ pub enum TExprKind {
     /// `a == b` over two sequences of one element type: both places, the stride
     /// an element sits at, and the kind the elements compare by.
     VecEq { left: TPlace, right: TPlace, stride: u64, kind: u8 },
+    /// `a < b` (and the other three) over two sequences of one element type: the
+    /// runtime walks the two buffers and answers the order as a sign — rustc's
+    /// lexicographic `Ord for [T]`, where the length decides last.
+    VecOrd { left: TPlace, right: TPlace, stride: u64, kind: u8, op: BinOp },
     /// A string literal: its text, which the backend writes as one constant.
     Str(String),
     /// `()`, the unit value.
@@ -2030,6 +2034,10 @@ fn shift_expr(expr: &mut TExpr) {
             shift_expr(sep);
         }
         TExprKind::VecEq { left, right, .. } => {
+            shift_place(left);
+            shift_place(right);
+        }
+        TExprKind::VecOrd { left, right, .. } => {
             shift_place(left);
             shift_place(right);
         }
@@ -8060,6 +8068,11 @@ self.is_place(base)
             // answers equality element by element, and for the integers, `bool`
             // and `char` an element's bytes are the element.
             (Ty::Slice { elem: a, .. }, Ty::Slice { elem: b, .. }) => byte_comparable(a) && byte_comparable(b),
+            // Two vectors of one element type are an equality and an order the
+            // sequence kernel answers, from places or from the temporaries a
+            // literal pair writes: `vec![1, 2] < vec![1, 2, 3]` is read into a slot
+            // per side and walked once.
+            (Ty::Vec { elem: a }, Ty::Vec { elem: b }) => a == b,
             (Ty::Adt(a), Ty::Adt(b)) => a == b || self.operand_impl_exists(left, right),
             // Both sides behind a reference, which is what an enum's payload has
             // after a match through `&self`. `T == &T` is rustc's E0308 and is not
@@ -8583,14 +8596,7 @@ self.is_place(base)
         right: ComparisonOperand,
         span: Span,
     ) -> Option<Result<(Ty, TExprKind), ()>> {
-        if !matches!(op, BinOp::Eq | BinOp::Ne) {
-            refusal(
-                self.diags,
-                span,
-                "an ordering comparison between vectors (this build compares vectors for equality only)",
-            );
-            return Some(Err(()));
-        }
+
         let kind = match elem.ty(self.store) {
             Ty::Int(_) | Ty::Bool | Ty::Char => 0u8,
             Ty::Str | Ty::String => 1,
@@ -8608,15 +8614,37 @@ self.is_place(base)
                 return Some(Err(()));
             }
         };
-        let (left_place, right_place) = match (left, right) {
-            (ComparisonOperand::Place(l, _), ComparisonOperand::Place(r, _)) => (l, r),
-            _ => return None,
+        // A sequence operand that is not already a place — `vec![1, 2] < vec![1, 2, 3]`
+        // writes two temporaries — is read once into a slot of its own, exactly as a
+        // tuple's operands are, so each buffer is walked from one place.
+        let mut stmts = Vec::new();
+        let left_place = self.materialise_operand(left, Ty::Vec { elem }, span, &mut stmts);
+        let right_place = self.materialise_operand(right, Ty::Vec { elem }, span, &mut stmts);
+        let stride =
+            busty_store::size_of(elem.ty(self.store), &self.res.layouts, &self.store.tuples, &self.store.pointees);
+        // An order is the same walk answered as a sign, so the four operators are
+        // that sign against zero — one kernel, not a second loop in the generated
+        // code, and the answer stays a `bool`.
+        let kind = if matches!(op, BinOp::Eq | BinOp::Ne) {
+            let equal = TExpr { ty: Ty::Bool, span, kind: TExprKind::VecEq { left: left_place, right: right_place, stride, kind } };
+            match op {
+                BinOp::Ne => TExprKind::Binary(
+                    BinOp::Eq,
+                    Box::new(equal),
+                    Box::new(TExpr { ty: Ty::Bool, span, kind: TExprKind::Bool(false) }),
+                ),
+                _ => equal.kind,
+            }
+        } else {
+            TExprKind::VecOrd { left: left_place, right: right_place, stride, kind, op }
         };
-        let stride = busty_store::size_of(elem.ty(self.store), &self.res.layouts, &self.store.tuples, &self.store.pointees);
-        let equal = TExpr { ty: Ty::Bool, span, kind: TExprKind::VecEq { left: left_place, right: right_place, stride, kind } };
-        Some(Ok(match op {
-            BinOp::Ne => (Ty::Bool, TExprKind::Binary(BinOp::Eq, Box::new(equal), Box::new(TExpr { ty: Ty::Bool, span, kind: TExprKind::Bool(false) }))),
-            _ => (Ty::Bool, equal.kind),
+        let answer = TExpr { ty: Ty::Bool, span, kind };
+        Some(Ok(match stmts.is_empty() {
+            true => (Ty::Bool, answer.kind),
+            false => (
+                Ty::Bool,
+                TExprKind::Block(TBlock { stmts, tail: Some(Box::new(answer)), ty: Ty::Bool, diverges: false }),
+            )
         }))
     }
 
@@ -32949,7 +32977,7 @@ impl Finalize<'_> {
                 }
             }
             TExprKind::VecJoin { sep, .. } => self.expr(sep, false),
-            TExprKind::VecEq { .. } => {}
+            TExprKind::VecEq { .. } | TExprKind::VecOrd { .. } => {}
             TExprKind::ForRange { start, end, body, .. } => {
                 self.expr(start, false);
                 self.expr(end, false);

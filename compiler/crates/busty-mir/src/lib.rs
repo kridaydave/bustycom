@@ -417,6 +417,10 @@ pub enum Rvalue {
     /// `a == b` over two sequences of one element type: the runtime compares the
     /// lengths and then every element by the kind its type names.
     VecEq { left: Place, right: Place, stride: u64, kind: u8 },
+    /// `a < b` over two sequences of one element type: the runtime answers the
+    /// order as a sign, and `2` for a pair with no order (a `NaN`), which makes
+    /// every one of the four operators false.
+    VecOrd { left: Place, right: Place, stride: u64, kind: u8, op: BinOp },
     /// `s.trim()`: the text with ASCII whitespace stripped from both ends.
     StrTrim(Operand),
     /// `s.starts_with(p)` (`kind` 0), `ends_with` (1), `contains` (2): a
@@ -602,7 +606,7 @@ fn operands_of(rvalue: &Rvalue) -> Vec<&Operand> {
         Rvalue::StrRepeat { base, count } => vec![base, count],
         Rvalue::StrFind { base, pat } => vec![base, pat],
         Rvalue::StrJoin { sep, .. } => vec![sep],
-        Rvalue::VecEq { .. } => Vec::new(),
+        Rvalue::VecEq { .. } | Rvalue::VecOrd { .. } => Vec::new(),
         Rvalue::StrToString(operand) | Rvalue::CowView(operand) | Rvalue::StrTrim(operand) | Rvalue::CowIntoOwned(operand) => vec![operand],
                     Rvalue::StrTest { base, pat, .. } => vec![base, pat],
         Rvalue::BTreeNew { .. } | Rvalue::BTreeLen(_) => Vec::new(),
@@ -3632,6 +3636,13 @@ impl Builder<'_> {
                 let left = self.place(left);
                 let right = self.place(right);
                 self.assign(temp, Rvalue::VecEq { left, right, stride: *stride, kind: *kind });
+                Ok(Operand::Copy(temp))
+            }
+            TExprKind::VecOrd { left, right, stride, kind, op } => {
+                let temp = self.temp(expr.ty);
+                let left = self.place(left);
+                let right = self.place(right);
+                self.assign(temp, Rvalue::VecOrd { left, right, stride: *stride, kind: *kind, op: *op });
                 Ok(Operand::Copy(temp))
             }
             TExprKind::VecJoin { base, sep, stride, .. } => {
@@ -6685,6 +6696,10 @@ pub fn borrow_check(mir: &mut MirBody, diags: &mut Diags) -> bool {
                             }
                         }
                         Rvalue::SliceDataPtr(operand) => read.extend(operand_local(operand)),
+                        Rvalue::VecOrd { left, right, .. } => {
+                            read.push(left.local);
+                            read.push(right.local);
+                        }
                         Rvalue::ElementLen { base, index } => {
                             read.push(base.local);
                             read.extend(operand_local(index));
