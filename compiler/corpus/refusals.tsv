@@ -202,7 +202,6 @@ generic_trait_two_arguments.rs	BUSTY002	on a type the crate implements at more t
 generic_trait_object.rs	E0107	missing generics for trait `Push`
 const_argument_at_type_slot.rs	BUSTY002	written where the type parameter `T` of `Buf` expects a type
 const_parameter_at_type_slot.rs	BUSTY002	used where a type is expected
-compound_assignment_to_a_call.rs	BUSTY002	a compound assignment to `slots [index_of ()]`
 macro_block_fragment.rs	BUSTY002	the fragment specifier `block`
 macro_stmt_fragment.rs	BUSTY002	the fragment specifier `stmt`
 macro_vis_fragment.rs	BUSTY002	the fragment specifier `vis`
@@ -247,3 +246,4 @@ static_overflow_4.rs	BUSTY003	this arithmetic operation will overflow `u8`
 static_overflow_5.rs	BUSTY003	this arithmetic operation will overflow `i8`
 static_overflow_6.rs	BUSTY003	this arithmetic operation will overflow `u8`: a shift by 9
 static_overflow_7.rs	BUSTY003	this arithmetic operation will overflow `u8`: a shift by 9
+compound_assignment_to_a_call.rs	BUSTY002	reading that place twice would evaluate it twice
