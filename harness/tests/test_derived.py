@@ -1718,10 +1718,9 @@ class SelfHostedLaneTest(unittest.TestCase):
         """A landing is the run whose answer is read, and it cannot wait on a sleeping lid."""
         lanes = self.anchor(self.ANCHOR)
         self.assertIsNotNone(lanes, "the lane-runner anchor has no value")
-        self.assertIn("self-hosted", lanes, "the anchor never asks for the box")
         self.assertIn("poopmachine", lanes,
-                      "the anchor asks for a self-hosted runner without naming the label, so any "
-                      "other self-hosted runner on the account could take a pull request")
+                      "the anchor never asks for the box: the runners are selected by their own "
+                      "label, which is what makes a string selector enough")
         self.assertIn("github.event_name == 'pull_request'", lanes,
                       "the anchor resolves to the box on an event that is not a pull request: a "
                       "push lane must not depend on a machine a person turns off")
@@ -1776,12 +1775,12 @@ class SelfHostedLaneTest(unittest.TestCase):
                 if MergeQueueTest.runs(self, MergeQueueTest.condition(self, job, name), "push",
                                        needs=verified)]
         self.assertIn("build", push)
-        self.assertIn("build", [name for name in push if "self-hosted" in self.selector(jobs[name])],
+        self.assertIn("build", [name for name in push if "poopmachine" in self.selector(jobs[name])],
                       "`build` runs on a landing and no longer resolves to a selector that can "
                       "name the worker, so the guard below is not being exercised")
         for name in push:
             selector = self.selector(jobs[name])
-            if "self-hosted" not in selector:
+            if "poopmachine" not in selector:
                 continue
             self.assertIn("github.event_name == 'pull_request'", selector,
                           "`%s` runs on a push and can resolve to the worker: the selector is not "

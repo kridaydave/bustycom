@@ -107,10 +107,12 @@ env:
   # image below, because a laptop whose lid is shut must not be the reason the trunk has no
   # verdict — `settle` makes a landing the one run whose answer is read, and that run cannot
   # wait on a sleeping box.
-  # One line, not a folded scalar: GitHub's YAML reader does not accept an expression
-  # inside `>-`, and the run it produced failed every copied job at "Set up job" with
-  # `(Line: 110, Col: 19): A sequence was not expected`.
-  PR_LANE_RUNNER: &pr-lane-runner ${{ github.event_name == 'pull_request' && fromJSON('["self-hosted","poopmachine"]') || 'ubuntu-24.04' }}
+  # One label string, not `fromJSON('["self-hosted","poopmachine"]')`: GitHub's workflow
+  # reader rejects a bracketed sequence in an anchored value — both the folded `>-` form and
+  # this one failed every job that copied the anchor at *Set up job* with `(Line: 113, Col:
+  # 19): A sequence was not expected`. A single label needs no JSON, and the runners carry
+  # `poopmachine` uniquely: it is on all three of ours and on no hosted image.
+  PR_LANE_RUNNER: &pr-lane-runner ${{ github.event_name == 'pull_request' && 'poopmachine' || 'ubuntu-24.04' }}
 
   # The lanes that never follow the box, whatever `PR_LANE_RUNNER` says. Both are on their
   # own anchor rather than an inline `ubuntu-24.04` so that this file has exactly two places
