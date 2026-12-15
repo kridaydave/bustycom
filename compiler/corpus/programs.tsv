@@ -205,5 +205,6 @@ p_text_iterator_chain	`bytes()`/`chars()`/`char_indices()` as iterator chain hea
 p_unary_operand_expectation	`!a` and `-a` under a typed binding, with a shift literal under the operator
 labelled_loop_outer_exit	`break 'a` / `continue 'a` leave the loop the label names, from a `while` inside a `for` and a `for` inside a `while`, with the unlabelled jumps still innermost
 p_compound_assign_call_index	`a[f()] op= b` reads the place once, `+=` and `|=` through a call index
+macro_label_hygiene	a label a `macro_rules!` transcriber writes is the expansion's own name: its `continue 'outer` reaches the loop it wrote, and a call-site `'outer` of the same spelling is a different loop
 p_unit_struct_path_args	a generic unit struct's arguments from the field it fills, under a qualified path and a shortened one
 p_cfg_tail_survives	a `#[cfg]` block dropped after a kept one leaves the kept block as the body's value; a kept one in the middle stays a statement
