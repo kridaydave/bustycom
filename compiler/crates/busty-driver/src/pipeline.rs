@@ -11736,22 +11736,18 @@ mod tests {
     /// imported anything at all.
     #[test]
     fn the_scalar_rows_are_spliced_only_when_the_crate_names_one() {
-        // `blocks()` is the one list the splice and the demand closure both read, so
-        // the flag decides the text directly.
-        let with = Floor { scalar_rows: true, ..Floor::default() }.blocks();
-        let without = Floor { scalar_rows: false, ..Floor::default() }.blocks();
-        assert!(with.contains(&CORE_SCALAR_ROWS) && !without.contains(&CORE_SCALAR_ROWS));
-        assert_eq!(with.len(), without.len() + 1);
-    }
-
-    #[test]
-    fn the_scalar_rows_are_spliced_only_when_the_crate_names_one() {
+        // The flag decides the text directly, and the closure is what decides the flag
+        // when the crate's own words do not: `splice_floor` is the one pass, so asking
+        // it is asking the text a crate would parse.
         let with = core_prelude(Floor { scalar_rows: true, ..Floor::default() });
         let without = core_prelude(Floor::default());
         assert!(with.contains("impl Default for u8"));
-        // `hello`'s floor: no addressee, and no body in it calls a row, so the rows
-        // stay out.
         assert!(!without.contains("impl Default for u8"));
+        // And the same question asked of the built text, which is how the closure asks
+        // it: a floor with no addressee does not reach a row. (`with` does not either —
+        // the rows *declare* `default`, they do not call it — which is why the flag is
+        // what carries the answer once the closure has decided it.)
+        assert!(!crate::prelude::floor_text_reaches_scalar_rows(&without));
     }
 
     #[test]
