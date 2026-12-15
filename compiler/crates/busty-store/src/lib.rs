@@ -502,9 +502,10 @@ pub enum Intrinsic {
     /// record codegen laid out, answered 0 on the way in and non-zero when
     /// the unwind longjmps back.
     CatchSet,
-    /// `Cow::Owned(String)`: the owned aggregate — tag set, borrowed half
-    /// zeroed, the given `String` in the owned half. Appended after
-    /// `CatchSet` so no existing id moves.
+    /// `Cow::Owned(String)`'s aggregate. Retired: `Cow` is an enum, so its
+    /// `Owned` variant is built by the aggregate statement every enum variant
+    /// uses, and nothing emits this code. The position stays because `code()` is
+    /// the variant's own index — removing it would move every id after it.
     CowOwned,
     /// `str::from_utf8_unchecked(bytes) -> &str`: the same pair of words as
     /// `bytes`, with no validation — the caller has already vouched for the
@@ -1291,6 +1292,14 @@ pub enum ElemTy {
     /// `OptRef`: that element is one word with a tag beside it, and an object is
     /// two even when it is borrowed.
     Dyn { def: DefId, mutable: bool, owned: bool, markers: AutoTraits },
+    /// A function pointer as an element: `[fn(i32) -> i32; 2]`, `Vec<fn(..)>`,
+    /// `Option<fn(..)>`, by the row in [`Store::fn_ptrs`] that holds its
+    /// [`FnSig`]. One word, exactly as [`Ty::FnPtr`] is, and `Copy` with no
+    /// release — so a sequence of them is a sequence of addresses and the
+    /// signature travels beside the element rather than inside the slot. A
+    /// *function item* is never one: it is zero-sized and coerces to a pointer
+    /// where a pointer is expected.
+    FnPtr(u32),
 }
 
 impl ElemTy {
@@ -1326,6 +1335,9 @@ impl ElemTy {
             Ty::Tuple(index) => Some(ElemTy::Tuple(index)),
             Ty::Str => Some(ElemTy::Str),
             Ty::String => Some(ElemTy::String),
+            // A function pointer is one word with no owner: `[fn(i32) -> i32; 2]`
+            // is two addresses and `v[0](3)` is a call through the one read out.
+            Ty::FnPtr(id) => Some(ElemTy::FnPtr(id)),
             // `&mut str` has no element row: `Vec<&mut str>` is not a shape the
             // corpus reaches, and an element list is a value list.
             Ty::StrMut | Ty::StrPointee => None,
@@ -1380,6 +1392,7 @@ impl ElemTy {
             ElemTy::Assoc(index) => Ty::Assoc(index),
             ElemTy::Param(index) => Ty::Param(index),
             ElemTy::Dyn { def, mutable, owned, markers } => Ty::Dyn { def, mutable, owned, markers },
+            ElemTy::FnPtr(index) => Ty::FnPtr(index),
         })
     }
 
@@ -1834,6 +1847,18 @@ impl Ty {
 
     pub fn is_numeric(self) -> bool {
         self.is_integral() || self.is_floating()
+    }
+
+    /// Is this the text type — the `str` a parameter without a size stands for?
+    /// This build spells that type two ways and both are the same type: [`Ty::Str`]
+    /// is `&str`, the two words a value has, and [`Ty::StrPointee`] is `str` itself,
+    /// which is what a `?Sized` parameter's argument list carries. A question about
+    /// the type rather than about a value — a `Cow`'s payload, an `impl AsRef<_>` —
+    /// has to admit both, or the spelling a `?Sized` slot happens to hold answers
+    /// the same question the other way. `&mut str` is deliberately not here: it is
+    /// a view with a permission the payload never has.
+    pub fn is_text(self) -> bool {
+        matches!(self, Ty::Str | Ty::StrPointee)
     }
 }
 

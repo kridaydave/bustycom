@@ -403,7 +403,7 @@ impl<'a> CodegenItem<'a> {
                     },
                     Rvalue::PtrOffset { value, count } => vec![value, count],
                     Rvalue::PtrCopy { src, dst, count, .. } => vec![src, dst, count],
-                    Rvalue::OptionSome(value) | Rvalue::OptionPayload(value) => vec![value],
+                    Rvalue::OptionSome(value) => vec![value],
                     Rvalue::OptionUnwrapOr { option, default } => vec![option, default],
                     Rvalue::FloatMethod { value, .. } | Rvalue::FloatFromBits { value, .. } => vec![value],
                     Rvalue::StrReplace { base, from, to } => vec![base, from, to],
@@ -457,6 +457,16 @@ impl<'a> CodegenItem<'a> {
                         None => return Err(format!("a closure value of row {id}, which is not declared")),
                     },
                     _ => {}
+                }
+            }
+            // A body can *be* the address: `fn pick() -> fn(i32) -> i32 { double }`
+            // returns the function item's own symbol in its `ret`, with no
+            // statement in between. Nothing else in a body names a symbol outside
+            // a statement — a branch and a switch carry places, not operands — so
+            // the terminator is the one operand site left to read.
+            if let Some(Terminator::Return(Some(item))) = &block.terminator {
+                if let Operand::FnAddr(def) = item {
+                    addressed.push(*def);
                 }
             }
         }
@@ -701,33 +711,43 @@ pub fn item_symbol(prefix: &str, def: DefId) -> String {
     format!("{prefix}_{def}")
 }
 
+/// Empty tables for a codegen context with no resolver behind it: the test
+/// module builds the shape an item is lowered through, and nothing else does.
+#[cfg(test)]
 static EMPTY_SIGS: std::sync::OnceLock<busty_resolve::Table<FnSig>> = std::sync::OnceLock::new();
+#[cfg(test)]
 static EMPTY_LAYOUTS: std::sync::OnceLock<busty_resolve::Table<AdtLayout>> = std::sync::OnceLock::new();
 
+#[cfg(test)]
 fn empty_sigs() -> &'static busty_resolve::Table<FnSig> {
     EMPTY_SIGS.get_or_init(busty_resolve::Table::new)
 }
 
+#[cfg(test)]
 fn empty_strings() -> &'static ByDef<String> {
     static ONCE: std::sync::OnceLock<ByDef<String>> = std::sync::OnceLock::new();
     ONCE.get_or_init(ByDef::new)
 }
 
+#[cfg(test)]
 fn empty_builtins() -> &'static ByDef<busty_store::BuiltinAdt> {
     static ONCE: std::sync::OnceLock<ByDef<busty_store::BuiltinAdt>> = std::sync::OnceLock::new();
     ONCE.get_or_init(ByDef::new)
 }
 
+#[cfg(test)]
 fn empty_drops() -> &'static ByDef<DefId> {
     static ONCE: std::sync::OnceLock<ByDef<DefId>> = std::sync::OnceLock::new();
     ONCE.get_or_init(ByDef::new)
 }
 
+#[cfg(test)]
 fn empty_instance_args() -> &'static busty_resolve::Instances {
     static ONCE: std::sync::OnceLock<busty_resolve::Instances> = std::sync::OnceLock::new();
     ONCE.get_or_init(busty_resolve::Instances::new)
 }
 
+#[cfg(test)]
 fn empty_layouts() -> &'static busty_resolve::Table<AdtLayout> {
     EMPTY_LAYOUTS.get_or_init(busty_resolve::Table::new)
 }
@@ -1198,7 +1218,6 @@ impl LlvmBackend {
     /// One item's module, as LLVM IR text. This is the whole of this backend's
     /// context: it exists between the call and the assembler, and nothing of it
     /// survives the object.
-    pub(crate) fn module_text_for_native(&self, item: &CodegenItem<'_>) -> Result<String, String> { self.module_text(item) }
     pub(crate) fn module_text_for_native_into(&self, item: &CodegenItem<'_>, ir: &mut String) -> Result<(), String> { self.module_text_into(item, ir) }
     pub(crate) fn module_text(&self, item: &CodegenItem<'_>) -> Result<String, String> {
         let mut ir = String::new();
@@ -1936,12 +1955,6 @@ impl LlvmBackend {
         }
         needed_libc.sort_unstable();
         needed_libc.dedup();
-        // The panic helpers below need the same `exit`, and it may already be in the
-        // module either as a libc call this body makes or as the formatter's.
-        // `exit` is one of the symbols this module always names — the walker ends
-        // the process with it — and whether it is declared here or by the
-        // formatter's runtime decides which of the two writes it.
-        let declares_exit = needed_libc.contains(&"exit") || used_intrinsics.contains(&Intrinsic::Exit);
         for name in needed_libc {
             // The `core::fmt` runtime declares `write`, `snprintf`, `exit` and
             // `llvm.memcpy` itself; a second declaration of any of them is a module
@@ -2418,16 +2431,16 @@ impl LlvmBackend {
                         let (left, element_ty) = checked_element(item, base, i, &mut temps, &mut ir)?;
                         let (right, _) = checked_element(item, base, j, &mut temps, &mut ir)?;
                         let slot = temps.next();
-                        ir.push_str(&format!("  %{slot} = alloca {}\n", item.llvm(element_ty)));
+                        ir.push_str(&format!("  %{slot} = alloca {}\n", item.value_llvm(element_ty)));
                         let held = temps.next();
-                        ir.push_str(&format!("  %{held} = load {}, ptr {left}\n", item.llvm(element_ty)));
-                        ir.push_str(&format!("  store {} %{held}, ptr %{slot}\n", item.llvm(element_ty)));
+                        ir.push_str(&format!("  %{held} = load {}, ptr {left}\n", item.value_llvm(element_ty)));
+                        ir.push_str(&format!("  store {} %{held}, ptr %{slot}\n", item.value_llvm(element_ty)));
                         let other = temps.next();
-                        ir.push_str(&format!("  %{other} = load {}, ptr {right}\n", item.llvm(element_ty)));
-                        ir.push_str(&format!("  store {} %{other}, ptr {left}\n", item.llvm(element_ty)));
+                        ir.push_str(&format!("  %{other} = load {}, ptr {right}\n", item.value_llvm(element_ty)));
+                        ir.push_str(&format!("  store {} %{other}, ptr {left}\n", item.value_llvm(element_ty)));
                         let back = temps.next();
-                        ir.push_str(&format!("  %{back} = load {}, ptr %{slot}\n", item.llvm(element_ty)));
-                        ir.push_str(&format!("  store {} %{back}, ptr {right}\n", item.llvm(element_ty)));
+                        ir.push_str(&format!("  %{back} = load {}, ptr %{slot}\n", item.value_llvm(element_ty)));
+                        ir.push_str(&format!("  store {} %{back}, ptr {right}\n", item.value_llvm(element_ty)));
                         continue;
                     }
                     Statement::VecExtend { base, other } => {
@@ -3026,7 +3039,8 @@ impl LlvmBackend {
                         let Ty::Option { elem } = dest_ty else {
                             return Err("a first element read into a value that is not an option".to_owned());
                         };
-                        let elem_ty = item.llvm(elem_ty(item, elem));
+                        let element_ty = elem_ty(item, elem);
+                        let elem_ty = item.value_llvm(element_ty);
                         let len = temps.next();
                         irwrite::load_ty(ir, &len, "i64", &len_slot);
                         let empty = temps.next();
@@ -3095,7 +3109,7 @@ impl LlvmBackend {
                             continue;
                         }
                         let elem_ty = match dest_ty {
-                            Ty::Option { elem } => item.llvm(elem_ty(item, elem)),
+                            Ty::Option { elem } => item.value_llvm(elem_ty(item, elem)),
                             _ => return Err("a pop into a value that is not an option".to_owned()),
                         };
                         let at = temps.next();
@@ -3158,8 +3172,8 @@ impl LlvmBackend {
                         let element = elem_ty(item, *elem);
                         let taken_at = element_address(item, element, &header.data, &at, &mut temps, &mut ir);
                         let taken = temps.next();
-                        ir.push_str(&format!("  %{taken} = load {}, ptr {taken_at}\n", item.llvm(element)));
-                        ir.push_str(&format!("  store {} %{taken}, ptr %l{}\n", item.llvm(element), dest.0));
+                        ir.push_str(&format!("  %{taken} = load {}, ptr {taken_at}\n", item.value_llvm(element)));
+                        ir.push_str(&format!("  store {} %{taken}, ptr %l{}\n", item.value_llvm(element), dest.0));
                         let next = temps.next();
                         ir.push_str(&format!("  %{next} = add i64 {at}, 1\n"));
                         let from = element_address(item, element, &header.data, &irwrite::ssa(&next), &mut temps, &mut ir);
@@ -3224,7 +3238,8 @@ impl LlvmBackend {
                         let Ty::Array { elem, .. } = dest_ty else {
                             return Err("an array literal into a value that is not an array".to_owned());
                         };
-                        let elem_ty = item.llvm(elem_ty(item, elem));
+                        let element_ty = elem_ty(item, elem);
+                        let elem_ty = item.value_llvm(element_ty);
                         let base = temps.next();
                         ir.push_str(&format!(
                             "  %{base} = getelementptr inbounds {}, ptr %l{}, i64 0, i64 0\n",
@@ -3251,14 +3266,20 @@ impl LlvmBackend {
                             ir.push_str(&format!(
                                 "  %{slot} = getelementptr {elem_ty}, ptr %{base}, i64 {index}\n"
                             ));
-                            ir.push_str(&format!("  store {elem_ty} {value}, ptr %{slot}\n"));
+                            // The *value* is spelled for its own type: a zero-sized
+                            // element answers `0` from `value_of`, and `store {} 0` is
+                            // a constant of the wrong type. `operand_llvm` is the one
+                            // place that knows a no-bytes value is `{} zeroinitializer`.
+                            let held = item.operand_llvm(element_ty, &value);
+                            ir.push_str(&format!("  store {held}, ptr %{slot}\n"));
                         }
                     }
                     Rvalue::ArrayRepeat { value, len } => {
                         let Ty::Array { elem, .. } = dest_ty else {
                             return Err("a repeat into a value that is not an array".to_owned());
                         };
-                        let elem_ty = item.llvm(elem_ty(item, elem));
+                        let element_ty = elem_ty(item, elem);
+                        let elem_ty = item.value_llvm(element_ty);
                         let (value, _) = value_of(item, value, &mut temps, &mut ir)?;
                         let base = temps.next();
                         ir.push_str(&format!(
@@ -3292,7 +3313,10 @@ impl LlvmBackend {
                         ir.push_str(&format!(
                             "  %{address} = getelementptr {elem_ty}, ptr %{base}, i64 %{slot}\n"
                         ));
-                        ir.push_str(&format!("  store {elem_ty} {value}, ptr %{address}\n"));
+                        // Same as the literal above: the operand, not just the type,
+                        // has to be spelled for a value of no bytes.
+                        let held = item.operand_llvm(element_ty, &value);
+                        ir.push_str(&format!("  store {held}, ptr %{address}\n"));
                         ir.push_str(&format!("  %{next} = add i64 %{slot}, 1\n"));
                         ir.push_str(&format!("  store i64 %{next}, ptr %{counter}\n"));
                         ir.push_str(&format!("  br label %{head}\n"));
@@ -3386,7 +3410,7 @@ impl LlvmBackend {
                         let at = temps.next();
                         ir.push_str(&format!(
                             "  %{at} = getelementptr inbounds {}, ptr {data}, i64 {start_value}\n",
-                            item.llvm(elem)
+                            item.value_llvm(elem)
                         ));
                         let length = temps.next();
                         ir.push_str(&format!("  %{length} = sub i64 {end_value}, {start_value}\n"));
@@ -3411,7 +3435,7 @@ impl LlvmBackend {
                         let slot = temps.next();
                         ir.push_str(&format!(
                             "  %{slot} = getelementptr inbounds {}, ptr {element}, i32 0, i32 1\n",
-                            item.llvm(elem_ty)
+                            item.value_llvm(elem_ty)
                         ));
                         let len = temps.next();
                         irwrite::load_ty(ir, &len, "i64", &irwrite::ssa(&slot));
@@ -3421,8 +3445,8 @@ impl LlvmBackend {
                         let (element, elem) = checked_element(item, base, index, &mut temps, &mut ir)?;
                         if !irwrite::is_void(item, elem) {
                             let loaded = temps.next();
-                            ir.push_str(&format!("  %{loaded} = load {}, ptr {element}\n", item.llvm(elem)));
-                            ir.push_str(&format!("  store {} %{loaded}, ptr %l{}\n", item.llvm(elem), dest.0));
+                            ir.push_str(&format!("  %{loaded} = load {}, ptr {element}\n", item.value_llvm(elem)));
+                            ir.push_str(&format!("  store {} %{loaded}, ptr %l{}\n", item.value_llvm(elem), dest.0));
                         }
                     }
                     Rvalue::Deref(pointer) => {
@@ -3442,7 +3466,7 @@ impl LlvmBackend {
                     Rvalue::ElementGet { base, index, checked } => {
                         let (index_value, _) = value_of(item, index, &mut temps, &mut ir)?;
                         let (data, len, elem) = sequence_parts(item, base, &mut temps, &mut ir)?;
-                        let element_ty = item.llvm(elem);
+                        let element_ty = item.value_llvm(elem);
                         let address = temps.next();
                         match checked {
                             true => {
@@ -3545,7 +3569,7 @@ impl LlvmBackend {
                         let advanced = temps.next();
                         ir.push_str(&format!(
                             "  %{advanced} = getelementptr inbounds {}, ptr {base}, i64 {widened}\n",
-                            item.llvm(elem_ty(item, elem))
+                            item.value_llvm(elem_ty(item, elem))
                         ));
                         ir.push_str(&format!("  store ptr %{advanced}, ptr %l{}\n", dest.0));
                     }
@@ -3659,7 +3683,15 @@ impl LlvmBackend {
                         let Ty::Option { elem } = ty else {
                             return Err(format!("`unwrap_or` on a `{}`", ty.name()));
                         };
-                        let payload_ty = item.llvm(elem_ty(item, elem));
+                        let payload_ty = item.value_llvm(elem_ty(item, elem));
+                        // A payload of no bytes has nothing to select between and
+                        // nothing to store: `select i1 …, {} %t, {} 0` is a constant
+                        // of the wrong type, the same shape the array literal's store
+                        // had one layer down. The answer is the value that occupies
+                        // no bytes, which is no instruction at all.
+                        if irwrite::is_void(item, elem_ty(item, elem)) {
+                            continue;
+                        }
                         // The payload slot of an `{ i1, T }` is field 1.
                         let tag = temps.next();
                         ir.push_str(&format!("  %{tag} = extractvalue {} {value}, 0\n", item.llvm(ty)));
@@ -3696,11 +3728,6 @@ impl LlvmBackend {
                                 "  %{temp} = xor {} {value}, -1\n",
                                 item.llvm(ty)
                             )),
-                            // The checker lowers a dereference to a place read, so
-                            // no `*` reaches this instruction.
-                            (UnOp::Deref, _) => {
-                                return Err("a dereference was lowered as an arithmetic instruction".to_owned())
-                            }
                         }
                         irwrite::spill_temp(&mut ir, item, dest_ty, &temp, dest.0);
                     }
@@ -5564,34 +5591,6 @@ fn intrinsic_call(
         ir.push_str(&format!("  store {ty} {value}, ptr %l{}\n", dest.0));
     };
     match name {
-        // `Cow::Owned(s)`: tag set, borrowed half zeroed, `s` in the owned
-        // half. The borrowed half's zero is the value no source body can
-        // write for a bare parameter `B`, which is why this is a leaf.
-        "__busty_cow_owned" => {
-            let (value, _) = argument(0, temps, ir)?;
-            let ret_ty = sig.as_ref().map(|sig| sig.ret).unwrap_or(Ty::Unit);
-            let ret_def = match ret_ty {
-                Ty::Adt(def) => def,
-                // An application reaches codegen only uninstantiated, which is
-                // this compiler's own bug elsewhere; `Cow::Owned`'s return is
-                // monomorphised to the `Adt` instantiation by then.
-                _ => return Err("`Cow::Owned` over a return type that is not a `Cow`".to_owned()),
-            };
-            let Some(layout) = item.layout(ret_def).cloned() else {
-                return Err("no layout for the `Cow` `Owned` returns".to_owned());
-            };
-            let adt_ty = item.llvm(ret_ty);
-            let borrowed_at = layout.llvm_index(0, 1).unwrap_or(1);
-            let owned_at = layout.llvm_index(0, 2).unwrap_or(2);
-            let borrowed_ty = layout.variants[0].fields.get(1).copied().unwrap_or(Ty::Unit);
-            let first = temps.next();
-            ir.push_str(&format!("  %{first} = insertvalue {adt_ty} undef, i1 true, 0\n"));
-            let second = temps.next();
-            ir.push_str(&format!("  %{second} = insertvalue {adt_ty} %{first}, {} zeroinitializer, {borrowed_at}\n", item.llvm(borrowed_ty)));
-            let third = temps.next();
-            ir.push_str(&format!("  %{third} = insertvalue {adt_ty} %{second}, {{ ptr, i64, i64 }} {value}, {owned_at}\n"));
-            store_result(ir, &adt_ty, &irwrite::ssa(&third));
-        }
         // The widths below eight bytes (`AtomicU8`/`I8`, `U16`/`I16`, `U32`/`I32`):
         // the same five operations the eight-byte family lowers, at the width's own
         // LLVM type and alignment. The alignment is not decoration — an `i32` atomic
@@ -5648,48 +5647,6 @@ fn intrinsic_call(
             let previous = temps.next();
             ir.push_str(&format!("  %{previous} = atomicrmw sub ptr {pointer}, i64 {value} seq_cst\n"));
             store_result(ir, "i64", &irwrite::ssa(&previous));
-        }
-        "__busty_atomic_add_isize"
-        | "__busty_atomic_add_i64"
-        | "__busty_atomic_load_isize"
-        | "__busty_atomic_load_i64"
-        | "__busty_atomic_store_isize"
-        | "__busty_atomic_store_i64"
-        | "__busty_atomic_compare_exchange_isize"
-        | "__busty_atomic_compare_exchange_i64" => {
-            let kind = match name {
-                n if n.contains("load") => 0,
-                n if n.contains("store") => 1,
-                n if n.contains("add") => 2,
-                _ => 3,
-            };
-            let (pointer, _) = argument(0, temps, ir)?;
-            match kind {
-                0 => {
-                    let value = temps.next();
-                    ir.push_str(&format!("  %{value} = load atomic i64, ptr {pointer} seq_cst, align 8\n"));
-                    store_result(ir, "i64", &irwrite::ssa(&value));
-                }
-                1 => {
-                    let (value, _) = argument(1, temps, ir)?;
-                    ir.push_str(&format!("  store atomic i64 {value}, ptr {pointer} seq_cst, align 8\n"));
-                }
-                2 => {
-                    let (value, _) = argument(1, temps, ir)?;
-                    let previous = temps.next();
-                    ir.push_str(&format!("  %{previous} = atomicrmw add ptr {pointer}, i64 {value} seq_cst\n"));
-                    store_result(ir, "i64", &irwrite::ssa(&previous));
-                }
-                _ => {
-                    let (current, _) = argument(1, temps, ir)?;
-                    let (new, _) = argument(2, temps, ir)?;
-                    let pair = temps.next();
-                    let observed = temps.next();
-                    ir.push_str(&format!("  %{pair} = cmpxchg ptr {pointer}, i64 {current}, i64 {new} seq_cst seq_cst\n"));
-                    ir.push_str(&format!("  %{observed} = extractvalue {{ i64, i1 }} %{pair}, 0\n"));
-                    store_result(ir, "i64", &irwrite::ssa(&observed));
-                }
-            }
         }
         "__busty_atomic_add_usize" | "__busty_atomic_add_u64" | "__busty_atomic_add_isize" | "__busty_atomic_add_i64" => {
             let (pointer, _) = argument(0, temps, ir)?;
@@ -6740,19 +6697,6 @@ pub(crate) fn emit_drop(
                 glue_symbol(item.prefix, def)
             ));
         }
-        // A `String` is a buffer and its length: the first word is the
-        // allocation, and the words are zeroed after it so a second release of
-        // this slot — the unwind walk over a value whose glue already ran —
-        // finds nothing rather than memory somebody else owns.
-        Ty::String => {
-            let (data_slot, len_slot, cap_slot) = vec_words_at(&pointer, temps, ir);
-            let data = temps.next();
-            irwrite::load_ty(ir, &data, "ptr", &data_slot);
-            ir.push_str(&format!("  call void @free(ptr noundef %{data})\n"));
-            ir.push_str(&format!("  store ptr null, ptr {data_slot}\n"));
-            ir.push_str(&format!("  store i64 0, ptr {len_slot}\n"));
-            ir.push_str(&format!("  store i64 0, ptr {cap_slot}\n"));
-        }
         _ => {}
     }
     Ok(())
@@ -7718,7 +7662,7 @@ fn checked_element(
     let element = temps.next();
     ir.push_str(&format!(
         "  %{element} = getelementptr inbounds {}, ptr {data}, i64 {index_value}\n",
-        item.llvm(elem)
+        item.value_llvm(elem)
     ));
     Ok((irwrite::ssa(&element), elem))
 }
@@ -8180,7 +8124,7 @@ fn element_address(
     ir: &mut String,
 ) -> String {
     let at = temps.next();
-    ir.push_str(&format!("  %{at} = getelementptr inbounds {}, ptr {data}, i64 {index}\n", item.llvm(elem_ty)));
+    ir.push_str(&format!("  %{at} = getelementptr inbounds {}, ptr {data}, i64 {index}\n", item.value_llvm(elem_ty)));
     irwrite::ssa(&at)
 }
 
@@ -8278,7 +8222,7 @@ fn emit_vec_insert(
     ir.push_str(&format!("  %{shifting} = sub i64 {}, {at}\n", header.len));
     let bytes = shift_bytes(item, element, &irwrite::ssa(&shifting), temps, ir);
     ir.push_str(&format!("  call void @llvm.memmove.p0.p0.i64(ptr {to}, ptr {from}, i64 {bytes}, i1 false)\n"));
-    ir.push_str(&format!("  store {} {written}, ptr {from}\n", item.llvm(element)));
+    ir.push_str(&format!("  store {} {written}, ptr {from}\n", item.value_llvm(element)));
     ir.push_str(&format!("  store i64 %{needed}, ptr {}\n", header.len_slot));
     Ok(())
 }
@@ -8491,9 +8435,9 @@ fn emit_vec_extend(
         data
     };
     let o_at = temps.next();
-    ir.push_str(&format!("  %{o_at} = getelementptr inbounds {}, ptr %{o_base}, i64 %{idx}\n", item.llvm(elem_ty)));
+    ir.push_str(&format!("  %{o_at} = getelementptr inbounds {}, ptr %{o_base}, i64 %{idx}\n", item.value_llvm(elem_ty)));
     let val = temps.next();
-    ir.push_str(&format!("  %{val} = load {}, ptr %{o_at}\n", item.llvm(elem_ty)));
+    ir.push_str(&format!("  %{val} = load {}, ptr %{o_at}\n", item.value_llvm(elem_ty)));
     // push val onto base (inline emit_push's shape over `val`)
     let (_, len_slot, cap_slot, ptr_slot) = vec_words(item, base, temps, ir)?;
     let len = temps.next();
@@ -8999,23 +8943,11 @@ fn emit_cow_into_owned(
     ir: &mut String,
 ) -> Result<(), String> {
     let (v, ty) = value_of(item, value, temps, ir)?;
-    let Ty::Adt(def) = ty else {
-        return Err(format!("`into_owned` on a `{}`", ty.name()));
-    };
-    let layout = item.layout(def).cloned().ok_or_else(|| "no layout for a `Cow`".to_string())?;
-    let adt_ty = item.llvm(ty);
-    let borrowed_slot = layout.llvm_index(0, 1).unwrap_or(1);
-    let owned_slot = layout.llvm_index(0, 2).unwrap_or(2);
-    let tag = temps.next();
-    ir.push_str(&format!("  %{tag} = extractvalue {adt_ty} {v}, 0\n"));
-    let borrowed = temps.next();
-    ir.push_str(&format!("  %{borrowed} = extractvalue {adt_ty} {v}, {borrowed_slot}\n"));
-    let owned = temps.next();
-    ir.push_str(&format!("  %{owned} = extractvalue {adt_ty} {v}, {owned_slot}\n"));
+    let (borrowed, owned, owned_flag) = cow_halves(item, ty, &v, temps, ir)?;
     let copy_lbl = temps.next();
     let owned_lbl = temps.next();
     let done_lbl = temps.next();
-    ir.push_str(&format!("  br i1 %{tag}, label %{owned_lbl}, label %{copy_lbl}\n"));
+    ir.push_str(&format!("  br i1 %{owned_flag}, label %{owned_lbl}, label %{copy_lbl}\n"));
     ir.push_str(&format!("{owned_lbl}:\n"));
     ir.push_str(&format!("  store {{ ptr, i64, i64 }} %{owned}, ptr %l{}\n", dest.0));
     ir.push_str(&format!("  br label %{done_lbl}\n"));
@@ -9315,8 +9247,34 @@ fn emit_btree_or_insert(
     Ok(())
 }
 
+/// The two payload slots of the `Cow` enum — variant 0's `&B` and variant 1's
+/// `String` — and the tag's `i1`, which is the enum's `i32` tag compared against
+/// the `Borrowed` discriminant. rustc's `Cow` is an enum, so the halves are the
+/// variants' fields rather than two members of one struct.
+fn cow_halves(item: &CodegenItem<'_>, ty: Ty, v: &str, temps: &mut TempCounter, ir: &mut String) -> Result<(String, String, String), String> {
+    let Ty::Adt(def) = ty else {
+        return Err(format!("a `Cow` over a `{}`", ty.name()));
+    };
+    let Some(layout) = item.layout(def).cloned() else {
+        return Err(format!("no layout for def {def}"));
+    };
+    let adt_ty = item.llvm(ty);
+    let borrowed_slot = layout.llvm_index(0, 0).ok_or_else(|| "the `Cow` layout has no borrowed half".to_string())?;
+    let owned_slot = layout.llvm_index(1, 0).ok_or_else(|| "the `Cow` layout has no owned half".to_string())?;
+    let tag = temps.next();
+    ir.push_str(&format!("  %{tag} = extractvalue {adt_ty} {v}, 0\n"));
+    let owned_flag = temps.next();
+    ir.push_str(&format!("  %{owned_flag} = icmp ne i32 %{tag}, 0\n"));
+    let borrowed = temps.next();
+    ir.push_str(&format!("  %{borrowed} = extractvalue {adt_ty} {v}, {borrowed_slot}\n"));
+    let owned = temps.next();
+    ir.push_str(&format!("  %{owned} = extractvalue {adt_ty} {v}, {owned_slot}\n"));
+    Ok((borrowed, owned, owned_flag))
+}
+
 /// A `Cow` view (`as_ref`): the borrowed text or the owned text's view. The
-/// layout the prelude declares is tag, borrowed, owned; the tag decides.
+/// layout is the enum's — an `i32` tag, the borrowed variant's `&B`, the owned
+/// variant's `String` — and the variant decides.
 fn emit_cow_view(
     item: &CodegenItem<'_>,
     dest: Local,
@@ -9325,21 +9283,7 @@ fn emit_cow_view(
     ir: &mut String,
 ) -> Result<(), String> {
     let (v, ty) = value_of(item, value, temps, ir)?;
-    let Ty::Adt(def) = ty else {
-        return Err(format!("a `Cow` view over a `{}`", ty.name()));
-    };
-    let Some(layout) = item.layout(def).cloned() else {
-        return Err(format!("no layout for def {def}"));
-    };
-    let adt_ty = item.llvm(ty);
-    let borrowed_slot = layout.llvm_index(0, 1).unwrap_or(1);
-    let owned_slot = layout.llvm_index(0, 2).unwrap_or(2);
-    let tag = temps.next();
-    ir.push_str(&format!("  %{tag} = extractvalue {adt_ty} {v}, 0\n"));
-    let borrowed = temps.next();
-    ir.push_str(&format!("  %{borrowed} = extractvalue {adt_ty} {v}, {borrowed_slot}\n"));
-    let owned = temps.next();
-    ir.push_str(&format!("  %{owned} = extractvalue {adt_ty} {v}, {owned_slot}\n"));
+    let (borrowed, owned, owned_flag) = cow_halves(item, ty, &v, temps, ir)?;
     let owned_data = temps.next();
     ir.push_str(&format!("  %{owned_data} = extractvalue {{ ptr, i64, i64 }} %{owned}, 0\n"));
     let owned_len = temps.next();
@@ -9349,7 +9293,7 @@ fn emit_cow_view(
     let view2 = temps.next();
     ir.push_str(&format!("  %{view2} = insertvalue {{ ptr, i64 }} %{view}, i64 %{owned_len}, 1\n"));
     let chosen = temps.next();
-    ir.push_str(&format!("  %{chosen} = select i1 %{tag}, {{ ptr, i64 }} %{view2}, {{ ptr, i64 }} %{borrowed}\n"));
+    ir.push_str(&format!("  %{chosen} = select i1 %{owned_flag}, {{ ptr, i64 }} %{view2}, {{ ptr, i64 }} %{borrowed}\n"));
     ir.push_str(&format!("  store {{ ptr, i64 }} %{chosen}, ptr %l{}\n", dest.0));
     Ok(())
 }
@@ -9715,13 +9659,6 @@ fn elem_bytes(item: &CodegenItem<'_>, elem: ElemTy) -> u64 {
 /// program that printed `size_of::<E>()` read a number the backend never used.
 fn ty_shape(item: &CodegenItem<'_>, ty: Ty) -> (u64, u64) {
     (busty_store::size_of(ty, item.layouts, item.tuples, item.pointees), busty_store::align_of(ty, item.layouts, item.tuples, item.pointees))
-}
-
-fn align_up(value: u64, align: u64) -> u64 {
-    match align <= 1 {
-        true => value,
-        false => value.div_ceil(align) * align,
-    }
 }
 
 /// The address of a place, and the type living there: a local's own address, then
@@ -10514,7 +10451,6 @@ fn euclid_adjust(
     ir: &mut String,
     llvm_ty: &str,
     signed: bool,
-    value: &str,
     divisor: &str,
     quotient: Option<&str>,
     remainder: &str,
@@ -10697,17 +10633,6 @@ fn int_method(
         }
         IntMethod::WrappingNeg => {
             ir.push_str(&format!("  %{temp} = sub {llvm_ty} 0, {value}\n"));
-            Ok(irwrite::ssa(&temp))
-        }
-        IntMethod::Abs => {
-            // The magnitude: `0 - v` when negative, `v` otherwise. For the
-            // smallest value of its width, `0 - v` is its own bit pattern,
-            // which is rustc's wrapping `abs` and the `i128::MIN` case too.
-            let neg = temps.next();
-            ir.push_str(&format!("  %{neg} = icmp slt {llvm_ty} {value}, 0\n"));
-            let flipped = temps.next();
-            ir.push_str(&format!("  %{flipped} = sub {llvm_ty} 0, {value}\n"));
-            ir.push_str(&format!("  %{temp} = select i1 %{neg}, {llvm_ty} %{flipped}, {llvm_ty} {value}\n"));
             Ok(irwrite::ssa(&temp))
         }
         IntMethod::CheckedAdd | IntMethod::CheckedSub | IntMethod::CheckedMul => {
@@ -11087,13 +11012,13 @@ fn int_method(
                 true => match remainder {
                     true => {
                         let (rem, flag) = emit_div(temps, ir, &llvm_ty, int, value, &divisor, true, panic_overflow, !checked);
-                        let adjusted = euclid_adjust(temps, ir, &llvm_ty, int.signed(), value, &divisor, None, &rem);
+                        let adjusted = euclid_adjust(temps, ir, &llvm_ty, int.signed(), &divisor, None, &rem);
                         (adjusted, flag)
                     }
                     false => {
                         let (quotient, flag) = emit_div(temps, ir, &llvm_ty, int, value, &divisor, false, panic_overflow, !checked);
                         let (rem, _) = emit_div(temps, ir, &llvm_ty, int, value, &divisor, true, panic_overflow, !checked);
-                        let adjusted = euclid_adjust(temps, ir, &llvm_ty, int.signed(), value, &divisor, Some(&quotient), &rem);
+                        let adjusted = euclid_adjust(temps, ir, &llvm_ty, int.signed(), &divisor, Some(&quotient), &rem);
                         (adjusted, flag)
                     }
                 },

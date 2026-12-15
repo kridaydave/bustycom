@@ -4678,9 +4678,13 @@ impl Builder<'_> {
         };
         let stopped = self.temp(self.mir.ret);
         self.assign(stopped, Rvalue::OptionNone { elem });
-        // A `None` returns from here: the statement's temporaries go before the
-        // frame does, exactly as they would on the path that reaches its end.
+        // A `None` returns from here: the statement's temporaries go, then every
+        // scope the body opened — its locals and its parameters — exactly as they
+        // would on the path that reaches the end of the function. The drops are
+        // flag-guarded, so the join path that does reach its end releases only
+        // what this one did not.
         self.exit_temps();
+        self.drop_down_to(0);
         self.terminate(Terminator::Return(Some(Operand::Copy(stopped))));
 
         self.switch_to(join);
@@ -5215,9 +5219,11 @@ impl Builder<'_> {
         let ret_ty = self.mir.ret;
         let stopped = self.temp(ret_ty);
         self.assign(stopped, Rvalue::Aggregate { variant: Some(err), fields: vec![Operand::Copy(error)] });
-        // The `?` returns from here: the statement's temporaries go before the
-        // frame does.
+        // The `?` returns from here: the statement's temporaries go, then every
+        // scope the body opened — locals and parameters in one reverse-declaration
+        // walk — as they would on the path that falls off the end.
         self.exit_temps();
+        self.drop_down_to(0);
         self.terminate(Terminator::Return(Some(Operand::Copy(stopped))));
 
         self.switch_to(join);
