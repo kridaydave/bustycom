@@ -14560,10 +14560,27 @@ fn resolve_alias_rows<'a>(
     Vec::new()
 }
 
-/// Refuse every alias a batch left waiting as a cycle: nothing else in this pass
-/// can build it, so its definition names itself.
+/// Refuse the aliases a batch left waiting **that name one another** as a cycle.
+///
+/// A cycle is a definition that names itself, so the sentence is right only where
+/// the right-hand side names another alias this batch could not build. An alias
+/// whose right-hand side names an instantiation instead is the *second* report of
+/// a refusal already given — `type A = Bad<u8>` over a struct whose field has no
+/// type is `E0220` at the field, and a cycle claim there names a defect the
+/// program does not have — so it stays silent: its own uses are refused by name,
+/// exactly as an alias whose right-hand side was refused is.
 fn report_alias_cycle(store: &Store, waiting: &[(DefId, &TypeAliasTree, ModuleId)], diags: &mut Diags) {
     for (def, tree, _) in waiting {
+        let names_a_waiting_alias = match &tree.rhs {
+            busty_syntax::TySrc::Named(name) => waiting.iter().any(|(_, other, _)| &other.name == name),
+            busty_syntax::TySrc::Path(path) => path
+                .last()
+                .is_some_and(|last| waiting.iter().any(|(_, other, _)| &other.name == last)),
+            _ => false,
+        };
+        if !names_a_waiting_alias {
+            continue;
+        }
         let span = store
             .defs
             .get(*def as usize)
