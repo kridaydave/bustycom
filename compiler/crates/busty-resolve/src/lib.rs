@@ -9428,13 +9428,69 @@ pub fn builtin_path_name(name: &str) -> Option<&'static str> {
 }
 
 fn builtin_type_import(res: &Resolution, module: ModuleId, last: &str) -> bool {
+    builtin_carried_by(res, module, last)
+}
+
+/// Whether `module` is the module rustc declares `name` in: `Vec` in `vec`, `Box`
+/// in `boxed`, `String` in `string`, under either sysroot root.
+///
+/// The test is the module, not the spelling, because one module has several
+/// spellings — `alloc::vec`, `std::vec`, and whatever a crate's own `use` binds
+/// the module to — and every one of them names the same builtin. A crate's own
+/// module of the same name is not a root this compiler ships, so it does not
+/// answer here and its `Vec` stays the crate's own type.
+fn builtin_carried_by(res: &Resolution, module: ModuleId, name: &str) -> bool {
     let module_name = res.module_name(module);
-    match last {
-        "Vec" => module_name == "std::vec" || module_name == "alloc::vec",
-        "String" => module_name == "std::string" || module_name == "alloc::string",
-        "Box" => module_name == "std::boxed" || module_name == "alloc::boxed",
+    let Some((root, tail)) = module_name.split_once("::") else { return false };
+    if root != "std" && root != "alloc" {
+        return false;
+    }
+    match name {
+        "Vec" => tail == "vec",
+        "Box" => tail == "boxed",
+        "String" => tail == "string",
         _ => false,
     }
+}
+
+/// The builtin collection type a written path names, when the path is one of the
+/// three reached through the module that really carries it: `alloc::vec::Vec`,
+/// `std::vec::Vec`, and the same under a crate's own alias — `use alloc::vec;`
+/// then `vec::Vec<T>` is the name written at the point of use, and rustc resolves
+/// it to the one type.
+///
+/// A path is read through modules and the last segment is an item of the module
+/// it lands in; for these three there is no item row to land on (they are
+/// builtins this compiler models without a declaration), so the walk would report
+/// the name missing in a module that really carries it.
+pub fn builtin_type_path(res: &Resolution, store: &Store, from: ModuleId, segments: &[String]) -> Option<&'static str> {
+    if segments.len() < 2 {
+        return None;
+    }
+    // `start` may consume more than one segment — a leading `::` names a crate in
+    // two — so the item and its module prefix are read from what it left.
+    let (start, consumed) = res.start(store, from, segments, false, Span::DUMMY).ok()?;
+    let (last, prefix) = segments[consumed.min(segments.len())..].split_last()?;
+    let module = res.walk_modules(store, start, prefix, from).ok()?;
+    builtin_carried_by(res, module, last).then(|| match last.as_str() {
+        "Vec" => "Vec",
+        "Box" => "Box",
+        _ => "String",
+    })
+}
+
+/// The builtin collection type a written *type* names, in any spelling: the
+/// absolute path ([`builtin_path_name`]) or one reached through a crate's module
+/// alias ([`builtin_type_path`]).
+pub fn builtin_type_spelling(res: &Resolution, store: &Store, from: ModuleId, name: &str) -> Option<&'static str> {
+    if let Some(bare) = builtin_path_name(name) {
+        return Some(bare);
+    }
+    if !name.contains("::") {
+        return None;
+    }
+    let segments: Vec<String> = name.split("::").map(str::to_owned).collect();
+    builtin_type_path(res, store, from, &segments)
 }
 
 fn export_scope(res: &Resolution, from: ModuleId, vis: &Vis) -> Result<ModuleId, PathError> {
@@ -14909,9 +14965,11 @@ fn ty_of(
         }
         // A builtin written as a path (`alloc::boxed::Box<u8>`, `std::vec::Vec<u8>`):
         // the same name the `use` spelling binds, so it is read as the bare one and
-        // every arm below answers it exactly as it answers `Box<u8>`.
-        TySrc::App { name, args } if builtin_path_name(name).is_some() => {
-            let name = builtin_path_name(name).expect("guarded above").to_owned();
+        // every arm below answers it exactly as it answers `Box<u8>`. The path is
+        // read by module as well as by spelling, so `use alloc::vec;` and then
+        // `vec::Vec<u8>` names the same type the absolute spelling does.
+        TySrc::App { name, args } if builtin_type_spelling(res, store, module, name).is_some() => {
+            let name = builtin_type_spelling(res, store, module, name).expect("guarded above").to_owned();
             let rewritten = TySrc::App { name, args: args.clone() };
             ty_of(store, res, module, &rewritten, scope, what, span, diags)
         }
