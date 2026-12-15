@@ -2153,19 +2153,22 @@ const CORE_STR: &str = r#"
         }
 
         /// A one-step lookahead over char indices: `peek` caches the next
-        /// item by value (a borrowed peek cannot be spelled here), `next`
-        /// hands the cache back first.
+        /// item and hands it out as a borrow of the cache, `next` hands the
+        /// cache back first.
         pub struct PeekableCharIndices<'a> {
             inner: CharIndices<'a>,
             peeked: Option<(usize, char)>,
         }
 
         impl<'a> PeekableCharIndices<'a> {
-            pub fn peek(&mut self) -> Option<(usize, char)> {
+            pub fn peek(&mut self) -> Option<&(usize, char)> {
                 if self.peeked.is_none() {
                     self.peeked = self.inner.next();
                 }
-                self.peeked
+                match &self.peeked {
+                    Some(ref pair) => Some(pair),
+                    None => None,
+                }
             }
 
             pub fn next(&mut self) -> Option<(usize, char)> {
@@ -2186,11 +2189,14 @@ const CORE_STR: &str = r#"
         }
 
         impl<'a> PeekableChars<'a> {
-            pub fn peek(&mut self) -> Option<char> {
+            pub fn peek(&mut self) -> Option<&char> {
                 if self.peeked.is_none() {
                     self.peeked = self.inner.next();
                 }
-                self.peeked
+                match &self.peeked {
+                    Some(ref c) => Some(c),
+                    None => None,
+                }
             }
 
             pub fn next(&mut self) -> Option<char> {
@@ -2268,7 +2274,7 @@ const CORE_STR: &str = r#"
 /// part also carries `core`'s closing braces: pushed after the whole of it, `pub mod
 /// num` sits at the crate root and every `core::num` name refuses while the floor's
 /// bytes look right.
-const CORE_NUM: &str = r#"    /// `core::num`: the non-zero integer wrappers, `Wrapping`, `Saturating` and
+pub(crate) const CORE_NUM: &str = r#"    /// `core::num`: the non-zero integer wrappers, `Wrapping`, `Saturating` and
     /// the float kinds.
     ///
     /// `NonZero*` is one shape written twelve times: a private field of the
@@ -3842,6 +3848,20 @@ pub(crate) const CORE_MEM: &str = r#"    pub mod mem {
             __busty_align_of::<T>()
         }
 
+        /// `mem::transmute`: a value's bytes read back as a type of the same
+        /// width. It converts nothing — the bit pattern is the answer's — which
+        /// is why it is the one way a crate reaches a register type this build
+        /// declares opaquely: `zmij` builds its sse2 vectors as
+        /// `transmute([e0, e1])` and `transmute([e0, e1, e2, e3])`, in a
+        /// `const fn`, from an array of the same sixteen bytes.
+        ///
+        /// The two types must be the same width. The refusal for the ones that
+        /// are not names both and their sizes, because a transmute that
+        /// truncated would be a wrong answer where rustc's is an error.
+        pub const fn transmute<T, U>(value: T) -> U {
+            __busty_transmute(value)
+        }
+
         pub fn swap<T>(a: &mut T, b: &mut T) {
             __busty_swap(a, b)
         }
@@ -3970,6 +3990,10 @@ pub(crate) const CORE_MEM: &str = r#"    pub mod mem {
         }
 
         fn __busty_align_of<T>() -> usize {
+            loop {}
+        }
+
+        fn __busty_transmute<T, U>(value: T) -> U {
             loop {}
         }
 
@@ -4276,6 +4300,12 @@ pub(crate) struct Floor {
     /// the type parses it.
     pub vec_into_iter: bool,
     pub alloc: crate::prelude::AllocModules,
+    /// Whether this crate is a `--crate-type proc-macro` build. It is the one
+    /// thing that decides *which* `proc_macro` surface is spliced: outside a
+    /// proc-macro build every bridge member is a panic (rustc's own answer, and
+    /// what a program that touches the API gets there), and inside one the crate
+    /// *is* the macro, so the surface has to hold and walk real token trees.
+    pub proc_macro_build: bool,
 }
 
 impl Floor {
@@ -4309,6 +4339,7 @@ impl Floor {
             exact_size: true,
             vec_into_iter: true,
             alloc: crate::prelude::AllocModules { sync: true, collections: true, ffi: true },
+            proc_macro_build: false,
         }
     }
 }
@@ -4356,7 +4387,7 @@ fn floor_parts(wants: Floor) -> Vec<(&'static str, &'static str, bool)> {
         ("alloc_ffi", ALLOC_CRATE_FFI, with_alloc && wants.alloc.ffi),
         ("alloc_members", ALLOC_CRATE_MEMBERS, with_alloc),
         ("alloc_close", ALLOC_CRATE_CLOSE, with_alloc),
-        ("proc_macro", crate::prelude::PROC_MACRO_CRATE, wants.proc_macro),
+        ("proc_macro", crate::prelude::proc_macro_surface(wants.proc_macro_build), wants.proc_macro),
     ]
 }
 
@@ -4531,7 +4562,7 @@ fn splice_floor(wants: Floor) -> String {
     // After the tail, because the tail's last line closes `__busty_alloc_crate`:
     // this module is a root of the crate, not a member of the `alloc` surface.
     if wants.proc_macro {
-        crate::prelude::push_without_comment_lines(&mut text, crate::prelude::PROC_MACRO_CRATE);
+        crate::prelude::push_without_comment_lines(&mut text, crate::prelude::proc_macro_surface(wants.proc_macro_build));
     }
     text
 }
@@ -5142,6 +5173,16 @@ impl CcLinker {
         cmd.arg("-lm");
         if let Some(kind) = shared {
             cmd.arg(kind);
+            // A shared object binds its own definitions to itself. Without this,
+            // every symbol this crate defines is preemptible, so the object's own
+            // PC-relative reference to a string constant or the unwinder's flag is
+            // a relocation `ld` refuses in a shared object (`bad value`): the
+            // proc-macro dylib could hold no literal at all. A proc-macro dylib is
+            // loaded by the compiler and never interposed by another library, which
+            // is what makes binding it locally the right rule rather than a
+            // workaround — rustc's own dylibs are hidden-visibility for the same
+            // reason.
+            cmd.arg("-Wl,-Bsymbolic");
         }
         cmd.arg("-o").arg(out);
         match cmd.output() {
@@ -5517,7 +5558,16 @@ impl SelectedBackend {
 pub fn select_backend(inv: &Invocation) -> Box<dyn Backend> {
     match selected_backend() {
         SelectedBackend::Llvm => Box::new(LlvmBackend::new(inv.target.clone(), inv.codegen.opt_level, symbol_prefix(inv))),
-        SelectedBackend::Native => Box::new(NativeBackend::new(inv.target.clone(), inv.codegen.opt_level, symbol_prefix(inv))),
+        SelectedBackend::Native => {
+            // A shared object reads the globals it does not define through the
+            // global offset table: the loader may place an imported symbol
+            // anywhere, and `ld` refuses a PC-relative reference to one.
+            let backend = NativeBackend::new(inv.target.clone(), inv.codegen.opt_level, symbol_prefix(inv));
+            match matches!(Artifact::of(inv), Artifact::Shared) {
+                true => Box::new(backend.shared()),
+                false => Box::new(backend),
+            }
+        }
     }
 }
 pub fn select_linker() -> Box<dyn Linker> {
@@ -5945,6 +5995,7 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
             Some(texts) => {
                 let mut texts = texts.into_iter();
                 Floor {
+                    proc_macro_build: inv.crate_types.iter().any(|kind| matches!(kind, crate::cli::CrateType::ProcMacro)),
                     // Set below from the demand set, which needs a floor to read.
                     mem: false,
                     cmp: false,
@@ -5973,6 +6024,13 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
             }
             None => Floor::every(),
         };
+        // The `None` arm above builds `Floor::every()`, whose one false field is the
+        // proc-macro flavour: it is a property of the invocation, not of the crate's
+        // text, so it is set for every arm here rather than repeated in each.
+        let wants = Floor {
+            proc_macro_build: inv.crate_types.iter().any(|kind| matches!(kind, crate::cli::CrateType::ProcMacro)),
+            ..wants
+        };
         // A test build wraps the crate in this compiler's own harness, which no
         // crate text describes; it keeps the superset.
         let mut wants = match inv.test {
@@ -5991,6 +6049,25 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
             Some(forced) => Floor { alloc_crate: forced, ..wants },
             None => wants,
         };
+        let wants = match wants.proc_macro_build {
+            true => Floor {
+                alloc_crate: true,
+                alloc_rc: true,
+                exact_size: true,
+                builders: true,
+                scalar_rows: true,
+                text: true,
+                ..wants
+            },
+            false => wants,
+        };
+        let mut wants = wants;
+        // A proc-macro build's surface is not a name a crate writes: the crate names
+        // `proc_macro` and the surface *is* the shared token tree, so it reaches
+        // `Rc` (a stream is shared, not copied), `Vec`/`String` (the trees and their
+        // text), `format!` and the walk's `ExactSizeIterator` without the crate ever
+        // writing those names. Forced here for that one crate type, so no other
+        // crate pays for a surface it cannot reach.
         // The floor's `core::str` and the surface's `std::str` are spliced together or not
         // at all, and the surface's demand is read from the crate's own words — so the
         // answer is taken against a floor without `core::str` and carried into both.
@@ -6178,6 +6255,13 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
         if inv.test && !append_test_harness(s, &mut parsed.items) {
             return finish(s, inv, input_path.as_deref());
         }
+        // A proc-macro crate's registration is a generated item like the test
+        // harness: it exists because of what the crate *is*, it is not the crate's
+        // own source, and it has to be in the item list before lowering writes the
+        // defs the loader's table names.
+        if !append_proc_macro_registration(s, &mut parsed.items, inv) {
+            return finish(s, inv, input_path.as_deref());
+        }
         // The `const fn` bodies are read while signatures register, and lowering
         // moves every body out of the parsed tree first: the table is taken here,
         // from the last point at which the trees still hold their bodies. A
@@ -6254,6 +6338,25 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
     // in the surface table and no text in the crate, and a path through it must not
     // answer as though the emitted crate contained it.
     resolution.mark_unspliced(&crate::prelude::omitted(&demanded));
+    // A derive is a declaration about the artifact: `#[proc_macro_derive]` on a
+    // function is an expander, and only a `--crate-type proc-macro` build has a
+    // loader that would ever call it. rustc refuses the attribute in any other
+    // crate type, and so does this build — by name, at the declaration, because a
+    // library that "compiled" and exported nothing a loader reads is the silent
+    // failure this check exists to prevent.
+    let proc_macro_build = inv.crate_types.iter().any(|kind| matches!(kind, crate::cli::CrateType::ProcMacro));
+    if !proc_macro_build && !resolution.proc_macro_derives.is_empty() {
+        let first = &resolution.proc_macro_derives[0];
+        s.diags.error(
+            Code::UNSUPPORTED,
+            Span::DUMMY,
+            format!(
+                "`#[proc_macro_derive({})]` on the function `{}` needs a `--crate-type proc-macro` build, and this crate is not one",
+                first.name, first.function
+            ),
+        );
+        return stop_at(s, inv, Phase::Resolve, input_path.as_deref());
+    }
     // A `--test` build's entry point is the generated harness, not the crate's
     // `main`: the crate's function stays callable, and the harness gets the `main`
     // symbol. Registration found the crate's `main` first, so it is replaced here.
@@ -7404,7 +7507,7 @@ fn metadata_image(
     // private is left out rather than written with a path the reader cannot
     // resolve (rustc warns `private_interfaces` and builds). Dropping one type
     // can make another unrepresentable, so the set shrinks to a fixpoint.
-    let candidates: Vec<(DefId, String)> = adt_paths
+    let mut candidates: Vec<(DefId, String)> = adt_paths
         .iter()
         .filter(|(def, _)| {
             let module = res.module_of(*def);
@@ -7416,6 +7519,39 @@ fn metadata_image(
         })
         .cloned()
         .collect();
+    // A type a `pub use` publishes is a type this image carries like any other, and
+    // when its declaration sits in a private module the re-export path is the only
+    // one it has. Collected here, **before** the representability fixpoint below,
+    // because the two sets are one closure: a re-exported type may have a public
+    // field of a type declared in a public module and the other way round, and a
+    // type written earlier in its file may name one written after it
+    // (`enum Color { Ansi(AnsiColor) }` with `Color` declared first). A def the
+    // declared walk already carries keeps its declared path, and the re-export is
+    // an alias of it.
+    for (id, module_path) in module_paths.iter().enumerate() {
+        let Some(module_path) = module_path else { continue };
+        let spliced = match modules[id].def {
+            Some(def) => shipped_def(store, preludes, def),
+            None => id != 0,
+        };
+        if !public_module[id] || spliced {
+            continue;
+        }
+        for reexport in res.public_reexports(store, id as busty_resolve::ModuleId) {
+            for def in &reexport.defs {
+                // A type the compiler ships (`pub use core::any::TypeId`) is the
+                // dependent's already, and one another crate declared is not this
+                // crate's to publish: both are the `foreign` shape the re-export
+                // walk withholds by name.
+                if res.adt(*def).is_none() || shipped_def(store, preludes, *def) || candidates.iter().any(|(carried, _)| carried == def) {
+                    continue;
+                }
+                let mut path = module_path.clone();
+                path.push(reexport.name.clone());
+                candidates.push((*def, path.join("::")));
+            }
+        }
+    }
     // An ADT whose declared alignment is greater than its members' cannot cross
     // this boundary: the image carries the field types and not the alignment, so a
     // dependent would lay the type out with its natural alignment and `align_of`
@@ -7605,69 +7741,6 @@ fn metadata_image(
             index.fns.push(busty_meta::MetaFn {
                 path,
                 symbol: busty_codegen::item_symbol(&prefix, def),
-                params,
-                ret,
-            });
-        }
-    }
-    // A carried type's inherent methods, because a type is reached through its
-    // own name rather than through a module: `Buffer::new` is no entry in any
-    // module's value namespace, so the loop above cannot see it however public
-    // it is. Each row names the type it hangs from and the symbol this crate
-    // emitted for it, and its signature is written receiver-first, the way a
-    // call lowers the receiver into argument zero.
-    //
-    // Two shapes are left out and said out loud: a method that declares type
-    // parameters of its own (or sits in an `impl` that does — the image carries
-    // no generics), and one whose signature names a type the image cannot
-    // spell. Both are what a free function with the same shape is refused by.
-    for (def, type_path) in &kept {
-        let self_ty = Ty::Adt(*def);
-        for method in res.methods.with_head(self_ty) {
-            if method.trait_def.is_some() || !matches!(method.vis, busty_syntax::Vis::Public) {
-                continue;
-            }
-            let item_path = format!("{type_path}::{}", method.name);
-            if !res.params(method.def).is_empty() || !res.params(method.impl_def).is_empty() {
-                diags.push(busty_diag::Diagnostic::warning(
-                    None,
-                    Span::DUMMY,
-                    format!(
-                        "the public method `{item_path}` is not in this crate's metadata image: it or its `impl` declares type parameters, and this image carries no generics, so a dependent cannot call it"
-                    ),
-                ));
-                index.opaque.push(busty_meta::MetaOpaque {
-                    path: item_path,
-                    shape: busty_meta::MetaShape::Generic,
-                });
-                continue;
-            }
-            let spell = |ty: Ty| ty_to_meta(ty, &published_name, store);
-            let written = || method.sig.params.iter().map(|ty| spell(*ty)).collect::<Option<Vec<_>>>();
-            let (Some(params), Some(ret)) = (written(), spell(method.sig.ret)) else {
-                index.opaque.push(busty_meta::MetaOpaque {
-                    path: item_path.clone(),
-                    shape: busty_meta::MetaShape::Unspellable,
-                });
-                diags.push(busty_diag::Diagnostic::warning(
-                    None,
-                    Span::DUMMY,
-                    format!(
-                        "the public method `{item_path}` is not in this crate's metadata image: a parameter's or the return type is not a type this image can spell, so a dependent cannot call it"
-                    ),
-                ));
-                continue;
-            };
-            index.methods.push(busty_meta::MetaMethod {
-                ty: type_path.clone(),
-                name: method.name.clone(),
-                symbol: busty_codegen::item_symbol(&prefix, method.def),
-                receiver: match method.receiver {
-                    Some(busty_syntax::ReceiverKind::Value) => busty_meta::MetaReceiver::Value,
-                    Some(busty_syntax::ReceiverKind::Ref) => busty_meta::MetaReceiver::Ref,
-                    Some(busty_syntax::ReceiverKind::MutRef) => busty_meta::MetaReceiver::MutRef,
-                    None => busty_meta::MetaReceiver::None,
-                },
                 params,
                 ret,
             });
@@ -7952,11 +8025,11 @@ fn metadata_image(
     // `Debug`'s `fn fmt(&self, f: &mut Formatter<'_>) -> Result<(), Error>` is the
     // one that matters. `published_name` answers the path (`core::fmt::Formatter`)
     // from `shipped_paths`, which every signature walk shares now.
-    for (impl_def, trait_def, self_ty, trait_path, self_name) in spelled_traits {
+    for (impl_def, trait_def, self_ty, trait_path, self_name) in &spelled_traits {
         let rows: Vec<busty_resolve::Method> = res
             .methods
-            .with_head(self_ty)
-            .filter(|method| method.impl_def == impl_def && method.trait_def == Some(trait_def) && method.provided.is_none())
+            .with_head(*self_ty)
+            .filter(|method| method.impl_def == *impl_def && method.trait_def == Some(*trait_def) && method.provided.is_none())
             .cloned()
             .collect();
         for method in rows {
@@ -8011,14 +8084,18 @@ fn metadata_image(
             });
         }
     }
-    let published = publish_reexports(&mut index, store, res, &module_paths, &public_module, preludes, &prefix);
+    // A type's associated *constants*, beside its methods: `Effects::BOLD` is a
+    // value a dependent reads where it names it, so the record carries the value
+    // the dependency folded rather than a symbol (nothing links a constant).
+    publish_assoc_consts(&mut index, &*store, &*res, &kept, &spelled_traits, &shipped_paths, diags);
+    let published = publish_reexports(&mut index, store, res, &module_paths, &public_module, preludes, &shipped_paths, &kept, &prefix);
     // A type's inherent methods come last, and cover every type the image ended up
     // carrying: a type published under a `pub use` path is reachable exactly like
     // one declared in a public module, and `ryu`'s `Buffer` is one. The walk reads
     // the types, so it runs once both lists are known.
     let mut method_types: Vec<(DefId, String)> = kept.clone();
     method_types.extend(published.into_iter().filter(|(def, _)| res.adt(*def).is_some()));
-    publish_methods(&mut index, &*store, &*res, &prefix, &method_types, diags);
+    publish_methods(&mut index, &*store, &*res, &prefix, &shipped_paths, &method_types, diags);
     index.touched_items = index.fns.len() + index.consts.len() + index.structs.len();
     index
 }
@@ -8041,6 +8118,8 @@ fn publish_reexports(
     module_paths: &[Option<Vec<String>>],
     public_module: &[bool],
     preludes: &[FileId],
+    shipped_paths: &[(DefId, String)],
+    carried: &[(DefId, String)],
     prefix: &str,
 ) -> Vec<(busty_store::DefId, String)> {
     // Collected before anything is written: resolving a re-export borrows the
@@ -8144,8 +8223,18 @@ fn publish_reexports(
                 }
                 // Not reachable by its own path, so the re-export path is the one
                 // the item has to answer to.
+                // A signature may name a type the **compiler ships** — the floor's
+                // `TypeId`, `Formatter`, `Result` — and a `pub use` out of a private
+                // module publishes an item like any other: the question a row's
+                // signature asks is the same one the declared walks ask, so it is
+                // answered the same way here.
                 let published_name = |def: busty_store::DefId| -> Option<String> {
-                    published.iter().find(|(id, _)| *id == def).map(|(_, path)| path.clone())
+                    carried
+                        .iter()
+                        .find(|(id, _)| *id == def)
+                        .map(|(_, path)| path.clone())
+                        .or_else(|| published.iter().find(|(id, _)| *id == def).map(|(_, path)| path.clone()))
+                        .or_else(|| shipped_paths.iter().find(|(id, _)| *id == def).map(|(_, path)| path.clone()))
                 };
                 match kind {
                     busty_store::def_kind::TRAIT => {
@@ -8156,17 +8245,32 @@ fn publish_reexports(
                         new_traits.push(busty_meta::MetaTrait { path: path.clone(), methods });
                         published.push((*def, path));
                     }
-                    busty_store::def_kind::STRUCT | busty_store::def_kind::ENUM => {
-                        match meta_struct_of(res, *def, &path, &published_name, store) {
-                            Some(structure) => {
+                    busty_store::def_kind::STRUCT | busty_store::def_kind::ENUM => match carried.iter().find(|(id, _)| id == def) {
+                        // The type walk already wrote this type's record — under its
+                        // own module when that module is public, and under this very
+                        // re-export path when it is not. An alias is the only record
+                        // left to write, and the same path twice is not one.
+                        Some((_, at)) => {
+                            if *at != path {
+                                index.reexports.push(busty_meta::MetaReexport { path, target: at.clone() });
+                            }
+                        }
+                        None => match meta_struct_of(res, *def, &path, &published_name, store) {
+                            Some(mut structure) => {
+                                // The type's own symbol, exactly as a type declared
+                                // in a public module carries it: `TypeId::of::<T>()`
+                                // folds a type's identity from this string in both
+                                // crates, and a type published through a `pub use`
+                                // out of a private module is the same type.
+                                structure.symbol = busty_codegen::item_symbol(prefix, *def);
                                 published.push((*def, path));
                                 new_structs.push(structure);
                             }
                             None => index
                                 .opaque
                                 .push(busty_meta::MetaOpaque { path, shape: withheld_shape(res, *def) }),
-                        }
-                    }
+                        },
+                    },
                     busty_store::def_kind::ALIAS => {
                         index.opaque.push(busty_meta::MetaOpaque { path, shape: busty_meta::MetaShape::TypeAlias })
                     }
@@ -8241,6 +8345,115 @@ fn publish_reexports(
     published
 }
 
+/// One carried type's associated constants, inherent and through a carried trait.
+///
+/// A constant is a value, not a symbol: nothing links it, so the record carries the
+/// scalar the dependency folded and a dependent reads it where it names it — in an
+/// expression, as a length, in a pattern. Every shape that is not a scalar is
+/// withheld **by name** (`unspellable` for a type this image cannot spell,
+/// `initialiser` for a value it cannot carry), because the alternative is what a
+/// dependent met until now: `E0599 cannot find variant `BOLD` in struct `Effects``,
+/// which names a variant the program never had and leaves the reader looking for a
+/// misspelling rather than for a feature this build does not have.
+fn publish_assoc_consts(
+    index: &mut busty_meta::MetaIndex,
+    store: &Store,
+    res: &busty_resolve::Resolution,
+    types: &[(DefId, String)],
+    spelled_traits: &[(DefId, DefId, Ty, String, String)],
+    shipped_paths: &[(DefId, String)],
+    diags: &mut Diags,
+) {
+    for (def, type_path) in types {
+        for constant in res.consts.iter() {
+            if constant.trait_def.is_some() || !constant.public || constant.self_ty != Ty::Adt(*def) {
+                continue;
+            }
+            let at = format!("{type_path}::{}", constant.name);
+            if !constant.impl_params.is_empty() {
+                index.opaque.push(busty_meta::MetaOpaque { path: at.clone(), shape: busty_meta::MetaShape::Generic });
+                diags.push(busty_diag::Diagnostic::warning(
+                    None,
+                    Span::DUMMY,
+                    format!("the public constant `{at}` is not in this crate's metadata image: its `impl` declares type parameters, and this image carries no generics, so a dependent cannot name it"),
+                ));
+                continue;
+            }
+            publish_assoc_const(index, store, types, shipped_paths, &at, type_path, None, constant, diags);
+        }
+    }
+    // A constant an `impl Trait for T` writes is reached through the type with the
+    // trait in scope, and it is carried only where both halves of that are: the
+    // trait's path (from the same table the method rows use) and the self type's
+    // token.
+    for (_, trait_def, self_ty, trait_path, self_name) in spelled_traits {
+        for constant in res.consts.iter() {
+            if constant.trait_def != Some(*trait_def) || constant.self_ty != *self_ty || !constant.public {
+                continue;
+            }
+            let at = format!("{self_name}::{}", constant.name);
+            if !constant.impl_params.is_empty() {
+                index.opaque.push(busty_meta::MetaOpaque { path: at.clone(), shape: busty_meta::MetaShape::Generic });
+                continue;
+            }
+            publish_assoc_const(index, store, types, shipped_paths, &at, self_name, Some(trait_path.clone()), constant, diags);
+        }
+    }
+}
+
+/// One associated constant's record, or the shape that withheld it.
+fn publish_assoc_const(
+    index: &mut busty_meta::MetaIndex,
+    store: &Store,
+    types: &[(DefId, String)],
+    shipped_paths: &[(DefId, String)],
+    at: &str,
+    on: &str,
+    trait_path: Option<String>,
+    constant: &busty_resolve::ConstDef,
+    diags: &mut Diags,
+) {
+    let named = |def: DefId| {
+        types
+            .iter()
+            .find(|(id, _)| *id == def)
+            .map(|(_, path)| path.clone())
+            .or_else(|| shipped_paths.iter().find(|(id, _)| *id == def).map(|(_, path)| path.clone()))
+    };
+    let Some(value_ty) = ty_to_meta(constant.ty, &named, store) else {
+        index.opaque.push(busty_meta::MetaOpaque { path: at.to_owned(), shape: busty_meta::MetaShape::Unspellable });
+        diags.push(busty_diag::Diagnostic::warning(
+            None,
+            Span::DUMMY,
+            format!("the public constant `{at}` is not in this crate's metadata image: its type is not a type this image can spell, so a dependent cannot name it"),
+        ));
+        return;
+    };
+    let value = match constant.init {
+        busty_resolve::ConstInit::Scalar(busty_resolve::ConstVal::Int(value)) => busty_meta::MetaConstVal::Int(value),
+        busty_resolve::ConstInit::Scalar(busty_resolve::ConstVal::Bool(value)) => busty_meta::MetaConstVal::Bool(value),
+        // A float and an aggregate have no spelling here: the record carries a
+        // scalar value, and a value the reader would have to build is a shape this
+        // format does not have. Named, never guessed.
+        _ => {
+            index.opaque.push(busty_meta::MetaOpaque { path: at.to_owned(), shape: busty_meta::MetaShape::Initialiser });
+            diags.push(busty_diag::Diagnostic::warning(
+                None,
+                Span::DUMMY,
+                format!("the public constant `{at}` is not in this crate's metadata image: its initialiser is not a scalar this build folds, and this image carries a value only as a scalar"),
+            ));
+            return;
+        }
+    };
+    index.assoc_consts.push(busty_meta::MetaAssocConst {
+        ty: on.to_owned(),
+        trait_path,
+        name: constant.name.clone(),
+        value_ty,
+        value,
+    });
+}
+
 /// One carried type's inherent methods and associated functions.
 ///
 /// A type is reached through its own name rather than through a module:
@@ -8258,10 +8471,17 @@ fn publish_methods(
     store: &Store,
     res: &busty_resolve::Resolution,
     prefix: &str,
+    shipped_paths: &[(DefId, String)],
     types: &[(DefId, String)],
     diags: &mut Diags,
 ) {
-    let published_name = |def: DefId| types.iter().find(|(id, _)| *id == def).map(|(_, path)| path.clone());
+    let published_name = |def: DefId| {
+        types
+            .iter()
+            .find(|(id, _)| *id == def)
+            .map(|(_, path)| path.clone())
+            .or_else(|| shipped_paths.iter().find(|(id, _)| *id == def).map(|(_, path)| path.clone()))
+    };
     for (def, type_path) in types {
         let self_ty = Ty::Adt(*def);
         for method in res.methods.with_head(self_ty) {
@@ -8563,6 +8783,96 @@ fn collect_tests(items: &[ItemTree], prefix: &mut Vec<String>, out: &mut Vec<(St
 /// `assert!`'s panic (exit 101) and no later test runs, a filter argument is
 /// ignored, and there is no `--list`. Three passing tests — the shape a crate
 /// with unit tests has — run and report exactly as they would under rustc.
+/// The registration a `--crate-type proc-macro` crate carries: one function that
+/// hands the crate's declaration table back as text, and the table itself.
+///
+/// A proc-macro dylib is loaded, not linked: something outside this compiler has
+/// to open it and learn what it declares before it can ask for an expansion, and
+/// rustc's own channel for that is a declaration symbol whose entries speak the
+/// `proc_macro` bridge's client ABI. This build has no bridge — its host speaks
+/// source text to both sides (`docs/proc-macro-hosting.md`) — so the table is
+/// text: a marker line, one line per macro (`name|kind|helper,helper`), and an
+/// end marker. `docs/proc-macro-hosting.md` is the contract, and
+/// `busty-macro-host`'s loader is the only reader.
+///
+/// The table lives in the crate as a string literal a `pub fn` reads, because a
+/// `static` is emitted only when something reaches it: a literal nothing reads is
+/// a table the loader would scan for and not find.
+fn append_proc_macro_registration(s: &mut Session, items: &mut Vec<ItemTree>, inv: &Invocation) -> bool {
+    if !inv.crate_types.iter().any(|kind| matches!(kind, crate::cli::CrateType::ProcMacro)) {
+        return true;
+    }
+    let mut declared: Vec<(String, Vec<String>)> = Vec::new();
+    collect_proc_macro_derives(items, &mut declared);
+    if declared.is_empty() {
+        return true;
+    }
+    let mut table = String::from(crate::prelude::PROC_MACRO_DECLS_MARKER);
+    table.push('\n');
+    for (name, helpers) in &declared {
+        table.push_str(name);
+        table.push_str("|derive|");
+        table.push_str(&helpers.join(","));
+        table.push('\n');
+    }
+    table.push_str(crate::prelude::PROC_MACRO_DECLS_END);
+    table.push('\n');
+    // The literal is escaped for a Rust string, because the table holds newlines
+    // and `|` and the crate must read it back byte for byte.
+    let mut escaped = String::new();
+    for ch in table.chars() {
+        match ch {
+            '\\' => escaped.push_str("\\\\"),
+            '"' => escaped.push_str("\\\""),
+            '\n' => escaped.push_str("\\n"),
+            other => escaped.push(other),
+        }
+    }
+    let source = format!(
+        "/// The declaration table this crate's loader reads (see `busty-macro-host`).\n\
+         /// `index` is a byte offset; the answer is that byte, so the table is emitted\n\
+         /// whether or not a loader ever asks.\n\
+         pub fn __busty_proc_macro_decls(index: usize) -> usize {{\n    \
+             crate::__busty_proc_macro_crate::table_byte(\"{escaped}\".as_bytes(), index)\n}}\n"
+    );
+    let Some(file) = s.sources.add("<proc-macro-registration>".to_owned(), source.clone()) else {
+        s.diags.error(Code::UNSUPPORTED, Span::DUMMY, "more than 65,535 source files");
+        return false;
+    };
+    busty_syntax::census::pause();
+    let parsed = s.frontend.parse_file(file, &source, &mut s.diags);
+    busty_syntax::census::resume();
+    let Some(parsed) = parsed else { return false };
+    items.extend(parsed.items);
+    true
+}
+
+/// Every `#[proc_macro_derive(Name, attributes(…))]` a crate declares, in item
+/// order. The payload is read by the one function that knows the grammar
+/// (`busty_resolve::proc_macro_derive_spec`), and a malformed one is skipped here
+/// because [`busty_resolve`] reports it when the item is registered: a diagnostic
+/// written twice for one mistake is a mistake reported twice.
+fn collect_proc_macro_derives(items: &[ItemTree], out: &mut Vec<(String, Vec<String>)>) {
+    for item in items {
+        match &item.data {
+            ItemData::Fn(function) => {
+                for attr in &function.attrs.list {
+                    if attr.path != "proc_macro_derive" {
+                        continue;
+                    }
+                    if let Ok(spec) = busty_resolve::proc_macro_derive_spec(attr) {
+                        out.push(spec);
+                    }
+                }
+            }
+            ItemData::Mod(module) => if let Some(inner) = &module.items {
+                collect_proc_macro_derives(inner, out)
+            },
+            _ => {}
+        }
+    }
+}
+
 fn append_test_harness(s: &mut Session, items: &mut Vec<ItemTree>) -> bool {
     let mut tests: Vec<(String, String, bool)> = Vec::new();
     let mut prefix = Vec::new();
