@@ -1885,15 +1885,52 @@ const CORE_STR: &str = r#"
                 PeekableCharIndices { inner: self, peeked: None }
             }
 
-                        /// rustc's `DoubleEndedIterator::nth_back`, the backward walk's own
-            /// consumer: a provided method there, written here as an inherent one
-            /// because this build's traits carry no bodies.
-pub fn nth_back(&mut self, n: usize) -> Option<(usize, char)> {
+            /// `Iterator::count` and the other consumers below are rustc's
+            /// *provided* methods, reached there through the trait. This build's
+            /// `Iterator` declares no provided method and refuses a trait method
+            /// with a body, so each is written as an inherent method of the type —
+            /// the same shape `Bytes::len` takes, and the same call a program
+            /// writes, since an inherent method shadows the trait's.
+            pub fn count(self) -> usize {
+                let mut n = 0usize;
+                let mut it = self;
+                while it.next().is_some() {
+                    n += 1;
+                }
+                n
+            }
+
+            pub fn last(self) -> Option<(usize, char)> {
+                if self.index >= self.end {
+                    return None;
+                }
+                let start = scalar_start(self.text, self.end);
+                let (c, _len) = decode_at(self.text, start);
+                Some((start, c))
+            }
+
+            pub fn nth(&mut self, n: usize) -> Option<(usize, char)> {
+                let mut left = n;
+                while left > 0 && self.next().is_some() {
+                    left -= 1;
+                }
+                self.next()
+            }
+
+            pub fn nth_back(&mut self, n: usize) -> Option<(usize, char)> {
                 let mut left = n;
                 while left > 0 && self.next_back().is_some() {
                     left -= 1;
                 }
                 self.next_back()
+            }
+
+            /// rustc's bounds for this type: every scalar takes at least one byte
+            /// and at most four, so the remaining byte count is the most steps
+            /// left and a quarter of it, rounded up, is the fewest.
+            pub fn size_hint(&self) -> (usize, Option<usize>) {
+                let len = self.end - self.index;
+                ((len + 3) / 4, Some(len))
             }
         }
 
@@ -1937,15 +1974,43 @@ pub fn nth_back(&mut self, n: usize) -> Option<(usize, char)> {
                 PeekableChars { inner: self, peeked: None }
             }
 
-                        /// rustc's `DoubleEndedIterator::nth_back`, the backward walk's own
-            /// consumer: a provided method there, written here as an inherent one
-            /// because this build's traits carry no bodies.
-pub fn nth_back(&mut self, n: usize) -> Option<char> {
+            pub fn count(self) -> usize {
+                let mut n = 0usize;
+                let mut it = self;
+                while it.next().is_some() {
+                    n += 1;
+                }
+                n
+            }
+
+            pub fn last(self) -> Option<char> {
+                if self.index >= self.end {
+                    return None;
+                }
+                let start = scalar_start(self.text, self.end);
+                let (c, _len) = decode_at(self.text, start);
+                Some(c)
+            }
+
+            pub fn nth(&mut self, n: usize) -> Option<char> {
+                let mut left = n;
+                while left > 0 && self.next().is_some() {
+                    left -= 1;
+                }
+                self.next()
+            }
+
+            pub fn nth_back(&mut self, n: usize) -> Option<char> {
                 let mut left = n;
                 while left > 0 && self.next_back().is_some() {
                     left -= 1;
                 }
                 self.next_back()
+            }
+
+            pub fn size_hint(&self) -> (usize, Option<usize>) {
+                let len = self.end - self.index;
+                ((len + 3) / 4, Some(len))
             }
         }
 
@@ -1986,16 +2051,41 @@ pub fn nth_back(&mut self, n: usize) -> Option<char> {
                 self.end - self.index
             }
 
-                        /// rustc's `DoubleEndedIterator::nth_back`, the backward walk's own
-            /// consumer: a provided method there, written here as an inherent one
-            /// because this build's traits carry no bodies.
-pub fn nth_back(&mut self, n: usize) -> Option<u8> {
+            /// `Iterator::count`, `last`, `nth` and `size_hint`: rustc provides
+            /// these on the trait and this build's `Iterator` declares no provided
+            /// method, so each is an inherent method here, as `len` is.
+            pub fn count(self) -> usize {
+                self.end - self.index
+            }
+
+            pub fn last(self) -> Option<u8> {
+                if self.index >= self.end {
+                    return None;
+                }
+                Some(self.text.as_bytes()[self.end - 1])
+            }
+
+            pub fn nth(&mut self, n: usize) -> Option<u8> {
+                let mut left = n;
+                while left > 0 && self.index < self.end {
+                    self.index += 1;
+                    left -= 1;
+                }
+                self.next()
+            }
+
+            pub fn nth_back(&mut self, n: usize) -> Option<u8> {
                 let mut left = n;
                 while left > 0 && self.index < self.end {
                     self.end -= 1;
                     left -= 1;
                 }
                 self.next_back()
+            }
+
+            pub fn size_hint(&self) -> (usize, Option<usize>) {
+                let left = self.end - self.index;
+                (left, Some(left))
             }
         }
 
