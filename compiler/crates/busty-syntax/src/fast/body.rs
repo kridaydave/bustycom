@@ -2019,6 +2019,17 @@ impl<'a> Parser<'a> {
             self.bump();
             return Ok(PatTree::Wild);
         }
+        // `&p` / `&mut p`: a reference pattern over the pattern that follows.
+        // `&` binds tighter than `|`, so the inner pattern is a single one —
+        // `pattern`, which would read `&A | B` as `&(A | B)`, is the wrong
+        // spelling here and the two front ends would disagree on the tree.
+        if self.at_punct("&") {
+            let start = self.pos;
+            self.bump();
+            let mutable = self.eat_kw("mut");
+            let inner = self.pattern_single()?;
+            return Ok(PatTree::Deref { inner: Box::new(inner), mutable, span: self.span_from(start) });
+        }
         let mut mutable = false;
         if self.at_kw("mut") {
             self.bump();

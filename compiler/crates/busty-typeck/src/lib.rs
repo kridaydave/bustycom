@@ -1426,6 +1426,12 @@ pub enum TPat {
     /// `Some(A | B)` as covering every `Some(_)` and compile a `match` that falls
     /// through on the payload it does not name — a crash, not a diagnostic.
     OptionNested { payload: LocalId, inner: Box<TPat>, covers_all: bool, by_ref: bool },
+    /// `&p`: the scrutinee is a reference, `local` holds the pointee read out
+    /// through the borrow, and `inner` is matched against that local. The
+    /// pointee is `Copy` — anything else is rustc's `E0507` and is refused with
+    /// that code rather than given a second owner — so the read out of the
+    /// reference cannot free a buffer the borrow still owns.
+    Through { local: LocalId, inner: Box<TPat> },
 }
 
 /// One field of a variant matched by a pattern rather than by a binding: the
@@ -1462,6 +1468,9 @@ pub enum SliceTest {
 pub fn pattern_always(pattern: &TPat) -> bool {
     match pattern {
         TPat::Wild | TPat::Bind(_) => true,
+        // `&p` accepts every reference whose pointee `p` accepts, so it covers
+        // the type exactly when the pattern behind it does.
+        TPat::Through { inner, .. } => pattern_always(inner),
         // An or-pattern covers every value when one of its alternatives does,
         // whatever the type is.
         TPat::Or(alternatives) => alternatives.iter().any(pattern_always),
@@ -1619,6 +1628,9 @@ fn note_cover(covered: &mut Vec<Cover>, pattern: &TPat) {
             }
             covered.push(Cover::Nested { variant: *variant, inner });
         }
+        // `&p` matches whatever `p` does: the reference is not a second variant,
+        // so the covers are the inner pattern's own.
+        TPat::Through { inner, .. } => note_cover(covered, inner),
         TPat::OptionSome { .. } | TPat::OptionTuple { .. } => covered.push(Cover::Variant(0)),
         // `Some(Ok(v))`: the `Some` tag is covered by the inner pattern's own
         // covers, unioned with every other arm naming `Some` — never by this arm
@@ -2416,6 +2428,10 @@ fn shift_expr(expr: &mut TExpr) {
 fn shift_pat(pattern: &mut TPat) {
     match pattern {
         TPat::Bind(local) => shift_local(local),
+        TPat::Through { local, inner } => {
+            shift_local(local);
+            shift_pat(inner);
+        }
         TPat::OptionNested { payload, inner, .. } => {
             shift_local(payload);
             shift_pat(inner);
@@ -2508,6 +2524,10 @@ fn retarget_locals(pattern: &mut TPat, map: &[(LocalId, LocalId)]) {
     };
     match pattern {
         TPat::Bind(local) | TPat::OptionSome { local, .. } => retarget(local),
+        TPat::Through { local, inner } => {
+            retarget(local);
+            retarget_locals(inner, map);
+        }
         TPat::OptionTuple { payload, elements, .. } => {
             retarget(payload);
             for (local, _) in elements.iter_mut() {
@@ -2561,6 +2581,10 @@ pub fn pattern_locals(pattern: &TPat) -> Vec<LocalId> {
     let mut out = Vec::new();
     match pattern {
         TPat::Bind(local) | TPat::OptionSome { local, .. } => out.push(*local),
+        TPat::Through { local, inner } => {
+            out.push(*local);
+            out.extend(pattern_locals(inner));
+        }
         TPat::OptionTuple { payload, elements, .. } => {
             out.push(*payload);
             out.extend(elements.iter().map(|(local, _)| *local));
@@ -25229,6 +25253,10 @@ self.is_place(base)
             // The payload is moved out of the option whatever it holds, as
             // `Some(x)` moves it; the nested pattern binds no names.
             TPat::OptionNested { payload, .. } => !self.local_copies(*payload),
+            // A `&p` binding copies the pointee out of the borrow, so nothing
+            // leaves the scrutinee; the checker refused a pointee that is not
+            // `Copy`, which is what keeps this true.
+            TPat::Through { .. } => false,
         }
     }
 
@@ -25571,6 +25599,81 @@ self.is_place(base)
                 // A binding of the whole scrutinee is a copy of it, and it covers
                 // everything the scrutinee could be.
                 Ok(TPat::Bind(local))
+            }
+            // `&p`: the scrutinee is a reference and `p` matches the pointee,
+            // read out through the borrow. A `Copy` pointee is copied into a local
+            // of its own and `p` is matched against that local; a pointee that
+            // owns a buffer is rustc's `E0507` — the borrow keeps the owner — and
+            // is refused with that code rather than handed to a second one.
+            PatTree::Deref { inner, mutable, span } => {
+                if *mutable {
+                    refusal(
+                        self.diags,
+                        *span,
+                        "a `&mut` pattern (`&mut x`): this build reads a reference pattern as a copy of the pointee, and a writable borrow does not hand one out",
+                    );
+                    return Err(());
+                }
+                // A reference scrutinee is walked before the patterns see it —
+                // `match r` hands its arms the value behind `r` — so a scrutinee
+                // whose own local holds a reference has the pointee here already,
+                // and only a spelling that still names the reference is walked
+                // again.
+                let borrowed = matches!(
+                    self.representative(self.locals.get(scrutinee_local as usize).map(|decl| decl.ty).unwrap_or(Ty::Unit)),
+                    Ty::Ref { .. } | Ty::PrimRef { .. } | Ty::RefTo { .. }
+                );
+                let pointee = match self.representative(scrutinee_ty) {
+                    Ty::Ref { def, .. } => Ty::Adt(def),
+                    Ty::PrimRef { elem, .. } => elem.ty(self.store),
+                    Ty::RefTo { pointee, .. } => match self.store.pointee_of(pointee) {
+                        Some(ty) => ty,
+                        None => {
+                            self.diags.error(
+                                Code::TYPE_MISMATCH,
+                                *span,
+                                "mismatched types: a `&` pattern over a reference whose pointee this build cannot name",
+                            );
+                            return Err(());
+                        }
+                    },
+                    other if borrowed => other,
+                    other => {
+                        self.diags.error(
+                            Code::TYPE_MISMATCH,
+                            *span,
+                            format!("mismatched types: expected a reference, found `{}`", self.shown(other)),
+                        );
+                        return Err(());
+                    }
+                };
+                if !self.res.is_copy(self.store, pointee) {
+                    self.diags.error(
+                        Code::MOVE_OUT_OF_REF,
+                        *span,
+                        format!(
+                            "cannot move out of a shared reference: a `&` pattern binds the pointee `{}` by value, and the borrow keeps the owner",
+                            self.shown(pointee)
+                        ),
+                    );
+                    return Err(());
+                }
+                self.locals.push(LocalDecl {
+                    name: "<deref>".to_owned(),
+                    ty: pointee,
+                    mutable: false,
+                    param: false,
+                    span: *span,
+                    scope: *self.scopes.last().unwrap_or(&0),
+                    moved: false,
+                    moved_paths: Vec::new(),
+                    init: true,
+                    assigned: true,
+                    untyped: false,
+                });
+                let local = (self.locals.len() - 1) as LocalId;
+                let inner = self.check_pattern(inner, pointee, pointee, local, false, None)?;
+                Ok(TPat::Through { local, inner: Box::new(inner) })
             }
             PatTree::Literal(literal) => match (&literal.kind, scrutinee_ty) {
                 // The scrutinee is still an inference variable: an unsuffixed
