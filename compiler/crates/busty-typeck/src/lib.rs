@@ -3074,6 +3074,13 @@ fn primitive_ty(name: &str) -> Option<Ty> {
 #[derive(Clone, Copy, Debug)]
 struct VarCell {
     bound: Option<Ty>,
+    /// The operator that read this literal as a width, when the other operand was
+    /// a type parameter nothing had determined. rustc's integer fallback is a rule
+    /// for a literal and not for a parameter, so a variable marked here refuses at
+    /// settle instead of answering `i32` — unless something settles it first, which
+    /// is what a closure's untyped parameter is for (`|x| x * 2` takes its width
+    /// from the `Fn(i64) -> i64` its use site names).
+    operand_of: Option<Span>,
 }
 
 struct LoopInfo {
@@ -4424,7 +4431,7 @@ impl<'a> Checker<'a> {
     }
 
     fn fresh_var(&mut self, float: bool) -> Ty {
-        self.vars.push(VarCell { bound: None });
+        self.vars.push(VarCell { bound: None, operand_of: None });
         match float {
             true => Ty::FloatVar((self.vars.len() - 1) as u32),
             false => Ty::IntVar((self.vars.len() - 1) as u32),
@@ -9195,8 +9202,15 @@ self.is_place(base)
         Ty::Int(int) => TFmtPart::Int { expr: Box::new(arg), unsigned: !int.signed() },
         Ty::Bool => TFmtPart::Bool(Box::new(arg)),
         Ty::Float(_) => TFmtPart::Float { expr: Box::new(arg), debug },
-        Ty::FloatVar(_) => {
-            self.unify(arg.ty, Ty::Float(FloatTy::F64));
+        Ty::FloatVar(index) => {
+            // An unsuffixed float in a display position is an `f64` — unless an
+            // operator already read it as the width of a type parameter nothing
+            // determined (`fn nothing<T: Default>() -> T`, then `x * 1.5`): that
+            // width is rustc's E0283, so the display must not settle the program's
+            // question and the marked variable refuses at settle instead.
+            if !self.vars.get(index as usize).is_some_and(|cell| cell.operand_of.is_some()) {
+                self.unify(arg.ty, Ty::Float(FloatTy::F64));
+            }
             TFmtPart::Float { expr: Box::new(arg), debug }
         }
         Ty::IntVar(_) => {
@@ -10365,6 +10379,52 @@ self.is_place(base)
             };
             if let Some((left, right, ty)) = forwarded {
                 return Ok((ty, TExprKind::Binary(op, Box::new(left), Box::new(right))));
+            }
+        }
+        // Two `Option`s of one payload type compare by tag and then by payload:
+        // rustc's `PartialEq` and `PartialOrd` for `Option<T>`, equality and all
+        // four orders. The pair is settled here rather than as an arm of the match
+        // below because it is a question about *two* element types: `None` written
+        // on either side is an open element until the other side names it, and a
+        // guard cannot unify what it reads.
+        if op.is_comparison() {
+            if let (Ty::Option { elem: left_elem }, Ty::Option { elem: right_elem }) = (left_ty, right_ty) {
+                if let Some(elem) = self.unify_elem(left_elem, right_elem).filter(|elem| comparable_elem(*elem)) {
+                    let option = Ty::Option { elem };
+                    let left = TExpr { ty: option, span: left.span, kind: left.kind.clone() };
+                    let right = TExpr { ty: option, span: right.span, kind: right.kind.clone() };
+                    let kind = match op {
+                        BinOp::Eq | BinOp::Ne => TExprKind::OptionEq {
+                            left: Box::new(left),
+                            right: Box::new(right),
+                            negated: op == BinOp::Ne,
+                        },
+                        _ => TExprKind::OptionOrd { left: Box::new(left), right: Box::new(right), op },
+                    };
+                    return Ok((Ty::Bool, kind));
+                }
+            }
+        }
+        // An unascribed literal read as a width beside an undetermined type
+        // parameter: `fn nothing<T: Default>() -> T` called with nothing to infer
+        // `T` from, then `x + 1`, is a program rustc asks an annotation for
+        // (`E0283`), and the unification below would hand the parameter the
+        // literal's fallback `i32` instead. The variable is marked rather than
+        // refused here, because a width is often settled after this body is read:
+        // a closure's untyped parameter (`|x| x * 2`) takes it from the `Fn(i64) ->
+        // i64` its use site names. A marked variable still open at settle is the
+        // program nothing determines, and it refuses there.
+        if dispatched.is_none() {
+            let open = |ty: Ty| matches!(ty, Ty::GenVar(_) | Ty::Assoc(_));
+            for (parameter, literal) in [(left_ty, right_ty), (right_ty, left_ty)] {
+                if !open(parameter) {
+                    continue;
+                }
+                if let Ty::IntVar(var) | Ty::FloatVar(var) = literal {
+                    if let Some(cell) = self.vars.get_mut(var as usize) {
+                        cell.operand_of = cell.operand_of.or(Some(span));
+                    }
+                }
             }
         }
         // The operator decides what the two sides must agree on. An open literal
@@ -32980,6 +33040,32 @@ impl Finalize<'_> {
                 Some(settled) => Ty::Adt(settled),
                 None => self.representative(ty),
             },
+            // A literal an operator read as the width of a type parameter nothing
+            // had determined, and that nothing has determined since: the fallback
+            // below would invent `i32` for a program rustc refuses. It reaches here
+            // only when no use site named the width, which is what makes the
+            // closure case settle first (`|x| x * 2` under `Fn(i64) -> i64`).
+            Ty::IntVar(index) | Ty::FloatVar(index)
+                if self.vars.get(index as usize).and_then(|cell| cell.operand_of).is_some() =>
+            {
+                let span = self.vars[index as usize].operand_of.unwrap_or(Span::DUMMY);
+                // A key no generic index can take, so one operator's refusal is
+                // reported once and a generic's is still reported as its own.
+                let key = u32::MAX - index;
+                if !self.reported.contains(&key) {
+                    self.reported.push(key);
+                    self.diags.error(
+                        Code::AMBIGUOUS_SELF_TYPE,
+                        span,
+                        "type annotations needed: an operator reads this value at a width nothing determines, and that width comes from a concrete type this call never names".to_owned(),
+                    );
+                    self.ok = false;
+                }
+                match ty {
+                    Ty::FloatVar(_) => Ty::Float(busty_store::FloatTy::F64),
+                    _ => Ty::Int(IntTy::I32),
+                }
+            }
             Ty::IntVar(_) => Ty::Int(IntTy::I32),
             Ty::FloatVar(_) => Ty::Float(busty_store::FloatTy::F64),
             Ty::GenVar(index) => {
