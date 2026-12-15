@@ -1232,7 +1232,7 @@ fn const_data_ir(
     match (ty, data) {
         (Ty::Bool, ConstData::Bool(value)) => Ok(("i1".to_owned(), u8::from(*value).to_string())),
         (Ty::Char, ConstData::Char(value)) => Ok(("i32".to_owned(), value.to_string())),
-        (Ty::Int(_), ConstData::Int(value)) => Ok((ty_text, value.to_string())),
+        (Ty::Int(_), ConstData::Int(value, _)) => Ok((ty_text, value.to_string())),
         (Ty::Option { elem }, ConstData::Option(inner)) => {
             let element = elem_ty(item, elem);
             let payload = match inner {
@@ -1310,7 +1310,7 @@ fn const_data_ir(
             }
             // A repeated zero is the type's own zero: one `zeroinitializer` says
             // what `len` spelled-out members say, without the bytes.
-            if matches!(**value, ConstData::Int(0) | ConstData::Bool(false) | ConstData::Unit) {
+            if matches!(**value, ConstData::Int(0, _) | ConstData::Bool(false) | ConstData::Unit) {
                 return Ok((ty_text, "zeroinitializer".to_owned()));
             }
             let element_ty = elem_ty(item, elem);

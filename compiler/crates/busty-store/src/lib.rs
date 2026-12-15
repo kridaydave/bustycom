@@ -2203,7 +2203,10 @@ pub enum AdtKind {
 /// out.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ConstData {
-    Int(i128),
+    /// An integer as its **bit pattern**, with the type it was written or coerced
+    /// at: `i128` cannot say whether `-1` is `u32::MAX`, and a folded value that
+    /// cannot say makes `>>`, `/`, `%` and `<` guess.
+    Int(i128, IntTy),
     Bool(bool),
     Char(u32),
     Unit,

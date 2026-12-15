@@ -11,7 +11,7 @@
 //! shape it met. A wrong value is worse than a refusal, and a program this build
 //! accepts must be one rustc evaluates the same way.
 
-use busty_store::{AdtKind, ConstData, DefId, FieldName, Store, Ty};
+use busty_store::{AdtKind, ConstData, DefId, FieldName, IntTy, Store, Ty};
 use busty_syntax::{BodyTree, ExprKind, ExprTree, StmtForm, UnOp};
 
 use crate::{LenMiss, LenVal, ModuleId, Namespace, Resolution};
@@ -29,10 +29,9 @@ type Env = Vec<(String, ConstData)>;
 struct Ctx {
     module: ModuleId,
     self_def: Option<DefId>,
-    /// Whether the value being folded is an **unsigned** integer: `>>`, `/`, `%`
-    /// and the ordering comparisons mean the unsigned operation then, and the
-    /// carrier is an `i128` bit pattern.
-    unsigned: bool,
+    /// The integer type an unsuffixed literal takes here: the declared type of the
+    /// item, of the field or of the parameter it is being coerced into.
+    hint: IntTy,
 }
 
 /// Fold a `static`'s initialiser, declared in `module`.
@@ -45,7 +44,7 @@ pub(crate) fn fold(
     seen: &mut Vec<busty_store::DefId>,
 ) -> Result<ConstData, LenMiss> {
     let mut env: Env = Vec::new();
-    let ctx = Ctx { module, self_def: None, unsigned: is_unsigned(ty) };
+    let ctx = Ctx { module, self_def: None, hint: int_of(ty) };
     expr(store, res, ctx, value, &mut env, seen, 0)
 }
 
@@ -98,7 +97,7 @@ fn expr(
     depth: usize,
 ) -> Result<ConstData, LenMiss> {
     match &e.kind {
-        ExprKind::Int { value, .. } => Ok(ConstData::Int(value.get())),
+        ExprKind::Int { value, suffix } => Ok(ConstData::Int(value.get(), suffix.unwrap_or(ctx.hint))),
         ExprKind::Bool(value) => Ok(ConstData::Bool(*value)),
         ExprKind::Char(value) => Ok(ConstData::Char(*value)),
         ExprKind::Unit => Ok(ConstData::Unit),
@@ -108,7 +107,7 @@ fn expr(
         ExprKind::ByteStr(bytes) => Ok(ConstData::Bytes(bytes.clone())),
         // `*b"…"`: the array itself, byte by byte.
         ExprKind::Unary(UnOp::Deref, inner) => match expr(store, res, ctx, inner, env, seen, depth)? {
-            ConstData::Bytes(bytes) => Ok(ConstData::Agg(bytes.into_iter().map(|byte| ConstData::Int(i128::from(byte))).collect())),
+            ConstData::Bytes(bytes) => Ok(ConstData::Agg(bytes.into_iter().map(|byte| ConstData::Int(i128::from(byte), IntTy::U8)).collect())),
             _ => Err(LenMiss::Refused("a dereference of a value that is not a literal's bytes".to_owned())),
         },
         // A reference to anything but a literal's bytes has nowhere to point: this
@@ -144,19 +143,10 @@ fn expr(
         // folded first, so `Self::splat64(v) >> 32` is an operator over a folded
         // call rather than the scalar folder meeting a call it cannot read.
         ExprKind::Binary(op, left, right) => {
-            let (left_expr, right_expr) = (&**left, &**right);
             let folded = (|| {
                 let left = expr(store, res, ctx, left, env, seen, depth)?;
                 let right = expr(store, res, ctx, right, env, seen, depth)?;
-                let (Some(left), Some(right)) = (len_of(&left), len_of(&right)) else {
-                    return Err(LenMiss::Refused("an operand that is not a number".to_owned()));
-                };
-                // The operator's signedness is its *operands*', not the result's:
-                // `u128::MAX > 1` is unsigned even though the answer is a `bool`.
-                let unsigned = ctx.unsigned
-                    || operand_is_unsigned(store, res, ctx, left_expr) == Some(true)
-                    || operand_is_unsigned(store, res, ctx, right_expr) == Some(true);
-                binary(Ctx { unsigned, ..ctx }, *op, left, right)
+                binary(ctx, *op, &left, &right)
             })();
             folded.or_else(|_| scalar(store, res, ctx, e))
         }
@@ -172,7 +162,7 @@ fn expr(
                     (UnOp::Not, LenVal::Bool(v)) => LenVal::Bool(!v),
                     _ => return Err(LenMiss::Refused("the operator over this value".to_owned())),
                 };
-                Ok(data_of(negated))
+                typed(negated, ctx.hint)
             })();
             folded.or_else(|_| scalar(store, res, ctx, e))
         }
@@ -180,7 +170,8 @@ fn expr(
             let folded = (|| {
                 let value = expr(store, res, ctx, &cast.value, env, seen, depth)?;
                 let value = len_of(&value).ok_or_else(|| LenMiss::Refused("an operand that is not a number".to_owned()))?;
-                crate::len_cast(value, &cast.ty).map(data_of)
+                let target = cast_int(&cast.ty).unwrap_or(ctx.hint);
+                crate::len_cast(value, &cast.ty).and_then(|value| typed(value, target))
             })();
             folded.or_else(|_| scalar(store, res, ctx, e))
         }
@@ -243,7 +234,7 @@ fn expr(
                     )));
                 };
                 let field_ty = fields[index as usize].ty;
-                let field_ctx = Ctx { unsigned: is_unsigned(field_ty), ..ctx };
+                let field_ctx = Ctx { hint: int_of(field_ty), ..ctx };
                 let value = expr(store, res, field_ctx, written, env, seen, depth)?;
                 members[index as usize] = Some(value);
             }
@@ -272,7 +263,7 @@ fn expr(
         ExprKind::Index { base, index } => {
             let base = expr(store, res, ctx, base, env, seen, depth)?;
             let at = expr(store, res, ctx, index, env, seen, depth)?;
-            let (ConstData::Agg(members) | ConstData::Variant(_, members), ConstData::Int(at)) = (&base, &at) else {
+            let (ConstData::Agg(members) | ConstData::Variant(_, members), ConstData::Int(at, _)) = (&base, &at) else {
                 return Err(LenMiss::Refused("an index into a value that is not an array this evaluation built".to_owned()));
             };
             let at = usize::try_from(*at).map_err(|_| LenMiss::Refused("a negative index".to_owned()))?;
@@ -304,46 +295,61 @@ fn primitive_const(res: &Resolution, segments: &[String]) -> Option<(crate::Cons
 
 /// Whether an operand's own type says the operation over it is unsigned — from a
 /// primitive's bound (`u128::MAX`), a cast (`x as u64`) or a named constant.
-fn operand_is_unsigned(store: &Store, res: &Resolution, ctx: Ctx, e: &ExprTree) -> Option<bool> {
-    match &e.kind {
-        ExprKind::Path(payload) if payload.segments.len() == 2 => {
-            let int = busty_store::IntTy::from_name(&payload.segments[0])?;
-            Some(!int.signed())
-        }
-        ExprKind::Path(payload) if payload.segments.len() == 1 => {
-            let def = res.lookup_value(store, ctx.module, &payload.segments[0])?;
-            let item = res.value_item(def)?;
-            match item.ty {
-                Ty::Int(int) => Some(!int.signed()),
-                _ => None,
-            }
-        }
-        ExprKind::Cast(cast) => match &cast.ty {
-            busty_syntax::TySrc::Int(int) => Some(!int.signed()),
-            busty_syntax::TySrc::Named(name) => busty_store::IntTy::from_name(name).map(|int| !int.signed()),
-            _ => None,
-        },
-        ExprKind::Binary(..) => None,
+/// Whether `ty` is an unsigned integer — the widths whose `>>`, `/`, `%` and
+/// ordering are the unsigned operation.
+fn cast_int(ty: &busty_syntax::TySrc) -> Option<IntTy> {
+    match ty {
+        busty_syntax::TySrc::Int(int) => Some(*int),
+        busty_syntax::TySrc::Named(name) => IntTy::from_name(name),
         _ => None,
     }
 }
 
-/// Whether `ty` is an unsigned integer — the widths whose `>>`, `/`, `%` and
-/// ordering are the unsigned operation.
-fn is_unsigned(ty: Ty) -> bool {
-    matches!(ty, Ty::Int(int) if !int.signed())
+fn int_of(ty: Ty) -> IntTy {
+    match ty {
+        Ty::Int(int) => int,
+        _ => IntTy::I32,
+    }
+}
+
+/// Whether either operand is an unsigned integer: rustc never applies an operator
+/// to two integers of different signedness, so the answer is the wider one and the
+/// operation is unsigned exactly when an operand is.
+fn unsigned_operands(left: &ConstData, right: &ConstData) -> bool {
+    matches!(left, ConstData::Int(_, int) if !int.signed()) || matches!(right, ConstData::Int(_, int) if !int.signed())
 }
 
 /// One operator over two folded operands, in the carrier's own signedness. The
 /// bit-preserving operators (add, sub, mul, and, or, xor, shl) are the same either
 /// way; the four that are not are `>>`, `/`, `%` and the ordering comparisons.
-fn binary(ctx: Ctx, op: busty_syntax::BinOp, left: LenVal, right: LenVal) -> Result<ConstData, LenMiss> {
+fn binary(ctx: Ctx, op: busty_syntax::BinOp, left: &ConstData, right: &ConstData) -> Result<ConstData, LenMiss> {
     use busty_syntax::BinOp;
-    if !ctx.unsigned {
-        return crate::len_binary(op, left, right).map(data_of);
+    let (Some(a), Some(b)) = (len_of(left), len_of(right)) else {
+        return Err(LenMiss::Refused("an operand that is not a number".to_owned()));
+    };
+    let unsigned = unsigned_operands(left, right);
+    // The operands' types are unified as rustc unifies them: the wider wins, and at
+    // equal width the signed one does — which is what an unsuffixed literal keeps
+    // when it meets a typed operand (`x / 5` with `x: i64` is an `i64` division,
+    // not a `u32` one borrowed from the function's return type).
+    let ty = match (left, right) {
+        (ConstData::Int(_, l), ConstData::Int(_, r)) => match l.bits().cmp(&r.bits()) {
+            std::cmp::Ordering::Less => *r,
+            std::cmp::Ordering::Greater => *l,
+            std::cmp::Ordering::Equal => if !l.signed() && r.signed() { *r } else { *l },
+        },
+        (ConstData::Int(_, l), _) => *l,
+        (_, ConstData::Int(_, r)) => *r,
+        _ => ctx.hint,
+    };
+    // The **unified** type decides the operation: `i64 / u32` is an `i64` division
+    // (the literal's own type is the hint, not the other operand's), so asking
+    // whether *either* operand is unsigned would divide `-8 / 5` unsigned.
+    if ty.signed() {
+        return crate::len_binary(op, a, b).and_then(|value| typed(value, ty));
     }
-    let (LenVal::Int(a), LenVal::Int(b)) = (left, right) else {
-        return crate::len_binary(op, left, right).map(data_of);
+    let (LenVal::Int(a), LenVal::Int(b)) = (a, b) else {
+        return crate::len_binary(op, a, b).and_then(|value| typed(value, ty));
     };
     let (ua, ub) = (a as u128, b as u128);
     let answer = match op {
@@ -357,34 +363,35 @@ fn binary(ctx: Ctx, op: busty_syntax::BinOp, left: LenVal, right: LenVal) -> Res
         BinOp::Le => return Ok(ConstData::Bool(ua <= ub)),
         BinOp::Gt => return Ok(ConstData::Bool(ua > ub)),
         BinOp::Ge => return Ok(ConstData::Bool(ua >= ub)),
-        other => return crate::len_binary(other, LenVal::Int(a), LenVal::Int(b)).map(data_of),
+        other => return crate::len_binary(other, LenVal::Int(a), LenVal::Int(b)).and_then(|value| typed(value, ty)),
     };
-    Ok(ConstData::Int(answer))
+    Ok(ConstData::Int(answer, ty))
 }
 
 /// One folded value as the arithmetic folder's own scalar, when it is one.
 fn len_of(value: &ConstData) -> Option<crate::LenVal> {
     match value {
-        ConstData::Int(v) => Some(LenVal::Int(*v)),
+        ConstData::Int(v, _) => Some(LenVal::Int(*v)),
         ConstData::Bool(v) => Some(LenVal::Bool(*v)),
         ConstData::Unit => Some(LenVal::Unit),
         _ => None,
     }
 }
 
-fn data_of(value: crate::LenVal) -> ConstData {
-    match value {
-        LenVal::Int(v) => ConstData::Int(v),
+/// One scalar from the arithmetic folder, given the type it lands in.
+fn typed(value: crate::LenVal, ty: IntTy) -> Result<ConstData, LenMiss> {
+    Ok(match value {
+        LenVal::Int(v) => ConstData::Int(v, ty),
         LenVal::Bool(v) => ConstData::Bool(v),
         LenVal::Unit => ConstData::Unit,
-    }
+    })
 }
 
 /// A scalar expression through the folder lengths already use: a `static`'s
 /// arithmetic is the same arithmetic an array length is.
 fn scalar(store: &mut Store, res: &mut Resolution, ctx: Ctx, e: &ExprTree) -> Result<ConstData, LenMiss> {
     match crate::const_scalar_value(store, res, ctx.module, e) {
-        crate::ScalarFold::Int(value) => Ok(ConstData::Int(value)),
+        crate::ScalarFold::Int(value) => Ok(ConstData::Int(value, ctx.hint)),
         crate::ScalarFold::Bool(value) => Ok(ConstData::Bool(value)),
         crate::ScalarFold::Unit => Ok(ConstData::Unit),
         crate::ScalarFold::Waiting => Err(LenMiss::Waiting),
@@ -480,13 +487,27 @@ fn call_value(
         )));
     }
     seen.push(def);
+    // A parameter takes its argument at the parameter's own type, as rustc coerces
+    // it: `x: i64` bound to `-8` is signed even in a `u32` static.
+    let param_tys: Vec<Ty> = res.sig(def).map(|sig| sig.params.clone()).unwrap_or_default();
+    let args: Vec<ConstData> = args
+        .into_iter()
+        .enumerate()
+        .map(|(index, value)| match (param_tys.get(index), value) {
+            (Some(Ty::Int(int)), ConstData::Int(bits, _)) => ConstData::Int(bits, *int),
+            (_, value) => value,
+        })
+        .collect();
     let mut inner: Env = function.params.iter().cloned().zip(args).collect();
     // Inside the callee `Self` names its own impl's type; a free function has none.
     // The callee's own signature decides its arithmetic: a `u32` static holding
     // `clamp(-8) as u32` must fold `x < 0` and `x / 2` at the `i64` the function
     // declares, not at the type of the item it is being folded into.
-    let callee_unsigned = res.sig(def).map(|sig| is_unsigned(sig.ret)).unwrap_or(ctx.unsigned);
-    let inner_ctx = Ctx { module: module_of(res, def), self_def: self_def_of(res, def), unsigned: callee_unsigned };
+    let inner_ctx = Ctx {
+        module: module_of(res, def),
+        self_def: self_def_of(res, def),
+        hint: res.sig(def).map(|sig| int_of(sig.ret)).unwrap_or(ctx.hint),
+    };
     let folded = body(store, res, inner_ctx, &function.body, &mut inner, seen, depth + 1);
     seen.pop();
     folded
@@ -632,14 +653,14 @@ fn path_value(
                 _ => None,
             };
             if let Some(value) = bound {
-                return Ok(ConstData::Int(value));
+                return Ok(ConstData::Int(value, int));
             }
         }
     }
     if segments.len() == 2 {
         if let Some((init, module)) = primitive_const(res, segments) {
             return match init {
-                crate::ConstInit::Scalar(crate::ConstVal::Int(value)) => Ok(ConstData::Int(value)),
+                crate::ConstInit::Scalar(crate::ConstVal::Int(value)) => Ok(ConstData::Int(value, int_of(primitive_ty(&segments[0])))),
                 crate::ConstInit::Scalar(crate::ConstVal::Bool(value)) => Ok(ConstData::Bool(value)),
                 crate::ConstInit::Scalar(crate::ConstVal::Float(_)) => {
                     Err(LenMiss::Refused(format!("the float constant `{}`", segments.join("::"))))

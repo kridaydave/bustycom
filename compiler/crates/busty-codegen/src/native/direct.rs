@@ -323,7 +323,7 @@ impl Builder<'_, '_> {
         match (ty, data) {
             (Ty::Bool, ConstData::Bool(value)) => Some((IrTy::I1, Init::Int(u128::from(*value), IrTy::I1))),
             (Ty::Char, ConstData::Char(value)) => Some((IrTy::I32, Init::Int(u128::from(*value), IrTy::I32))),
-            (Ty::Int(_), ConstData::Int(value)) => Some((ir_ty.clone(), Init::Int(*value as u128, ir_ty))),
+            (Ty::Int(_), ConstData::Int(value, _)) => Some((ir_ty.clone(), Init::Int(*value as u128, ir_ty))),
             (Ty::Option { elem }, ConstData::Option(inner)) => {
                 let element = elem_ty(self.item, elem);
                 let payload = match inner {
