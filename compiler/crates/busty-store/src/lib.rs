@@ -1401,6 +1401,13 @@ pub enum ElemTy {
     Char,
     Int(IntTy),
     Float(FloatTy),
+    /// `()` as an element: the pointee a raw pointer to nothing is a pointer to.
+    /// A `*mut ()` is C's `void*` — one word, and the width never asks this row
+    /// for a layout, because a raw pointer is a word whatever it points at. It
+    /// exists so that the raw-pointer arm can answer "is this a pointee at all?"
+    /// yes for a zero-sized pointee: absent and zero-sized are different
+    /// questions, and only the first is a fat pointer (`*mut [u8]`, two words).
+    Unit,
     /// A struct or an enum of this crate. A zero-sized element cannot be held by
     /// an array here: its layout has no byte to point at.
     Adt(DefId),
@@ -1545,6 +1552,10 @@ impl ElemTy {
     pub fn inline_of(ty: Ty) -> Option<ElemTy> {
         match ty {
             Ty::Bool => Some(ElemTy::Bool),
+            // `()` is an element with no bytes, which is what a raw pointer's
+            // pointee has to be: the pointer's own width is one word whether the
+            // pointee is a number or nothing.
+            Ty::Unit => Some(ElemTy::Unit),
             Ty::Char => Some(ElemTy::Char),
             Ty::Int(int) => Some(ElemTy::Int(int)),
             Ty::Float(float) => Some(ElemTy::Float(float)),
@@ -1604,6 +1615,7 @@ impl ElemTy {
         Some(match self {
             ElemTy::Vec(_) | ElemTy::Option(_) | ElemTy::RefTo(_) | ElemTy::RawPtr { .. } => return None,
             ElemTy::Bool => Ty::Bool,
+            ElemTy::Unit => Ty::Unit,
             ElemTy::Char => Ty::Char,
             ElemTy::Int(int) => Ty::Int(int),
             ElemTy::Float(float) => Ty::Float(float),

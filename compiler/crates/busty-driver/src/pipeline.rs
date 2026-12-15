@@ -8464,6 +8464,9 @@ fn ty_to_meta(
     let elem = |ty: ElemTy| -> Option<MetaTy> {
         match ty {
             ElemTy::Bool => Some(MetaTy::Bool),
+            // A `*mut ()` in a signature crosses as the unit pointee it names:
+            // the pointer's own width is the image's business, not the row's.
+            ElemTy::Unit => Some(MetaTy::Unit),
             ElemTy::Char => Some(MetaTy::Char),
             ElemTy::Int(int) => Some(MetaTy::Primitive(int.name().to_owned())),
             ElemTy::Float(float) => Some(MetaTy::Primitive(float.name().to_owned())),

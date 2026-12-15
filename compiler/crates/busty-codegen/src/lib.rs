@@ -6087,6 +6087,9 @@ fn type_id_elem(item: &CodegenItem<'_>, elem: ElemTy, out: &mut String) -> Resul
             out.push(')');
         }
         ElemTy::Adt(def) => type_id_adt(item, def, out)?,
+        // `()` spells the same word `Ty::Unit` does, so a `*mut ()`'s id is
+        // `rawmut(unit)` — its own type, not a second name for the unit value.
+        ElemTy::Unit => out.push_str("unit"),
         ElemTy::Str => out.push_str("strref"),
         ElemTy::String => out.push_str("string"),
         ElemTy::Bytes => out.push_str("bytesref"),
