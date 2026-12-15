@@ -181,6 +181,12 @@ pub struct CodegenItem<'a> {
     /// dependency exported each under. A symbol cannot be derived here: it was
     /// chosen when the dependency was compiled, from that crate's own def ids.
     pub externs: &'a ByDef<String>,
+    /// Every `extern "C"` declaration in this crate, by def. A callee here is
+    /// another object's function, so the `declare` beside its call names the C
+    /// calling convention — the fact the native encoder reads to emit a SysV call
+    /// rather than one this compiler's own convention would pass the wrong
+    /// registers for.
+    pub c_abi: &'a ByDef<()>,
     /// Every `static` with storage, by the row a body's global local names: the
     /// declared type and the value the initialiser folded to. A static is one
     /// place for the program, so each body that names it emits the same
@@ -370,6 +376,7 @@ impl<'a> CodegenItem<'a> {
                     | Rvalue::BoxSliceFrom(operand)
                     | Rvalue::VecFromSlice(operand)
                     | Rvalue::MakeDyn { value: operand, .. } => vec![operand],
+                    Rvalue::CStrBox(_) | Rvalue::CStrBytes(_) => Vec::new(),
                     Rvalue::Binary(_, left, right) => vec![left, right],
                     // An address can also be a call's argument, which is how a
                     // function item is passed to a `fn(..)` parameter.
@@ -592,7 +599,7 @@ impl<'a> CodegenItem<'a> {
         if layout.is_zst() {
             return;
         }
-        for member in layout.members() {
+        for member in layout.members(self.layouts, self.tuples, self.pointees) {
             self.collect_adts_into(member, order, seen);
         }
         // A `LinkedList`'s element is not one of its members — the value is three
@@ -696,6 +703,10 @@ pub fn codegen_item(
         Err(reason) => {
             match reason.strip_prefix(CODEGEN_REFUSAL) {
                 Some(what) => diags.error(Code::UNSUPPORTED, span, what.to_owned()),
+                // Reached only by a backend failure that does not carry the
+                // `refused: ` prefix, which is a backend defect rather than a
+                // construct: every refusal a program can provoke is classified
+                // above. Kept so an unclassified failure cannot pass as a build.
                 None => diags.error(
                     Code::NOT_BUILT,
                     span,
@@ -726,6 +737,13 @@ static EMPTY_LAYOUTS: std::sync::OnceLock<busty_resolve::Table<AdtLayout>> = std
 #[cfg(test)]
 fn empty_sigs() -> &'static busty_resolve::Table<FnSig> {
     EMPTY_SIGS.get_or_init(busty_resolve::Table::new)
+}
+
+/// No `extern "C"` declaration: a test body calls nothing across the C ABI.
+#[cfg(test)]
+fn empty_c_abi() -> &'static ByDef<()> {
+    static ONCE: std::sync::OnceLock<ByDef<()>> = std::sync::OnceLock::new();
+    ONCE.get_or_init(ByDef::new)
 }
 
 #[cfg(test)]
@@ -1268,13 +1286,21 @@ fn const_data_ir(
             let chosen_variant = tag.unwrap_or(0);
             for (index, variant) in layout.variants.iter().enumerate() {
                 let chosen = index as u32 == chosen_variant;
-                for (field, field_ty) in variant.fields.iter().enumerate() {
+                // The members are written in the order the type declares them, which
+                // for a `repr(Rust)` struct is rustc's alignment order and not the
+                // order the fields were written in. A constant laid out in
+                // declaration order against a type declared in member order is a
+                // static whose bytes are read as different fields: `struct Table {
+                // data: [u16; 4], count: u32 }` put `count` where `data[0]` is read.
+                for field in layout.member_order(index as u32, item.layouts, item.tuples, item.pointees) {
+                    let field = field as usize;
+                    let field_ty = variant.fields[field];
                     match (chosen, payload.get(field)) {
                         (true, Some(value)) => {
-                            let (member_ty, member) = const_data_ir(item, *field_ty, value, arrays, written)?;
+                            let (member_ty, member) = const_data_ir(item, field_ty, value, arrays, written)?;
                             members.push(format!("{member_ty} {member}"));
                         }
-                        _ => members.push(zero_member(item, *field_ty)),
+                        _ => members.push(zero_member(item, field_ty)),
                     }
                 }
             }
@@ -1453,7 +1479,7 @@ impl LlvmBackend {
             irwrite::dec(&mut ir, def as u64);
             ir.push_str(" = type { ");
             let mut first = true;
-            for ty in layout.members() {
+            for ty in layout.members(item.layouts, item.tuples, item.pointees) {
                 if !first {
                     ir.push_str(", ");
                 }
@@ -1612,6 +1638,7 @@ impl LlvmBackend {
                     name,
                     "__busty_arc_new"
                         | "__busty_mutex_new"
+                        | "__busty_rwlock_new"
                         | "__busty_once_lock_store"
                         | "__busty_once_lock_init"
                         | "__busty_release"
@@ -1822,8 +1849,17 @@ impl LlvmBackend {
                             .filter(|ty| moves_bytes(item, **ty))
                             .map(|ty| format!("{} noundef", item.llvm(*ty)))
                             .collect();
+                        // `ccc` is LLVM's own token for the C calling convention,
+                        // and it is written only where the callee is another
+                        // object's C function: a declaration in an `extern "C"`
+                        // block. The native encoder reads it back to choose SysV;
+                        // for LLVM it is the convention it already assumed.
+                        let convention = match item.c_abi.get(*def) {
+                            Some(()) => "ccc ",
+                            None => "",
+                        };
                         declares.push_str(&format!(
-                            "declare {} @{}({})\n",
+                            "declare {convention}{} @{}({})\n",
                             item.llvm(sig.ret),
                             symbol_of_with(&self.prefix, item.externs, *def),
                             params.join(", ")
@@ -2609,12 +2645,25 @@ impl LlvmBackend {
                     // released, and its glue belongs to the binding it moved into.
                     Statement::FreeBox(place) => {
                         let (pointer, ty) = place_address(item, place, &mut temps, &mut ir)?;
-                        let Ty::Box(_) = ty else {
-                            return Err(format!("a box's release on a `{}`, which holds no box", ty.name()));
-                        };
-                        let allocation = temps.next();
-                        irwrite::load_ty(ir, &allocation, "ptr", &pointer);
-                        ir.push_str(&format!("  call void @free(ptr %{allocation})\n"));
+                        // A box of a type with no size releases the same one word a
+                        // box does: the first of its pair is the allocation.
+                        match ty {
+                            Ty::Box(_) => {
+                                let allocation = temps.next();
+                                irwrite::load_ty(ir, &allocation, "ptr", &pointer);
+                                ir.push_str(&format!("  call void @free(ptr %{allocation})\n"));
+                            }
+                            Ty::BoxUnsized(_) => {
+                                let pair = temps.next();
+                                ir.push_str(&format!("  %{pair} = load {{ ptr, i64 }}, ptr {pointer}\n"));
+                                let allocation = temps.next();
+                                ir.push_str(&format!("  %{allocation} = extractvalue {{ ptr, i64 }} %{pair}, 0\n"));
+                                ir.push_str(&format!("  call void @free(ptr %{allocation})\n"));
+                            }
+                            other => {
+                                return Err(format!("a box's release on a `{}`, which holds no box", other.name()));
+                            }
+                        }
                         continue;
                     }
                     Statement::StoreIndex { base, index, value } => {
@@ -2814,6 +2863,16 @@ impl LlvmBackend {
                         let (pointer, _) = place_address(item, place, &mut temps, &mut ir)?;
                         // A reference is a pointer: the local holding it is an
                         // `alloca ptr`, so the address goes straight in.
+                        if irwrite::fat_ref(item, dest_ty) {
+                            // A reference to a value with no size is the pair already
+                            // in the place — the walk above left `pointer` at its two
+                            // words rather than loading one out — so the borrow is a
+                            // load of both, and no length is invented here.
+                            let pair = temps.next();
+                            ir.push_str(&format!("  %{pair} = load {{ ptr, i64 }}, ptr {pointer}\n"));
+                            ir.push_str(&format!("  store {{ ptr, i64 }} %{pair}, ptr %l{}\n", dest.0));
+                            continue;
+                        }
                         ir.push_str(&format!("  store ptr {pointer}, ptr %l{}\n", dest.0));
                     }
                     Rvalue::Aggregate { variant, fields } => {
@@ -2906,7 +2965,7 @@ impl LlvmBackend {
                                     // member exists in the struct and holds nothing.
                                     continue;
                                 }
-                                let Some(slot) = layout.llvm_index(variant_index, index as u32) else {
+                                let Some(slot) = layout.llvm_index(variant_index, index as u32, item.layouts, item.tuples, item.pointees) else {
                                     return Err(format!("no slot for field {index} of variant {variant_index}"));
                                 };
                                 let temp = temps.next();
@@ -3042,6 +3101,51 @@ impl LlvmBackend {
                         ir.push_str(&format!("  br label %{done}\n{absent}:\n"));
                         ir.push_str(&format!("  store {{ ptr, i64 }} zeroinitializer, ptr %l{}\n", dest.0));
                         ir.push_str(&format!("  br label %{done}\n{done}:\n"));
+                    }
+                    // `CString::into_boxed_c_str`: the payload's own block beside
+                    // its length *plus the terminator*, which this build's
+                    // `CString` keeps in its vector's spare capacity. Nothing is
+                    // allocated and nothing is copied — the one block the vector
+                    // owns becomes the box's — so the vector's own words are emptied
+                    // in the same step and its release finds nothing.
+                    Rvalue::CStrBox(place) => {
+                        let (pointer, ty) = place_address(item, place, &mut temps, &mut ir)?;
+                        if ty != Ty::String && !matches!(ty, Ty::Vec { .. }) {
+                            return Err(format!("a boxed `CStr` from a `{}`, which holds no buffer", ty.name()));
+                        }
+                        let data = temps.next();
+                        ir.push_str(&format!("  %{data} = load ptr, ptr {pointer}\n"));
+                        let length_at = temps.next();
+                        ir.push_str(&format!("  %{length_at} = getelementptr inbounds {{ ptr, i64, i64 }}, ptr {pointer}, i32 0, i32 1\n"));
+                        let length = temps.next();
+                        irwrite::load_ty(&mut ir, &length, "i64", &irwrite::ssa(&length_at));
+                        ir.push_str(&format!("  store {{ ptr, i64, i64 }} zeroinitializer, ptr {pointer}\n"));
+                        let total = temps.next();
+                        ir.push_str(&format!("  %{total} = add i64 %{length}, 1\n"));
+                        let first = temps.next();
+                        ir.push_str(&format!("  %{first} = insertvalue {{ ptr, i64 }} zeroinitializer, ptr %{data}, 0\n"));
+                        let pair = temps.next();
+                        ir.push_str(&format!("  %{pair} = insertvalue {{ ptr, i64 }} %{first}, i64 %{total}, 1\n"));
+                        ir.push_str(&format!("  store {{ ptr, i64 }} %{pair}, ptr %l{}\n", dest.0));
+                    }
+                    // `CStr::to_bytes`: the pair's address beside its length less
+                    // the terminator — rustc's `CStr` counts the NUL, a program's
+                    // bytes do not.
+                    Rvalue::CStrBytes(place) => {
+                        let (pointer, _) = place_address(item, place, &mut temps, &mut ir)?;
+                        let pair = temps.next();
+                        ir.push_str(&format!("  %{pair} = load {{ ptr, i64 }}, ptr {pointer}\n"));
+                        let data = temps.next();
+                        ir.push_str(&format!("  %{data} = extractvalue {{ ptr, i64 }} %{pair}, 0\n"));
+                        let total = temps.next();
+                        ir.push_str(&format!("  %{total} = extractvalue {{ ptr, i64 }} %{pair}, 1\n"));
+                        let length = temps.next();
+                        ir.push_str(&format!("  %{length} = sub i64 %{total}, 1\n"));
+                        let first = temps.next();
+                        ir.push_str(&format!("  %{first} = insertvalue {{ ptr, i64 }} zeroinitializer, ptr %{data}, 0\n"));
+                        let view = temps.next();
+                        ir.push_str(&format!("  %{view} = insertvalue {{ ptr, i64 }} %{first}, i64 %{length}, 1\n"));
+                        ir.push_str(&format!("  store {{ ptr, i64 }} %{view}, ptr %l{}\n", dest.0));
                     }
                     // `slice.to_vec()`: a block sized for the slice's elements, a
                     // copy of their bytes into it, and the three words a `Vec<T>`
@@ -4123,6 +4227,7 @@ impl LlvmBackend {
                                 | Intrinsic::FsRemoveFile
                                 | Intrinsic::FsWrite
                                 | Intrinsic::FsReadDir
+                                | Intrinsic::ReadDirClose
                                 | Intrinsic::FileOpen
                                 | Intrinsic::FileCreate
                                 | Intrinsic::FileRead
@@ -5526,7 +5631,7 @@ fn option_shape(
             let some = layout.variants.iter().position(|variant| !variant.fields.is_empty()).unwrap_or(0);
             let none = layout.variants.iter().position(|variant| variant.fields.is_empty()).unwrap_or(1);
             let payload_ty = layout.variants[some].fields.first().copied().unwrap_or(Ty::Unit);
-            let Some(slot) = layout.llvm_index(some as u32, 0) else {
+            let Some(slot) = layout.llvm_index(some as u32, 0, item.layouts, item.tuples, item.pointees) else {
                 return Err(format!("the `Option` `{what}` returns has no payload slot"));
             };
             let member = member_llvm(item, payload_ty);
@@ -5644,6 +5749,85 @@ fn size_answer_has_no_size(item: &CodegenItem<'_>, ty: Ty) -> bool {
     }
 }
 
+/// The refusal for a `size_of` whose answer rustc would not give, or `None` when
+/// the layouts agree.
+///
+/// A struct's fields are laid out in rustc's order — sorted by alignment — so a
+/// struct's size is rustc's. A **tuple**'s elements are not: this build lays them
+/// out in declaration order and reads them back the same way, consistently, so the
+/// only place the difference shows is the number itself. `(u8, u64, u16)` is 24
+/// bytes here and 16 in rustc, and an array or a `Vec` of one strides 24. Answering
+/// 24 would be a number rustc never gives, so the call refuses and names the type;
+/// a tuple whose two orders agree (`(u8, u64)` is 16 either way) is answered.
+fn size_answer_reorders_a_tuple(item: &CodegenItem<'_>, ty: Ty) -> Option<String> {
+    let offending = first_padded_tuple(item, ty)?;
+    let (ours, rustc) = match offending {
+        Ty::Tuple(row) => busty_store::tuple_sizes(item.tuples.get(row as usize)?, item.layouts, item.tuples, item.pointees),
+        _ => return None,
+    };
+    Some(format!(
+        "`size_of` of {}, which rustc lays out in a different order: a tuple's elements are stored in declaration order here and sorted by alignment there, so this would answer {ours} bytes where rustc answers {rustc}. Wrap the elements in a struct, whose fields this build does lay out the way rustc does",
+        rust_spelling(item, offending)
+    ))
+}
+
+/// The first tuple inside `ty` whose repr(Rust) size this build's declaration order
+/// gets wrong.
+fn first_padded_tuple(item: &CodegenItem<'_>, ty: Ty) -> Option<Ty> {
+    match ty {
+        Ty::Tuple(row) => {
+            let elements = item.tuples.get(row as usize)?;
+            if busty_store::tuple_size_disagrees(elements, item.layouts, item.tuples, item.pointees) {
+                return Some(ty);
+            }
+            elements.iter().find_map(|element| first_padded_tuple(item, *element))
+        }
+        Ty::Array { elem, .. } | Ty::Option { elem } => elem.inline().and_then(|element| first_padded_tuple(item, element)),
+        Ty::Adt(def) => {
+            let layout = item.layout(def)?;
+            if layout.union {
+                return None;
+            }
+            layout
+                .variants
+                .iter()
+                .flat_map(|variant| variant.fields.iter())
+                .find_map(|field| first_padded_tuple(item, *field))
+        }
+        _ => None,
+    }
+}
+
+/// A tuple's source spelling, for a refusal a program's author reads: `(u8, u64,
+/// u16)`, `([u8; 3], f64)`. Only the members a tuple can hold by value are spelled
+/// out; anything else — a struct with no name in this table — is "a struct".
+fn rust_spelling(item: &CodegenItem<'_>, ty: Ty) -> String {
+    match ty {
+        Ty::Bool => "bool".to_owned(),
+        Ty::Char => "char".to_owned(),
+        Ty::Int(int) => int.name().to_owned(),
+        Ty::Float(float) => float.name().to_owned(),
+        Ty::Unit => "()".to_owned(),
+        Ty::Array { elem, len } => match elem.inline() {
+            Some(element) => format!("[{}; {len}]", rust_spelling(item, element)),
+            None => "an array".to_owned(),
+        },
+        Ty::Tuple(row) => match item.tuples.get(row as usize) {
+            Some(elements) => {
+                let members: Vec<String> = elements.iter().map(|element| rust_spelling(item, *element)).collect();
+                match members.len() {
+                    1 => format!("({},)", members[0]),
+                    _ => format!("({})", members.join(", ")),
+                }
+            }
+            None => "a tuple".to_owned(),
+        },
+        Ty::Ref { mutable: true, .. } => "a `&mut` reference".to_owned(),
+        Ty::Ref { .. } => "a reference".to_owned(),
+        _ => "a struct".to_owned(),
+    }
+}
+
 /// The `TypeId` a type carries: FNV-1a 64 over a canonical spelling of it.
 ///
 /// The spelling is a function of the type's *identity*, never of a def id that
@@ -5721,8 +5905,16 @@ fn type_id_spelling(item: &CodegenItem<'_>, ty: Ty, out: &mut String) -> Result<
             type_id_elem(item, elem, out)?;
             out.push(')');
         }
-        Ty::OptRef { elem, mutable } => {
-            out.push_str(if mutable { "optrefmut(" } else { "optref(" });
+        // The payload's spelling is part of the type: `Option<&u8>` and
+        // `Option<*const u8>` are the same `{ i1, ptr }` layout and two types,
+        // so one instantiation apiece gets one mangled name apiece.
+        Ty::OptRef { elem, mutable, raw } => {
+            out.push_str(match (raw, mutable) {
+                (false, false) => "optref(",
+                (false, true) => "optrefmut(",
+                (true, false) => "optraw(",
+                (true, true) => "optrawmut(",
+            });
             type_id_elem(item, elem, out)?;
             out.push(')');
         }
@@ -5906,6 +6098,12 @@ fn type_id_elem(item: &CodegenItem<'_>, elem: ElemTy, out: &mut String) -> Resul
             let ty = type_id_pointee(item, row)?;
             type_id_spelling(item, ty, out)?;
         }
+        // A raw pointer's row is the `Ty::RawPtr` itself, and `TypeId::of` spells
+        // it the way every other pointer is spelled.
+        ElemTy::RawPtr { pointee, .. } => {
+            let ty = type_id_pointee(item, pointee)?;
+            type_id_spelling(item, ty, out)?;
+        }
         other => {
             return Err(format!(
                 "`TypeId::of` of an element `{}` the instantiation reached the backend unsettled",
@@ -5960,8 +6158,12 @@ fn intrinsic_call(
             // The two *write* indices, which only this arm needs: everything it
             // reads — which variant is which, and how the tag is compared — comes
             // from `cow_halves`, so the convention lives in one place.
-            let borrowed_at = layout.llvm_index(0, 0).ok_or_else(|| "the `Cow` layout has no borrowed half".to_string())?;
-            let owned_at = layout.llvm_index(1, 0).ok_or_else(|| "the `Cow` layout has no owned half".to_string())?;
+            let borrowed_at = layout
+                .llvm_index(0, 0, item.layouts, item.tuples, item.pointees)
+                .ok_or_else(|| "the `Cow` layout has no borrowed half".to_string())?;
+            let owned_at = layout
+                .llvm_index(1, 0, item.layouts, item.tuples, item.pointees)
+                .ok_or_else(|| "the `Cow` layout has no owned half".to_string())?;
             let value = temps.next();
             ir.push_str(&format!("  %{value} = load {adt_ty}, ptr {pointer}\n"));
             let (borrowed, owned, owned_flag) = cow_halves(item, ret_ty, &format!("%{value}"), temps, ir)?;
@@ -6462,15 +6664,26 @@ fn intrinsic_call(
                 emit_drop(item, value_ty, irwrite::ssa(&slot), temps, ir, glues)?;
             }
         }
-        // A `Mutex` is one pointer to the value it holds. There is no exclusion to
-        // take: this build's programs are single-threaded, so `lock` hands out a
-        // guard that points at the value and dropping the guard frees nothing.
-        "__busty_mutex_new" => {
+        // A `Mutex`/`RwLock` is a block holding the value, beside the word that says
+        // whether it is taken. The word is a field of the handle, not of the block, so
+        // a guard borrows the word its lock holds rather than a copy of it — a copy
+        // would be a lock each guard alone could see, and two guards of one handle
+        // would both win.
+        "__busty_mutex_new" | "__busty_rwlock_new" => {
             let value_ty = param(0);
             let (value, _) = argument(0, temps, ir)?;
             let block = temps.next();
-            let mutex = temps.next();
-            let mutex_ty = item.llvm(item.mir.ret);
+            let lock_ty = item.llvm(item.mir.ret);
+            let Ty::Adt(lock_def) = item.mir.ret else {
+                return Err("a lock's `new` did not return the lock".to_owned());
+            };
+            let Some(layout) = item.layout(lock_def) else {
+                return Err("a lock's `new` returned a type with no layout".to_owned());
+            };
+            let Some(word_ty) = layout.variants.first().and_then(|variant| variant.fields.get(1).copied()) else {
+                return Err("a lock has no word field".to_owned());
+            };
+            let word_llvm = item.llvm(word_ty);
             let bytes = size_of(item, value_ty).max(1);
             ir.push_str(&format!("  %{block} = call ptr @malloc(i64 {bytes})\n"));
             ir.push_str(&format!(
@@ -6478,34 +6691,13 @@ fn intrinsic_call(
                 item.llvm(value_ty),
                 align_of(item, value_ty)
             ));
-            ir.push_str(&format!("  %{mutex} = insertvalue {mutex_ty} undef, ptr %{block}, 0\n"));
-            store_result(ir, &mutex_ty, &irwrite::ssa(&mutex));
-        }
-        "__busty_mutex_lock" => {
-            let (this, _) = argument(0, temps, ir)?;
-            let result_ty = item.mir.ret;
-            let Ty::Adt(result_def) = result_ty else {
-                return Err("`lock` did not return a `Result`".to_owned());
-            };
-            let Some(layout) = item.layout(result_def) else {
-                return Err("`lock`'s `Result` has no layout".to_owned());
-            };
-            let Some(guard_ty) = layout.variants.first().and_then(|variant| variant.fields.first().copied()) else {
-                return Err("`lock`'s `Result` has no `Ok` payload".to_owned());
-            };
-            let block = temps.next();
-            let guard = temps.next();
-            let tagged = temps.next();
-            let result = temps.next();
-            let result_llvm = item.llvm(result_ty);
-            let guard_llvm = item.llvm(guard_ty);
-            irwrite::load_ty(ir, &block, "ptr", &this);
-            ir.push_str(&format!("  %{guard} = insertvalue {guard_llvm} undef, ptr %{block}, 0\n"));
-            ir.push_str(&format!("  %{tagged} = insertvalue {result_llvm} undef, i32 0, 0\n"));
+            let held = temps.next();
+            let lock = temps.next();
+            ir.push_str(&format!("  %{held} = insertvalue {lock_ty} undef, ptr %{block}, 0\n"));
             ir.push_str(&format!(
-                "  %{result} = insertvalue {result_llvm} %{tagged}, {guard_llvm} %{guard}, 1\n"
+                "  %{lock} = insertvalue {lock_ty} %{held}, {word_llvm} zeroinitializer, 1\n"
             ));
-            store_result(ir, &result_llvm, &irwrite::ssa(&result));
+            store_result(ir, &lock_ty, &irwrite::ssa(&lock));
         }
         // A `OnceLock` is the address of a value (null until it has one) beside a
         // flag. Both are the struct's own storage, so `set` on a `&self` receiver is
@@ -6583,6 +6775,9 @@ fn intrinsic_call(
             if size_answer_has_no_size(item, ty) {
                 return Err(format!("`size_of` of `{}`, a type with no size: this build's sized stand-in would answer 0, so the call is refused", ty.name()));
             }
+            if let Some(disagreement) = size_answer_reorders_a_tuple(item, ty) {
+                return Err(disagreement);
+            }
             store_result(ir, "i64", &size_of(item, ty).to_string());
         }
         "__busty_align_of" => {
@@ -6609,6 +6804,9 @@ fn intrinsic_call(
                     ty.name()
                 ));
             };
+            if let Some(disagreement) = size_answer_reorders_a_tuple(item, pointee) {
+                return Err(disagreement);
+            }
             store_result(ir, "i64", &size_of(item, pointee).to_string());
         }
         // `core::any::TypeId::of`: the type argument is the whole of the answer,
@@ -6832,6 +7030,11 @@ fn elem_ty(item: &CodegenItem<'_>, elem: ElemTy) -> Ty {
         // A container element is the row the module's pointee table holds: a
         // `Vec<T>`'s, or a nested option's `Option<T>`.
         ElemTy::Vec(id) | ElemTy::Option(id) => item.pointees.get(id as usize).copied().unwrap_or(Ty::Unit),
+        // A reference row and a raw pointer's row are the type itself, so the slot's
+        // type is read from the table rather than guessed at.
+        ElemTy::RefTo(pointee) | ElemTy::RawPtr { pointee, .. } => {
+            item.pointees.get(pointee as usize).copied().unwrap_or(Ty::Unit)
+        }
         other => other.inline_ty().unwrap_or(Ty::Unit),
     }
 }
@@ -6844,6 +7047,14 @@ fn elem_for(item: &CodegenItem<'_>, ty: Ty) -> Option<ElemTy> {
         Ty::Option { .. } => {
             item.pointees.iter().position(|row| *row == ty).map(|index| ElemTy::Option(index as u32))
         }
+        // A raw pointer is an element by its own row, which the item already
+        // carries: the slot is one word (two for a `no_size` pointee) and the
+        // element must not decay to the thing it points at.
+        Ty::RawPtr { .. } => item
+            .pointees
+            .iter()
+            .position(|row| *row == ty)
+            .map(|index| ElemTy::RawPtr { pointee: index as u32, mutable: matches!(ty, Ty::RawPtr { mutable: true, .. }) }),
         other => ElemTy::inline_of(other),
     }
 }
@@ -6863,6 +7074,9 @@ fn zero_sized_align(item: &CodegenItem<'_>, ty: Ty) -> Option<u64> {
 fn needs_glue(item: &CodegenItem<'_>, ty: Ty) -> bool {
     match ty {
         Ty::Box(_) => true,
+        // A box of a type with no size is the same one block: its pair's first
+        // word is the allocation, and the release is a `free` of it.
+        Ty::BoxUnsized(_) => true,
         // A boxed slice owns its block whatever its elements are: the release is a
         // `free` of the data word, and an element that itself owns storage is a
         // release this build has not written (and one nothing constructs).
@@ -6908,7 +7122,10 @@ fn needs_glue(item: &CodegenItem<'_>, ty: Ty) -> bool {
             // pointer, so the layout walk below reads it as inert and the value leaks
             // whole; nothing a conformance gate looks at can see that, and a valgrind
             // run on one program can.
-            if item.builtin_kind(def).is_some_and(busty_store::BuiltinKind::owns_storage) {
+            if item
+                .builtin_kind(def)
+                .is_some_and(|kind| kind.owns_storage() || kind.releases_lock())
+            {
                 return true;
             }
             // `ManuallyDrop` is the one kind that answers for its payload's glue as
@@ -6948,7 +7165,7 @@ fn sequence_element_glue(item: &CodegenItem<'_>, ty: Ty) -> bool {
 /// elements' glue through a call, and this language refuses an array whose element
 /// is a box.
 fn frees_heap_directly(ty: Ty) -> bool {
-    matches!(ty, Ty::Box(_) | Ty::BoxSlice { .. })
+    matches!(ty, Ty::Box(_) | Ty::BoxSlice { .. } | Ty::BoxUnsized(_))
 }
 
 /// The vtable rows this module's body builds, in the order it builds them and
@@ -6999,7 +7216,7 @@ fn adt_frees(item: &CodegenItem<'_>, def: DefId, seen: &mut Vec<DefId>) -> bool 
     for variant in &layout.variants {
         for field in &variant.fields {
             let frees = match *field {
-                Ty::Box(_) | Ty::BoxSlice { .. } => true,
+                Ty::Box(_) | Ty::BoxSlice { .. } | Ty::BoxUnsized(_) => true,
                 Ty::Adt(inner) => adt_frees(item, inner, seen),
                 Ty::Vec { .. } => true,
                 // The text buffer a `String` owns is freed from this module's glue,
@@ -7026,7 +7243,7 @@ fn adt_frees(item: &CodegenItem<'_>, def: DefId, seen: &mut Vec<DefId>) -> bool 
 /// walk as [`adt_frees`], over the types the store names rather than a layout.
 fn container_frees(item: &CodegenItem<'_>, ty: Ty, seen: &mut Vec<DefId>) -> bool {
     match ty {
-        Ty::Box(_) | Ty::Vec { .. } | Ty::String => true,
+        Ty::Box(_) | Ty::BoxUnsized(_) | Ty::Vec { .. } | Ty::String => true,
         Ty::Adt(inner) => adt_frees(item, inner, seen),
         Ty::Array { elem, len } => len > 0 && container_frees(item, elem_ty(item, elem), seen),
         Ty::Option { elem } => container_frees(item, elem_ty(item, elem), seen),
@@ -7078,6 +7295,16 @@ pub(crate) fn emit_drop(
                     elem.name()
                 ));
             }
+            let pair = temps.next();
+            ir.push_str(&format!("  %{pair} = load {{ ptr, i64 }}, ptr {pointer}\n"));
+            let data = temps.next();
+            ir.push_str(&format!("  %{data} = extractvalue {{ ptr, i64 }} %{pair}, 0\n"));
+            ir.push_str(&format!("  call void @free(ptr %{data})\n"));
+        }
+        // A box of a type with no size is the same one block, one word of the
+        // pair: the length beside the address is not an allocation. The pointee
+        // has no size, so there is never an element release to run.
+        Ty::BoxUnsized(_) => {
             let pair = temps.next();
             ir.push_str(&format!("  %{pair} = load {{ ptr, i64 }}, ptr {pointer}\n"));
             let data = temps.next();
@@ -7498,13 +7725,12 @@ fn shape_fields(item: &CodegenItem<'_>, shape: GlueShape) -> Result<Vec<GlueFiel
                     if !needs_glue(item, *field_ty) {
                         continue;
                     }
-                    let slot = if layout.has_tag {
-                        layout
-                            .llvm_index(variant as u32, field as u32)
-                            .ok_or_else(|| format!("no slot for field {field} of variant {variant}"))?
-                    } else {
-                        field as u32
-                    };
+                    // The field's slot, not its declared index: a repr(Rust)
+                    // payload's members sit in rustc's order, so field 3 of a
+                    // struct may be member 0 of the aggregate.
+                    let slot = layout
+                        .llvm_index(variant as u32, field as u32, item.layouts, item.tuples, item.pointees)
+                        .ok_or_else(|| format!("no slot for field {field} of variant {variant}"))?;
                     fields.push(GlueField { variant, slot: Some(slot), release: RecordRelease::Value(*field_ty) });
                 }
                 // A struct has one variant to walk; an enum's other arms are
@@ -7656,13 +7882,17 @@ enum BuiltinRelease {
     SharedBorrow,
     /// A `Ref`'s exclusive counterpart: its release clears the count to zero.
     ExclusiveBorrow,
+    /// A lock guard's word put back: `shared` gives one reader's count back and the
+    /// exclusive arm clears the word. Nothing is freed — a guard owns no block.
+    Unlock { shared: bool },
 }
 
 fn builtin_release(kind: busty_store::BuiltinKind) -> BuiltinRelease {
     use busty_store::BuiltinKind;
     match kind {
+        BuiltinKind::MutexGuard | BuiltinKind::RwLockWriteGuard => BuiltinRelease::Unlock { shared: false },
+        BuiltinKind::RwLockReadGuard => BuiltinRelease::Unlock { shared: true },
         BuiltinKind::Ordering
-        | BuiltinKind::MutexGuard
         | BuiltinKind::PoisonError
         | BuiltinKind::Result
         | BuiltinKind::Option
@@ -7677,7 +7907,7 @@ fn builtin_release(kind: busty_store::BuiltinKind) -> BuiltinRelease {
         BuiltinKind::VecDeque => BuiltinRelease::Deque,
         BuiltinKind::Rc | BuiltinKind::Weak => BuiltinRelease::Counted { arc: false },
         BuiltinKind::Arc => BuiltinRelease::Counted { arc: true },
-        BuiltinKind::Mutex => BuiltinRelease::Cell,
+        BuiltinKind::Mutex | BuiltinKind::RwLock => BuiltinRelease::Cell,
         BuiltinKind::RefGuard => BuiltinRelease::SharedBorrow,
         BuiltinKind::RefMutGuard => BuiltinRelease::ExclusiveBorrow,
         // A `OnceLock` is the same cell, and null until `set` writes one: `new()`
@@ -7744,6 +7974,25 @@ fn emit_adt_glue(
         // (`Ref`) or clears it (`RefMut`). The count is a `Cell<isize>` — an
         // eight-byte field at the cell's address — so the store is `i64` at the
         // reference the guard holds, with no type knowledge the guard lacks.
+        // A lock guard gives its lock's word back and gives nothing else: the guard's
+        // second field is a reference to the handle's own word, so the release is one
+        // atomic at the address that field names. A reader's arm gives one count back,
+        // and a writer's clears the word — the same store a `Mutex` guard's release
+        // makes, because a `Mutex` is a word with the top bit alone.
+        BuiltinRelease::Unlock { shared } => {
+            let guard_ty = item.llvm(ty);
+            let word = temps.next();
+            let slot = temps.next();
+            ir.push_str(&format!("  %{word} = getelementptr {guard_ty}, ptr {pointer}, i32 0, i32 1\n"));
+            ir.push_str(&format!("  %{slot} = load ptr, ptr %{word}\n"));
+            if shared {
+                let previous = temps.next();
+                ir.push_str(&format!("  %{previous} = atomicrmw sub ptr %{slot}, i64 1 seq_cst\n"));
+            } else {
+                ir.push_str(&format!("  store atomic i64 0, ptr %{slot} seq_cst, align 8\n"));
+            }
+            return Ok(());
+        }
         BuiltinRelease::SharedBorrow | BuiltinRelease::ExclusiveBorrow => {
             let field = temps.next();
             let cell = temps.next();
@@ -7854,12 +8103,17 @@ fn emit_adt_glue(
             if !needs_glue(item, *field_ty) {
                 continue;
             }
+            // Declaration order is the release order rustc gives a struct's fields;
+            // the address is the member's, which rustc's layout may have moved.
+            let Some(slot) = layout.llvm_index(0, field as u32, item.layouts, item.tuples, item.pointees) else {
+                return Err(format!("no slot for field {field} of `{}`", ty.name()));
+            };
             let address = temps.next();
             ir.push_str(&format!(
-                "  %{address} = getelementptr inbounds {}, ptr {pointer}, i32 0, i32 {field}\n",
+                "  %{address} = getelementptr inbounds {}, ptr {pointer}, i32 0, i32 {slot}\n",
                 item.llvm(ty)
             ));
-            let entry = plan.and_then(|plan| plan.entry(&GlueField { variant: 0, slot: Some(field as u32), release: RecordRelease::Value(*field_ty) }));
+            let entry = plan.and_then(|plan| plan.entry(&GlueField { variant: 0, slot: Some(slot), release: RecordRelease::Value(*field_ty) }));
             emit_field_release(item, RecordRelease::Value(*field_ty), &irwrite::ssa(&address), entry, temps, ir, glues)?;
         }
         return Ok(());
@@ -7897,7 +8151,7 @@ fn emit_adt_glue(
             if !needs_glue(item, *field_ty) {
                 continue;
             }
-            let Some(slot) = layout.llvm_index(index as u32, field as u32) else {
+            let Some(slot) = layout.llvm_index(index as u32, field as u32, item.layouts, item.tuples, item.pointees) else {
                 return Err(format!("no slot for field {field} of variant {index}"));
             };
             let address = temps.next();
@@ -8184,8 +8438,9 @@ fn sequence_parts(
         }
         // A boxed slice is the same two words again, with the block's address in
         // the first: `boxed.len()`, `boxed[i]` and a subslice of it read them
-        // exactly as a slice's fat pointer is read.
-        Ty::BoxSlice { elem } => {
+        // exactly as a slice's fat pointer is read. `Box<str>` is that pair whose
+        // bytes are text, so `boxed.as_bytes()` reads through the same arm.
+        Ty::BoxSlice { .. } | Ty::BoxStr => {
             let slot = temps.next();
             irwrite::gep(ir, &slot, item, ty, &pointer);
             ir.push_str(", i32 0, i32 0\n");
@@ -8197,7 +8452,11 @@ fn sequence_parts(
             ));
             let length = temps.next();
             irwrite::load_ty(ir, &length, "i64", &irwrite::ssa(&length_slot));
-            Ok((irwrite::ssa(&data), irwrite::ssa(&length), elem_ty(item, elem)))
+            let elem = match ty {
+                Ty::BoxSlice { elem } => elem_ty(item, elem),
+                _ => Ty::Int(busty_store::IntTy::U8),
+            };
+            Ok((irwrite::ssa(&data), irwrite::ssa(&length), elem))
         }
         // A vector's buffer and its live length are the same pair a slice's fat
         // pointer is, so an index, a subslice and a `for` over one are the array's
@@ -9746,8 +10005,8 @@ fn cow_halves(item: &CodegenItem<'_>, ty: Ty, v: &str, temps: &mut TempCounter, 
         return Err(format!("no layout for def {def}"));
     };
     let adt_ty = item.llvm(ty);
-    let borrowed_slot = layout.llvm_index(0, 0).ok_or_else(|| "the `Cow` layout has no borrowed half".to_string())?;
-    let owned_slot = layout.llvm_index(1, 0).ok_or_else(|| "the `Cow` layout has no owned half".to_string())?;
+    let borrowed_slot = layout.llvm_index(0, 0, item.layouts, item.tuples, item.pointees).ok_or_else(|| "the `Cow` layout has no borrowed half".to_string())?;
+    let owned_slot = layout.llvm_index(1, 0, item.layouts, item.tuples, item.pointees).ok_or_else(|| "the `Cow` layout has no owned half".to_string())?;
     let tag = temps.next();
     ir.push_str(&format!("  %{tag} = extractvalue {adt_ty} {v}, 0\n"));
     let owned_flag = temps.next();
@@ -10199,6 +10458,28 @@ fn place_address(
                 if ty == Ty::Str {
                     continue;
                 }
+                // A box of a type with no size is the same retype a boxed slice is:
+                // the allocation's address and the pointee's length sit where the
+                // box sits, so `*b` names the block and moves no byte.
+                if let Ty::BoxUnsized(id) = ty {
+                    let Some(pointee) = item.pointees.get(id as usize).copied() else {
+                        return Err(format!("a box of pointee {id}, which is not declared"));
+                    };
+                    ty = pointee;
+                    continue;
+                }
+                // A reference to a value with no size is that pair too: `&CStr` is
+                // its data word beside its length, so the star keeps both. Loading
+                // the address alone here is exactly how a dereference would hand out
+                // a one-word reference — and read the wrong length with it.
+                if irwrite::fat_ref(item, ty) {
+                    ty = match ty {
+                        Ty::Ref { def, .. } => Ty::Adt(def),
+                        Ty::RawPtr { elem, .. } => elem_ty(item, elem),
+                        other => return Err(format!("a dereference of a `{}`", other.name())),
+                    };
+                    continue;
+                }
                 // A box: the local holds the allocation's address, and the value
                 // lives there.
                 if let Ty::Box(id) = ty {
@@ -10305,6 +10586,18 @@ fn place_address(
                         .ok_or_else(|| format!("union def {def} has no field {index}"))?;
                     continue;
                 }
+                // The place names the field by its **declared** index, which is
+                // the order a payload is written in, not the order codegen stores
+                // it in: a repr(Rust) struct's members follow rustc's alignment
+                // order. An enum's payload keeps its declared position plus the
+                // tag, because its members are declaration-ordered here and a
+                // projection cannot say which variant it is inside.
+                let member = match layout.has_tag {
+                    true => *index,
+                    false => layout
+                        .llvm_index(0, *index, item.layouts, item.tuples, item.pointees)
+                        .ok_or_else(|| format!("def {def} has no field {index}"))?,
+                };
                 let temp = temps.next();
                 ir.push_str("  %");
                 ir.push_str(&temp);
@@ -10313,11 +10606,11 @@ fn place_address(
                 ir.push_str(", ptr ");
                 ir.push_str(&pointer);
                 ir.push_str(", i32 0, i32 ");
-                irwrite::dec(ir, *index as u64);
+                irwrite::dec(ir, member as u64);
                 ir.push('\n');
                 pointer = irwrite::ssa(&temp);
                 // The tag is an `i32`; every other slot has its payload's type.
-                ty = layout.field_ty(*index).unwrap_or(Ty::Int(busty_store::IntTy::I32));
+                ty = layout.field_ty(member, item.layouts, item.tuples, item.pointees).unwrap_or(Ty::Int(busty_store::IntTy::I32));
             }
         }
     }
@@ -11592,6 +11885,14 @@ fn int_method(
             }
         }
         IntMethod::SwapBytes => Ok(swap_bytes_of(&llvm_ty, bits, value, temps, ir)),
+        // rustc's byte-order conversions of a value, as `swap_bytes` already is one
+        // of them: the answer is the value read as if the target had the named byte
+        // order. The one target this build emits for is little-endian, so the
+        // little-endian reading is the value and the big-endian one is its bytes
+        // reversed. A one-byte width is the identity on both sides, which
+        // `swap_bytes_of` answers by returning the value untouched.
+        IntMethod::ToLe | IntMethod::FromLe => Ok(value.to_owned()),
+        IntMethod::ToBe | IntMethod::FromBe => Ok(swap_bytes_of(&llvm_ty, bits, value, temps, ir)),
         IntMethod::ToLeBytes | IntMethod::ToBeBytes => {
             // The bytes of the value in memory, which is what the conversion is:
             // the register is stored at its own width and the answer is the byte
@@ -11858,6 +12159,7 @@ fn libc_declaration(name: &str) -> &'static str {
         "rmdir" => "declare i32 @rmdir(ptr noundef)\n",
         "opendir" => "declare ptr @opendir(ptr noundef)\n",
         "readdir" => "declare ptr @readdir(ptr noundef)\n",
+        "closedir" => "declare i32 @closedir(ptr noundef)\n",
         "strlen" => "declare i64 @strlen(ptr noundef)\n",
         // The one libc call this build makes whose symbol has no declaration of
         // its own elsewhere: a call to an undeclared symbol is a module this build's
@@ -13648,7 +13950,7 @@ mod tests {
             intrinsics: empty_strings(),
             builtin: empty_builtins(),
             drops: empty_drops(),
-            externs: empty_strings(),
+            externs: empty_strings(), c_abi: empty_c_abi(),
             globals: &[],
             instance_args: empty_instance_args(),
         }
@@ -13807,7 +14109,7 @@ mod tests {
     fn one_item_is_one_module_with_its_literal_and_its_call() {
         let backend = backend();
         let mir = hello_mir();
-        let item = CodegenItem { def: 0, symbol: "main", mir: &mir, instances: &[], sigs: empty_sigs(), layouts: empty_layouts(), closures: &[], pointees: &[], fn_ptrs: &[], vtables: &[], globals: &[], tuples: &[], prefix: "busty_", intrinsics: empty_strings(), builtin: empty_builtins(), drops: empty_drops(), externs: empty_strings(), instance_args: empty_instance_args() };
+        let item = CodegenItem { def: 0, symbol: "main", mir: &mir, instances: &[], sigs: empty_sigs(), layouts: empty_layouts(), closures: &[], pointees: &[], fn_ptrs: &[], vtables: &[], globals: &[], tuples: &[], prefix: "busty_", intrinsics: empty_strings(), builtin: empty_builtins(), drops: empty_drops(), externs: empty_strings(), c_abi: empty_c_abi(), instance_args: empty_instance_args() };
         let text = backend.module_text(&item).expect("a module");
         // The label is a function of the bytes — `hello\n` and its terminator —
         // so it is the same name in every module that holds them.
@@ -13832,7 +14134,7 @@ mod tests {
         mir.literals.clear();
         mir.blocks[0].statements.clear();
         mir.blocks[0].terminator = Some(Terminator::Return(Some(Operand::Copy(Local(1)))));
-        let item = CodegenItem { def: 3, symbol: "busty_3", mir: &mir, instances: &[], sigs: empty_sigs(), layouts: empty_layouts(), closures: &[], pointees: &[], fn_ptrs: &[], vtables: &[], globals: &[], tuples: &[], prefix: "busty_", intrinsics: empty_strings(), builtin: empty_builtins(), drops: empty_drops(), externs: empty_strings(), instance_args: empty_instance_args() };
+        let item = CodegenItem { def: 3, symbol: "busty_3", mir: &mir, instances: &[], sigs: empty_sigs(), layouts: empty_layouts(), closures: &[], pointees: &[], fn_ptrs: &[], vtables: &[], globals: &[], tuples: &[], prefix: "busty_", intrinsics: empty_strings(), builtin: empty_builtins(), drops: empty_drops(), externs: empty_strings(), c_abi: empty_c_abi(), instance_args: empty_instance_args() };
         let text = backend.module_text(&item).expect("a module");
         assert!(text.contains("define i64 @busty_3(i32 noundef %p0, i64 noundef %p1)"), "{text}");
         assert!(text.contains("%l0 = alloca i32"), "{text}");
@@ -13853,7 +14155,7 @@ mod tests {
         ));
         mir.blocks[0].terminator = Some(Terminator::Return(None));
         let sigs: busty_resolve::Table<FnSig> = [(7u32, FnSig { unsafety: false, params: vec![Ty::Int(IntTy::I32)], ret: Ty::Int(IntTy::I32) })].into_iter().collect();
-        let item = CodegenItem { def: 0, symbol: "main", mir: &mir, instances: &[], sigs: &sigs, layouts: empty_layouts(), closures: &[], pointees: &[], fn_ptrs: &[], vtables: &[], globals: &[], tuples: &[], prefix: "busty_", intrinsics: empty_strings(), builtin: empty_builtins(), drops: empty_drops(), externs: empty_strings(), instance_args: empty_instance_args() };
+        let item = CodegenItem { def: 0, symbol: "main", mir: &mir, instances: &[], sigs: &sigs, layouts: empty_layouts(), closures: &[], pointees: &[], fn_ptrs: &[], vtables: &[], globals: &[], tuples: &[], prefix: "busty_", intrinsics: empty_strings(), builtin: empty_builtins(), drops: empty_drops(), externs: empty_strings(), c_abi: empty_c_abi(), instance_args: empty_instance_args() };
         let text = backend.module_text(&item).expect("a module");
         assert!(text.contains("declare i32 @hello_7(i32 noundef)"), "{text}");
         assert!(text.contains("call i32 @hello_7(i32 2)"), "{text}");
@@ -13875,6 +14177,10 @@ mod tests {
                     VariantLayout { first: 1, fields: Vec::new(), tag: 0 },
                     VariantLayout { first: 1, fields: vec![Ty::Int(IntTy::I32), Ty::Bool], tag: 1 },
                 ],
+                // A payload's members follow rustc's order here, so an enum whose
+                // second variant is `(i32, bool)` is declared `{ i32, i32, i1 }` —
+                // the 4-byte alignment first, then the byte.
+                reorder: true,
                 align: 0,
                 no_size: false,
             },
@@ -13884,7 +14190,7 @@ mod tests {
         mir.literals.clear();
         mir.blocks[0].statements.clear();
         mir.blocks[0].terminator = Some(Terminator::Return(None));
-        let item = CodegenItem { def: 0, symbol: "main", mir: &mir, instances: &[], sigs: empty_sigs(), layouts: &layouts, closures: &[], pointees: &[], fn_ptrs: &[], vtables: &[], globals: &[], tuples: &[], prefix: "busty_", intrinsics: empty_strings(), builtin: empty_builtins(), drops: empty_drops(), externs: empty_strings(), instance_args: empty_instance_args() };
+        let item = CodegenItem { def: 0, symbol: "main", mir: &mir, instances: &[], sigs: empty_sigs(), layouts: &layouts, closures: &[], pointees: &[], fn_ptrs: &[], vtables: &[], globals: &[], tuples: &[], prefix: "busty_", intrinsics: empty_strings(), builtin: empty_builtins(), drops: empty_drops(), externs: empty_strings(), c_abi: empty_c_abi(), instance_args: empty_instance_args() };
         let text = backend.module_text(&item).expect("a module");
         assert!(text.contains("%adt0 = type { i32, i32, i1 }"), "{text}");
         assert!(text.contains("%l0 = alloca %adt0"), "{text}");
@@ -13916,7 +14222,7 @@ mod tests {
         let fn_ptrs = vec![FnSig { unsafety: false, params: Vec::new(), ret: Ty::Int(IntTy::I64) }];
         let vtables = vec![busty_store::VTableRow { trait_def: 5, concrete: 9, methods: vec![42, 43] }];
         use busty_store::VariantLayout;
-        let layouts: busty_resolve::Table<AdtLayout> = [(9, AdtLayout { has_tag: false, union: false, variants: vec![VariantLayout { first: 0, fields: vec![Ty::Int(IntTy::I64)], tag: 0 }], align: 0, no_size: false })].into_iter().collect();
+        let layouts: busty_resolve::Table<AdtLayout> = [(9, AdtLayout { has_tag: false, union: false, variants: vec![VariantLayout { first: 0, fields: vec![Ty::Int(IntTy::I64)], tag: 0 }], reorder: true, align: 0, no_size: false })].into_iter().collect();
         let drops: ByDef<DefId> = [(9, 44)].into_iter().collect();
         let item = CodegenItem {
             def: 0,
@@ -13934,7 +14240,7 @@ mod tests {
             intrinsics: empty_strings(),
             builtin: empty_builtins(),
             drops: &drops,
-            externs: empty_strings(),
+            externs: empty_strings(), c_abi: empty_c_abi(),
             globals: &[],
             instance_args: empty_instance_args(),
         };
@@ -14001,7 +14307,7 @@ mod builtin_release_tests {
     #[test]
     fn every_builtin_kind_says_where_its_storage_goes() {
         for &kind in BuiltinKind::ALL {
-            let owns = kind.owns_storage();
+            let owns = kind.owns_storage() || kind.releases_lock();
             let release = builtin_release(kind);
             let released = release != BuiltinRelease::Nothing;
             let exemption = KNOWN_UNRELEASED.iter().find(|(known, _)| *known == kind);

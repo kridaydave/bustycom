@@ -206,3 +206,236 @@ fn main() {
         "and the refusal names what it is:\n{stderr}"
     );
 }
+
+/// An array length **inside** the `const fn` reads `Self`, which is the impl's type
+/// and not a module: `zmij`'s table is `[u8; if Self::ENABLE { f64::EXP_MASK as usize
+/// + 1 } else { 0 }]` in the constructor, so the fold has to carry the type the body
+/// is written in. Without it the length answered "`Self::ENABLE` is an associated
+/// constant, and this build folds one only where the whole length is that path",
+/// which is a sentence about the *declaration* pass meeting a *body*.
+#[test]
+fn an_array_length_inside_the_const_fn_names_the_impls_own_constant() {
+    let out = same_as_rustc(
+        r#"
+struct Table {
+    data: [u8; if Self::ENABLE { 4 } else { 0 }],
+}
+
+impl Table {
+    const ENABLE: bool = true;
+    const N: usize = if Self::ENABLE { 4 } else { 0 };
+
+    const fn new() -> Table {
+        Table { data: [7u8; if Self::ENABLE { 4 } else { 0 }] }
+    }
+
+    const fn filled() -> Table {
+        Table { data: [9u8; Self::N] }
+    }
+}
+
+struct Wide {
+    data: [u16; Self::N * 2],
+}
+
+impl Wide {
+    const N: usize = 3;
+
+    const fn new() -> Wide {
+        Wide { data: [5u16; Self::N * 2] }
+    }
+}
+
+static TABLE: Table = Table::new();
+static FILLED: Table = Table::filled();
+static WIDE: Wide = Wide::new();
+
+fn main() {
+    println!("{} {}", TABLE.data.len(), TABLE.data[0]);
+    println!("{} {}", FILLED.data.len(), FILLED.data[3]);
+    println!("{} {}", WIDE.data.len(), WIDE.data[5]);
+}
+"#,
+        "self-length",
+    );
+    assert_eq!(out, "4 7\n4 9\n6 5\n");
+}
+
+/// A `static` whose table a `const fn` **builds**, not just constructs: a `while`
+/// that writes each element, which is how every lookup table in `zmij` is made.
+/// The fold is an evaluator over the body, so a loop's condition, its index and
+/// the writes to the array it fills all have to be values it holds — and a wrong
+/// one prints a wrong table, which is why every element here is compared to
+/// rustc's and not just the last.
+#[test]
+fn a_table_a_const_fn_builds_in_a_loop_is_the_table_rustc_builds() {
+    let out = same_as_rustc(
+        r#"
+struct Table {
+    data: [u8; 6],
+}
+
+impl Table {
+    const ENABLE: bool = true;
+
+    const fn new() -> Table {
+        let mut data = [0u8; 6];
+        let mut i = 0;
+        while i < 6 && Self::ENABLE {
+            if i == 3 {
+                data[i] = 99;
+            } else {
+                data[i] = (i * 7 + 1) as u8;
+            }
+            i += 1;
+        }
+        Table { data }
+    }
+}
+
+static TABLE: Table = Table::new();
+
+fn main() {
+    let mut at = 0;
+    while at < 6 {
+        println!("{}", TABLE.data[at]);
+        at += 1;
+    }
+}
+"#,
+        "loop-table",
+    );
+    assert_eq!(out, "1\n8\n15\n99\n29\n36\n");
+}
+
+/// The arithmetic a table computes with: a compound assignment whose value is
+/// already the desugared operation, `wrapping_add` at the receiver's own width,
+/// and `len()` on an array this evaluation built. `n += 5; n *= 3` is 18 — a fold
+/// that applies the operator a second time answers 147.
+#[test]
+fn compound_assignment_and_wrapping_methods_fold_to_rustcs_values() {
+    let out = same_as_rustc(
+        r#"
+struct Table {
+    data: [u16; 4],
+    count: u32,
+}
+
+impl Table {
+    const fn new() -> Table {
+        let mut data = [0u16; 4];
+        let mut i = 0;
+        while i < data.len() {
+            data[i] = (250u8).wrapping_add(i as u8) as u16;
+            i += 1;
+        }
+        let mut count = 1u32;
+        count += 5;
+        count *= 3;
+        Table { data, count }
+    }
+}
+
+static TABLE: Table = Table::new();
+
+fn main() {
+    println!("{} {} {} {}", TABLE.data[0], TABLE.data[1], TABLE.data[3], TABLE.count);
+}
+"#,
+        "wrapping",
+    );
+    assert_eq!(out, "250 251 253 18\n");
+}
+
+/// The three shapes a table generator reads its seeds with: a `const` declared
+/// inside the body, `*ARR.as_ptr().add(k)` (which is `ARR[k]`), and a field of a
+/// struct the body built — read and written. `zmij`'s `Pow10SignificandTable`
+/// uses all three in one `const fn`.
+#[test]
+fn a_body_reads_its_seeds_through_a_pointer_and_writes_a_field() {
+    let out = same_as_rustc(
+        r#"
+struct Pair {
+    hi: u64,
+    lo: u64,
+}
+
+const SEEDS: [u64; 4] = [10, 20, 30, 40];
+
+struct Table {
+    data: [u64; 3],
+    pair: Pair,
+}
+
+impl Table {
+    const fn new() -> Table {
+        const STRIDE: usize = 2;
+        let mut data = [0u64; 3];
+        let mut i = 0;
+        while i < 3 {
+            data[i] = unsafe { *SEEDS.as_ptr().add(i % STRIDE) };
+            i += 1;
+        }
+        let mut pair = Pair { hi: 1, lo: 2 };
+        pair.hi += unsafe { *SEEDS.as_ptr().add(3) };
+        pair.lo *= 5;
+        data[0] += pair.hi;
+        Table { data, pair }
+    }
+}
+
+static TABLE: Table = Table::new();
+
+fn main() {
+    println!("{} {} {}", TABLE.data[0], TABLE.data[1], TABLE.data[2]);
+    println!("{} {}", TABLE.pair.hi, TABLE.pair.lo);
+}
+"#,
+        "pointer-seeds",
+    );
+    assert_eq!(out, "51 20 10\n41 10\n");
+}
+
+/// Two shapes `zmij`'s table generator needs that the first cut of the interpreter
+/// got wrong, each pinned by a value rustc produced:
+///
+/// - `u128 * u128` is `2**64 * 2**64 = 2**128` in the middle of a 128-bit
+///   multiply. The carrier is an `i128`, and folding the product as a *signed*
+///   checked multiply answered "its value overflows an `i128`" for a program rustc
+///   builds — so the bit-preserving operators are the unsigned operation at the
+///   operand width.
+/// - a field of a struct a `const fn` **returned** (`let p = make(); p.hi`) — the
+///   field list is the callee's return type's.
+#[test]
+fn a_128_bit_multiply_and_a_returned_structs_fields_fold() {
+    let out = same_as_rustc(
+        r#"
+struct Pair {
+    hi: u64,
+    lo: u64,
+}
+
+const fn mul(x: u128, y: u128) -> u128 {
+    x * y
+}
+
+const fn make() -> Pair {
+    Pair { hi: 3, lo: 4 }
+}
+
+const fn f() -> u128 {
+    let big = mul(0xffff_ffff_ffff_ffff, 0xffff_ffff_ffff_ffff);
+    let p = make();
+    (big >> 64) + (p.hi * 10 + p.lo) as u128
+}
+
+static R: u128 = f();
+
+fn main() {
+    println!("{}", R);
+}
+"#,
+        "wide-mul",
+    );
+    assert_eq!(out, "18446744073709551648\n");
+}

@@ -255,7 +255,7 @@ fn copied(ty: &TySrc) -> bool {
         TySrc::Unit | TySrc::Int(_) | TySrc::Float(_) | TySrc::Bool | TySrc::Char => true,
         TySrc::Str => true,
         TySrc::Ref { mutable: false, .. } => true,
-        TySrc::Slice { mutable: false, .. } => true,
+        TySrc::Slice { mutable: false, bare: false, .. } => true,
         TySrc::Ptr { .. } => true,
         TySrc::Fn { .. } => true,
         TySrc::Array { elem, .. } => copied(elem),
@@ -316,6 +316,28 @@ fn container_of(ty: &TySrc) -> Option<Container<'_>> {
         TySrc::Array { elem, len: ArrayLen::Lit(len) } => Some(Container::Array(elem, *len)),
         TySrc::Array { .. } => None,
         _ => None,
+    }
+}
+
+/// Whether the nested walk this build writes for a container's element is one it
+/// can carry out.
+///
+/// An `Option`'s payload is stepped into through a borrow, and a `Box`'s through
+/// its pointee, so either may hold a container in turn — `Option<Option<Str>>` is
+/// the `clap_builder` field this walk was written for, and its three payload
+/// walks (a `String`, an `Option`, a `Vec`) answer the same bytes as rustc's.
+///
+/// A `Vec` or an array whose element is itself a `Vec` is refused rather than
+/// walked: the element a `push` takes there is the inner vector's three words, and
+/// this build copies them out of the temporary the walk built, leaving two owners
+/// of one buffer. Measured, not assumed: `#[derive(Clone)] struct S { f:
+/// Vec<Vec<u32>> }` compiled and `t.f.iter()` freed the same block twice. The
+/// refusal is the safe direction and it is the one this build already took.
+fn nests_soundly(ty: &TySrc) -> bool {
+    match container_of(ty) {
+        Some(Container::Vec(inner)) | Some(Container::Array(inner, _)) => !matches!(container_of(inner), Some(Container::Vec(_))) && nests_soundly(inner),
+        Some(Container::Option(inner)) | Some(Container::Boxed(inner)) => nests_soundly(inner),
+        None => true,
     }
 }
 
@@ -425,12 +447,13 @@ fn clone_value(holder: &str, ty: &TySrc, place: &str) -> Result<String, Refusal>
     }
     if let Some(container) = container_of(ty) {
         let inner = container.inner();
-        if container_of(inner).is_some() && !matches!(&container, Container::Boxed(_)) && !matches!(container_of(inner), Some(Container::Boxed(_))) {
+        if !nests_soundly(ty) {
             return Err(nested_container(holder, "Clone", ty));
         }
         return Ok(match container {
-            // The chain's item is a value, so an element this build copies is
-            // pushed as it is and one it does not is cloned through its own impl.
+            // The chain's item is the reference `iter()` hands, so an element this
+            // build copies is taken out of it by `cloned` and one it does not is
+            // cloned through its own impl.
             // A text element is cloned into a new buffer element by element: the
             // chain's item would be a `String` read out of a borrowed sequence,
             // which this build refuses, so the copy is the index walk a `push`
@@ -438,10 +461,14 @@ fn clone_value(holder: &str, ty: &TySrc, place: &str) -> Result<String, Refusal>
             Container::Vec(_) if is_string(inner) => format!(
                 "{{ let mut __c: Vec<String> = Vec::new(); let mut __i: usize = 0; while __i < {place}.len() {{ let __e = &{place}[__i]; __c.push(String::from(__e.as_str())); __i = __i + 1; }} __c }}"
             ),
-            Container::Vec(_) => format!("{place}.iter().map(|v| {}).collect()", clone_element(inner, "v")?),
+            // `iter()`'s item is a reference now, so an element this build copies
+            // is taken out of it by `cloned` — rustc's `map(|v| v.clone())` written
+            // the way this build spells it.
+            Container::Vec(_) if copied(inner) => format!("{place}.iter().cloned().collect()"),
+            Container::Vec(_) => format!("{place}.iter().map(|v| {}).collect()", clone_element(holder, inner, "v")?),
             Container::Option(_) => format!(
                 "{{ let __r = &{place}; match __r {{ Some(v) => Some({}), None => None }} }}",
-                clone_element(inner, "v")?
+                clone_element(holder, inner, "v")?
             ),
             // `Box<str>`: the box owns a block of text, so its clone is a new block
             // holding a copy — rustc's `impl<T: ?Sized + Clone> Clone for Box<T>`
@@ -462,7 +489,7 @@ fn clone_value(holder: &str, ty: &TySrc, place: &str) -> Result<String, Refusal>
                         lets.push_str(&format!("let __e{index} = &{element}; "));
                         values.push(format!("String::from(__e{index}.as_str())"));
                     } else {
-                        values.push(clone_element(inner, &element)?);
+                        values.push(clone_element(holder, inner, &element)?);
                     }
                 }
                 match lets.is_empty() {
@@ -493,14 +520,24 @@ fn clone_value(holder: &str, ty: &TySrc, place: &str) -> Result<String, Refusal>
     }
 }
 
-/// One element's clone, inside a container's walk. A container inside a
-/// container was refused before the walk reached here.
-fn clone_element(ty: &TySrc, place: &str) -> Result<String, Refusal> {
+/// One element's clone, inside a container's walk.
+///
+/// An element that is itself a container is cloned the same way the field was:
+/// the walk does not stop at one level, it steps into the element's own shape
+/// with the element as the place. rustc's expansion is recursive for the same
+/// reason — its `clone` of a `Vec<Option<T>>` calls the element's `Clone`, and
+/// the element's own expansion is the nested walk. The element arrives as a
+/// reference (`v` in a `map`, the binding of an `Option`'s `match`), so the
+/// place the nested walk reads is its pointee.
+fn clone_element(holder: &str, ty: &TySrc, place: &str) -> Result<String, Refusal> {
     if copied(ty) {
         return Ok(place.to_owned());
     }
     if is_string(ty) {
         return Ok(format!("String::from({place}.as_str())"));
+    }
+    if container_of(ty).is_some() {
+        return clone_value(holder, ty, &format!("(*{place})"));
     }
     match ty {
         TySrc::Unsupported(text) => Err(Refusal::not_built(format!("a `#[derive(Clone)]` on an element of type {text}"))),
@@ -1446,9 +1483,10 @@ fn type_name_text(ty: &TySrc) -> Option<String> {
         TySrc::Ref { mutable, of } => {
             format!("&{}{}", if *mutable { "mut " } else { "" }, type_name_text(of)?)
         }
-        TySrc::Slice { mutable, of } => {
-            format!("&{}[{}]", if *mutable { "mut " } else { "" }, type_name_text(of)?)
-        }
+        TySrc::Slice { bare, mutable, of } => match bare {
+            true => format!("[{}]", type_name_text(of)?),
+            false => format!("&{}[{}]", if *mutable { "mut " } else { "" }, type_name_text(of)?),
+        },
         TySrc::Ptr { mutable, of } => {
             format!("*{} {}", if *mutable { "mut" } else { "const" }, type_name_text(of)?)
         }
@@ -1511,6 +1549,13 @@ fn debug_check(holder: &str, ty: &TySrc) -> Result<(), Refusal> {
         }
         None => match ty {
             TySrc::Unit | TySrc::Int(_) | TySrc::Float(_) | TySrc::Bool | TySrc::Char | TySrc::Str | TySrc::Ptr { .. } => Ok(()),
+            // A function pointer's `{:?}` is the function's address, which the
+            // formatter writes through the same one-word leaf a `*const T` takes
+            // — clap_builder's `deferred: Option<fn(Self) -> Self>`. Nothing
+            // about the signature has to be read: the address is the value, and
+            // how a caller reads the two ends of it is the type's business, not
+            // the printer's.
+            TySrc::Fn { .. } => Ok(()),
             // A reference prints the value it points at, which this build prints
             // for a `&str` (quoted and escaped) and for a reference to a type that
             // has a `Debug` impl of its own.
@@ -1523,6 +1568,19 @@ fn debug_check(holder: &str, ty: &TySrc) -> Result<(), Refusal> {
             // formatter already writes for a byte slice (memchr's `&[u8]`
             // haystack fields): the element check is the array's.
             TySrc::Slice { of, .. } => debug_check(holder, of),
+            // A tuple is its own `Debug` shape — elements between parentheses,
+            // one comma-joined list, a one-element tuple keeping its trailing
+            // comma — which the formatter's lowering already writes for any
+            // arity, so the derive hands the whole tuple to `{:?}` rather than
+            // walking it as an array or naming numeric fields. The elements are
+            // the check, as an array's are: `Str` is clap_builder's
+            // `aliases: Vec<(Str, bool)>`.
+            TySrc::Tuple(items) => {
+                for item in items {
+                    debug_check(holder, item)?;
+                }
+                Ok(())
+            }
             TySrc::Named(_) | TySrc::Path(_) => Ok(()),
             TySrc::App { name, .. } if name == "String" => Ok(()),
             // `PhantomData<T>` prints its own type argument, which the source has

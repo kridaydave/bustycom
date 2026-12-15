@@ -92,6 +92,7 @@ pub fn declarations(intrinsic: Intrinsic) -> &'static [&'static str] {
         Intrinsic::FsRemoveFile => &["unlink", "llvm.memcpy", "llvm.umin"],
         Intrinsic::FsWrite => &["open", "write", "close", "llvm.memcpy", "llvm.umin"],
         Intrinsic::FsReadDir => &["opendir", "llvm.memcpy", "llvm.umin"],
+        Intrinsic::ReadDirClose => &["closedir"],
         Intrinsic::FileOpen | Intrinsic::FileCreate => &["open", "llvm.memcpy", "llvm.umin"],
         Intrinsic::FileRead => &["read"],
         Intrinsic::FileWrite => &["write"],
@@ -524,6 +525,13 @@ pub fn emit(
             let result = temps.next();
             ir.push_str(&format!("  %{result} = select i1 %{missing}, i64 -1, i64 %{as_int}\n"));
             store_raw(item, dest, dest_ty, &result, ir);
+            Ok(())
+        }
+        Intrinsic::ReadDirClose => {
+            let (handle, _) = value_of(item, &args[0].clone(), temps, ir)?;
+            let dir = temps.next();
+            ir.push_str(&format!("  %{dir} = inttoptr i64 {handle} to ptr\n"));
+            ir.push_str(&format!("  call i32 @closedir(ptr %{dir})\n"));
             Ok(())
         }
         Intrinsic::FileOpen | Intrinsic::FileCreate => {
@@ -2062,7 +2070,7 @@ fn field_pointer(
     if struct_ty == "void" {
         return Err("a field of a zero-sized value".to_owned());
     }
-    let slot = item.layout(def).and_then(|layout| layout.llvm_index(0, field)).unwrap_or(field);
+    let slot = item.layout(def).and_then(|layout| layout.llvm_index(0, field, item.layouts, item.tuples, item.pointees)).unwrap_or(field);
     let address = temps.next();
     ir.push_str(&format!(
         "  %{address} = getelementptr inbounds {struct_ty}, ptr {pointer}, i32 0, i32 {slot}\n"

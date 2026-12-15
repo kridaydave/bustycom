@@ -639,6 +639,31 @@ def case_files(directory):
             [(name, blobs[name]) for name in sorted(blobs)])
 
 
+def header_prose(content):
+    """Whether a header comment line is prose rather than a `key = value` declaration.
+
+    A header comment may quote the shape a case is about — `// let mut v = Vec::new();`,
+    `// type A2 = Foo<u8>` — and the reader used to take the text before any `=` for a
+    key, so a quoted assignment refused the whole run with `` `let mut v` is not a case
+    key``. Three cases in one evening died on that.
+
+    The predicate is the key table's own shape, and it fails closed in the direction that
+    matters:
+
+    - **a candidate with whitespace inside it is prose.** Every key in `CASE_KEYS` is an
+      identifier-shaped token, so a key with a space in it is a sentence. The tests hold
+      that premise instead of assuming it: a key added to `CASE_KEYS` with whitespace in
+      it fails them, because a header could then never declare it.
+    - **everything else is a declaration**, and goes to the `CASE_KEYS` allow-list, which
+      still refuses `stdot` and `exits` as unknown keys rather than reading them as
+      comments. Ignoring prose loses no typo to silence.
+    """
+    key, separator, _ = content.partition("=")
+    if not separator:
+        return True
+    return any(character.isspace() for character in key.strip())
+
+
 def parse_case(path):
     """One case: its header, the source below the `// ---` line, and for a case
     directory the files the root's `mod` declarations and `include!`s reach.
@@ -692,7 +717,7 @@ def parse_case(path):
                 blank_ended_header = i + 1
             break
         content = stripped[2:].strip()
-        if "=" not in content:
+        if header_prose(content):
             continue
         key, _, value = content.partition("=")
         key = key.strip()
@@ -1833,11 +1858,12 @@ def write_floor(floor, path):
 def rewrite_promoted_case(path, stdout, exit_code):
     """Flip a case's header from the `refuse` row it is to the `pass` row it now is.
 
-    Only the four keys that describe the demand move: `kind` becomes `pass`, `code` goes
-    (a pass row has none), and `stdout`/`exit` become what `rustc` actually printed and
-    returned in this run. Everything else -- the prose above the header and the source
-    below `// ---` -- is left byte for byte, because a promotion is a statement about the
-    compiler and not a licence to rewrite the case.
+    Only the keys that describe the demand move: `kind` becomes `pass`, `code` and
+    `phrase` go (a pass row has neither), and `stdout`/`exit` become what `rustc`
+    actually printed and returned in this run. Everything else -- the prose above
+    the header and the source below `// ---` -- is left byte for byte, because a
+    promotion is a statement about the compiler and not a licence to rewrite the
+    case.
     """
     with open(path, encoding="utf-8") as f:
         text = f.read()
@@ -1853,7 +1879,10 @@ def rewrite_promoted_case(path, stdout, exit_code):
         stripped = line.strip()
         content = stripped[2:].strip() if stripped.startswith("//") else ""
         key = content.partition("=")[0].strip() if "=" in content else ""
-        if key == "code":
+        # `phrase` pins a refusal's sentence and a `pass` case may not carry one, so
+        # a promoted row that had one would fail to parse: the demand keys go with
+        # the kind that demanded them.
+        if key in ("code", "phrase"):
             continue
         if key in wanted:
             seen.add(key)
@@ -2268,49 +2297,81 @@ def committed_pair_problems(committed, page_text, page_path=PAGE):
     return problems
 
 
-def record_covers_corpus(artifact, committed, corpus=CORPUS, ref="origin/master", record=ARTIFACT):
-    """The committed record must describe the corpus this run measured.
+def unrecorded_cases(artifact, committed):
+    """The cases this head measured that the record does not name: the writer's queue.
 
-    Every other rule here is stated over a *row*, and a row exists only for a case
-    somebody recorded: `regressions()` iterates the record's rows, and `gate_of`
-    reads two minima with whatever slack the corpus has grown into. So a corpus that
-    has outgrown its record is measured, counted and then judged by nothing — at the
-    audit of 2026-12-15, 1767 cases against 833 rows, where 900 new cases could all
-    fail and the gate read `ok`. The holes are one hole: the record and the corpus
-    are not the same set. This refuses that mismatch by count, in both directions,
-    and it says which number is which, because "834" alone does not tell an operator
-    whether to add a case or re-record.
-
-    A count is enough for both shapes the audit measured: rows fewer than cases is a
-    corpus that outgrew its record (including cases that were never recorded at
-    all), and rows more than cases is a case removed while the record still counts
-    it. It is deliberately not `min_cases`: a minimum is what the writer raises after
-    it records, and this is the comparison that makes a writer which never runs
-    visible instead of silent. Raising a rung by hand does not clear it, and the
-    message does not suggest one — the rungs are the writer's, in the same commit as
-    the record.
+    A row exists only for a case somebody recorded, so a case with no row is measured
+    and then judged by nothing: `regressions()` iterates the record's rows, and
+    `gate_of` reads minima the new case can only meet. Naming them is what stops that
+    being silent, and *where* they are named is the rule: on master they are a failure
+    (`record_covers_corpus` says so), and on a branch they are this list, because a
+    branch cannot write the record and the row it owes arrives with the writer.
     """
+    recorded = {row.get("case") for row in committed.get("cases") or []}
+    return sorted(row.get("case") for row in artifact.get("cases") or [] if row.get("case") not in recorded)
+
+
+def lost_cases(artifact, committed):
+    """The recorded cases this head's corpus does not hold: the anti-shrink direction."""
+    live = {row.get("case") for row in artifact.get("cases") or []}
+    return sorted(row.get("case") for row in committed.get("cases") or [] if row.get("case") not in live)
+
+
+def record_covers_corpus(artifact, committed, corpus=CORPUS, ref="origin/master", record=ARTIFACT,
+                         on_master=False):
+    """The one rule stated over the *set* of cases rather than over a row.
+
+    Every other rule here is stated over a row: `regressions()` iterates the record's
+    rows, and `gate_of` reads two minima with whatever slack the corpus has grown
+    into. So a corpus that has outgrown its record is measured, counted and then
+    judged by nothing — at the audit of 2026-12-15, 1767 cases against 833 rows, where
+    900 new cases could all fail and the gate read `ok`. The holes are one hole: the
+    record and the corpus are not the same set. It is deliberately not `min_cases`: a
+    minimum is what the writer raises after it records, and this is the comparison
+    that makes a writer which never runs visible instead of silent.
+
+    The two directions are not the same rule and are not decided the same way. A case
+    **removed** is a decision recorded on master, so every head fails for it —
+    shrinking the corpus is what the floor's whole purpose is against. A case
+    **added** is a person's work that the writer has not recorded yet, and only a
+    branch can be ahead of the record and be right about it: `#1044` failed on nothing
+    else once master's record reached exact parity, because a branch may not write
+    `conformance/scoreboard.json` and may not raise a rung, so every case-adding pull
+    request trailed the record by exactly one and read red. So the excess is
+    `on_master`'s failure and nobody else's — master is where the writer raises the
+    record, so a record behind master's corpus there is a writer that has not run,
+    and on a branch the same cases are named in `unrecorded` as the row the writer
+    owes. `on_masters_history` decides which head this is, and it is not a scoping of
+    the `--writer` exemption: that exemption admits `capy/derive`'s own pull request,
+    which is a branch and is judged like one.
+    """
+    problems = []
+    name = _label(record, "conformance/scoreboard.json")
     cases = len(artifact.get("cases") or [])
     rows = len(committed.get("cases") or [])
-    if cases == rows:
-        return []
-    name = _label(record, "conformance/scoreboard.json")
-    rows_said = "%d %s" % (rows, "row" if rows == 1 else "rows")
     cases_said = "%d %s" % (cases, "case" if cases == 1 else "cases")
-    if rows < cases:
-        missing, one = cases - rows, cases - rows == 1
-        return ["the corpus at %s holds %s and %s on %s records %s: the gate judges this head against the record, "
-                "so the %d %s the record does not name %s measured and no rule holds %s — %s may fail while the "
-                "gate reads ok. The writer records %s (`./scripts/conformance.py --write --as-writer` on master) "
-                "in the commit that raises the floor; a branch neither adds a row nor raises a rung"
-                % (repo_path(corpus), cases_said, name, ref, rows_said, missing,
-                   "case" if one else "cases", "is" if one else "are", "it" if one else "them",
-                   "it" if one else "they", "it" if one else "them")]
-    extra, one = rows - cases, rows - cases == 1
-    return ["the corpus at %s holds %s and %s on %s records %s: the record names %d %s the corpus does not hold, "
-            "so a case was deleted while the record that counts it stayed — a case is deleted by a decision "
-            "recorded on master, and the writer re-records the corpus after it"
-            % (repo_path(corpus), cases_said, name, ref, rows_said, extra, "case" if one else "cases")]
+    rows_said = "%d %s" % (rows, "row" if rows == 1 else "rows")
+    lost = lost_cases(artifact, committed)
+    if lost:
+        one = len(lost) == 1
+        problems.append("the corpus at %s holds %s and %s on %s records %s: the record names %d %s the corpus does "
+                        "not hold (%s), so a case was deleted while the record that counts it stayed — a case is "
+                        "deleted by a decision recorded on master, and the writer re-records the corpus after it"
+                        % (repo_path(corpus), cases_said, name, ref, rows_said, len(lost),
+                           "case" if one else "cases", ", ".join(lost[:6]) + (", …" if len(lost) > 6 else "")))
+    missing = unrecorded_cases(artifact, committed)
+    if missing and on_master:
+        one = len(missing) == 1
+        problems.append("the corpus at %s holds %s and %s on %s records %s: the %d %s the record does not name %s "
+                        "measured and no rule holds %s, and this head is the revision the writer records, so a "
+                        "record behind the corpus here is a writer that has not run — it adds the row and raises "
+                        "the rungs in one commit (`./scripts/conformance.py --write --as-writer`): %s. On a "
+                        "branch the same %s %s in `unrecorded`, which no rule here fails"
+                        % (repo_path(corpus), cases_said, name, ref, rows_said, len(missing),
+                           "case" if one else "cases", "is" if one else "are", "it" if one else "them",
+                           ", ".join(missing[:6]) + (", …" if len(missing) > 6 else ""),
+                           "case" if one else "cases", "is" if one else "are"))
+    return problems
 
 
 def reference_problems(artifact, committed, ref="origin/master", record=ARTIFACT):
@@ -2403,6 +2464,12 @@ def union_of(paths, corpus=CORPUS):
     shards that measured different compilers or different corpora. Those are
     refusals rather than a merged total, because a total over a set nobody
     collected is the failure mode a floor exists to catch.
+
+    A build is the bytes in it, so a shard's `binary` block is read for the `md5`
+    and for nothing else: `written` and `newest_source` say when that copy landed on
+    its host and what was newest in its checkout, which is provenance and differs per
+    machine by seconds. A union that required them would refuse the sharded run of one
+    binary for the order its copies were made.
     """
     records = []
     for path in paths:
@@ -2429,11 +2496,18 @@ def union_of(paths, corpus=CORPUS):
     compilers = {json.dumps(record.get("compilers"), sort_keys=True) for _, record in records}
     if len(compilers) != 1:
         problems.append("these records measured different compilers: a union of two builds is not one run")
-    binaries = {json.dumps(record.get("binary"), sort_keys=True) for _, record in records}
-    if len(binaries) != 1:
+    # What makes two shards one build is the bytes, and the `md5` is them: the
+    # `compilers` block above already pins `bustc_sha256` to the same thing. `written`
+    # and `newest_source` are provenance — when that copy landed on its host and what
+    # was newest in its checkout — and two machines staging one binary a minute apart,
+    # or checking out the same tree a second apart, differ in exactly those and in
+    # nothing else, so comparing the whole block refused a union of one run.
+    # `binary_problems` below still holds every shard to its own copy being fresh.
+    md5s = [record["binary"].get("md5") if isinstance(record.get("binary"), dict) else None
+            for _, record in records]
+    if len(set(md5s)) != 1 or md5s[0] is None:
         problems.append("these records were measured by different binaries (%s): a union of two builds is not "
-                        "one run" % ", ".join(str(b.get("md5")) if isinstance(b, dict) else "none"
-                                              for b in (record.get("binary") for _, record in records)))
+                        "one run" % ", ".join(str(md5) for md5 in md5s))
     for path, record in records:
         for problem in binary_problems(record):
             problems.append("%s: %s" % (_label(path, "a shard record"), problem))
@@ -2489,7 +2563,7 @@ def union_of(paths, corpus=CORPUS):
 
 
 def gate(artifact, committed, floor, floor_path=FLOOR, fresh=True, tight=False, page_text=None, corpus=CORPUS,
-         ref="origin/master", record=ARTIFACT):
+         ref="origin/master", record=ARTIFACT, on_master=False):
     """The live run against the floor, and — for the writer — against the record.
 
     Two modes, because they ask two questions and only one of them can be asked on a
@@ -2512,12 +2586,14 @@ def gate(artifact, committed, floor, floor_path=FLOOR, fresh=True, tight=False, 
     is the only thing that can fail for the cases no row names; `reference_problems`
     refuses a record written by a different rustc than the one that ran. Both modes
     ask the second, because a record's provenance is not a property of who is
-    asking.
+    asking. The first splits by head — a case the record does not name fails here if
+    `on_master`, and is the writer's queue otherwise — because a branch may not write
+    the record and master is where it is raised.
     """
     problems = list(stale_records(artifact, committed)) if fresh else []
     problems.extend(reference_problems(artifact, committed, ref, record))
     if not fresh:
-        problems.extend(record_covers_corpus(artifact, committed, corpus, ref, record))
+        problems.extend(record_covers_corpus(artifact, committed, corpus, ref, record, on_master))
     if not fresh and page_text is not None:
         # Not the run against the record — that is the writer's — but the record
         # against what it publishes, which no branch may make untrue.
@@ -2652,6 +2728,12 @@ def report(ok, problems, artifact=None, mutations_caught=None, text=False, extra
                      "asked about: touch the crate you changed, rebuild, and check the md5 moves"
                      if binary.get("stale") else
                      "newer than every source in this tree"))
+        if (extra or {}).get("unrecorded"):
+            owed = extra["unrecorded"]
+            print("unrecorded: %d %s this head measured and the record does not name (%s) — the writer adds the "
+                  "row%s on master, where the same gap fails the gate; on this head it fails nothing"
+                  % (len(owed), "case" if len(owed) == 1 else "cases", ", ".join(owed),
+                     "" if len(owed) == 1 else "s"))
         if not ok:
             # The summary names `problems[0]` and printed it; repeating it here read as
             # two problems where there was one.
@@ -2715,6 +2797,79 @@ def master_text(path, ref="origin/master"):
                         % (ref, path, (result.stderr or "").strip().splitlines()[0] if result.stderr.strip()
                            else "no such revision"))
     return result.stdout
+
+
+def stale_base_problems(ref="origin/master", root=ROOT):
+    """Whether the revision this gate reads is the base this checkout is testing against.
+
+    A pull request is checked out as a merge commit: `HEAD^1` is the base tip the merge
+    ref was built on, and `HEAD^2` is the head. Master's floor and scoreboard are then
+    read from `origin/master`, which is only that same commit if the fetch brought the
+    latest base — and a ref that has fallen behind judges the branch against a floor
+    older than the base it is testing, which is a weaker bar wearing the same name.
+
+    It fires only on a merge ref, and only when the named revision is a **strict ancestor**
+    of `HEAD^1` — the direction that weakens the bar. A base that has moved *past* the
+    merge ref is master, and a newer floor is not a weaker one: refusing that would red
+    every pull request in a repository that lands twenty times an hour. On a push to
+    master `HEAD` is the base, and `origin/master` lagging the checkout is an ordinary
+    shallow fetch rather than a different question.
+    """
+    def rev(rev_range):
+        done = subprocess.run(["git", "rev-parse", "--verify", "--quiet", rev_range],
+                              cwd=root, capture_output=True, text=True)
+        return done.stdout.strip() if done.returncode == 0 else None
+
+    if not ref or rev("HEAD^2") is None:
+        return []
+    base, named = rev("HEAD^1"), rev(ref)
+    if not base or not named or base == named:
+        return []
+    behind_ref = subprocess.run(["git", "merge-base", "--is-ancestor", named, base],
+                                cwd=root, capture_output=True).returncode == 0
+    if not behind_ref:
+        # Ahead of the merge ref, or on another line of history: either way the floor is
+        # not older than the base being tested, which is the only shape this refuses.
+        return []
+    behind = subprocess.run(["git", "rev-list", "--count", "%s..%s" % (named, base)],
+                            cwd=root, capture_output=True, text=True).stdout.strip()
+    return ["this pull request is built on %s and %s is %s commit(s) behind it: the floor and scoreboard "
+            "this gate reads are older than the base it is testing, which is a weaker bar than master's. "
+            "Fetch the base, or pass `--master-ref HEAD^1`"
+            % (base[:12], ref, behind or "an unknown number of")]
+
+
+def on_masters_history(ref="origin/master"):
+    """Whether this checkout is the revision the writer records: master, or behind it.
+
+    One rule differs between a branch and master — a case the corpus holds and the
+    record does not name — and the difference is who is able to fix it. A branch that
+    adds a case trails the record by exactly one and may write neither the record nor
+    a rung, so failing it there failed every case-adding pull request for being one
+    (`#1044`, on nothing else). Master is where the writer raises the record, so there
+    the same gap is a writer that has not run and is a failure, which is the silence
+    `#999` closed and this keeps.
+
+    Asked of git rather than of a flag, because the question is about the tree and not
+    about who invoked the gate: an ancestor of `origin/master` is master for this
+    purpose, and a commit that is not — a pull request's head, or a merge-queue ref
+    `gh-readonly-queue/master/…` — is a branch. A revision git cannot name is refused
+    rather than guessed at: "this head is not master" is a claim to tolerate a trailing
+    record, and nothing here may tolerate one on the strength of an unread revision.
+    """
+    def git(*argv):
+        return subprocess.run(["git"] + list(argv), cwd=ROOT, capture_output=True, text=True)
+
+    head = git("rev-parse", "--verify", "HEAD")
+    tip = git("rev-parse", "--verify", ref + "^{commit}")
+    if head.returncode != 0 or tip.returncode != 0:
+        raise NoSubject("this head cannot be placed against %s (%s): whether the excess cases here are a failure "
+                        "(master) or the rows the writer owes (a branch) is the difference between two rules, and "
+                        "`git rev-parse` named neither revision"
+                        % (ref, (head.stderr or tip.stderr or "no such revision").strip().splitlines()[0]))
+    if head.stdout.strip() == tip.stdout.strip():
+        return True
+    return git("merge-base", "--is-ancestor", head.stdout.strip(), tip.stdout.strip()).returncode == 0
 
 
 def floor_from(floor, what):
@@ -2804,6 +2959,13 @@ def main(argv=None):
                                   "reads no floor, so it is a `--run`: pass `--run` with it. A union this "
                                   "repository decides is `--gate --union`"], text=args.text)
         if args.run or args.write or args.gate:
+            if args.gate and not args.as_writer:
+                # Before anything else: a gate reading a base that has fallen behind
+                # this pull request's own merge commit would spend a corpus run judging
+                # against a floor nobody is being held to.
+                stale_base = stale_base_problems(args.master_ref)
+                if stale_base:
+                    return report(False, stale_base, text=args.text)
             # `--gate` reads the committed scoreboard first: a broken one costs a
             # second rather than a corpus run, and the read is testable on a machine
             # with nothing built.
@@ -2955,9 +3117,14 @@ def main(argv=None):
                         problems = ["%s: %s" % (_label(args.page, "README.md"), e)]
                         return report(False, problems, artifact, text=args.text)
                 problems = binary_problems(artifact)
+                # Which side of the record rule this head is on, decided once: a case
+                # the record does not name fails on master and is the writer's queue on
+                # a branch. The writer's own mode asks the record directly and never
+                # needs the answer.
+                on_master = False if args.as_writer else on_masters_history(args.master_ref)
                 problems += gate(artifact, committed, floor, args.floor, fresh=args.as_writer,
                                  tight=args.as_writer, page_text=page_text, corpus=args.corpus,
-                                 ref=args.master_ref, record=args.artifact)
+                                 ref=args.master_ref, record=args.artifact, on_master=on_master)
                 if not args.as_writer:
                     # A branch is judged on master's guarantees rather than on its
                     # own copies of the artifacts: the record in its tree is its
@@ -2966,6 +3133,11 @@ def main(argv=None):
                     # conflict. `stale` says how far master's record has to move.
                     problems.extend(regressions(artifact, committed, floor, args.floor, args.master_ref))
                     artifact["stale"] = stale_records(artifact, committed)
+                    # The rows the writer owes, named rather than implied by `stale`:
+                    # this list is the promotion a branch's excess cases wait on, and it
+                    # is what master fails on until the writer records them. It is empty
+                    # on a head whose corpus the record already covers.
+                    artifact["unrecorded"] = unrecorded_cases(artifact, committed)
                 artifact["ok"] = not problems
                 artifact["problems"] = problems
                 reference = (committed.get("compilers") or {}).get("rustc")
@@ -2974,7 +3146,8 @@ def main(argv=None):
                 if args.text:
                     return report(not problems, problems, artifact, text=True,
                                   extra={"reference": artifact["reference"],
-                                         "binary": artifact.get("binary")})
+                                         "binary": artifact.get("binary"),
+                                         "unrecorded": artifact.get("unrecorded") or []})
                 print(json.dumps(artifact, indent=2))
                 return 0 if not problems else 2
             if args.text:

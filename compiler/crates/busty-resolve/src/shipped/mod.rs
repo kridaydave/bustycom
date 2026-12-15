@@ -99,7 +99,8 @@ pub struct Builtins {
     pub methods: std::collections::HashMap<DefId, busty_store::Intrinsic>,
     /// `std::sync::atomic::Ordering`.
     pub ordering: Option<DefId>,
-    /// `std::sync::Arc`, `Mutex`, `MutexGuard`, `OnceLock`.
+    /// `std::sync::Arc`, `Mutex`, `MutexGuard`, `RwLock` and its two guards,
+    /// `OnceLock`.
     pub arc: Option<DefId>,
     /// `std::rc::Rc` and `std::rc::Weak`.
     pub rc: Option<DefId>,
@@ -110,6 +111,9 @@ pub struct Builtins {
     pub arc_weak: Option<DefId>,
     pub mutex: Option<DefId>,
     pub mutex_guard: Option<DefId>,
+    pub rwlock: Option<DefId>,
+    pub rwlock_read_guard: Option<DefId>,
+    pub rwlock_write_guard: Option<DefId>,
     /// `core::cell::RefCell`'s two guards: their release is the borrow count the
     /// backend emits in the guard's glue, because a floor `Drop` body has no call
     /// site for the item pass to reach it from.
@@ -155,6 +159,13 @@ pub struct Builtins {
     pub char_is_lower: Option<DefId>,
     pub char_is_upper: Option<DefId>,
     pub char_is_alphanumeric: Option<DefId>,
+    /// `alloc::vec::IntoIter`: the owned walk of a vector, declared in the prelude
+    /// source's `alloc::vec` and built by the checker where a sequence's own
+    /// `.into_iter()` sits in a position that names it (`typeck`'s
+    /// `vec_into_iter_value`). Like `slice_iter` below it is not a `BuiltinKind`
+    /// template: nothing in `templates()` lowers it by name, so the checker
+    /// instantiates it at the caller's element itself.
+    pub vec_into_iter: Option<DefId>,
     /// `alloc::string::{from_utf8, from_utf8_unchecked}` and the failure
     /// `from_utf8` reports: the two byte-buffer constructors a `String` answers
     /// with. `String` is a builtin with no `impl` to look a method up in, so the
@@ -184,7 +195,7 @@ pub struct Builtins {
 
 impl Builtins {
     /// The template defs, paired with what each one is.
-    pub fn templates(&self) -> [(Option<DefId>, BuiltinKind); 21] {
+    pub fn templates(&self) -> [(Option<DefId>, BuiltinKind); 24] {
         [
             (self.ordering, BuiltinKind::Ordering),
             (self.arc, BuiltinKind::Arc),
@@ -193,6 +204,9 @@ impl Builtins {
             (self.arc_weak, BuiltinKind::Weak),
             (self.mutex, BuiltinKind::Mutex),
             (self.mutex_guard, BuiltinKind::MutexGuard),
+            (self.rwlock, BuiltinKind::RwLock),
+            (self.rwlock_read_guard, BuiltinKind::RwLockReadGuard),
+            (self.rwlock_write_guard, BuiltinKind::RwLockWriteGuard),
             (self.ref_guard, BuiltinKind::RefGuard),
             (self.ref_mut_guard, BuiltinKind::RefMutGuard),
             (self.once_lock, BuiltinKind::OnceLock),

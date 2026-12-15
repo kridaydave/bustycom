@@ -75,6 +75,7 @@ comparison. Neither is a discovery.
 | `sync_arc` | `Arc<T>`: a heap value with a reference count, `Arc::clone` raising it, `drop` lowering it, `ptr_eq`, and the value read through the handle |
 | `sync_mutex` | `Mutex<T>`: `lock` handing out a guard, the guard read and written through, and one guard at a time across blocks |
 | `sync_oncelock` | `OnceLock<T>`: `get` before the write, `set` writing once and refusing the second write, and `get_or_init` leaving an already-written cell alone |
+| `sync_rwlock` | `RwLock<T>`: two readers holding at once, `try_write` reporting the readers, a writer excluding `try_read` and writing through its guard, and both sides free again once the guards go |
 | `p37_reference_to_primitive` | a reference to a primitive as a type: an annotated parameter and return, a `&mut` write through the caller's binding, and a struct field borrowed out of a place |
 | `p38_build_script` | the surface a published crate's build script is written in: `Command::new(..).arg(..).output()` over a real child, `Output::{status, stdout, stderr}`, `ExitStatus::{code, success}`, `str::from_utf8` on the child's bytes, `str::split(char)` with `next()`, `str::parse` at the width the expectation names, `?` on an `Option`, `Option<&str>` compared with `Some(..)`, and a `Command` built a statement at a time |
 | `mem_ops` | `core::mem`: `size_of` on a scalar, a `char`, a struct, an array, a `Vec`, a `String`, an enum with a payload and an `Option`; `align_of` on a scalar and an array; `size_of_val` on a borrow; `swap` on two scalars and on two structs; `replace` on a scalar and a struct; `take` on a scalar; `forget` on a `Box`; `drop` on a value with its own `Drop` impl; and `MaybeUninit` through `uninit`, `write` and `assume_init`. Every number is compared with rustc's, so the program is a claim that this build's layout and rustc's agree on these shapes |
@@ -219,6 +220,12 @@ comparison. Neither is a discovery.
 | `p_bytes_double_ended` | `str::Bytes` is a `DoubleEndedIterator`: `next_back` shares the front walk's window, and `.rev()` asks it for every step |
 | `p_chars_consumer_methods` | `count`, `last`, `nth` and `size_hint` on the text iterators, the consumers rustc provides on `Iterator` |
 | `p_char_indices_backward_walk` | `str::CharIndices` from the back: the index `next_back` reports is the byte offset a front walk gives |
+| `p_text_iterator_chain` | `bytes()`/`chars()`/`char_indices()` as iterator chain heads — `count`, `collect`, `map`, and the byte offset in the pair |
+| `p_unary_operand_expectation` | `!a` and `-a` under a typed binding, with a shift literal under the operator |
+| `labelled_loop_outer_exit` | `break 'a` / `continue 'a` leave the loop the label names, from a `while` inside a `for` and a `for` inside a `while`, with the unlabelled jumps still innermost |
+| `p_compound_assign_call_index` | `a[f()] op= b` reads the place once, `+=` and `|=` through a call index |
+| `p_unit_struct_path_args` | a generic unit struct's arguments from the field it fills, under a qualified path and a shortened one |
+| `p_cfg_tail_survives` | a `#[cfg]` block dropped after a kept one leaves the kept block as the body's value; a kept one in the middle stays a statement |
 
 <!-- /corpus:programs -->
 
@@ -858,7 +865,7 @@ because they are runtime behaviour this layer deliberately does not implement:
   `&[T; N]` is not a type of its own — a `let` annotation or a parameter of that
   shape is refused (`BUSTY002`) where rustc accepts it, and nothing observable
   differs for a program that only reads through the slice. An array's element is
-  a number, a `bool`, a struct or an enum; an array of arrays (`[[T; N]; M]`,
+  a number, a `bool`, a raw pointer, a struct or an enum; an array of arrays (`[[T; N]; M]`,
   `refusals/array_of_array.rs`), an array of references, an array of a generic
   parameter *in a signature* (a local's element has been substituted by then, so
   `let a: [T; 1] = [v]` inside the body is accepted) and an array of a
@@ -1306,8 +1313,12 @@ because they are runtime behaviour this layer deliberately does not implement:
     `Result`'s inside a `fmt` method. `use std::result::Result;` works and names
     the same enum; `use std::string::String;` does not — see the strings note.
   - **`Drop for File`.** A `File` is a descriptor and closing one is the
-    process's exit; nothing closes it early, and a `read_dir` handle is never
-    closed at all.
+    process's exit; nothing closes it early. A `ReadDir`'s descriptor does go
+    back: dropping the value runs one `closedir`, so a walk that ended, was
+    broken out of, was left half-read, or never started costs no descriptor that
+    outlives it. `fs::remove_dir_all` reads one directory at a time for the same
+    reason — a walk still open while its children are removed is one descriptor
+    per level of depth.
   - **The `Iterator` trait.** A `ReadDir` is walked by a `for` loop, which is
     lowered directly to one entry per turn; `.next()` on it does not exist, so
     the loop binds `Result<DirEntry, io::Error>` and `?` is how a program gets
@@ -1646,16 +1657,16 @@ because they are runtime behaviour this layer deliberately does not implement:
   `use core::result::Result;` bind the prelude's own `Result` rather than a second
   type spelled the same, and `conformance/corpus/crate/core_result_same_type.rs`
   crosses the spellings in one program to hold it.
-  Three names a crate re-exports are **refused on purpose**, each with a case:
+  Two names a crate re-exports are **refused on purpose**, each with a case:
   `core::num::Saturating` (its whole usable surface is operator impls on its
   instantiations, and neither shape std uses is expressible here: a concrete
   `impl Add for W<u8>` is `E0369` under bustc, a bound `T: Add<Output = T>` is
   `E0405`, and the one unbound impl that does dispatch prints `4` where rustc
-  prints `255` — a saturating add that wraps), `std::ffi::CString`
+  prints `255` — a saturating add that wraps) and `std::ffi::CString`
   (an allocation wrapper whose buffer, address and destructor this build has none of:
-  `Vec::as_ptr` and `ptr::null_mut` are both absent), and `std::sync::RwLock` (a
-  read/write lock with no locking to do, refused rather than shipped as the shape of
-  one). `std::hash::BuildHasher` is *modelled*, and to make that honest `Hasher`'s
+  `Vec::as_ptr` and `ptr::null_mut` are both absent). `std::sync::RwLock` was the
+  third — a read/write lock with no locking to do — and it is built now; see the
+  `std::sync` section below. `std::hash::BuildHasher` is *modelled*, and to make that honest `Hasher`'s
   member set was aligned to rustc's: `write_bool` and `write_str` are `Fnv`'s own
   methods now, because a hasher implementing them failed rustc's `E0407` and no crate
   could write a hasher that compiled under both.
@@ -1703,19 +1714,34 @@ because they are runtime behaviour this layer deliberately does not implement:
     a strengthening is unobservable on the single thread these programs run. That is the
     direction the omission is allowed to err in; a weaker ordering this build has not
     measured is not claimed.
-  - **`static K: AtomicU8 = AtomicU8::new(3)` is refused** as a non-constant initialiser,
-    the same wall `AtomicUsize` has, because a `const fn new` over an inline cell is not
-    a constant this build folds. That is the natural next unit for this family rather
-    than a correctness gap, and the refusal names the initialiser.
+  - **A `static` atomic is written at rest**, `static K: AtomicU8 = AtomicU8::new(3)`,
+    because a cell of one inline word is a constant this build folds. A `static` **lock**
+    is not: `Mutex::new` is a call, so `static L: Mutex<i64> = Mutex::new(0)` is refused
+    as a non-constant initialiser (`refusals/static_lock_refused.rs`), and that is the
+    wall in front of every lock a crate keeps at rest rather than in a local.
   - `Arc<T>` is one pointer to a heap block laid out `{ value: T, strong: i64 }`,
     so `*arc` is one load. `Arc::new` allocates, `Arc::clone` adds to a real atomic
     count, and `std::mem::drop` subtracts and frees at zero; `strong_count` and
     `ptr_eq` read the block back.
-  - `Mutex<T>` is one pointer to its value. `lock` hands out a guard pointing at
-    it and nothing else happens: there is no exclusion to take, no poisoning to
-    report (`PoisonError` is only ever a type that `lock` cannot produce), and
-    dropping the guard releases nothing. A program that holds two guards at once
-    deadlocks under rustc and prints here, which is why no case holds two.
+  - `Mutex<T>` is one block holding the value beside a word the handle itself
+    carries, and `lock` is a compare-and-exchange taken until it wins — a spin,
+    because nothing here parks a thread. A second `lock` of a held `Mutex<T>` spins
+    forever, which is where rustc blocks, and `try_lock` reports `WouldBlock`
+    instead. The guard borrows the handle's word rather than a copy of it, so two
+    guards of one handle agree about the lock, and the guard's end of scope is the
+    store that puts the word back.
+  - `RwLock<T>` is the same block and one word for both sides: the top bit is a
+    writer's and the bits below it count readers, so readers hold together, a writer
+    holds alone, and neither side can be taken while the other is held. `read`,
+    `write`, `try_read` and `try_write` are built; a reader's end of scope gives one
+    count back and a writer's clears the word. The poison word rustc's `RwLock`
+    carries third is **not** there — nothing in this build unwinds, so nothing
+    poisons — which makes `size_of::<RwLock<i64>>()` 16 here against rustc's 24, and
+    no case pins a `RwLock`'s width.
+  - `Condvar` is **not built**: `std::sync` ships as a module without it, and an
+    import of the name is refused with the module named
+    (`refusals/sync_condvar_refused.rs`), because a condition variable's substance is
+    the `wait` that parks a thread.
   - `OnceLock<T>` is the address of a value beside a flag. `set` writes it once and
     refuses the second write with the value it was handed back, `get` answers with
     the address, and `get_or_init` runs its closure only when the cell is empty.
@@ -1736,7 +1762,10 @@ because they are runtime behaviour this layer deliberately does not implement:
     of its own: rustc accepts that and this build refuses it with `E0428`, which is
     the same refusal a second `mod std` gets anywhere.
 - **A value is released when a program drops it, never at the end of a scope.**
-  This build runs no destructors. `drop(x)` releases an `Arc` and nothing else, so
+  This build runs no destructors. `drop(x)` releases an `Arc` and nothing else — with
+  one exception the sync and cell types own: a guard's binding (a lock's or a
+  `RefCell`'s) is released where it ends, because the borrow it took is the promise
+  its end of scope keeps and a lock nobody gave back is a hang rather than a leak. So
   an `Arc` that leaves its scope without being dropped leaks. Every case that counts
   references drops them explicitly; a program that expects a scope's end to release
   a handle prints a count one too high, and that is the divergence, named here

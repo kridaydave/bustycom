@@ -301,6 +301,14 @@ pub enum Rvalue {
     /// `slice.to_vec()`: one block holding a copy of the slice's elements, as the
     /// block, length and capacity a `Vec<T>` is.
     VecFromSlice(Operand),
+    /// `CString::into_boxed_c_str(self)`: the payload's block beside its length
+    /// *plus the terminator*, moved out of the `CString` — the pair a
+    /// [`Ty::BoxUnsized`] local holds. The vector's own words are emptied in the
+    /// same step, so the one block has one owner and no release runs over it.
+    CStrBox(Place),
+    /// `CStr::to_bytes(&self)`: the pair's address beside its length less the
+    /// terminator, as the `{ ptr, i64 }` a `&[u8]` is.
+    CStrBytes(Place),
     /// A trait object: the value's one word — a reference's address, or the
     /// address a box holds — beside the address of `vtable`. The result is the
     /// two words a [`Ty::Dyn`] local holds.
@@ -579,6 +587,7 @@ fn operands_of(rvalue: &Rvalue) -> Vec<&Operand> {
         | Rvalue::VecFromSlice(operand) => {
             vec![operand]
         }
+        Rvalue::CStrBox(_) | Rvalue::CStrBytes(_) => Vec::new(),
         Rvalue::MakeDyn { value, .. } => vec![value],
         Rvalue::Cast { value, .. } => vec![value],
         Rvalue::ElementGet { index, .. } => vec![index],
@@ -909,6 +918,10 @@ pub fn build(store: &Store, res: &Resolution, checked: &CheckedBody, body: BodyI
 
 /// Where a `break` and a `continue` go, for each enclosing loop.
 struct LoopTarget {
+    /// The name `'a:` wrote, if the loop has one: a `break 'a` reaches the nearest
+    /// target carrying it, which is how a nested loop exits the one it names
+    /// rather than the innermost.
+    label: Option<String>,
     head: Bb,
     exit: Bb,
     /// The scope depth at the loop's own block: what a `break` or `continue`
@@ -934,7 +947,7 @@ impl<'a> Builder<'a> {
 
 fn owns_something(store: &Store, ty: Ty) -> bool {
     match ty {
-        Ty::Box(_) | Ty::BoxSlice { .. } | Ty::Adt(_) | Ty::Array { .. } | Ty::Dyn { owned: true, .. } => true,
+        Ty::Box(_) | Ty::BoxUnsized(_) | Ty::BoxSlice { .. } | Ty::Adt(_) | Ty::Array { .. } | Ty::Dyn { owned: true, .. } => true,
         // An `Option` owns what its payload owns: `Some(rc)` releases the handle
         // when the value goes, `None` releases nothing — the tag's business at
         // the drop site.
@@ -968,6 +981,14 @@ fn releases_on_drop(store: &Store, ty: Ty) -> bool {
 /// this answers "does a buffer have to go back to the allocator".
 fn owns_buffer(ty: Ty) -> bool {
     matches!(ty, Ty::String | Ty::Vec { .. })
+}
+
+/// The place one projection deeper than `place`: the empty-slot walk's way into a
+/// composite it is emptying.
+fn projected(place: &Place, projection: Projection) -> Place {
+    let mut projections = place.projections.clone();
+    projections.push(projection);
+    Place { local: place.local, projections }
 }
 
 /// Whether an `Option` owns its payload's value: `Some(x)` releases `x`, `None`
@@ -1038,7 +1059,7 @@ fn pattern_moves_owned(store: &Store, locals: &[Ty], pattern: &TPat) -> bool {
         // Every alternative binds the same locals out of the same value, so an
         // or-pattern takes the value over when any alternative does.
         TPat::Or(alternatives) => alternatives.iter().any(|alternative| pattern_moves_owned(store, locals, alternative)),
-        TPat::Wild | TPat::Bool(_) | TPat::Int { .. } | TPat::IntRange { .. } | TPat::OptionNone => false,
+        TPat::Wild | TPat::Bool(_) | TPat::Str(_) | TPat::Int { .. } | TPat::IntRange { .. } | TPat::OptionNone => false,
     }
 }
 
@@ -1293,12 +1314,18 @@ impl Builder<'_> {
                     // `Option<&i64>` passed only because the element happened to be
                     // pointer-wide.
                     let (payload_ty, borrowed) = match value.ty {
-                        Ty::OptRef { elem: ElemTy::Adt(def), mutable } => (Ty::Ref { def, mutable }, true),
-                        Ty::OptRef { elem, mutable } => (Ty::PrimRef { elem, mutable }, true),
+                        Ty::OptRef { elem, mutable, raw } => (Ty::optref_payload(elem, mutable, raw), true),
                         _ => (elem.ty(self.store), false),
                     };
                     let payload = self.temp(payload_ty);
                     self.assign(payload, Rvalue::OptionPayload(Operand::Copy(held)));
+                    // A payload that is itself a reference — `Option<&T>` where the
+                    // element row is a reference — prints the value behind it too:
+                    // rustc writes `Some(10)`, and an address is not that.
+                    let behind = match borrowed {
+                        true => None,
+                        false => elem.pointee(self.store),
+                    };
                     match (borrowed, elem) {
                         // A struct's Debug is a `fmt` call that borrows the value,
                         // and the payload *is* the address that names it, so the
@@ -1307,17 +1334,19 @@ impl Builder<'_> {
                         (true, ElemTy::Adt(def)) => {
                             self.write_adt_debug(formatter, Operand::Copy(payload), *def)?
                         }
-                        _ => {
-                            let payload = match borrowed {
-                                true => {
-                                    let read = self.temp(elem.ty(self.store));
-                                    self.assign(read, Rvalue::Deref(Operand::Copy(payload)));
-                                    read
-                                }
-                                false => payload,
-                            };
-                            self.write_debug_payload(formatter, Operand::Copy(payload), elem.ty(self.store))?;
+                        (true, _) => {
+                            let read = self.temp(elem.ty(self.store));
+                            self.assign(read, Rvalue::Deref(Operand::Copy(payload)));
+                            self.write_debug_payload(formatter, Operand::Copy(read), elem.ty(self.store))?;
                         }
+                        (false, _) => match behind {
+                            Some(behind) => {
+                                let read = self.temp(behind.ty(self.store));
+                                self.assign(read, Rvalue::Deref(Operand::Copy(payload)));
+                                self.write_debug_payload(formatter, Operand::Copy(read), behind.ty(self.store))?;
+                            }
+                            None => self.write_debug_payload(formatter, Operand::Copy(payload), elem.ty(self.store))?,
+                        },
                     }
                     self.append_lit(formatter, ")");
                     self.terminate(Terminator::Goto(join));
@@ -1759,6 +1788,17 @@ impl Builder<'_> {
         Ok(())
     }
 
+    /// The type a reference names, for a printer that must write what is behind
+    /// one rather than the address. `None` for a type that is not a reference.
+    fn debug_pointee(&self, ty: Ty) -> Option<Ty> {
+        match ty {
+            Ty::PrimRef { elem, .. } => Some(elem.ty(self.store)),
+            Ty::RefTo { pointee, .. } => self.store.pointee_of(pointee),
+            Ty::Ref { def, .. } => Some(Ty::Adt(def)),
+            _ => None,
+        }
+    }
+
     /// A struct's own Debug at a `{:?}` this build lowers itself: rustc's
     /// `Debug::fmt` takes `&self`, so the reference handed in is the argument —
     /// the struct is formatted where it lives rather than through a copy of it.
@@ -1777,6 +1817,14 @@ impl Builder<'_> {
     }
 
     fn write_debug_payload(&mut self, formatter: Operand, operand: Operand, ty: Ty) -> Result<(), ()> {
+        // A payload that is a reference prints the value behind it — rustc's
+        // `Debug for &T` forwards to `T`, so `{:?}` of a `Vec<&u8>` is the bytes
+        // and `Some(10)` is the number, never an address.
+        if let Some(behind) = self.debug_pointee(ty) {
+            let read = self.temp(behind);
+            self.assign(read, Rvalue::Deref(operand));
+            return self.write_debug_payload(formatter, Operand::Copy(read), behind);
+        }
         match ty {
             Ty::Bool => self.intrinsic(Intrinsic::WriteBool, vec![formatter, operand]),
             Ty::Int(int) => {
@@ -1787,6 +1835,12 @@ impl Builder<'_> {
             // A `char` payload is the scalar's own quoted form, which rustc's
             // `Debug for char` writes itself: `Some('\'')` in a `{:?}`.
             Ty::Char => self.intrinsic(Intrinsic::WriteCharDebug, vec![formatter, operand]),
+            // A pointer payload is the address it is, written by the same word the
+            // formatter's `Ptr` leaf writes: `Some(f)` for a `fn(..)` payload is
+            // rustc's `Some(0x…)`, and the leaf that prints a bare function
+            // pointer has to reach through the container that holds it. There is
+            // one address spelling, not a second one per container.
+            Ty::FnPtr(_) => self.intrinsic(Intrinsic::WritePtr, vec![formatter, operand]),
             Ty::Str => self.intrinsic(Intrinsic::WriteStrDebug, vec![formatter, operand]),
             // A payload whose own Debug is a *sequence* — a vector, a slice, an
             // array — prints as the list rustc prints, through the same loop a
@@ -2980,7 +3034,7 @@ impl Builder<'_> {
                 self.assign(out, Rvalue::OptionAsRef(self.place(place)));
                 Ok(Operand::Copy(out))
             }
-            TExprKind::ForVec { var, vec, body } => self.lower_for_vec(*var, vec, body),
+            TExprKind::ForVec { var, vec, label, body } => self.lower_for_vec(*var, vec, label.clone(), body),
             // `s.as_bytes()`: the same `{ptr, len}` the `&str` already is, read at
             // the slice's type. Nothing is copied and nothing is checked.
             TExprKind::StrAsBytes(inner) => {
@@ -3142,14 +3196,14 @@ impl Builder<'_> {
                 );
                 Ok(Operand::Copy(temp))
             }
-            TExprKind::ForMap { key_var, value_var, map, body } => {
-                self.lower_for_map(*key_var, *value_var, map, body)
+            TExprKind::ForMap { key_var, value_var, map, label, body } => {
+                self.lower_for_map(*key_var, *value_var, map, label.clone(), body)
             }
-            TExprKind::ForBTree { key_var, value_var, map, body } => {
-                self.lower_for_btree(*key_var, *value_var, map, body)
+            TExprKind::ForBTree { key_var, value_var, map, label, body } => {
+                self.lower_for_btree(*key_var, *value_var, map, label.clone(), body)
             }
-            TExprKind::ForBTreeSet { var, set, body } => self.lower_for_btree_set(*var, set, body),
-            TExprKind::ForList { var, list, body } => self.lower_for_list(*var, list, body),
+            TExprKind::ForBTreeSet { var, set, label, body } => self.lower_for_btree_set(*var, set, label.clone(), body),
+            TExprKind::ForList { var, list, label, body } => self.lower_for_list(*var, list, label.clone(), body),
             TExprKind::ListPop { list, elem, from_front } => {
                 let temp = self.temp(expr.ty);
                 self.assign(temp, Rvalue::ListPop { list: self.place(list), elem: *elem, from_front: *from_front });
@@ -3208,7 +3262,7 @@ impl Builder<'_> {
                 let block = self.map_block(deque, *deque_ty);
                 Ok(block)
             }
-            TExprKind::ForDeque { var, deque, body } => self.lower_for_deque(*var, deque, body),
+            TExprKind::ForDeque { var, deque, label, body } => self.lower_for_deque(*var, deque, label.clone(), body),
             TExprKind::ListClear { list, elem } => {
                 let unit = self.temp(Ty::Unit);
                 self.assign(unit, Rvalue::ListClear { list: self.place(list), elem: *elem });
@@ -3357,17 +3411,19 @@ impl Builder<'_> {
                 self.assign(temp, Rvalue::SliceRange { base, start, end, inclusive: *inclusive });
                 Ok(Operand::Copy(temp))
             }
-            TExprKind::ForRange { var, start, end, inclusive, reversed, body } => {
-                self.lower_for_range(*var, start, end, *inclusive, *reversed, body)
+            TExprKind::ForRange { var, start, end, inclusive, reversed, label, body } => {
+                self.lower_for_range(*var, start, end, *inclusive, *reversed, label.clone(), body)
             }
-            TExprKind::ForSlice { var, slice, by_ref, body } => self.lower_for_slice(*var, slice, *by_ref, body),
-            TExprKind::ForChars { var, string, body } => self.lower_for_chars(*var, string, body),
-            TExprKind::ForCharIndices { index_var, char_var, string, body } => {
-                self.lower_for_char_indices(*index_var, *char_var, string, body)
+            TExprKind::ForSlice { var, slice, by_ref, label, body } => {
+                self.lower_for_slice(*var, slice, *by_ref, label.clone(), body)
             }
-            TExprKind::ForSplit { var, split, body } => self.lower_for_split(*var, split, body),
-            TExprKind::ForReadDir { var, iter, result, ok, err, body } => {
-                self.lower_for_read_dir(*var, iter, *result, *ok, *err, body)
+            TExprKind::ForChars { var, string, label, body } => self.lower_for_chars(*var, string, label.clone(), body),
+            TExprKind::ForCharIndices { index_var, char_var, string, label, body } => {
+                self.lower_for_char_indices(*index_var, *char_var, string, label.clone(), body)
+            }
+            TExprKind::ForSplit { var, split, label, body } => self.lower_for_split(*var, split, label.clone(), body),
+            TExprKind::ForReadDir { var, iter, result, ok, err, label, body } => {
+                self.lower_for_read_dir(*var, iter, *result, *ok, *err, label.clone(), body)
             }
             TExprKind::Read { place } => {
                 let temp = self.temp(expr.ty);
@@ -3655,13 +3711,9 @@ impl Builder<'_> {
                 // An `Option<&T>` payload is a reference, and the closure takes the
                 // reference the option holds rather than the pointee: the payload
                 // temp carries that reference's type, as `map`'s does.
-                let ref_ty = |elem: busty_store::ElemTy, mutable: bool| match elem {
-                    busty_store::ElemTy::Adt(def) => Ty::Ref { def, mutable },
-                    other => Ty::PrimRef { elem: other, mutable },
-                };
                 let payload_ty = match option.ty {
                     Ty::Option { elem } => elem.ty(self.store),
-                    Ty::OptRef { elem, mutable } => ref_ty(elem, mutable),
+                    Ty::OptRef { elem, mutable, raw } => Ty::optref_payload(elem, mutable, raw),
                     _ => return Err(()),
                 };
                 let some_bb = self.new_block();
@@ -4207,6 +4259,22 @@ impl Builder<'_> {
                 self.assign(temp, Rvalue::VecFromSlice(value));
                 Ok(Operand::Copy(temp))
             }
+            // `CString::into_boxed_c_str`: the payload's block beside its length
+            // plus one, taken out of the `CString`'s own words.
+            TExprKind::CStrBox { place } => {
+                let place = self.place(place);
+                let temp = self.temp(expr.ty);
+                self.assign(temp, Rvalue::CStrBox(place));
+                Ok(Operand::Copy(temp))
+            }
+            // `CStr::to_bytes`: the pair's address beside a length one short of
+            // it, as the slice it is read through.
+            TExprKind::CStrBytes { place } => {
+                let place = self.place(place);
+                let temp = self.temp(expr.ty);
+                self.assign(temp, Rvalue::CStrBytes(place));
+                Ok(Operand::Copy(temp))
+            }
             // `Box::new(value)`: one allocation holding a copy of the value, and
             // the address of it is what the box is.
             TExprKind::BoxNew(inner) => {
@@ -4459,7 +4527,7 @@ impl Builder<'_> {
                 self.switch_to(join_bb);
                 Ok(Operand::Copy(dest))
             }
-            TExprKind::While { cond, body } => {
+            TExprKind::While { label, cond, body } => {
                 let head = self.new_block();
                 let body_bb = self.new_block();
                 let exit = self.new_block();
@@ -4472,7 +4540,7 @@ impl Builder<'_> {
                 self.flush_temps_since(temps);
                 self.terminate(Terminator::Switch { cond, then_bb: body_bb, else_bb: exit });
                 self.switch_to(body_bb);
-                self.loops.push(LoopTarget { head, exit, depth: self.scopes.len() });
+                self.loops.push(LoopTarget { label: label.clone(), head, exit, depth: self.scopes.len() });
                 self.lower_block(body, None)?;
                 self.loops.pop();
                 if self.open {
@@ -4482,13 +4550,13 @@ impl Builder<'_> {
                 self.switch_to(exit);
                 Ok(Operand::Unit)
             }
-            TExprKind::Loop { body } => {
+            TExprKind::Loop { label, body } => {
                 let head = self.new_block();
                 let exit = self.new_block();
                 let temps = self.temps.len();
                 self.terminate(Terminator::Goto(head));
                 self.switch_to(head);
-                self.loops.push(LoopTarget { head, exit, depth: self.scopes.len() });
+                self.loops.push(LoopTarget { label: label.clone(), head, exit, depth: self.scopes.len() });
                 self.lower_block(body, None)?;
                 self.loops.pop();
                 if self.open {
@@ -4526,29 +4594,35 @@ impl Builder<'_> {
                 self.terminate(Terminator::Return(value));
                 Ok(Operand::Unit)
             }
-            TExprKind::Break => {
-                match self.loops.last().map(|target| (target.depth, target.exit)) {
-                    Some((depth, exit)) => {
-                        self.exit_temps();
-                        self.drop_down_to(depth);
-                        self.terminate(Terminator::Goto(exit));
-                    }
-                    None => self.terminate(Terminator::Unreachable),
-                }
+            TExprKind::Break { label } => {
+                let Some((depth, _, exit)) = self.loop_target(label.as_deref()) else { return Err(()) };
+                self.exit_temps();
+                self.drop_down_to(depth);
+                self.terminate(Terminator::Goto(exit));
                 Ok(Operand::Unit)
             }
-            TExprKind::Continue => {
-                match self.loops.last().map(|target| (target.depth, target.head)) {
-                    Some((depth, head)) => {
-                        self.exit_temps();
-                        self.drop_down_to(depth);
-                        self.terminate(Terminator::Goto(head));
-                    }
-                    None => self.terminate(Terminator::Unreachable),
-                }
+            TExprKind::Continue { label } => {
+                let Some((depth, head, _)) = self.loop_target(label.as_deref()) else { return Err(()) };
+                self.exit_temps();
+                self.drop_down_to(depth);
+                self.terminate(Terminator::Goto(head));
                 Ok(Operand::Unit)
             }
         }
+    }
+
+    /// Where a `break` or a `continue` goes: the innermost loop when the jump
+    /// names no label, and otherwise the nearest enclosing loop carrying that
+    /// name. The check has already refused a name no loop has, so `None` here is
+    /// this compiler's own inconsistency: the body refuses rather than jumping to
+    /// a loop the program did not name, which would be a wrong answer that still
+    /// compiles.
+    fn loop_target(&self, label: Option<&str>) -> Option<(usize, Bb, Bb)> {
+        let target = match label {
+            None => self.loops.last(),
+            Some(name) => self.loops.iter().rev().find(|target| target.label.as_deref() == Some(name)),
+        }?;
+        Some((target.depth, target.head, target.exit))
     }
 
     /// `for i in start..end`. The binding is a copy of the counter, written at the
@@ -4559,7 +4633,7 @@ impl Builder<'_> {
     ///
     /// An inclusive range stops at its end rather than stepping past it: `255u8`
     /// incremented is `0`, and `0 <= 255` would run the loop forever.
-    fn lower_for_range(&mut self, var: busty_typeck::LocalId, start: &TExpr, end: &TExpr, inclusive: bool, reversed: bool, body: &TBlock) -> Result<Operand, ()> {
+    fn lower_for_range(&mut self, var: busty_typeck::LocalId, start: &TExpr, end: &TExpr, inclusive: bool, reversed: bool, label: Option<String>, body: &TBlock) -> Result<Operand, ()> {
         let start_value = self.lower_expr(start)?;
         let end_value = self.lower_expr(end)?;
         let ty = start.ty;
@@ -4624,7 +4698,7 @@ impl Builder<'_> {
         // A loop body runs more than once: the temporaries its tail expression
         // built are this turn's, and go before the next turn begins.
         let temps = self.temps.len();
-        self.loops.push(LoopTarget { head: step, exit, depth: self.scopes.len() });
+        self.loops.push(LoopTarget { label: label.clone(), head: step, exit, depth: self.scopes.len() });
         self.lower_block(body, None)?;
         self.loops.pop();
         if self.open {
@@ -5205,19 +5279,15 @@ impl Builder<'_> {
         // back as its payload: both are the `{ i1, ptr }` shape `Option<&T>`
         // already is, so the payload and mapped temps carry the reference
         // types rather than the pointees'.
-        let ref_ty = |elem: ElemTy, mutable: bool| match elem {
-            ElemTy::Adt(def) => Ty::Ref { def, mutable },
-            other => Ty::PrimRef { elem: other, mutable },
-        };
         let (elem, payload_ty) = match option.ty {
             Ty::Option { elem } => (elem, elem.ty(self.store)),
-            Ty::OptRef { elem, mutable } => (elem, ref_ty(elem, mutable)),
+            Ty::OptRef { elem, mutable, raw } => (elem, Ty::optref_payload(elem, mutable, raw)),
             _ => return Err(()),
         };
         let _ = elem;
         let (out_elem, mapped_ty) = match expr.ty {
             Ty::Option { elem } => (elem, elem.ty(self.store)),
-            Ty::OptRef { elem, mutable } => (elem, ref_ty(elem, mutable)),
+            Ty::OptRef { elem, mutable, raw } => (elem, Ty::optref_payload(elem, mutable, raw)),
             _ => return Err(()),
         };
         let some_bb = self.new_block();
@@ -5412,11 +5482,29 @@ impl Builder<'_> {
         result: Ty,
         ok: u32,
         err: u32,
-        body: &TBlock,
+        label: Option<String>, body: &TBlock,
     ) -> Result<Operand, ()> {
         let Some(prelude) = self.store.prelude else { return Err(()) };
         let walked = self.lower_expr(iter)?;
         let dir = self.materialise(walked, iter.ty);
+        // A directory the loop's own head built is the loop's to release: nothing
+        // else owns that slot, and a `ReadDir` no one drops is one `DIR *` per
+        // walk. Registering it as a temporary of the statement the loop is in is
+        // the drop, exactly once and on every way out — the exhausted walk, a
+        // `break` to this block's exit, a `?` or `return` in the body, and a walk
+        // the body leaves half-read.
+        //
+        // `for e in entries` moves the binding (reading a local clears its flag),
+        // so the loop owns it too. A directory the head only *copies* out of
+        // storage — a field, a dereference — is still its owner's to release, and
+        // registering that copy here would close one descriptor twice.
+        let copied_from_storage = matches!(
+            iter.kind,
+            TExprKind::Read { .. } | TExprKind::ReadField { .. } | TExprKind::DerefRead { .. }
+        );
+        if !copied_from_storage {
+            self.defer_temp_drop(dir);
+        }
         // The entry a `readdir` writes into: a fixed 256-byte buffer with no heap
         // behind it, which the kernel call fills with a NUL-terminated name.
         let entry = self.temp(Ty::Adt(prelude.dir_entry));
@@ -5443,7 +5531,7 @@ impl Builder<'_> {
         self.terminate(Terminator::Switch { cond: Operand::Copy(finished), then_bb: exit, else_bb: failed_bb });
 
         let temps = self.temps.len();
-        self.loops.push(LoopTarget { head, exit, depth: self.scopes.len() });
+        self.loops.push(LoopTarget { label: label.clone(), head, exit, depth: self.scopes.len() });
 
         // One entry: `Ok(entry)`, then the body, then the next turn.
         self.switch_to(some_bb);
@@ -5463,7 +5551,7 @@ impl Builder<'_> {
         // `continue` from that turn leaves the loop rather than going back to the
         // head, where the same failure would be read again and again.
         self.loops.pop();
-        self.loops.push(LoopTarget { head: exit, exit, depth: self.scopes.len() });
+        self.loops.push(LoopTarget { label, head: exit, exit, depth: self.scopes.len() });
 
         self.switch_to(failed_bb);
         let kind = self.temp(Ty::Int(IntTy::U8));
@@ -5743,7 +5831,7 @@ impl Builder<'_> {
     /// `for x in slice`. The index is the loop's counter and each element is read
     /// into the binding; the read carries the same bounds check an `s[i]` would,
     /// so a loop cannot walk off the end even if the length changed underneath it.
-    fn lower_for_slice(&mut self, var: busty_typeck::LocalId, slice: &TExpr, by_ref: bool, body: &TBlock) -> Result<Operand, ()> {
+    fn lower_for_slice(&mut self, var: busty_typeck::LocalId, slice: &TExpr, by_ref: bool, label: Option<String>, body: &TBlock) -> Result<Operand, ()> {
         let value = self.lower_expr(slice)?;
         let slice_local = self.temp(slice.ty);
         self.assign(slice_local, Rvalue::Use(value));
@@ -5773,7 +5861,7 @@ impl Builder<'_> {
         // A loop body runs more than once: the temporaries its tail expression
         // built are this turn's, and go before the next turn begins.
         let temps = self.temps.len();
-        self.loops.push(LoopTarget { head: step, exit, depth: self.scopes.len() });
+        self.loops.push(LoopTarget { label: label.clone(), head: step, exit, depth: self.scopes.len() });
         self.lower_block(body, None)?;
         self.loops.pop();
         if self.open {
@@ -5792,7 +5880,7 @@ impl Builder<'_> {
     /// the loop ends when `at` reaches the length. A `&str` is always valid UTF-8
     /// here — a literal is, and a `String` is only ever built from one — so the
     /// decode has no failure to report and no `Result` to hand back.
-    fn lower_for_chars(&mut self, var: busty_typeck::LocalId, string: &TExpr, body: &TBlock) -> Result<Operand, ()> {
+    fn lower_for_chars(&mut self, var: busty_typeck::LocalId, string: &TExpr, label: Option<String>, body: &TBlock) -> Result<Operand, ()> {
         let value = self.lower_expr(string)?;
         let string_local = self.temp(string.ty);
         self.assign(string_local, Rvalue::Use(value));
@@ -5820,7 +5908,7 @@ impl Builder<'_> {
         // A loop body runs more than once: the temporaries its tail expression
         // built are this turn's, and go before the next turn begins.
         let temps = self.temps.len();
-        self.loops.push(LoopTarget { head: step, exit, depth: self.scopes.len() });
+        self.loops.push(LoopTarget { label: label.clone(), head: step, exit, depth: self.scopes.len() });
         self.lower_block(body, None)?;
         self.loops.pop();
         if self.open {
@@ -5842,7 +5930,7 @@ impl Builder<'_> {
         index_var: busty_typeck::LocalId,
         char_var: busty_typeck::LocalId,
         string: &TExpr,
-        body: &TBlock,
+        label: Option<String>, body: &TBlock,
     ) -> Result<Operand, ()> {
         let value = self.lower_expr(string)?;
         let string_local = self.temp(string.ty);
@@ -5872,7 +5960,7 @@ impl Builder<'_> {
         self.assign(Local(index_var), Rvalue::Use(Operand::Copy(start)));
         self.assign(Local(char_var), Rvalue::Use(Operand::Copy(scalar)));
         let temps = self.temps.len();
-        self.loops.push(LoopTarget { head: step, exit, depth: self.scopes.len() });
+        self.loops.push(LoopTarget { label: label.clone(), head: step, exit, depth: self.scopes.len() });
         self.lower_block(body, None)?;
         self.loops.pop();
         if self.open {
@@ -5943,7 +6031,7 @@ impl Builder<'_> {
 
     /// `for part in text.split(c)`: one `Split::next` per turn, borrowed as the
     /// `&mut Split` that call takes, and the turn is over when it answers `None`.
-    fn lower_for_split(&mut self, var: busty_typeck::LocalId, split: &TExpr, body: &TBlock) -> Result<Operand, ()> {
+    fn lower_for_split(&mut self, var: busty_typeck::LocalId, split: &TExpr, label: Option<String>, body: &TBlock) -> Result<Operand, ()> {
         let value = self.lower_expr(split)?;
         let iter_local = self.temp(split.ty);
         self.assign(iter_local, Rvalue::Use(value));
@@ -5980,7 +6068,7 @@ impl Builder<'_> {
         // A loop body runs more than once: the temporaries its tail expression
         // built are this turn's, and go before the next turn begins.
         let temps = self.temps.len();
-        self.loops.push(LoopTarget { head: step, exit, depth: self.scopes.len() });
+        self.loops.push(LoopTarget { label: label.clone(), head: step, exit, depth: self.scopes.len() });
         self.lower_block(body, None)?;
         self.loops.pop();
         if self.open {
@@ -6027,7 +6115,7 @@ impl Builder<'_> {
     /// full slot at or after an index and `usize::MAX` when there is none, so the
     /// loop is a walk over the table's own order — which is not rustc's order, and
     /// is why nothing may depend on it.
-    fn lower_for_map(&mut self, key_var: u32, value_var: u32, map: &TExpr, body: &TBlock) -> Result<Operand, ()> {
+    fn lower_for_map(&mut self, key_var: u32, value_var: u32, map: &TExpr, label: Option<String>, body: &TBlock) -> Result<Operand, ()> {
         let block = self.map_block_expr(map)?;
         let usize_ty = Ty::Int(IntTy::Usize);
         let index = self.temp(usize_ty);
@@ -6069,7 +6157,7 @@ impl Builder<'_> {
         // A loop body runs more than once: the temporaries its tail expression
         // built are this turn's, and go before the next turn begins.
         let temps = self.temps.len();
-        self.loops.push(LoopTarget { head: step, exit, depth: self.scopes.len() });
+        self.loops.push(LoopTarget { label: label.clone(), head: step, exit, depth: self.scopes.len() });
         self.lower_block(body, None)?;
         self.loops.pop();
         if self.open {
@@ -6093,7 +6181,7 @@ impl Builder<'_> {
     /// `next` link says — and `0` is the end, which is how rustc's iterator ends
     /// too. Nothing here indexes: a linked list has no element at an index, and
     /// walking from the head on every turn would be the same chain read n times.
-    fn lower_for_list(&mut self, var: u32, list: &TExpr, body: &TBlock) -> Result<Operand, ()> {
+    fn lower_for_list(&mut self, var: u32, list: &TExpr, label: Option<String>, body: &TBlock) -> Result<Operand, ()> {
         // The iterated place's own first word is the front node. The type checker
         // built this loop over a borrow of a local or a field, so the place is
         // where the `LinkedList` value lives and no address has to be formed.
@@ -6131,7 +6219,7 @@ impl Builder<'_> {
         // A loop body runs more than once: the temporaries its tail expression
         // built are this turn's, and go before the next turn begins.
         let temps = self.temps.len();
-        self.loops.push(LoopTarget { head: step, exit, depth: self.scopes.len() });
+        self.loops.push(LoopTarget { label: label.clone(), head: step, exit, depth: self.scopes.len() });
         self.lower_block(body, None)?;
         self.loops.pop();
         if self.open {
@@ -6146,7 +6234,7 @@ impl Builder<'_> {
 
     /// `for (k, v) in &btree`: one turn per entry in key order. The runtime
     /// answers the address at an index, or null past the end.
-    fn lower_for_btree(&mut self, key_var: u32, value_var: u32, map: &TExpr, body: &TBlock) -> Result<Operand, ()> {
+    fn lower_for_btree(&mut self, key_var: u32, value_var: u32, map: &TExpr, label: Option<String>, body: &TBlock) -> Result<Operand, ()> {
         let block = self.map_block_expr(map)?;
         let usize_ty = Ty::Int(IntTy::Usize);
         let index = self.temp(usize_ty);
@@ -6180,7 +6268,7 @@ impl Builder<'_> {
         // A loop body runs more than once: the temporaries its tail expression
         // built are this turn's, and go before the next turn begins.
         let temps = self.temps.len();
-        self.loops.push(LoopTarget { head: step, exit, depth: self.scopes.len() });
+        self.loops.push(LoopTarget { label: label.clone(), head: step, exit, depth: self.scopes.len() });
         self.lower_block(body, None)?;
         self.loops.pop();
         if self.open {
@@ -6199,7 +6287,7 @@ impl Builder<'_> {
     /// with the value column dropped; a range's two ends are the index each
     /// bound's key would be inserted at, so the walk is the table's own binary
     /// search twice and then the same `key_at` steps.
-    fn lower_for_btree_set(&mut self, var: u32, set: &TExpr, body: &TBlock) -> Result<Operand, ()> {
+    fn lower_for_btree_set(&mut self, var: u32, set: &TExpr, label: Option<String>, body: &TBlock) -> Result<Operand, ()> {
         let block = self.map_block_expr(set)?;
         let usize_ty = Ty::Int(IntTy::Usize);
         let (from, to, inclusive) = match &set.kind {
@@ -6248,7 +6336,7 @@ impl Builder<'_> {
         );
         self.assign(Local(var), Rvalue::Use(Operand::Copy(elem)));
         let temps = self.temps.len();
-        self.loops.push(LoopTarget { head: step, exit, depth: self.scopes.len() });
+        self.loops.push(LoopTarget { label: label.clone(), head: step, exit, depth: self.scopes.len() });
         self.lower_block(body, None)?;
         self.loops.pop();
         if self.open {
@@ -6286,7 +6374,7 @@ impl Builder<'_> {
     /// runtime's logical index — `busty_deque_at` maps it through the ring's
     /// head — so a wrapped ring is walked in order and nothing here knows the
     /// capacity.
-    fn lower_for_deque(&mut self, var: u32, deque: &TExpr, body: &TBlock) -> Result<Operand, ()> {
+    fn lower_for_deque(&mut self, var: u32, deque: &TExpr, label: Option<String>, body: &TBlock) -> Result<Operand, ()> {
         let block = self.deque_block_expr(deque)?;
         let usize_ty = Ty::Int(IntTy::Usize);
         let index = self.temp(usize_ty);
@@ -6313,7 +6401,7 @@ impl Builder<'_> {
         // A loop body runs more than once: the temporaries its tail expression
         // built are this turn's, and go before the next turn begins.
         let temps = self.temps.len();
-        self.loops.push(LoopTarget { head: step, exit, depth: self.scopes.len() });
+        self.loops.push(LoopTarget { label: label.clone(), head: step, exit, depth: self.scopes.len() });
         self.lower_block(body, None)?;
         self.loops.pop();
         if self.open {
@@ -6327,7 +6415,7 @@ impl Builder<'_> {
         Ok(Operand::Unit)
     }
 
-    fn lower_for_vec(&mut self, var: busty_typeck::LocalId, vec: &TExpr, body: &TBlock) -> Result<Operand, ()> {
+    fn lower_for_vec(&mut self, var: busty_typeck::LocalId, vec: &TExpr, label: Option<String>, body: &TBlock) -> Result<Operand, ()> {
         let value = self.lower_expr(vec)?;
         let vec_local = self.temp(vec.ty);
         self.assign(vec_local, Rvalue::Use(value));
@@ -6378,7 +6466,7 @@ impl Builder<'_> {
             self.set_flag(Local(var), true);
         }
         let temps = self.temps.len();
-        self.loops.push(LoopTarget { head: step, exit, depth: self.scopes.len() - 1 });
+        self.loops.push(LoopTarget { label: label.clone(), head: step, exit, depth: self.scopes.len() - 1 });
         self.lower_block(body, None)?;
         self.loops.pop();
         if self.open {
@@ -6624,6 +6712,16 @@ impl Builder<'_> {
                     false => Rvalue::OptionPayload(Operand::Copy(place.local)),
                 };
                 self.assign(Local(*payload), value);
+                // The payload was read out of the option by copy, so the buffers
+                // inside it have a second owner unless the option's own slot is
+                // emptied here: `Some((a, b))` over `Option<(String, String)>`
+                // printed its line and then freed both buffers twice. It is emptied
+                // before the inner pattern runs, because that call leaves the block
+                // it was given.
+                if !*by_ref {
+                    let payload_ty = self.mir.locals.get(*payload as usize).copied().unwrap_or(Ty::Unit);
+                    self.empty_buffers_at(&option_payload_place(place), payload_ty);
+                }
                 if !*by_ref
                     && !pattern_moves_owned(self.store, &self.mir.locals, inner)
                     && (owns_something(self.store, self.mir.locals.get(*payload as usize).copied().unwrap_or(Ty::Unit))
@@ -6729,6 +6827,21 @@ impl Builder<'_> {
             TPat::Bool(value) => {
                 let (operand, _) = self.pattern_value(place);
                 self.assign(yes, Rvalue::Binary(BinOp::Eq, operand, Operand::Bool(*value)));
+            }
+            // A `&str` pattern is the byte comparison `==` makes between two of
+            // them: the literal is a constant pair in the body's own table, and the
+            // intrinsic walks both runs.
+            TPat::Str(text) => {
+                let (operand, _) = self.pattern_value(place);
+                let index = self.mir.literals.len() as u32;
+                self.mir.literals.push(Literal::data(text.as_bytes().to_vec()));
+                self.assign(
+                    yes,
+                    Rvalue::Call {
+                        callee: Callee::Intrinsic(Intrinsic::StrEq),
+                        args: vec![operand, Operand::Str(index)],
+                    },
+                );
             }
             // Both ends of a range are one comparison each, and the test is their
             // conjunction. The bound is the scrutinee's own type, so a `char`
@@ -6846,7 +6959,7 @@ impl Builder<'_> {
             TPat::RefDeref { .. } => false,
             TPat::Slice { bindings, .. } => bindings.iter().any(|(_, _, local)| takes(local)),
             TPat::Or(alternatives) => alternatives.iter().any(|alternative| self.pattern_takes_payload(alternative)),
-            TPat::Wild | TPat::Bool(_) | TPat::Int { .. } | TPat::IntRange { .. } | TPat::OptionNone => false,
+            TPat::Wild | TPat::Bool(_) | TPat::Str(_) | TPat::Int { .. } | TPat::IntRange { .. } | TPat::OptionNone => false,
         }
     }
 
@@ -6854,18 +6967,132 @@ impl Builder<'_> {
     /// binding was copied from releases nothing: a `String` or a `Vec` is three
     /// words, and zeroing them is what `MoveVec` does for a binding.
     ///
+    /// The place is walked to its buffer-owning leaves rather than tested at the
+    /// top. A field that is a tuple with an owning element — `let ((a, b), c) = t`
+    /// over `((String, String), u8)` — owns those buffers one level down, and
+    /// emptying only a place whose *own* type is a buffer left the source still
+    /// owning them: both released the same allocation, so the program printed its
+    /// line and then died with `free(): double free detected in tcache 2`, and over
+    /// a temporary the reads came out of the freed memory.
+    ///
     /// A place reached through a reference is left alone: it is the borrowed
     /// value's own storage, and the binding did not take anything out of it.
     fn empty_moved_place(&mut self, place: &Place, ty: Ty) {
         if !matches!(place.projections.last(), None | Some(Projection::Field(_))) {
             return;
         }
-        if !owns_buffer(ty) {
-            return;
+        self.empty_buffers_at(place, ty);
+    }
+
+    /// Every buffer the value at `place` owns, emptied where it sits.
+    fn empty_buffers_at(&mut self, place: &Place, ty: Ty) {
+        // An application is a template until monomorphisation settles it, and it
+        // names its layout through its template, exactly as `payload_slot` reads it.
+        let ty = match ty {
+            Ty::App(app) => match self.res.decompose(Ty::App(app)) {
+                Some((template, _)) => Ty::Adt(template),
+                None => ty,
+            },
+            other => other,
+        };
+        match ty {
+            Ty::String | Ty::Vec { .. } => {
+                let empty = self.temp(ty);
+                self.assign(empty, Rvalue::VecNew { elem: busty_store::ElemTy::Int(IntTy::U8) });
+                self.emit(Statement::Store { place: place.clone(), value: Operand::Copy(empty) });
+            }
+            Ty::Tuple(index) => {
+                let Some(elements) = self.store.tuple_of(index).map(<[Ty]>::to_vec) else { return };
+                for (slot, element) in elements.into_iter().enumerate() {
+                    self.empty_buffers_at(&projected(place, Projection::Field(slot as u32)), element);
+                }
+            }
+            // A struct's payload slots are its fields. An enum's are every
+            // variant's: which one is live is the tag's business at runtime, every
+            // write here lands on storage the moved-out value no longer reads, and
+            // emptying all of them is what makes the source's drop free nothing —
+            // whichever variant its tag names.
+            Ty::Adt(def) => {
+                let Some(layout) = self.res.layout(def) else { return };
+                if layout.union {
+                    return;
+                }
+                let variants: Vec<(u32, Vec<Ty>)> =
+                    layout.variants.iter().map(|variant| (variant.first, variant.fields.clone())).collect();
+                for (first, fields) in variants {
+                    for (slot, field) in fields.into_iter().enumerate() {
+                        self.empty_buffers_at(&projected(place, Projection::Field(first + slot as u32)), field);
+                    }
+                }
+            }
+            // `Some(x)`'s payload is one slot past the tag. A `None`'s payload is
+            // uninitialised storage that nothing drops, so emptying it is a write
+            // the value never reads.
+            Ty::Option { elem } => {
+                let payload = elem.ty(self.store);
+                self.empty_buffers_at(&projected(place, Projection::Field(1)), payload);
+            }
+            // An array is one slot and no projection indexes it, so the whole array
+            // is overwritten with an empty one: `[empty; N]` holds no buffer, and
+            // any number of drops of it release nothing.
+            Ty::Array { elem, len } => {
+                let element = elem.ty(self.store);
+                let Some(empty) = self.empty_owning_value(element) else { return };
+                let array = self.temp(ty);
+                self.assign(array, Rvalue::ArrayRepeat { value: empty, len });
+                self.emit(Statement::Store { place: place.clone(), value: Operand::Copy(array) });
+            }
+            _ => {}
         }
-        let empty = self.temp(ty);
-        self.assign(empty, Rvalue::VecNew { elem: busty_store::ElemTy::Int(IntTy::U8) });
-        self.emit(Statement::Store { place: place.clone(), value: Operand::Copy(empty) });
+    }
+
+    /// A value of this type that owns no buffer, for the one place the walk above
+    /// cannot enter: an array, whose elements have no projection of their own. It
+    /// is `None` for a type this build cannot build empty — a box, a trait object,
+    /// a raw pointer — which leaves an array of those to the drop that holds it.
+    fn empty_owning_value(&mut self, ty: Ty) -> Option<Operand> {
+        match ty {
+            Ty::Unit => Some(Operand::Unit),
+            Ty::Bool => Some(Operand::Bool(false)),
+            Ty::Char | Ty::Int(_) => Some(Operand::Int(0, ty)),
+            Ty::Float(_) => Some(Operand::Float(0.0, ty)),
+            Ty::String | Ty::Vec { .. } => {
+                let empty = self.temp(ty);
+                self.assign(empty, Rvalue::VecNew { elem: busty_store::ElemTy::Int(IntTy::U8) });
+                Some(Operand::Copy(empty))
+            }
+            Ty::Tuple(index) => {
+                let elements = self.store.tuple_of(index)?.to_vec();
+                let mut fields = Vec::with_capacity(elements.len());
+                for element in elements {
+                    fields.push(self.empty_owning_value(element)?);
+                }
+                let value = self.temp(ty);
+                self.assign(value, Rvalue::Aggregate { variant: None, fields });
+                Some(Operand::Copy(value))
+            }
+            Ty::Adt(def) => {
+                let layout = self.res.layout(def)?;
+                if layout.has_tag || layout.union {
+                    return None;
+                }
+                let fields = layout.variants.first()?.fields.clone();
+                let mut operands = Vec::with_capacity(fields.len());
+                for field in fields {
+                    operands.push(self.empty_owning_value(field)?);
+                }
+                let value = self.temp(ty);
+                self.assign(value, Rvalue::Aggregate { variant: None, fields: operands });
+                Some(Operand::Copy(value))
+            }
+            Ty::Array { elem, len } => {
+                let empty = self.empty_owning_value(elem.ty(self.store))?;
+                let value = self.temp(ty);
+                self.assign(value, Rvalue::ArrayRepeat { value: empty, len });
+                Some(Operand::Copy(value))
+            }
+            _ => None,
+        }
     }
 
     /// A pattern's bindings, read out of the value at `place`: the locals it
@@ -6941,10 +7168,27 @@ impl Builder<'_> {
                     projections.push(Projection::Field(index as u32));
                     let place = Place { local: Local(*payload), projections };
                     let value = match by_ref {
-                        true => Rvalue::Borrow(place),
-                        false => Rvalue::Read(place),
+                        true => Rvalue::Borrow(place.clone()),
+                        false => Rvalue::Read(place.clone()),
                     };
+                    let ty = self.mir.locals.get(*local as usize).copied().unwrap_or(Ty::Unit);
                     bind(self, Local(*local), value);
+                    // An element taken by value is the only owner of what it holds,
+                    // so the slot it was read out of gives it up — the tuple element
+                    // rule, one level in. An element left to a wildcard keeps its
+                    // slot, and the payload local's drop releases it.
+                    if !*by_ref {
+                        self.empty_moved_place(&place, ty);
+                    }
+                }
+                // The payload local holds a copy of the option's own payload, so the
+                // option must give all of it up: `Some((a, b))` over
+                // `Option<(String, String)>` printed its line and then freed both
+                // buffers twice. A payload read through a reference owns nothing and
+                // is left alone.
+                if !*payload_by_ref {
+                    let payload_ty = self.mir.locals.get(*payload as usize).copied().unwrap_or(Ty::Unit);
+                    self.empty_buffers_at(&option_payload_place(place), payload_ty);
                 }
             }
             TPat::Slice { bindings, rest, .. } => {
@@ -7006,7 +7250,7 @@ impl Builder<'_> {
                     bind(self, Local(*local), value);
                 }
             }
-            TPat::Wild | TPat::OptionNone | TPat::Int { .. } | TPat::IntRange { .. } | TPat::Bool(_) => {}
+            TPat::Wild | TPat::OptionNone | TPat::Int { .. } | TPat::IntRange { .. } | TPat::Bool(_) | TPat::Str(_) => {}
             // The reference's pointee is read by `lower_pattern`, which then
             // matches the inner pattern against the local holding it.
             TPat::RefDeref { .. } => {}
@@ -7174,6 +7418,7 @@ pub fn borrow_check(mir: &mut MirBody, diags: &mut Diags) -> bool {
                         | Rvalue::VecFromSlice(operand)
                         | Rvalue::MakeDyn { value: operand, .. } => read.extend(operand_local(operand)),
                         Rvalue::MakeStr(place) => read.push(place.local),
+                        Rvalue::CStrBox(place) | Rvalue::CStrBytes(place) => read.push(place.local),
                         Rvalue::StrCharStep { base, .. } => read.push(base.local),
                         Rvalue::StringNew => {}
                         Rvalue::StringWithCapacity(cap) => read.extend(operand_local(cap)),

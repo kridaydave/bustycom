@@ -50,7 +50,16 @@ concurrency:
   # pull request. The old freeze problem was a *succeeding* run being discarded by the next
   # landing; a dropped pending run here loses only the wait, because this writer builds the
   # tree itself and inherits nothing from the run that triggered it.
-  group: derive-master
+  #
+  # A rehearsal is exempt, and that is the whole of why this is an expression. A dispatch
+  # names the tree it measures and is run precisely when the automatic lane is jammed, and
+  # sharing this group meant the next landing in the minute after it started cancelled it
+  # before it began: the dispatch at 14:02Z (run 49557788970, on master's tip) was cancelled
+  # two minutes later by a landing's trigger and never reached a runner. Its own group is
+  # keyed on its own run, so it neither cancels a measurement nor is cancelled by one; two
+  # rehearsals at once race on `capy/derive` only through a leased push, which is what that
+  # lease is for.
+  group: ${{ github.event_name == 'workflow_dispatch' && format('derive-rehearsal-{0}', github.run_id) || 'derive-master' }}
   cancel-in-progress: false
 
 permissions:
@@ -99,10 +108,18 @@ jobs:
         # the writer has to measure with the binary `selftest` just ran. A `workflow_run`
         # names that run; a rehearsal looks it up by sha.
         #
-        # Then the two jobs that are this writer's precondition, asked of the run by name
-        # rather than inherited from its conclusion: `build` (which uploaded the artifact)
-        # and `selftest` (which tested the tree with it). A cancelled run, a red `selftest`
-        # and a failure before `build` all refuse here; a red `memory` row does not.
+        # Then the one job that is this writer's precondition, asked of the run by name
+        # rather than inherited from its conclusion: `selftest` (which tested the tree
+        # with the build). A red `memory` row does not reach it, and a run that never
+        # concluded is a tree with no verdict, which the landing step says.
+        #
+        # A failed `selftest` is not refused here any more. It was, on the rule that
+        # nothing this writer publishes may describe a tree known to be broken -- and
+        # with `--gate` now refusing a record that is not the corpus, that rule refused
+        # every tree there is: the record drifts, `selftest` goes red on the drift, and
+        # the only job that can re-record is behind it. The two steps after this one ask
+        # the refusing run's own conformance record whether the failure was the record
+        # this writer rewrites, and refuse every other kind by name.
         id: source
         env:
           GH_TOKEN: ${{ github.token }}
@@ -112,29 +129,60 @@ jobs:
           sha="$(git rev-parse HEAD)"
           run="$RUN"
           if [ -z "$run" ]; then
-            run="$(gh run list --workflow busty.yml --commit "$sha" --event push --status success \
-                   --limit 1 --json databaseId --jq '.[0].databaseId // empty')"
+            # A rehearsal names a tree and not a run, and no successful push run need
+            # exist for it: on a landing night almost every master run is cancelled
+            # before its `selftest` (`settle` stands down, the next push supersedes it),
+            # so `--status success` here refused the tree the operator named. Prefer a
+            # successful run, take the newest otherwise -- and an absent one is the
+            # build-it-here path the cancelled door already has, not a refusal.
+            run="$(gh run list --workflow busty.yml --commit "$sha" --event push --limit 10 \
+                   --json databaseId,conclusion \
+                   --jq '([.[] | select(.conclusion == "success")] + .)[0].databaseId // empty')"
           fi
-          if [ -z "$run" ]; then
-            echo "::error::no successful busty run built $sha, so there is no build to measure it with"
-            exit 2
-          fi
-          asked() {
-            gh run view "$run" --json jobs \
-              --jq ".jobs[] | select(.name == \"$1\") | .conclusion" 2>/dev/null || true
-          }
-          gate="$(asked selftest)"
-          # A tree whose `selftest` ran and failed is known red, and nothing this writer
-          # publishes should describe it. Anything else -- cancelled, timed out, never
-          # started -- is a tree with no verdict, which the next step handles.
-          if [ "$gate" = "failure" ]; then
-            echo "::error::run $run's selftest failed, so the floors must not be raised on $sha"
-            exit 2
+          gate=""
+          if [ -n "$run" ]; then
+            gate="$(gh run view "$run" --json jobs \
+                    --jq '[.jobs[] | select(.name == "selftest")][0].conclusion // empty' \
+                    2>/dev/null || true)"
           fi
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
           echo "run=$run" >> "$GITHUB_OUTPUT"
           echo "verdict=${gate:-none}" >> "$GITHUB_OUTPUT"
-          echo "measuring $sha with run $run, whose selftest concluded '${gate:-none}'"
+          if [ -z "$run" ]; then
+            echo "no busty run measured $sha: measuring it here, with a build made here and no verdict"
+          else
+            echo "measuring $sha with run $run, whose selftest concluded '${gate:-none}'"
+          fi
+
+      - name: Take the conformance record that run wrote
+        # The only thing that can tell the record drift this writer repairs from a tree
+        # that is broken: the record the refusing `selftest` lane's union gate wrote, row
+        # by row. It is the same artifact a reviewer opens on a green run, uploaded with
+        # `if: always()`, and named for the sha rather than the run.
+        if: steps.source.outputs.verdict == 'failure'
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: conformance-run-${{ steps.source.outputs.sha }}
+          run-id: ${{ steps.source.outputs.run }}
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/conformance
+
+      - name: Ask whether that failure is the record this writer rewrites
+        # `selftest` is red while the record is behind the corpus, and `--write` is the
+        # only thing that clears that -- so refusing here is the loop `--writer-input`
+        # broke for the floor. `derive_admit.py` admits the tree only if every problem the
+        # run's own record holds is one `--write` clears, and names every other one.
+        if: steps.source.outputs.verdict == 'failure'
+        run: |
+          set +e
+          python3 scripts/derive_admit.py --record "$RUNNER_TEMP/conformance/conformance-run.json" \
+            --text > admit.txt 2>&1
+          code=$?
+          set -e
+          cat admit.txt
+          cat admit.txt >> "$GITHUB_STEP_SUMMARY"
+          exit "$code"
 
 
       - uses: ./.github/actions/rust-env

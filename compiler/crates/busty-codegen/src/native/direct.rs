@@ -349,10 +349,16 @@ impl Builder<'_, '_> {
                 let chosen_variant = tag.unwrap_or(0);
                 for (index, variant) in layout.variants.iter().enumerate() {
                     let chosen = index as u32 == chosen_variant;
-                    for (field, field_ty) in variant.fields.iter().enumerate() {
+                    // Members in the order the type declares them: a repr(Rust)
+                    // struct's are rustc's alignment order, not the order the fields
+                    // were written in, and a constant laid out in written order
+                    // against that declaration reads as different fields.
+                    for field in layout.member_order(index as u32, self.item.layouts, self.item.tuples, self.item.pointees) {
+                        let field = field as usize;
+                        let field_ty = variant.fields[field];
                         match (chosen, payload.get(field)) {
-                            (true, Some(value)) => members.push(self.const_data(*field_ty, value)?),
-                            _ => members.push((self.ty(*field_ty), Init::Zero)),
+                            (true, Some(value)) => members.push(self.const_data(field_ty, value)?),
+                            _ => members.push((self.ty(field_ty), Init::Zero)),
                         }
                     }
                 }
@@ -454,7 +460,7 @@ impl Builder<'_, '_> {
         let adts = item.adt_defs();
         for def in adts.iter().copied() {
             let Some(layout) = item.layout(def) else { continue };
-            let members: Vec<IrTy> = layout.members().iter().map(|ty| self.value_ty(*ty)).collect();
+            let members: Vec<IrTy> = layout.members(self.item.layouts, self.item.tuples, self.item.pointees).iter().map(|ty| self.value_ty(*ty)).collect();
             let mut name = String::from("adt");
             irwrite::dec(&mut name, def as u64);
             self.module.named.insert(name, IrTy::Struct(members));
@@ -715,7 +721,7 @@ impl Builder<'_, '_> {
                     if irwrite::is_void(self.item, ty) {
                         continue;
                     }
-                    let Some(slot_index) = layout.llvm_index(0, index as u32) else { return Err("no slot for an aggregate field".into()) };
+                    let Some(slot_index) = layout.llvm_index(0, index as u32, self.item.layouts, self.item.tuples, self.item.pointees) else { return Err("no slot for an aggregate field".into()) };
                     let temp = self.temps.new();
                     self.emit(Instr::Insert {
                         dest: temp.clone(),
@@ -958,13 +964,22 @@ impl Builder<'_, '_> {
                         }
                         Ty::Adt(def) => {
                             let Some(layout) = self.item.layout(def) else { return Err("no layout for a field's struct".into()) };
-                            let field_ty = layout.field_ty(*index).unwrap_or(Ty::Int(busty_store::IntTy::I32));
+                            // A place names the field by its declared index; an
+                            // enum's members keep declaration order beside the tag,
+                            // and a struct's follow rustc's alignment order.
+                            let member = match layout.has_tag {
+                                true => *index,
+                                false => layout
+                                    .llvm_index(0, *index, self.item.layouts, self.item.tuples, self.item.pointees)
+                                    .ok_or_else(|| format!("def {def} has no field {index}"))?,
+                            };
+                            let field_ty = layout.field_ty(member, self.item.layouts, self.item.tuples, self.item.pointees).unwrap_or(Ty::Int(busty_store::IntTy::I32));
                             let temp = self.temps.new();
                             self.emit(Instr::Gep {
                                 dest: temp.clone(),
                                 ty: self.ty(ty),
                                 base: pointer,
-                                indices: vec![(IrTy::I32, Operand::Int(0)), (IrTy::I32, Operand::Int(*index as i128))],
+                                indices: vec![(IrTy::I32, Operand::Int(0)), (IrTy::I32, Operand::Int(member as i128))],
                             });
                             pointer = Operand::Var(temp);
                             ty = field_ty;
@@ -1201,7 +1216,8 @@ impl Builder<'_, '_> {
         let Some(sig) = self.item.sig(def) else { return };
         let params: Vec<IrTy> = sig.params.iter().filter(|ty| moves_bytes(self.item, **ty)).map(|ty| self.ty(*ty)).collect();
         let ret = self.ty(sig.ret);
-        self.module.declares.push(Declare { ret, name: symbol.to_string(), params, variadic: false });
+        let c_abi = self.item.c_abi.get(def).is_some();
+        self.module.declares.push(Declare { ret, name: symbol.to_string(), params, variadic: false, c_abi });
     }
 
     /// The lowerer's type for one of this compiler's types, built rather than
@@ -1222,9 +1238,14 @@ impl Builder<'_, '_> {
             // `str` and `dyn Trait` are unsized: they are never values, so neither
             // has an LLVM type — a body carrying one is a refusal the checker owes.
             Ty::Unit | Ty::Never | Ty::StrPointee | Ty::DynPointee { .. } => IrTy::Void,
+            // A reference to a value with no size is the pair `irwrite::ty` spells:
+            // the data word beside the pointee's length.
+            Ty::Ref { .. } | Ty::RawPtr { .. } if irwrite::fat_ref(self.item, ty) => IrTy::Struct(vec![IrTy::Ptr, IrTy::I64]),
             Ty::Ref { .. } | Ty::FnPtr(_) | Ty::FnItem(_) | Ty::Ptr(_) | Ty::Box(_) | Ty::RefTo { .. } | Ty::RawPtr { .. } | Ty::PrimRef { .. } => IrTy::Ptr,
             Ty::Array { elem, len } => IrTy::Array(len, Box::new(self.ty(elem_ty(self.item, elem)))),
-            Ty::Slice { .. } | Ty::Str | Ty::StrMut | Ty::BoxSlice { .. } | Ty::BoxStr => IrTy::Struct(vec![IrTy::Ptr, IrTy::I64]),
+            Ty::Slice { .. } | Ty::Str | Ty::StrMut | Ty::BoxSlice { .. } | Ty::BoxStr | Ty::BoxUnsized(_) => {
+                IrTy::Struct(vec![IrTy::Ptr, IrTy::I64])
+            }
             Ty::Vec { .. } | Ty::String => IrTy::Struct(vec![IrTy::Ptr, IrTy::I64, IrTy::I64]),
             Ty::Option { elem } => IrTy::Struct(vec![IrTy::I1, self.value_ty(elem_ty(self.item, elem))]),
             Ty::OptRef { .. } => IrTy::Struct(vec![IrTy::I1, IrTy::Ptr]),

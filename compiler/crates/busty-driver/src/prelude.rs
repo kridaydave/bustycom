@@ -949,42 +949,101 @@ pub fn weak_count(&self) -> usize {
 __busty_weak_weak_count(self)
 }
 }
+/// A lock's word says whether it is taken. A `Mutex`'s is `0` free and `1` held;
+/// a `RwLock`'s is rustc's one word for both sides, the top bit a writer's and the
+/// bits below it a count of readers. The word is the handle's own second field and
+/// the value is in the block its first field points at, so a guard borrows the word
+/// its lock holds rather than a copy — a copy would be a lock each guard alone could
+/// see, and two guards of one handle would both win it.
+pub enum TryLockError {
+Poisoned(PoisonError),
+WouldBlock,
+}
 pub struct Mutex<T> {
 p: __ptr<T>,
+w: atomic::AtomicUsize,
 }
 impl<T> Mutex<T> {
 pub fn new(value: T) -> Self {
 __busty_mutex_new(value)
 }
+// A spin, because this build has nothing to park a thread on and no second thread
+// to park: the acquire is a compare-and-exchange taken until it wins. The loser in a
+// single-threaded program is a second guard of the same lock, which is where rustc
+// blocks too.
 pub fn lock(&self) -> Result<MutexGuard<T>, PoisonError> {
-__busty_mutex_lock(self)
+while self.w.compare_exchange(0, 1, atomic::Ordering::Acquire, atomic::Ordering::Relaxed).is_err() {
+}
+Result::Ok(MutexGuard { p: self.p, w: &self.w })
+}
+pub fn try_lock(&self) -> Result<MutexGuard<T>, TryLockError> {
+if self.w.compare_exchange(0, 1, atomic::Ordering::Acquire, atomic::Ordering::Relaxed).is_err() {
+Result::Err(TryLockError::WouldBlock)
+} else {
+Result::Ok(MutexGuard { p: self.p, w: &self.w })
 }
 }
+}
+/// A guard's end of scope puts the word back, and that is the backend's release for
+/// a guard kind rather than a `Drop` impl written here: a generic `Drop` impl is
+/// refused by this build, while a kind's release is one arm per kind in
+/// `busty-codegen`.
 pub struct MutexGuard<T> {
 p: __ptr<T>,
+w: &atomic::AtomicUsize,
 }
 pub struct RwLock<T> {
-value: T,
+p: __ptr<T>,
+w: atomic::AtomicUsize,
 }
+/// `usize::MAX`: a word at or above it is a writer's, and no reader may take one.
+const RW_WRITER: usize = 9223372036854775808;
 impl<T> RwLock<T> {
 pub fn new(value: T) -> Self {
-RwLock { value }
+__busty_rwlock_new(value)
 }
 pub fn read(&self) -> Result<RwLockReadGuard<T>, PoisonError> {
-__busty_rwlock_not_built()
+loop {
+let held = self.w.load(atomic::Ordering::Acquire);
+if held < RW_WRITER {
+if self.w.compare_exchange(held, held + 1, atomic::Ordering::Acquire, atomic::Ordering::Relaxed).is_ok() {
+break;
+}
+}
+}
+Result::Ok(RwLockReadGuard { p: self.p, w: &self.w })
+}
+pub fn try_read(&self) -> Result<RwLockReadGuard<T>, TryLockError> {
+let held = self.w.load(atomic::Ordering::Acquire);
+if held < RW_WRITER {
+if self.w.compare_exchange(held, held + 1, atomic::Ordering::Acquire, atomic::Ordering::Relaxed).is_ok() {
+return Result::Ok(RwLockReadGuard { p: self.p, w: &self.w });
+}
+}
+Result::Err(TryLockError::WouldBlock)
 }
 pub fn write(&self) -> Result<RwLockWriteGuard<T>, PoisonError> {
-__busty_rwlock_not_built()
+while self.w.compare_exchange(0, RW_WRITER, atomic::Ordering::Acquire, atomic::Ordering::Relaxed).is_err() {
+}
+Result::Ok(RwLockWriteGuard { p: self.p, w: &self.w })
+}
+pub fn try_write(&self) -> Result<RwLockWriteGuard<T>, TryLockError> {
+if self.w.compare_exchange(0, RW_WRITER, atomic::Ordering::Acquire, atomic::Ordering::Relaxed).is_err() {
+Result::Err(TryLockError::WouldBlock)
+} else {
+Result::Ok(RwLockWriteGuard { p: self.p, w: &self.w })
 }
 }
+}
+/// A reader gives one count back and a writer clears the word; both at the end of
+/// the guard's binding, through the release register.
 pub struct RwLockReadGuard<T> {
 p: __ptr<T>,
+w: &atomic::AtomicUsize,
 }
 pub struct RwLockWriteGuard<T> {
 p: __ptr<T>,
-}
-fn __busty_rwlock_not_built<T>() -> T {
-loop {}
+w: &atomic::AtomicUsize,
 }
 pub struct OnceLock<T> {
 p: __ptr<T>,
@@ -1119,7 +1178,7 @@ loop {}
 fn __busty_mutex_new<T>(value: T) -> Mutex<T> {
 loop {}
 }
-fn __busty_mutex_lock<T>(this: &Mutex<T>) -> Result<MutexGuard<T>, PoisonError> {
+fn __busty_rwlock_new<T>(value: T) -> RwLock<T> {
 loop {}
 }
 // `()` is a value this build cannot write as an expression, and
@@ -2205,6 +2264,17 @@ loop {}
 pub struct ReadDir {
 handle: i64,
 }
+/// A walk is one `opendir`, so it is one descriptor, and the descriptor is
+/// the value's: it goes back when the walk ends, however it ends — an
+/// exhausted directory, a `break`, a body that returns early, or a
+/// `ReadDir` nobody ever walked. `closedir` gives back the block `opendir`
+/// allocated as well as the descriptor; a `close(2)` on the same number
+/// would leak the block and is not what this runs.
+impl Drop for ReadDir {
+fn drop(&mut self) {
+__busty_dir_close(self.handle)
+}
+}
 pub fn metadata(path: &str) -> Result<Metadata, Error> {
 loop {}
 }
@@ -2226,7 +2296,12 @@ loop {}
 /// first error, and this one stops at that error instead, which can only
 /// leave more behind, never less.
 pub fn remove_dir_all(path: &str) -> Result<(), Error> {
-let entries = match read_dir(path) {
+let mut directories: Vec<String> = Vec::new();
+let mut files: Vec<String> = Vec::new();
+let mut pending: Vec<String> = Vec::new();
+pending.push(String::from(path));
+while let Some(directory) = pending.pop() {
+let entries = match read_dir(directory.as_str()) {
 Result::Ok(entries) => entries,
 Result::Err(err) => return Result::Err(err),
 };
@@ -2235,21 +2310,31 @@ let entry = match entry {
 Result::Ok(entry) => entry,
 Result::Err(err) => return Result::Err(err),
 };
-let child = crate::std::path::Path::new(path).join(entry.file_name());
+let child = crate::std::path::Path::new(directory.as_str()).join(entry.file_name());
 let text = match child.to_str() {
-Option::Some(text) => text,
-Option::None => path,
+Option::Some(text) => String::from(text),
+Option::None => String::from(directory.as_str()),
 };
-let outcome = match child.is_dir() {
-true => remove_dir_all(text),
-false => remove_file(text),
-};
-match outcome {
+match child.is_dir() {
+true => pending.push(text),
+false => files.push(text),
+}
+}
+directories.push(directory);
+}
+for file in files {
+match remove_file(file.as_str()) {
 Result::Ok(_) => {}
 Result::Err(err) => return Result::Err(err),
 }
 }
-remove_dir(path)
+while let Some(directory) = directories.pop() {
+match remove_dir(directory.as_str()) {
+Result::Ok(_) => {}
+Result::Err(err) => return Result::Err(err),
+}
+}
+Result::Ok(())
 }
 pub fn remove_file(path: &str) -> Result<(), Error> {
 loop {}
@@ -2258,6 +2343,13 @@ pub fn write(path: &str, contents: &[u8]) -> Result<(), Error> {
 loop {}
 }
 pub fn read_dir(path: &str) -> Result<ReadDir, Error> {
+loop {}
+}
+/// The kernel call behind `ReadDir`'s destructor: one `closedir`, which
+/// gives back both the descriptor and the block `opendir` allocated. Not
+/// rustc's surface — no program names it, and a `Drop::drop` body is the
+/// only caller.
+pub fn __busty_dir_close(handle: i64) {
 loop {}
 }
 }
@@ -5595,6 +5687,19 @@ pub fn names_range_syntax<'a>(texts: impl Iterator<Item = &'a str>) -> bool {
     texts.into_iter().any(|text| text.contains(".."))
 }
 
+/// Whether the crate names `Box`: the one shape a bound on a boxed type can be
+/// about. The box is a builtin type of this compiler rather than a floor
+/// declaration, so its impl rows are spliced by this scan rather than by a
+/// module a crate imports — and `hello`, which names no box, pays for none of
+/// them.
+pub fn names_boxed<'a>(texts: impl Iterator<Item = &'a str>) -> bool {
+    let mut words: std::collections::HashSet<&'a str> = std::collections::HashSet::new();
+    for text in texts {
+        collect_words(text, &mut words);
+    }
+    words.contains("Box")
+}
+
 pub fn names_rc<'a>(texts: impl Iterator<Item = &'a str>) -> bool {
     let mut words: std::collections::HashSet<&'a str> = std::collections::HashSet::new();
     for text in texts {
@@ -6013,9 +6118,9 @@ pub fn names_char_predicates<'a>(texts: impl Iterator<Item = &'a str>) -> bool {
 
 /// Whether the crate names `alloc::vec::IntoIter`, the owned walk of a vector.
 ///
-/// The name is rustc's type, which this build states as an alias to the `Vec` it
-/// already carries, so a crate that never writes it keeps the empty `alloc::vec`
-/// module `use alloc::vec::Vec;` still needs and nothing else.
+/// The name is rustc's type, declared in the demand-only `alloc::vec` module, so a
+/// crate that never writes it keeps the empty module `use alloc::vec::Vec;` still
+/// needs and nothing else.
 pub fn names_vec_into_iter<'a>(texts: impl Iterator<Item = &'a str>) -> bool {
     texts.into_iter().any(|text| code_names(text, "IntoIter"))
 }
@@ -7938,6 +8043,7 @@ pub fn classify(
     // reach it without widening every other `&[u8]` parameter (TBE-380).
     let fs_write = item(fs, "write", false);
     let fs_read_dir = item(fs, "read_dir", false);
+    let dir_close = item(fs, "__busty_dir_close", false);
     // `File`'s destructor hands its descriptor back through this one call. It is a
     // declared item rather than a method of the type because the destructor takes
     // the descriptor by value, and an item named `__busty_` is how the prelude says
@@ -8053,25 +8159,11 @@ pub fn classify(
             not_built.push((def, "ManuallyDrop", "into_inner", "handing the payload out by value, a move out of a generic struct this build does not lower"));
         }
     }
-    // `RwLock`'s two sides. The type is here so that an import of the name resolves
-    // — `serde_core`'s facade names it beside `Mutex` and never locks — and the two
-    // calls that would take the lock are refused with the method's own name. What is
-    // missing is not the atomic: this build emits `seq_cst` loads, stores and
-    // `atomicrmw` for the eight-byte widths. What is missing is anything to contend
-    // with (`std::thread` is a floor module with no items, and a foreign item is not
-    // an item this front end names) and anything to wait on (no futex), so a guard
-    // from either call would be a borrow taken while taking nothing.
-    let rwlock = spliced("sync").ok().flatten().map(|sync| item(Some(sync), "RwLock", true)).unwrap_or(0);
-    if rwlock != 0 {
-        for (name, why) in [
-            ("read", "a reader's guard, and nothing in this build can contend for one: `std::thread` has no items here and nothing waits on a futex"),
-            ("write", "a writer's guard, and nothing in this build can contend for one: `std::thread` has no items here and nothing waits on a futex"),
-        ] {
-            if let Some(def) = res.method(rwlock, name).map(|method| method.def) {
-                not_built.push((def, "RwLock", name, why));
-            }
-        }
-    }
+    // `RwLock` needs no not-built row either, for the reason `RefCell` needs none
+    // above: its two sides are one word and the loop that takes them is written in
+    // the prelude, and the guards are ordinary structs whose release is the word
+    // given back in the guard's glue. What a program that contends meets is the spin
+    // rustc's blocking call stands in for, not a refusal.
     // `Duration`'s arithmetic. Their bodies name an intrinsic with no emission, but
     // what a program meets is this table: the call is refused with the method's own
     // name, because a `checked_add` that answered with an invented saturation point
@@ -8217,6 +8309,7 @@ pub fn classify(
         (fs_remove_file, Intrinsic::FsRemoveFile.code()),
         (fs_write, Intrinsic::FsWrite.code()),
         (fs_read_dir, Intrinsic::FsReadDir.code()),
+        (dir_close, Intrinsic::ReadDirClose.code()),
         (fs_close, Intrinsic::FileClose.code()),
         (str_from_utf8, Intrinsic::StrFromUtf8.code()),
         (str_from_utf8_unchecked, Intrinsic::StrFromUtf8Unchecked.code()),
