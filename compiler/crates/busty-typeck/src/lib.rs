@@ -8288,6 +8288,37 @@ self.is_place(base)
         // names it, and a guard cannot unify what it reads.
         if op.is_comparison() {
             if let (Ty::Option { elem: left_elem }, Ty::Option { elem: right_elem }) = (left_ty, right_ty) {
+                // A payload with no instruction of its own — a tuple, an array, a
+                // `Vec` — is compared by recursion rather than by a kind the
+                // runtime walks, and only where reading it by value copies nothing
+                // that owns a buffer: `OptionUnwrap` takes the option by value, and
+                // an owning payload copied out of it is the double free `&OsStr`
+                // already paid for.
+                if let Some(elem) = self.unify_elem(left_elem, right_elem) {
+                    // The gate is "would a copy of this payload be a second owner",
+                    // not "does the payload's own variant own a block":
+                    // `owns_a_block` answers a question about a variant's own width,
+                    // so a tuple or a struct that owns *through its fields* passed it
+                    // and the payload copy freed a buffer twice.
+                    if !comparable_elem(elem) && !self.comparison_copy_owns(elem.ty(self.store)) {
+                        return Some(self.option_nested_comparison(op, left, right, elem, span));
+                    }
+                    // A payload this build cannot compare *out of a copy* — a text
+                    // payload has no kind here, and one that owns a buffer through its
+                    // fields cannot be read out of the option at all — is refused by
+                    // name so the reason is on the refusal.
+                    if !comparable_elem(elem) {
+                        refusal(
+                            self.diags,
+                            span,
+                            &format!(
+                                "a comparison between two options of `{}` (the payload is read out of the option, and this build's payload comparisons are a number, `bool`, `char`, a float, a tuple or an array that copies nothing)",
+                                self.shown(elem.ty(self.store))
+                            ),
+                        );
+                        return Some(Err(()));
+                    }
+                }
                 if let Some(elem) = self.unify_elem(left_elem, right_elem).filter(|elem| comparable_elem(*elem)) {
                     let option = Ty::Option { elem };
                     let left = left.value(option, span);
@@ -9560,6 +9591,115 @@ self.is_place(base)
         Some(Ok((Ty::Bool, TExprKind::Block(block))))
     }
 
+    /// Whether a comparison may read this type into a slot of its own.
+    ///
+    /// A comparison of a nested shape reads a payload or a position into a slot, and
+    /// that slot releases what it holds, so the question is whether the copy would be
+    /// a second owner — [`Self::copy_is_a_second_owner`]'s question — plus the one
+    /// shape that walk answers for its *element* and not for the header: a `Vec`'s
+    /// and a `Box`'s own words are the buffer, so a copy of either names it whatever
+    /// the element is. `layout_owns` answers `false` for `Vec<u8>` because it recurses
+    /// to `u8`, which is right for the sequence chains it was written for — changing
+    /// it there refused a collect case that copies a wider element — and wrong for a
+    /// copy this layer makes and releases.
+    fn comparison_copy_owns(&self, ty: Ty) -> bool {
+        matches!(self.representative(ty), Ty::Vec { .. } | Ty::Box(_)) || self.copy_is_a_second_owner(ty, 0)
+    }
+
+    /// `a < b` and `a == b` on two `Option`s whose payload has no instruction of
+    /// its own: the tag decides an empty side, and two set ones are their payloads'
+    /// own comparison — which is `comparison_call` again, so a nested tuple, array
+    /// or `Vec` recurses through the path a written `<` takes.
+    ///
+    /// The payload reads sit inside `if` blocks on purpose: `OptionUnwrap` on an
+    /// empty option is the panic, and `&&` here is an instruction rather than a
+    /// short circuit, so a boolean tree would read a payload that does not exist.
+    fn option_nested_comparison(
+        &mut self,
+        op: BinOp,
+        left: ComparisonOperand,
+        right: ComparisonOperand,
+        elem: ElemTy,
+        span: Span,
+    ) -> Result<(Ty, TExprKind), ()> {
+        let option = Ty::Option { elem };
+        let elem_ty = elem.ty(self.store);
+        let mut stmts = Vec::new();
+        let left_place = self.materialise_operand(left, option, span, &mut stmts);
+        let right_place = self.materialise_operand(right, option, span, &mut stmts);
+        let read = |place: TPlace| TExpr { ty: option, span, kind: TExprKind::Read { place } };
+        let (left, right) = (read(left_place), read(right_place));
+        let tag = |value: &TExpr| TExpr {
+            ty: Ty::Bool,
+            span,
+            kind: TExprKind::OptionTag { value: Box::new(value.clone()), negated: false },
+        };
+        let payload = |value: &TExpr| TExpr {
+            ty: elem_ty,
+            span,
+            kind: TExprKind::OptionUnwrap { value: Box::new(value.clone()) },
+        };
+        let (left_tag, right_tag) = (tag(&left), tag(&right));
+        let payload_comparison = |this: &mut Self, op: BinOp| {
+            this.comparison_call(op, ComparisonOperand::Value(payload(&left), elem_ty), ComparisonOperand::Value(payload(&right), elem_ty), span)
+                .and_then(|made| made.ok())
+                .map(|(_, kind)| kind)
+        };
+        let Some(below) = payload_comparison(self, BinOp::Lt) else {
+            refusal(self.diags, span, &format!("an ordering between two options of `{}`", self.shown(elem_ty)));
+            return Err(());
+        };
+        let Some(same) = payload_comparison(self, BinOp::Eq) else {
+            refusal(self.diags, span, &format!("an equality between two options of `{}`", self.shown(elem_ty)));
+            return Err(());
+        };
+        let trivia = |value: bool| TExpr { ty: Ty::Bool, span, kind: TExprKind::Bool(value) };
+        let iff = |cond: TExpr, then: TExpr, otherwise: TExpr| TExpr {
+            ty: Ty::Bool,
+            span,
+            kind: TExprKind::If {
+                cond: Box::new(cond),
+                then: TBlock { stmts: Vec::new(), tail: Some(Box::new(then)), ty: Ty::Bool, diverges: false },
+                otherwise: Some(Box::new(otherwise)),
+            },
+        };
+        let not = |value: TExpr| TExpr { ty: Ty::Bool, span, kind: TExprKind::Unary(UnOp::Not, Box::new(value)) };
+        // The two answers the four operators are derived from, each an `if` on the
+        // tag so a payload is read only where the option holds one.
+        let less = iff(left_tag.clone(), iff(right_tag.clone(), TExpr { ty: Ty::Bool, span, kind: below }, trivia(false)), right_tag.clone());
+        let equal = iff(
+            left_tag.clone(),
+            iff(right_tag.clone(), TExpr { ty: Ty::Bool, span, kind: same }, trivia(false)),
+            not(right_tag.clone()),
+        );
+        let or = |a: TExpr, b: TExpr| TExpr { ty: Ty::Bool, span, kind: TExprKind::Binary(BinOp::Or, Box::new(a), Box::new(b)) };
+        let kind = match op {
+            BinOp::Eq | BinOp::Ne => {
+                let equal = TExpr { ty: Ty::Bool, span, kind: equal.kind };
+                match op {
+                    BinOp::Ne => TExprKind::Binary(
+                        BinOp::Eq,
+                        Box::new(equal),
+                        Box::new(trivia(false)),
+                    ),
+                    _ => equal.kind,
+                }
+            }
+            BinOp::Lt => less.kind,
+            BinOp::Le => or(less, TExpr { ty: Ty::Bool, span, kind: equal.kind }).kind,
+            BinOp::Gt => not(or(less, TExpr { ty: Ty::Bool, span, kind: equal.kind })).kind,
+            _ => not(less).kind,
+        };
+        let answer = TExpr { ty: Ty::Bool, span, kind };
+        Ok(match stmts.is_empty() {
+            true => (Ty::Bool, answer.kind),
+            false => (
+                Ty::Bool,
+                TExprKind::Block(TBlock { stmts, tail: Some(Box::new(answer)), ty: Ty::Bool, diverges: false }),
+            ),
+        })
+    }
+
     /// `a < b` and `a == b` on two arrays: rustc's builtin `PartialOrd`/`PartialEq`
     /// for `[A; N]`, the same lexicographic walk a tuple does over a count the
     /// *type* knows. rustc's two arrays of one element type have one length — a
@@ -9588,16 +9728,24 @@ self.is_place(base)
         if left_elem != right_elem || left_len != right_len {
             return None;
         }
-        // A position is compared by an instruction this build has for a number, a
-        // `char` and a `bool`. A text or aggregate element's array is refused by
-        // name rather than compared through a representation a `&str` element is
-        // not — `[&str; N]` and `[[u8; 2]; 2]` both land here.
-        if !matches!(left_elem, ElemTy::Int(_) | ElemTy::Float(_) | ElemTy::Bool | ElemTy::Char) {
+        // A position is compared the way a written comparison of the element would
+        // be: an instruction for a number, a `char` and a `bool`, and `comparison_call`
+        // for a `&str`, a `&[u8]` and a tuple — the same recursion a nested `Option`
+        // takes. An element shape with no comparison at all is refused by name rather
+        // than compared by its bytes. (`[[u8; 2]; 2]` is not reachable here: this
+        // build's `ElemTy` has no array element, which is a different wall.)
+        // A position is read into a slot of its own, and that slot releases what it
+        // holds, so the recursion is gated on "would a copy of this position be a
+        // second owner" — `[&str; N]` (a borrow pair) and `[(u8, u8); N]` compare,
+        // `[String; N]` refuses by name because a `String` position would be freed
+        // while the array still names it.
+        let scalar_position = matches!(left_elem, ElemTy::Int(_) | ElemTy::Float(_) | ElemTy::Bool | ElemTy::Char);
+        if !scalar_position && self.comparison_copy_owns(left_elem.ty(self.store)) {
             refusal(
                 self.diags,
                 span,
                 &format!(
-                    "an equality or ordering comparison between two arrays of `{}`",
+                    "an equality or ordering comparison between two arrays of `{}` (a position that owns a buffer cannot be compared out of a copy of the array)",
                     self.shown(left_elem.ty(self.store))
                 ),
             );
@@ -9640,12 +9788,45 @@ self.is_place(base)
             );
             let read = |place: TPlace| TExpr { ty: elem_ty, span, kind: TExprKind::Read { place } };
             let (one, other) = (read(left_slot), read(right_slot));
-            let compare = |op: BinOp| TExpr {
-                ty: Ty::Bool,
-                span,
-                kind: TExprKind::Binary(op, Box::new(one.clone()), Box::new(other.clone())),
+            let compare = |this: &mut Self, op: BinOp| -> Result<TExpr, ()> {
+                // A number, a `char` and a `bool` are an instruction; everything
+                // else is the written comparison of the element, which is what
+                // makes a `&str` position order by its bytes and a tuple position
+                // recurse into the tuple walk.
+                if matches!(left_elem, ElemTy::Int(_) | ElemTy::Float(_) | ElemTy::Bool | ElemTy::Char) {
+                    return Ok(TExpr {
+                        ty: Ty::Bool,
+                        span,
+                        kind: TExprKind::Binary(op, Box::new(one.clone()), Box::new(other.clone())),
+                    });
+                }
+                match this.comparison_call(
+                    op,
+                    ComparisonOperand::Value(one.clone(), elem_ty),
+                    ComparisonOperand::Value(other.clone(), elem_ty),
+                    span,
+                ) {
+                    Some(Ok((_, kind))) => Ok(TExpr { ty: Ty::Bool, span, kind }),
+                    Some(Err(())) => Err(()),
+                    None => {
+                        refusal(this.diags, span, &format!("a comparison between two `{}`s", this.shown(elem_ty)));
+                        Err(())
+                    }
+                }
             };
-            pairs.push((compare(BinOp::Eq), ordering.then(|| compare(BinOp::Lt))));
+            let same = match compare(self, BinOp::Eq) {
+                Ok(same) => same,
+                Err(()) => return Some(Err(())),
+            };
+            let order = if ordering {
+                match compare(self, BinOp::Lt) {
+                    Ok(order) => Some(order),
+                    Err(()) => return Some(Err(())),
+                }
+            } else {
+                None
+            };
+            pairs.push((same, order));
         }
         let tail = comparison_chain(op, span, &pairs);
         let block = TBlock { stmts, tail: Some(Box::new(tail)), ty: Ty::Bool, diverges: false };
@@ -14187,10 +14368,15 @@ self.is_place(base)
         else {
             return Ok(None);
         };
-        let named = |this: &mut Self, name: &str| this.variant_index(ordering, name).unwrap_or(0);
-        let less = named(self, "Less");
-        let equal = named(self, "Equal");
-        let greater = named(self, "Greater");
+        // All three answers must exist: a `core::cmp::Ordering` that is missing one
+        // is a surface this build got wrong, and answering `Less` for it would be a
+        // wrong value rather than a diagnostic. The fall-through leaves the method to
+        // the ordinary lookup, which reports it missing.
+        let named = |this: &Self, name: &str| this.variant_index(ordering, name);
+        let (Some(less), Some(equal), Some(greater)) = (named(self, "Less"), named(self, "Equal"), named(self, "Greater"))
+        else {
+            return Ok(None);
+        };
         let variant = |which: u32, name: &str| TExpr {
             ty: Ty::Adt(ordering),
             span,
