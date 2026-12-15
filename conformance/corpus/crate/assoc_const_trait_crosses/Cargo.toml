@@ -1,0 +1,13 @@
+[package]
+name = "assoc_const_trait_crosses"
+version = "0.0.0"
+edition = "2024"
+
+[[bin]]
+name = "assoc_const_trait_crosses"
+path = "main.rs"
+
+[dependencies]
+helper = { path = "helper" }
+
+[workspace]

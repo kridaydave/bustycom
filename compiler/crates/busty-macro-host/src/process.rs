@@ -27,12 +27,20 @@
 //! child's stderr goes to `/dev/null`, because a panic reaches the compiler
 //! through the protocol, not through the macro's stderr.
 //!
+//! Every line of the protocol — a request and an answer alike — also carries
+//! [`identity`], the release this build speaks. The two ends of the pipe are two
+//! builds, and a `busty-macro-host` left behind by an older `bustc` is a different
+//! release of the `proc_macro` bridge reaching into the same loader: both ends
+//! compare the identifier before a dylib is opened, and a difference is a coded
+//! refusal (`host/protocol-mismatch`) rather than an expansion answered across it.
+//!
 //! There is no per-expansion timeout, matching rustc: a macro that loops forever
 //! hangs the compiler that invoked it.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::OnceLock;
 
 use crate::{json, ErrorCode, MacroError, MacroKind};
 
@@ -69,9 +77,12 @@ impl Request {
         }
     }
 
-    /// The request as one line, tagged with the id the answer must echo.
+    /// The request as one line, tagged with the id the answer must echo and the
+    /// release this build speaks.
     pub fn to_json(&self, seq: u64) -> String {
-        let mut out = format!("{{\"seq\":{seq},\"op\":");
+        let mut out = format!("{{\"seq\":{seq},\"protocol\":");
+        out.push_str(&json::quote(identity()));
+        out.push_str(",\"op\":");
         out.push_str(&json::quote(match self.op {
             Op::List => "list",
             Op::Derive => "derive",
@@ -99,6 +110,10 @@ impl Request {
 #[derive(Clone, Debug)]
 pub struct Response {
     pub ok: bool,
+    /// The release the host says it is, as it wrote [`identity`]. `None` when the
+    /// answer carried none, which is a host from a build that predates the
+    /// identifier.
+    pub protocol: Option<String>,
     /// The crate the answer is about, resolved by the host from the dylib itself.
     pub crate_name: Option<String>,
     pub tokens: Option<String>,
@@ -114,6 +129,42 @@ pub struct Response {
 /// The byte the host writes immediately before every answer, so an answer is
 /// findable inside a line a macro left half-written.
 pub const RECORD_SEPARATOR: char = '\u{1e}';
+
+/// The transport's own version. Bumped when the shape of a request or an answer
+/// changes in a way a peer from the previous shape cannot read — a field is added
+/// to, or removed from, the line, or an answer changes what it means. It is not the
+/// crate version: a release may change without the protocol moving, and a protocol
+/// change that an old host would misread is exactly what this number exists to
+/// refuse.
+pub const PROTOCOL_VERSION: u32 = 1;
+
+/// The release identifier both ends of the pipe publish and compare:
+/// `busty-macro-host <version> protocol <n> rustc <release>`.
+///
+/// Each end builds it from *its own* compilation — `CARGO_PKG_VERSION` of this
+/// crate, [`PROTOCOL_VERSION`], and the compiler release this copy was built by
+/// (`rustc_release`, written by `build.rs`). Inside one build the two ends link
+/// the same copy of this crate and so name the same release; across two builds
+/// they can only agree if all three values agree, which is the point. The rustc
+/// release is in it because it names the `proc_macro` bridge the host will load a
+/// dylib against: a host from another generation is the ABI mismatch that cannot
+/// be seen after the load, only refused before it.
+pub fn identity() -> &'static str {
+    static IDENTITY: OnceLock<String> = OnceLock::new();
+    IDENTITY.get_or_init(|| {
+        format!(
+            "busty-macro-host {} protocol {} rustc {}",
+            env!("CARGO_PKG_VERSION"),
+            PROTOCOL_VERSION,
+            crate::rustc_release()
+        )
+    })
+}
+
+/// The clause both ends state in a mismatch refusal, so the contract reads the
+/// same wherever it is refused: one release on both sides, and nothing crossed.
+pub const ONE_RELEASE: &str =
+    "the proc-macro bridge is one release on both sides, and a dylib is not loaded across the difference";
 
 /// How many lines the client reads past before calling the host lost in its own
 /// output. A macro that prints thousands of lines is tolerated; one that prints
@@ -173,6 +224,7 @@ impl Response {
         };
         Some(Response {
             ok,
+            protocol: json::field(&fields, "protocol").map(str::to_owned),
             crate_name: json::field(&fields, "crate").map(str::to_owned),
             tokens: json::field(&fields, "tokens").map(str::to_owned),
             macros,
@@ -258,6 +310,19 @@ impl HostProcess {
                         ));
                     }
                     if let Some(response) = Response::parse_for(answer.trim_end(), seq) {
+                        // The host's own refusal first: a host that does not speak
+                        // this release refuses the request before it opens anything,
+                        // and its sentence names both sides. Only an answer that
+                        // claims success is held to the identifier here, because that
+                        // is the case where a stale host would otherwise answer as if
+                        // it were this one.
+                        if !response.ok {
+                            return Ok(response);
+                        }
+                        let theirs = response.protocol.as_deref();
+                        if theirs != Some(identity()) {
+                            return Err(self.refuses(theirs));
+                        }
                         return Ok(response);
                     }
                     skipped += 1;
@@ -299,6 +364,30 @@ impl HostProcess {
                 MacroError::new(ErrorCode::HostExited, "the host answered failure with no code")
             })),
         }
+    }
+
+    /// The refusal for an answer from a host that is not this release. The code is
+    /// the loading side's, like a missing host binary: nothing about the macro
+    /// failed, the compiler does not have a host it can hand this dylib to.
+    fn refuses(&mut self, theirs: Option<&str>) -> MacroError {
+        // The pipe is abandoned rather than drained: the host is a build the
+        // compiler will not take an answer from, and the next request must not read
+        // one. Dropping the struct kills it either way; killing it here says why.
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let ours = identity();
+        let message = match theirs {
+            Some(theirs) => format!(
+                "the proc-macro host `{}` speaks `{theirs}` and this compiler speaks `{ours}`: {ONE_RELEASE}",
+                self.path.display()
+            ),
+            None => format!(
+                "the proc-macro host `{}` answered without a release identifier and this compiler speaks `{ours}`: \
+                 {ONE_RELEASE}",
+                self.path.display()
+            ),
+        };
+        MacroError::new(ErrorCode::ProtocolMismatch, message)
     }
 
     fn died(&mut self, reason: String) -> MacroError {

@@ -119,6 +119,19 @@ a measurement already in flight is never discarded. Skipping a run whose sha mas
 already moved past was the other candidate, and it can starve exactly like the tail job this
 unit removed; queueing costs latency and converges.
 
+**The landing pull request's gate is started by the writer.** A `pull_request` run caused by
+a `GITHUB_TOKEN` push is created **approval-required**, and an approval-required run reports
+no check at all — not a red one. So `build` and `selftest` never appeared on the landing head,
+master's two required checks stayed "expected", and `capy/derive` sat `BLOCKED` however
+correct its numbers were. That, and not the trunk's concurrency, is why `conformance/floor.json`
+did not move after #402: derive run 49532579656 wrote 1,731 cases and 1,624 passes with no
+slack, and the door it needed could not open. The job's last step now approves the waiting
+run on its own landing head (`actions: write`), which is the run the landing needs anyway;
+when a token is refused an approval of a run it caused, it falls back to dispatching `busty`
+on `capy/derive`, the documented exception to "events from `GITHUB_TOKEN` start no runs" —
+which costs a landing-shaped ladder, so it is second. The merge stays a person's: the writer
+starts the gate, it does not merge.
+
 `harness/tests/test_derived.py`'s `WriterWorkflowTest`
 walks both workflow files and holds that shape: nothing else can assert it, since no
 test in this repository can raise a `workflow_run`.

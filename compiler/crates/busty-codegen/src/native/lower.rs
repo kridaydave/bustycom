@@ -82,7 +82,21 @@ pub struct Module {
 #[derive(Clone, Debug)]
 pub struct Global { pub name: String, pub linkage: String, pub kind: String, pub ty: Ty, pub init: Init }
 #[derive(Clone, Debug)]
-pub enum Init { Null, Zero, Int(u128, Ty), Str(Vec<u8>), PtrList(Vec<String>), External }
+pub enum Init {
+    Null,
+    Zero,
+    Int(u128, Ty),
+    Str(Vec<u8>),
+    PtrList(Vec<String>),
+    External,
+    /// `ptr @name`: one address, relocated at link time.
+    Ptr(String),
+    /// `{ <ty> <init>, … }`: a struct or enum constant, one member at a time, each
+    /// placed at the offset its type lays out.
+    Agg(Vec<(Ty, Init)>),
+    /// `[<ty> <init>, …]`: an array constant, every element the same type.
+    Arr(Ty, Vec<Init>),
+}
 #[derive(Clone, Debug)]
 pub struct Declare { pub ret: Ty, pub name: String, pub params: Vec<Ty>, pub variadic: bool }
 #[derive(Clone, Debug)]
@@ -381,6 +395,25 @@ fn parse_init(ty: &Ty, s: &str) -> Result<Init, String> {
     if s == "null" { return Ok(Init::Null); }
     if s == "zeroinitializer" { return Ok(Init::Zero); }
     if s == "undef" { return Ok(Init::Zero); }
+    // A struct or enum constant: every member is `Type Value`, and the member's
+    // type says where it sits.
+    if s.starts_with('{') && s.ends_with('}') {
+        let mut members = Vec::new();
+        for part in split_top(&s[1..s.len() - 1], ',') {
+            let part = part.trim_ascii();
+            if part.is_empty() { continue; }
+            let (member_ty, rest) = parse_type_prefix(part)?;
+            let init = parse_init(&member_ty, rest.trim_ascii())?;
+            members.push((member_ty, init));
+        }
+        return Ok(Init::Agg(members));
+    }
+    // `ptr @name` at a member's own position, and `@name` once a member's type
+    // token has been consumed (`{ ptr, i64 } { ptr @x, i64 6 }`).
+    let address = s.strip_prefix("ptr @").or_else(|| s.strip_prefix('@'));
+    if let Some(name) = address {
+        return Ok(Init::Ptr(name.trim_ascii().to_string()));
+    }
     // string constant c"..."
     if s.starts_with("c\"") {
         let bytes = decode_c_string(s)?;
@@ -390,16 +423,37 @@ fn parse_init(ty: &Ty, s: &str) -> Result<Init, String> {
     if let Ok(v) = s.parse::<i128>() { return Ok(Init::Int(v as u128, ty.clone())); }
     if s == "true" { return Ok(Init::Int(1, ty.clone())); }
     if s == "false" { return Ok(Init::Int(0, ty.clone())); }
-    // array of ptrs: [ptr @a, ptr @b, ...]
-    if s.starts_with('[') {
-        let inner = s.trim_start_matches('[').trim_end_matches(']');
-        let mut lst = Vec::new();
-        for part in split_top(inner, ',') {
+    // array of ptrs: [i8 0, i8 1, ...] is typed; [ptr @a, ptr @b, ...] is the
+    // untyped table a vtable is.
+    if s.starts_with('[') && s.ends_with(']') {
+        let inner = &s[1..s.len() - 1];
+        let parts = split_top(inner, ',');
+        if parts.iter().all(|part| {
             let p = part.trim_ascii();
-            if let Some(at) = p.rfind('@') { lst.push(p[at+1..].trim_ascii().to_string()); }
-            else if p == "null" { lst.push("null".to_string()); }
+            p.starts_with("ptr @") || p == "null"
+        }) {
+            let mut lst = Vec::new();
+            for part in parts {
+                let p = part.trim_ascii();
+                if let Some(at) = p.rfind('@') { lst.push(p[at+1..].trim_ascii().to_string()); }
+                else { lst.push("null".to_string()); }
+            }
+            return Ok(Init::PtrList(lst));
         }
-        return Ok(Init::PtrList(lst));
+        let Ty::Array(_, elem) = ty else {
+            return Err(format!("an array initialiser for the non-array type `{ty:?}`"));
+        };
+        let mut elements = Vec::new();
+        for part in parts {
+            let part = part.trim_ascii();
+            if part.is_empty() { continue; }
+            let (element_ty, rest) = parse_type_prefix(part)?;
+            let init = parse_init(&element_ty, rest.trim_ascii())?;
+            let _ = &elem;
+            elements.push((element_ty, init));
+        }
+        let elem = elements.first().map(|(ty, _)| ty.clone()).unwrap_or_else(|| *elem.clone());
+        return Ok(Init::Arr(elem, elements.into_iter().map(|(_, init)| init).collect()));
     }
     Ok(Init::Zero)
 }
@@ -1074,6 +1128,14 @@ pub struct FnCtx<'a> {
     pub declares: &'a FxHashMap<&'a str, &'a Declare>,
     pub defines_sig: &'a FxHashMap<&'a str, (&'a Ty, Vec<&'a Ty>, bool)>, // name -> (ret, params, variadic)
     pub globals_set: &'a FxHashSet<&'a str>,
+    /// The globals this object itself defines. A shared object reads every other
+    /// one through the global offset table: the loader may place a symbol the
+    /// artifact does not define anywhere, so a PC-relative reference to it is a
+    /// relocation `ld` refuses in a shared object.
+    pub defined_globals: &'a FxHashSet<&'a str>,
+    /// Whether the artifact is a shared object (`--crate-type dylib`, `cdylib` or
+    /// `proc-macro`). An executable may address any symbol PC-relatively, and does.
+    pub shared: bool,
     pub phi_map: FxHashMap<String, Vec<(String, Ty, Vec<(Operand,String)>)>>,
     pub cur_block: String,
     pub alloca_vars: FxHashSet<&'a str>,
@@ -1164,7 +1226,7 @@ impl<'a> FnCtx<'a> {
         if self.is_agg(ty) {
             match op {
                 Operand::Var(v) => { let o=self.slot(v); self.asm.lea_r64_mem(RAX, Mem::BaseDisp(RBP,o)); }
-                Operand::Global(g) => { self.asm.lea_sym(RAX, g, RelocKind::Pc32); }
+                Operand::Global(g) => { self.global_addr(RAX, g); }
                 Operand::StructLit(fields) => { // materialize into a temp slot handled by caller via store_val; here: build in scratch slot
                     // caller should use store_to_slot; fallback: zero rax
                     self.asm.xor_eax_eax();
@@ -1198,7 +1260,7 @@ impl<'a> FnCtx<'a> {
             Operand::UInt(v) => self.load_imm64(*v as u64),
             Operand::Bool(b) => self.load_imm64(if *b {1} else {0}),
             Operand::Null => self.load_imm64(0),
-            Operand::Global(g) => { self.asm.lea_sym(RAX, g, RelocKind::Pc32); }
+            Operand::Global(g) => { self.global_addr(RAX, g); }
             Operand::Undef|Operand::Poison|Operand::ZeroInit => self.load_imm64(0),
             Operand::Float(f) => { // int context from float bits (bitcast-ish fallback)
                 if matches!(ty, Ty::I64) { self.load_imm64(f.to_bits()); } else { self.load_imm64(*f as i64 as u64); }
@@ -1299,7 +1361,7 @@ impl<'a> FnCtx<'a> {
         if matches!(ty, Ty::I128) {
             match op {
                 Operand::Var(v) => { let so=self.slot(v); self.asm.mov_r64_mem(RDX, Mem::BaseDisp(RBP,so+8)); self.asm.mov_r64_mem(RAX, Mem::BaseDisp(RBP,so)); }
-                Operand::Global(g) => { self.asm.lea_sym(RAX, g, RelocKind::Pc32); self.asm.mov_r64_r64(R11, RAX); self.asm.mov_r64_mem(RAX, Mem::Base(R11)); self.asm.mov_r64_mem(RDX, Mem::BaseDisp(R11, 8)); }
+                Operand::Global(g) => { self.global_addr(RAX, g); self.asm.mov_r64_r64(R11, RAX); self.asm.mov_r64_mem(RAX, Mem::Base(R11)); self.asm.mov_r64_mem(RDX, Mem::BaseDisp(R11, 8)); }
                 Operand::Undef|Operand::Poison|Operand::ZeroInit|Operand::Null => { self.asm.xor_eax_eax(); self.asm.xor_r64_r64(RDX, RDX); }
                 Operand::Int(x) => { self.asm.mov_r64_imm64(RAX, *x as u64); self.asm.mov_r64_imm64(RDX, (*x >> 64) as u64); }
                 Operand::UInt(x) => { self.asm.mov_r64_imm64(RAX, *x as u64); self.asm.mov_r64_imm64(RDX, (*x >> 64) as u64); }
@@ -1352,7 +1414,7 @@ impl<'a> FnCtx<'a> {
                     // pointer-to-global aggregate value: load its address then memcpy size bytes
                     let doff=self.slot(dest);
                     self.asm.lea_r64_mem(RDI, Mem::BaseDisp(RBP,doff));
-                    self.asm.lea_sym(RSI, g, RelocKind::Pc32);
+                    self.global_addr(RSI, g);
                     self.asm.mov_r64_imm32(RCX, dsz as i32);
                     self.asm.raw(&[0xF3,0xA4]);
                     return Ok(());
@@ -1440,7 +1502,7 @@ impl<'a> FnCtx<'a> {
     pub fn load_ptr_operand(&mut self, op: &Operand) -> Result<(), String> {
         match op {
             Operand::Var(v) => { let o=self.slot(v); if self.alloca_vars.contains(v.as_str()) { self.asm.lea_r64_mem(RAX, Mem::BaseDisp(RBP,o)); } else { self.asm.mov_r64_mem(RAX, Mem::BaseDisp(RBP,o)); } Ok(()) }
-            Operand::Global(g) => { self.asm.lea_sym(RAX, g, RelocKind::Pc32); Ok(()) }
+            Operand::Global(g) => { self.global_addr(RAX, g); Ok(()) }
             Operand::Null => { self.load_imm64(0); Ok(()) }
             Operand::Int(v) => { self.load_imm64(*v as u64); Ok(()) }
             Operand::UInt(v) => { self.load_imm64(*v as u64); Ok(()) }
@@ -1783,7 +1845,7 @@ fn relaid_pool(first: LoweredFn, pool: usize, sizes: &[u64], frame2: i32) -> Opt
     Some(LoweredFn { code, frame: frame2, pool_fields: Vec::new(), ..first })
 }
 
-pub fn lower_define(def: &Define, layouts: &Layouts, declares: &FxHashMap<&str, &Declare>, defines_sig: &FxHashMap<&str,(&Ty,Vec<&Ty>,bool)>, globals_set: &FxHashSet<&str>) -> Result<LoweredFn, String> {
+pub fn lower_define(def: &Define, layouts: &Layouts, declares: &FxHashMap<&str, &Declare>, defines_sig: &FxHashMap<&str,(&Ty,Vec<&Ty>,bool)>, globals_set: &FxHashSet<&str>, defined_globals: &FxHashSet<&str>, shared: bool) -> Result<LoweredFn, String> {
     // The temp pool's shape is only known once the body has been lowered — how
     // many temps it asks for and how wide each one is — and a body that outgrows
     // its pool would write past the frame into the saved registers. So lay the
@@ -1799,7 +1861,7 @@ pub fn lower_define(def: &Define, layouts: &Layouts, declares: &FxHashMap<&str, 
     // Temps are numbered from 0 so the count is the pool size with no offset;
     // the prologue's snapshot/sret slots live in a reserved region ahead of the
     // pool, never inside it.
-    let (first, needed, sizes) = lower_define_pass(def, layouts, declares, defines_sig, globals_set, TEMP_POOL_MIN, &[])?;
+    let (first, needed, sizes) = lower_define_pass(def, layouts, declares, defines_sig, globals_set, defined_globals, shared, TEMP_POOL_MIN, &[])?;
     // The second pass asks for `needed` slots at the widths the body materialized
     // into them, and lays out nothing else differently: the widths only move the
     // offsets of the slots behind them, and a slot past the floor pool is a slot
@@ -1823,7 +1885,7 @@ pub fn lower_define(def: &Define, layouts: &Layouts, declares: &FxHashMap<&str, 
             return Ok(patched);
         }
     }
-    let (fnout, again, grown) = lower_define_pass(def, layouts, declares, defines_sig, globals_set, pool, &sizes)?;
+    let (fnout, again, grown) = lower_define_pass(def, layouts, declares, defines_sig, globals_set, defined_globals, shared, pool, &sizes)?;
     if again as usize > pool { return Err(format!("{} outgrew its temp pool: {again} temps for {pool} slots", def.name)); }
     // A slot is sized from what the counting pass saw it hold; a second pass that
     // asked a slot for more than it was given would be writing over its
@@ -1879,7 +1941,7 @@ fn pool_bytes(pool: usize, widths: &[u64]) -> u64 {
     (0..pool).map(|i| slot_bytes(widths.get(i).copied().unwrap_or(0))).sum()
 }
 
-fn lower_define_pass(def: &Define, layouts: &Layouts, declares: &FxHashMap<&str, &Declare>, defines_sig: &FxHashMap<&str,(&Ty,Vec<&Ty>,bool)>, globals_set: &FxHashSet<&str>, pool: usize, tmp_sizes: &[u64]) -> Result<(LoweredFn, u32, Vec<u64>), String> {
+fn lower_define_pass(def: &Define, layouts: &Layouts, declares: &FxHashMap<&str, &Declare>, defines_sig: &FxHashMap<&str,(&Ty,Vec<&Ty>,bool)>, globals_set: &FxHashSet<&str>, defined_globals: &FxHashSet<&str>, shared: bool, pool: usize, tmp_sizes: &[u64]) -> Result<(LoweredFn, u32, Vec<u64>), String> {
     let mut asm = Asm::new();
     // Prepass: collect slots for params, allocas and SSA dests, then the
     // reserved prologue region, then the `__ntmpN` temp pool. The pool's
@@ -2000,7 +2062,7 @@ fn lower_define_pass(def: &Define, layouts: &Layouts, declares: &FxHashMap<&str,
     let is_main = def.name == "main";
     let ret_agg = is_main == false && is_agg_ty(&def.ret, layouts);
     let label_prefix = sanitize_label(&def.name);
-    let mut ctx = FnCtx { asm: &mut asm, layouts, slots, slot_ty, sret_reserved, snap_gp, snap_xmm, frame_size, is_main, sret_off: None, ret_ty: def.ret.clone(), label_prefix: label_prefix.clone(), tmp_counter: 0, label_counter: 100, tmp_sizes: Vec::new(), tmp_slot, declares, defines_sig, globals_set, phi_map: FxHashMap::default(), cur_block: String::new(), alloca_vars: def.blocks.iter().flat_map(|b| b.instrs.iter()).filter_map(|i| if let Instr::Alloca{dest,..}=i {Some(dest.as_str())} else {None}).collect() };
+    let mut ctx = FnCtx { asm: &mut asm, layouts, slots, slot_ty, sret_reserved, snap_gp, snap_xmm, frame_size, is_main, sret_off: None, ret_ty: def.ret.clone(), label_prefix: label_prefix.clone(), tmp_counter: 0, label_counter: 100, tmp_sizes: Vec::new(), tmp_slot, declares, defines_sig, globals_set, defined_globals, shared, phi_map: FxHashMap::default(), cur_block: String::new(), alloca_vars: def.blocks.iter().flat_map(|b| b.instrs.iter()).filter_map(|i| if let Instr::Alloca{dest,..}=i {Some(dest.as_str())} else {None}).collect() };
     // prologue
     ctx.asm.push_r(RBP);
     ctx.asm.mov_r64_r64(RBP, RSP);
@@ -2179,6 +2241,20 @@ fn lower_instr(ctx: &mut FnCtx, ins: &Instr) -> Result<(),String> {
         Instr::Unreachable => { ctx.asm.ud2(); Ok(()) }
     }
 }
+impl<'a> FnCtx<'a> {
+    /// The address of a global in `reg`, by the rule the artifact type asks for:
+    /// a PC-relative `lea` when this object binds the symbol, and a load from the
+    /// global offset table when a shared object does not — the loader may place a
+    /// symbol the artifact merely imports anywhere, so a PC-relative reference to
+    /// one is a relocation `ld` refuses in a shared object.
+    fn global_addr(&mut self, reg: u32, name: &str) {
+        match self.shared && !self.defined_globals.contains(name) {
+            true => self.asm.mov_r64_sym_got(reg, name),
+            false => self.asm.lea_sym(reg, name, RelocKind::Pc32),
+        }
+    }
+}
+
 fn lower_load(ctx: &mut FnCtx, dest: &str, ty: &Ty, src: &Operand, _atomic: bool) -> Result<(),String> {
     let dsz = ctx.sz(ty);
     if ctx.is_agg(ty) {
@@ -2829,7 +2905,7 @@ fn lower_extract(ctx: &mut FnCtx, dest: &str, ty: &Ty, val: &Operand, idx: u32) 
     if aggregate {
         match val {
             Operand::Var(v) => { let o = ctx.slot(v); ctx.asm.lea_r64_mem(R11, Mem::BaseDisp(RBP, o)); }
-            Operand::Global(g) => { ctx.asm.lea_sym(R11, g, RelocKind::Pc32); }
+            Operand::Global(g) => { ctx.global_addr(R11, g); }
             _ => return Err(format!("a field read of {val:?} has no address")),
         }
         if fty.is_float() { ctx.load_xmm0_from_mem(Mem::BaseDisp(R11, fo as i32), &fty); ctx.store_xmm0_to_slot(dest,&fty); }

@@ -291,6 +291,58 @@ fn a_missing_host_binary_is_a_coded_refusal_not_a_silent_fallback() {
 }
 
 #[test]
+fn a_host_of_another_release_is_a_coded_refusal_naming_both_sides() {
+    // A host from another release is a different build of `busty-macro-host`, and a
+    // test cannot start a second build of the workspace inside itself. The foreign
+    // end is a script that speaks the protocol and claims another identifier, which
+    // is what the compiler's half of the check has to refuse: the stale host beside
+    // a newer `bustc` is the case the check exists for, and it must never expand.
+    use std::os::unix::fs::PermissionsExt;
+    let dylib = common::fixture();
+    let invocation = Invocation::new(
+        "other_release",
+        "#[derive(Greeting)]\nstruct Greeter;\nfn main() { println!(\"unreachable\"); }\n",
+    );
+    let foreign = "busty-macro-host 0.0.1 protocol 1 rustc 0.0.1";
+    let stub = invocation.dir.join("other-release-host.sh");
+    std::fs::write(
+        &stub,
+        format!(
+            "#!/bin/sh\nread line\nprintf '\\036{{\"seq\":1,\"ok\":true,\"protocol\":\"{foreign}\",\"macros\":\"derive:Greeting\"}}\\n'\n"
+        ),
+    )
+    .expect("the stub host script");
+    std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).expect("the stub is executable");
+    let output = Command::new(bustc())
+        .arg("--crate-name")
+        .arg("derive_case")
+        .arg("--edition=2024")
+        .arg("--crate-type")
+        .arg("bin")
+        .arg(format!("--out-dir={}", invocation.dir.join("out").display()))
+        .arg("--emit=metadata")
+        .arg("--extern")
+        .arg(format!("hello_derive={}", dylib.display()))
+        .env("BUSTY_MACRO_HOST", &stub)
+        .arg(invocation.dir.join("main.rs"))
+        .output()
+        .expect("the compiler runs");
+    assert_eq!(output.status.code(), Some(1), "a refused build exits 1");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("BUSTY002"), "{stderr}");
+    assert!(!stderr.contains("BUSTY004"), "{stderr}");
+    assert!(stderr.contains(foreign), "the diagnostic does not name the host's release: {stderr}");
+    assert!(
+        stderr.contains("the proc-macro bridge is one release on both sides"),
+        "the diagnostic does not state the contract: {stderr}"
+    );
+    assert!(
+        stderr.contains(busty_macro_host::process::identity()),
+        "the diagnostic does not name this compiler's release: {stderr}"
+    );
+}
+
+#[test]
 fn a_derive_that_returns_a_deriving_struct_is_expanded_to_a_fixpoint() {
     let dylib = common::fixture();
     let build = Invocation::new("chain", "#[derive(Chain)]\nstruct Outer;\n")

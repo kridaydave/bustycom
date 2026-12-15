@@ -35,9 +35,9 @@ pub(super) const AREA: Area = Area {
 
 /// The two sequence walks a program can name: `core::slice::Iter` and
 /// `alloc::vec::IntoIter`. Both are declared in the prelude source (`pipeline`'s
-/// `core::slice` and `alloc::vec`) and spliced only for a crate that names one, so
-/// an absent def is a crate that never wrote the name rather than a missing
-/// declaration.
+/// `CORE_SLICE_ITER` and `ALLOC_VEC_INTO_ITER`) and spliced only for a crate that
+/// names one, so an absent def is a crate that never wrote the name rather than a
+/// missing declaration.
 fn locate(store: &Store, res: &Resolution, out: &mut Builtins) {
     out.slice_iter = item(store, res, &["core", "slice", "Iter"]);
     out.vec_into_iter = item(store, res, &["alloc", "vec", "IntoIter"])

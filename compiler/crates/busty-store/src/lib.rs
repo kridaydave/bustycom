@@ -640,6 +640,21 @@ pub enum Intrinsic {
     /// answers `None` here and an id that moves breaks nothing. Appended last so
     /// no existing id moves.
     CharEncodeUtf8,
+    /// `File`'s descriptor given back: one `close`, run from the value's glue.
+    /// Everything a `File` owns is the descriptor its constructor opened, so the
+    /// release is a kernel call rather than a block to free — and until this
+    /// existed nothing gave the descriptor back at all, so a program that opened
+    /// files in a loop failed `open` with `EMFILE`. Appended last so no existing
+    /// id moves.
+    FileClose,
+    /// `Command`'s description given back: the block `Command::new` allocated, the
+    /// program's copy, and every argument and environment word appended to it. One
+    /// `free` per word and two for the description's own fields, run from the
+    /// value's destructor. Until this existed nothing gave any of it back, so a
+    /// `Command` leaked its whole argument list — a block and a copy per word, per
+    /// `Command` the program ever built. Appended after `FileClose` so neither
+    /// landing moves the other's id. Appended last so no existing id moves.
+    CommandDrop,
 }
 
 impl Intrinsic {
@@ -834,6 +849,8 @@ impl Intrinsic {
             129 => Intrinsic::ThreadJoin,
             130 => Intrinsic::ThreadSleep,
             131 => Intrinsic::AvailableParallelism,
+            133 => Intrinsic::FileClose,
+            134 => Intrinsic::CommandDrop,
             // `101` and `102` are `CellGet` and `CellSet`'s enum positions, and no
             // code maps them: `from_code` answers `None` there, as it did before
             // the spec leaves were appended, because a `Cell` call is lowered from
@@ -966,14 +983,22 @@ pub const MAX_ARRAY_LEN: u64 = 65535;
 /// written length is held to. `[v; N]` is one value and one length: the *native*
 /// backend fills the array with a loop over the length, so it is handed one store and
 /// never a node per element, and the array's type is a length it multiplies rather
-/// than a list it enumerates. The `llvm` backend keeps [`MAX_ARRAY_LEN`]: it hands its
-/// module to clang, whose X86 instruction selection dies on an array past 65535
-/// elements however the fill is written, and it refuses such a function by name. Measured on the release binary, `[0u8; 524288]` (the
-/// 512 kB buffer `[0u8; 512 * 1024]` writes), `[0u8; 1048576]` and `[0i64; 100000]`
-/// assemble in 0.41 s and read back the value at both ends and the middle, at a flat
-/// 5.9–6.1 MB of compiler memory. The count alone is not the ceiling that matters —
-/// see [`MAX_REPEAT_BYTES`] — it is the cheap bound a count is refused at before any
-/// element type is read.
+/// than a list it enumerates. The `llvm` text backend writes the same loop into its
+/// module and copies a repeat-built array as bytes, so neither encoder lays out a node
+/// per element and this bound is the count's alone.
+///
+/// The `llvm` backend used to keep [`MAX_ARRAY_LEN`] here, refusing an over-long array
+/// by name because `clang`'s X86 instruction selection died past 65535 elements. That
+/// ceiling was the text form's, not `clang`'s: the copy of an array value out of the
+/// temporary a repeat fills was a `load` of the whole aggregate, and selection expands
+/// an aggregate load into one access per member — 524288 of them for `[0u8; 524288]`,
+/// which killed the pass. Copied as bytes (`copies_as_bytes` in `busty-codegen`), the
+/// same module assembles, and `conformance/corpus/arrays/large_byte_repeat.rs`,
+/// `large_i64_repeat.rs` and `repeat_bytes_at_bound.rs` — 524288, 100000 and 1048576
+/// elements — print the bytes `rustc` prints on both encoders.
+///
+/// The count alone is not the ceiling that matters — see [`MAX_REPEAT_BYTES`] — it is
+/// the cheap bound a count is refused at before any element type is read.
 pub const MAX_REPEAT_LEN: u64 = 1_048_576;
 
 /// The most bytes of element a repeat expression may frame: `count * size_of(elem)`.
@@ -1202,6 +1227,135 @@ impl FloatTy {
     }
 }
 
+/// What one of a primitive's own associated constants answers, with the type
+/// rustc gives it.
+///
+/// `u8::MAX`, `usize::BITS`, `f32::EPSILON` and the rest are inherent constants
+/// that no item declares, so every reader that meets one asks here rather than
+/// carrying its own copy of the table: the checker building an expression, the
+/// length folder, and the folder that folds a constant's initialiser. The
+/// question is asked of the *type*, never of the spelling, so `Mask::BITS` with
+/// `type Mask = u16;` answers what `u16::BITS` answers — and a reader that
+/// meets the primitive under a `use`d name answers it too.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum PrimConst {
+    /// A value of an integer type. `usize::BITS` is 64 at `u32`, which is the
+    /// type rustc gives the width, and `i128::MIN` is carried as `i128::MIN`
+    /// itself — one bit past what a positive `i128` holds — exactly as
+    /// [`IntTy::min`] answers it.
+    Int { value: i128, ty: Ty },
+    /// A value of a float type, widened to `f64`. Every one of `f32`'s four
+    /// value constants is exact there, so narrowing back to `f32` recovers its
+    /// bits.
+    Float { value: f64, ty: FloatTy },
+    /// A float with no finite value — `NAN`, `INFINITY`, `NEG_INFINITY` — as the
+    /// bit pattern of its own type: `from_bits` of that is the value, where a
+    /// written `inf`/`NaN` literal is the shape the finaliser lints.
+    FloatBits { bits: u64, ty: FloatTy },
+}
+
+impl PrimConst {
+    /// The type of the value: the integer's own width for `MIN` and `MAX`, and
+    /// the count's type for the constants rustc makes integers on a float.
+    pub fn ty(self) -> Ty {
+        match self {
+            PrimConst::Int { ty, .. } => ty,
+            PrimConst::Float { ty, .. } | PrimConst::FloatBits { ty, .. } => Ty::Float(ty),
+        }
+    }
+
+    /// The value when it is an integer, which is the only kind a length, an
+    /// array bound or a const-argument arithmetic can read.
+    pub fn int_value(self) -> Option<i128> {
+        match self {
+            PrimConst::Int { value, .. } => Some(value),
+            _ => None,
+        }
+    }
+}
+
+/// The primitive's own associated constant `name` on the primitive type `ty`:
+/// `u16::BITS`, `f32::EPSILON`. `None` when `ty` is not a primitive, or names
+/// no constant of that name.
+///
+/// The table is rustc's own: three constants on each of the twelve integers and
+/// fourteen on each of the two floats — the four values (`MAX`, `MIN`,
+/// `MIN_POSITIVE`, `EPSILON`), the seven counts (`RADIX`, `MANTISSA_DIGITS`,
+/// `DIGITS`, `MAX_EXP`, `MIN_EXP`, `MAX_10_EXP`, `MIN_10_EXP`) and the three
+/// non-finite values.
+pub fn primitive_const(ty: Ty, name: &str) -> Option<PrimConst> {
+    match ty {
+        Ty::Int(int) => {
+            let (value, ty) = match name {
+                "MIN" => (int.min(), Ty::Int(int)),
+                "MAX" => (int.max(), Ty::Int(int)),
+                // The width is a `u32` on every integer, `usize`'s included.
+                "BITS" => (i128::from(int.bits()), Ty::Int(IntTy::U32)),
+                _ => return None,
+            };
+            Some(PrimConst::Int { value, ty })
+        }
+        Ty::Float(float) => {
+            let wide = float == FloatTy::F64;
+            let count = |value: i32| PrimConst::Int { value: i128::from(value), ty: Ty::Int(IntTy::I32) };
+            let bits = |value: u32| PrimConst::Int { value: i128::from(value), ty: Ty::Int(IntTy::U32) };
+            let value = match name {
+                "RADIX" => return Some(bits(if wide { f64::RADIX } else { f32::RADIX })),
+                "MANTISSA_DIGITS" => {
+                    return Some(bits(if wide { f64::MANTISSA_DIGITS } else { f32::MANTISSA_DIGITS }))
+                }
+                "DIGITS" => return Some(bits(if wide { f64::DIGITS } else { f32::DIGITS })),
+                "MAX_EXP" => return Some(count(if wide { f64::MAX_EXP } else { f32::MAX_EXP })),
+                "MIN_EXP" => return Some(count(if wide { f64::MIN_EXP } else { f32::MIN_EXP })),
+                "MAX_10_EXP" => return Some(count(if wide { f64::MAX_10_EXP } else { f32::MAX_10_EXP })),
+                "MIN_10_EXP" => return Some(count(if wide { f64::MIN_10_EXP } else { f32::MIN_10_EXP })),
+                "MAX" => {
+                    if wide {
+                        f64::MAX
+                    } else {
+                        f64::from(f32::MAX)
+                    }
+                }
+                "MIN" => {
+                    if wide {
+                        f64::MIN
+                    } else {
+                        f64::from(f32::MIN)
+                    }
+                }
+                "MIN_POSITIVE" => {
+                    if wide {
+                        f64::MIN_POSITIVE
+                    } else {
+                        f64::from(f32::MIN_POSITIVE)
+                    }
+                }
+                "EPSILON" => {
+                    if wide {
+                        f64::EPSILON
+                    } else {
+                        f64::from(f32::EPSILON)
+                    }
+                }
+                "NAN" | "INFINITY" | "NEG_INFINITY" => {
+                    let bits = match (float, name) {
+                        (FloatTy::F32, "NAN") => u64::from(f32::NAN.to_bits()),
+                        (FloatTy::F32, "INFINITY") => u64::from(f32::INFINITY.to_bits()),
+                        (FloatTy::F32, _) => u64::from(f32::NEG_INFINITY.to_bits()),
+                        (FloatTy::F64, "NAN") => f64::NAN.to_bits(),
+                        (FloatTy::F64, "INFINITY") => f64::INFINITY.to_bits(),
+                        (FloatTy::F64, _) => f64::NEG_INFINITY.to_bits(),
+                    };
+                    return Some(PrimConst::FloatBits { bits, ty: float });
+                }
+                _ => return None,
+            };
+            Some(PrimConst::Float { value, ty: float })
+        }
+        _ => None,
+    }
+}
+
 /// The element of an array or a slice: a type small enough to sit inside a
 /// [`Ty`] without indirection, which is what keeps `Ty` `Copy` for the whole
 /// pipeline.
@@ -1397,10 +1551,17 @@ impl ElemTy {
     }
 
     pub fn ty(self, store: &Store) -> Ty {
+        self.ty_in(&store.pointees)
+    }
+
+    /// [`ty`](Self::ty) against the pointee table alone, for a phase that holds the
+    /// table and not the store: the backend keeps `&[Ty]` beside its module rather
+    /// than the store the table was built from.
+    pub fn ty_in(self, pointees: &[Ty]) -> Ty {
         match self.inline() {
             Some(ty) => ty,
             None => match self {
-                ElemTy::Vec(id) | ElemTy::Option(id) => store.pointee_of(id).unwrap_or(Ty::Unit),
+                ElemTy::Vec(id) | ElemTy::Option(id) => pointees.get(id as usize).copied().unwrap_or(Ty::Unit),
                 _ => unreachable!("only a container element is out of line"),
             },
         }
@@ -1460,7 +1621,99 @@ impl ElemTy {
     }
 }
 
+impl Ty {
+    /// Whether this type is a reference: the four shapes [`reference_layers`]
+    /// reads through, in one place so a caller asking "is this one?" cannot answer
+    /// it with a list that has drifted from the walk's.
+    pub fn is_reference(self) -> bool {
+        matches!(self, Ty::Ref { .. } | Ty::AppRef { .. } | Ty::RefTo { .. } | Ty::PrimRef { .. })
+    }
+}
+
+/// One reference layer between a value and the value behind it: what the layer
+/// points at, and whether it is a `&mut` (a layer that may be written through).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct ReferenceLayer {
+    pub ty: Ty,
+    pub mutable: bool,
+}
+
+/// Every reference layer between `ty` and the value behind it, outermost first;
+/// empty when `ty` is not a reference.
+///
+/// This is the one answer to "what is behind this reference, if anything", and it
+/// is here rather than in each phase because three phases ask it — the checker
+/// decides what a pattern binds, MIR how many dereferences the scrutinee's place
+/// carries, and the backend how many pointer loads its tag and payload reads
+/// need — and four copies of the walk (one of them missing a shape) is what
+/// produced a wrong-code bug: `match &n { 0 }` printing `other` where rustc
+/// printed `zero`. `pointees` is the store's row table, which is where the
+/// pointee of a `&Option<T>` or a `&Vec<T>` lives; every other layer names its
+/// own pointee.
+pub fn reference_layers(ty: Ty, pointees: &[Ty]) -> Vec<ReferenceLayer> {
+    let mut layers = Vec::new();
+    let mut ty = ty;
+    while let Some(layer) = reference_layer(ty, pointees) {
+        layers.push(layer);
+        ty = layer.ty;
+    }
+    layers
+}
+
+/// What one reference layer of `ty` points at, and whether it is a `&mut`; `None`
+/// when `ty` is not a reference. The step [`reference_layers`] repeats.
+pub fn reference_layer(ty: Ty, pointees: &[Ty]) -> Option<ReferenceLayer> {
+    let (ty, mutable) = match ty {
+        Ty::Ref { def, mutable } => (Ty::Adt(def), mutable),
+        Ty::AppRef { app, mutable } => (Ty::App(app), mutable),
+        Ty::RefTo { pointee, mutable } => (pointees.get(pointee as usize).copied()?, mutable),
+        // A value carried inline — a tuple, a struct, an `Option`, a scalar — is a
+        // `PrimRef`, and what is behind it is the pointee its element names.
+        Ty::PrimRef { elem, mutable } => (elem.ty_in(pointees), mutable),
+        _ => return None,
+    };
+    Some(ReferenceLayer { ty, mutable })
+}
+
+/// The layers a *pattern* over `ty` is read through: [`reference_layers`], with the
+/// checker's rule about which `PrimRef` layers a pattern may match through.
+///
+/// A value carried inline — `&5`, `&true`, `&(1, 2)`, `&E` — is a `PrimRef`, and a
+/// pattern reads the value the address names: a structural shape's tests walk the
+/// place the dereference names (`Discriminant`, `OptionTag`) or need no test at
+/// all, and a scalar's verdict is a literal or a range, which MIR reads through the
+/// same dereference into a temporary. What is not read is a view (`&str`,
+/// `&[u8]`) or a header behind a second pointer (`&String`, `&Vec<T>`): what their
+/// pointer names is a buffer, and two or three words read out of it are not the
+/// value. That rule is the difference between this walk and
+/// [`reference_layers`], which answers the shape without asking what a pattern may
+/// do with it.
+pub fn pattern_layers(ty: Ty, pointees: &[Ty]) -> Vec<ReferenceLayer> {
+    let mut layers = Vec::new();
+    let mut ty = ty;
+    loop {
+        let Some(layer) = reference_layer(ty, pointees) else { break };
+        if matches!(ty, Ty::PrimRef { .. }) && !pattern_pointee_shape(layer.ty) {
+            break;
+        }
+        layers.push(layer);
+        ty = layer.ty;
+    }
+    layers
+}
+
+/// Whether a pattern may be matched through a `PrimRef` that names this type: a
+/// struct or enum, a tuple, an `Option`, or a scalar.
+fn pattern_pointee_shape(ty: Ty) -> bool {
+    matches!(ty, Ty::Adt(_) | Ty::Tuple(_) | Ty::Option { .. } | Ty::Bool | Ty::Char | Ty::Int(_) | Ty::Float(_))
+}
+
+fn is_scalar(ty: Ty) -> bool {
+    matches!(ty, Ty::Int(_) | Ty::Float(_) | Ty::Bool | Ty::Char)
+}
+
 /// The auto-trait bounds written beside a trait object's own trait: `dyn
+/// StdError + Send + Sync`. They are a promise about the value that no vtable/// The auto-trait bounds written beside a trait object's own trait: `dyn
 /// StdError + Send + Sync`. They are a promise about the value that no vtable
 /// entry answers — every type this build names holds all three, so the object
 /// keeps one shape — and they are part of the type's identity all the same:
@@ -2217,6 +2470,50 @@ pub enum AdtKind {
     Union,
 }
 
+/// One `static`'s compile-time initialiser, as a value tree.
+///
+/// A `static`'s initialiser is evaluated where it is declared, not where it is
+/// read: the value it starts with is data in the object, and every body that
+/// names the static reads that one place. The tree is untyped — the declared
+/// [`Ty`](crate::Ty) and the type's layout say where each part goes — so an
+/// aggregate is its fields in declaration order, exactly as codegen lays them
+/// out.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ConstData {
+    /// An integer as its **bit pattern**, with the type it was written or coerced
+    /// at: `i128` cannot say whether `-1` is `u32::MAX`, and a folded value that
+    /// cannot say makes `>>`, `/`, `%` and `<` guess.
+    Int(i128, IntTy),
+    Bool(bool),
+    Char(u32),
+    Unit,
+    /// A struct's fields in declaration order, a tuple's elements, an array's.
+    Agg(Vec<ConstData>),
+    /// An enum value: the variant's index, then that variant's payload in
+    /// declaration order.
+    Variant(u32, Vec<ConstData>),
+    /// `[value; len]`: one value repeated.
+    Repeat(Box<ConstData>, u64),
+    /// `Option<T>`: the payload when the tag is set. `Option` is a builtin here
+    /// rather than a declared enum, so its value is its own node: an `i1` and the
+    /// payload's bytes.
+    Option(Option<Box<ConstData>>),
+    /// The bytes of a string or byte-string literal. How they are spelled is the
+    /// *type's* answer — a `&str` is the array's address beside its length, a
+    /// `[u8; N]` is the bytes themselves, a `&[u8]` / `&[u8; N]` is an address —
+    /// so the value stays the bytes and the emitter places them.
+    Bytes(Vec<u8>),
+}
+
+/// One module-level `static` with real storage: its declared type and the value
+/// it is initialised with.
+#[derive(Clone, Debug)]
+pub struct Global {
+    pub def: DefId,
+    pub ty: Ty,
+    pub value: ConstData,
+}
+
 #[derive(Clone, Debug)]
 pub struct FieldDef {
     /// The field's name: `None` for a tuple field, which is reached by index.
@@ -2481,6 +2778,13 @@ pub struct Store {
     pub bytes_view: Vec<(DefId, u32)>,
     /// The prelude's own types, once registration has resolved them.
     pub prelude: Option<Prelude>,
+    /// Every module-level `static` that has storage: its declared type and the
+    /// value its initialiser folded to. A `static` is one place for the whole
+    /// program, so its initialiser is evaluated at compile time and the value is
+    /// emitted as the global's initialiser — one address, no per-body copy. Like
+    /// `vtables` this is never truncated, because a body emitted later names the
+    /// same row.
+    pub globals: Vec<Global>,
     /// The methods the prelude declares and this build does not build, as
     /// `(def, owner, method, why)`: a call to one refuses **at the call site**,
     /// naming the method the program wrote — `Duration::checked_add`, not the
@@ -2536,6 +2840,23 @@ impl Store {
     pub fn add_def(&mut self, row: DefRow) -> DefId {
         self.defs.push(row);
         (self.defs.len() - 1) as DefId
+    }
+
+    /// The row of [`Store::globals`] a `static`'s def was given storage in.
+    pub fn global_of(&self, def: DefId) -> Option<u32> {
+        self.globals.iter().position(|global| global.def == def).map(|index| index as u32)
+    }
+
+    /// Give a `static` storage, or answer the row it already has. A static is
+    /// evaluated once, where it is declared; a second reader names the same row.
+    pub fn add_global(&mut self, global: Global) -> u32 {
+        match self.global_of(global.def) {
+            Some(index) => index,
+            None => {
+                self.globals.push(global);
+                (self.globals.len() - 1) as u32
+            }
+        }
     }
 
     pub fn push_hir(&mut self, node: HirNode) -> HirId {
@@ -2642,6 +2963,18 @@ impl Store {
     /// What a [`Ty::Box`] or a [`Ty::Ptr`] points at.
     pub fn pointee_of(&self, index: u32) -> Option<Ty> {
         self.pointees.get(index as usize).copied()
+    }
+
+    /// Every reference layer between `ty` and the value behind it, outermost
+    /// first; empty when `ty` is not a reference. See [`reference_layers`].
+    pub fn reference_layers(&self, ty: Ty) -> Vec<ReferenceLayer> {
+        reference_layers(ty, &self.pointees)
+    }
+
+    /// The layers a *pattern* over `ty` is read through — [`reference_layers`],
+    /// stopping before a scalar. See [`pattern_layers`].
+    pub fn pattern_layers(&self, ty: Ty) -> Vec<ReferenceLayer> {
+        pattern_layers(ty, &self.pointees)
     }
 
     /// The row a pointee type already has, for a reader that names a
@@ -2869,6 +3202,66 @@ impl Footprint for Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The one walk the checker, MIR and the backend read a pattern's scrutinee
+    /// through. Every shape it must answer, and the two rules a caller leans on: a
+    /// layer says whether it is `&mut`, and a scalar behind a reference is not read
+    /// through at all.
+    #[test]
+    fn the_reference_walk_answers_every_shape_once() {
+        fn share(store: &mut Store, ty: Ty) -> Ty {
+            Ty::RefTo { pointee: store.intern_pointee(ty), mutable: false }
+        }
+        let mut store = Store::new();
+        let file = store.add_file("a.rs", 10).unwrap();
+        let def = store.add_def(DefRow { file, ..DefRow::default() });
+        let tuple = store.intern_tuple(&[Ty::Int(IntTy::I64), Ty::Int(IntTy::I64)]);
+        let char_ref = share(&mut store, Ty::Char);
+        let inner = share(&mut store, Ty::Bool);
+        let twin = share(&mut store, inner);
+
+        // Not a reference: no layers, and a pattern matches the value itself.
+        assert!(store.reference_layers(Ty::Int(IntTy::I64)).is_empty());
+        assert!(store.pattern_layers(Ty::Int(IntTy::I64)).is_empty());
+
+        // A struct reference: one layer, and the mutability is the layer's own.
+        assert_eq!(
+            store.reference_layers(Ty::Ref { def, mutable: true }),
+            vec![ReferenceLayer { ty: Ty::Adt(def), mutable: true }]
+        );
+
+        // A reference to a value carried inline is a `PrimRef`, whose pointee is the
+        // element's own type — the shape a `&(i64, i64)` is.
+        assert_eq!(
+            store.reference_layers(Ty::PrimRef { elem: ElemTy::Tuple(tuple), mutable: false }),
+            vec![ReferenceLayer { ty: Ty::Tuple(tuple), mutable: false }]
+        );
+
+        // A reference inside a reference: both layers, outermost first.
+        assert_eq!(
+            store.reference_layers(twin),
+            vec![
+                ReferenceLayer { ty: inner, mutable: false },
+                ReferenceLayer { ty: Ty::Bool, mutable: false },
+            ]
+        );
+
+        // A scalar behind a reference *is* read through for a pattern: its verdict
+        // is a literal or a range, and MIR reads that test through the same
+        // dereference into a temporary, so the comparison lands on the value and
+        // not on the address.
+        assert_eq!(store.reference_layers(char_ref).len(), 1);
+        assert_eq!(store.pattern_layers(char_ref).len(), 1);
+        assert_eq!(store.pattern_layers(twin).len(), 2);
+
+        // What a pattern does *not* read through is a header behind a second
+        // pointer: what its address names is a buffer, and two or three words out
+        // of it are not the value. This is the one rule that separates the pattern
+        // walk from the shape walk, and the reason both exist.
+        let header = Ty::PrimRef { elem: ElemTy::String, mutable: false };
+        assert_eq!(store.reference_layers(header).len(), 1);
+        assert!(store.pattern_layers(header).is_empty());
+    }
 
     #[test]
     fn the_hir_row_is_sixteen_bytes() {

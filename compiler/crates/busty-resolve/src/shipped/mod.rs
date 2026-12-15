@@ -177,6 +177,12 @@ pub struct Builtins {
     /// reason `chars()` goes through `Chars::from_text`.
     pub str_is_char_boundary: Option<DefId>,
     pub char_len_utf8: Option<DefId>,
+    /// `core::slice::Iter`: the borrowed walk of a slice, declared in the prelude
+    /// source's `core::slice` and built by the checker where a sequence's own
+    /// `.iter()` sits in a position that names it (`typeck`'s `slice_iter_value`).
+    /// It is not a `BuiltinKind` template: nothing here lowers it by name, so the
+    /// checker instantiates it at the caller's element itself.
+    pub slice_iter: Option<DefId>,
 }
 
 impl Builtins {

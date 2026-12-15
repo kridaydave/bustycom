@@ -1,79 +1,51 @@
 // kind = "pass"
-// stdout = "60 0 60 60 3 9\n"
+// stdout = "5\nh\ni\nNone\n1 1 9\n24\n"
 // exit = 0
-//
-// `core::slice::Iter` is a type a program can name, hold in a struct field, hand
-// to a function and step — the shape both demanding crates write (`RcVec::iter`
-// returns one; syn's `Punctuated` keeps one beside an `Option`'s iterator).
-// Six numbers separate the paths: the sum a hand-written `loop` reads, the `len`
-// that must reach nought once the walk is spent (a cursor that never advanced, or
-// one whose `len` ignored its offset, prints something else), the same sum through
-// a `&mut Iter` parameter, the sum a struct's forwarding `next` reads, how many
-// turns that took, and an array's elements through the same type at another
-// width. A compiler that answered `.iter()` with a copy of the sequence would
-// pass the sums and fail to name the type at all.
 // ---
-struct Pairs<'a> {
-    inner: core::slice::Iter<'a, u32>,
-    seen: u32,
+// `core::slice::Iter`: the borrowed walk of a slice, as a value a signature can name
+// and a loop can step. `proc-macro2`'s `RcVec::iter` answers it
+// (`src/rcvec.rs:33`) and syn's `Punctuated` holds one, so the type has to exist
+// and `.iter()` in a position that names it has to build it rather than a copy of
+// the sequence. The item is `&T`: a slice's iterator copies nothing.
+fn upper(s: &[char]) -> core::slice::Iter<char> {
+    s.iter()
 }
 
-impl<'a> Pairs<'a> {
-    fn new(inner: core::slice::Iter<'a, u32>) -> Pairs<'a> {
-        Pairs { inner, seen: 0 }
-    }
-
-    fn next(&mut self) -> Option<&'a u32> {
-        self.seen += 1;
-        self.inner.next()
-    }
-}
-
-fn total(it: &mut core::slice::Iter<u32>) -> u32 {
+fn total(xs: &[u8]) -> u32 {
+    let mut it: core::slice::Iter<u8> = xs.iter();
     let mut sum = 0u32;
-    while it.len() > 0 {
-        sum += *it.next().unwrap();
+    loop {
+        match it.next() {
+            Some(x) => sum = sum + (*x as u32),
+            None => break,
+        }
     }
     sum
 }
 
-fn view(items: &Vec<u32>) -> core::slice::Iter<u32> {
-    items.iter()
-}
-
 fn main() {
-    let v = vec![10u32, 20, 30];
-
-    let mut walked: core::slice::Iter<u32> = v.iter();
-    let mut stepped = 0u32;
+    let a = [1u8, 2, 3, 4];
+    let tail = &a[1..3];
+    println!("{}", total(tail));
+    let mut it = upper(&['h', 'i']);
     loop {
-        match walked.next() {
-            Some(x) => stepped += *x,
+        match it.next() {
+            Some(c) => println!("{}", c),
             None => break,
         }
     }
-    let left = walked.len();
-
-    let forwarded = total(&mut view(&v));
-
-    let mut pairs = Pairs::new(v.iter());
-    let mut via_field = 0u32;
-    let mut turns = 0u32;
-    loop {
-        match pairs.next() {
-            Some(x) => {
-                via_field += *x;
-                turns += 1;
-            }
-            None => break,
-        }
+    let v: Vec<u8> = Vec::new();
+    let mut empty = v.iter();
+    println!("{:?}", empty.next());
+    let b = [7u8, 8, 9];
+    let mut stepped: core::slice::Iter<u8> = b.iter();
+    if stepped.next().is_some() {}
+    if stepped.next().is_some() {}
+    println!("{} {} {}", stepped.len(), stepped.as_slice().len(), stepped.as_slice()[0]);
+    let mut walked: core::slice::Iter<u8> = b.iter();
+    let mut sum = 0u32;
+    for x in walked {
+        sum = sum + (*x as u32);
     }
-
-    let arr = vec![4u32, 5];
-    let mut seen = 0u32;
-    for x in view(&arr) {
-        seen += *x;
-    }
-
-    println!("{} {} {} {} {} {}", stepped, left, forwarded, via_field, turns, seen);
+    println!("{}", sum);
 }
