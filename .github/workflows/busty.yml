@@ -622,6 +622,11 @@ jobs:
       # be made is a lane that runs (see the decider below).
       peak: ${{ steps.peak.outputs.peak }}
       peak_reason: ${{ steps.peak.outputs.peak_reason }}
+      # A small number this run can be placed in a concurrency group by. GitHub's
+      # expression language has no arithmetic — no `%`, no `format` that can slice — so a
+      # group key with a bounded fan-out has to be computed where arithmetic exists, which
+      # is this shell. `in-process` reads it: see the group on that job.
+      slot: ${{ steps.peak.outputs.slot }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -666,6 +671,12 @@ jobs:
         run: |
           set -uo pipefail
           decide() { printf 'peak=%s\npeak_reason=%s\n' "$1" "$2" >> "$GITHUB_OUTPUT"; }
+          # Written before anything can `exit 0`, because the lane that reads it does not
+          # care why this step finished. Four lanes, not more: tonight's burst ran five runs
+          # at once and the arm held 6 of the 17 slots in use (20.3 of the 123 pool-minutes
+          # in the window), so four arms is the most the pool can be asked for while the
+          # required pair keeps its three-second starts.
+          echo "slot=$(( ${GITHUB_RUN_ID:-0} % 4 ))" >> "$GITHUB_OUTPUT"
           if [ "${GITHUB_EVENT_NAME:-}" != "pull_request" ]; then
             decide run "a ${GITHUB_EVENT_NAME:-unknown} run measures the trunk"
             exit 0
@@ -1217,11 +1228,41 @@ jobs:
     # merge commit, and this lane is not a required check, so nothing in the queue waits on
     # it — adding 8-12 minutes per batch would buy a second reading of the same corpus at
     # the price of every queued pull request's gate.
-    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || github.event_name == 'pull_request'
+    # `always()` because this job now needs `build` for its concurrency slot, and `build`
+    # itself is rescued by one: GitHub skips a job whose *transitive* `needs` was skipped
+    # even when its own `if` is true, and a skipped lane reads as a passing one (#608, and
+    # the test that guards it). `needs.build.result == 'success'` is the other half of that
+    # contract: a red build has no artifact to answer about, and 11 minutes of the pool
+    # behind a red run measures nothing. Neither clause is a label — the arm still runs on
+    # every unlabelled pull request, which is the whole reason it exists.
+    if: always() && needs.build.result == 'success' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || github.event_name == 'pull_request')
     # `GRADED_RUNNER`, not the anchor: the `llvm` feature links LLVM 23's development
     # headers, which the box does not have, and no `--features llvm` build on it has been
     # green. Every pull request asks for this lane, so it is hosted for every pull request.
     runs-on: *graded-runner
+    # A burst cap that cannot cancel anything, applied to the arm alone rather than to the
+    # run. Measured after the routing change landed: the account's 20 concurrent jobs serve
+    # about 45 pull-request runs an hour, tonight's dispatch reached 123, and this lane is
+    # the pool's largest single tenant — 20.3 of the 123 pool-minutes in one window, six of
+    # the seventeen slots in use, for a check no merge waits on. Bounding it frees slots for
+    # `selftest` and `memory` during a burst instead of making the required pair queue.
+    #
+    # `cancel-in-progress: false` is the whole point: a job that finds its lane taken waits
+    # as `queued` and then runs, so a cancelled lane never has to be read as a verdict. And
+    # the group is on this job, not on the workflow, so a held arm holds nothing else: the
+    # required pair never waits behind it and never goes unreported.
+    #
+    # Four lanes: `build` computes `slot` from the run id, because GitHub's expression
+    # language has no arithmetic and a group key with a bounded fan-out cannot be written
+    # without it. Collisions are expected and cheap — a shard that two runs share runs their
+    # arms one after the other, which is exactly the queueing this is for.
+    #
+    # `needs: build` is what makes the key readable, and it is 31 s of a walk that this lane
+    # already spends 11 minutes on.
+    concurrency:
+      group: llvm-arm-${{ needs.build.outputs.slot }}
+      cancel-in-progress: false
+    needs: build
     # The cold `--features llvm` build links `libLLVM-23`, then one corpus run.
     timeout-minutes: 30
     # `direct` is the in-process assembler, no helper involved; `helper` is the same
