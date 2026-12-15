@@ -14,13 +14,22 @@
 use busty_store::{AdtKind, ConstData, DefId, FieldName, Store};
 use busty_syntax::{BodyTree, ExprKind, ExprTree, StmtForm, UnOp};
 
-use crate::{LenMiss, ModuleId, Namespace, Resolution};
+use crate::{LenMiss, LenVal, ModuleId, Namespace, Resolution};
 
 /// How deep one `const fn` body may call another while folding a `static`.
 const MAX_DEPTH: usize = 64;
 
 /// The parameters and bindings one evaluation has values for, innermost last.
 type Env = Vec<(String, ConstData)>;
+
+/// What the initialiser is written in: its module, and — inside a `const fn` of an
+/// `impl` — the type `Self` names, so `Self::splat64(..)` resolves the way
+/// `Data::splat64(..)` does.
+#[derive(Clone, Copy)]
+struct Ctx {
+    module: ModuleId,
+    self_def: Option<DefId>,
+}
 
 /// Fold a `static`'s initialiser, declared in `module`.
 pub(crate) fn fold(
@@ -31,13 +40,14 @@ pub(crate) fn fold(
     seen: &mut Vec<busty_store::DefId>,
 ) -> Result<ConstData, LenMiss> {
     let mut env: Env = Vec::new();
-    expr(store, res, module, value, &mut env, seen, 0)
+    let ctx = Ctx { module, self_def: None };
+    expr(store, res, ctx, value, &mut env, seen, 0)
 }
 
 fn body(
     store: &mut Store,
     res: &mut Resolution,
-    module: ModuleId,
+    ctx: Ctx,
     body: &BodyTree,
     env: &mut Env,
     seen: &mut Vec<busty_store::DefId>,
@@ -51,11 +61,11 @@ fn body(
                     env.truncate(base);
                     return Err(LenMiss::Refused("a `let` with no initializer in a `const fn`".to_owned()));
                 };
-                let value = expr(store, res, module, init, env, seen, depth)?;
+                let value = expr(store, res, ctx, init, env, seen, depth)?;
                 env.push((payload.name.clone(), value));
             }
             StmtForm::Expr(e) => {
-                expr(store, res, module, e, env, seen, depth)?;
+                expr(store, res, ctx, e, env, seen, depth)?;
             }
             other => {
                 env.truncate(base);
@@ -66,7 +76,7 @@ fn body(
         }
     }
     let value = match &body.tail {
-        Some(tail) => expr(store, res, module, tail, env, seen, depth),
+        Some(tail) => expr(store, res, ctx, tail, env, seen, depth),
         None => Err(LenMiss::Refused("a `const fn` that returns no value, which a `static` cannot hold".to_owned())),
     };
     env.truncate(base);
@@ -76,7 +86,7 @@ fn body(
 fn expr(
     store: &mut Store,
     res: &mut Resolution,
-    module: ModuleId,
+    ctx: Ctx,
     e: &ExprTree,
     env: &mut Env,
     seen: &mut Vec<busty_store::DefId>,
@@ -92,7 +102,7 @@ fn expr(
         ExprKind::Str(text) => Ok(ConstData::Bytes(text.as_bytes().to_vec())),
         ExprKind::ByteStr(bytes) => Ok(ConstData::Bytes(bytes.clone())),
         // `*b"…"`: the array itself, byte by byte.
-        ExprKind::Unary(UnOp::Deref, inner) => match expr(store, res, module, inner, env, seen, depth)? {
+        ExprKind::Unary(UnOp::Deref, inner) => match expr(store, res, ctx, inner, env, seen, depth)? {
             ConstData::Bytes(bytes) => Ok(ConstData::Agg(bytes.into_iter().map(|byte| ConstData::Int(i128::from(byte))).collect())),
             _ => Err(LenMiss::Refused("a dereference of a value that is not a literal's bytes".to_owned())),
         },
@@ -106,40 +116,75 @@ fn expr(
         ExprKind::Path(payload) if payload.segments.len() == 1 => {
             match env.iter().rev().find(|(name, _)| name == &payload.segments[0]) {
                 Some((_, value)) => Ok(value.clone()),
-                None => path_value(store, res, module, &payload.segments, seen),
+                None => path_value(store, res, ctx, &payload.segments, seen),
             }
         }
-        ExprKind::Path(payload) => path_value(store, res, module, &payload.segments, seen),
+        ExprKind::Path(payload) => path_value(store, res, ctx, &payload.segments, seen),
         // Arithmetic, comparisons and casts over scalars are what the length
         // folder already folds; an aggregate built by hand is below.
-        ExprKind::Unary(UnOp::Neg | UnOp::Not, _) | ExprKind::Binary(..) | ExprKind::Cast(_) => {
-            scalar(store, res, module, e)
+        // Arithmetic over values this evaluation already knows: the operands are
+        // folded first, so `Self::splat64(v) >> 32` is an operator over a folded
+        // call rather than the scalar folder meeting a call it cannot read.
+        ExprKind::Binary(op, left, right) => {
+            let folded = (|| {
+                let left = expr(store, res, ctx, left, env, seen, depth)?;
+                let right = expr(store, res, ctx, right, env, seen, depth)?;
+                let (Some(left), Some(right)) = (len_of(&left), len_of(&right)) else {
+                    return Err(LenMiss::Refused("an operand that is not a number".to_owned()));
+                };
+                crate::len_binary(*op, left, right).map(data_of)
+            })();
+            folded.or_else(|_| scalar(store, res, ctx, e))
         }
-        ExprKind::If(payload) => match expr(store, res, module, &payload.cond, env, seen, depth)? {
-            ConstData::Bool(true) => body(store, res, module, &payload.then, env, seen, depth),
+        ExprKind::Unary(op @ (UnOp::Neg | UnOp::Not), inner) => {
+            let folded = (|| {
+                let value = expr(store, res, ctx, inner, env, seen, depth)?;
+                let value = len_of(&value).ok_or_else(|| LenMiss::Refused("an operand that is not a number".to_owned()))?;
+                let negated = match (op, value) {
+                    (UnOp::Neg, LenVal::Int(v)) => {
+                        v.checked_neg().map(LenVal::Int).ok_or_else(|| LenMiss::Refused("its value overflows an `i128`".to_owned()))?
+                    }
+                    (UnOp::Not, LenVal::Int(v)) => LenVal::Int(!v),
+                    (UnOp::Not, LenVal::Bool(v)) => LenVal::Bool(!v),
+                    _ => return Err(LenMiss::Refused("the operator over this value".to_owned())),
+                };
+                Ok(data_of(negated))
+            })();
+            folded.or_else(|_| scalar(store, res, ctx, e))
+        }
+        ExprKind::Cast(cast) => {
+            let folded = (|| {
+                let value = expr(store, res, ctx, &cast.value, env, seen, depth)?;
+                let value = len_of(&value).ok_or_else(|| LenMiss::Refused("an operand that is not a number".to_owned()))?;
+                crate::len_cast(value, &cast.ty).map(data_of)
+            })();
+            folded.or_else(|_| scalar(store, res, ctx, e))
+        }
+        ExprKind::If(payload) => match expr(store, res, ctx, &payload.cond, env, seen, depth)? {
+            ConstData::Bool(true) => body(store, res, ctx, &payload.then, env, seen, depth),
             ConstData::Bool(false) => match &payload.otherwise {
-                Some(other) => expr(store, res, module, other, env, seen, depth),
+                Some(other) => expr(store, res, ctx, other, env, seen, depth),
                 None => Err(LenMiss::Refused("an `if` with no `else` in a `static`".to_owned())),
             },
             _ => Err(LenMiss::Refused("an `if` whose condition is not a `bool`".to_owned())),
         },
-        ExprKind::Block(block) => body(store, res, module, block, env, seen, depth),
+        ExprKind::Block(block) => body(store, res, ctx, block, env, seen, depth),
         ExprKind::Tuple(elements) => {
             let mut members = Vec::with_capacity(elements.len());
             for element in elements {
-                members.push(expr(store, res, module, element, env, seen, depth)?);
+                members.push(expr(store, res, ctx, element, env, seen, depth)?);
             }
             Ok(ConstData::Agg(members))
         }
         ExprKind::Array { elements } => {
             let mut members = Vec::with_capacity(elements.len());
             for element in elements {
-                members.push(expr(store, res, module, element, env, seen, depth)?);
+                members.push(expr(store, res, ctx, element, env, seen, depth)?);
             }
             Ok(ConstData::Agg(members))
         }
         ExprKind::Repeat { value, len, len_span } => {
-            let len = match crate::array_len_value(store, res, module, len) {
+            let len = match crate::array_len_value(store, res, ctx.module, len) {
                 crate::LenFold::Value(len) => len,
                 crate::LenFold::Waiting => return Err(LenMiss::Waiting),
                 crate::LenFold::Refused(reason) => {
@@ -147,11 +192,11 @@ fn expr(
                 }
             };
             let _ = len_span;
-            let value = expr(store, res, module, value, env, seen, depth)?;
+            let value = expr(store, res, ctx, value, env, seen, depth)?;
             Ok(ConstData::Repeat(Box::new(value), len))
         }
         ExprKind::StructLit(literal) => {
-            let Some((def, variant)) = adt_of_path(store, res, module, &literal.path, literal.path_span) else {
+            let Some((def, variant)) = adt_of_path(store, res, ctx, &literal.path, literal.path_span) else {
                 return Err(LenMiss::Refused(format!(
                     "the literal `{} {{ … }}`, whose type this evaluation cannot name",
                     literal.path.join("::")
@@ -173,7 +218,7 @@ fn expr(
                         literal.path.join("::")
                     )));
                 };
-                let value = expr(store, res, module, written, env, seen, depth)?;
+                let value = expr(store, res, ctx, written, env, seen, depth)?;
                 members[index as usize] = Some(value);
             }
             let mut payload = Vec::with_capacity(fields.len());
@@ -197,17 +242,35 @@ fn expr(
                 }
             })
         }
-        ExprKind::Call(call) => call_value(store, res, module, call, env, seen, depth),
+        ExprKind::Call(call) => call_value(store, res, ctx, call, env, seen, depth),
         other => Err(LenMiss::Refused(format!(
             "`{other:?}` in a `static` this build evaluates"
         ))),
     }
 }
 
+/// One folded value as the arithmetic folder's own scalar, when it is one.
+fn len_of(value: &ConstData) -> Option<crate::LenVal> {
+    match value {
+        ConstData::Int(v) => Some(LenVal::Int(*v)),
+        ConstData::Bool(v) => Some(LenVal::Bool(*v)),
+        ConstData::Unit => Some(LenVal::Unit),
+        _ => None,
+    }
+}
+
+fn data_of(value: crate::LenVal) -> ConstData {
+    match value {
+        LenVal::Int(v) => ConstData::Int(v),
+        LenVal::Bool(v) => ConstData::Bool(v),
+        LenVal::Unit => ConstData::Unit,
+    }
+}
+
 /// A scalar expression through the folder lengths already use: a `static`'s
 /// arithmetic is the same arithmetic an array length is.
-fn scalar(store: &mut Store, res: &mut Resolution, module: ModuleId, e: &ExprTree) -> Result<ConstData, LenMiss> {
-    match crate::const_scalar_value(store, res, module, e) {
+fn scalar(store: &mut Store, res: &mut Resolution, ctx: Ctx, e: &ExprTree) -> Result<ConstData, LenMiss> {
+    match crate::const_scalar_value(store, res, ctx.module, e) {
         crate::ScalarFold::Int(value) => Ok(ConstData::Int(value)),
         crate::ScalarFold::Bool(value) => Ok(ConstData::Bool(value)),
         crate::ScalarFold::Unit => Ok(ConstData::Unit),
@@ -222,7 +285,7 @@ fn scalar(store: &mut Store, res: &mut Resolution, module: ModuleId, e: &ExprTre
 fn call_value(
     store: &mut Store,
     res: &mut Resolution,
-    module: ModuleId,
+    ctx: Ctx,
     call: &busty_syntax::CallExpr,
     env: &mut Env,
     seen: &mut Vec<busty_store::DefId>,
@@ -230,19 +293,19 @@ fn call_value(
 ) -> Result<ConstData, LenMiss> {
     let mut args = Vec::with_capacity(call.args.len());
     for arg in &call.args {
-        args.push(expr(store, res, module, arg, env, seen, depth)?);
+        args.push(expr(store, res, ctx, arg, env, seen, depth)?);
     }
     // `Some(x)` with no enum declaring it is the builtin `Option`.
     if call.callee.len() == 1
         && call.callee[0] == "Some"
-        && res.variant_binding(module, "Some").is_none()
+        && res.variant_binding(ctx.module, "Some").is_none()
         && args.len() == 1
     {
         return Ok(ConstData::Option(Some(Box::new(args.pop().expect("one argument")))));
     }
     // A constructor: `Some(x)`, `Ok(x)`, a user enum's tuple variant brought into
     // scope, or a tuple struct's.
-    if let Some((def, variant)) = variant_of_call(store, res, module, &call.callee, call.callee_span) {
+    if let Some((def, variant)) = variant_of_call(store, res, ctx, &call.callee, call.callee_span) {
         // A tuple struct's constructor builds a struct, which is one variant with
         // no tag; an enum's constructor builds a variant.
         let kind = res.adt(def).map(|adt| adt.kind);
@@ -264,9 +327,9 @@ fn call_value(
     // The callee is a function item, or an associated function named through its
     // type (`AtomicUsize::new`, `Path::new`): the value namespace holds the first
     // and the type's own method table holds the second.
-    let def = match res.item_path(store, module, &call.callee, false, Namespace::Value, call.callee_span) {
+    let def = match res.item_path(store, ctx.module, &call.callee, false, Namespace::Value, call.callee_span) {
         Ok(def) => def,
-        Err(_) => match associated_fn(store, res, module, &call.callee, call.callee_span) {
+        Err(_) => match associated_fn(store, res, ctx, &call.callee, call.callee_span) {
             Some(def) => def,
             None => {
                 return Err(LenMiss::Refused(format!(
@@ -303,7 +366,9 @@ fn call_value(
     }
     seen.push(def);
     let mut inner: Env = function.params.iter().cloned().zip(args).collect();
-    let folded = body(store, res, module_of(res, def), &function.body, &mut inner, seen, depth + 1);
+    // Inside the callee `Self` names its own impl's type; a free function has none.
+    let inner_ctx = Ctx { module: module_of(res, def), self_def: self_def_of(res, def) };
+    let folded = body(store, res, inner_ctx, &function.body, &mut inner, seen, depth + 1);
     seen.pop();
     folded
 }
@@ -313,7 +378,7 @@ fn call_value(
 fn associated_fn(
     store: &mut Store,
     res: &mut Resolution,
-    module: ModuleId,
+    ctx: Ctx,
     callee: &[String],
     span: busty_span::Span,
 ) -> Option<DefId> {
@@ -321,7 +386,15 @@ fn associated_fn(
     if qualifier.is_empty() {
         return None;
     }
-    let ty_def = res.item_path(store, module, qualifier, false, Namespace::Type, span).ok()?;
+    // `Self::splat64(..)` inside an `impl`'s `const fn` is that type's function:
+    // the context carries the self type, because `Self` has no module path.
+    if qualifier == ["Self"] {
+        if let Some(self_def) = ctx.self_def {
+            return res.method(self_def, name).map(|method| method.def);
+        }
+        return None;
+    }
+    let ty_def = res.item_path(store, ctx.module, qualifier, false, Namespace::Type, span).ok()?;
     let method = res.method(ty_def, name)?;
     if method.receiver.is_some() {
         return None;
@@ -333,7 +406,7 @@ fn associated_fn(
 fn variant_of_call(
     store: &mut Store,
     res: &mut Resolution,
-    module: ModuleId,
+    ctx: Ctx,
     callee: &[String],
     span: busty_span::Span,
 ) -> Option<(busty_store::DefId, u32)> {
@@ -355,7 +428,7 @@ fn variant_of_call(
                 }
             }
         }
-        if let Some((def, tag)) = res.variant_binding(module, name) {
+        if let Some((def, tag)) = res.variant_binding(ctx.module, name) {
             return Some((def, tag));
         }
         let by_path = match name.as_str() {
@@ -364,14 +437,14 @@ fn variant_of_call(
             _ => None,
         };
         if let Some(enum_name) = by_path {
-            if let Ok(def) = res.item_path(store, module, &[enum_name.to_owned()], false, Namespace::Type, span) {
+            if let Ok(def) = res.item_path(store, ctx.module, &[enum_name.to_owned()], false, Namespace::Type, span) {
                 if let Some(tag) = variant_index(res, def, name) {
                     return Some((def, tag));
                 }
             }
         }
     }
-    if let Some((adt, variant)) = adt_of_path(store, res, module, callee, span) {
+    if let Some((adt, variant)) = adt_of_path(store, res, ctx, callee, span) {
         return Some((adt, variant));
     }
     None
@@ -386,17 +459,17 @@ fn variant_index(res: &Resolution, def: busty_store::DefId, name: &str) -> Optio
 fn adt_of_path(
     store: &mut Store,
     res: &mut Resolution,
-    module: ModuleId,
+    ctx: Ctx,
     segments: &[String],
     span: busty_span::Span,
 ) -> Option<(busty_store::DefId, u32)> {
-    if let Ok(def) = res.item_path(store, module, segments, false, Namespace::Type, span) {
+    if let Ok(def) = res.item_path(store, ctx.module, segments, false, Namespace::Type, span) {
         if res.adt(def).is_some() {
             return Some((def, 0));
         }
     }
     let (name, qualifier) = segments.split_last()?;
-    let def = res.item_path(store, module, qualifier, false, Namespace::Type, span).ok()?;
+    let def = res.item_path(store, ctx.module, qualifier, false, Namespace::Type, span).ok()?;
     let adt = res.adt(def)?;
     if adt.kind != AdtKind::Enum {
         return None;
@@ -409,17 +482,17 @@ fn adt_of_path(
 fn path_value(
     store: &mut Store,
     res: &mut Resolution,
-    module: ModuleId,
+    ctx: Ctx,
     segments: &[String],
     seen: &mut Vec<busty_store::DefId>,
 ) -> Result<ConstData, LenMiss> {
     let span = busty_span::Span::DUMMY;
     // `None` with no enum declaring it is the builtin `Option`, which this build
     // carries as a type of its own rather than as a declared ADT.
-    if segments.len() == 1 && segments[0] == "None" && res.variant_binding(module, "None").is_none() {
+    if segments.len() == 1 && segments[0] == "None" && res.variant_binding(ctx.module, "None").is_none() {
         return Ok(ConstData::Option(None));
     }
-    if let Some((def, tag)) = variant_of_call(store, res, module, segments, span) {
+    if let Some((def, tag)) = variant_of_call(store, res, ctx, segments, span) {
         // A unit struct read as a value is a struct, not a tagged variant.
         return Ok(match res.adt(def).map(|adt| adt.kind) {
             Some(AdtKind::Struct) => ConstData::Agg(Vec::new()),
@@ -427,7 +500,7 @@ fn path_value(
             _ => ConstData::Variant(tag, Vec::new()),
         });
     }
-    let Ok(def) = res.item_path(store, module, segments, false, Namespace::Value, span) else {
+    let Ok(def) = res.item_path(store, ctx.module, segments, false, Namespace::Value, span) else {
         return Err(LenMiss::Refused(format!(
             "the name `{}`, which this evaluation cannot resolve",
             segments.join("::")
@@ -456,4 +529,13 @@ fn path_value(
 
 fn module_of(res: &Resolution, def: DefId) -> ModuleId {
     res.module_of(def)
+}
+
+/// The type `Self` names inside `def`'s body: its impl's self type when the
+/// function is a method or an associated function of one.
+fn self_def_of(res: &Resolution, def: DefId) -> Option<DefId> {
+    match res.self_ty_of_method(def)? {
+        busty_store::Ty::Adt(head) => Some(head),
+        _ => None,
+    }
 }

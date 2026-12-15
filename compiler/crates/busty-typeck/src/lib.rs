@@ -5609,7 +5609,7 @@ impl<'a> Checker<'a> {
         // `Copy` static's read is a copy of it, exactly as rustc reads one.
         if self.statics.iter().any(|(slot, _)| *slot == local) {
             let ty = self.representative(self.locals[local as usize].ty);
-            if !self.is_copy_ty(ty) {
+            if !self.res.is_copy(self.store, ty) {
                 let name = self.locals[local as usize].name.clone();
                 self.diags.error(Code::MOVE_OUT_OF_REF, span, format!("cannot move out of static item `{name}`"));
                 return Err(());

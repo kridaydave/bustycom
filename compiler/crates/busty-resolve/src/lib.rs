@@ -12765,7 +12765,7 @@ fn array_len(
 /// A value a length expression folded to: an integer, or the `bool` a comparison
 /// produced, which `(PTR_BYTES < 8) as usize` turns into 0 or 1.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum LenVal {
+pub(crate) enum LenVal {
     Int(i128),
     Bool(bool),
     /// `()` — and a block with no tail — so a statement-shaped constant
@@ -13141,7 +13141,7 @@ fn len_value_env(
 /// One operator over two folded values. Every arithmetic arm is checked, so a
 /// length that would wrap is refused rather than folded to a number the source
 /// never wrote.
-fn len_binary(op: busty_syntax::BinOp, left: LenVal, right: LenVal) -> Result<LenVal, LenMiss> {
+pub(crate) fn len_binary(op: busty_syntax::BinOp, left: LenVal, right: LenVal) -> Result<LenVal, LenMiss> {
     use busty_syntax::BinOp;
     let overflow = || LenMiss::Refused("its value overflows an `i128`".to_owned());
     match (op, left, right) {
@@ -13176,7 +13176,7 @@ fn len_binary(op: busty_syntax::BinOp, left: LenVal, right: LenVal) -> Result<Le
 /// One `as` cast over a folded value: a `bool` is 0 or 1, and an integer keeps the
 /// low bits of the type it is cast to, sign-extended when that type is signed —
 /// which is what `as` means, so a cast to a narrow type can change the answer.
-fn len_cast(value: LenVal, ty: &TySrc) -> Result<LenVal, LenMiss> {
+pub(crate) fn len_cast(value: LenVal, ty: &TySrc) -> Result<LenVal, LenMiss> {
     let int = match ty {
         TySrc::Int(int) => *int,
         TySrc::Bool => {
