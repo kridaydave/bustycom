@@ -174,7 +174,7 @@ enum Prepared {
     /// `by_ref` is the reference a closure answered when this build copies the
     /// pointee through it into the element (`|p| &p.x`); a step that keeps the
     /// reference itself answers `None` and needs no dereference.
-    Map { f: LocalId, f_ty: Ty, to: ElemTy, by_ref: Option<Ty> },
+    Map { f: LocalId, f_ty: Ty, by_ref: Option<Ty> },
     Filter { f: LocalId, f_ty: Ty },
     Take { n: LocalId, count: LocalId },
     Skip { n: LocalId, count: LocalId },
@@ -1342,10 +1342,10 @@ match name.as_str() {
         let mut prepared = Vec::with_capacity(chain.steps.len());
         for step in &chain.steps {
             prepared.push(match step {
-                Step::Map { f, to, by_ref } => {
+                Step::Map { f, by_ref, .. } => {
                     let local = self.mint(f.ty, true, span);
                     block.push(TStmt::Let { local, init: Some(f.clone()) });
-                    Prepared::Map { f: local, f_ty: f.ty, to: *to, by_ref: *by_ref }
+                    Prepared::Map { f: local, f_ty: f.ty, by_ref: *by_ref }
                 }
                 Step::Filter { f } => {
                     let local = self.mint(f.ty, true, span);

@@ -66,6 +66,18 @@ def fail(msg: str, code: int = 2):
     sys.exit(code)
 
 
+def env_pairs(values):
+    """`--env K=V` pairs. A value with no `=` is bad input, not a `ValueError`:
+    one JSON object on stdout and exit 2, the same as every other bad argument."""
+    pairs = {}
+    for value in values:
+        key, sep, val = value.partition("=")
+        if not sep or not key:
+            fail(f"--env wants K=V, got '{value}'")
+        pairs[key] = val
+    return pairs
+
+
 # --- commands ---------------------------------------------------------------
 
 
@@ -144,7 +156,7 @@ def cmd_run(args):
         p, st, reps=args.reps, budget_s=args.budget_s, order=args.order,
         baseline=args.baseline, noise_threshold=args.load_threshold,
         fail_fast=args.fail_fast, inventory=args.inventory, capture=args.capture,
-        log=progress, env_extra=dict(e.split("=", 1) for e in args.env),
+        log=progress, env_extra=env_pairs(args.env),
     )
     emit(result.to_json(), lambda r: open(r["path"] + "/report.md").read(), args)
     sys.exit(0 if result.status == "completed" else 3)

@@ -35,11 +35,16 @@ fn bustc() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_bustc"))
 }
 
-/// A directory of this test's own. Named for the test, not for the pid: two tests
-/// in one process share a pid, and whichever finished first would delete the
-/// other's directory.
+/// A directory of this test's own: the pid and the test's name.
+///
+/// The name alone is not enough. Two tests in one process share a pid, so the name
+/// separates them; two *processes* share `/tmp`, and every worktree on this box
+/// runs its own `cargo test` against the same one — the second copy's
+/// `remove_dir_all` lands in the middle of the first's link, and `rust-lld` answers
+/// `cannot open /tmp/bustc-unwind-gap-<name>/rustc.….rcgu.o`, which reads as a
+/// compiler defect in whichever copy lost.
 fn scratch(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("bustc-unwind-gap-{name}"));
+    let dir = std::env::temp_dir().join(format!("bustc-unwind-gap-{}-{name}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("a scratch directory");
     dir
