@@ -34060,7 +34060,7 @@ fn write_text(place: &busty_syntax::PlaceTree) -> String {
 /// summed, and an instantiation measured through the fields its arguments give it.
 fn laid_out_shape(res: &mut Resolution, store: &mut busty_store::Store, ty: Ty) -> u64 {
     match ty {
-        Ty::Array { elem, len } => len.saturating_mul(laid_out_shape(res, store, elem.inline_ty().unwrap_or(Ty::Unit)).max(1)),
+        Ty::Array { elem, len } => len.saturating_mul(laid_out_shape(res, store, elem.ty(store)).max(1)),
         Ty::App(id) => {
             let Some((def, args)) = res.apps.get(id as usize).map(|(d, a)| (*d, a.to_vec())) else { return 0 };
             let fields: Vec<Ty> = res

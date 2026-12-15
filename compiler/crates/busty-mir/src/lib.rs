@@ -969,7 +969,9 @@ fn owns_buffer(ty: Ty) -> bool {
 fn option_owns(store: &Store, ty: Ty) -> bool {
     match ty {
         Ty::Option { elem } => {
-            let payload = elem.inline_ty().unwrap_or(Ty::Unit);
+            // The row a container or a raw pointer carries is the store's, so the
+            // payload's type is read through it rather than from the slot alone.
+            let payload = elem.ty(store);
             owns_something(store, payload) || owns_buffer(payload)
         }
         _ => false,

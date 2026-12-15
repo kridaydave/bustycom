@@ -6147,7 +6147,15 @@ pub fn option_payload(store: &mut Store, inner: Ty) -> Option<Ty> {
         // `unwrap`, `?`, `map` — read the tag and the word, not the pointee's
         // kind, so one shape answers both spellings. `memchr` asks for this at a
         // closure signature (`impl FnMut(*const u8, *const u8) -> Option<*const u8>`).
-        Ty::RawPtr { elem, mutable } => Some(Ty::OptRef { elem, mutable }),
+        // `Option<*const T>` / `Option<*mut T>`: a raw pointer is a *value*, not the
+        // borrow `OptRef` models — that payload is read through the address it
+        // holds, so `Some(p)` would give `&*const T` and neither `p as usize` nor an
+        // `impl … for *const T` (`memchr`'s `distance`) could answer. The element is
+        // the pointer's own row, so the payload keeps its type and the layout is the
+        // same `{ i1, ptr }` the address shape would have had.
+        Ty::RawPtr { elem, mutable } => Some(Ty::Option {
+            elem: ElemTy::RawPtr { pointee: store.intern_pointee(Ty::RawPtr { elem, mutable }), mutable },
+        }),
         // `Option<&String>`, `Option<&Vec<T>>`: a reference to a builtin
         // container is `Ty::RefTo` — one word over a named pointee — and its
         // payload is that pointee read as an element. It is the shape
@@ -6236,6 +6244,12 @@ fn comparable_shape(store: &Store, res: &Resolution, ty: Ty) -> bool {
         // A function pointer is concrete whatever its signature, like a scalar:
         // both sides named the same address type or the impls differ.
         ElemTy::FnPtr(_) => true,
+        // A raw pointer's row is the type itself, so the two sides compare as
+        // spellings of one address type.
+        ElemTy::RawPtr { pointee, .. } => store
+            .pointees
+            .get(pointee as usize)
+            .is_some_and(|inner| comparable_shape(store, res, *inner)),
     };
     match ty {
         Ty::Param(_) | Ty::ParamRef { .. } | Ty::GenVar(_) | Ty::GenRef { .. } => false,

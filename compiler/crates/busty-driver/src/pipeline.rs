@@ -7862,6 +7862,10 @@ fn ty_to_meta(
             // `Option<Option<T>>` in a signature is one a dependent has to
             // recognise, so it is written down rather than dropped.
             ElemTy::Option(id) => ty_to_meta(*store.pointees.get(id as usize)?, adt_name, store),
+            // A raw pointer crosses a boundary as itself: the image spells the
+            // pointee and the mood, and `Option<*const u8>` in memchr's
+            // `find_raw` is a signature a dependent can call.
+            ElemTy::RawPtr { pointee, .. } => ty_to_meta(*store.pointees.get(pointee as usize)?, adt_name, store),
             // A trait object names the method table a dependent cannot read and a
             // private field of one is carried by its size and alignment like every
             // other opaque field.
