@@ -6045,7 +6045,7 @@ impl<'a> Checker<'a> {
         if self.report_overflow(subject, bound, &bound_args, args, span, params) {
             return false;
         }
-        report_unmet_bound(self.res, self.diags, span, subject, bound, &bound_args, args, params);
+        report_unmet_bound(self.store, self.res, self.diags, span, subject, bound, &bound_args, args, params);
         false
     }
 
@@ -6064,7 +6064,7 @@ impl<'a> Checker<'a> {
         if self.report_overflow(arg, bound, &bound_args, args, span, &params) {
             return false;
         }
-        report_unmet_bound(self.res, self.diags, span, arg, bound, &bound_args, args, &params);
+        report_unmet_bound(self.store, self.res, self.diags, span, arg, bound, &bound_args, args, &params);
         false
     }
 
@@ -12972,6 +12972,49 @@ self.is_place(base)
             | Ty::GenRef { mutable, .. } => Some(mutable),
             _ => None,
         }
+    }
+
+    /// A primitive's own constant as an expression, at the type the store gives
+    /// it. `i128::MIN` is the negation of its own magnitude, because 2^127 is one
+    /// bit past what a positive `i128` literal holds; a float's value is
+    /// `from_bits` of its pattern rather than a `Float` literal, because a
+    /// literal carrying `inf`/`NaN` is the shape the finaliser lints (that lint
+    /// is for written literals like `1e400`, not for named constants).
+    fn primitive_const_expr(
+        &mut self,
+        bound: busty_store::PrimConst,
+        span: Span,
+        expected: Option<Ty>,
+    ) -> Result<TExpr, ()> {
+        let bits_expr = |bits: u64| TExpr {
+            ty: Ty::Int(busty_store::IntTy::U64),
+            span,
+            kind: TExprKind::Int(bits as i128),
+        };
+        let (ty, kind) = match bound {
+            busty_store::PrimConst::Int { value, ty } => {
+                let kind = match ty {
+                    Ty::Int(IntTy::I128) if value < 0 => TExprKind::Unary(
+                        UnOp::Neg,
+                        Box::new(TExpr { ty, span, kind: TExprKind::Int(value) }),
+                    ),
+                    _ => TExprKind::Int(value),
+                };
+                (ty, kind)
+            }
+            busty_store::PrimConst::Float { value, ty } => {
+                let bits = match ty {
+                    busty_store::FloatTy::F32 => u64::from((value as f32).to_bits()),
+                    busty_store::FloatTy::F64 => value.to_bits(),
+                };
+                (Ty::Float(ty), TExprKind::FloatFromBits { value: Box::new(bits_expr(bits)), float: ty })
+            }
+            busty_store::PrimConst::FloatBits { bits, ty } => {
+                (Ty::Float(ty), TExprKind::FloatFromBits { value: Box::new(bits_expr(bits)), float: ty })
+            }
+        };
+        let ty = self.expect(span, ty, expected)?;
+        Ok(TExpr { ty, span, kind })
     }
 
     /// `Point::new(…)` or `Shape::Circle(…)`: an associated item reached through a
@@ -30300,31 +30343,12 @@ self.function_item_of(segments)
                 let QualifiedPathExpr { self_ty: inner, trait_path, name, .. } = &**payload;
 {
                 let base = self.ty_of(inner, span).ok_or(())?;
-                // `<u8>::MAX`: no trait is named, so a primitive's own bound is
-                // the value — the qualified spelling of `u8::MAX` above.
+                // `<u8>::MAX`: no trait is named, so a primitive's own constant is
+                // the value — the qualified spelling of `u8::MAX` below, read from
+                // the same table.
                 if trait_path.is_empty() {
-                    if let Ty::Int(int) = self.representative(base) {
-                        let bound = match name.as_str() {
-                            "MAX" => Some(int.max()),
-                            "MIN" => Some(int.min()),
-                            "BITS" => Some(int.bits() as i128),
-                            _ => None,
-                        };
-                        if let Some(value) = bound {
-                            let ty = match name.as_str() {
-                                "BITS" => Ty::Int(IntTy::U32),
-                                _ => Ty::Int(int),
-                            };
-                            let kind = match int {
-                                IntTy::I128 if value < 0 && name == "MIN" => TExprKind::Unary(
-                                    UnOp::Neg,
-                                    Box::new(TExpr { ty, span, kind: TExprKind::Int(value) }),
-                                ),
-                                _ => TExprKind::Int(value),
-                            };
-                            let ty = self.expect(span, ty, expected)?;
-                            return Ok(TExpr { ty, span, kind });
-                        }
+                    if let Some(bound) = busty_store::primitive_const(self.representative(base), name) {
+                        return self.primitive_const_expr(bound, span, expected);
                     }
                 }
                 let Some(trait_def) = self.res.trait_path(self.store, self.module, &trait_path.join("::")) else {
@@ -30397,112 +30421,6 @@ self.function_item_of(segments)
                             span,
                             kind: TExprKind::Local(local),
                         });
-                    }
-                    // `u64::MAX` / `i8::MIN` / `usize::BITS`: a primitive's own
-                    // bounds and width, which no item declares and every crate
-                    // writes.
-                    if let (2, Some(int), "MAX" | "MIN") =
-                        (segments.len(), busty_store::IntTy::from_name(&segments[0]), segments[1].as_str())
-                    {
-                        let value = if segments[1] == "MAX" { int.max() } else { int.min() };
-                        // `i128::MIN` is 2^127, which no positive `i128` literal
-                        // holds: it is the negation the language spells with `-`,
-                        // so it is built as one. Every other bound is a positive
-                        // value (and `u128::MAX` is the negative bit pattern of its
-                        // own type, which the unsigned range check accepts).
-                        let kind = match int {
-                            IntTy::I128 if value < 0 => TExprKind::Unary(
-                                UnOp::Neg,
-                                Box::new(TExpr { ty: Ty::Int(int), span, kind: TExprKind::Int(value) }),
-                            ),
-                            _ => TExprKind::Int(value),
-                        };
-                        return Ok(TExpr { ty: Ty::Int(int), span, kind });
-                    }
-                    if let (2, Some(int), "BITS") =
-                        (segments.len(), busty_store::IntTy::from_name(&segments[0]), segments[1].as_str())
-                    {
-                        return Ok(TExpr {
-                            ty: Ty::Int(busty_store::IntTy::U32),
-                            span,
-                            kind: TExprKind::Int(int.bits() as i128),
-                        });
-                    }
-                    // The rest of a float's own constants, of which rustc makes
-                    // four floats and six integers: `MAX`, `MIN`, `MIN_POSITIVE`
-                    // and `EPSILON` are values of the type itself, and `RADIX`,
-                    // `MANTISSA_DIGITS`, `DIGITS`, `MAX_EXP`, `MIN_EXP`,
-                    // `MAX_10_EXP` and `MIN_10_EXP` are counts — `u32` for the
-                    // first three and `i32` for the exponents — so a length that
-                    // writes one is a `usize` after the cast every crate writes.
-                    if let (2, Some(float), name) =
-                        (segments.len(), busty_store::FloatTy::from_name(&segments[0]), segments[1].as_str())
-                    {
-                        let wide = matches!(float, busty_store::FloatTy::F64);
-                        let unsigned = |value: u32| TExpr {
-                            ty: Ty::Int(busty_store::IntTy::U32),
-                            span,
-                            kind: TExprKind::Int(value as i128),
-                        };
-                        let signed = |value: i32| TExpr {
-                            ty: Ty::Int(busty_store::IntTy::I32),
-                            span,
-                            kind: TExprKind::Int(value as i128),
-                        };
-                        let counted = match name {
-                            "RADIX" => Some(unsigned(if wide { f64::RADIX } else { f32::RADIX })),
-                            "MANTISSA_DIGITS" => Some(unsigned(if wide {
-                                f64::MANTISSA_DIGITS
-                            } else {
-                                f32::MANTISSA_DIGITS
-                            })),
-                            "DIGITS" => Some(unsigned(if wide { f64::DIGITS } else { f32::DIGITS })),
-                            "MAX_EXP" => Some(signed(if wide { f64::MAX_EXP } else { f32::MAX_EXP })),
-                            "MIN_EXP" => Some(signed(if wide { f64::MIN_EXP } else { f32::MIN_EXP })),
-                            "MAX_10_EXP" => Some(signed(if wide { f64::MAX_10_EXP } else { f32::MAX_10_EXP })),
-                            "MIN_10_EXP" => Some(signed(if wide { f64::MIN_10_EXP } else { f32::MIN_10_EXP })),
-                            _ => None,
-                        };
-                        if let Some(counted) = counted {
-                            return Ok(counted);
-                        }
-                        let value = match name {
-                            "MAX" => Some(if wide { f64::MAX } else { f32::MAX as f64 }),
-                            "MIN" => Some(if wide { f64::MIN } else { f32::MIN as f64 }),
-                            "MIN_POSITIVE" => Some(if wide { f64::MIN_POSITIVE } else { f32::MIN_POSITIVE as f64 }),
-                            "EPSILON" => Some(if wide { f64::EPSILON } else { f32::EPSILON as f64 }),
-                            _ => None,
-                        };
-                        if let Some(value) = value {
-                            let bits = match float {
-                                busty_store::FloatTy::F32 => (value as f32).to_bits() as u64,
-                                busty_store::FloatTy::F64 => value.to_bits(),
-                            };
-                            let bits_expr = TExpr { ty: Ty::Int(busty_store::IntTy::U64), span, kind: TExprKind::Int(bits as i128) };
-                            return Ok(TExpr { ty: Ty::Float(float), span, kind: TExprKind::FloatFromBits { value: Box::new(bits_expr), float } });
-                        }
-                    }
-                    // `f64::NAN` / `f64::INFINITY` / `f64::NEG_INFINITY` (and the
-                    // `f32` three): a primitive's own constants, spelled as
-                    // values with the bits rustc gives them.
-                    if let (2, Some(float), name) = (segments.len(), busty_store::FloatTy::from_name(&segments[0]), segments[1].as_str()) {
-                        // Via `from_bits` of the constant's own bits: a `Float`
-                        // literal carrying `inf`/`NaN` trips the finaliser's
-                        // overflowing-literals lint, which is for written
-                        // literals like `1e400`, not for named constants.
-                        let bits = match (float, name) {
-                            (busty_store::FloatTy::F32, "NAN") => f32::NAN.to_bits() as u32 as i128,
-                            (busty_store::FloatTy::F32, "INFINITY") => f32::INFINITY.to_bits() as u32 as i128,
-                            (busty_store::FloatTy::F32, "NEG_INFINITY") => f32::NEG_INFINITY.to_bits() as u32 as i128,
-                            (_, "NAN") => f64::NAN.to_bits() as i128,
-                            (_, "INFINITY") => f64::INFINITY.to_bits() as i128,
-                            (_, "NEG_INFINITY") => f64::NEG_INFINITY.to_bits() as i128,
-                            _ => i128::MIN,
-                        };
-                        if bits != i128::MIN {
-                            let bits_expr = TExpr { ty: Ty::Int(busty_store::IntTy::U64), span, kind: TExprKind::Int(bits) };
-                            return Ok(TExpr { ty: Ty::Float(float), span, kind: TExprKind::FloatFromBits { value: Box::new(bits_expr), float } });
-                        }
                     }
                     // `Color::Red`: a unit variant. A variant with fields, or a
                     // method reached as a value, is not a value here. A path that
@@ -30621,6 +30539,19 @@ self.function_item_of(segments)
                     let Some(path_ty) = path_ty else {
                         return Err(());
                     };
+                    // A primitive's own constants — `u64::MAX`, `i8::MIN`,
+                    // `usize::BITS`, `f32::EPSILON` — read from the type the
+                    // qualifier names, through an alias to it (`type Mask = u16;`
+                    // then `Mask::BITS`) or through a `use`d one. The table is the
+                    // store's, so this answers what the length folder and the
+                    // initialiser folder answer.
+                    let primitive = match path_ty {
+                        Ty::Adt(def) => self.alias_target(def).unwrap_or(path_ty),
+                        other => other,
+                    };
+                    if let Some(bound) = busty_store::primitive_const(primitive, &name) {
+                        return self.primitive_const_expr(bound, span, expected);
+                    }
                     let adt_def = match path_ty {
                         Ty::Adt(def) => Some(def),
                         _ => None,
@@ -33589,7 +33520,7 @@ impl Finalize<'_> {
                 if !self.res.bound_holds_in_with(&self.store, *arg, bound, bound_args, &args)
                     && bound_really_broken(self.res, self.store, *arg, bound)
                 {
-                                report_unmet_bound(self.res, self.diags, span, *arg, bound, bound_args, &args, &params);
+                                report_unmet_bound(self.store, self.res, self.diags, span, *arg, bound, bound_args, &args, &params);
                     self.ok = false;
                 }
             }
@@ -33598,7 +33529,7 @@ impl Finalize<'_> {
         // what the instantiation's item is: judged here, where every argument the
         // call settled is in hand, which is the same point the bounds above are.
         if let Some((subject, bound, bound_args)) = self.res.broken_subject_bounds(self.store, &params, &args).into_iter().next() {
-            report_unmet_bound(self.res, self.diags, span, subject, bound, &bound_args, &args, &params);
+            report_unmet_bound(self.store, self.res, self.diags, span, subject, bound, &bound_args, &args, &params);
             self.ok = false;
         }
         match self.res.instantiate(self.store, *callee, &args) {
@@ -35371,7 +35302,43 @@ fn bound_failure(
     }
 }
 
+/// The leaf a bound fails on inside an aggregate, with the aggregate that holds it, or
+/// `None` when the argument's own name is the whole sentence.
+///
+/// rustc's rule, read off its own output rather than guessed:
+///
+/// - a tuple is `Copy` only when every member is, so it names the leaf **and** the
+///   tuple — `String: Copy is not satisfied in (String, u8)` — and a nested tuple
+///   descends to the leaf, because the inner tuple is not what the bound failed on;
+/// - an array of a *tuple* descends the same way (`String: Copy ... in (u8, String)` for
+///   `[(u8, String); 2]`), and an array of a leaf is named whole (`[String; 2]: Copy`),
+///   which is the `None` arm.
+fn failing_member(
+    res: &busty_resolve::Resolution,
+    store: &busty_store::Store,
+    ty: Ty,
+    bound: DefId,
+    bound_args: &[Ty],
+    subst: &[Ty],
+) -> Option<(Ty, Ty)> {
+    let holds = |member: Ty| res.bound_holds_in(member, bound, bound_args, subst);
+    match ty {
+        Ty::Tuple(index) => store.tuple_of(index)?.iter().copied().find_map(|member| {
+            if holds(member) {
+                return None;
+            }
+            Some(failing_member(res, store, member, bound, bound_args, subst).unwrap_or((member, ty)))
+        }),
+        Ty::Array { elem, .. } => match elem.ty(store) {
+            tuple @ Ty::Tuple(_) if !holds(tuple) => failing_member(res, store, tuple, bound, bound_args, subst),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 fn report_unmet_bound(
+    store: &busty_store::Store,
     res: &busty_resolve::Resolution,
     diags: &mut Diags,
     span: Span,
@@ -35381,7 +35348,7 @@ fn report_unmet_bound(
     subst: &[Ty],
     params: &[busty_resolve::GenericParam],
 ) {
-    let arg_name = res.ty_name(arg);
+    let arg_name = res.ty_name_with(store, arg);
     // A higher-ranked bound the erased obligation answers and the binder does not:
     // `T: for<'a> Tr<'a>` against a type whose only impl names one lifetime. rustc
     // refuses this with an uncoded `implementation of `Tr` is not general enough`,
@@ -35401,11 +35368,23 @@ fn report_unmet_bound(
             return;
         }
     }
-    let generic = || {
-        format!(
+    // rustc's sentence for a tuple names the member the bound failed on *and* the tuple
+    // that holds it — `the trait bound `String: Copy` is not satisfied in `(String, u8)``
+    // — because `(String, u8)` is Copy exactly when each member is, and a reader needs
+    // to know which. An array is named whole (`[String; 2]: Copy`), which is what
+    // `failing_member` answering `None` gives.
+    let leaf = failing_member(res, store, arg, bound, bound_args, subst);
+    let generic = || match leaf {
+        Some((leaf, holder)) => format!(
+            "the trait bound `{}: {}` is not satisfied in `{}`",
+            res.ty_name_with(store, leaf),
+            res.bound_name(bound, &settled_bound_args(res, bound_args, subst), params),
+            res.ty_name_with(store, holder)
+        ),
+        None => format!(
             "the trait bound `{arg_name}: {}` is not satisfied",
             res.bound_name(bound, &settled_bound_args(res, bound_args, subst), params)
-        )
+        ),
     };
     let Some(text) = res.unimplemented_text(bound, &arg_name, bound_args, subst) else {
         diags.error(Code::TRAIT_NOT_IMPLEMENTED, span, generic());
