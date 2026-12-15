@@ -4522,9 +4522,23 @@ impl Resolution {
                 Some(row) if self.binds_the_iterated_item(row.trait_def, row.name, trait_def, name) => row.self_ty,
                 _ => return None,
             },
-            other => other,
+            // A bare container is answered only for the pin this build's *own*
+            // iterator rule describes: `I: Iterator<Item = T>` and its
+            // `IntoIterator` spelling. `I: Widget<Item = T>` is a question about a
+            // crate trait, and the item of a `Vec` says nothing about it.
+            other if self.pin_is_the_iterated_item(trait_def, name) => other,
+            _ => return None,
         };
         self.builtin_iter_item(carrier).or_else(|| self.range_iter_item(carrier))
+    }
+
+    /// Whether a pin is `Item` of the floor's `Iterator` or `IntoIterator` — the two
+    /// traits [`Resolution::builtin_iter_item`] is the answer for.
+    fn pin_is_the_iterated_item(&self, trait_def: DefId, name: &str) -> bool {
+        name == "Item"
+            && self
+                .trait_of(trait_def)
+                .is_some_and(|decl| matches!(decl.name.as_str(), "Iterator" | "IntoIterator"))
     }
 
     /// Whether `trait_def` is the floor's `IntoIterator` and its declaration of
@@ -10626,6 +10640,15 @@ pub fn register(
                 // promise a *declaration* makes about such a subject: serde's
                 // `where A: SeqAccess<'de>` owes `A::Error: Error` because
                 // `trait SeqAccess<'de>` puts that bound on its `Error`.
+                // A binding a candidate impl writes on its own parameter is a
+                // promise about the argument, and the trait bounds alone do not read
+                // it: `where I: Iterator<Item = T>` also denies `T` to be anything
+                // but `I`'s item, which is the only place left to disagree when the
+                // subject pinned `T` itself.
+                if let Some(disagreement) = pins_disagree(store, &mut res, *binding, bound.def) {
+                    diags.error(Code::ASSOC_TYPE_MISMATCH, header.span, disagreement);
+                    continue;
+                }
                 let holds = if args.is_empty() {
                     obligation_holds(store, &res, *binding, bound.def, &header.params())
                 } else {
@@ -17795,6 +17818,59 @@ fn assoc_bound_declared(res: &Resolution, subject: Ty, wanted: DefId, wanted_arg
         _ => return false,
     }
     res.assoc_decl_bound_holds(trait_def, name, wanted, wanted_args)
+}
+
+/// Whether every binding a candidate impl row writes on one of its parameters holds
+/// for the argument the subject gave it.
+///
+/// `where I: Iterator<Item = T>` promises `T` is `I`'s item. The row applies on its
+/// trait bounds alone unless that sentence is read, and the disagreement a caller
+/// can make is the one the subject itself writes: `S<<Vec<u8> as
+/// IntoIterator>::IntoIter, i64>` pins `T` to `i64` while the argument binds `u8` to
+/// `Item`. rustc's E0271 refuses it; a row selected on `I: Iterator` alone accepts
+/// it. Only a pin whose written value is one of the row's parameters is read here —
+/// a concrete pin is a different question, answered where the bound is judged.
+fn pins_disagree(store: &mut Store, res: &mut Resolution, subject: Ty, bound: DefId) -> Option<String> {
+    let rows: Vec<(Ty, Vec<GenericParam>, Vec<(usize, AssocBound)>)> = res
+        .impls
+        .iter()
+        .filter(|row| row.trait_def == Some(bound))
+        .map(|row| {
+            let params = row.params().to_vec();
+            let pins = params
+                .iter()
+                .enumerate()
+                .flat_map(|(index, param)| param.assoc.iter().cloned().map(move |pin| (index, pin)))
+                .collect();
+            (row.self_ty, params, pins)
+        })
+        .collect();
+    for (self_ty, params, pins) in rows {
+        let mut binds: Vec<Option<Ty>> = vec![None; params.len()];
+        if !res.match_template(self_ty, subject, &mut binds) {
+            continue;
+        }
+        for (index, pin) in pins {
+            let Ty::Param(slot) = pin.ty else { continue };
+            let Some(held) = binds.get(slot as usize).copied().flatten() else { continue };
+            let Some(arg) = binds.get(index).copied().flatten() else { continue };
+            let Some(answer) = res.assoc_binding_for(store, arg, pin.trait_def, &[], &pin.name) else { continue };
+            if answer != held {
+                // rustc's own sentence for this: the argument resolves the binding
+                // to one type and the row asks another, which is E0271 and not a
+                // missing impl.
+                return Some(format!(
+                    "type mismatch resolving `<{} as {}>::{} == {}`: this instantiation binds `{}`",
+                    res.ty_name(arg),
+                    res.trait_name_of(pin.trait_def),
+                    pin.name,
+                    res.ty_name(held),
+                    res.ty_name(answer)
+                ));
+            }
+        }
+    }
+    None
 }
 
 fn obligation_holds(store: &Store, res: &Resolution, subject: Ty, bound: DefId, own: &[GenericParam]) -> bool {
