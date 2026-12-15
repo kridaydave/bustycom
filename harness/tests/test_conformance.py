@@ -218,7 +218,22 @@ class CorpusTest(unittest.TestCase):
             artifact = json.load(f)
         with open(PAGE) as f:
             page = f.read()
-        refused = next(row for row in artifact["cases"] if row["kind"] == "refuse")
+        # The example is derived, not taken from wherever the artifact happens to list a
+        # refusal first: a branch that promotes a case — `arrays/frame_over_budget.rs`, whose
+        # header says `pass` while master's record still says `refuse` — makes that row the
+        # one whose two copies already disagree, and flipping it then changes nothing to
+        # detect. So the row is the first refusal whose own case file still declares one.
+        def declared_kind(path):
+            with open(os.path.join(ROOT, path)) as handle:
+                for line in handle:
+                    if line.startswith("// kind ="):
+                        return line.split("=", 1)[1].strip().strip('"')
+                    if line.startswith("// ---"):
+                        break
+            return None
+
+        refused = next(row for row in artifact["cases"]
+                       if row["kind"] == "refuse" and declared_kind(row["case"]) == "refuse")
         refused["kind"] = "pass"
         rendered = conformance.page_with(page, conformance.render(artifact))
         problems = conformance.check(rendered, artifact,
