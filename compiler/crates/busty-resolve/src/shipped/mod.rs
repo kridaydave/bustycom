@@ -155,14 +155,12 @@ pub struct Builtins {
     pub char_is_lower: Option<DefId>,
     pub char_is_upper: Option<DefId>,
     pub char_is_alphanumeric: Option<DefId>,
-    /// `core::slice::Iter` and `alloc::vec::IntoIter`: the two sequence walks a
-    /// program can name, hold in a field and step. The checker builds each where a
-    /// sequence's own `.iter()` / `.into_iter()` sits in a position that names the
-    /// type (`typeck`'s `slice_iter_value` and `vec_into_iter_value`), and each is
-    /// instantiated at the caller's element rather than being a `BuiltinKind`
-    /// template of its own: nothing in `templates()` describes a value the
-    /// compiler lowers by name.
-    pub slice_iter: Option<DefId>,
+    /// `alloc::vec::IntoIter`: the owned walk of a vector, declared in the prelude
+    /// source's `alloc::vec` and built by the checker where a sequence's own
+    /// `.into_iter()` sits in a position that names it (`typeck`'s
+    /// `vec_into_iter_value`). Like `slice_iter` below it is not a `BuiltinKind`
+    /// template: nothing in `templates()` lowers it by name, so the checker
+    /// instantiates it at the caller's element itself.
     pub vec_into_iter: Option<DefId>,
     /// `alloc::string::{from_utf8, from_utf8_unchecked}` and the failure
     /// `from_utf8` reports: the two byte-buffer constructors a `String` answers

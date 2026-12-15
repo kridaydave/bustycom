@@ -6010,15 +6010,6 @@ pub fn names_vec_into_iter<'a>(texts: impl Iterator<Item = &'a str>) -> bool {
     texts.into_iter().any(|text| code_names(text, "IntoIter"))
 }
 
-/// Whether the crate names `core::slice::Iter`, the borrowed walk of a slice.
-///
-/// The word is `Iter` rather than `Iterator`, which is a different name and a
-/// different item: a crate that writes the trait keeps `core::iter`, and only one
-/// that spells the type parses the module that declares it.
-pub fn names_slice_iter<'a>(texts: impl Iterator<Item = &'a str>) -> bool {
-    texts.into_iter().any(|text| code_names(text, "Iter"))
-}
-
 
 /// Whether the crate names `core::hint`'s surface.
 ///
