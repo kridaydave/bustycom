@@ -21,6 +21,8 @@ shards=${BUSTY_CONFORMANCE_SHARDS:-3}
 
 harness() {
     ./busty selftest --json &&
+    ./scripts/check_diagnostics.py --mutate --json &&
+    python3 scripts/test_check_diagnostics.py -v &&
     python3 scripts/check_compat_claims.py --mutate --text &&
     python3 scripts/test_check_compat_claims.py -v &&
     ./scripts/check_compiler_budget.py --mutate --json &&
@@ -31,7 +33,8 @@ harness() {
     python3 scripts/test_head_to_head.py -v &&
     python3 scripts/test_check_bar.py -v &&
     python3 scripts/test_pr_memory_comment.py -v &&
-    python3 scripts/test_refuse_freshness.py -v
+    python3 scripts/test_refuse_freshness.py -v &&
+    python3 scripts/test_tree_distance.py -v
 }
 
 # The allocator gate's tool, installed by the lane that runs it.

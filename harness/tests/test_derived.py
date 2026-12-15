@@ -1319,6 +1319,20 @@ class CorpusCallerTest(unittest.TestCase):
         problems = self.gate()
         self.assertEqual([problem for problem in problems if "floor" in problem], [], problems)
 
+    def test_a_branch_that_drops_a_coded_refusal_row_is_refused_by_the_gate(self):
+        """`min_rustc_rows` is counted from this table, so a row leaving it is a shrink.
+
+        The table is not a case and its rows are not files, so before this the change set
+        asked no arm at all and the gate read ok on a corpus 39 under its own floor.
+        """
+        self.write("compiler/corpus/refusals.tsv", "case\tBUSTY002\n")
+        self.commit("the refusal keeps its code and loses its rustc code")
+        problems = self.gate()
+        self.assertTrue(any("min_rustc_rows" in problem and "shrank below the floor" in problem
+                            for problem in problems),
+                        "a branch dropped the only coded row of the refusal table and the gate said ok: %s"
+                        % problems)
+
 
 class FloorContextTest(unittest.TestCase):
     """Which arm a change set asks for, and the two sets that decide it."""
@@ -1332,6 +1346,16 @@ class FloorContextTest(unittest.TestCase):
 
     def test_an_unrelated_change_asks_nothing(self):
         self.assertIsNone(check_derived.floor_context(["harness/cli.py", "docs/x.md"]))
+
+    def test_the_refusal_table_asks_the_floor_arm(self):
+        """It is not a case, and it is where `min_rustc_rows` is counted from.
+
+        A floored count lives in this one table, so the arm has to read a change set that
+        touches it. It is a source of a count and never the thing the count is about: the
+        set the arm selects on is `CORPUS_SOURCES`, and `CORPUS_CASES` stays the cases.
+        """
+        self.assertEqual(check_derived.floor_context(["compiler/corpus/refusals.tsv"]), "branch")
+        self.assertFalse("compiler/corpus/refusals.tsv".startswith(check_derived.CORPUS_CASES))
 
     def test_the_publisher_landing_asks_the_publisher_arm(self):
         self.assertEqual(check_derived.floor_context(sorted(check_derived.PUBLISHED), master_push=True),
