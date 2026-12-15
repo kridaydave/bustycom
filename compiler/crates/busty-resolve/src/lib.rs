@@ -15043,7 +15043,7 @@ pub fn is_box_of_unsized(store: &Store, res: &Resolution, def: DefId) -> bool {
 /// different def and a `Box` of it is the one word it really is. Both shipped roots
 /// are searched because `core::ffi::CStr` and `std::ffi::CStr` are one type reached
 /// by two paths.
-fn shipped_cstr(store: &Store, res: &Resolution) -> Option<DefId> {
+pub fn shipped_cstr(store: &Store, res: &Resolution) -> Option<DefId> {
     ["core", "std"].iter().find_map(|root| {
         let (_, root) = res.floor_roots.iter().find(|(name, _)| name == root)?;
         let ffi = res.child_module(store, *root, "ffi")?;

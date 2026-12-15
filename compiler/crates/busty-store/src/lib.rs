@@ -2066,6 +2066,21 @@ pub fn elem_align(elem: ElemTy, layouts: &[(DefId, AdtLayout)], tuples: &[Box<[T
     }
 }
 
+/// Whether `ty` is a type with no size of its own — the one class of pointee a
+/// box or a reference to it is rustc's two-word pointer.
+///
+/// Read from [`AdtLayout::no_size`], which the driver sets for the shipped
+/// `core::ffi::CStr` and for nothing else, because rustc's body is an unsized
+/// slice of `c_char` and this build's is an empty struct. Everything that asks
+/// the question — the width table, both encoders, the place walk — asks it here,
+/// so a reference's spelling and its width cannot disagree about one type.
+pub fn no_size(ty: Ty, layouts: &[(DefId, AdtLayout)]) -> bool {
+    match ty {
+        Ty::Adt(def) => layouts.iter().find(|(id, _)| *id == def).is_some_and(|(_, layout)| layout.no_size),
+        _ => false,
+    }
+}
+
 pub fn size_of(ty: Ty, layouts: &[(DefId, AdtLayout)], tuples: &[Box<[Ty]>], pointees: &[Ty]) -> u64 {
     match ty {
         Ty::Unit | Ty::Never => 0,
@@ -2076,17 +2091,14 @@ pub fn size_of(ty: Ty, layouts: &[(DefId, AdtLayout)], tuples: &[Box<[Ty]>], poi
         Ty::Float(FloatTy::F64) => 8,
         // A reference to a type with no size is wide: rustc's `&CStr` is a data
         // pointer beside a length, 16 bytes, and `&T` of a sized type stays one
-        // word. Nothing here can build one, so the width is all a program can read.
-        Ty::Ref { def, .. } => match layouts.iter().find(|(id, _)| *id == def).map(|(_, layout)| layout.no_size) {
-            Some(true) => 16,
-            _ => 8,
+        // word. The width is the same rule both encoders spell the pair with.
+        Ty::Ref { def, .. } => match no_size(Ty::Adt(def), layouts) {
+            true => 16,
+            false => 8,
         },
         // The same rule for a raw pointer: rustc's `*const CStr` is wide.
-        Ty::RawPtr { elem, .. } => match elem.inline().unwrap_or(Ty::RawPtr { elem, mutable: false }) {
-            Ty::Adt(def) => match layouts.iter().find(|(id, _)| *id == def).map(|(_, layout)| layout.no_size) {
-                Some(true) => 16,
-                _ => 8,
-            },
+        Ty::RawPtr { elem, .. } => match elem.inline() {
+            Some(pointee) if no_size(pointee, layouts) => 16,
             _ => 8,
         },
         Ty::PrimRef { .. }

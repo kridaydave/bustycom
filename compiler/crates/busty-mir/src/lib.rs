@@ -301,6 +301,14 @@ pub enum Rvalue {
     /// `slice.to_vec()`: one block holding a copy of the slice's elements, as the
     /// block, length and capacity a `Vec<T>` is.
     VecFromSlice(Operand),
+    /// `CString::into_boxed_c_str(self)`: the payload's block beside its length
+    /// *plus the terminator*, moved out of the `CString` — the pair a
+    /// [`Ty::BoxUnsized`] local holds. The vector's own words are emptied in the
+    /// same step, so the one block has one owner and no release runs over it.
+    CStrBox(Place),
+    /// `CStr::to_bytes(&self)`: the pair's address beside its length less the
+    /// terminator, as the `{ ptr, i64 }` a `&[u8]` is.
+    CStrBytes(Place),
     /// A trait object: the value's one word — a reference's address, or the
     /// address a box holds — beside the address of `vtable`. The result is the
     /// two words a [`Ty::Dyn`] local holds.
@@ -579,6 +587,7 @@ fn operands_of(rvalue: &Rvalue) -> Vec<&Operand> {
         | Rvalue::VecFromSlice(operand) => {
             vec![operand]
         }
+        Rvalue::CStrBox(_) | Rvalue::CStrBytes(_) => Vec::new(),
         Rvalue::MakeDyn { value, .. } => vec![value],
         Rvalue::Cast { value, .. } => vec![value],
         Rvalue::ElementGet { index, .. } => vec![index],
@@ -934,7 +943,7 @@ impl<'a> Builder<'a> {
 
 fn owns_something(store: &Store, ty: Ty) -> bool {
     match ty {
-        Ty::Box(_) | Ty::BoxSlice { .. } | Ty::Adt(_) | Ty::Array { .. } | Ty::Dyn { owned: true, .. } => true,
+        Ty::Box(_) | Ty::BoxUnsized(_) | Ty::BoxSlice { .. } | Ty::Adt(_) | Ty::Array { .. } | Ty::Dyn { owned: true, .. } => true,
         // An `Option` owns what its payload owns: `Some(rc)` releases the handle
         // when the value goes, `None` releases nothing — the tag's business at
         // the drop site.
@@ -4205,6 +4214,22 @@ impl Builder<'_> {
                 self.assign(temp, Rvalue::VecFromSlice(value));
                 Ok(Operand::Copy(temp))
             }
+            // `CString::into_boxed_c_str`: the payload's block beside its length
+            // plus one, taken out of the `CString`'s own words.
+            TExprKind::CStrBox { place } => {
+                let place = self.place(place);
+                let temp = self.temp(expr.ty);
+                self.assign(temp, Rvalue::CStrBox(place));
+                Ok(Operand::Copy(temp))
+            }
+            // `CStr::to_bytes`: the pair's address beside a length one short of
+            // it, as the slice it is read through.
+            TExprKind::CStrBytes { place } => {
+                let place = self.place(place);
+                let temp = self.temp(expr.ty);
+                self.assign(temp, Rvalue::CStrBytes(place));
+                Ok(Operand::Copy(temp))
+            }
             // `Box::new(value)`: one allocation holding a copy of the value, and
             // the address of it is what the box is.
             TExprKind::BoxNew(inner) => {
@@ -7115,6 +7140,7 @@ pub fn borrow_check(mir: &mut MirBody, diags: &mut Diags) -> bool {
                         | Rvalue::VecFromSlice(operand)
                         | Rvalue::MakeDyn { value: operand, .. } => read.extend(operand_local(operand)),
                         Rvalue::MakeStr(place) => read.push(place.local),
+                        Rvalue::CStrBox(place) | Rvalue::CStrBytes(place) => read.push(place.local),
                         Rvalue::StrCharStep { base, .. } => read.push(base.local),
                         Rvalue::StringNew => {}
                         Rvalue::StringWithCapacity(cap) => read.extend(operand_local(cap)),
