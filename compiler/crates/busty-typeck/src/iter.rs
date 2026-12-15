@@ -506,7 +506,15 @@ impl<'a> Checker<'a> {
                 // Elements that copy are gathered by the ordinary path, which walks
                 // the sequence and keeps its binding, the answer `[1, 2, 3]
                 // .into_iter().collect()` has always had.
-                Ty::Vec { elem } if name == "collect" && self.copy_is_a_second_owner(elem.ty(self.store), 0) => {
+                Ty::Vec { elem }
+                    if name == "collect"
+                        && (self.copy_is_a_second_owner(elem.ty(self.store), 0)
+                            // A vector a value *built* — `Some(4).into_iter()`, the block
+                            // a chain above lowered — is nobody else's either, and handing
+                            // it on is what keeps a chain over `&T` items out of a walk it
+                            // would have to read a temporary for.
+                            || matches!(receiver.kind, TExprKind::Block(_) | TExprKind::OptionIntoIter { .. })) =>
+                {
                     self.iter_no_args(args, span)?;
                     match &receiver.kind {
                         TExprKind::Local(local) => self.locals[*local as usize].moved = true,
@@ -517,7 +525,7 @@ impl<'a> Checker<'a> {
                         // local is marked moved where the block is built, so the
                         // buffer travels with the value and no frame releases it
                         // twice.
-                        TExprKind::Block(_) => {}
+                        TExprKind::Block(_) | TExprKind::OptionIntoIter { .. } => {}
                         // A sequence with no binding of its own: it is read where it
                         // sits by the ordinary path, which is the answer for an
                         // element that copies. An owning element in that shape keeps
