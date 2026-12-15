@@ -14310,10 +14310,15 @@ self.is_place(base)
         else {
             return Ok(None);
         };
-        let named = |this: &mut Self, name: &str| this.variant_index(ordering, name).unwrap_or(0);
-        let less = named(self, "Less");
-        let equal = named(self, "Equal");
-        let greater = named(self, "Greater");
+        // All three answers must exist: a `core::cmp::Ordering` that is missing one
+        // is a surface this build got wrong, and answering `Less` for it would be a
+        // wrong value rather than a diagnostic. The fall-through leaves the method to
+        // the ordinary lookup, which reports it missing.
+        let named = |this: &Self, name: &str| this.variant_index(ordering, name);
+        let (Some(less), Some(equal), Some(greater)) = (named(self, "Less"), named(self, "Equal"), named(self, "Greater"))
+        else {
+            return Ok(None);
+        };
         let variant = |which: u32, name: &str| TExpr {
             ty: Ty::Adt(ordering),
             span,
