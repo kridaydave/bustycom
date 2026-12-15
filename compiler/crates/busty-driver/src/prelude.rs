@@ -1884,7 +1884,7 @@ pub(crate) const FRAGMENTS: &[(&str, &str)] = &[
     // word `num` rather than by every name it serves.
     ("num", r#"    /// wrappers through whichever of the two paths it writes. The items stay
     pub mod num {
-        pub use crate::core::num::{FpCategory, NonZeroI128, NonZeroI16, NonZeroI32, NonZeroI64, NonZeroI8, NonZeroIsize, NonZeroU128, NonZeroU16, NonZeroU32, NonZeroU64, NonZeroUsize, Saturating, TryFromIntError, Wrapping};
+        pub use crate::core::num::{FpCategory, NonZeroI128, NonZeroI16, NonZeroI32, NonZeroI64, NonZeroI8, NonZeroIsize, NonZeroU128, NonZeroU16, NonZeroU32, NonZeroU64, NonZeroU8, NonZeroUsize, Saturating, TryFromIntError, Wrapping};
     }
 "#),
     // alloc
