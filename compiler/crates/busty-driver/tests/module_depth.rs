@@ -86,6 +86,79 @@ fn a_path_attribute_on_a_mod_reads_the_named_file() {
 }
 
 #[test]
+fn a_path_attribute_inside_a_module_file_reads_beside_that_file() {
+    // rustc reads a `#[path]` outside an inline block relative to the directory of
+    // the file that carries it, and that is not the directory a by-name `mod name;`
+    // beside it would search. `a.rs`'s `#[path = "b.rs"] mod inner;` names `b.rs`
+    // beside `a.rs`, while its own `mod leaf;` would name `a/leaf.rs` — one file, two
+    // answers to "where does this module live", and this build gave the attribute the
+    // by-name answer: it read `a/b.rs`, so a crate that builds under rustc failed here
+    // with `E0583` on a file that exists.
+    //
+    // Both candidates exist and both print, so the assertion is what the program
+    // says: a loader that kept the old rule finds a file, builds, and prints the
+    // module directory's line.
+    let dir = std::env::temp_dir().join(format!("bustc-mod-nested-attr-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("a")).expect("the module directory");
+    std::fs::write(dir.join("main.rs"), "mod a;\n\nfn main() {\n    a::inner::where_from();\n}\n").expect("the root file");
+    std::fs::write(dir.join("a.rs"), "#[path = \"b.rs\"]\npub mod inner;\n").expect("the declaring file");
+    std::fs::write(dir.join("b.rs"), "pub fn where_from() { println!(\"beside the declaring file\"); }\n")
+        .expect("the file the attribute names");
+    std::fs::write(dir.join("a").join("b.rs"), "pub fn where_from() { println!(\"in the module directory\"); }\n")
+        .expect("the decoy at the by-name directory");
+    let out = std::env::temp_dir().join(format!("bustc-mod-nested-attr-out-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&out);
+    std::fs::create_dir_all(&out).expect("an output directory");
+    let (code, stderr) = compile(&dir.join("main.rs"), &out);
+    assert_eq!(code, Some(0), "a nested `#[path]` module builds from the file beside it:\n{stderr}");
+    let ran = Command::new(out.join("chain")).output().expect("the program runs");
+    assert_eq!(ran.status.code(), Some(0), "{}", String::from_utf8_lossy(&ran.stderr));
+    assert_eq!(
+        String::from_utf8_lossy(&ran.stdout),
+        "beside the declaring file\n",
+        "the attribute is read against the declaring file's directory, not the module's"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&out);
+}
+
+#[test]
+fn a_path_modules_children_are_searched_beside_that_file() {
+    // A module a `#[path]` named is not a by-name module file, so rustc does not give
+    // its children a directory named after its stem: `#[path = "x/impl.rs"] mod x;`
+    // puts `x` in `x/`, and the `pub mod y;` inside `impl.rs` is `x/y.rs`. rustc
+    // refuses the same crate when only `x/impl/y.rs` exists, which is the half that
+    // makes this a rule and not a search of both places.
+    //
+    // Both files exist here and both print, so the answer is which one ran.
+    let dir = std::env::temp_dir().join(format!("bustc-mod-attr-children-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("x").join("impl")).expect("both directories");
+    std::fs::write(dir.join("main.rs"), "#[path = \"x/impl.rs\"]\nmod x;\n\nfn main() {\n    x::y::from();\n}\n")
+        .expect("the root file");
+    std::fs::write(dir.join("x").join("impl.rs"), "pub mod y;\n").expect("the module the attribute names");
+    std::fs::write(dir.join("x").join("y.rs"), "pub fn from() { println!(\"beside the named file\"); }\n")
+        .expect("the child beside it");
+    std::fs::write(dir.join("x").join("impl").join("y.rs"), "pub fn from() { println!(\"under the stem directory\"); }\n")
+        .expect("the decoy under the stem");
+    let out = std::env::temp_dir().join(format!("bustc-mod-attr-children-out-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&out);
+    std::fs::create_dir_all(&out).expect("an output directory");
+    let (code, stderr) = compile(&dir.join("main.rs"), &out);
+    assert_eq!(code, Some(0), "a `#[path]` module's child is beside that file:\n{stderr}");
+    let ran = Command::new(out.join("chain")).output().expect("the program runs");
+    assert_eq!(ran.status.code(), Some(0), "{}", String::from_utf8_lossy(&ran.stderr));
+    assert_eq!(
+        String::from_utf8_lossy(&ran.stdout),
+        "beside the named file\n",
+        "the child is looked up in the directory holding the file, not one named after its stem"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&out);
+}
+
+#[test]
 fn a_mod_attribute_that_decides_nothing_is_accepted() {
     // `#[allow]` on a module decides a lint level and nothing about what the module
     // means, so it is accepted and reported rather than refused: an attributed `mod`

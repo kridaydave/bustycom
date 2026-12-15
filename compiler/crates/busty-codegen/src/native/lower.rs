@@ -1895,7 +1895,7 @@ fn lower_define_pass(def: &Define, layouts: &Layouts, declares: &FxHashMap<&str,
     // `i32` accumulator would wrap before that check could see how far past it the
     // body went (it wrapped past 2 GiB and emitted a frame with no `sub rsp`).
     let mut frame: i64 = 0;
-    let mut alloc_slot = |slots: &mut FxHashMap<String,i32>, slot_ty: &mut FxHashMap<String,Ty>, frame: &mut i64, name: &str, ty: &Ty| {
+    let alloc_slot = |slots: &mut FxHashMap<String,i32>, slot_ty: &mut FxHashMap<String,Ty>, frame: &mut i64, name: &str, ty: &Ty| {
         if slots.contains_key(name) { return; }
         let mut seen=Vec::new(); let (sz, al) = layouts.size_align(ty, &mut seen);
         // A slot holds one value and is never packed beside another, while every
@@ -2103,7 +2103,6 @@ fn emit_prologue_params(ctx: &mut FnCtx, def: &Define, ret_agg: bool) -> Result<
     // Register-save: snapshot every used incoming reg into its reserved
     // slot first (agg-param copies below clobber rsi/rdi/rcx), then store
     // each param from its snapshot, or copy it in for aggregates.
-    let mut plan: Vec<(String,Ty,String,i32)> = Vec::new(); // after gp/xp assignment: (kind, regname)
     let mut classes: Vec<(bool,bool,u32)> = Vec::new(); // is_float, is_agg, gp_idx_or_xmm_idx
     for (ty, name) in &def.params {
         if name.is_empty() { continue; }
@@ -2128,14 +2127,7 @@ fn emit_prologue_params(ctx: &mut FnCtx, def: &Define, ret_agg: bool) -> Result<
         ctx.asm.movsd_mem_xmm(Mem::BaseDisp(RBP,o), r);
 
     }
-    // now assign
     let mut stk = 16i32;
-    for (i,(ty,name)) in def.params.iter().enumerate() {
-        if name.is_empty() { continue; }
-        let (is_f, is_a, idx) = classes[i - (if ret_agg {0} else {0})]; // classes indexed by non-empty params order; i enumerates all incl empty - empties skipped above with continue but classes built same way (skip empties) -> mismatch if empties exist. Rebuild mapping:
-        let _ = (is_f,is_a,idx,_dummy());
-    }
-    // Rebuild correctly:
     let mut pi = 0usize;
     for (ty,name) in &def.params {
         if name.is_empty() { continue; }
@@ -2161,11 +2153,9 @@ fn emit_prologue_params(ctx: &mut FnCtx, def: &Define, ret_agg: bool) -> Result<
             ctx.store_rax_to_slot(name, ty);
         }
     }
-    let _ = stack_off; let _ = plan; let _ = &mut stack_off;
+    let _ = stack_off; let _ = &mut stack_off;
     Ok(())
 }
-fn _dummy() -> u32 { 0 }
-
 fn lower_instr(ctx: &mut FnCtx, ins: &Instr) -> Result<(),String> {
     match ins {
         Instr::Alloca{..} => Ok(()), // slot preallocated; content uninitialized like LLVM alloca
@@ -2187,19 +2177,6 @@ fn lower_instr(ctx: &mut FnCtx, ins: &Instr) -> Result<(),String> {
         Instr::AtomicRmw{dest,op,ptr,val_ty,val} => lower_atomicrmw(ctx,dest.as_deref(),op,ptr,val_ty,val),
         Instr::Cmpxchg{dest,ptr,ty,cmp,new,..} => lower_cmpxchg(ctx,dest,ptr,ty,cmp,new),
         Instr::Unreachable => { ctx.asm.ud2(); Ok(()) }
-    }
-}
-fn ptr_to_reg(ctx: &mut FnCtx, op: &Operand) -> Result<(),String> { ctx.load_ptr_operand(op) }
-// value in RAX (gp) address of operand storage: Var -> lea slot; Global -> lea sym; other -> temp slot materialized address in R11? returns reg holding addr (RAX)
-fn addr_of_operand(ctx: &mut FnCtx, op: &Operand, ty: &Ty) -> Result<u32,String> {
-    match op {
-        Operand::Var(v) => { let o=ctx.slot(v); ctx.asm.lea_r64_mem(RAX, Mem::BaseDisp(RBP,o)); Ok(RAX) }
-        Operand::Global(g) => { ctx.asm.lea_sym(RAX,g,RelocKind::Pc32); Ok(RAX) }
-        _ => {
-            let tmp=TempName::new(ctx.tmp_id()); let o=ctx.alloc_tmp_slot(tmp.as_str(), ty);
-            ctx.materialize_to_slot(tmp.as_str(), ty, op)?;
-            ctx.asm.lea_r64_mem(RAX, Mem::BaseDisp(RBP,o)); Ok(RAX)
-        }
     }
 }
 fn lower_load(ctx: &mut FnCtx, dest: &str, ty: &Ty, src: &Operand, _atomic: bool) -> Result<(),String> {
@@ -2295,9 +2272,6 @@ fn lower_store(ctx: &mut FnCtx, ty: &Ty, val: &Operand, dst: &Operand, _atomic: 
 }
 fn lower_gep(ctx: &mut FnCtx, dest: &str, ty: &Ty, base: &Operand, indices: &[(Ty,Operand)]) -> Result<(),String> {
     lower_gep_impl(ctx, dest, ty, base, indices)
-}
-fn step_type(ctx: &FnCtx, cur: &Ty) -> Ty {
-    match cur { Ty::Array(_,e) => (**e).clone(), Ty::Named(n) => ctx.layouts.named.get(n).cloned().unwrap_or(Ty::I8), Ty::Struct(f) => f.first().cloned().unwrap_or(Ty::I8), other => other.clone() }
 }
 fn lower_gep_impl(ctx: &mut FnCtx, dest: &str, ty: &Ty, base: &Operand, indices: &[(Ty,Operand)]) -> Result<(),String> {
     // accumulator in R11
@@ -2597,7 +2571,6 @@ fn lower_sitofp(ctx: &mut FnCtx, dest: &str, from: &Ty, val: &Operand, to: &Ty) 
     if matches!(from, Ty::I128) {
         load128_pair(ctx, val);
         ctx.mov_to_reg(RSI,RDX); ctx.mov_to_reg(RDI,RAX);
-        let fname = if matches!(to,Ty::Float) {"__floattidf"} else {"__floattidf"}; // float version also __floattisf! fix below
         let fname = if matches!(to,Ty::Float) {"__floattisf"} else {"__floattidf"};
         ctx.asm.call_sym(fname);
         ctx.store_xmm0_to_slot(dest,to); return Ok(());
@@ -2628,7 +2601,7 @@ fn lower_uitofp(ctx: &mut FnCtx, dest: &str, from: &Ty, val: &Operand, to: &Ty) 
     let w = from.bits();
     if w >= 64 {
         // branch on sign bit
-        let lsmall=ctx.fresh_label(); let ldone=ctx.fresh_label();
+        let lsmall=ctx.fresh_label();
         ctx.asm.test_r64_r64(RAX,RAX);
         ctx.asm.jcc_label(cc_ns(), &lsmall); // SF=0 -> small (positive)
         // large: rax = (rax>>1) as f64 *2 + (rax&1)
@@ -2712,7 +2685,7 @@ fn lower_fptoui(ctx: &mut FnCtx, dest: &str, from: &Ty, val: &Operand, to: &Ty) 
         // compare with 0: ucomisd xmm0, zero
         ctx.load_f64_imm_to_xmm(1, 0.0);
         if matches!(from,Ty::Float){ctx.asm.ucomiss(0,1);}else{ctx.asm.ucomisd(0,1);}
-        let lneg=ctx.fresh_label(); let lbig=ctx.fresh_label(); let lsmall=ctx.fresh_label(); let ldone=ctx.fresh_label();
+        let lneg=ctx.fresh_label(); let lsmall=ctx.fresh_label(); let ldone=ctx.fresh_label();
         ctx.asm.jcc_label(cc_b(), &lneg); // CF=1: x<0 or unordered -> 0 (NaN->0 saturate)
         ctx.load_f64_imm_to_xmm(1, 9223372036854775808.0); // 2^63
         if matches!(from,Ty::Float){ctx.asm.ucomiss(0,1);}else{ctx.asm.ucomisd(0,1);}
@@ -2976,7 +2949,6 @@ fn lower_ret(ctx: &mut FnCtx, ty: &Ty, val: Option<&Operand>) -> Result<(),Strin
     if ctx.is_main {
         // return i32 in eax
         match val { Some(v) => { ctx.load_val(v,&Ty::I32); }, None => ctx.asm.xor_eax_eax() }
-        let fs = ctx.frame_size;
         ctx.asm.leave(); ctx.asm.ret();
         return Ok(());
     }
@@ -3047,14 +3019,6 @@ const RUNTIME_LEAVES: &[&str] = &[
     "busty_fmt_char_debug",
 ];
 
-fn is_libc_name(name: &str) -> bool {
-    // C ABI is exact SysV for all non-busty symbols. Busty-internal symbols are those defined in module or busty_ prefixed declares that are also defines.
-    // Heuristic: symbols starting "busty_" that are defined in-module use uniform ABI; external busty_map_* and libc use SysV.
-    // defines_sig contains in-module defines; declares-only busty_* (cross-object busty fns) also uniform.
-    if RUNTIME_LEAVES.contains(&name) { return true; }
-    if name.starts_with("busty_fmt_") || name.starts_with("busty_unwind") || name.starts_with("busty_panic") || name.starts_with("__busty_unwind") { return false; } // internal defines (kernel/busty-to-busty) -- but fmt helpers take {ptr,i64} aggregates by value in IR: uniform ABI applies (defined in module)
-    false
-}
 pub fn is_internal_busty(ctx: &FnCtx, name: &str) -> bool {
     if ctx.defines_sig.contains_key(name) { return true; }
     // cross-object busty item symbols: declared but not defined here, name pattern <prefix>_<def> or contains ".glue_" / ".vtable" / prefix dot
@@ -3116,8 +3080,6 @@ fn lower_call(ctx: &mut FnCtx, dest: Option<&str>, ret: &Ty, callee: &Callee, ar
             ctx.load_val(&args[0].1,&args[0].0); ctx.mov_to_reg(R11,RAX);
             ctx.load_val(&args[1].1,&args[1].0);
             let lt = ctx.fresh_label(); let ld = ctx.fresh_label();
-            let is_umax = name.starts_with("llvm.umax"); let is_smin = name.starts_with("llvm.smin");
-            let cc_keep_first = if is_umax { cc_ae() } else if is_smin { cc_le() } else { cc_be() }; // compare R11(first) vs RAX(second): keep first if first<=second (min unsigned: below-or-equal) -> cc_be; smax: keep first if first>=second signed -> cc_ge... use: min signed keep first if first<=second (le); max signed keep first if first>=second (ge)
             let cc_keep_first = if name.starts_with("llvm.smax") { cc_ge() } else if name.starts_with("llvm.umin") { cc_be() } else if name.starts_with("llvm.umax") { cc_ae() } else { cc_le() };
             ctx.asm.cmp_r64_r64(R11, RAX);
             ctx.asm.jcc_label(cc_keep_first, &lt);
@@ -3125,7 +3087,7 @@ fn lower_call(ctx: &mut FnCtx, dest: Option<&str>, ret: &Ty, callee: &Callee, ar
             ctx.asm.label(&lt);
             ctx.mov_to_reg(RAX,R11);
             ctx.asm.label(&ld);
-            let _=lt; let _=ld; let _=cc_keep_first; let _=is_smin;
+            let _=lt; let _=ld;
             if let Some(d)=dest { ctx.store_rax_to_slot(d,&args[0].0); }
             return Ok(());
         }
@@ -3154,8 +3116,6 @@ fn emit_call(ctx: &mut FnCtx, dest: Option<&str>, ret: &Ty, callee: &Callee, arg
     // Build arg plan: list of (kind) in order: Varargs handled same as SysV when external.
     // For internal: sret first (RDI), then params: agg -> ptr to temp copy (GP or stack), float -> xmm, scalar -> GP or stack.
     // For external SysV: params by class: float xmm, int/ptr GP, aggregates shouldn't occur (libc scalars) -- if they do, pass pointer? flag error for struct-by-value external (bridge risk).
-    let mut gp_plan: Vec<Option<usize>> = Vec::new(); // per arg: gp reg idx if GP-class
-    let mut xp_plan: Vec<Option<usize>> = Vec::new();
     let mut gp = if sret_needed {1} else {0};
     let mut xp = 0usize;
     let mut stack_bytes: i32 = 0;
@@ -3285,7 +3245,6 @@ fn lower_overflow(ctx: &mut FnCtx, dest: Option<&str>, name: &str, args: &[(Ty,O
     let signed = step.starts_with('s');
     ctx.load_val(&args[1].1,&ty); ctx.mov_to_reg(RCX,RAX);
     ctx.load_val(&args[0].1,&ty);
-    let mask: u64 = if bits>=64 { u64::MAX } else { (1u64<<bits)-1 };
     if bits < 64 {
         // The operands live in registers wider than the type, so the operation is
         // done in that width and the overflow is read off the result: signed says
@@ -3631,11 +3590,6 @@ fn lower_ctz(ctx: &mut FnCtx, dest: Option<&str>, name: &str, args: &[(Ty,Operan
     ctx.asm.label(&ldone);
     if let Some(d)=dest { ctx.store_rax_to_slot(d,&ty); }
     Ok(())
-}
-fn store128_pair_zero_hi(ctx: &mut FnCtx, dest: &str) {
-    let o=ctx.slot(dest);
-    ctx.asm.mov_mem_r64(Mem::BaseDisp(RBP,o), RAX);
-    ctx.asm.mov_mem_r64(Mem::BaseDisp(RBP,o+8), RDX);
 }
 fn lower_icmp128(ctx: &mut FnCtx, dest: &str, pred: &str, a: &Operand, b: &Operand) -> Result<(),String> {
     // a -> rax:rdx, b -> r10:r11; the high word decides an ordering unless the two

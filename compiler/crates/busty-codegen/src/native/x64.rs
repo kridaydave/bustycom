@@ -16,7 +16,7 @@ pub struct Asm {
     pub code: Vec<u8>,
     pub relocs: Vec<Reloc>,
     pub labels: FxHashMap<String, u32>,
-    pub fixups: Vec<(u32, String)>, // offset of rel32 field, label  (internal, filled at end)
+    pub fixups: Vec<Fixup>, // branches whose displacement lands at the end (internal)
     /// The shallowest `[rbp - d]` the temp pool occupies on this frame, when this
     /// pass lays one out. Every operand at or below it addresses the pool, and the
     /// pool is the only region whose layout a later pass can move — so each such
@@ -28,6 +28,16 @@ pub struct Asm {
     /// Where the prologue stored the frame size, when it stored it as one imm32
     /// (`sub rsp, imm32`): the one other field a re-laid-out pool moves.
     pub frame_imm: Option<u32>,
+}
+#[derive(Clone, PartialEq, Debug)]
+/// One branch whose relative displacement is not known until its label lands.
+pub struct Fixup {
+    /// Offset in `code` of the displacement field.
+    pub at: u32,
+    /// Bytes the field occupies: 4 for `jmp`/`jcc`/`call`, 1 for `jmp8`.
+    pub width: u8,
+    /// The label the displacement is relative to.
+    pub label: String,
 }
 #[derive(Clone, PartialEq)]
 pub enum Mem { Base(u32), Rip, BaseIdxDisp(u32, u32, i32), BaseDisp(u32, i32), RipDisp(i32), Sym(String, RelocKind, i32) }
@@ -89,8 +99,6 @@ impl Asm {
     fn op_rm_b(&mut self, prefix: &[u8], op: u8, w: bool, reg: u32, m: Mem, byte: bool) {
         for p in prefix { self.b(*p); }
         let force = byte && Self::byte_needs_rex(reg);
-        let (rb, xb) = match m { Mem::Base(b) => (false,false), Mem::BaseDisp(b,_) => (((b>>3)&1)==1,false), Mem::BaseIdxDisp(b,ix,_) => (((b>>3)&1)==1,((ix>>3)&1)==1), Mem::Rip|Mem::RipDisp(_)|Mem::Sym(..) => (false,false) };
-        let _ = rb;
         match m {
             Mem::Base(b) => {
                 let rex_b = ((b>>3)&1)==1; let rex_r = ((reg>>3)&1)==1;
@@ -160,11 +168,11 @@ impl Asm {
     pub fn push_r(&mut self,d:u32){ if ((d>>3)&1)==1 {self.b(0x41);} self.b(0x50|(d as u8&7)); }
     pub fn pop_r(&mut self,d:u32){ if ((d>>3)&1)==1 {self.b(0x41);} self.b(0x58|(d as u8&7)); }
     pub fn lea_r64_mem(&mut self,d:u32,m:Mem){self.op_rm(&[],0x8D,true,d,m);}
-    pub fn lea_r64_label(&mut self,d:u32,l:&str){ self.rex(true,((d>>3)&1)==1,false,false); self.b(0x8D); self.b((((d&7) as u8)<<3)|5); let off=self.here(); self.code.extend_from_slice(&0i32.to_le_bytes()); self.fixups.push((off,l.to_string())); }
-    pub fn jmp_label(&mut self,l:&str){ self.b(0xE9); let off=self.here(); self.code.extend_from_slice(&0i32.to_le_bytes()); self.fixups.push((off,l.to_string())); }
-    pub fn jcc_label(&mut self,cc:u8,l:&str){ self.b(0x0F); self.b(0x80|cc); let off=self.here(); self.code.extend_from_slice(&0i32.to_le_bytes()); self.fixups.push((off,l.to_string())); }
-    pub fn jmp8(&mut self,l:&str){ self.b(0xEB); let off=self.here(); self.code.push(0); self.fixups.push((off,l.to_string())); }
-    pub fn call_label(&mut self,l:&str){ self.b(0xE8); let off=self.here(); self.code.extend_from_slice(&0i32.to_le_bytes()); self.fixups.push((off,l.to_string())); }
+    pub fn lea_r64_label(&mut self,d:u32,l:&str){ self.rex(true,((d>>3)&1)==1,false,false); self.b(0x8D); self.b((((d&7) as u8)<<3)|5); let off=self.here(); self.code.extend_from_slice(&0i32.to_le_bytes()); self.fixups.push(Fixup{at:off,width:4,label:l.to_string()}); }
+    pub fn jmp_label(&mut self,l:&str){ self.b(0xE9); let off=self.here(); self.code.extend_from_slice(&0i32.to_le_bytes()); self.fixups.push(Fixup{at:off,width:4,label:l.to_string()}); }
+    pub fn jcc_label(&mut self,cc:u8,l:&str){ self.b(0x0F); self.b(0x80|cc); let off=self.here(); self.code.extend_from_slice(&0i32.to_le_bytes()); self.fixups.push(Fixup{at:off,width:4,label:l.to_string()}); }
+    pub fn jmp8(&mut self,l:&str){ self.b(0xEB); let off=self.here(); self.code.push(0); self.fixups.push(Fixup{at:off,width:1,label:l.to_string()}); }
+    pub fn call_label(&mut self,l:&str){ self.b(0xE8); let off=self.here(); self.code.extend_from_slice(&0i32.to_le_bytes()); self.fixups.push(Fixup{at:off,width:4,label:l.to_string()}); }
     pub fn call_sym(&mut self,name:&str){ self.b(0xE8); self.emit_reloc32(name,RelocKind::Plt32,0); }
     pub fn call_reg(&mut self,r:u32){ self.rex(false,false,false,(r>>3)&1==1); self.b(0xFF); self.reg_reg(2,r); }
     pub fn lea_sym(&mut self,d:u32,name:&str,kind:RelocKind){ self.rex(true,((d>>3)&1)==1,false,false); self.b(0x8D); self.b((((d&7) as u8)<<3)|5); self.emit_reloc32(name,kind,0); }
@@ -230,16 +238,43 @@ impl Asm {
             Mem::Sym(n,k,a) => { self.b(((r as u8))<<3|5); self.emit_reloc32(&n,k,a); }
         }
     }
+    /// Fill in every branch displacement once every label is placed.
+    ///
+    /// Each fixup carries the width of its own field, so a 1-byte `jmp8` displacement
+    /// and a 4-byte `jmp` one are written by this one pass and cannot be confused:
+    /// a rel32 written into a disp8 slot overwrites the three bytes of real code that
+    /// follow it, which is corruption rather than a wrong branch.
     pub fn finish_fixups(&mut self)->Result<(),String>{
-        for (off,label) in self.fixups.drain(..).collect::<Vec<_>>(){
-            let tgt=*self.labels.get(&label).ok_or_else(||format!("undefined label {label}"))?;
-            // rel32 field at off, next ip = off+4 ; for jmp8 (1-byte) fixup stores off of disp byte, width differs: detect by preceding byte? caller uses rel32 only except jmp8 handled separately
-            let v=(tgt as i32).wrapping_sub((off as i32)+4);
-            self.code[off as usize..off as usize+4].copy_from_slice(&v.to_le_bytes());
+        for Fixup{at,width,label} in std::mem::take(&mut self.fixups){
+            let target=*self.labels.get(&label).ok_or_else(||format!("undefined label {label}"))?;
+            let bytes=displacement_bytes(at,target,width,&label)?;
+            let start=at as usize;
+            let emitted=self.code.len();
+            let field=self.code.get_mut(start..start+bytes.len()).ok_or_else(||format!(
+                "the {width}-byte displacement field of `{label}` at {start} runs past the {emitted} bytes emitted"
+            ))?;
+            field.copy_from_slice(&bytes);
         }
         Ok(())
     }
-    pub fn finish_fixups8(&mut self)->Result<(),String>{ self.finish_fixups() }
+}
+
+/// The little-endian displacement from the end of a `width`-byte field at `at` to
+/// `target`, or a refusal when that distance is not representable in the field.
+///
+/// Both ends are offsets into one code buffer, so the subtraction is done in `i64`.
+/// Computed in `i32` it wraps — a label at `0xffff_ffff` reads as a five-byte
+/// backward branch — and a wrap here is a branch to the wrong place rather than an
+/// error, which is why the result is range-checked instead of truncated.
+fn displacement_bytes(at:u32,target:u32,width:u8,label:&str)->Result<Vec<u8>,String>{
+    let distance=i64::from(target)-(i64::from(at)+i64::from(width));
+    match width {
+        1=>i8::try_from(distance).map(|v|v.to_le_bytes().to_vec()).map_err(|_|format!(
+            "the branch to `{label}` is {distance} bytes away, which a 1-byte displacement cannot express: widen it to a `jmp`")),
+        4=>i32::try_from(distance).map(|v|v.to_le_bytes().to_vec()).map_err(|_|format!(
+            "the branch to `{label}` is {distance} bytes away, which a 4-byte displacement cannot express")),
+        other=>Err(format!("a displacement field of {other} bytes, which no branch encoding has")),
+    }
 }
 pub fn cc_e() -> u8 { 0x4 } pub fn cc_ne() -> u8 { 0x5 } pub fn cc_b() -> u8 { 0x2 } pub fn cc_ae() -> u8 { 0x3 } pub fn cc_be() -> u8 { 0x6 } pub fn cc_a() -> u8 { 0x7 } pub fn cc_s() -> u8 { 0x8 } pub fn cc_ns() -> u8 { 0x9 } pub fn cc_l() -> u8 { 0xC } pub fn cc_ge() -> u8 { 0xD } pub fn cc_le() -> u8 { 0xE } pub fn cc_g() -> u8 { 0xF } pub fn cc_p() -> u8 { 0xA } pub fn cc_np() -> u8 { 0xB }
 
@@ -329,4 +364,83 @@ impl Asm {
     pub fn mock_xor_sign64(&mut self) { self.raw(&[0x49,0xBB]); self.code.extend_from_slice(&0x8000000000000000u64.to_le_bytes()); self.xor_r64_r64(RAX,R11); }
     pub fn rcl_r64_cl(&mut self, d: u32) { self.rex(true,false,false,(d>>3)&1==1); self.b(0xD3); self.reg_reg(2,d); }
     pub fn rcr_r64_cl(&mut self, d: u32) { self.rex(true,false,false,(d>>3)&1==1); self.b(0xD3); self.reg_reg(3,d); }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A `jmp8` fixes up **one** byte. A rel32 written into its disp8 slot would
+    /// overwrite the three bytes of real code after it, which corrupts the text
+    /// rather than mis-branching, so the two `nop`s here are part of the assertion.
+    #[test]
+    fn a_jmp8_fixup_writes_only_its_own_byte() {
+        let mut asm = Asm::new();
+        asm.jmp8("target");
+        asm.b(0x90);
+        asm.b(0x90);
+        asm.label("target");
+        asm.finish_fixups().expect("the displacement fits a disp8");
+        // `EB 02 90 90`: the label sits two bytes past the end of the jump.
+        assert_eq!(asm.code, vec![0xEB, 0x02, 0x90, 0x90]);
+    }
+
+    /// A `jmp` fixes up four bytes and leaves what follows alone.
+    #[test]
+    fn a_rel32_fixup_writes_its_own_four_bytes() {
+        let mut asm = Asm::new();
+        asm.jmp_label("target");
+        asm.b(0x90);
+        asm.label("target");
+        asm.finish_fixups().expect("the displacement fits a rel32");
+        assert_eq!(asm.code, vec![0xE9, 0x01, 0x00, 0x00, 0x00, 0x90]);
+    }
+
+    /// A label at the top of the offset space is 4 GiB away, not negative. Computed
+    /// in `i32` — `(target as i32).wrapping_sub(...)` — it reads as a five-byte
+    /// backward branch and is emitted silently; it must be a refusal instead. The
+    /// label offset is placed by hand because a real 2 GiB text section is not
+    /// something a test can allocate.
+    #[test]
+    fn a_distance_past_i32_is_a_refusal_not_a_wrap() {
+        let mut asm = Asm::new();
+        asm.jmp_label("far");
+        asm.labels.insert("far".to_owned(), u32::MAX);
+        let refused = asm.finish_fixups().expect_err("4 GiB is not a rel32");
+        assert!(refused.contains("cannot express"), "{refused}");
+        assert_eq!(asm.code, vec![0xE9, 0x00, 0x00, 0x00, 0x00], "a refused fixup leaves the field as it was");
+    }
+
+    /// The largest displacement a rel32 can express still lands exactly.
+    #[test]
+    fn the_far_edge_of_a_rel32_is_still_emitted() {
+        let mut asm = Asm::new();
+        asm.jmp_label("edge");
+        asm.labels.insert("edge".to_owned(), i32::MAX as u32 + 5);
+        asm.finish_fixups().expect("`i32::MAX` bytes away is representable");
+        assert_eq!(&asm.code[1..5], &[0xFF, 0xFF, 0xFF, 0x7F]);
+    }
+
+    /// `jmp8`'s own range is 127 bytes forward, and past it the answer is a refusal
+    /// that names the widening rather than a truncated displacement.
+    #[test]
+    fn a_jmp8_past_its_range_is_a_refusal() {
+        let mut asm = Asm::new();
+        asm.jmp8("far");
+        asm.labels.insert("far".to_owned(), 1000);
+        let refused = asm.finish_fixups().expect_err("1000 bytes is not a disp8");
+        assert!(refused.contains("1-byte displacement"), "{refused}");
+    }
+
+    /// A fixup whose field runs past the emitted bytes is a refusal, where the
+    /// slice assignment it replaces would have panicked.
+    #[test]
+    fn a_fixup_past_the_end_of_the_text_is_a_refusal() {
+        let mut asm = Asm::new();
+        asm.jmp_label("target");
+        asm.code.truncate(2);
+        asm.label("target");
+        let refused = asm.finish_fixups().expect_err("two bytes cannot hold a rel32 field");
+        assert!(refused.contains("runs past"), "{refused}");
+    }
 }
