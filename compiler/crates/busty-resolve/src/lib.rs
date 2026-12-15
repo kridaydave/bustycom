@@ -217,6 +217,19 @@ pub enum Namespace {
     Type,
 }
 
+/// How far a chain of `use` re-exports is followed before this build says the chain
+/// is longer than it follows. Reported as a limit rather than as "unresolved
+/// import", which would claim rustc refuses a program it accepts.
+const ALIAS_DEPTH_LIMIT: usize = 8;
+
+/// The answer a walk over one module's macro re-exports gives.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum AliasWalk {
+    Found,
+    Absent,
+    TooDeep,
+}
+
 /// Why a path did not resolve, in rustc's code and rustc's words. The caller
 /// decides whether to print it: a type checker that is trying a struct literal
 /// against a type path wants to try the variant reading before saying anything.
@@ -1676,17 +1689,19 @@ impl Resolution {
             .any(|(name, at, exported)| name == last && (*at == module || (*exported && module == CRATE_ROOT)))
     }
 
-    /// Whether `module` holds the macro name `last` through a `use` it writes:
-    /// `pub(crate) use mac as other;` is how a module renames a macro it has — or
-    /// one the crate root exports — and `use crate::other;` then imports it.
+    /// Whether `module` offers the macro name `last` to an import path that reaches
+    /// it *through* that module: `use crate::m::mac;` after `m` writes
+    /// `pub(crate) use mac;`, and `use crate::m::other;` after `m` writes
+    /// `pub(crate) use mac as other;`. A `#[macro_export]` macro is the crate
+    /// root's, so `use crate::name;` is the same question asked of the root.
     ///
-    /// A macro is a name in a namespace of its own, so this binds nothing, exactly
-    /// as [`macro_named`](Resolution::macro_named) binds nothing for a `use` that
-    /// names one directly. The target is followed one alias per hop, and the walk
-    /// is bounded so two aliases that name each other answer "no such name" rather
-    /// than recursing for ever.
-    pub fn macro_alias_named(&self, store: &Store, module: ModuleId, last: &str, from: ModuleId) -> bool {
-        self.alias_binds_macro(store, module, last, from, 0, true)
+    /// A `macro_rules!` a module merely *writes* is not path-addressable — rustc's
+    /// `E0432` — which is the whole difference between this and
+    /// [`macro_named`](Resolution::macro_named): a definition answers a textual
+    /// call, and only a binding answers a path.
+    pub fn macro_reexported(&self, store: &Store, module: ModuleId, last: &str, from: ModuleId) -> bool {
+        let exported = module == CRATE_ROOT && self.macros.iter().any(|(name, _, exported)| name == last && *exported);
+        exported || self.alias_binds_macro(store, module, last, from, 0, true, &mut Vec::new()) == AliasWalk::Found
     }
 
     /// Whether `module` holds the macro name `last` through a `use` only the
@@ -1694,7 +1709,14 @@ impl Resolution {
     /// `last` is private`, and naming it beats the "unresolved import" the walk
     /// would reach without this.
     pub fn macro_alias_hidden(&self, store: &Store, module: ModuleId, last: &str, from: ModuleId) -> bool {
-        self.alias_binds_macro(store, module, last, from, 0, false)
+        self.alias_binds_macro(store, module, last, from, 0, false, &mut Vec::new()) == AliasWalk::Found
+    }
+
+    /// Whether the re-export chain that would name `last` is longer than this build
+    /// follows. Reported as a limit of the build rather than as "unresolved
+    /// import", which would claim rustc refuses a program it accepts.
+    pub fn macro_alias_too_deep(&self, store: &Store, module: ModuleId, last: &str, from: ModuleId) -> bool {
+        self.alias_binds_macro(store, module, last, from, 0, true, &mut Vec::new()) == AliasWalk::TooDeep
     }
 
     fn alias_binds_macro(
@@ -1705,10 +1727,18 @@ impl Resolution {
         from: ModuleId,
         depth: usize,
         visible_only: bool,
-    ) -> bool {
-        if depth >= 8 {
-            return false;
+        visited: &mut Vec<(ModuleId, String)>,
+    ) -> AliasWalk {
+        if depth >= ALIAS_DEPTH_LIMIT {
+            return AliasWalk::TooDeep;
         }
+        // `use crate::root;` on the plain macro `root` is its own witness: the
+        // import would be the re-export that makes it addressable. A question that
+        // meets itself is unanswered, not too deep.
+        if visited.iter().any(|(at, seen)| *at == module && seen == name) {
+            return AliasWalk::Absent;
+        }
+        visited.push((module, name.to_owned()));
         for import in &self.module(module).imports {
             let leaf = &import.leaf;
             if leaf.glob || leaf.leading_colon {
@@ -1722,13 +1752,28 @@ impl Resolution {
                 continue;
             }
             let Some(target) = self.module_at(store, module, path) else { continue };
-            if self.macro_named(target, bound_to)
-                || self.alias_binds_macro(store, target, bound_to, from, depth + 1, visible_only)
-            {
-                return true;
+            // A bare name is textual scope, so it may name the macro written beside
+            // the import — which is what `pub(crate) use mac;` re-exports. A path
+            // (`crate::named`, `self::mac`) is not: it reaches only a name *that*
+            // module re-exports, or an exported one at the crate root, so
+            // `use crate::root;` on a plain `macro_rules!` stays rustc's E0432.
+            if path.is_empty() {
+                if self.macro_named(module, bound_to) {
+                    return AliasWalk::Found;
+                }
+                continue;
+            }
+            let exported = target == CRATE_ROOT
+                && self.macros.iter().any(|(name, _, exported)| name == bound_to && *exported);
+            if exported {
+                return AliasWalk::Found;
+            }
+            match self.alias_binds_macro(store, target, bound_to, from, depth + 1, visible_only, visited) {
+                AliasWalk::Absent => {}
+                found => return found,
             }
         }
-        false
+        AliasWalk::Absent
     }
 
     /// The module a `use` path's leading segments name, walked from the module the
@@ -8646,15 +8691,27 @@ pub fn resolve_leaf(
     // module. Either way the import binds the macro and nothing else: there is no
     // item row, so nothing is bound here and expansion has already put the arms
     // under the bound name.
-    if res.macro_named(module, last) {
+    // `use local as other;` — a bare name, which is the module's own textual
+    // scope, so the macro may be written there without any re-export.
+    if path.is_empty() && res.macro_named(module, last) {
         return Ok((Target { module: None, defs: Vec::new(), variants: Vec::new() }, name));
     }
-    // `use crate::m::mac;` and `use crate::m::other;` — a macro reached *through* a
-    // module: the `macro_rules!` that module writes, or the name it re-exported one
-    // under (`pub(crate) use mac as other;`). Same reading as the two rules above:
-    // the import binds no item, and expansion answers the invocation by the name.
-    if res.macro_alias_named(store, module, last, from) {
+    // A qualified path — `use crate::name;`, `use crate::m::mac;` — reaches a
+    // macro only where the module it walks to *re-exports* the name:
+    // `#[macro_export]` at the crate root, or a `use` there that binds it
+    // (`pub(crate) use mac;`, `pub(crate) use mac as other;`). A `macro_rules!` a
+    // module writes and does not re-export is not path-addressable — rustc's
+    // `E0432` — so this asks for a binding, not for a definition.
+    if res.macro_reexported(store, module, last, from) {
         return Ok((Target { module: None, defs: Vec::new(), variants: Vec::new() }, name));
+    }
+    if res.macro_alias_too_deep(store, module, last, from) {
+        return Err(PathError {
+            code: Code::UNSUPPORTED,
+            message: format!(
+                "a `use` that reaches `{last}` through more than {ALIAS_DEPTH_LIMIT} re-exports is not implemented in this build"
+            ),
+        });
     }
     if res.macro_alias_hidden(store, module, last, from) {
         return Err(PathError {

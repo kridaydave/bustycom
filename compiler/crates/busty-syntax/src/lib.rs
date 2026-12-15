@@ -9041,7 +9041,7 @@ pub struct BuiltinExpansion {
     /// The target's arms are looked up when the name is *invoked*, because a
     /// `#[macro_export]` target may be written in a file the walk has not reached
     /// yet.
-    macro_aliases: Vec<(String, Vec<String>, MacroScope)>,
+    macro_aliases: Vec<(String, Vec<String>, bool, MacroScope)>,
     /// Every `macro_rules!` this crate writes, by the module path it is written in
     /// and its name. [`BuiltinExpansion::definitions`] is textual scope, ordered by
     /// `seq`; this is module scope, which is where `use crate::m::mac;` looks — a
@@ -9097,9 +9097,18 @@ const INCLUDE_LIMIT: usize = 256;
 /// the name is *invoked*. A dependency's macro is
 /// [`BuiltinExpansion::imported_leaves`]' business, and a glob binds no single
 /// name.
-fn local_alias_leaves(leaves: &[UseLeaf], aliases: &mut Vec<(String, Vec<String>)>) {
+fn local_alias_leaves(leaves: &[UseLeaf], shared: bool, aliases: &mut Vec<(String, Vec<String>, bool)>) {
     for leaf in leaves {
-        if leaf.glob || leaf.leading_colon {
+        if leaf.leading_colon {
+            continue;
+        }
+        // A glob binds every name the module it names re-exports; which of those
+        // is a macro is a question the definition answers, so the path is kept and
+        // asked once per invoked name.
+        if leaf.glob {
+            if leaf.segments.last().is_some_and(|last| !matches!(last.as_str(), "self" | "super" | "crate")) {
+                aliases.push((String::new(), leaf.segments.clone(), shared));
+            }
             continue;
         }
         let Some(last) = leaf.segments.last() else { continue };
@@ -9107,7 +9116,7 @@ fn local_alias_leaves(leaves: &[UseLeaf], aliases: &mut Vec<(String, Vec<String>
             continue;
         }
         let bound_as = leaf.alias.clone().unwrap_or_else(|| last.clone());
-        aliases.push((bound_as, leaf.segments.clone()));
+        aliases.push((bound_as, leaf.segments.clone(), shared));
     }
 }
 
@@ -9201,39 +9210,94 @@ impl BuiltinExpansion {
         if depth >= 8 {
             return None;
         }
-        let (_, target, scope) = self
+        let caller = self.context.as_ref().map(|caller| caller.modules.clone());
+        let mut globs: Vec<&[String]> = Vec::new();
+        for (bound, target, _, scope) in self.macro_aliases.iter().rev() {
+            if !match &caller {
+                Some(caller) => scope.modules == *caller,
+                None => true,
+            } {
+                continue;
+            }
+            // `use crate::m::*;` binds every name `m` re-exports, so the import's
+            // own path is asked about once, below, and not once per name it could
+            // bring in.
+            if bound.is_empty() {
+                globs.push(target.as_slice());
+                continue;
+            }
+            if bound != name {
+                continue;
+            }
+            return match target.split_last() {
+                // `use local as other;`: a bare name is the macro beside the import,
+                // which textual scope answers — the definition may be written above
+                // the import in the same module or in a module around it.
+                Some((last, [])) if last != name => self.definition_within(last, at, depth + 1),
+                // `use crate::m::mac;`: the path names a module, and the macro is a
+                // name that module *binds* — its own `pub(crate) use mac;`, not a
+                // `macro_rules!` it merely writes.
+                Some((last, path)) => {
+                    let base = module_base(path, &scope.modules)?;
+                    self.binding_in_module(&base, last, false, depth + 1)
+                }
+                None => None,
+            };
+        }
+        for path in globs {
+            let empty: Vec<String> = Vec::new();
+            let Some(base) = module_base(path, caller.as_deref().unwrap_or(&empty)) else { continue };
+            if let Some(def) = self.binding_in_module(&base, name, true, depth + 1) {
+                return Some(def);
+            }
+        }
+        None
+    }
+
+    /// The macro a `use` path reaching the module at `base` binds under `name`: the
+    /// module's own re-export of it, or — at the crate root — an exported macro.
+    ///
+    /// A `macro_rules!` written in a module is not path-addressable through that
+    /// module (rustc's `E0432`), so nothing here answers from
+    /// [`BuiltinExpansion::module_macros`] directly: a path needs a binding.
+    fn binding_in_module(
+        &self,
+        base: &[String],
+        name: &str,
+        shared_only: bool,
+        depth: usize,
+    ) -> Option<&macro_rules::Definition> {
+        if depth >= 8 {
+            return None;
+        }
+        if base.is_empty() {
+            if let Some(def) = self.root_exports.iter().find(|def| def.name == name) {
+                return Some(def);
+            }
+        }
+        let (_, target, _, _) = self
             .macro_aliases
             .iter()
             .rev()
-            .find(|(bound, _, scope)| {
-                bound == name
-                    && match &self.context {
-                        Some(caller) => scope.modules == caller.modules,
-                        None => true,
-                    }
+            .find(|(bound, _, shared, scope)| {
+                bound == name && scope.modules.as_slice() == base && (!shared_only || *shared)
             })?;
-        match target.split_last() {
-            // `use local as other;`: a bare name is the macro beside the import,
-            // which textual scope answers — the definition may be written above the
-            // import in the same module or in a module around it.
-            Some((last, [])) if last != name => self.definition_within(last, at, depth + 1),
-            // `use crate::m::mac;`: the path names a module, and the macro is a name
-            // in that module's macro namespace.
-            Some((last, path)) => {
-                let base = module_base(path, &scope.modules)?;
-                self.macro_in_module(&base, last, depth + 1)
-            }
-            None => None,
+        let (last, path) = target.split_last()?;
+        // A bare name may be the macro written beside the import; a path must name
+        // a re-export of that module, exactly as resolution reads it.
+        if path.is_empty() {
+            return self.macro_in_module(base, last, depth + 1);
         }
+        let base = module_base(path, base)?;
+        self.binding_in_module(&base, last, false, depth + 1)
     }
 
     /// The macro named `name` that the module at `base` writes or imports.
     ///
-    /// A `use` that reaches a macro through a module is a path to that module and a
-    /// name in its macro namespace — `use crate::m::mac;` reaches the
-    /// `macro_rules!` `m` writes, and `use crate::m::other;` reaches the one `m`
-    /// re-exported as `other`. Module scope, not textual scope: the definition may
-    /// be written below the import that names it.
+    /// This is the *inner* question, asked once a binding has named the module the
+    /// arms live in: `pub(crate) use mac;` names the `macro_rules!` beside it, and a
+    /// binding may itself name another module's binding. Module scope, not textual
+    /// scope: the definition may be written below the import that names it.
     fn macro_in_module(&self, base: &[String], name: &str, depth: usize) -> Option<&macro_rules::Definition> {
         if depth >= 8 {
             return None;
@@ -9256,11 +9320,11 @@ impl BuiltinExpansion {
         }
         // `pub(crate) use mac as other;` written *in* that module: `other` is the
         // module's name for a macro that alias points at.
-        let (_, target, _) = self
+        let (_, target, _, _) = self
             .macro_aliases
             .iter()
             .rev()
-            .find(|(bound, _, scope)| bound == name && scope.modules.as_slice() == base)?;
+            .find(|(bound, _, _, scope)| bound == name && scope.modules.as_slice() == base)?;
         let (last, path) = target.split_last()?;
         let base = module_base(path, base)?;
         self.macro_in_module(&base, last, depth + 1)
@@ -9378,7 +9442,11 @@ impl BuiltinExpansion {
         for item in items {
             let ItemData::Use(tree) = &item.data else { continue };
             self.imported_leaves(&tree.leaves, &mut bound);
-            local_alias_leaves(&tree.leaves, &mut aliases);
+            // A glob binds every name the module it names re-exports, and only the
+            // ones a `use` outside the module can see: a plain `use mac as other;`
+            // is that module's own business.
+            let shared = matches!(tree.visibility, Vis::Public | Vis::Crate | Vis::Super | Vis::In(_));
+            local_alias_leaves(&tree.leaves, shared, &mut aliases);
         }
         self.bind_at_module_scope(bound);
         self.bind_aliases(aliases);
@@ -9430,14 +9498,19 @@ impl BuiltinExpansion {
     /// own macro — and the arms are looked up when the name is *invoked* rather
     /// than here: the target may be a `#[macro_export]` definition in a file the
     /// walk has not reached yet, and an import is not textual scope.
-    fn bind_aliases(&mut self, aliases: Vec<(String, Vec<String>)>) {
+    fn bind_aliases(&mut self, aliases: Vec<(String, Vec<String>, bool)>) {
         if aliases.is_empty() {
             return;
         }
         let modules = self.module_path();
         let seq = self.position;
-        for (bound_as, target) in aliases {
-            self.macro_aliases.push((bound_as, target, MacroScope { modules: std::sync::Arc::clone(&modules), seq }));
+        for (bound_as, target, shared) in aliases {
+            self.macro_aliases.push((
+                bound_as,
+                target,
+                shared,
+                MacroScope { modules: std::sync::Arc::clone(&modules), seq },
+            ));
         }
     }
 
@@ -9564,7 +9637,12 @@ impl BuiltinExpansion {
                 // `mod` whose body is another file is walked here and nowhere
                 // earlier, so this is where its macros become nameable that way.
                 if let Some(def) = self.definitions.last() {
-                    self.module_macros.push((self.module.clone(), name.clone(), def.clone()));
+                    // The pre-walk pass already recorded an inline module's macros;
+                    // this is the definition the walk read, so it replaces that
+                    // entry rather than adding a second copy of the same name.
+                    let path = self.module.clone();
+                    self.module_macros.retain(|(modules, macro_name, _)| !(modules == &path && macro_name == name));
+                    self.module_macros.push((path, name.clone(), def.clone()));
                 }
                 // The arms as written, for a dependent's metadata image: the same
                 // tokens the reader here will be handed back, so a macro re-read
