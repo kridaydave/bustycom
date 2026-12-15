@@ -34444,6 +34444,11 @@ fn not_constant(store: &busty_store::Store, expr: &TExpr) -> Option<&'static str
         // A `&mut` promises a place to write, and read-only data is not one.
         TExprKind::TempRef { mutable: true, .. } => Some("a mutable reference"),
         TExprKind::Unary(_, inner) | TExprKind::Some(inner) => not_constant(store, inner),
+        // `f64::EPSILON` read from the primitive table: `from_bits` of its own
+        // pattern, whose only operand is the integer the pattern is. A float
+        // primitive's value constant is a value, so a `const` initialised with one
+        // is a constant — the bits it is built from are, and nothing runs.
+        TExprKind::FloatFromBits { value, .. } => not_constant(store, value),
         // `f64::MANTISSA_DIGITS as i32`: a conversion of a constant is a constant,
         // and rustc accepts it wherever a constant is allowed. Without this arm an
         // associated constant whose initialiser casts a primitive's own count — the
