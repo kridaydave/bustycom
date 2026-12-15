@@ -1520,6 +1520,12 @@ fn fmt(&self, f: &mut Formatter) -> Result {
 f.write_str_debug(self.as_bytes());
 Result::Ok(())
 }
+}
+impl Debug for Box<str> {
+fn fmt(&self, f: &mut Formatter) -> Result {
+f.write_str_debug(self.as_bytes());
+Result::Ok(())
+}
 }"#;
 
 /// [`CORE_PRELUDE_AFTER_FMT`] after the scalar `Debug` impls: the close of `core::fmt`.

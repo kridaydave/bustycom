@@ -9743,6 +9743,25 @@ self.is_place(base)
         let deref = TExpr { ty: pointee, span, kind: TExprKind::Deref(Box::new(arg)) };
         return self.fmt_parts(deref, pointee, debug, span);
     }
+    // `Box<str>` formats as the text it owns, the same forwarding a `Box<T>` does
+    // one arm up: the box's two words are the text view's, so the value is read as
+    // the `str` where it sits and `{:?}` writes it quoted exactly as `str`'s own
+    // leaf does.
+    if matches!(ty, Ty::BoxStr) {
+        match self.text_view(span, arg.clone()) {
+            Some(view) => {
+                out.push(match debug {
+                    true => TFmtPart::StrDebug(Box::new(view)),
+                    false => TFmtPart::Str(Box::new(view)),
+                });
+                return Ok(out);
+            }
+            None => {
+                refusal(self.diags, span, "formatting a `Box<str>` whose text no place holds");
+                return Err(());
+            }
+        }
+    }
     // A reference formats as its pointee (`&&str` is a `&str`): read through
     // it and format the value, the way rustc's `Display for &T` forwards.
     let derefed = match ty {
@@ -13249,6 +13268,23 @@ self.is_place(base)
                     _ => None,
                 }
             }
+            // A `Box<str>`'s text is the pair it owns: the place retyped as the
+            // `str` view, since the box's two words *are* the view's — the same
+            // coercion a `&Box<str>` written where a `&str` is wanted takes, one
+            // deref on. A value with no place of its own (`Box::from(&s[..])`'s
+            // result) is materialised into the view by the same leaf the `String`
+            // arm uses.
+            Ty::BoxStr => match place_of(&found) {
+                Some(mut place) => {
+                    place.projections.push(TProjection::Deref);
+                    Some(TExpr { ty: Ty::Str, span, kind: TExprKind::Read { place } })
+                }
+                None => Some(TExpr {
+                    ty: Ty::Str,
+                    span,
+                    kind: TExprKind::StrViewOf { value: Box::new(found), field: None },
+                }),
+            },
             Ty::Adt(def) if self.is_text_def(def) => match place_of(&found) {
                 Some(mut place) => {
                     place.projections.push(TProjection::Field(0));
