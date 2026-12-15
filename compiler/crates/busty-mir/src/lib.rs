@@ -422,7 +422,7 @@ pub enum Rvalue {
     /// every one of the four operators false.
     VecOrd { left: Place, right: Place, stride: u64, kind: u8, op: BinOp },
     /// `s.trim()`: the text with ASCII whitespace stripped from both ends.
-    StrTrim(Operand),
+    StrTrim { base: Operand, mode: u8 },
     /// `s.starts_with(p)` (`kind` 0), `ends_with` (1), `contains` (2): a
     /// byte-wise test, answered as a `bool`.
     StrTest { base: Operand, pat: Operand, kind: u8 },
@@ -607,7 +607,7 @@ fn operands_of(rvalue: &Rvalue) -> Vec<&Operand> {
         Rvalue::StrFind { base, pat } => vec![base, pat],
         Rvalue::StrJoin { sep, .. } => vec![sep],
         Rvalue::VecEq { .. } | Rvalue::VecOrd { .. } => Vec::new(),
-        Rvalue::StrToString(operand) | Rvalue::CowView(operand) | Rvalue::StrTrim(operand) | Rvalue::CowIntoOwned(operand) => vec![operand],
+        Rvalue::StrToString(operand) | Rvalue::CowView(operand) | Rvalue::StrTrim { base: operand, .. } | Rvalue::CowIntoOwned(operand) => vec![operand],
                     Rvalue::StrTest { base, pat, .. } => vec![base, pat],
         Rvalue::BTreeNew { .. } | Rvalue::BTreeLen(_) => Vec::new(),
         Rvalue::BTreeInsert { key, value, .. } => vec![key, value],
@@ -984,6 +984,30 @@ fn option_payload_place(place: &Place) -> Place {
     let mut projections = place.projections.clone();
     projections.push(Projection::Field(1));
     Place { local: place.local, projections }
+}
+
+/// The dereferences a reference scrutinee is read through before the patterns see
+/// it: rustc's default binding mode peels every reference layer, so a pattern over
+/// `&&Option<T>` matches the option itself and a payload borrowed out of it is the
+/// payload's own address rather than the address of a pointer to it.
+fn scrutinee_derefs(store: &Store, ty: Ty) -> Vec<Projection> {
+    let mut projections = Vec::new();
+    let mut ty = ty;
+    loop {
+        let pointee = match ty {
+            Ty::Ref { def, .. } => Ty::Adt(def),
+            Ty::AppRef { app, .. } => Ty::App(app),
+            Ty::PrimRef { elem, .. } => elem.ty(store),
+            Ty::RefTo { pointee, .. } => match store.pointee_of(pointee) {
+                Some(pointee) => pointee,
+                None => break,
+            },
+            _ => break,
+        };
+        projections.push(Projection::Deref);
+        ty = pointee;
+    }
+    projections
 }
 
 /// Whether a pattern takes the matched value over: some binding of it by value
@@ -2029,10 +2053,7 @@ impl Builder<'_> {
                             }
                         },
                     };
-                    let through = match init.ty {
-                        Ty::Ref { .. } | Ty::PrimRef { .. } => vec![Projection::Deref],
-                        _ => Vec::new(),
-                    };
+                    let through = scrutinee_derefs(self.store, init.ty);
                     let place = Place { local: scrutinee_local, projections: through.clone() };
                     let bound_bb = self.new_block();
                     let otherwise_bb = self.new_block();
@@ -3279,6 +3300,9 @@ impl Builder<'_> {
             }
             TExprKind::ForSlice { var, slice, by_ref, body } => self.lower_for_slice(*var, slice, *by_ref, body),
             TExprKind::ForChars { var, string, body } => self.lower_for_chars(*var, string, body),
+            TExprKind::ForCharIndices { index_var, char_var, string, body } => {
+                self.lower_for_char_indices(*index_var, *char_var, string, body)
+            }
             TExprKind::ForSplit { var, split, body } => self.lower_for_split(*var, split, body),
             TExprKind::ForReadDir { var, iter, result, ok, err, body } => {
                 self.lower_for_read_dir(*var, iter, *result, *ok, *err, body)
@@ -3730,10 +3754,10 @@ impl Builder<'_> {
                 self.assign(dest, Rvalue::StrRepeat { base, count });
                 Ok(Operand::Copy(dest))
             }
-            TExprKind::StrTrim(inner) => {
+            TExprKind::StrTrim { base: inner, mode } => {
                 let value = self.lower_expr(inner)?;
                 let dest = self.temp(expr.ty);
-                self.assign(dest, Rvalue::StrTrim(value));
+                self.assign(dest, Rvalue::StrTrim { base: value, mode: *mode });
                 Ok(Operand::Copy(dest))
             }
             TExprKind::StrTest { base, pat, kind } => {
@@ -5710,6 +5734,58 @@ impl Builder<'_> {
         Ok(Operand::Unit)
     }
 
+    /// `for (i, c) in s.char_indices()`: the same walk as [`Self::lower_for_chars`],
+    /// with the byte offset the scalar started at read before the decode advances
+    /// it. The index is the position the step *began* at, which is rustc's: `é` is
+    /// one scalar at 0 and 2 bytes long, so the next turn's index is 2.
+    fn lower_for_char_indices(
+        &mut self,
+        index_var: busty_typeck::LocalId,
+        char_var: busty_typeck::LocalId,
+        string: &TExpr,
+        body: &TBlock,
+    ) -> Result<Operand, ()> {
+        let value = self.lower_expr(string)?;
+        let string_local = self.temp(string.ty);
+        self.assign(string_local, Rvalue::Use(value));
+        let string_place = Place { local: string_local, projections: Vec::new() };
+        let at = self.temp(Ty::Int(IntTy::Usize));
+        self.assign(at, Rvalue::Use(Operand::Int(0, Ty::Int(IntTy::Usize))));
+        let len = self.temp(Ty::Int(IntTy::Usize));
+        self.assign(len, Rvalue::Len(string_place.clone()));
+        let head = self.new_block();
+        let body_bb = self.new_block();
+        let step = self.new_block();
+        let exit = self.new_block();
+        self.terminate(Terminator::Goto(head));
+        self.switch_to(head);
+        let cond = self.temp(Ty::Bool);
+        self.assign(cond, Rvalue::Binary(BinOp::Lt, Operand::Copy(at), Operand::Copy(len)));
+        self.terminate(Terminator::Switch { cond: Operand::Copy(cond), then_bb: body_bb, else_bb: exit });
+        self.switch_to(body_bb);
+        let start = self.temp(Ty::Int(IntTy::Usize));
+        self.assign(start, Rvalue::Use(Operand::Copy(at)));
+        let scalar = self.temp(Ty::Char);
+        self.assign(
+            scalar,
+            Rvalue::StrCharStep { base: string_place, at: Operand::Copy(at), next: at },
+        );
+        self.assign(Local(index_var), Rvalue::Use(Operand::Copy(start)));
+        self.assign(Local(char_var), Rvalue::Use(Operand::Copy(scalar)));
+        let temps = self.temps.len();
+        self.loops.push(LoopTarget { head: step, exit, depth: self.scopes.len() });
+        self.lower_block(body, None)?;
+        self.loops.pop();
+        if self.open {
+            self.flush_temps_since(temps);
+            self.terminate(Terminator::Goto(step));
+        }
+        self.switch_to(step);
+        self.terminate(Terminator::Goto(head));
+        self.switch_to(exit);
+        Ok(Operand::Unit)
+    }
+
     /// `a.chain(b)` over two vectors: `a`'s elements, then `b`'s, in one buffer.
     fn lower_vec_chain(&mut self, expr: &TExpr, first: &TExpr, second: &TExpr) -> Result<Operand, ()> {
         let Ty::Vec { elem } = expr.ty else { return Err(()) };
@@ -6269,10 +6345,7 @@ impl Builder<'_> {
         // that row is walked too — the option rvalues read through the operand's
         // own type and ignore this projection, which is why it was not needed until
         // a payload was borrowed rather than copied.
-        let through = match scrutinee.ty {
-            Ty::Ref { .. } | Ty::PrimRef { .. } | Ty::RefTo { .. } => vec![Projection::Deref],
-            _ => Vec::new(),
-        };
+        let through = scrutinee_derefs(self.store, scrutinee.ty);
         let scrutinee_place = Place { local: scrutinee_local, projections: through.clone() };
         // A payload taken out of a place is a move: the place no longer holds it,
         // so the scope that owns the place does not release it a second time.
@@ -6868,7 +6941,7 @@ pub fn borrow_check(mir: &mut MirBody, diags: &mut Diags) -> bool {
                             read.extend(operand_local(base));
                             read.extend(operand_local(pat));
                         }
-                        Rvalue::StrToString(operand) | Rvalue::CowView(operand) | Rvalue::StrTrim(operand) | Rvalue::CowIntoOwned(operand) => read.extend(operand_local(operand)),
+                        Rvalue::StrToString(operand) | Rvalue::CowView(operand) | Rvalue::StrTrim { base: operand, .. } | Rvalue::CowIntoOwned(operand) => read.extend(operand_local(operand)),
                         Rvalue::StrTest { base, pat, .. } => { read.extend(operand_local(base)); read.extend(operand_local(pat)); }
                         Rvalue::BTreeNew { .. } => {}
                         Rvalue::BTreeInsert { map, key, value } => {
