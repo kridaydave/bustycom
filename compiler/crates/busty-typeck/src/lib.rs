@@ -12983,6 +12983,16 @@ self.is_place(base)
         // `Into<Vec<u8>>`) is reachable: `None` would drop the mark for every
         // associated function written through its type path.
         let checked = self.check_args(&sig, args, span, &hints, Some(method.def))?;
+        // A parameter a bound pins by associated type (`I: Iterator<Item = T>`)
+        // is settled by the argument that fixed its neighbour, exactly as the
+        // free-function path settles it: `Args::from(iter)` binds `I` to the
+        // argument's type and `T` is the `Item` of that instantiation. Without
+        // this the associated-function spelling left `T` open, so the call ended
+        // on `E0282` and reported `T`'s bound against the `i32` fallback.
+        {
+            let params = method.impl_params().to_vec();
+            self.settle_assoc_params(&params, &inst);
+        }
         self.check_own_bounds(&method, &inst, span)?;
         if let Some(id) = self.res.builtins.methods.get(&method.def).copied() {
             return Ok(TExpr { ty: sig.ret, span, kind: TExprKind::Intrinsic { id, receiver: None, args: checked } });
