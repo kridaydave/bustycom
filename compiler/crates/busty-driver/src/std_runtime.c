@@ -1671,15 +1671,17 @@ __attribute__((noreturn)) void busty_catch_longjmp(busty_catch *record) {
 
 /* A `BTreeMap`, as a sorted array: `kind` is the key's scalar width in bytes
  * (`BTreeMap` over a `bool`/`char`/integer key) or 0 for a `&str` key, whose
- * content orders it. Ordering is `memcmp` over the key bytes for a scalar
- * width — little-endian signed integers do not order by their bytes, so a
- * signed key's width carries a sign flag in its top bit, set by the compiler
- * (`kind` is width, or width | 0x80 for a signed key), and the comparison
- * flips the sign bit of the first byte before comparing, which is the byte
- * order of a two's-complement value read big-endian. A `&str` orders by its
- * bytes, then by length, which is rustc's `str` order. A `BTreeSet` is this
- * table at `vsize == 0`: there is no value column, `key_at` is the whole
- * iteration, and every value-column touch below is skipped. */
+ * content orders it. A scalar width is compared byte by byte, highest byte
+ * first, because the host is little-endian and a key's low byte decides least:
+ * `memcmp` reads the low byte first and calls 256 less than 1, which ordered
+ * every unsigned key wider than a byte — and every `char` — by its remainder.
+ * A signed key's width carries a sign flag in its top bit, set by the compiler
+ * (`kind` is width, or width | 0x80 for a signed key), and the walk flips the
+ * sign bit of that highest byte, which is the byte order of a two's-complement
+ * value read big-endian: the negative keys sort below the positive ones. A
+ * `&str` orders by its bytes, then by length, which is rustc's `str` order. A
+ * `BTreeSet` is this table at `vsize == 0`: there is no value column, `key_at`
+ * is the whole iteration, and every value-column touch below is skipped. */
 typedef struct {
     size_t len;
     size_t cap;
@@ -1726,13 +1728,16 @@ static void busty_btree_release_all(busty_btree *m) {
     m->len = 0;
 }
 static int busty_btree_cmp_scalar(const unsigned char *a, const unsigned char *b, size_t width, int is_signed) {
-    if (!is_signed) {
-        return memcmp(a, b, width);
-    }
+    /* The highest differing byte decides, because a scalar is stored in the
+     * host's byte order and the host is little-endian: `memcmp` reads the low
+     * byte first and calls 256 less than 1, which ordered every unsigned key
+     * wider than a byte — and every `char` — by its remainder. The signed arm
+     * is this same walk with the sign bit flipped on the top byte, which is
+     * what makes a negative number sort below a positive one. */
     for (size_t i = width; i-- > 0;) {
         unsigned char ua = a[i];
         unsigned char ub = b[i];
-        if (i == width - 1) {
+        if (is_signed && i == width - 1) {
             ua = (unsigned char)(ua ^ 0x80u);
             ub = (unsigned char)(ub ^ 0x80u);
         }
