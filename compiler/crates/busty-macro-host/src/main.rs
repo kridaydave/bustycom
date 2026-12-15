@@ -24,6 +24,7 @@ use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 
 use busty_macro_host::json;
+use busty_macro_host::process;
 use busty_macro_host::process::{Response, RECORD_SEPARATOR};
 use busty_macro_host::{ErrorCode, MacroError, ProcMacroCrate};
 
@@ -42,9 +43,10 @@ fn main() {
             };
             measure(options);
         }
-        Some("--version") | Some("-V") => {
-            println!("busty-macro-host {} (rustc {})", env!("CARGO_PKG_VERSION"), busty_macro_host::rustc_release());
-        }
+        // The identifier the other end of the pipe compares, printed verbatim:
+        // two hosts can be told apart by running this, and the cost measurement
+        // reads it back to fill the field its request must carry.
+        Some("--version") | Some("-V") => println!("{}", process::identity()),
         Some(other) => {
             eprintln!("busty-macro-host: unknown mode `{other}` (serve | measure | --version)");
             std::process::exit(2);
@@ -93,7 +95,7 @@ impl ServeHost {
             .unwrap_or(0);
         let mut answer = self.dispatch(line);
         if answer.starts_with('{') {
-            answer.insert_str(1, &format!("\"seq\":{seq},"));
+            answer.insert_str(1, &format!("\"seq\":{seq},\"protocol\":{},", json::quote(process::identity())));
         }
         answer
     }
@@ -102,6 +104,12 @@ impl ServeHost {
         let Some(fields) = json::parse_object(line) else {
             return failure(&MacroError::new(ErrorCode::Io, "the request is not a JSON object"));
         };
+        // The identifier is read and compared before `ensure_loaded` can open a
+        // dylib: after the load, a release difference is the ABI the dylib was
+        // linked against and there is nothing left to check.
+        if let Err(error) = agreement(json::field(&fields, "protocol")) {
+            return failure(&error);
+        }
         let path = json::field(&fields, "dylib").map(PathBuf::from);
         let op = json::field(&fields, "op").unwrap_or("");
         if path.is_none() || (op != "list" && op != "derive") {
@@ -120,6 +128,7 @@ impl ServeHost {
         match op {
             "list" => success(&krate_name, &Response {
                 ok: true,
+                protocol: None,
                 crate_name: None,
                 tokens: None,
                 macros: krate.macros().into_iter().map(|m| (m.name, m.kind)).collect(),
@@ -134,6 +143,7 @@ impl ServeHost {
                 match krate.expand_derive(name, input) {
                     Ok(tokens) => success(&krate_name, &Response {
                         ok: true,
+                        protocol: None,
                         crate_name: None,
                         tokens: Some(tokens),
                         macros: Vec::new(),
@@ -151,9 +161,18 @@ impl ServeHost {
 
     fn ensure_loaded(&mut self, path: &Path) -> Result<(), MacroError> {
         if !self.crates.contains_key(path) {
-            // SAFETY: the path arrived from the compiler that spawned this host,
-            // which is the trust boundary a linker uses for the same file. This
-            // process exists to run the dylib's code; loading it is its whole job.
+            // SAFETY: both preconditions of `ProcMacroCrate::load` are met here.
+            // (1) The path arrived from the compiler that spawned this host, which is
+            // the trust boundary a linker uses for the same file; this process exists
+            // to run the dylib's code, and loading it is its whole job. (2) The dylib
+            // was built by the same rustc generation as this host, and the request
+            // this load is serving said so: `dispatch` compares the compiler's
+            // release identifier with this host's (`process::identity`) and refuses
+            // the request before it reaches here, so a host from another generation
+            // never opens a dylib. The compiler builds the dylib with the toolchain
+            // this host was built by, and the generation is in the identifier for
+            // that reason (`docs/proc-macro-hosting.md`, "The pin is the release
+            // identifier both ends read").
             let krate = unsafe { ProcMacroCrate::load(path) }?;
             if self.load_vm_hwm_kb.is_none() {
                 self.load_vm_hwm_kb = Some(vm_kb().0);
@@ -161,6 +180,31 @@ impl ServeHost {
             self.crates.insert(path.to_owned(), krate);
         }
         Ok(())
+    }
+}
+
+/// The host's half of the identifier check: `theirs` is what the request said the
+/// compiler speaks, and it must be [`process::identity`] exactly.
+///
+/// A request that names no identifier is refused too, not waved through: a client
+/// from a build that does not say which release it is cannot be ordered against
+/// this loader, and the one thing this loader must not do is open a dylib for a
+/// bridge it cannot place.
+fn agreement(theirs: Option<&str>) -> Result<(), MacroError> {
+    let ours = process::identity();
+    match theirs {
+        Some(theirs) if theirs == ours => Ok(()),
+        Some(theirs) => Err(MacroError::new(
+            ErrorCode::ProtocolMismatch,
+            format!("this host speaks `{ours}` and the compiler that spawned it speaks `{theirs}`: {}", process::ONE_RELEASE),
+        )),
+        None => Err(MacroError::new(
+            ErrorCode::ProtocolMismatch,
+            format!(
+                "the compiler that spawned this host sent no release identifier, and this host speaks `{ours}`: {}",
+                process::ONE_RELEASE
+            ),
+        )),
     }
 }
 
