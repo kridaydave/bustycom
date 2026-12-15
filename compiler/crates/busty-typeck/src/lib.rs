@@ -2832,6 +2832,12 @@ fn castable(from: Ty, to: Ty) -> bool {
         (Ty::Int(_) | Ty::IntVar(_), Ty::RawPtr { .. }) => true,
         (Ty::RawPtr { .. }, Ty::Int(_)) => true,
         (Ty::RawPtr { .. }, Ty::RawPtr { .. }) => true,
+        // A function's address is a value rustc converts like any other pointer's:
+        // an item or a pointer casts to a thin raw pointer and to every integer,
+        // because the address is one word either way. The call through the result
+        // is the one that has to reach the function the address names.
+        (Ty::FnItem(_) | Ty::FnPtr(_), Ty::RawPtr { .. }) => true,
+        (Ty::FnItem(_) | Ty::FnPtr(_), Ty::Int(_)) => true,
         // A reference is an address, but rustc still asks for the pointer to be
         // named first: `&v as usize` is E0606 and `&v as *const T` is not.
         (Ty::PrimRef { .. }, Ty::RawPtr { .. }) => true,
@@ -3466,6 +3472,14 @@ struct Checker<'a> {
     /// item, or — for a closure body — the item the closure was written in. A shim
     /// has no parameters of its own, and `let y: T = t;` inside a closure written in
     /// `fn go<T>(t: T)` names `T` one scope out.
+    ///
+    /// A body being checked at an instantiation names its **template** here. The
+    /// instantiation's own row has no parameter list — the rows the template
+    /// declared were the promise about the arguments, and the arguments are the
+    /// `subst` beside them — so reading it made every name a generic body writes
+    /// for its own parameter a name the module tree had to find, and
+    /// `F::Sig::from(0)` in `fn write<F: FloatTraits>` was `E0433 could not find
+    /// `F` in the crate root` the moment the body was checked at `F = S`.
     param_owner: DefId,
     /// A closure's parameter types as its source wrote them, `Ty::Param` and all,
     /// where the checked signature has the instantiation substituted in. A call
@@ -4240,6 +4254,9 @@ impl<'a> Checker<'a> {
         prelude: Vec<busty_span::FileId>,
     ) -> Self {
         let owner_trait = res.methods.iter().find(|method| method.def == owner).and_then(|method| method.trait_def);
+        // A body checked at an instantiation reads its parameter names off the
+        // template: the instance row carries the arguments, not the names.
+        let param_owner = res.instantiation_of(owner).unwrap_or(owner);
         Checker {
             store,
             res,
@@ -4256,7 +4273,7 @@ impl<'a> Checker<'a> {
             owner,
             scope_owner: owner,
             owner_trait,
-            param_owner: owner,
+            param_owner,
             prelude,
             written_params: Vec::new(),
             generic: Vec::new(),
@@ -7133,6 +7150,188 @@ impl<'a> Checker<'a> {
         }
     }
 
+    /// The types an associated type's **declared bounds** promise as a
+    /// conversion's source: `type SigType: UInt` with `UInt: From<u8> + From<bool>`
+    /// promises `u8` and `bool`, and each is a source the bound names and the
+    /// program did not have to write a `where` clause for.
+    ///
+    /// The walk starts at the traits the base parameter's bounds reach, takes the
+    /// bounds each *declares* on this associated type (`assoc_decl_bounds`), and
+    /// follows those bounds' own supertraits — which is how `UInt: From<u8>` puts
+    /// `u8` in the list. The count bounds a cycle of supertraits rather than a
+    /// budget: `traits::UInt` writes nineteen of them, and a walk that stopped at
+    /// sixteen missed `From<u8>`. A row with unresolvable arguments contributes
+    /// nothing, because a bound this build cannot read names no source.
+    fn assoc_bound_from_sources(&mut self, base: &str, assoc: &str) -> Vec<Ty> {
+        let mut declaring: Vec<DefId> = Vec::new();
+        if base == "Self" {
+            if let Some(owner) = self.owner_trait {
+                if let Some(def) = self.res.assoc_declaring(owner, assoc) {
+                    declaring.push(def);
+                }
+            }
+        } else if let Some(index) = self.res.param_index(self.param_owner, base) {
+            let bounds: Vec<DefId> =
+                self.res.params(self.param_owner).get(index as usize).map(|param| param.bounds.clone()).unwrap_or_default();
+            for bound in bounds {
+                if let Some(def) = self.res.assoc_declaring(bound, assoc) {
+                    if !declaring.contains(&def) {
+                        declaring.push(def);
+                    }
+                }
+            }
+        }
+        let Some(carrier) = (match base {
+            "Self" => self.self_ty,
+            other => self.param_ty(other),
+        }) else {
+            return Vec::new();
+        };
+        let Some(from) = self.res.prelude_trait_def(self.store, "From") else { return Vec::new() };
+        let name = self.store.intern_str(assoc);
+        let mut frontier: Vec<(DefId, Vec<Ty>)> = Vec::new();
+        for def in declaring {
+            let Some((_, bounds)) =
+                self.res.assoc_decl_bounds.iter().find(|((owner, id), _)| *owner == def && *id == name)
+            else {
+                continue;
+            };
+            for bound in bounds {
+                let args = bound.args.clone().unwrap_or_default();
+                frontier.push((bound.def, args));
+            }
+        }
+        let mut sources: Vec<Ty> = Vec::new();
+        // Keyed by the bound *and its arguments*: `From<u8>` and `From<bool>` are
+        // two promises of one trait, and visiting the second must not read as
+        // having visited the first.
+        let mut seen: Vec<(DefId, Vec<Ty>)> = Vec::new();
+        while let Some((trait_def, args)) = frontier.pop() {
+            let visit = (trait_def, args.clone());
+            if seen.contains(&visit) || seen.len() > 64 {
+                continue;
+            }
+            seen.push(visit);
+            if trait_def == from {
+                // The source is the bound's own argument, with the carrier where
+                // the declaration wrote `Self`.
+                if let Some(written) = args.first().copied() {
+                    let source = self.res.subst_shape(self.store, written, &[carrier]);
+                    if !sources.contains(&source) {
+                        sources.push(source);
+                    }
+                }
+                continue;
+            }
+            let supers: Vec<(DefId, Vec<Ty>)> = self
+                .res
+                .trait_of(trait_def)
+                .map(|decl| decl.supertraits.iter().map(|bound| (bound.def, bound.args.clone().unwrap_or_default())).collect())
+                .unwrap_or_default();
+            frontier.extend(supers);
+        }
+        sources
+    }
+
+    /// `T::Assoc::from(x)` where the conversion comes from the **bound** rather
+    /// than from an impl row: `zmij` writes `Float::SigType::from(0)` inside
+    /// `fn write<Float: FloatTraits>`, with `type SigType: traits::UInt` and
+    /// `traits::UInt: From<u8>`. This build's widening conversions are the table
+    /// `u32::from` reads and not `impl From<u8> for u32`, so no impl row answers
+    /// the call and the value it builds is the cast that conversion is — the same
+    /// expression `u32::from(flag)` lowers to.
+    ///
+    /// The written argument is what picks among the sources the bound names: an
+    /// integer literal fits one `From<u8>` and not `From<bool>`, exactly as
+    /// rustc's method resolution picks. Two sources that both fit are not this
+    /// function's to choose between, so it answers nothing and the ordinary
+    /// lookup reports the call — a program rustc refuses is never compiled by a
+    /// guess made here.
+    #[allow(clippy::too_many_arguments)]
+    fn assoc_bound_conversion(
+        &mut self,
+        base: &str,
+        assoc: &str,
+        carrier: Ty,
+        item: &str,
+        args: &[ExprTree],
+        hint: Option<Ty>,
+        span: Span,
+        callee_span: Span,
+    ) -> Result<Option<TExpr>, ()> {
+        if item != "from" || args.len() != 1 {
+            return Ok(None);
+        }
+        let Ty::Int(dst) = self.representative(carrier) else { return Ok(None) };
+        // What the argument is, before any expected type can move it: a written
+        // `true` is a flag and only a `From<bool>` bound promises it, and an
+        // integer literal is a number this build's own `from` table would widen
+        // from any integer source. Probing with the expected type instead read
+        // `from(true)` as fitting `From<u8>` — a program rustc refuses — because
+        // the argument check coerces a flag to a number.
+        let Ok(written) = self.probe_rolled_back(|c| {
+            c.check_expr(&args[0], None).map(|value| c.representative(value.ty))
+        }) else {
+            return Ok(None);
+        };
+        let flag = written == Ty::Bool;
+        let numeric = matches!(written, Ty::Int(_) | Ty::IntVar(_) | Ty::FloatVar(_));
+        if !flag && !numeric {
+            return Ok(None);
+        }
+        let sources = self.assoc_bound_from_sources(base, assoc);
+        // The bound is the whole authority for a conversion reached through an
+        // associated type: rustc resolves `from` among the bounds the declaration
+        // wrote, so `SigType::from(true)` is refused even where the type the impl
+        // bound happens to have its own `From<bool>`. Answering it from the
+        // concrete type's table instead would compile a program rustc refuses.
+        if sources.is_empty() {
+            return Ok(None);
+        }
+        let mut fitting: Option<Ty> = None;
+        for source in sources.iter().copied() {
+            let offers_flag = self.representative(source) == Ty::Bool;
+            let offers_number = matches!(self.representative(source), Ty::Int(_));
+            if (flag && !offers_flag) || (!flag && !offers_number) {
+                continue;
+            }
+            let fits = self.probe_rolled_back(|c| c.check_expr(&args[0], Some(source)).is_ok());
+            if fits && fitting.replace(source).is_some() {
+                return Ok(None);
+            }
+        }
+        let Some(source) = fitting else {
+            let offered: Vec<String> =
+                sources.iter().map(|source| format!("`{}`", self.shown(self.representative(*source)))).collect();
+            let found = self.shown(written);
+            match sources.as_slice() {
+                [only] => {
+                    self.diags.error(
+                        Code::TYPE_MISMATCH,
+                        callee_span,
+                        format!("mismatched types: expected `{}`, found {found}", self.shown(self.representative(*only))),
+                    );
+                }
+                _ => {
+                    self.diags.error(
+                        Code::TRAIT_NOT_IMPLEMENTED,
+                        callee_span,
+                        format!(
+                            "the trait bound `{}: From<{found}>` is not satisfied: the bound on `{assoc}` promises a conversion from {} and nothing else",
+                            self.shown(carrier),
+                            offered.join(", ")
+                        ),
+                    );
+                }
+            }
+            return Err(());
+        };
+        let value = self.check_expr(&args[0], Some(source))?;
+        let value = self.coerce(callee_span, source, value)?;
+        let ty = self.expect(span, Ty::Int(dst), hint)?;
+        Ok(Some(TExpr { ty, span, kind: TExprKind::Cast { value: Box::new(value), to: Ty::Int(dst) } }))
+    }
+
     /// The binding a trait gives `name` for `self_ty`, read from the impl that
     /// answers. The one place a projection becomes a real type in a body.
     fn assoc_binding_in(&mut self, self_ty: Ty, trait_def: DefId, name: &str, span: Span) -> Option<Ty> {
@@ -8710,6 +8909,12 @@ self.is_place(base)
                 // A pointer to an array is thin and its pointee is the array:
                 // the pointee-carried pointer a reference to the array is.
                 Some(array @ Ty::Array { .. }) => Some(Ty::Ptr(self.store.intern_pointee(array))),
+                // A pointer to `()`: one word whose pointee has no byte to read.
+                // It is the type a function's address is stored in (memchr's
+                // `type Fn = *mut ();`), and every operation this build has on a
+                // raw pointer — a cast, a transmute, a load or store of the word
+                // — is the operation a pointer to a number's is.
+                Some(Ty::Unit) => Some(Ty::RawPtr { elem: busty_store::ElemTy::Unit, mutable: *mutable }),
                 Some(other) => match ElemTy::of(self.store, other) {
                     // A `String` behind a raw pointer is the shape this build has
                     // no rule for; the refusal below names it.
@@ -12061,6 +12266,39 @@ self.is_place(base)
                 }
                 return self.check_assoc_on(self_ty, "Self", item, callee_span, args, hint, span, &[]);
             }
+            // `T::Assoc::method(…)`: the qualifier's first segment is a type
+            // parameter in scope, and its second names an associated type of that
+            // parameter's bound. rustc reads the qualifier in the type namespace —
+            // the projection the bound binds — and dispatches the item on that
+            // type, so it is never a module. `zmij` writes it as
+            // `Float::SigType::from(0)` inside `fn write<Float: FloatTraits>`,
+            // where `SigType: UInt` and `UInt: From<u8>`: this build walked
+            // `Float` as a module and answered `E0433 could not find `Float` in
+            // the crate root`, a name the program plainly declares.
+            //
+            // A binding the instantiation does not settle has no type to dispatch
+            // on, and `assoc_type_in` refuses it by name — picking the bound's
+            // default would compile a call on a type the program never chose.
+            if qualifier.len() == 2 && self.assoc_base(&qualifier[0]) {
+                if !type_args_ok(self, callee_span) {
+                    return Err(());
+                }
+                let Some(base) = self.assoc_type_in(&qualifier[0], &qualifier[1], callee_span) else {
+                    return Err(());
+                };
+                // A conversion is the **bound's** to decide, before any impl row
+                // or table the concrete type happens to have: rustc resolves
+                // `from` among the bounds the declaration wrote, so `from(true)`
+                // is refused where the bound promises only `From<u8>`. It also
+                // is the answer `cargo` needs — the widening conversions are the
+                // table `u32::from` reads, not `impl From<u8> for u32`.
+                if let Some(call) =
+                    self.assoc_bound_conversion(&qualifier[0], &qualifier[1], base, item, args, hint, span, callee_span)?
+                {
+                    return Ok(call);
+                }
+                return self.check_assoc_on(base, &qualifier.join("::"), item, callee_span, args, hint, span, type_args);
+            }
             // `Vec::len(&v)`: the qualifier names a container this build models
             // without a def, so no type path answers it and the module walk
             // reported a name that plainly exists. The call is the container's own
@@ -12322,8 +12560,20 @@ self.is_place(base)
             }
             if let Some(def) = self.try_value_path(callee, callee_span) {
                 let Some(sig) = self.res.sig(def).cloned() else {
-                    refusal(self.diags, callee_span, &format!("calling `{}`, which is not a function", callee.join("::")));
-                    return Err(());
+                    // A value that is not a function, called: a `static` holding a
+                    // function's address is the one that works — `static S: fn(u8)
+                    // -> u8 = f; S(1)` calls through the address the static stores,
+                    // exactly as a local does — and anything else is rustc's E0618
+                    // at the value's own type ("expected function, found `u8`"),
+                    // which is what the value call answers.
+                    if !type_args_ok(self, callee_span) {
+                        return Err(());
+                    }
+                    let callee_expr = ExprTree {
+                        span: callee_span,
+                        kind: ExprKind::Path(Box::new(PathExpr { segments: callee.to_vec(), span: callee_span })),
+                    };
+                    return self.check_value_call(&callee_expr, args, span);
                 };
                 if let Some(rw) = self.check_iter_once(def, args, span)? {
                     return Ok(rw);
@@ -12492,8 +12742,20 @@ self.is_place(base)
         // compiled with no block anywhere — in a closure or not.
         self.require_unsafe_callee(def, span)?;
         let Some(sig) = self.sig_of(def) else {
-            refusal(self.diags, callee_span, &format!("calling `{callee}`, which is not a function"));
-            return Err(());
+            // A value that is not a function, called. A `static` holding a
+            // function's address is the one that works — `static S: fn(u8) -> u8 =
+            // f; S(1)` calls through the address the static stores, exactly as a
+            // local does — and anything else is rustc's E0618 at the value's own
+            // type ("expected function, found `u8`"), which is what the value call
+            // answers.
+            if !type_args_ok(self, callee_span) {
+                return Err(());
+            }
+            let callee_expr = ExprTree {
+                span: callee_span,
+                kind: ExprKind::Path(Box::new(PathExpr { segments: vec![callee.to_owned()], span: callee_span })),
+            };
+            return self.check_value_call(&callee_expr, args, span);
         };
         let (sig, checked, inst) = self.bind_generics(&sig, def, type_args, args, span, hint)?;
         // `where F: Feed<Item = i64>` asks what the argument's associated type is.
@@ -32493,6 +32755,22 @@ self.function_item_of(segments)
                             Code::CAST_REF_TO_INT,
                             format!("casting `{}` as `{}` is invalid", self.shown(from), self.shown(to)),
                         ),
+                        // A function's address is a pointer, so its refusals are
+                        // the pointer's own: a `bool` target is E0054's words and a
+                        // `char` target E0604's, and a float or a fat pointer is
+                        // E0606's.
+                        (Ty::FnItem(_) | Ty::FnPtr(_), Ty::Bool) => (
+                            Code::CAST_TO_BOOL,
+                            format!("cannot cast `{}` as `{}`", self.shown(from), self.shown(to)),
+                        ),
+                        (Ty::FnItem(_) | Ty::FnPtr(_), Ty::Char) => (
+                            Code::CAST_TO_CHAR,
+                            format!("only `u8` can be cast as `char`, not `{}`", self.shown(from)),
+                        ),
+                        (Ty::FnItem(_) | Ty::FnPtr(_), Ty::Float(_) | Ty::Slice { .. } | Ty::Str) => (
+                            Code::CAST_REF_TO_INT,
+                            format!("casting `{}` as `{}` is invalid", self.shown(from), self.shown(to)),
+                        ),
                         (Ty::PrimRef { .. }, Ty::Int(_)) => (
                             Code::CAST_REF_TO_INT,
                             format!(
@@ -32509,6 +32787,22 @@ self.function_item_of(segments)
                     };
                     self.diags.error(code, span, message);
                     return Err(());
+                }
+                // A function's address is one word, so a target of two words is
+                // rustc's E0606: `f as *const CStr` is refused there, and this
+                // build's `*const CStr` is the two-word pointer a `CStr` costs.
+                if matches!(from, Ty::FnItem(_) | Ty::FnPtr(_)) {
+                    if let Ty::RawPtr { elem, .. } = to {
+                        let pointee = elem.ty(self.store);
+                        if matches!(pointee, Ty::Adt(def) if busty_resolve::is_box_of_unsized(self.store, self.res, def)) {
+                            self.diags.error(
+                                Code::CAST_REF_TO_INT,
+                                span,
+                                format!("casting `{}` as `{}` is invalid", self.shown(from), self.shown(to)),
+                            );
+                            return Err(());
+                        }
+                    }
                 }
                 (to, TExprKind::Cast { value: Box::new(value), to })
             }

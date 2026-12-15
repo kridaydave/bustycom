@@ -3698,7 +3698,7 @@ pub use crate::std::ffi::CString;
 const CORE_ATOMIC: &str = r#"pub mod sync {
 pub mod atomic {
 pub use crate::std::sync::atomic::{
-AtomicBool, AtomicI16, AtomicI32, AtomicI64, AtomicI8, AtomicIsize, AtomicU16, AtomicU32, AtomicU64,
+AtomicBool, AtomicI16, AtomicI32, AtomicI64, AtomicI8, AtomicIsize, AtomicPtr, AtomicU16, AtomicU32, AtomicU64,
 AtomicU8, AtomicUsize, Ordering,
 };
 }
@@ -8465,6 +8465,8 @@ fn ty_to_meta(
         match ty {
             ElemTy::Bool => Some(MetaTy::Bool),
             ElemTy::Char => Some(MetaTy::Char),
+            // `()` has the image's spelling for it, the same one the type has.
+            ElemTy::Unit => Some(MetaTy::Unit),
             ElemTy::Int(int) => Some(MetaTy::Primitive(int.name().to_owned())),
             ElemTy::Float(float) => Some(MetaTy::Primitive(float.name().to_owned())),
             ElemTy::Adt(def) => adt_name(def).map(MetaTy::Adt),

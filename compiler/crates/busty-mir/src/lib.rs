@@ -4334,10 +4334,15 @@ impl Builder<'_> {
                     operands.push(self.lower_expr(arg)?);
                 }
                 let value = self.lower_expr(callee)?;
-                let callee = match callee_ty {
-                    Ty::FnItem(def) => Callee::Func(def),
-                    Ty::FnPtr(_) => Callee::Ptr(value),
-                    Ty::Closure(_) => Callee::Closure(value),
+                // An operand that *is* a function's own address is that function:
+                // the coercion from the item to a pointer moved no byte, so the
+                // call is the direct one — and the direct one is the shape a
+                // `static` holding a function's address reads as.
+                let callee = match (callee_ty, &value) {
+                    (_, Operand::FnAddr(def)) => Callee::Func(*def),
+                    (Ty::FnItem(def), _) => Callee::Func(def),
+                    (Ty::FnPtr(_), _) => Callee::Ptr(value),
+                    (Ty::Closure(_), _) => Callee::Closure(value),
                     _ => return Err(()),
                 };
                 let temp = self.temp(expr.ty);
@@ -5079,10 +5084,13 @@ impl Builder<'_> {
     /// A callable's MIR callee, from its checked type. The same three shapes
     /// `OptionFilter`'s lowering reads.
     fn callable_callee(&self, callee: Operand, ty: Ty) -> Result<Callee, ()> {
-        Ok(match ty {
-            Ty::FnItem(def) => Callee::Func(def),
-            Ty::FnPtr(_) => Callee::Ptr(callee),
-            Ty::Closure(_) => Callee::Closure(callee),
+        Ok(match (ty, &callee) {
+            // The same rule as the value call's: an operand that is a function's
+            // own address is the function.
+            (_, Operand::FnAddr(def)) => Callee::Func(*def),
+            (Ty::FnItem(def), _) => Callee::Func(def),
+            (Ty::FnPtr(_), _) => Callee::Ptr(callee),
+            (Ty::Closure(_), _) => Callee::Closure(callee),
             _ => return Err(()),
         })
     }
