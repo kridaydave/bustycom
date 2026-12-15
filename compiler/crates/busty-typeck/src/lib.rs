@@ -10206,6 +10206,13 @@ self.is_place(base)
             return Ok(vec![TFmtPart::VecDbg { expr: Box::new(arg), elem }]);
         }
         Ty::RawPtr { .. } if debug => TFmtPart::Ptr(Box::new(arg)),
+        // `fn(..) -> ..`'s `Debug` is the address rustc's `Pointer` impl writes,
+        // the same one word and the same `0x…` spelling a `*const T` takes above.
+        // A function *item* is a different type in rustc (`fn(u8) -> u8 {one}`,
+        // whose `{:?}` is rustc's `E0277`) and is not admitted here: only the
+        // pointer spelling has the impl. `Display` has none for either, so the
+        // arm is `debug`'s only and `{}` keeps the refusal below.
+        Ty::FnPtr(_) if debug => TFmtPart::Ptr(Box::new(arg)),
         // `Option<&T>` — what `get` answers: `Some(&v)`'s Debug is the
         // payload's own, read through the pointer. A struct payload prints
         // through its own `Debug::fmt` with the address the payload already is,

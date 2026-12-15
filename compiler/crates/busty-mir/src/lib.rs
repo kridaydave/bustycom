@@ -1807,6 +1807,12 @@ impl Builder<'_> {
             // A `char` payload is the scalar's own quoted form, which rustc's
             // `Debug for char` writes itself: `Some('\'')` in a `{:?}`.
             Ty::Char => self.intrinsic(Intrinsic::WriteCharDebug, vec![formatter, operand]),
+            // A pointer payload is the address it is, written by the same word the
+            // formatter's `Ptr` leaf writes: `Some(f)` for a `fn(..)` payload is
+            // rustc's `Some(0x…)`, and the leaf that prints a bare function
+            // pointer has to reach through the container that holds it. There is
+            // one address spelling, not a second one per container.
+            Ty::FnPtr(_) => self.intrinsic(Intrinsic::WritePtr, vec![formatter, operand]),
             Ty::Str => self.intrinsic(Intrinsic::WriteStrDebug, vec![formatter, operand]),
             // A payload whose own Debug is a *sequence* — a vector, a slice, an
             // array — prints as the list rustc prints, through the same loop a
