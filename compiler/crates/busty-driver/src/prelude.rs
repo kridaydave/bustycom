@@ -254,7 +254,7 @@ const ALWAYS_2: &str = r#"    // `std::any` is rustc's re-export of `core::any`,
         // because its body is this module's own.
 "#;
 
-const MEM_REEXPORT: &str = r#"        pub use crate::core::mem::{align_of, forget, replace, size_of, size_of_val, swap, take, ManuallyDrop, MaybeUninit};
+const MEM_REEXPORT: &str = r#"        pub use crate::core::mem::{align_of, forget, replace, size_of, size_of_val, swap, take, transmute, ManuallyDrop, MaybeUninit};
 "#;
 
 const ALWAYS_3: &str = r#"    }

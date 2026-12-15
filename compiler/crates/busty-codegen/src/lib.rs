@@ -6453,6 +6453,62 @@ fn intrinsic_call(
                 }
             }
         }
+        // `mem::transmute`: one value's bytes read back as a type of the same
+        // width. Nothing is converted, so the lowering is the operation the equal
+        // widths make well defined — a store into a slot of the answer's type and
+        // a load out of it, at the stricter of the two alignments. A width
+        // mismatch is refused and names both types and both sizes, because a
+        // transmute that truncated would answer a wrong value where rustc's own
+        // error (E0512) answers nothing.
+        "__busty_transmute" => {
+            let value_ty = param(0);
+            let ret_ty = sig.as_ref().map(|sig| sig.ret).unwrap_or(Ty::Unit);
+            if size_answer_has_no_size(item, value_ty) || size_answer_has_no_size(item, ret_ty) {
+                return Err(format!(
+                    "{}`transmute` of `{}` to `{}`: a type this build marks with no size has no bytes to reinterpret",
+                    CODEGEN_REFUSAL,
+                    value_ty.name(),
+                    ret_ty.name()
+                ));
+            }
+            let from = size_of(item, value_ty);
+            let to = size_of(item, ret_ty);
+            if from != to {
+                return Err(format!(
+                    "{}`transmute` of `{}` ({from} bytes) to `{}` ({to} bytes): the two types are different widths, and a transmute reads one value's bytes back as the other",
+                    CODEGEN_REFUSAL,
+                    value_ty.name(),
+                    ret_ty.name()
+                ));
+            }
+            if from == 0 {
+                // A value of no bytes has nothing to move, and the answer has no
+                // bytes either: the equal widths above say so, and this is the
+                // same store `uninit` writes for the same reason.
+                if let Some((text, _)) = sized_llvm(item, ret_ty) {
+                    ir.push_str(&format!("  store {text} zeroinitializer, ptr %l{}\n", dest.0));
+                }
+                return Ok(());
+            }
+            let (value, _) = argument(0, temps, ir)?;
+            let (Some((from_text, from_align)), Some((to_text, to_align))) =
+                (sized_llvm(item, value_ty), sized_llvm(item, ret_ty))
+            else {
+                return Err(format!(
+                    "{}`transmute` of `{}` to `{}`: one of the two types has no load this build emits",
+                    CODEGEN_REFUSAL,
+                    value_ty.name(),
+                    ret_ty.name()
+                ));
+            };
+            let align = from_align.max(to_align);
+            let slot = temps.next();
+            let read = temps.next();
+            ir.push_str(&format!("  %{slot} = alloca {to_text}, align {align}\n"));
+            ir.push_str(&format!("  store {from_text} {value}, ptr %{slot}, align {align}\n"));
+            ir.push_str(&format!("  %{read} = load {to_text}, ptr %{slot}, align {align}\n"));
+            store_result(ir, &to_text, &irwrite::ssa(&read));
+        }
         // `unwrap` on an `Err` is a panic rustc would print; this build unwinds
         // the frames above it and ends the process with rustc's exit status and no
         // message of its own.
