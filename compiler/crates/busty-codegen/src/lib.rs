@@ -5625,7 +5625,12 @@ fn sub_word_atomic(name: &str) -> Option<(&'static str, &'static str, u64)> {
 /// guard so no route reaches an arm that would answer `0` for an unsized type.
 fn size_answer_has_no_size(item: &CodegenItem<'_>, ty: Ty) -> bool {
     match ty {
-        Ty::Str => true,
+        // The bare `str` — the unsized pointee an `impl` may name — has no size, and
+        // `size_of::<str>()` is rustc's `E0277`. `Ty::Str` is **not** that type: it
+        // is the `&str` pair, two words this build lays out at 16, so answering "no
+        // size" for it refused `size_of::<&str>()` — a legal one-liner — while the
+        // message named a type the program did not contain.
+        Ty::StrPointee => true,
         Ty::Adt(def) => item.layouts.get(def).is_some_and(|layout| layout.no_size),
         Ty::Array { elem: ElemTy::Adt(def), .. } => item.layouts.get(def).is_some_and(|layout| layout.no_size),
         Ty::Array { elem: ElemTy::Str | ElemTy::Bytes, .. } => true,
@@ -6570,7 +6575,7 @@ fn intrinsic_call(
                 .and_then(|args| args.first().copied())
                 .ok_or_else(|| "`size_of` was called with no type argument: the instantiation and the call disagree".to_owned())?;
             if size_answer_has_no_size(item, ty) {
-                return Err("`size_of` of a type with no size (`core::ffi::CStr`, or a type the driver marks with no size): this build's sized stand-in would answer 0, so the call is refused".to_owned());
+                return Err(format!("`size_of` of `{}`, a type with no size: this build's sized stand-in would answer 0, so the call is refused", ty.name()));
             }
             store_result(ir, "i64", &size_of(item, ty).to_string());
         }
@@ -6582,7 +6587,7 @@ fn intrinsic_call(
                 .and_then(|args| args.first().copied())
                 .ok_or_else(|| "`align_of` was called with no type argument: the instantiation and the call disagree".to_owned())?;
             if size_answer_has_no_size(item, ty) {
-                return Err("`align_of` of a type with no size (`core::ffi::CStr`, or a type the driver marks with no size): this build's sized stand-in would answer 0, so the call is refused".to_owned());
+                return Err(format!("`align_of` of `{}`, a type with no size: this build's sized stand-in would answer 0, so the call is refused", ty.name()));
             }
             store_result(ir, "i64", &align_of(item, ty).to_string());
         }
