@@ -264,16 +264,22 @@ mut` — is still refused by name, so nothing else is silently admitted.
 **Raw pointers go over the layout that already exists.** `*const T` / `*mut T`
 for a number, a `bool`, a struct or an enum is one word, an element is addressed by
 its own size, and `as` converts between a pointer and an integer, between
-pointers, and from a reference. Nothing else about a pointer is modelled:
-**pointer arithmetic (`p.add(n)`, `p.offset(n)`, `p + 1`) has no implementation**,
-so it is rustc's `E0599` on a method that does not exist and `E0369` on the
-operators — a diagnostic, not a silent no-op, and not the `BUSTY002` this document
-would give a construct the compiler knows it lacks.
+pointers, and from a reference. The arithmetic a real crate writes is carried as
+methods, not as operators: `p.add(n)` / `p.sub(n)` take a `usize`, `p.offset(n)` /
+`p.wrapping_offset(n)` an `isize`, `p.wrapping_add(n)` and `p.offset_from(q)`
+answer, and `p.is_null()`, `p.addr()`, `p.cast::<T>()`, `p.cast_const()`,
+`p.cast_mut()`, `p.read()`/`p.write(v)` complete the one word a raw pointer is
+(`busty-typeck`'s `raw_ptr_offset_call` and its neighbours). The **operators**
+(`p + 1`) still have no implementation, so they are rustc's `E0369` — a
+diagnostic, not a silent no-op, and not the `BUSTY002` this document would give a
+construct the compiler knows it lacks.
 
 ### The method surface a real crate calls
 
 Built-in methods exist on the prelude types rather than through traits, because
-the traits (`Index`, `Iterator`, `Add`, `Clone`) are not in this build yet. The
+the traits a caller would reach them through are not all in this build yet — `Index`
+is still absent, though `Iterator` is a floor declaration and `Clone` is
+synthesised, so a bound and a `.clone()` resolve. The
 list is closed and named: `get`, `get_unchecked` and `len` on an array, a slice and
 a `Vec`; `unwrap_or`, `is_some` and `is_none` on an `Option` and on the
 `Option<&T>` a `get` returns; `wrapping_add`, `wrapping_sub`, `wrapping_mul`,
@@ -310,8 +316,9 @@ one word holding the referent's address, and the referent decides what an index,
 range and a length are: `buf[i] = v` on `buf: &mut [u8; 4]` writes the caller's
 array, `buf.len()` and `buf.is_empty()` are the array's own, and `&buf[1..3]` slices
 the referent. A method called through one is the pointee's method, and a write
-through a `&` is `E0596`. What an array does not have is its raw-pointer surface —
-`as_ptr` and `as_mut_ptr` sit outside the method list and are rustc's `E0599`.
+through a `&` is `E0596`. An array's raw-pointer surface is there too: `as_ptr`
+and `as_mut_ptr` answer the address of the first element, for an array as for a
+slice.
 
 The rule behind that table is one line: **where the compiler is weaker than rustc
 it must refuse, because a false rejection breaks a build and a false acceptance
