@@ -1715,8 +1715,8 @@ fn refresh_captures(store: &mut Store, res: &mut busty_resolve::Resolution, id: 
     // exactly the rule every other type in the body gets at this point.
     let settled_sig = FnSig {
         unsafety: row.sig.unsafety,
-        params: row.sig.params.iter().map(|param| resolve_ty(store, *param, vars, generic)).collect(),
-        ret: resolve_ty(store, row.sig.ret, vars, generic),
+        params: row.sig.params.iter().map(|param| resolve_ty(store, res, *param, vars, generic)).collect(),
+        ret: resolve_ty(store, res, row.sig.ret, vars, generic),
     };
     if settled_sig.params != row.sig.params || settled_sig.ret != row.sig.ret {
         if let Some(store_row) = store.closures.get_mut(id as usize) {
@@ -1727,7 +1727,7 @@ fn refresh_captures(store: &mut Store, res: &mut busty_resolve::Resolution, id: 
     let mut changed = false;
     let mut captures = row.captures.clone();
     for capture in captures.iter_mut() {
-        let resolved = resolve_ty(store, capture.ty, vars, generic);
+        let resolved = resolve_ty(store, res, capture.ty, vars, generic);
         if resolved != capture.ty {
             capture.ty = resolved;
             changed = true;
@@ -1753,31 +1753,84 @@ fn refresh_captures(store: &mut Store, res: &mut busty_resolve::Resolution, id: 
 /// `__ptr<Option<?0>>` — the address is the pointee row's, and the payload is a
 /// variable one level in — so resolving only the top of the type left codegen a
 /// `&{temporary}` it could not lay out.
-fn resolve_ty(store: &mut Store, ty: Ty, vars: &[VarCell], generic: &[(Option<Ty>, Span)]) -> Ty {
+fn resolve_ty(
+    store: &mut Store,
+    res: &mut busty_resolve::Resolution,
+    ty: Ty,
+    vars: &[VarCell],
+    generic: &[(Option<Ty>, Span)],
+) -> Ty {
     match ty {
         Ty::IntVar(index) => match vars.get(index as usize).and_then(|cell| cell.bound) {
-            Some(bound) => resolve_ty(store, bound, vars, generic),
+            Some(bound) => resolve_ty(store, res, bound, vars, generic),
             None => Ty::Int(IntTy::I32),
         },
         Ty::FloatVar(index) => match vars.get(index as usize).and_then(|cell| cell.bound) {
-            Some(bound) => resolve_ty(store, bound, vars, generic),
+            Some(bound) => resolve_ty(store, res, bound, vars, generic),
             None => Ty::Float(busty_store::FloatTy::F64),
         },
         Ty::GenVar(index) => match generic.get(index as usize).and_then(|(bound, _)| *bound) {
-            Some(bound) => resolve_ty(store, bound, vars, generic),
+            Some(bound) => resolve_ty(store, res, bound, vars, generic),
             None => ty,
         },
-        Ty::Option { elem } => Ty::Option { elem: resolve_elem_ty(store, elem, vars, generic) },
-        Ty::Vec { elem } => Ty::Vec { elem: resolve_elem_ty(store, elem, vars, generic) },
-        Ty::Slice { elem, mutable } => Ty::Slice { elem: resolve_elem_ty(store, elem, vars, generic), mutable },
-        Ty::Array { elem, len } => Ty::Array { elem: resolve_elem_ty(store, elem, vars, generic), len },
-        Ty::PrimRef { elem, mutable } => Ty::PrimRef { elem: resolve_elem_ty(store, elem, vars, generic), mutable },
-        Ty::OptRef { elem, mutable } => Ty::OptRef { elem: resolve_elem_ty(store, elem, vars, generic), mutable },
+        Ty::Option { elem } => Ty::Option { elem: resolve_elem_ty(store, res, elem, vars, generic) },
+        Ty::Vec { elem } => Ty::Vec { elem: resolve_elem_ty(store, res, elem, vars, generic) },
+        Ty::Slice { elem, mutable } => Ty::Slice { elem: resolve_elem_ty(store, res, elem, vars, generic), mutable },
+        Ty::Array { elem, len } => Ty::Array { elem: resolve_elem_ty(store, res, elem, vars, generic), len },
+        Ty::PrimRef { elem, mutable } => Ty::PrimRef { elem: resolve_elem_ty(store, res, elem, vars, generic), mutable },
+        Ty::OptRef { elem, mutable } => Ty::OptRef { elem: resolve_elem_ty(store, res, elem, vars, generic), mutable },
         Ty::Ptr(pointee) => match store.pointees.get(pointee as usize).copied() {
             Some(target) => {
-                let settled = resolve_ty(store, target, vars, generic);
+                let settled = resolve_ty(store, res, target, vars, generic);
                 Ty::Ptr(store.intern_pointee(settled))
             }
+            None => ty,
+        },
+        Ty::Tuple(index) => match store.tuple_of(index).map(|elements| elements.to_vec()) {
+            Some(elements) => {
+                let settled: Vec<Ty> = elements.into_iter().map(|element| resolve_ty(store, res, element, vars, generic)).collect();
+                Ty::Tuple(store.intern_tuple(&settled))
+            }
+            None => ty,
+        },
+        // A capture whose argument the creator settled later: `Rc::new(5)` is
+        // `Rc<?0>` while the closure is built, and the row's arguments live in
+        // the resolver's application table rather than in the type, so the walk
+        // through `Ty`'s own kinds never reached them. Left there, the
+        // environment kept `Rc<i32>` as the app that names it and codegen refused
+        // the body for an open local.
+        Ty::App(id) => {
+            let Some((def, args)) = res.apps.get(id as usize).map(|(def, args)| (*def, args.to_vec())) else { return ty };
+            let args: Vec<Ty> = args.into_iter().map(|arg| resolve_ty(store, res, arg, vars, generic)).collect();
+            match res.instantiate(store, def, &args) {
+                Some(clone) => Ty::Adt(clone),
+                None => ty,
+            }
+        }
+        Ty::AppRef { app, mutable } => match resolve_ty(store, res, Ty::App(app), vars, generic) {
+            Ty::Adt(def) => Ty::Ref { def, mutable },
+            Ty::App(settled) => Ty::AppRef { app: settled, mutable },
+            _ => ty,
+        },
+        // An instance built while one of its arguments was open is not the
+        // instance the same application names once that argument settles; the
+        // body's own walk re-interns it, and the environment has to name the same
+        // def or the two layouts are two struct types downstream.
+        Ty::Adt(def) => match res.instance(def).map(|row| (row.template, row.args.to_vec())) {
+            Some((template, args)) if args.iter().any(|arg| mentions_open(*arg, store, 0)) => {
+                let settled: Vec<Ty> = args.into_iter().map(|arg| resolve_ty(store, res, arg, vars, generic)).collect();
+                match res.instantiate(store, template, &settled) {
+                    Some(clone) if clone != def => Ty::Adt(clone),
+                    _ => ty,
+                }
+            }
+            _ => ty,
+        },
+        Ty::Box(pointee) => match store.pointees.get(pointee as usize).copied() {
+            Some(target) => match resolve_ty(store, res, target, vars, generic) {
+                settled @ (Ty::Adt(_) | Ty::Int(_) | Ty::Float(_) | Ty::Bool | Ty::FnPtr(_) | Ty::Box(_)) => store.intern_box(settled),
+                _ => ty,
+            },
             None => ty,
         },
         other => other,
@@ -1785,17 +1838,49 @@ fn resolve_ty(store: &mut Store, ty: Ty, vars: &[VarCell], generic: &[(Option<Ty
 }
 
 /// One element of the same walk: a variable one level inside a container.
-fn resolve_elem_ty(store: &mut Store, elem: ElemTy, vars: &[VarCell], generic: &[(Option<Ty>, Span)]) -> ElemTy {
+fn resolve_elem_ty(
+    store: &mut Store,
+    res: &mut busty_resolve::Resolution,
+    elem: ElemTy,
+    vars: &[VarCell],
+    generic: &[(Option<Ty>, Span)],
+) -> ElemTy {
     match elem {
         ElemTy::GenVar(_) | ElemTy::IntVar(_) | ElemTy::FloatVar(_) => {
             let open = elem.ty(store);
-            let settled = resolve_ty(store, open, vars, generic);
+            let settled = resolve_ty(store, res, open, vars, generic);
             match ElemTy::of(store, settled) {
                 Some(settled) if !settled.is_open() => settled,
                 _ => elem,
             }
         }
+        ElemTy::Adt(def) => match res.instance(def).map(|row| (row.template, row.args.to_vec())) {
+            Some((template, args)) if args.iter().any(|arg| mentions_open(*arg, store, 0)) => {
+                let settled: Vec<Ty> = args.into_iter().map(|arg| resolve_ty(store, res, arg, vars, generic)).collect();
+                match res.instantiate(store, template, &settled) {
+                    Some(clone) => ElemTy::Adt(clone),
+                    None => elem,
+                }
+            }
+            _ => elem,
+        },
         other => other,
+    }
+}
+
+/// Whether a type still names an inference variable, one level into the shapes a
+/// settled instantiation is built from.
+fn mentions_open(ty: Ty, store: &Store, depth: usize) -> bool {
+    if depth > 16 {
+        return false;
+    }
+    match ty {
+        Ty::IntVar(_) | Ty::FloatVar(_) | Ty::GenVar(_) | Ty::Assoc(_) | Ty::ArrayParam { .. } => true,
+        Ty::Option { elem } | Ty::Vec { elem } | Ty::Slice { elem, .. } | Ty::Array { elem, .. } | Ty::BoxSlice { elem } => mentions_open(elem.ty(store), store, depth + 1),
+        Ty::PrimRef { elem, .. } | Ty::OptRef { elem, .. } | Ty::RawPtr { elem, .. } => mentions_open(elem.ty(store), store, depth + 1),
+        Ty::Ptr(pointee) | Ty::Box(pointee) => store.pointees.get(pointee as usize).is_some_and(|target| mentions_open(*target, store, depth + 1)),
+        Ty::Tuple(index) => store.tuple_of(index).is_some_and(|elements| elements.iter().any(|element| mentions_open(*element, store, depth + 1))),
+        _ => false,
     }
 }
 
@@ -17045,6 +17130,18 @@ self.is_place(base)
     fn smart_pointer_address(&mut self, value: TExpr, span: Span) -> Result<TExpr, ()> {
         let Some((word, _)) = self.smart_pointer_word(self.representative(value.ty)) else {
             return Ok(value);
+        };
+        // A capture's frame slot is a name for a field of the closure's
+        // environment, and nothing fills it: the word is read out of the place the
+        // body actually holds. Addressing the slot instead read whatever the
+        // frame held, which is how `move || v.len()` over an `Rc<Vec<_>>` printed
+        // a length no vector had.
+        let value = match value.kind {
+            TExprKind::Local(local) => match self.capture_of(local) {
+                Some(access) => TExpr { ty: value.ty, span: value.span, kind: TExprKind::Read { place: self.capture_place(access) } },
+                None => value,
+            },
+            _ => value,
         };
         let ty = value.ty;
         let Some((def, args)) = self.decompose(self.representative(ty)) else { return Ok(value) };
