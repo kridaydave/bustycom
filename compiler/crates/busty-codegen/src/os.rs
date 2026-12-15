@@ -2028,7 +2028,7 @@ fn field_pointer(
     if struct_ty == "void" {
         return Err("a field of a zero-sized value".to_owned());
     }
-    let slot = item.layout(def).and_then(|layout| layout.llvm_index(0, field)).unwrap_or(field);
+    let slot = item.layout(def).and_then(|layout| layout.llvm_index(0, field, item.layouts, item.tuples, item.pointees)).unwrap_or(field);
     let address = temps.next();
     ir.push_str(&format!(
         "  %{address} = getelementptr inbounds {struct_ty}, ptr {pointer}, i32 0, i32 {slot}\n"

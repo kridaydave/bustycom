@@ -306,7 +306,7 @@ impl Builder<'_, '_> {
         let adts = item.adt_defs();
         for def in adts.iter().copied() {
             let Some(layout) = item.layout(def) else { continue };
-            let members: Vec<IrTy> = layout.members().iter().map(|ty| self.value_ty(*ty)).collect();
+            let members: Vec<IrTy> = layout.members(self.item.layouts, self.item.tuples, self.item.pointees).iter().map(|ty| self.value_ty(*ty)).collect();
             let mut name = String::from("adt");
             irwrite::dec(&mut name, def as u64);
             self.module.named.insert(name, IrTy::Struct(members));
@@ -560,7 +560,7 @@ impl Builder<'_, '_> {
                     if irwrite::is_void(self.item, ty) {
                         continue;
                     }
-                    let Some(slot_index) = layout.llvm_index(0, index as u32) else { return Err("no slot for an aggregate field".into()) };
+                    let Some(slot_index) = layout.llvm_index(0, index as u32, self.item.layouts, self.item.tuples, self.item.pointees) else { return Err("no slot for an aggregate field".into()) };
                     let temp = self.temps.new();
                     self.emit(Instr::Insert {
                         dest: temp.clone(),
@@ -803,13 +803,22 @@ impl Builder<'_, '_> {
                         }
                         Ty::Adt(def) => {
                             let Some(layout) = self.item.layout(def) else { return Err("no layout for a field's struct".into()) };
-                            let field_ty = layout.field_ty(*index).unwrap_or(Ty::Int(busty_store::IntTy::I32));
+                            // A place names the field by its declared index; an
+                            // enum's members keep declaration order beside the tag,
+                            // and a struct's follow rustc's alignment order.
+                            let member = match layout.has_tag {
+                                true => *index,
+                                false => layout
+                                    .llvm_index(0, *index, self.item.layouts, self.item.tuples, self.item.pointees)
+                                    .ok_or_else(|| format!("def {def} has no field {index}"))?,
+                            };
+                            let field_ty = layout.field_ty(member, self.item.layouts, self.item.tuples, self.item.pointees).unwrap_or(Ty::Int(busty_store::IntTy::I32));
                             let temp = self.temps.new();
                             self.emit(Instr::Gep {
                                 dest: temp.clone(),
                                 ty: self.ty(ty),
                                 base: pointer,
-                                indices: vec![(IrTy::I32, Operand::Int(0)), (IrTy::I32, Operand::Int(*index as i128))],
+                                indices: vec![(IrTy::I32, Operand::Int(0)), (IrTy::I32, Operand::Int(member as i128))],
                             });
                             pointer = Operand::Var(temp);
                             ty = field_ty;

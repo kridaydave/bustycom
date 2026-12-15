@@ -1383,7 +1383,7 @@ impl<'a> FnCtx<'a> {
             let fty2 = field_tys.get(i).cloned().unwrap_or_else(|| fty.clone());
             let (fo, _) = self.field_offset_of(ty, i as u32);
             // materialize field into a temp slot then memcpy fo.. 
-            if self.is_agg(&fty2) || matches!(fty2, Ty::I128) {
+            if copies_by_bytes(&fty2) {
                 let tmp = TempName::new(self.tmp_id()); let toff = self.alloc_tmp_slot(tmp.as_str(), &fty2);
                 self.materialize_to_slot(tmp.as_str(), &fty2, fop)?;
                 self.asm.lea_r64_mem(RDI, Mem::BaseDisp(RBP, doff + fo as i32));
@@ -2059,6 +2059,18 @@ fn sanitize_label(s: &str) -> String {
     out.extend(s.chars().map(|c| if c.is_ascii_alphanumeric()||c=='_'||c=='.' {c} else {'_'}));
     out
 }
+/// A field that occupies bytes of its own rather than a register: an array, a
+/// struct, or the `i128` pair. One is copied at its own size, never as a word —
+/// a word store of a four-byte array writes four bytes past the field, which is
+/// the next field's first bytes. A slot is floored at eight bytes so this cannot
+/// reach a neighbour slot; a field *inside* an aggregate has no such floor, and
+/// rustc's repr(Rust) order interleaves members by alignment, so the field after
+/// a small array is a live one: `struct S { n: u8, a: [u16; 2], k: u32 }` stores
+/// `a` at offset 4 and `n` at 8.
+fn copies_by_bytes(t: &Ty) -> bool {
+    matches!(t, Ty::Array(..) | Ty::Struct(_) | Ty::Named(_) | Ty::I128)
+}
+
 pub fn is_agg_ty(t: &Ty, layouts: &Layouts) -> bool {
     match t { Ty::Void|Ty::Float|Ty::Double|Ty::Ptr => false, Ty::I64|Ty::I32|Ty::I16|Ty::I8|Ty::I1 => false, Ty::I128 => true, Ty::EmptyStruct => false, _ => { let mut s=Vec::new(); layouts.size_align(t,&mut s).0 > 8 } }
 }
@@ -2833,7 +2845,7 @@ fn lower_extract(ctx: &mut FnCtx, dest: &str, ty: &Ty, val: &Operand, idx: u32) 
             _ => return Err(format!("a field read of {val:?} has no address")),
         }
         if fty.is_float() { ctx.load_xmm0_from_mem(Mem::BaseDisp(R11, fo as i32), &fty); ctx.store_xmm0_to_slot(dest,&fty); }
-        else if ctx.is_agg(&fty) {
+        else if copies_by_bytes(&fty) {
             let doff=ctx.slot(dest);
             ctx.asm.lea_r64_mem(RSI, Mem::BaseDisp(R11, fo as i32));
             ctx.asm.lea_r64_mem(RDI, Mem::BaseDisp(RBP,doff));
@@ -2860,7 +2872,7 @@ fn lower_insert(ctx: &mut FnCtx, dest: &str, ty: &Ty, val: &Operand, iv: &Operan
     ctx.materialize_to_slot(dest, ty, val)?;
     let (fo, fty) = ctx.layouts.field_offset(ty, idx);
     let doff = ctx.slot(dest);
-    if ctx.is_agg(&fty) || matches!(fty, Ty::I128) {
+    if copies_by_bytes(&fty) {
         let tmp=TempName::new(ctx.tmp_id());
         ctx.materialize_to_slot(tmp.as_str(),&fty,iv)?;
         let toff=ctx.slot(tmp.as_str());
