@@ -1,5 +1,4 @@
-// kind = "refuse"
-// code = "BUSTY002"
+// kind = "pass"
 // stdout = "1 1\n"
 // exit = 0
 //
@@ -7,7 +6,8 @@
 // element, so a pattern of two elements over an array of two is not too long —
 // and this build answered `E0527` ("pattern requires 2 elements but array has
 // 1/3/4") at every length but two, which is a false statement about a program
-// rustc runs. The refusal comes first now, whatever the array's length.
+// rustc runs. The rest is a subslice of the array now: the first element and the
+// one left over, whatever the length.
 // ---
 fn main() {
     let data = [1i64, 2];

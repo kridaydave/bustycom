@@ -2370,14 +2370,18 @@ impl<'a> Parser<'a> {
                 // `rest @ ..`: the elided run bound to a name. Any other subpattern
                 // is a binding of part of a pattern this build has no value for, so
                 // the body is left for the `syn` front end to refuse by name.
+                let name_token = self.cur();
                 let name = self.expect_ident()?.to_owned();
+                // The binding's span is the name's, as the `syn` front end's is:
+                // the two trees must agree on every span they carry.
+                let name_span = self.tok_span(name_token);
                 self.bump(); // @
                 if !self.at_punct("..") || rest.is_some() {
                     return Err(self.unexpected("`]`"));
                 }
                 self.bump();
                 rest = Some(elems.len());
-                bound = Some(crate::SliceRest { name, mutable: false, span: self.span_from(start) });
+                bound = Some(crate::SliceRest { name, mutable: false, span: name_span });
             } else {
                 elems.push(self.pattern()?);
             }

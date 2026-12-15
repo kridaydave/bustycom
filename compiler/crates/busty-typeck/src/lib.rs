@@ -31128,7 +31128,8 @@ self.function_item_of(segments)
                             if let Ok((place, ty)) = place {
                                 let read = TExpr { ty, span, kind: TExprKind::Read { place } };
                                 if let Some(tag) = self.enum_tag(read, span) {
-                                    return Ok(TExpr { ty: to, span, kind: TExprKind::Cast { value: Box::new(tag), to } });
+                                    let ty = self.expect(span, to, expected)?;
+                                    return Ok(TExpr { ty, span, kind: TExprKind::Cast { value: Box::new(tag), to } });
                                 }
                             }
                         }
@@ -31168,7 +31169,8 @@ self.function_item_of(segments)
                 // The same read for a value that is not a place: `make() as u8`.
                 if let Ty::Int(_) = to {
                     if let Some(tag) = self.enum_tag(value.clone(), span) {
-                        return Ok(TExpr { ty: to, span, kind: TExprKind::Cast { value: Box::new(tag), to } });
+                        let ty = self.expect(span, to, expected)?;
+                        return Ok(TExpr { ty, span, kind: TExprKind::Cast { value: Box::new(tag), to } });
                     }
                 }
                 if !castable(from, to) {
@@ -33059,11 +33061,16 @@ self.function_item_of(segments)
                     AdtKind::Enum => Some(variant),
                 };
                 let literal_ty = self.res.app(def, inst.clone());
-                let Some(base) = rest else {
+                // Neither shape returns early: the arm's own `expect` below is what
+                // unifies the literal's type with the expected one, and a generic
+                // literal is exactly the shape that needs it.
+                match rest {
+                None => {
                     let fields = checked.into_iter().flatten().collect();
                     let kind = TExprKind::Struct { def, inst, variant: variant_kind, fields };
-                    return Ok(TExpr { ty: literal_ty, span, kind });
-                };
+                    (literal_ty, kind)
+                }
+                Some(base) => {
                 // `S { a: f(), ..g() }` is rustc's: every written field is
                 // evaluated first, in the order it is written, and the base last.
                 // The written values are bound so the base's own evaluation can
@@ -33117,6 +33124,8 @@ self.function_item_of(segments)
                 };
                 let block = TBlock { stmts, tail: Some(Box::new(tail)), ty: literal_ty, diverges: false };
                 (literal_ty, TExprKind::Block(block))
+                }
+                }
             }
             }
             // `*place`: reading what the place points at. The place walk does the
