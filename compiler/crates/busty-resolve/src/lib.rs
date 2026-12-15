@@ -15347,24 +15347,53 @@ fn signature_of(
         // The sentence keeps the prefix the refusal table already names, and says
         // which of the two things was missing: a `&mut` return through a `&self`
         // receiver has a source, just not one that may hand out a write.
-        // The `&mut` half is a *surface* gap and not a verdict: `fn f(&self) ->
-        // &mut T { loop {} }` is legal Rust — the body never hands the borrow back —
-        // and this build refuses a signature it cannot prove that about, so the
-        // program may be valid and the code says the surface is what is missing.
-        // The no-source half is rustc's E0106 in every shape that reaches it: a
-        // reference return with nothing to borrow from has no lifetime to infer.
-        let (code, message) = match mutable_return {
-            true => (
+        //
+        // The code is the actor's, and it is not one code per arm. The `&mut` half
+        // is a *surface* gap: `fn f(&self) -> &mut T { loop {} }` is legal Rust — the
+        // body never hands the borrow back — so this build refuses a signature it
+        // cannot prove that about, and the program may be valid.
+        //
+        // The no-source half splits on whether a reference parameter is there at
+        // all. None at all is rustc's E0106 (`fn empty() -> &[u8]` has no lifetime to
+        // infer); one this build cannot follow — `fn first<T>(v: &Vec<T>) -> &T`,
+        // whose `&Vec<T>` is a source rustc accepts — is a surface it lacks, and
+        // reporting E0106 there would claim a program is invalid that rustc builds.
+        // Every shape a reference parameter can be: `&T` of a struct, `&Vec<T>`,
+        // `&T` of a parameter, `&u8`, `&[T]`, `&str` and `&mut str`, and the
+        // pointee-carrying row a `Vec`'s element borrow lands in.
+        let any_reference_param = params.iter().any(|param| {
+            matches!(
+                param,
+                Ty::Ref { .. }
+                    | Ty::AppRef { .. }
+                    | Ty::ParamRef { .. }
+                    | Ty::PrimRef { .. }
+                    | Ty::OptRef { .. }
+                    | Ty::RefTo { .. }
+                    | Ty::Slice { .. }
+                    | Ty::Str
+                    | Ty::StrMut
+            )
+        });
+        let (code, message) = match (mutable_return, any_reference_param) {
+            (true, _) => (
                 Code::UNSUPPORTED,
                 format!(
                     "a function that returns a reference (`{}`) that only a `&mut` parameter or `&mut` receiver can supply (rustc's E0596 for the bodies whose borrow escapes)",
                     res.ty_name(ret)
                 ),
             ),
-            false => (
+            (false, false) => (
                 Code::MISSING_LIFETIME,
                 format!(
                     "a function that returns a reference (`{}`) with no `&` parameter or receiver to borrow from (rustc's E0106)",
+                    res.ty_name(ret)
+                ),
+            ),
+            (false, true) => (
+                Code::UNSUPPORTED,
+                format!(
+                    "a function that returns a reference (`{}`) whose borrow this build cannot trace to the `&` parameter that supplies it (`rustc` elides the lifetime from that parameter and accepts the signature)",
                     res.ty_name(ret)
                 ),
             ),
