@@ -15237,10 +15237,19 @@ self.is_place(base)
         // `Cow` now carries the `Deref<Target = str>` impl those are read beside.
         // Walking that step for them would hand the lookup the text instead of the
         // `Cow` and report `as_ref` missing on `&str`, which rustc has.
+        //
+        // The same step is wrong for any name the type itself answers: rustc looks
+        // an impl's methods up on the receiver before it derefs, so `c.clone()` is
+        // `Clone for Cow`'s — the impl #875 registers — and walking the deref first
+        // handed the lookup `str` and reported `Borrowed` missing on the clone's
+        // type. The question is asked of the impl table, not of a name list, so a
+        // method-landing beside a `Deref<Target = str>` cannot reopen it.
         if let Ty::Adt(def) = self.representative(receiver_expr.ty) {
             let derefs_to_text = name != "deref"
                 && name != "deref_mut"
-                && !(matches!(name, "as_ref" | "into_owned") && self.cow_text(Ty::Adt(def)))
+                && !(self.cow_text(Ty::Adt(def))
+                    && (matches!(name, "as_ref" | "into_owned" | "to_mut")
+                        || !self.res.candidates(Ty::Adt(def), name).is_empty()))
                 && self.res.deref_impl(Ty::Adt(def), false).is_some_and(|row| row.target == Ty::Str);
             if derefs_to_text {
                 if let Some((call, target)) = self.deref_call(receiver_expr.clone(), Ty::Adt(def), span, false) {
@@ -28993,6 +29002,20 @@ self.is_place(base)
         args: &[ExprTree],
         span: Span,
     ) -> Option<Result<TExpr, ()>> {
+        // `Cow<str>::to_mut`: a `&mut String` built out of the borrowed half is a
+        // promotion this build has no lowering for, so the name is answered with
+        // that sentence rather than by whatever the text answers. Reached by type
+        // — the pre-deref leaves a `Cow`'s own names on the `Cow` — so the refusal
+        // names the surface and not `&str`.
+        if name == "to_mut" && args.is_empty() {
+            let cow = self.res.builtins.cow?;
+            let (template, cargs) = self.res.decompose(self.representative(receiver_expr.ty))?;
+            if template != cow || cargs.len() != 1 || !self.representative(cargs[0]).is_text() {
+                return None;
+            }
+            refusal(self.diags, span, "`Cow::to_mut` (a `&mut String` built from the half a `Cow` borrows)");
+            return Some(Err(()));
+        }
         // `Cow<str>::into_owned`: the owned half, or a copy of the borrowed
         // text. By value, like rustc's; the `CowView`+`StrToString` lowering
         // is the of-copy half, done in MIR over the tag.
