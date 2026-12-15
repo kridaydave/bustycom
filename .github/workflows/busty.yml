@@ -680,7 +680,11 @@ jobs:
             echo "== $root"
             df -h "$root"
             du -sh "$root" || true
-            find "$root" -mindepth 1 -maxdepth 1 -printf '   %f\n' | head -20
+            # `|| true`, because GitHub runs a `shell: bash` step with `-eo pipefail`: when
+            # `head` closes the pipe `find` dies of SIGPIPE and takes the step with it. That
+            # is a red lane on any scratch root holding more than twenty entries, which is
+            # every corpus lane's — measured on the box, run 49491198266.
+            find "$root" -mindepth 1 -maxdepth 1 -printf '   %f\n' | head -20 || true
             case "$root" in
               */busty-tmp-*|*/busty-target-*) rm -rf -- "$root" ;;
               *) echo "::error::refusing to remove '$root': not a scratch root this job made"; exit 2 ;;
@@ -1542,7 +1546,11 @@ jobs:
             echo "== $root"
             df -h "$root"
             du -sh "$root" || true
-            find "$root" -mindepth 1 -maxdepth 1 -printf '   %f\n' | head -20
+            # `|| true`, because GitHub runs a `shell: bash` step with `-eo pipefail`: when
+            # `head` closes the pipe `find` dies of SIGPIPE and takes the step with it. That
+            # is a red lane on any scratch root holding more than twenty entries, which is
+            # every corpus lane's — measured on the box, run 49491198266.
+            find "$root" -mindepth 1 -maxdepth 1 -printf '   %f\n' | head -20 || true
             case "$root" in
               */busty-tmp-*|*/busty-target-*) rm -rf -- "$root" ;;
               *) echo "::error::refusing to remove '$root': not a scratch root this job made"; exit 2 ;;
