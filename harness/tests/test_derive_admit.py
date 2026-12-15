@@ -31,11 +31,17 @@ def refused(*problems):
 class TheTwoRulesTheWriterClearsTest(unittest.TestCase):
 
     def record_count_problem(self):
-        """`record_covers_corpus`'s own words, from the module that refuses with them."""
+        """`record_covers_corpus`'s own words, from the module that refuses with them.
+
+        On master, which is where the writer's own input comes from: a branch's excess
+        cases are `unrecorded` and fail nothing, so the only tree this writer is
+        admitted on a red `selftest` for is the master whose record it raises.
+        """
         artifact = {"cases": [{"case": "a"}, {"case": "b"}]}
         committed = {"cases": [{"case": "a"}]}
         problems = conformance.record_covers_corpus(artifact, committed,
-                                                    corpus=os.path.join(ROOT, "conformance", "corpus"))
+                                                    corpus=os.path.join(ROOT, "conformance", "corpus"),
+                                                    on_master=True)
         self.assertEqual(len(problems), 1, problems)
         return problems[0]
 
