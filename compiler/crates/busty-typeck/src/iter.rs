@@ -486,7 +486,7 @@ impl<'a> Checker<'a> {
             refusal(
                 self.diags,
                 span,
-                &format!("a `.iter()` over `{}` (the iterator's instantiation does not settle)", self.shown(sequence)),
+                &format!("an iterator over `{}` whose instantiation does not settle", self.shown(sequence)),
             );
             return Err(());
         };
@@ -544,7 +544,7 @@ impl<'a> Checker<'a> {
             refusal(
                 self.diags,
                 span,
-                &format!("an `into_iter()` over `{}` (the iterator's instantiation does not settle)", self.shown(receiver.ty)),
+                &format!("an owned walk over `{}` whose instantiation does not settle", self.shown(receiver.ty)),
             );
             return Err(());
         };
