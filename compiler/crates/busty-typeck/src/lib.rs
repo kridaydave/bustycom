@@ -3803,6 +3803,26 @@ impl ComparisonOperand {
         }
     }
 
+    /// The operand one dereference in: a box's comparison is its pointee's, so a
+    /// place is walked through the box's address and a value is dereferenced.
+    fn pointee(self, wanted: Ty, span: Span) -> ComparisonOperand {
+        match self {
+            ComparisonOperand::Place(mut place, _) => {
+                place.projections.push(TProjection::Deref);
+                ComparisonOperand::Place(place, wanted)
+            }
+            ComparisonOperand::Value(expr, _) => ComparisonOperand::Value(
+                TExpr { ty: wanted, span, kind: TExprKind::Deref(Box::new(expr)) },
+                wanted,
+            ),
+        }
+    }
+
+    /// Whether the operand names storage rather than building a value.
+    fn is_place(&self) -> bool {
+        matches!(self, ComparisonOperand::Place(..))
+    }
+
     /// The operand as the reference the impl's method takes.
     fn reference(self, borrowed: Ty, span: Span) -> TExpr {
         match self {
@@ -8220,6 +8240,51 @@ self.is_place(base)
         if let (Ty::Vec { elem: left_elem }, Ty::Vec { elem: right_elem }) = (left_ty, right_ty) {
             if left_elem == right_elem {
                 return self.sequence_comparison(op, left_elem, left, right, span);
+            }
+        }
+        // Two boxes of one pointee: rustc's `PartialEq for Box<T>` compares the
+        // pointees, so the box is one dereference in and the pair is compared
+        // there — a `Box<String>` byte for byte through its view, a `Box<i64>` by
+        // its number, a boxed struct by its own impl. A pointee that owns a buffer
+        // is compared through the boxes' own storage, never through a copy of it:
+        // a copy of a `String` header is a second owner the comparison would free.
+        if let (Ty::Box(left_row), Ty::Box(right_row)) = (left_ty, right_ty) {
+            let pointee = match (self.store.pointee_of(left_row), self.store.pointee_of(right_row)) {
+                (Some(left), Some(right)) => {
+                    let left = self.representative(left);
+                    let right = self.representative(right);
+                    (left == right).then_some(left)
+                }
+                _ => None,
+            };
+            if let Some(pointee) = pointee {
+                let copies = self.copy_on_read(pointee);
+                if copies {
+                    let left = left.pointee(pointee, span);
+                    let right = right.pointee(pointee, span);
+                    let kind = TExprKind::Binary(
+                        op,
+                        Box::new(left.value(pointee, span)),
+                        Box::new(right.value(pointee, span)),
+                    );
+                    return Some(Ok((Ty::Bool, kind)));
+                }
+                if left.is_place() && right.is_place() {
+                    let left = left.pointee(pointee, span);
+                    let right = right.pointee(pointee, span);
+                    if let Some(made) = self.comparison_call(op, left, right, span) {
+                        return Some(made);
+                    }
+                }
+                refusal(
+                    self.diags,
+                    span,
+                    &format!(
+                        "a comparison of two boxes of `{}` (the pointee compares here when it is a number, `bool`, `char`, a `String`, or a type with its own `PartialEq` impl)",
+                        self.shown(pointee)
+                    ),
+                );
+                return Some(Err(()));
             }
         }
         if !self.comparable_by_impl(left_ty, right_ty) {
@@ -14380,6 +14445,86 @@ self.is_place(base)
             };
             if let Some(place) = place {
                 return Ok(TExpr { ty: base_ty, span, kind: TExprKind::Read { place } });
+            }
+        }
+        // `x.clone()` on a `Box<T>`: rustc's `impl<T: Clone> Clone for Box<T>`
+        // clones the pointee into a fresh allocation, so the answer is one block of
+        // its own and the original keeps its — `Box::new((*x).clone())`. The
+        // pointee is cloned **where it lies**: a read of it out of the box as a
+        // value would copy an owning header out of storage the box still frees, and
+        // both owners would release the same buffer.
+        if name == "clone" && args.is_empty() {
+            if let Ty::Box(pointee_row) = base_ty {
+                let Some(pointee) = self.store.pointee_of(pointee_row).map(|ty| self.representative(ty)) else {
+                    refusal(self.diags, span, "a `clone` of a box whose pointee this build cannot name");
+                    return Err(());
+                };
+                // The box's own storage, walked through its address: a temporary
+                // box has none, and the clone of what it holds would have to be
+                // bound somewhere first.
+                let place = match &receiver_expr.kind {
+                    TExprKind::Local(local) => {
+                        Some(TPlace { local: *local, projections: vec![TProjection::Deref] })
+                    }
+                    TExprKind::Read { place } => {
+                        let mut place = place.clone();
+                        place.projections.push(TProjection::Deref);
+                        Some(place)
+                    }
+                    _ => None,
+                };
+                let Some(place) = place else {
+                    refusal(
+                        self.diags,
+                        span,
+                        "a `clone` of a box that is not a place (bind the box to a `let` first, because its pointee is cloned where it lies)",
+                    );
+                    return Err(());
+                };
+                let inner = TExpr { ty: pointee, span, kind: TExprKind::Read { place: place.clone() } };
+                // A pointee that copies by reading it is its own clone, and the read
+                // of it is the bytes the fresh block holds.
+                if self.copy_on_read(pointee) {
+                    return Ok(TExpr { ty: base_ty, span, kind: TExprKind::BoxNew(Box::new(inner)) });
+                }
+                // `String`'s clone is a copy of its bytes, built from the view of
+                // the pointee where it lies.
+                if pointee == Ty::String {
+                    let view = TExpr { ty: Ty::Str, span, kind: TExprKind::StringView { base: place, bytes: false } };
+                    let copied = TExpr { ty: Ty::String, span, kind: TExprKind::StrToString(Box::new(view)) };
+                    return Ok(TExpr { ty: base_ty, span, kind: TExprKind::BoxNew(Box::new(copied)) });
+                }
+                // A named type's clone is its own `Clone` impl's, taken through the
+                // pointee's place exactly as `(*x).clone()` takes it.
+                if let Some(clone_def) = self.res.builtin_trait_def("Clone") {
+                    if let Some((method, inst)) = self.conversion_method(pointee, clone_def, &[], "clone", span) {
+                        let sig = self.shape_of_sig(&method.sig, &inst);
+                        if sig.ret == pointee {
+                            self.check_own_bounds(&method, &inst, span)?;
+                            let cloned = TExpr {
+                                ty: pointee,
+                                span,
+                                kind: TExprKind::MethodCall {
+                                    callee: method.def,
+                                    inst,
+                                    receiver: Box::new(inner),
+                                    autoref: Some(true),
+                                    args: Vec::new(),
+                                },
+                            };
+                            return Ok(TExpr { ty: base_ty, span, kind: TExprKind::BoxNew(Box::new(cloned)) });
+                        }
+                    }
+                }
+                refusal(
+                    self.diags,
+                    span,
+                    &format!(
+                        "a `clone` of a box of `{}` (the pointee clones here when it is a number, `bool`, `char`, an array or tuple of those, a `String`, or a type with its own `Clone` impl)",
+                        self.shown(pointee)
+                    ),
+                );
+                return Err(());
             }
         }
         // `clone` on a tuple is rustc's builtin `Clone`: element by element, which
