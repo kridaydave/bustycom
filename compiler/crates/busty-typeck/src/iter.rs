@@ -420,13 +420,20 @@ impl<'a> Checker<'a> {
             }
         }
         // `s.iter()` on a sequence in a place answers the shipped
-        // `core::slice::Iter` where the position names that type, rather than a
-        // materialised copy of the sequence: they are different types, and a caller
-        // that writes rustc's answer in a signature (`fn iter(&self) ->
-        // slice::Iter<T>`, which proc-macro2's `RcVec` and syn's `Punctuated` both
-        // do) demands the one rustc's `.iter()` has.
+        // `core::slice::Iter` where the position names that type, and
+        // `v.into_iter()` answers the shipped `alloc::vec::IntoIter` the same way,
+        // rather than a materialised copy of the sequence or the moved vector:
+        // they are different types, and a caller that writes rustc's answer in a
+        // signature (`fn iter(&self) -> slice::Iter<T>`, which proc-macro2's
+        // `RcVec` and syn's `Punctuated` both do) demands the one rustc's
+        // `.iter()` has.
         if name == "iter" {
             if let Some(value) = self.slice_iter_value(receiver.clone(), expected, span)? {
+                return Ok(Some(value));
+            }
+        }
+        if name == "into_iter" {
+            if let Some(value) = self.vec_into_iter_value(receiver.clone(), expected, span)? {
                 return Ok(Some(value));
             }
         }
@@ -533,6 +540,63 @@ impl<'a> Checker<'a> {
             _ => return Ok(None),
         };
         self.apply_iter(name, chain, args, span, expected).map(Some)
+    }
+
+    /// `v.into_iter()` where the position names `alloc::vec::IntoIter<T>`: the
+    /// shipped type, holding the vector the call takes by value.
+    ///
+    /// Gated on the expected type for the same reason `.iter()` is: every other
+    /// `into_iter()` — a `for` head's, a bound name an adapter is written on —
+    /// keeps the lowering it had, which is the buffer the loop owns.
+    ///
+    /// A receiver that is not a name has no binding to empty, exactly as the
+    /// materialising path's `into_iter` says: the loop (or the iterator) would
+    /// free a buffer the field or the temporary still names.
+    fn vec_into_iter_value(&mut self, receiver: TExpr, expected: Option<Ty>, span: Span) -> Result<Option<TExpr>, ()> {
+        let Some(def) = self.res.builtins.vec_into_iter else { return Ok(None) };
+        let Some(want) = expected.map(|ty| self.representative(ty)).and_then(|ty| {
+            let (template, args) = self.res.decompose(ty)?;
+            (template == def && args.len() == 1).then(|| args[0])
+        }) else {
+            return Ok(None);
+        };
+        let Ty::Vec { elem } = self.representative(receiver.ty) else { return Ok(None) };
+        let elem_ty = elem.ty(self.store);
+        let want = self.representative(want);
+        if elem_ty != want && self.unify(elem_ty, want).is_none() {
+            return self.mismatch(span, want, elem_ty);
+        }
+        let local = match &receiver.kind {
+            TExprKind::Local(local) => *local,
+            TExprKind::Read { place } if place.projections.is_empty() => place.local,
+            _ => {
+                refusal(
+                    self.diags,
+                    span,
+                    "an `into_iter()` by value on a vector that is not a name (a field of a place, or a temporary), which has no binding to empty",
+                );
+                return Err(());
+            }
+        };
+        self.move_out(local, span)?;
+        // The vector's *value*, not a read of its place: `TExprKind::Local` of a moved
+        // binding is the whole-value transfer (`TExprKind::Read` copies the three
+        // words and leaves the source's own release in place, which freed the same
+        // buffer twice — measured as an abort after the right answer printed).
+        let inner = TExpr { ty: Ty::Vec { elem }, span, kind: TExprKind::Local(local) };
+        let Some(inst) = self.res.instantiate(&mut *self.store, def, &[elem_ty]) else {
+            refusal(
+                self.diags,
+                span,
+                &format!("an owned walk over `{}` whose instantiation does not settle", self.shown(receiver.ty)),
+            );
+            return Err(());
+        };
+        Ok(Some(TExpr {
+            ty: Ty::Adt(inst),
+            span,
+            kind: TExprKind::Struct { def, inst: vec![elem_ty], variant: None, fields: vec![inner] },
+        }))
     }
 
     /// Whether this expression is a chain rooted at a name whose type is a sequence.
