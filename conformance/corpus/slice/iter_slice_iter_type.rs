@@ -1,5 +1,5 @@
 // kind = "pass"
-// stdout = "5\nh\ni\nNone\n3 3\n24\n"
+// stdout = "5\nh\ni\nNone\n1 1 9\n24\n"
 // exit = 0
 // ---
 // `core::slice::Iter`: the borrowed walk of a slice, as a value a signature can name
@@ -38,8 +38,10 @@ fn main() {
     let mut empty = v.iter();
     println!("{:?}", empty.next());
     let b = [7u8, 8, 9];
-    let all: core::slice::Iter<u8> = b.iter();
-    println!("{} {}", all.len(), all.as_slice().len());
+    let mut stepped: core::slice::Iter<u8> = b.iter();
+    if stepped.next().is_some() {}
+    if stepped.next().is_some() {}
+    println!("{} {} {}", stepped.len(), stepped.as_slice().len(), stepped.as_slice()[0]);
     let mut walked: core::slice::Iter<u8> = b.iter();
     let mut sum = 0u32;
     for x in walked {
