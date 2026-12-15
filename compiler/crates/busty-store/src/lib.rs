@@ -1401,13 +1401,6 @@ pub enum ElemTy {
     Char,
     Int(IntTy),
     Float(FloatTy),
-    /// `()` as an element: the pointee a raw pointer to nothing is a pointer to.
-    /// A `*mut ()` is C's `void*` — one word, and the width never asks this row
-    /// for a layout, because a raw pointer is a word whatever it points at. It
-    /// exists so that the raw-pointer arm can answer "is this a pointee at all?"
-    /// yes for a zero-sized pointee: absent and zero-sized are different
-    /// questions, and only the first is a fat pointer (`*mut [u8]`, two words).
-    Unit,
     /// A struct or an enum of this crate. A zero-sized element cannot be held by
     /// an array here: its layout has no byte to point at.
     Adt(DefId),
@@ -1507,6 +1500,13 @@ pub enum ElemTy {
     /// verbatim — `ptr`, or `{ ptr, usize }` over a pointee with no size — and the
     /// address it holds is not the sequence's, so nothing here is released.
     RawPtr { pointee: u32, mutable: bool },
+    /// `()`: an element of no bytes. It is here for the one shape a function's
+    /// address needs — a raw pointer to it, memchr's `type Fn = *mut ();` — so
+    /// `*const ()` is one word whose pointee has no byte to read. A sequence of
+    /// `()` stays refused by name (`Vec<()>` is not an element), and the width a
+    /// slot of this gives is zero, which is the same answer a struct with no field
+    /// already has.
+    Unit,
     /// A function pointer as an element: `[fn(i32) -> i32; 2]`, `Vec<fn(..)>`,
     /// `Option<fn(..)>`, by the row in [`Store::fn_ptrs`] that holds its
     /// [`FnSig`]. One word, exactly as [`Ty::FnPtr`] is, and `Copy` with no
@@ -1551,11 +1551,14 @@ impl ElemTy {
     /// will lay a container element out needs [`ElemTy::of`].
     pub fn inline_of(ty: Ty) -> Option<ElemTy> {
         match ty {
-            Ty::Bool => Some(ElemTy::Bool),
-            // `()` is an element with no bytes, which is what a raw pointer's
-            // pointee has to be: the pointer's own width is one word whether the
-            // pointee is a number or nothing.
+            // `()` is an element of no bytes. It has to be one: `AtomicPtr::<()>`
+            // instantiates a `*mut T` field at `()` — memchr's `type Fn = *mut
+            // ();` — and the substitution that supplies the argument reads this
+            // row. rustc lays out `Vec<()>`, `[(); N]` and `Option<()>` too, so a
+            // builtin element is the shape this build already carries for a
+            // struct with no field.
             Ty::Unit => Some(ElemTy::Unit),
+            Ty::Bool => Some(ElemTy::Bool),
             Ty::Char => Some(ElemTy::Char),
             Ty::Int(int) => Some(ElemTy::Int(int)),
             Ty::Float(float) => Some(ElemTy::Float(float)),
@@ -1614,8 +1617,8 @@ impl ElemTy {
     pub fn inline(self) -> Option<Ty> {
         Some(match self {
             ElemTy::Vec(_) | ElemTy::Option(_) | ElemTy::RefTo(_) | ElemTy::RawPtr { .. } => return None,
-            ElemTy::Bool => Ty::Bool,
             ElemTy::Unit => Ty::Unit,
+            ElemTy::Bool => Ty::Bool,
             ElemTy::Char => Ty::Char,
             ElemTy::Int(int) => Ty::Int(int),
             ElemTy::Float(float) => Ty::Float(float),
@@ -2781,6 +2784,12 @@ pub enum ConstData {
     /// `[u8; N]` is the bytes themselves, a `&[u8]` / `&[u8; N]` is an address —
     /// so the value stays the bytes and the emitter places them.
     Bytes(Vec<u8>),
+    /// A function's address: `static S: fn() -> u8 = f;`. The value is a symbol
+    /// the linker relocates, not a byte pattern this evaluation can write — a
+    /// number here would be an address that is wrong at link time — so it stays a
+    /// `DefId` until the emitter places a `ptr` relocation to the function's own
+    /// symbol.
+    FnAddr(DefId),
 }
 
 /// One module-level `static` with real storage: its declared type and the value
