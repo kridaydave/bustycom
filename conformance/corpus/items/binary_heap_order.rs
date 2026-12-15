@@ -1,5 +1,5 @@
 // kind = "pass"
-// stdout = "9 4 0 [9, 7, 3, 1] true\n8 5 2\n"
+// stdout = "9 4 [9, 7, 3, 1] true\n8 5 2\n"
 // exit = 0
 //
 // `std::collections::BinaryHeap` is the one table whose **order** a program can see:
@@ -30,7 +30,7 @@ fn main() {
     while let Some(v) = h.pop() {
         out.push(v);
     }
-    println!("{} {} {} {:?} {}", top, out.len(), 0, out, h.is_empty());
+    println!("{} {} {:?} {}", top, out.len(), out, h.is_empty());
 
     let mut small: BinaryHeap<u8> = BinaryHeap::new();
     small.push(2u8);

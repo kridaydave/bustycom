@@ -1804,23 +1804,29 @@ pub(crate) const FRAGMENTS: &[(&str, &str)] = &[
 
         // `BinaryHeap`: rustc's max-heap, and the one table in this module whose
         // *order* a program can see — `pop` answers the greatest element, whatever
-        // the insertion order was. No runtime owns it: the buffer is a `Vec<T>`
-        // this declaration lays out, and every method below is a real body, so a
-        // heap of any element type is monomorphised like any other generic type.
+        // the insertion order was. No runtime owns it: the buffer is a `Vec<T>` this
+        // declaration lays out, and every method below is a real body, so a heap of
+        // any element type is monomorphised like any other generic type.
         //
-        // The methods serde_core's `seq_impl!` names are here — `clear`,
-        // `with_capacity`, `reserve`, `push` — and `new`, `len`, `is_empty`,
-        // `peek` and `pop` beside them. `pop` scans for the greatest element and
-        // removes it: rustc's is a sift-down over a binary heap, and the two agree
-        // on every observable answer (`pop` order, `peek`, `len`) because both keep
-        // the multiset. A scan is what this build can spell without a swap of two
-        // indices borrowed at once, which rustc refuses and this checker (like
-        // rustc's own borrow rules, unimplemented here) would have accepted.
+        // It is a **sift**, the shape std's is: `push` puts the element at the end
+        // and walks it up while it is greater than its parent, `pop` moves the last
+        // element into the root and walks it down. `Vec::swap(i, j)` takes the two
+        // indices in one call, so no borrow of the buffer is alive across a write.
+        // The complexity is the contract — `push` and `pop` are `O(log n)` and
+        // `peek` is the root — and a scan for the greatest element would be `O(n)`
+        // in both while printing exactly the same bytes, which is a shape no
+        // conformance case can see and a `while let Some(&t) = h.peek()` loop turns
+        // quadratic.
+        //
+        // The impl blocks split the way rustc's do: `len`, `is_empty`, `clear`,
+        // `reserve`, `new`, `with_capacity` and `peek` are `impl<T>`, so a
+        // `BinaryHeap<String>` has a length even though `String` is not `Ord` here
+        // yet, and only `push`/`pop` ask for the ordering they use.
         pub struct BinaryHeap<T> {
             data: Vec<T>,
         }
 
-        impl<T: Ord> BinaryHeap<T> {
+        impl<T> BinaryHeap<T> {
             pub fn new() -> BinaryHeap<T> {
                 BinaryHeap { data: Vec::new() }
             }
@@ -1845,24 +1851,28 @@ pub(crate) const FRAGMENTS: &[(&str, &str)] = &[
                 self.data.reserve(additional)
             }
 
-            pub fn push(&mut self, value: T) {
-                self.data.push(value)
-            }
-
             pub fn peek(&self) -> Option<&T> {
-                let n = self.data.len();
-                if n == 0 {
-                    return None;
+                if self.data.len() == 0 {
+                    None
+                } else {
+                    Some(&self.data[0])
                 }
-                let mut best = 0;
-                let mut i = 1;
-                while i < n {
-                    if self.data[i] > self.data[best] {
-                        best = i;
+            }
+        }
+
+        impl<T: Ord> BinaryHeap<T> {
+            pub fn push(&mut self, value: T) {
+                self.data.push(value);
+                let mut i = self.data.len() - 1;
+                while i > 0 {
+                    let parent = (i - 1) / 2;
+                    if self.data[i] > self.data[parent] {
+                        self.data.swap(i, parent);
+                        i = parent;
+                    } else {
+                        i = 0;
                     }
-                    i = i + 1;
                 }
-                Some(&self.data[best])
             }
 
             pub fn pop(&mut self) -> Option<T> {
@@ -1870,15 +1880,28 @@ pub(crate) const FRAGMENTS: &[(&str, &str)] = &[
                 if n == 0 {
                     return None;
                 }
-                let mut best = 0;
-                let mut i = 1;
-                while i < n {
-                    if self.data[i] > self.data[best] {
-                        best = i;
+                self.data.swap(0, n - 1);
+                let out = self.data.pop();
+                let last = self.data.len();
+                let mut i = 0;
+                loop {
+                    let left = 2 * i + 1;
+                    if left >= last {
+                        break;
                     }
-                    i = i + 1;
+                    let mut big = left;
+                    let right = left + 1;
+                    if right < last && self.data[right] > self.data[left] {
+                        big = right;
+                    }
+                    if self.data[big] > self.data[i] {
+                        self.data.swap(i, big);
+                        i = big;
+                    } else {
+                        break;
+                    }
                 }
-                Some(self.data.remove(best))
+                out
             }
         }
     }
