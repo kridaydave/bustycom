@@ -571,6 +571,69 @@ class CorpusTest(unittest.TestCase):
             sorted(staged), ["a.rs", "a/main.rs", "a/main/leaf.rs"]
         )
 
+    def test_a_path_attribute_reaches_the_file_it_names(self):
+        """`#[path = "renamed.rs"] mod shapes;` reaches `renamed.rs` and not the
+        `shapes.rs` a by-name search would look for: staging a file neither compiler
+        reads is an error, and calling one they both read unreachable is the same
+        defect from the other side."""
+        with tempfile.TemporaryDirectory() as corpus:
+            case = os.path.join(corpus, "slice", "multi")
+            os.makedirs(case)
+            with open(os.path.join(case, "main.rs"), "w") as f:
+                f.write('// kind = "pass"\n// stdout = ""\n// exit = 0\n// ---\n'
+                        '#[path = "renamed.rs"]\nmod shapes;\nfn main() {}\n')
+            with open(os.path.join(case, "renamed.rs"), "w") as f:
+                f.write("pub fn area() -> i32 { 1 }\n")
+            staged = dict(conformance.case_files(case)[2])
+        self.assertEqual(sorted(staged), ["renamed.rs"])
+
+    def test_a_path_attribute_is_read_against_the_declaring_files_directory(self):
+        """A `#[path]` inside `a.rs` is relative to the directory `a.rs` is in, not to
+        the `a/` its own `mod leaf;` would search: reading it the other way calls
+        `b.rs` unreachable, which is what this scan did before the loader was fixed."""
+        with tempfile.TemporaryDirectory() as corpus:
+            case = os.path.join(corpus, "slice", "multi")
+            os.makedirs(case)
+            with open(os.path.join(case, "main.rs"), "w") as f:
+                f.write('// kind = "pass"\n// stdout = ""\n// exit = 0\n// ---\nmod a;\nfn main() {}\n')
+            with open(os.path.join(case, "a.rs"), "w") as f:
+                f.write('#[path = "b.rs"]\npub mod inner;\n')
+            with open(os.path.join(case, "b.rs"), "w") as f:
+                f.write("pub fn v() -> i32 { 2 }\n")
+            staged = dict(conformance.case_files(case)[2])
+        self.assertEqual(sorted(staged), ["a.rs", "b.rs"])
+
+    def test_a_path_modules_children_are_searched_beside_that_file(self):
+        """`#[path = "x/impl.rs"] mod x;` puts the module in `x/`, so its `mod y;` is
+        `x/y.rs`; the stem directory `x/impl/` is not searched, and a case shipping
+        only that file is one rustc never reads."""
+        with tempfile.TemporaryDirectory() as corpus:
+            case = os.path.join(corpus, "slice", "multi")
+            os.makedirs(os.path.join(case, "x"))
+            with open(os.path.join(case, "main.rs"), "w") as f:
+                f.write('// kind = "pass"\n// stdout = ""\n// exit = 0\n// ---\n'
+                        '#[path = "x/impl.rs"]\nmod x;\nfn main() {}\n')
+            with open(os.path.join(case, "x", "impl.rs"), "w") as f:
+                f.write("pub mod y;\n")
+            with open(os.path.join(case, "x", "y.rs"), "w") as f:
+                f.write("pub fn v() -> i32 { 3 }\n")
+            staged = dict(conformance.case_files(case)[2])
+        self.assertEqual(sorted(staged), [os.path.join("x", "impl.rs"), os.path.join("x", "y.rs")])
+
+        with tempfile.TemporaryDirectory() as corpus:
+            case = os.path.join(corpus, "slice", "multi")
+            os.makedirs(os.path.join(case, "x", "impl"))
+            with open(os.path.join(case, "main.rs"), "w") as f:
+                f.write('// kind = "pass"\n// stdout = ""\n// exit = 0\n// ---\n'
+                        '#[path = "x/impl.rs"]\nmod x;\nfn main() {}\n')
+            with open(os.path.join(case, "x", "impl.rs"), "w") as f:
+                f.write("pub mod y;\n")
+            with open(os.path.join(case, "x", "impl", "y.rs"), "w") as f:
+                f.write("pub fn v() -> i32 { 4 }\n")
+            with self.assertRaises(conformance.CaseError) as caught:
+                conformance.case_files(case)
+        self.assertIn("not reachable", str(caught.exception))
+
     def test_a_case_directory_holding_a_non_source_is_an_error(self):
         with tempfile.TemporaryDirectory() as corpus:
             case = os.path.join(corpus, "slice", "multi")
@@ -896,8 +959,8 @@ class GateTest(unittest.TestCase):
         """A key added to the artifact later must not fall silently out of `changed`."""
         with open(ARTIFACT, encoding="utf-8") as f:
             artifact = json.load(f)
-        run_only = {"host", "measured_at", "run_s", "notes", "gate", "ok", "problems", "changed", "reference",
-                    "stale", "mutations_caught"}
+        run_only = {"host", "binary", "measured_at", "run_s", "notes", "gate", "ok", "problems", "changed",
+                    "reference", "stale", "mutations_caught"}
         unclassified = set(artifact) - set(conformance.MEASUREMENT) - run_only
         self.assertEqual(unclassified, set(),
                          "these artifact keys are neither compared by `same_measurement` nor named as a property "
@@ -1055,6 +1118,12 @@ class GateTest(unittest.TestCase):
         """
         with open(ARTIFACT) as f:
             recorded = json.load(f)
+        # The record this test replays is whatever master's artifact is, and a record
+        # written before the artifact carried a `binary` block has none: the gate now
+        # refuses that, so the fixture states the block the script writes.
+        recorded["binary"] = {"path": "compiler/target/debug/bustc", "md5": "0" * 32,
+                              "written": "2026-12-15T00:00:00Z",
+                              "newest_source": "2026-12-14T00:00:00Z", "stale": False}
         real_measure, real_master = conformance.measure, conformance.master_text
         conformance.measure = lambda *a, **k: json.loads(json.dumps(recorded))
 
@@ -1610,6 +1679,73 @@ class LimitTest(unittest.TestCase):
             self.assertEqual(conformance._seconds("CONFORMANCE_BUILD_TIMEOUT_S", 180), 600)
         finally:
             del os.environ["CONFORMANCE_BUILD_TIMEOUT_S"]
+
+
+class BinaryTest(unittest.TestCase):
+    """Which compiler the verdict is about: a claim the artifact has to carry.
+
+    `binary_identity` was printed by `--text` alone, and CI's conformance lane runs
+    `--gate --shard … --json` — so the record a reviewer opens could describe a binary
+    older than the newest source in the tree with nothing in it saying which one it was.
+    Every artifact carries the block now, and a stale one fails the run rather than being
+    a note a reader has to notice.
+    """
+
+    def binary(self, **overrides):
+        block = {"path": "compiler/target/debug/bustc", "md5": "d41d8cd9",
+                 "written": "2026-12-15T03:00:00Z", "newest_source": "2026-12-15T02:00:00Z",
+                 "stale": False}
+        block.update(overrides)
+        return block
+
+    def test_a_fresh_binary_is_not_a_problem(self):
+        self.assertEqual(conformance.binary_problems({"binary": self.binary()}), [])
+
+    def test_a_stale_binary_fails_and_names_both_ends(self):
+        problems = conformance.binary_problems(
+            {"binary": self.binary(stale=True, written="2026-12-15T01:00:00Z",
+                                   newest_source="2026-12-15T02:00:00Z")})
+        self.assertTrue(problems, "a binary older than the tree it measured passed the gate")
+        joined = "\n".join(problems)
+        self.assertIn("compiler/target/debug/bustc", joined)
+        self.assertIn("2026-12-15T01:00:00Z", joined, problems)
+        self.assertIn("2026-12-15T02:00:00Z", joined, problems)
+
+    def test_a_run_that_records_no_binary_is_a_problem(self):
+        for artifact in ({}, {"binary": None}, {"binary": {"path": "compiler/target/debug/bustc"}}):
+            with self.subTest(artifact=artifact):
+                problems = conformance.binary_problems(artifact)
+                self.assertTrue(any("records no `binary`" in problem for problem in problems), problems)
+
+    def live(self, binary):
+        stdout = "x\n"
+        record = {"status": "ran", "code": None, "stdout": stdout,
+                  "stdout_sha256": hashlib.sha256(stdout.encode()).hexdigest(), "exit": 0}
+        rows = [{"case": "a", "category": "slice", "kind": "pass", "verdict": "passed",
+                 "rustc": dict(record), "busty": dict(record)}]
+        return {"tool": "scripts/conformance.py", "interface": "test",
+                "subject": {"corpus": "conformance/corpus", "cases": 1, "sha256": "abc"},
+                "compilers": {"rustc": "rustc 1.96.1", "bustc": "bustc 0.1"},
+                "totals": conformance.derive_totals(rows), "categories": conformance.derive_categories(rows),
+                "cases": rows, "notes": conformance.NOTES, "binary": binary}
+
+    def test_the_gate_prints_a_stale_binary_as_a_problem(self):
+        """The mode CI runs: JSON, where the note used to not exist at all."""
+        artifact = self.live(self.binary(stale=True))
+        original = conformance.measure, conformance.gate
+        conformance.measure = lambda *a, **k: dict(artifact)
+        # The floor and the record's own rules are other tests' subject; this one is
+        # about what the gate path does with the binary it was handed.
+        conformance.gate = lambda *a, **k: []
+        out = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(out):
+                code = conformance.main(["--gate", "--as-writer", "--json"])
+        finally:
+            conformance.measure, conformance.gate = original
+        self.assertEqual(code, 2, "a stale binary exited 0 in the mode CI runs")
+        problems = json.loads(out.getvalue())["problems"]
+        self.assertTrue(any("older than the sources" in problem for problem in problems), problems)
 
 
 class WriteRefusalTest(unittest.TestCase):
@@ -2290,7 +2426,11 @@ class ShardTest(unittest.TestCase):
         cases, digest = conformance.load_corpus(corpus)
         return corpus, cases, digest
 
-    def record(self, path, cases, index, count, bustc="aaaa", categories=None):
+    def binary(self, md5="aaaa", stale=False):
+        return {"path": "compiler/target/debug/bustc", "md5": md5, "written": "2026-12-13T00:00:00Z",
+                "newest_source": "2026-12-13T00:00:00Z", "stale": stale}
+
+    def record(self, path, cases, index, count, bustc="aaaa", categories=None, binary=None):
         rows = [{"case": case["path"], "category": case["category"], "kind": case["kind"],
                  "verdict": "passed"} for case in cases]
         record = {
@@ -2299,6 +2439,7 @@ class ShardTest(unittest.TestCase):
             "subject": {"corpus": self.corpus, "cases": len(rows), "sha256": self.digest},
             "compilers": {"rustc": "rustc 1.99.0", "cargo": "cargo 1.99.0", "bustc": "bustc 0.1",
                           "bustc_sha256": bustc},
+            "binary": binary if binary is not None else self.binary(md5=bustc),
             "host": "test", "measured_at": "2026-12-13T00:00:00Z", "run_s": 1.0,
             "totals": conformance.derive_totals(rows), "categories": conformance.derive_categories(rows),
             "cases": rows, "notes": conformance.NOTES,

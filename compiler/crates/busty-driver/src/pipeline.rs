@@ -1656,6 +1656,8 @@ const CORE_STR: &str = r#"
     /// `ParseError` below. A parser in a crate answers it with its own error type,
     /// which is how `semver`'s `Version` implements it.
     pub mod str {
+        use crate::std::result::Result;
+
         pub struct ParseError {
             pub code: i64,
         }
@@ -3442,6 +3444,8 @@ const ALLOC_VEC_INTO_ITER: &str = r#"    pub mod vec {
 
 const CORE_PRELUDE_AFTER_ALLOC_VEC: &str = r#"
     pub mod string {
+        use crate::std::result::Result;
+
         /// `alloc::string::ToString`: declared so the import resolves; the
         /// blanket `Display` impl rustc gives it is not written here, because
         /// a `&self` receiver on a type parameter is refused at resolve in
@@ -3450,9 +3454,65 @@ const CORE_PRELUDE_AFTER_ALLOC_VEC: &str = r#"
         pub trait ToString {
             fn to_string(&self) -> String;
         }
+
     }
 
     pub mod boxed {}
+"#;
+
+/// The `alloc::string` constructors that take a byte buffer, and the failure they
+/// report. Spliced only when the crate reaches the text surface: `FromUtf8Error`
+/// names `std::str::Utf8Error`, and `std::str` is demand-gated (#703), so this
+/// block and `wants.text` are one decision — a crate that calls
+/// `String::from_utf8` writes `from_utf8`, which is in `TEXT_NAMES`.
+const ALLOC_STRING_BYTES: &str = r#"    pub mod string_bytes {
+        use crate::std::result::Result;
+
+        /// `alloc::string::FromUtf8Error`: the buffer that was not text, and
+        /// where its text ran out. rustc moves the buffer out of the failed
+        /// `String` and hands it back here, which is how a caller retries with a
+        /// lossy read.
+        pub struct FromUtf8Error {
+            bytes: Vec<u8>,
+            error: crate::std::str::Utf8Error,
+        }
+
+        impl FromUtf8Error {
+            /// The bytes the conversion was given, back in the caller's hands.
+            pub fn into_bytes(self) -> Vec<u8> {
+                self.bytes
+            }
+
+            /// The same bytes, borrowed.
+            pub fn as_bytes(&self) -> &[u8] {
+                &self.bytes
+            }
+
+            /// Where inside them the text stopped being UTF-8.
+            pub fn utf8_error(&self) -> crate::std::str::Utf8Error {
+                self.error
+            }
+        }
+
+        /// `String::from_utf8`: the buffer's text, checked. rustc moves the
+        /// allocation into the answer and this build copies its bytes into a
+        /// `String` of its own — the same value and the same failure for every
+        /// program that does not read the allocation by address.
+        pub fn from_utf8(bytes: Vec<u8>) -> Result<String, FromUtf8Error> {
+            match crate::std::str::from_utf8(&bytes) {
+                Result::Ok(text) => Result::Ok(String::from(text)),
+                Result::Err(error) => Result::Err(FromUtf8Error { bytes: bytes, error: error }),
+            }
+        }
+
+        /// `String::from_utf8_unchecked`: the caller has vouched that the bytes
+        /// are text. rustc reuses the allocation; this build copies the bytes,
+        /// for the reason `from_utf8` above does.
+        pub unsafe fn from_utf8_unchecked(bytes: Vec<u8>) -> String {
+            let text = crate::std::str::from_utf8_unchecked(&bytes);
+            String::from(text)
+        }
+    }
 "#;
 
 /// The `alloc` crate's `rc` module, spliced only when `std::rc` is.
@@ -4097,6 +4157,8 @@ fn splice_floor(wants: Floor) -> String {
             + stripped(CORE_PRELUDE_AFTER_MARKER)
             + if wants.exact_size { stripped(CORE_EXACT_SIZE_ITER) } else { 0 }
             + stripped(CORE_PRELUDE_AFTER_EXACT_SIZE_ITER)
+            + if wants.text { stripped(CORE_STR) } else { 0 }
+            + if wants.text { stripped(ALLOC_STRING_BYTES) } else { 0 }
             + if wants.scalar_rows { stripped(CORE_SCALAR_ROWS) } else { 0 }
             + stripped(CORE_PRELUDE_AFTER_SCALARS)
             + if wants.casemap { stripped(CORE_CASEMAP) } else { 0 }
@@ -4157,6 +4219,7 @@ fn splice_floor(wants: Floor) -> String {
     }
     if wants.text {
         crate::prelude::push_without_comment_lines(&mut text, CORE_STR);
+        crate::prelude::push_without_comment_lines(&mut text, ALLOC_STRING_BYTES);
     }
     if wants.ptr {
         crate::prelude::push_without_comment_lines(&mut text, CORE_PTR);
@@ -5581,7 +5644,7 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
         .as_deref()
         .filter(|path| path.as_os_str() != "-")
         .and_then(|path| path.parent().map(Path::to_path_buf));
-    if !load_modules(s, inv, &mut parsed.items, root_dir.as_deref(), 0) {
+    if !load_modules(s, inv, &mut parsed.items, root_dir.as_deref(), root_dir.as_deref(), 0) {
         s.stamps.stamp(Phase::Parse, &s.store, &s.preludes());
         return finish(s, inv, input_path.as_deref());
     }
@@ -8092,6 +8155,10 @@ fn ty_to_meta(
             // private field of one is carried by its size and alignment like every
             // other opaque field.
             ElemTy::Dyn { .. } => None,
+            // Nor does the image spell a function pointer — the same gap a
+            // `fn(..)` in a signature has — so a signature holding one as an
+            // element stays out of the public surface.
+            ElemTy::FnPtr(_) => None,
         }
     };
     match ty {
@@ -8636,10 +8703,10 @@ fn refuse_item(item: &ItemTree) -> Option<(Span, String)> {
     let what = item.kind.describe();
     let refused = match &item.origin {
         Some(origin) => format!(
-            "{origin} produced {what}, which this build does not implement; a crate here holds functions, structs, unions, enums, modules, imports and inherent impls"
+            "{origin} produced {what}, which this build does not implement; a crate here holds functions, structs, unions, enums, traits, impl blocks, modules, imports, constants, statics, type aliases, macro definitions and invocations, and `extern crate` items"
         ),
         None => format!(
-            "{what} is not implemented in this build; a crate here holds functions, structs, unions, enums, modules, imports and inherent impls"
+            "{what} is not implemented in this build; a crate here holds functions, structs, unions, enums, traits, impl blocks, modules, imports, constants, statics, type aliases, macro definitions and invocations, and `extern crate` items"
         ),
     };
     Some((item.span, refused))
@@ -9599,7 +9666,22 @@ fn prelude_words() -> &'static std::collections::HashSet<&'static str> {
 
 /// Read every `mod name;` under `items` into the module that declares it, and
 /// recurse into the files this pulls in.
-fn load_modules(s: &mut Session, inv: &Invocation, items: &mut [ItemTree], dir: Option<&Path>, depth: usize) -> bool {
+///
+/// `dir` is where a `mod name;` is looked up by name (`name.rs` / `name/mod.rs`).
+/// `attr_dir` is where a `#[path = "..."]` is resolved, and it is a different
+/// directory: rustc reads a `#[path]` outside an inline block relative to the file
+/// that carries the attribute, not the module directory the by-name search uses —
+/// `a.rs`'s `#[path = "b.rs"] mod inner;` names `b.rs` beside it, while its own
+/// `mod leaf;` names `a/leaf.rs`. Inside an inline block the two coincide, because
+/// the block's module directory is what rustc joins.
+fn load_modules(
+    s: &mut Session,
+    inv: &Invocation,
+    items: &mut [ItemTree],
+    dir: Option<&Path>,
+    attr_dir: Option<&Path>,
+    depth: usize,
+) -> bool {
     let mut ok = true;
     for item in items.iter_mut() {
         let ItemData::Mod(tree) = &mut item.data else { continue };
@@ -9607,16 +9689,16 @@ fn load_modules(s: &mut Session, inv: &Invocation, items: &mut [ItemTree], dir: 
         if tree.attrs.has("path") && tree.items.is_none() {
             // `#[path = "..."]` moves the file this `mod` names: it is read
             // relative to the directory of the file that declares the module
-            // (`dir` here), exactly where rustc looks — proc-macro2's
+            // (`attr_dir` here), exactly where rustc looks — proc-macro2's
             // `#[path = "wrapper.rs"] mod imp;` beside its `lib.rs` is the
             // shape. A path this build cannot read out of the attribute keeps
             // the refusal by name rather than reading the wrong file. Every
             // other attribute is the resolver's to judge, because `#[cfg]`
             // was already decided when the item was parsed.
             let named = tree.attrs.get("path").and_then(|attr| path_attr_value(&attr.args));
-            match (named, dir) {
-                (Some(rel), Some(dir)) => {
-                    if load_module_at(s, tree, item.span, dir.join(rel), depth).is_none() {
+            match (named, attr_dir) {
+                (Some(rel), Some(attr_dir)) => {
+                    if load_module_at(s, tree, item.span, attr_dir.join(rel), depth).is_none() {
                         ok = false;
                         continue;
                     }
@@ -9650,12 +9732,27 @@ fn load_modules(s: &mut Session, inv: &Invocation, items: &mut [ItemTree], dir: 
         // file's stem directory); an inline module adds a directory named after
         // itself below the file that declares it, which is what makes
         // `mod inner { pub mod leaf; }` in `src/main.rs` read `src/inner/leaf.rs`.
-        let child_dir = match &tree.file {
-            Some(file) => module_dir_of(Path::new(file)),
-            None => dir.map(|dir| dir.join(&name)),
+        // A module a `#[path]` named is not a by-name module file at all: rustc
+        // looks for its children in the directory holding that file, not in one
+        // named after its stem (`#[path = "x/impl.rs"] mod x;`'s `mod y;` is
+        // `x/y.rs`), and a `#[path]` inside it is joined onto the same directory.
+        let (child_dir, child_attr_dir) = match &tree.file {
+            Some(file) => {
+                let file = Path::new(file);
+                let parent = file.parent().map(Path::to_path_buf);
+                if tree.attrs.has("path") {
+                    (parent.clone(), parent)
+                } else {
+                    (module_dir_of(file), parent)
+                }
+            }
+            None => {
+                let nested = dir.map(|dir| dir.join(&name));
+                (nested.clone(), nested)
+            }
         };
         let Some(nested) = &mut tree.items else { continue };
-        ok &= load_modules(s, inv, nested, child_dir.as_deref(), depth + 1);
+        ok &= load_modules(s, inv, nested, child_dir.as_deref(), child_attr_dir.as_deref(), depth + 1);
     }
     ok
 }
