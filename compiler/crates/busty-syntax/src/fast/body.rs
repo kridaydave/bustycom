@@ -508,7 +508,7 @@ impl<'a> Parser<'a> {
                     form: StmtForm::Unsupported("a pattern with a type annotation".to_owned()),
                 });
             }
-            Ok(StmtTree { span, form: StmtForm::LetPat(Box::new(LetPatStmt { pattern: pat, init, otherwise })) })
+            Ok(StmtTree { span, form: StmtForm::LetPat(Box::new(LetPatStmt { pattern: pat, ty: annotated, init, otherwise })) })
         } else {
             if !self.eat_punct(";") {
                 return Err(Refusal { span: self.tok_span(self.cur()), message: "expected `;`".to_owned() });
@@ -729,6 +729,19 @@ impl<'a> Parser<'a> {
             AssignOp::Assign => self.assign_shape(lhs, rhs, span),
             AssignOp::Compound(binop) => {
                 if !expr_side_effect_free(&lhs) {
+                    // As the `syn` path: an indexed place whose index is not a
+                    // name is bound once and written through the binding.
+                    if let ExprKind::Index { base, index } = &lhs.kind {
+                        if expr_side_effect_free(base) && !expr_side_effect_free(index) {
+                            return crate::indexed_compound_assign(
+                                (**base).clone(),
+                                (**index).clone(),
+                                binop,
+                                rhs,
+                                span,
+                            );
+                        }
+                    }
                     return ExprTree {
                         span,
                         kind: ExprKind::Unsupported(format!(
@@ -1341,15 +1354,20 @@ impl<'a> Parser<'a> {
     /// macro invocation.
     /// `<T as Trait>::N`: an associated constant read through the trait that
     /// declares it — the qualified path the `syn` front end lowers to
-    /// [`ExprKind::QualifiedPath`].
+    /// [`ExprKind::QualifiedPath`]. `<T>::N` is the same tree with no trait
+    /// named, which is a primitive's own constant (`<u16>::BITS`) or an inherent
+    /// impl's; `syn` reads both shapes, so a macro argument written either way is
+    /// the tree an initialiser already gets.
     fn qualified_path_expr(&mut self) -> Result<ExprTree, Refusal> {
         let start = self.pos;
         self.expect_punct("<")?;
         let self_ty = self.ty()?;
-        if !self.eat_kw("as") {
-            return Err(self.unexpected("`as`"));
-        }
-        let (trait_path, _l, _s) = self.pattern_path()?;
+        let trait_path = if self.eat_kw("as") {
+            let (trait_path, _l, _s) = self.pattern_path()?;
+            trait_path
+        } else {
+            Vec::new()
+        };
         self.expect_close_angle()?;
         if !self.eat_punct("::") {
             return Err(self.unexpected("`::`"));
@@ -1727,7 +1745,7 @@ impl<'a> Parser<'a> {
                 if !self.eat_punct(",") { break; }
             }
             self.expect_close(Delim::Paren)?;
-            PatTree::Variant { path: vec![String::new(), String::new()], path_span: self.span_from(inner_start), args, parens: true }
+            PatTree::Variant { path: vec![String::new(), String::new()], path_span: self.span_from(inner_start), args, parens: true, rest: None }
         } else {
             self.pattern()?
         };
@@ -1765,6 +1783,49 @@ impl<'a> Parser<'a> {
         Ok(ExprTree { span, kind: ExprKind::For(Box::new(ForExpr { binding, second, iter: Box::new(iter), body })) })
     }
 
+    /// The `#[…]` run in front of a position an attribute gates — a struct-literal
+    /// field, a match arm — consumed and judged: `true` when a `#[cfg]` among them
+    /// decides the position is not written at all. The predicate is read from the
+    /// source and judged by the same `cfg_expr`/`CfgSet` the `syn` front end's arm
+    /// uses, so the two trees cannot disagree about one build; a predicate this
+    /// build cannot read keeps the position, and the judgement refuses it by name
+    /// downstream rather than dropping something quietly.
+    fn gated_attributes(&mut self) -> Result<bool, Refusal> {
+        let mut gated_out = false;
+        while self.at_punct("#") {
+            self.bump();
+            let open = self.expect_open(Delim::Bracket)?;
+            let mut close = open;
+            let mut depth = 1usize;
+            while depth > 0 {
+                let token = self.bump();
+                match token.kind {
+                    Kind::Open(_) => depth += 1,
+                    Kind::Close(_) => {
+                        depth -= 1;
+                        close = token;
+                    }
+                    Kind::Eof => return Err(self.unexpected("`]`")),
+                    _ => {}
+                }
+            }
+            let inner = self.slice_between(open.hi, close.lo);
+            let argument = inner
+                .strip_prefix("cfg")
+                .map(str::trim_start)
+                .and_then(|rest| rest.strip_prefix('('))
+                .and_then(|rest| rest.strip_suffix(')'));
+            if let Some(argument) = argument {
+                if let Ok(predicate) = syn::parse_str::<syn::Meta>(argument).map_err(|_| String::new()).and_then(|meta| crate::cfg_expr(&meta)) {
+                    if !self.cfg.holds(&predicate) {
+                        gated_out = true;
+                    }
+                }
+            }
+        }
+        Ok(gated_out)
+    }
+
     fn match_expr(&mut self) -> Result<ExprTree, Refusal> {
         let start = self.pos;
         self.bump(); // match
@@ -1773,6 +1834,10 @@ impl<'a> Parser<'a> {
         let mut arms = Vec::new();
         while !self.at_close(Delim::Brace) && !self.at_eof() {
             let arm_start = self.pos;
+            // `#[cfg(span_locations)] Some((lo, _frame)) => …` beside the arm this
+            // host keeps: the gated arm is not compiled at all, so the pattern it
+            // names is never read.
+            let gated_out = self.gated_attributes()?;
             let pattern = self.pattern()?;
             let guard = if self.at_kw("if") {
                 self.bump();
@@ -1784,7 +1849,9 @@ impl<'a> Parser<'a> {
             let body = self.expr()?;
             self.eat_punct(",");
             let span = self.span_from(arm_start);
-            arms.push(ArmTree { pattern, guard, body, span });
+            if !gated_out {
+                arms.push(ArmTree { pattern, guard, body, span });
+            }
         }
         self.expect_close(Delim::Brace)?;
         let span = self.span_from(start);
@@ -1827,50 +1894,29 @@ impl<'a> Parser<'a> {
         let mut fields: Vec<(FieldName, ExprTree, Span)> = Vec::new();
         while !self.at_close(Delim::Brace) {
             if self.at_punct("..") {
+                // `S { a: 1, ..base }`: the base is the rest of the value, and it
+                // comes last — rustc refuses a comma after it. No comma is eaten
+                // here, so `..base,` fails to close the brace and the body is
+                // re-read by the `syn` front end, which reports where rustc does.
+                self.bump();
+                let base = self.expr()?;
+                self.expect_close(Delim::Brace)?;
+                // The `syn` front end stores the whole literal's span as the path span.
+                let span = self.span_from(start);
                 return Ok(ExprTree {
-                    span: self.span_from(start),
-                    kind: ExprKind::Unsupported("a struct literal with `..`".to_owned()),
+                    span,
+                    kind: ExprKind::StructLit(Box::new(StructLitExpr {
+                        path,
+                        path_span: span,
+                        type_args,
+                        fields,
+                        rest: Some(Box::new(base)),
+                    })),
                 });
             }
             // `Cursor { rest, #[cfg(span_locations)] off: … }`: a field initializer an
             // attribute gates, which decides whether the field is written at all.
-            // The predicate is read from the source and judged by the same
-            // `cfg_expr`/`CfgSet` the `syn` front end's arm uses, so the two trees
-            // cannot disagree about one build; a predicate this build cannot read
-            // keeps the field, and the judgement refuses it by name downstream
-            // rather than dropping a name quietly.
-            let mut gated_out = false;
-            while self.at_punct("#") {
-                self.bump();
-                let open = self.expect_open(Delim::Bracket)?;
-                let mut close = open;
-                let mut depth = 1usize;
-                while depth > 0 {
-                    let token = self.bump();
-                    match token.kind {
-                        Kind::Open(_) => depth += 1,
-                        Kind::Close(_) => {
-                            depth -= 1;
-                            close = token;
-                        }
-                        Kind::Eof => return Err(self.unexpected("`]`")),
-                        _ => {}
-                    }
-                }
-                let inner = self.slice_between(open.hi, close.lo);
-                let argument = inner
-                    .strip_prefix("cfg")
-                    .map(str::trim_start)
-                    .and_then(|rest| rest.strip_prefix('('))
-                    .and_then(|rest| rest.strip_suffix(')'));
-                if let Some(argument) = argument {
-                    if let Ok(predicate) = syn::parse_str::<syn::Meta>(argument).map_err(|_| String::new()).and_then(|meta| crate::cfg_expr(&meta)) {
-                        if !self.cfg.holds(&predicate) {
-                            gated_out = true;
-                        }
-                    }
-                }
-            }
+            let gated_out = self.gated_attributes()?;
             let field_start = self.pos;
             let (field, name_span) = if self.cur().kind == Kind::Int {
                 let t = self.bump();
@@ -1900,7 +1946,7 @@ impl<'a> Parser<'a> {
         self.expect_close(Delim::Brace)?;
         // The `syn` front end stores the whole literal's span as the path span.
         let span = self.span_from(start);
-        Ok(ExprTree { span, kind: ExprKind::StructLit(Box::new(StructLitExpr { path, path_span: span, type_args, fields })) })
+        Ok(ExprTree { span, kind: ExprKind::StructLit(Box::new(StructLitExpr { path, path_span: span, type_args, fields, rest: None })) })
     }
 
     fn macro_after_path(&mut self, path: Vec<String>, leading_colon: bool, start: usize) -> Result<ExprTree, Refusal> {
@@ -2163,14 +2209,22 @@ impl<'a> Parser<'a> {
         if self.at_open(Delim::Paren) {
             self.bump();
             let mut args = Vec::new();
+            let mut rest = None;
             while !self.at_close(Delim::Paren) {
-                args.push(self.pattern()?);
+                // `P(a, ..)` / `P(a, .., b)`: a run of fields the pattern leaves
+                // out, counted in the fields bound before it.
+                if self.at_punct("..") {
+                    self.bump();
+                    rest = Some(args.len());
+                } else {
+                    args.push(self.pattern()?);
+                }
                 if !self.eat_punct(",") {
                     break;
                 }
             }
             self.expect_close(Delim::Paren)?;
-            return Ok(PatTree::Variant { path: segments, path_span, args, parens: true });
+            return Ok(PatTree::Variant { path: segments, path_span, args, parens: true, rest });
         }
         if self.at_open(Delim::Brace) {
             self.bump();
@@ -2217,7 +2271,7 @@ impl<'a> Parser<'a> {
             let name = segments.into_iter().next().unwrap();
             return Ok(PatTree::Binding { name, mutable, by_ref, span: path_span });
         }
-        Ok(PatTree::Variant { path: segments, path_span, args: Vec::new(), parens: false })
+        Ok(PatTree::Variant { path: segments, path_span, args: Vec::new(), parens: false, rest: None })
     }
 
     /// `lo ..= hi` / `lo .. hi`: a range pattern. `start` is where the pattern
@@ -2330,10 +2384,30 @@ impl<'a> Parser<'a> {
         self.bump(); // [
         let mut elems = Vec::new();
         let mut rest = None;
+        let mut bound = None;
         while !self.at_close(Delim::Bracket) {
             if self.at_punct("..") {
                 self.bump();
+                if rest.is_some() {
+                    return Err(self.unexpected("`]`"));
+                }
                 rest = Some(elems.len());
+            } else if self.cur().kind == Kind::Ident && self.tok(1).kind == Kind::Punct && self.text(self.tok(1)) == "@" {
+                // `rest @ ..`: the elided run bound to a name. Any other subpattern
+                // is a binding of part of a pattern this build has no value for, so
+                // the body is left for the `syn` front end to refuse by name.
+                let name_token = self.cur();
+                let name = self.expect_ident()?.to_owned();
+                // The binding's span is the name's, as the `syn` front end's is:
+                // the two trees must agree on every span they carry.
+                let name_span = self.tok_span(name_token);
+                self.bump(); // @
+                if !self.at_punct("..") || rest.is_some() {
+                    return Err(self.unexpected("`]`"));
+                }
+                self.bump();
+                rest = Some(elems.len());
+                bound = Some(crate::SliceRest { name, mutable: false, span: name_span });
             } else {
                 elems.push(self.pattern()?);
             }
@@ -2342,7 +2416,7 @@ impl<'a> Parser<'a> {
             }
         }
         self.expect_close(Delim::Bracket)?;
-        Ok(PatTree::Slice { elems, rest, span: self.span_from(start) })
+        Ok(PatTree::Slice { elems, rest, bound, span: self.span_from(start) })
     }
 
     // ---- types --------------------------------------------------------------

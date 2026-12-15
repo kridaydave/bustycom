@@ -218,7 +218,22 @@ class CorpusTest(unittest.TestCase):
             artifact = json.load(f)
         with open(PAGE) as f:
             page = f.read()
-        refused = next(row for row in artifact["cases"] if row["kind"] == "refuse")
+        # The example is derived, not taken from wherever the artifact happens to list a
+        # refusal first: a branch that promotes a case — `arrays/frame_over_budget.rs`, whose
+        # header says `pass` while master's record still says `refuse` — makes that row the
+        # one whose two copies already disagree, and flipping it then changes nothing to
+        # detect. So the row is the first refusal whose own case file still declares one.
+        def declared_kind(path):
+            with open(os.path.join(ROOT, path)) as handle:
+                for line in handle:
+                    if line.startswith("// kind ="):
+                        return line.split("=", 1)[1].strip().strip('"')
+                    if line.startswith("// ---"):
+                        break
+            return None
+
+        refused = next(row for row in artifact["cases"]
+                       if row["kind"] == "refuse" and declared_kind(row["case"]) == "refuse")
         refused["kind"] = "pass"
         rendered = conformance.page_with(page, conformance.render(artifact))
         problems = conformance.check(rendered, artifact,
@@ -256,6 +271,39 @@ class CorpusTest(unittest.TestCase):
                 with self.assertRaises(conformance.CaseError) as raised:
                     conformance.load_corpus(corpus)
                 self.assertIn(why, str(raised.exception))
+
+    def test_a_header_comment_that_quotes_an_assignment_is_prose(self):
+        """`// let mut v = Vec::new();` above `// ---` is a sentence, not the key `let mut v`.
+
+        It used to refuse the whole run before anything was measured, and three case-writing
+        cycles in one evening went into a header that looked right and a gate that refused.
+        """
+        with tempfile.TemporaryDirectory() as corpus:
+            os.makedirs(os.path.join(corpus, "slice"))
+            with open(os.path.join(corpus, "slice", "case.rs"), "w") as f:
+                f.write('// kind = "pass"\n// stdout = "3\\n"\n// exit = 0\n//\n'
+                        '// The shape under test: let mut v = Vec::new(); is a binding, and\n'
+                        '// type A2 = Foo<u8> is an alias. Neither line is a key.\n'
+                        '// ---\nfn main() { println!("3"); }\n')
+            cases, _ = conformance.load_corpus(corpus)
+        self.assertEqual(len(cases), 1)
+        self.assertEqual(cases[0]["kind"], "pass")
+        self.assertEqual(cases[0]["expect_stdout"], "3\n")
+        self.assertEqual(cases[0]["expect_exit"], 0)
+
+    def test_the_prose_predicate_keeps_a_declaration_a_declaration(self):
+        """The premise is the key table's shape, so it is asserted against the table itself.
+
+        A key with whitespace in it would be a key no header could declare, because the
+        reader would read that line as prose; and a `key = value` line whose key is one of
+        the table's must never be read as prose, or a case would silently lose its contract.
+        """
+        self.assertEqual([key for key in conformance.CASE_KEYS if any(c.isspace() for c in key)], [])
+        for key in conformance.CASE_KEYS:
+            self.assertFalse(conformance.header_prose('%s = "x"' % key), key)
+        self.assertTrue(conformance.header_prose("let\tmut v = 0"), "a tab is whitespace")
+        self.assertTrue(conformance.header_prose("the surface is absent"))
+        self.assertTrue(conformance.header_prose(""))
 
     def test_a_header_key_its_kind_cannot_use_is_an_error(self):
         for body in [
@@ -1223,12 +1271,67 @@ class GateTest(unittest.TestCase):
         committed["compilers"]["bustc"] = "rustc 9.9.9 (some other compiler)"
         self.assert_fails_with(conformance.gate(live, committed, self.floor(live)), "bustc")
 
-    def test_a_different_reference_rustc_is_recorded_and_not_fatal(self):
-        """The scoreboard is written on one machine and gated on another; each case is re-derived."""
+    def test_a_different_reference_rustc_fails_the_gate(self):
+        """The record names 1.100.1 and this host ran 1.96.1: the gate refuses it.
+
+        This was `…_is_recorded_and_not_fatal`: the version was printed beside the
+        verdict and read by nothing, so every row the gate re-derived was a comparison
+        against a compiler the record did not describe. It is now the failure it always
+        described, and the message names both versions and the rows it reaches without
+        naming a fix — re-recording and pinning are a decision, not a repair.
+        """
         live = self.artifact([self.row("a")])
         committed = self.artifact([self.row("a")])
         committed["compilers"]["rustc"] = "rustc 1.100.1 (a newer reference)"
-        self.assertEqual(conformance.gate(live, committed, self.floor(live)), [])
+        problems = conformance.gate(live, committed, self.floor(live))
+        joined = "\n".join(problems)
+        self.assertIn("the reference compiler here is 'rustc 1.96.1 (test)'", joined, problems)
+        self.assertIn("records 'rustc 1.100.1 (a newer reference)'", joined, problems)
+        self.assertIn("re-derives the reference side of 1 recorded row", joined, problems)
+        self.assertNotIn("re-run `--write`", joined, problems)
+
+    def test_a_branch_s_corpus_that_outgrew_the_record_is_measured_and_not_failed(self):
+        """`#1044`: a branch may not write the record, so its excess cases are owed, not red.
+
+        The corpus is 1841 cases and master's record is 1840 rows, which every
+        case-adding pull request in the queue read as a failure on nothing else.
+        """
+        live = self.artifact([self.row("a"), self.row("b"), self.row("c")])
+        committed = self.artifact([self.row("a")])
+        # The record's own floor, because the rungs are master's and a branch's growth
+        # is what a minimum absorbs: a floor derived from the branch would fail here for
+        # the rung and not for the count this test is about.
+        problems = conformance.gate(live, committed, self.floor(committed), fresh=False)
+        self.assertEqual(problems, [])
+        self.assertEqual(conformance.unrecorded_cases(live, committed), ["b", "c"])
+
+    def test_master_s_corpus_that_outgrew_the_record_fails_the_gate(self):
+        """The other side of the same count: on master a stalled writer is visible.
+
+        Same gap, same numbers, opposite verdict — which is the whole rule. `#999`
+        closed the silence here and a fix that tolerated the excess everywhere would
+        reopen it.
+        """
+        live = self.artifact([self.row("a"), self.row("b"), self.row("c")])
+        committed = self.artifact([self.row("a")])
+        problems = conformance.gate(live, committed, self.floor(committed), fresh=False, on_master=True)
+        joined = "\n".join(problems)
+        self.assertIn("holds 3 cases and conformance/scoreboard.json on origin/master records 1 row", joined,
+                      problems)
+        self.assertIn("the 2 cases the record does not name are measured and no rule holds them", joined, problems)
+        self.assertIn("this head is the revision the writer records", joined, problems)
+
+    def test_a_record_that_names_a_case_the_corpus_lost_fails_the_gate(self):
+        live = self.artifact([self.row("a")])
+        committed = self.artifact([self.row("a"), self.row("b")])
+        problems = conformance.gate(live, committed, self.floor(live), fresh=False)
+        self.assert_fails_with(problems, "holds 1 case and", "records 2 rows",
+                               "the record names 1 case the corpus does not hold")
+
+    def test_a_record_that_is_the_corpus_passes(self):
+        """The count rule in the other direction: equal sets do not fail by being equal."""
+        live = self.artifact([self.row("a"), self.row("b")])
+        self.assertEqual(conformance.gate(live, live, self.floor(live), fresh=False), [])
 
     def test_a_rung_the_committed_scoreboard_does_not_hold_fails_the_gate(self):
         live = self.artifact([self.row("a")])

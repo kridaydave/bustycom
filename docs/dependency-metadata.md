@@ -149,6 +149,23 @@ module of this crate, the re-export path is the only public path there is, so th
 item is published **under that path** (with the symbol the dependency emitted)
 rather than recorded as an alias to a path the image does not carry.
 
+A **glob** re-export (`mod color; pub use color::*;`) is a re-export of a *set*, and
+the image has no glob in it: each name the glob bound is a re-export of its own, with
+the same rules as a written one. Only a name the glob still holds is written — a
+local declaration or an explicit `use` shadows a glob in its namespace, and a name
+two globs disagree about is bound to nothing at all — and only a `pub` item is
+re-exported publicly. A crate that flattens its whole API this way (`anstyle`
+publishes `Color`, `Style`, `Effects`, … and nothing else) otherwise carries an empty
+image: no record and no `withheld` line, which is the one answer this format exists
+to avoid.
+
+The set of types the image carries is closed to a fixpoint over the **declared and
+the re-exported types together**, which is what makes the order a crate writes its
+types in decide nothing. `enum Color { Ansi(AnsiColor) }` declared above `AnsiColor`,
+and `struct Envelope { point: Point }` above `Point`, are both carried, because
+neither a module boundary nor a line number is a reason a type's field cannot be
+spelled.
+
 Two shapes are refused where rustc resolves them, and both are truthful refusals
 rather than silent ones:
 

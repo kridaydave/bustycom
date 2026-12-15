@@ -132,7 +132,7 @@ attribute_no_mangle.rs	BUSTY002	#[no_mangle]
 attribute_repr_packed.rs	BUSTY002	#[repr(packed)]
 try_outside_result.rs	E0277	the `?` operator can only be used in a function that returns `Result`
 try_on_integer.rs	E0277	the `?` operator can only be applied to a value of a type that implements `Try`
-static_mut.rs	BUSTY002	a `static mut`
+static_mut_read_needs_unsafe.rs	E0133	use of mutable static `N` is unsafe
 cstr_field.rs	BUSTY002	a field of the zero-sized type
 const_cycle.rs	BUSTY002	a constant whose value depends on itself
 const_type_mismatch.rs	E0308	mismatched types
@@ -202,7 +202,6 @@ generic_trait_two_arguments.rs	BUSTY002	on a type the crate implements at more t
 generic_trait_object.rs	E0107	missing generics for trait `Push`
 const_argument_at_type_slot.rs	BUSTY002	written where the type parameter `T` of `Buf` expects a type
 const_parameter_at_type_slot.rs	BUSTY002	used where a type is expected
-compound_assignment_to_a_call.rs	BUSTY002	a compound assignment to `slots [index_of ()]`
 macro_block_fragment.rs	BUSTY002	the fragment specifier `block`
 macro_stmt_fragment.rs	BUSTY002	the fragment specifier `stmt`
 macro_vis_fragment.rs	BUSTY002	the fragment specifier `vis`
@@ -236,3 +235,15 @@ system_time_now_refused.rs	BUSTY002	a call to `SystemTime::now`
 trim_view_of_local.rs	BUSTY002	a returned borrow of a place this function owns
 trim_view_of_temporary.rs	BUSTY002	a returned borrow of a place this function owns
 std_slice_from_raw_parts.rs	BUSTY002	a path to `std::slice::from_raw_parts` is not implemented in this build
+static_mismatch_widening.rs	E0308	mismatched types: expected `i64`, found `u8`
+static_mismatch_text.rs	E0308	mismatched types: expected `i64`, found `&str`
+static_negated_unsigned.rs	E0600	cannot apply unary operator `-` to type `u32`
+static_literal_out_of_range.rs	BUSTY003	literal out of range for `i8`: 300
+static_overflow_1.rs	BUSTY003	this arithmetic operation will overflow `u8`
+static_overflow_2.rs	BUSTY003	this arithmetic operation will overflow `u32`
+static_overflow_3.rs	BUSTY003	this arithmetic operation will overflow `u16`
+static_overflow_4.rs	BUSTY003	this arithmetic operation will overflow `u8`
+static_overflow_5.rs	BUSTY003	this arithmetic operation will overflow `i8`
+static_overflow_6.rs	BUSTY003	this arithmetic operation will overflow `u8`: a shift by 9
+static_overflow_7.rs	BUSTY003	this arithmetic operation will overflow `u8`: a shift by 9
+compound_assignment_to_a_call.rs	BUSTY002	reading that place twice would evaluate it twice
