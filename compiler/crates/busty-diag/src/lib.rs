@@ -282,6 +282,12 @@ impl Code {
     pub const NO_SUCH_FIELD: Code = Code("E0560");
     /// A struct literal that initialises one field twice.
     pub const DUPLICATE_FIELD: Code = Code("E0062");
+    /// Two variants of one enum with the same tag value, so a `match` on it
+    /// could not tell them apart.
+    pub const DUPLICATE_DISCRIMINANT: Code = Code("E0081");
+    /// A functional update (`S { a: 1, ..base }`) whose literal is not a struct:
+    /// a union or an enum variant has no rest of the value to take.
+    pub const FRU_NOT_A_STRUCT: Code = Code("E0436");
     /// A field access on a type that has no such field.
     pub const NO_FIELD: Code = Code("E0609");
     /// A method call naming a method the self type does not have.

@@ -1732,7 +1732,7 @@ impl<'a> Parser<'a> {
                 if !self.eat_punct(",") { break; }
             }
             self.expect_close(Delim::Paren)?;
-            PatTree::Variant { path: vec![String::new(), String::new()], path_span: self.span_from(inner_start), args, parens: true }
+            PatTree::Variant { path: vec![String::new(), String::new()], path_span: self.span_from(inner_start), args, parens: true, rest: None }
         } else {
             self.pattern()?
         };
@@ -1832,9 +1832,24 @@ impl<'a> Parser<'a> {
         let mut fields: Vec<(FieldName, ExprTree, Span)> = Vec::new();
         while !self.at_close(Delim::Brace) {
             if self.at_punct("..") {
+                // `S { a: 1, ..base }`: the base is the rest of the value, and it
+                // comes last — rustc refuses a comma after it. No comma is eaten
+                // here, so `..base,` fails to close the brace and the body is
+                // re-read by the `syn` front end, which reports where rustc does.
+                self.bump();
+                let base = self.expr()?;
+                self.expect_close(Delim::Brace)?;
+                // The `syn` front end stores the whole literal's span as the path span.
+                let span = self.span_from(start);
                 return Ok(ExprTree {
-                    span: self.span_from(start),
-                    kind: ExprKind::Unsupported("a struct literal with `..`".to_owned()),
+                    span,
+                    kind: ExprKind::StructLit(Box::new(StructLitExpr {
+                        path,
+                        path_span: span,
+                        type_args,
+                        fields,
+                        rest: Some(Box::new(base)),
+                    })),
                 });
             }
             // `Cursor { rest, #[cfg(span_locations)] off: … }`: a field initializer an
@@ -1905,7 +1920,7 @@ impl<'a> Parser<'a> {
         self.expect_close(Delim::Brace)?;
         // The `syn` front end stores the whole literal's span as the path span.
         let span = self.span_from(start);
-        Ok(ExprTree { span, kind: ExprKind::StructLit(Box::new(StructLitExpr { path, path_span: span, type_args, fields })) })
+        Ok(ExprTree { span, kind: ExprKind::StructLit(Box::new(StructLitExpr { path, path_span: span, type_args, fields, rest: None })) })
     }
 
     fn macro_after_path(&mut self, path: Vec<String>, leading_colon: bool, start: usize) -> Result<ExprTree, Refusal> {
@@ -2168,14 +2183,22 @@ impl<'a> Parser<'a> {
         if self.at_open(Delim::Paren) {
             self.bump();
             let mut args = Vec::new();
+            let mut rest = None;
             while !self.at_close(Delim::Paren) {
-                args.push(self.pattern()?);
+                // `P(a, ..)` / `P(a, .., b)`: a run of fields the pattern leaves
+                // out, counted in the fields bound before it.
+                if self.at_punct("..") {
+                    self.bump();
+                    rest = Some(args.len());
+                } else {
+                    args.push(self.pattern()?);
+                }
                 if !self.eat_punct(",") {
                     break;
                 }
             }
             self.expect_close(Delim::Paren)?;
-            return Ok(PatTree::Variant { path: segments, path_span, args, parens: true });
+            return Ok(PatTree::Variant { path: segments, path_span, args, parens: true, rest });
         }
         if self.at_open(Delim::Brace) {
             self.bump();
@@ -2222,7 +2245,7 @@ impl<'a> Parser<'a> {
             let name = segments.into_iter().next().unwrap();
             return Ok(PatTree::Binding { name, mutable, by_ref, span: path_span });
         }
-        Ok(PatTree::Variant { path: segments, path_span, args: Vec::new(), parens: false })
+        Ok(PatTree::Variant { path: segments, path_span, args: Vec::new(), parens: false, rest: None })
     }
 
     /// `lo ..= hi` / `lo .. hi`: a range pattern. `start` is where the pattern
@@ -2335,10 +2358,26 @@ impl<'a> Parser<'a> {
         self.bump(); // [
         let mut elems = Vec::new();
         let mut rest = None;
+        let mut bound = None;
         while !self.at_close(Delim::Bracket) {
             if self.at_punct("..") {
                 self.bump();
+                if rest.is_some() {
+                    return Err(self.unexpected("`]`"));
+                }
                 rest = Some(elems.len());
+            } else if self.cur().kind == Kind::Ident && self.tok(1).kind == Kind::Punct && self.text(self.tok(1)) == "@" {
+                // `rest @ ..`: the elided run bound to a name. Any other subpattern
+                // is a binding of part of a pattern this build has no value for, so
+                // the body is left for the `syn` front end to refuse by name.
+                let name = self.expect_ident()?.to_owned();
+                self.bump(); // @
+                if !self.at_punct("..") || rest.is_some() {
+                    return Err(self.unexpected("`]`"));
+                }
+                self.bump();
+                rest = Some(elems.len());
+                bound = Some(crate::SliceRest { name, mutable: false, span: self.span_from(start) });
             } else {
                 elems.push(self.pattern()?);
             }
@@ -2347,7 +2386,7 @@ impl<'a> Parser<'a> {
             }
         }
         self.expect_close(Delim::Bracket)?;
-        Ok(PatTree::Slice { elems, rest, span: self.span_from(start) })
+        Ok(PatTree::Slice { elems, rest, bound, span: self.span_from(start) })
     }
 
     // ---- types --------------------------------------------------------------

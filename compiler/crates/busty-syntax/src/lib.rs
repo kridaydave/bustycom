@@ -880,9 +880,10 @@ pub struct VariantTree {
     pub name_span: Span,
     pub style: FieldsStyle,
     pub fields: Vec<FieldTree>,
-    /// An explicit discriminant (`Red = 3`) changes the tag's value and the
-    /// ordering; a `match` over it would be wrong if it were dropped.
-    pub discriminant: bool,
+    /// An explicit discriminant (`Red = 3`) is the variant's tag value, which a
+    /// cast reads and a `match` compares; resolution folds it, and a variant
+    /// written without one takes the previous variant's value plus one.
+    pub discriminant: Option<ExprTree>,
     /// `#[default]` was written on this variant. It is a `#[derive(Default)]`
     /// helper attribute, so it decides nothing about the variant itself and is
     /// read only by the derive that answers with it — which is why it is carried
@@ -2035,6 +2036,10 @@ pub struct StructLitExpr {
     /// fields and the expected type have to settle between them.
     pub type_args: Vec<TySrc>,
     pub fields: Vec<(FieldName, ExprTree, Span)>,
+    /// The base of a functional update: `S { a: 1, ..base }`. It is evaluated
+    /// after every field the literal writes, and every field the literal leaves
+    /// out is taken from it, which is what `..` means.
+    pub rest: Option<Box<ExprTree>>,
 }
 
 /// [`ExprKind::Cast`]: `value as T`.
@@ -2402,6 +2407,15 @@ pub struct PlaceTree {
     pub span: Span,
 }
 
+/// The name a `rest @ ..` binds: the subslice the elided elements are, with the
+/// written `mut` and where it is written.
+#[derive(Clone, Debug)]
+pub struct SliceRest {
+    pub name: String,
+    pub mutable: bool,
+    pub span: Span,
+}
+
 /// One `match` arm.
 #[derive(Clone, Debug)]
 pub struct ArmTree {
@@ -2431,11 +2445,15 @@ pub enum PatTree {
     /// checker reads the two ends as one scalar each and the test is a pair of
     /// comparisons.
     Range { lo: Box<PatTree>, hi: Box<PatTree>, inclusive: bool, span: Span },
-    Variant { path: Vec<String>, path_span: Span, args: Vec<PatTree>, parens: bool },
+    /// `E::A(p, q)` / `P(p, q)`: a variant's or tuple struct's fields, in order.
+    /// `rest` is where a `..` stands, counted in fields bound before it — the
+    /// pattern may leave out a run of fields anywhere, so `P(a, ..)` and
+    /// `P(a, .., b)` are the same `rest` shape a slice pattern is.
+    Variant { path: Vec<String>, path_span: Span, args: Vec<PatTree>, parens: bool, rest: Option<usize> },
     /// `[a, b]`, `[a, .., b]`, `[]`: a slice or array pattern. `elems` are the
     /// element patterns in source order and `rest` is the index the `..` stands
     /// at, which is the number of elements bound before it.
-    Slice { elems: Vec<PatTree>, rest: Option<usize>, span: Span },
+    Slice { elems: Vec<PatTree>, rest: Option<usize>, bound: Option<SliceRest>, span: Span },
     /// `P { x, y: only, .. }`: a named-field struct or struct-variant pattern.
     /// `as_written` keeps the path's spelling for the diagnostic; `rest` says the
     /// pattern ended with `..`, so the fields it does not name are left alone.
@@ -4231,6 +4249,9 @@ pub fn rebase_body(body: &mut BodyTree, base: u32) {
                     shift(fspan, base);
                     expr(value, base);
                 }
+                if let Some(value) = s.rest.as_mut() {
+                    expr(value, base);
+                }
             }
             ExprKind::Unary(_, inner) => expr(inner, base),
             ExprKind::Binary(_, l, r) => {
@@ -5819,6 +5840,9 @@ pub fn nested_items_here(body: &BodyTree) -> Vec<ItemTree> {
                 for (_, value, _) in &s.fields {
                     from_expr(value, out);
                 }
+                if let Some(value) = &s.rest {
+                    from_expr(value, out);
+                }
             }
             ExprKind::Unary(_, inner) => from_expr(inner, out),
             ExprKind::Binary(_, l, r) => {
@@ -6423,7 +6447,7 @@ fn enum_tree<S: SpanSource>(
             name_span: lines.span_of(variant.ident.span(), file),
             style,
             fields,
-            discriminant: variant.discriminant.is_some(),
+            discriminant: variant.discriminant.as_ref().map(|(_, expr)| expr_tree(expr, lines, file)),
             default,
         });
     }
@@ -7894,12 +7918,7 @@ fn expr_tree_at<S: SpanSource>(expr: &syn::Expr, lines: &S, file: FileId) -> Exp
                 }
             }
             let segments = path_segments(&literal.path);
-            if literal.rest.is_some() {
-                return ExprTree {
-                    span,
-                    kind: ExprKind::Unsupported("a struct literal with `..`".to_owned()),
-                };
-            }
+            let rest = literal.rest.as_ref().map(|base| Box::new(expr_tree(base, lines, file)));
             let mut fields = Vec::with_capacity(literal.fields.len());
             for field in &literal.fields {
                 // `#[cfg]` on a field initializer decides whether it is written at
@@ -7921,7 +7940,7 @@ fn expr_tree_at<S: SpanSource>(expr: &syn::Expr, lines: &S, file: FileId) -> Exp
                     lines.span_of(field.span(), file),
                 ));
             }
-            ExprKind::StructLit(Box::new(StructLitExpr { path: segments, path_span: span, type_args, fields }))
+            ExprKind::StructLit(Box::new(StructLitExpr { path: segments, path_span: span, type_args, fields, rest }))
         }
         syn::Expr::Try(try_expr) => ExprKind::Try(Box::new(expr_tree(&try_expr.expr, lines, file))),
         // `()` is the unit value, which this build has and a tuple of one or more
@@ -8719,13 +8738,33 @@ fn pat_tree<S: SpanSource>(pat: &syn::Pat, lines: &S, file: FileId) -> PatTree {
             path_span: lines.span_of(path.span(), file),
             args: Vec::new(),
             parens: false,
+            rest: None,
         },
-        syn::Pat::TupleStruct(tuple) if tuple.qself.is_none() => PatTree::Variant {
-            path: path_segments(&tuple.path),
-            path_span: lines.span_of(tuple.path.span(), file),
-            args: tuple.elems.iter().map(|elem| pat_tree(elem, lines, file)).collect(),
-            parens: true,
-        },
+        // `E::A(p, ..)` / `P(p, .., q)`: the fields in order and where the `..`
+        // stands, which is what the slot arithmetic binds against.
+        syn::Pat::TupleStruct(tuple) if tuple.qself.is_none() => {
+            let mut args = Vec::with_capacity(tuple.elems.len());
+            let mut rest = None;
+            for elem in &tuple.elems {
+                match elem {
+                    syn::Pat::Rest(_) if rest.is_some() => {
+                        return PatTree::Unsupported {
+                            what: "a tuple pattern with more than one `..`".to_owned(),
+                            span: lines.span_of(elem.span(), file),
+                        }
+                    }
+                    syn::Pat::Rest(_) => rest = Some(args.len()),
+                    other => args.push(pat_tree(other, lines, file)),
+                }
+            }
+            PatTree::Variant {
+                path: path_segments(&tuple.path),
+                path_span: lines.span_of(tuple.path.span(), file),
+                args,
+                parens: true,
+                rest,
+            }
+        }
         // `(a, b)`: a tuple pattern. `()` is the empty tuple, which binds
         // nothing and matches the one value of its type.
         syn::Pat::Tuple(tuple) => PatTree::Tuple {
@@ -8754,19 +8793,50 @@ fn pat_tree<S: SpanSource>(pat: &syn::Pat, lines: &S, file: FileId) -> PatTree {
             mutable: reference.mutability.is_some(),
             span: lines.span_of(reference.span(), file),
         },
-        // `[a, b, ..]`: the elements in order and where the `..` stands. A rest
-        // binding (`rest @ ..`) is a subslice this build has no value for, so it is
-        // refused by name rather than read as a plain `..`.
+        // `[a, .., b]` / `[a, rest @ ..]`: the elements in order, where the `..`
+        // stands, and the name the elided run is bound to when one is written.
         syn::Pat::Slice(slice) => {
             let mut elems = Vec::with_capacity(slice.elems.len());
             let mut rest = None;
+            let mut bound = None;
             for elem in &slice.elems {
                 match elem {
+                    // `..` twice is not a shape rustc parses: the first stands for
+                    // "however many are left", and a second leaves nothing to say
+                    // where each run starts.
+                    syn::Pat::Rest(_) if rest.is_some() => {
+                        return PatTree::Unsupported {
+                            what: "a slice pattern with more than one `..`".to_owned(),
+                            span: lines.span_of(elem.span(), file),
+                        }
+                    }
                     syn::Pat::Rest(_) => rest = Some(elems.len()),
+                    // `rest @ ..`: the same `..`, bound to a name. A subpattern that
+                    // is not a rest (`x @ Some(y)`) is still a binding of part of a
+                    // pattern, which this build has no value to bind.
+                    syn::Pat::Ident(ident)
+                        if ident.subpat.as_ref().is_some_and(|(_, sub)| matches!(**sub, syn::Pat::Rest(_)))
+                            && rest.is_some() =>
+                    {
+                        return PatTree::Unsupported {
+                            what: "a slice pattern with more than one `..`".to_owned(),
+                            span: lines.span_of(elem.span(), file),
+                        }
+                    }
+                    syn::Pat::Ident(ident)
+                        if ident.subpat.as_ref().is_some_and(|(_, sub)| matches!(**sub, syn::Pat::Rest(_))) =>
+                    {
+                        rest = Some(elems.len());
+                        bound = Some(SliceRest {
+                            name: ident.ident.to_string(),
+                            mutable: ident.mutability.is_some(),
+                            span: lines.span_of(ident.ident.span(), file),
+                        });
+                    }
                     other => elems.push(pat_tree(other, lines, file)),
                 }
             }
-            PatTree::Slice { elems, rest, span: lines.span_of(slice.span(), file) }
+            PatTree::Slice { elems, rest, bound, span: lines.span_of(slice.span(), file) }
         }
         // `P { x, y: only, .. }`: a named-field struct or struct variant.
         syn::Pat::Struct(structure) => PatTree::Struct {
@@ -10288,7 +10358,7 @@ impl BuiltinExpansion {
             })))
             }
             ExprKind::StructLit(payload) => {
-                let StructLitExpr { path, path_span, type_args, fields } = &**payload;
+                let StructLitExpr { path, path_span, type_args, fields, rest } = &**payload;
                 keep(ExprKind::StructLit(Box::new(StructLitExpr {
                 path: path.clone(),
                 path_span: *path_span,
@@ -10297,6 +10367,7 @@ impl BuiltinExpansion {
                     .iter()
                     .map(|(name, expr, span)| (name.clone(), self.expr(expr, diags, failed, depth), *span))
                     .collect(),
+                rest: rest.as_ref().map(|base| Box::new(self.expr(base, diags, failed, depth))),
             })))
             }
             ExprKind::Str(_) | ExprKind::ByteStr(_) | ExprKind::Unit => keep(expr.kind.clone()),
@@ -10804,15 +10875,17 @@ impl BuiltinExpansion {
     fn pattern(&mut self, pat: &PatTree, diags: &mut Diags, failed: &mut bool, depth: usize) -> PatTree {
         match pat {
             PatTree::Literal(expr) => PatTree::Literal(self.expr(expr, diags, failed, depth)),
-            PatTree::Variant { path, path_span, args, parens } => PatTree::Variant {
+            PatTree::Variant { path, path_span, args, parens, rest } => PatTree::Variant {
                 path: path.clone(),
                 path_span: *path_span,
                 args: args.iter().map(|arg| self.pattern(arg, diags, failed, depth)).collect(),
                 parens: *parens,
+                rest: *rest,
             },
-            PatTree::Slice { elems, rest, span } => PatTree::Slice {
+            PatTree::Slice { elems, rest, bound, span } => PatTree::Slice {
                 elems: elems.iter().map(|elem| self.pattern(elem, diags, failed, depth)).collect(),
                 rest: *rest,
+                bound: bound.clone(),
                 span: *span,
             },
             PatTree::Tuple { elems, span } => PatTree::Tuple {
