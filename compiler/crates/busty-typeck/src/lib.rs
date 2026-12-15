@@ -577,32 +577,32 @@ pub enum TExprKind {
     /// `for var in start..end { body }`: the counter is a local, incremented at
     /// the head so a `continue` still steps it. `reversed` is `(start..end).rev()`:
     /// the counter starts at the last value and steps down to `start`.
-    ForRange { var: LocalId, start: Box<TExpr>, end: Box<TExpr>, inclusive: bool, reversed: bool, body: TBlock },
+    ForRange { var: LocalId, start: Box<TExpr>, end: Box<TExpr>, inclusive: bool, reversed: bool, label: Option<String>, body: TBlock },
     /// `for var in slice { body }`. `by_ref` says `var` is a pointer to each
     /// element (a struct's binding, as rustc's is) rather than a copy of it (a
     /// scalar's, which a copy reads the same and which this build has no `&T` for).
-    ForSlice { var: LocalId, slice: Box<TExpr>, by_ref: bool, body: TBlock },
+    ForSlice { var: LocalId, slice: Box<TExpr>, by_ref: bool, label: Option<String>, body: TBlock },
     /// `for var in read_dir(…)`. A directory is not a value with an `impl
     /// Iterator` here, so it is a `for` shape of its own: the loop reads one entry
     /// per turn through the `ReadDirNext` intrinsic and ends when it reports the
     /// directory is finished. `result` is the `Result<DirEntry, Error>` the
     /// binding holds, which the checker built because the backend cannot
     /// instantiate a type.
-    ForReadDir { var: LocalId, iter: Box<TExpr>, result: Ty, ok: u32, err: u32, body: TBlock },
+    ForReadDir { var: LocalId, iter: Box<TExpr>, result: Ty, ok: u32, err: u32, label: Option<String>, body: TBlock },
     /// `for part in text.split(c)`: each turn's `Split::next`, answered as the
     /// `Option<&str>` it is and bound as a `&str`.
-    ForSplit { var: LocalId, split: Box<TExpr>, body: TBlock },
+    ForSplit { var: LocalId, split: Box<TExpr>, label: Option<String>, body: TBlock },
     /// `for c in s.chars()`: the Unicode scalar values of a `&str`, decoded one at
     /// a time. There is no adapter chain here, so `chars` is a `for` shape of its
     /// own rather than a value: a `chars()` outside
     /// a `for` head is refused by name. The decode is the backend's, because it is
     /// the one place a scalar is assembled from several bytes.
-    ForChars { var: LocalId, string: Box<TExpr>, body: TBlock },
+    ForChars { var: LocalId, string: Box<TExpr>, label: Option<String>, body: TBlock },
     /// `for (i, c) in s.char_indices()`: the same decode as [`ForChars`], with the
     /// byte offset the scalar starts at bound beside it. rustc's item is the pair
     /// `(usize, char)`, and this build binds the two halves as two names rather
     /// than building a tuple the loop body would have to destructure.
-    ForCharIndices { index_var: LocalId, char_var: LocalId, string: Box<TExpr>, body: TBlock },
+    ForCharIndices { index_var: LocalId, char_var: LocalId, string: Box<TExpr>, label: Option<String>, body: TBlock },
     /// A `Vec` where one is made: `Vec::new()` allocates nothing, and
     /// `Vec::with_capacity(n)` allocates room for exactly `n` elements. The element
     /// type is the annotation's, because neither form carries one of its own —
@@ -770,7 +770,7 @@ pub enum TExprKind {
     /// `d.iter()`: a borrow of the ring, which a `for` loop walks front to back.
     DequeIter { deque: TPlace, deque_ty: Ty },
     /// `for v in &deque { body }`: one turn per element, front to back.
-    ForDeque { var: LocalId, deque: Box<TExpr>, body: TBlock },
+    ForDeque { var: LocalId, deque: Box<TExpr>, label: Option<String>, body: TBlock },
     /// `s.insert(v)`: `true` when the value was not there.
     BTreeSetInsert { set: TPlace, set_ty: Ty, elem: Box<TExpr> },
     /// `s.contains(&v)`.
@@ -786,7 +786,7 @@ pub enum TExprKind {
     /// an absent one is the table's own start or end.
     BTreeSetRange { set: TPlace, set_ty: Ty, from: Option<Box<TExpr>>, to: Option<Box<TExpr>>, inclusive: bool },
     /// `for v in &set` / `set.iter()`: one turn per value, in key order.
-    ForBTreeSet { var: LocalId, set: Box<TExpr>, body: TBlock },
+    ForBTreeSet { var: LocalId, set: Box<TExpr>, label: Option<String>, body: TBlock },
     /// `HashSet::new()`: the element type comes from the annotation, and the
     /// table is `HashMap`'s runtime at value width 0.
     HashSetNew { elem: Ty },
@@ -859,7 +859,7 @@ pub enum TExprKind {
     OptionOrd { left: Box<TExpr>, right: Box<TExpr>, op: BinOp },
     /// `for var in vec { body }`, by value: each element moves into the binding and
     /// the buffer goes back to the allocator when the loop ends.
-    ForVec { var: LocalId, vec: Box<TExpr>, body: TBlock },
+    ForVec { var: LocalId, vec: Box<TExpr>, label: Option<String>, body: TBlock },
     /// `HashMap::new()`. Neither the key's nor the value's type is written on the
     /// constructor, so both come from the annotation — rustc's E0282 otherwise.
     MapNew { key: Ty, value: Ty },
@@ -881,14 +881,14 @@ pub enum TExprKind {
     MapOrInsert { entry: Box<TExpr>, value: Box<TExpr> },
     /// `for (k, v) in &map { body }`: one turn per full slot, in the table's own
     /// order — which is not rustc's, and is why no program may depend on it.
-    ForMap { key_var: LocalId, value_var: LocalId, map: Box<TExpr>, body: TBlock },
+    ForMap { key_var: LocalId, value_var: LocalId, map: Box<TExpr>, label: Option<String>, body: TBlock },
     /// `for (k, v) in &btree` / `btree.iter()`: the same pair bindings as
     /// `ForMap`, walked in key order over the runtime's sorted array.
-    ForBTree { key_var: LocalId, value_var: LocalId, map: Box<TExpr>, body: TBlock },
+    ForBTree { key_var: LocalId, value_var: LocalId, map: Box<TExpr>, label: Option<String>, body: TBlock },
     /// `for item in &list`: one turn per node, front to back. The iterable is the
     /// borrow the loop reads through, and the item is `&T` — the value where the
     /// node holds it, never a copy.
-    ForList { var: LocalId, list: Box<TExpr>, body: TBlock },
+    ForList { var: LocalId, list: Box<TExpr>, label: Option<String>, body: TBlock },
     /// `list.pop_front()` / `list.pop_back()`: the value at that end and the node
     /// it came from, or `None` when the list is empty. The checker builds this
     /// rather than a declared body, because an `Option` of a type parameter is not
@@ -921,12 +921,16 @@ pub enum TExprKind {
     Match { scrutinee: Box<TExpr>, arms: Vec<TArm> },
     Assign { place: TPlace, value: Box<TExpr> },
     If { cond: Box<TExpr>, then: TBlock, otherwise: Option<Box<TExpr>> },
-    While { cond: Box<TExpr>, body: TBlock },
-    Loop { body: TBlock },
+    While { label: Option<String>, cond: Box<TExpr>, body: TBlock },
+    Loop { label: Option<String>, body: TBlock },
     Block(TBlock),
     Return(Option<Box<TExpr>>),
-    Break,
-    Continue,
+    /// `break` / `break 'a`: the label names the loop this leaves. The check
+    /// resolves it against the loops it is inside, and a name no loop carries is
+    /// refused — a `break` that cannot reach its target never falls back to the
+    /// innermost loop, which would leave the wrong one and still compile.
+    Break { label: Option<String> },
+    Continue { label: Option<String> },
     /// A function item used as a value: `let f = add;`. Its type is the function's
     /// own ([`Ty::FnItem`]) and the value is its address, so passing it does not
     /// copy the code.
@@ -1121,6 +1125,10 @@ pub enum IntMethod {
     NextPowerOfTwo,
     CheckedNextPowerOfTwo,
     SwapBytes,
+    ToLe,
+    ToBe,
+    FromLe,
+    FromBe,
     ToLeBytes,
     ToBeBytes,
     FromLeBytes,
@@ -1159,6 +1167,8 @@ impl IntMethod {
     /// them out of `of` is what makes this build refuse the method spelling.
     pub fn associated(name: &str) -> Option<IntMethod> {
         Some(match name {
+            "from_le" => IntMethod::FromLe,
+            "from_be" => IntMethod::FromBe,
             "from_le_bytes" => IntMethod::FromLeBytes,
             "from_be_bytes" => IntMethod::FromBeBytes,
             _ => return None,
@@ -1202,6 +1212,8 @@ impl IntMethod {
             "next_power_of_two" => IntMethod::NextPowerOfTwo,
             "checked_next_power_of_two" => IntMethod::CheckedNextPowerOfTwo,
             "swap_bytes" => IntMethod::SwapBytes,
+            "to_le" => IntMethod::ToLe,
+            "to_be" => IntMethod::ToBe,
             "to_le_bytes" => IntMethod::ToLeBytes,
             "to_be_bytes" => IntMethod::ToBeBytes,
             "wrapping_div" => IntMethod::WrappingDiv,
@@ -1248,6 +1260,8 @@ impl IntMethod {
             | IntMethod::NextPowerOfTwo
             | IntMethod::CheckedNextPowerOfTwo
             | IntMethod::SwapBytes
+            | IntMethod::ToLe
+            | IntMethod::ToBe
             | IntMethod::ToLeBytes
             | IntMethod::ToBeBytes
             | IntMethod::WrappingAbs
@@ -2112,11 +2126,11 @@ fn shift_expr(expr: &mut TExpr) {
                 shift_expr(otherwise);
             }
         }
-        TExprKind::While { cond, body } => {
+        TExprKind::While { label: _, cond, body } => {
             shift_expr(cond);
             shift_block(body);
         }
-        TExprKind::Loop { body } => shift_block(body),
+        TExprKind::Loop { label: _, body } => shift_block(body),
         TExprKind::Block(block) => shift_block(block),
         TExprKind::Return(value) => {
             if let Some(value) = value.as_mut() {
@@ -2260,12 +2274,12 @@ fn shift_expr(expr: &mut TExpr) {
             shift_expr(slice);
             shift_block(body);
         }
-        TExprKind::ForChars { var, string, body } => {
+        TExprKind::ForChars { label: _, var, string, body } => {
             shift_local(var);
             shift_expr(string);
             shift_block(body);
         }
-        TExprKind::ForCharIndices { index_var, char_var, string, body } => {
+        TExprKind::ForCharIndices { label: _, index_var, char_var, string, body } => {
             shift_local(index_var);
             shift_local(char_var);
             shift_expr(string);
@@ -2357,7 +2371,7 @@ fn shift_expr(expr: &mut TExpr) {
             shift_expr(left);
             shift_expr(right);
         }
-        TExprKind::ForVec { var, vec, body } => {
+        TExprKind::ForVec { label: _, var, vec, body } => {
             shift_local(var);
             shift_expr(vec);
             shift_block(body);
@@ -2382,19 +2396,19 @@ fn shift_expr(expr: &mut TExpr) {
             shift_expr(value);
         }
         TExprKind::MapIter { map, .. } => shift_place(map),
-        TExprKind::ForMap { key_var, value_var, map, body } => {
+        TExprKind::ForMap { label: _, key_var, value_var, map, body } => {
             shift_local(key_var);
             shift_local(value_var);
             shift_expr(map);
             shift_block(body);
         }
-        TExprKind::ForBTree { key_var, value_var, map, body } => {
+        TExprKind::ForBTree { label: _, key_var, value_var, map, body } => {
             shift_local(key_var);
             shift_local(value_var);
             shift_expr(map);
             shift_block(body);
         }
-        TExprKind::ForList { var, list, body } => {
+        TExprKind::ForList { label: _, var, list, body } => {
             shift_local(var);
             shift_expr(list);
             shift_block(body);
@@ -2415,7 +2429,7 @@ fn shift_expr(expr: &mut TExpr) {
             shift_expr(additional);
         }
         TExprKind::DequeIter { deque, .. } => shift_place(deque),
-        TExprKind::ForDeque { var, deque, body } => {
+        TExprKind::ForDeque { label: _, var, deque, body } => {
             shift_local(var);
             shift_expr(deque);
             shift_block(body);
@@ -2513,7 +2527,7 @@ fn shift_expr(expr: &mut TExpr) {
                 shift_expr(end);
             }
         }
-        TExprKind::ForBTreeSet { var, set, body } => {
+        TExprKind::ForBTreeSet { label: _, var, set, body } => {
             shift_local(var);
             shift_expr(set);
             shift_block(body);
@@ -2538,8 +2552,8 @@ fn shift_expr(expr: &mut TExpr) {
         | TExprKind::Char(_)
         | TExprKind::None { .. }
         | TExprKind::FnItem(_)
-        | TExprKind::Break
-        | TExprKind::Continue => {}
+        | TExprKind::Break { .. }
+        | TExprKind::Continue { .. } => {}
     }
 }
 
@@ -3227,6 +3241,9 @@ struct VarCell {
 }
 
 struct LoopInfo {
+    /// The name `'a:` wrote, if this loop has one. A `break 'a` reaches the
+    /// nearest loop carrying it.
+    label: Option<String>,
     broken: bool,
     /// The move flags on every path that leaves through `break`, OR'd together:
     /// a `break` continues at the code after the loop, so a value it moved is
@@ -7417,9 +7434,33 @@ self.is_place(base)
         }
     }
 
+    /// The loop a `break` or a `continue` reaches: the innermost one when the
+    /// jump names no label, and otherwise the nearest enclosing loop carrying
+    /// that name. A name no enclosing loop has is a refusal — falling back to the
+    /// innermost loop would leave a loop the program did not name, which is a
+    /// different program that still compiles.
+    fn loop_target(&mut self, label: Option<&str>, span: Span, jump: &str) -> Option<usize> {
+        match label {
+            None => match self.loops.len().checked_sub(1) {
+                Some(innermost) => Some(innermost),
+                None => {
+                    self.diags.error(Code::BREAK_OUTSIDE_LOOP, span, format!("`{jump}` outside of a loop"));
+                    None
+                }
+            },
+            Some(name) => match self.loops.iter().rposition(|info| info.label.as_deref() == Some(name)) {
+                Some(target) => Some(target),
+                None => {
+                    self.diags.error(Code::UNDECLARED_LABEL, span, format!("use of undeclared label `'{name}`"));
+                    None
+                }
+            },
+        }
+    }
+
     fn expr_diverges(&self, expr: &TExpr) -> bool {
         match &expr.kind {
-            TExprKind::Return(_) | TExprKind::Break | TExprKind::Continue => true,
+            TExprKind::Return(_) | TExprKind::Break { .. } | TExprKind::Continue { .. } => true,
             TExprKind::Block(block) => block.diverges,
             TExprKind::If { then, otherwise, .. } => {
                 then.diverges && otherwise.as_ref().is_some_and(|branch| self.expr_diverges(branch))
@@ -11034,7 +11075,9 @@ self.is_place(base)
         let unified = match (op, left_ty, right_ty) {
             // A shift's count is any integer type, so the two sides need not agree:
             // `x << 3u32` on a `u8` is ordinary Rust. An open literal on either
-            // side settles on the fallback, because codegen needs a width.
+            // side stays open: a shift says nothing about what width its operand
+            // should be, and settling it on the fallback here decided a width the
+            // rest of the body had not been read for yet.
             (BinOp::Shl | BinOp::Shr, _, _) => {
                 if !left_ty.is_integral() || !right_ty.is_integral() {
                     if let Some(message) = self.unlowered_operator(op, left_ty) {
@@ -11053,23 +11096,31 @@ self.is_place(base)
                     );
                     return Err(());
                 }
-                // An open literal on the left settles on what the position asks
-                // for — `n < 1 << 83` on a `u128` shifts a `u128` — and on the
-                // fallback only when nothing asked.
-                let fallback = match expected.map(|ty| self.representative(ty)) {
-                    Some(Ty::Int(int)) => Ty::Int(int),
-                    _ => Ty::Int(IntTy::I32),
+                // An open literal on the left takes the width the *position* asks
+                // for — `n < 1 << 83` on a `u128` shifts a `u128` — and, when the
+                // position asks for nothing, stays open for the body's own
+                // evidence. `let mut idx = 0; let _ = idx >> 2; d[idx]` is a
+                // `usize` index under rustc: the shift is not one of the uses that
+                // decides `idx`'s width, so deciding it here refused the index that
+                // followed. The body's fallback settles what nothing else named.
+                let asked = match expected.map(|ty| self.representative(ty)) {
+                    Some(Ty::Int(int)) => Some(Ty::Int(int)),
+                    _ => None,
                 };
                 let settled = match left_ty {
-                    Ty::IntVar(_) => {
-                        self.unify(left.ty, fallback);
-                        fallback
-                    }
+                    Ty::IntVar(_) => match asked {
+                        Some(ty) => {
+                            self.unify(left.ty, ty);
+                            ty
+                        }
+                        None => left_ty,
+                    },
                     other => other,
                 };
-                if matches!(right_ty, Ty::IntVar(_)) {
-                    self.unify(right.ty, fallback);
-                }
+                // The count is a width of its own and the position says nothing
+                // about it: `let x: u8 = 3 >> n` is a `u8` shift whose count rustc
+                // still infers from `n`'s own uses, and painting it the position's
+                // width refused `let y: i32 = n;` after it.
                 settled
             }
             (BinOp::And | BinOp::Or, Ty::Bool, Ty::Bool) => Ty::Bool,
@@ -18924,8 +18975,8 @@ self.is_place(base)
                 ty: Ty::Unit,
                 span,
                 kind: match base {
-                    Ty::Vec { .. } => TExprKind::ForVec { var, vec: Box::new(value), body },
-                    _ => TExprKind::ForSlice { var, slice: Box::new(value), by_ref: false, body },
+                    Ty::Vec { .. } => TExprKind::ForVec { label: None, var, vec: Box::new(value), body },
+                    _ => TExprKind::ForSlice { label: None, var, slice: Box::new(value), by_ref: false, body },
                 },
             };
             let tail = TExpr { ty: Ty::Unit, span, kind: TExprKind::Unit };
@@ -22454,6 +22505,7 @@ self.is_place(base)
     /// put back — the probe below reads it and must not take it.
     fn for_over_iterator(
         &mut self,
+        label: Option<String>,
         binding: &Option<(String, Span, bool)>,
         iter: &ExprTree,
         body: &BodyTree,
@@ -22556,7 +22608,7 @@ self.is_place(base)
             ArmTree {
                 pattern: PatTree::Wild,
                 guard: None,
-                body: ExprTree { span, kind: ExprKind::Break },
+                body: ExprTree { span, kind: ExprKind::Break { label: None } },
                 span,
             },
         ];
@@ -22566,7 +22618,7 @@ self.is_place(base)
         };
         let walk = ExprTree {
             span,
-            kind: ExprKind::Loop(Box::new(LoopExpr { body: BodyTree { stmts: Vec::new(), tail: Some(Box::new(turn)) } })),
+            kind: ExprKind::Loop(Box::new(LoopExpr { label, body: BodyTree { stmts: Vec::new(), tail: Some(Box::new(turn)) } })),
         };
         let desugared = ExprTree {
             span,
@@ -22618,6 +22670,7 @@ self.is_place(base)
     /// probe's state put back, so every other loop shape still answers below.
     fn for_over_enumerate_value(
         &mut self,
+        label: Option<String>,
         binding: &Option<(String, Span, bool)>,
         second: Option<&(String, Span, bool)>,
         iter: &ExprTree,
@@ -22727,7 +22780,7 @@ self.is_place(base)
                 body: arm_body,
                 span,
             },
-            ArmTree { pattern: PatTree::Wild, guard: None, body: ExprTree { span, kind: ExprKind::Break }, span },
+            ArmTree { pattern: PatTree::Wild, guard: None, body: ExprTree { span, kind: ExprKind::Break { label: None } }, span },
         ];
         let turn = ExprTree {
             span,
@@ -22743,6 +22796,7 @@ self.is_place(base)
                 tail: Some(Box::new(ExprTree {
                     span,
                     kind: ExprKind::Loop(Box::new(LoopExpr {
+                        label: None,
                         body: BodyTree { stmts: Vec::new(), tail: Some(Box::new(turn)) },
                     })),
                 })),
@@ -22757,6 +22811,7 @@ self.is_place(base)
     /// surfaces below see the loop they already handle.
     fn for_over_into_iterator(
         &mut self,
+        label: Option<String>,
         binding: &Option<(String, Span, bool)>,
         iter: &ExprTree,
         body: &BodyTree,
@@ -22777,7 +22832,7 @@ self.is_place(base)
         // make the desugared call look like a use after a move of the same place.
         let resolved = self.probe_rolled_back(|checked| checked.check_expr(&call, None).is_ok());
         if resolved {
-            return self.for_over_iterator(binding, &call, body, span);
+            return self.for_over_iterator(label, binding, &call, body, span);
         }
         // A second probe for the container's type, so the refusal below names the
         // container and not the call it failed to resolve.
@@ -22833,6 +22888,7 @@ self.is_place(base)
         let desugared = ExprTree {
             span,
             kind: ExprKind::For(Box::new(ForExpr {
+                label: None,
                 binding: Some((item.to_owned(), span, false)),
                 second: None,
                 iter: Box::new(walk.clone()),
@@ -22887,7 +22943,7 @@ self.is_place(base)
         Ok(Some(TExpr {
             ty: Ty::Unit,
             span,
-            kind: TExprKind::ForVec {
+            kind: TExprKind::ForVec {label: None, 
                 var,
                 vec: Box::new(vec),
                 body: TBlock { stmts: Vec::new(), tail: None, ty: Ty::Unit, diverges: false },
@@ -23082,7 +23138,7 @@ self.is_place(base)
         Ok(Some(TExpr {
             ty: Ty::Unit,
             span,
-            kind: TExprKind::ForList {
+            kind: TExprKind::ForList {label: None, 
                 var,
                 list: Box::new(value.clone()),
                 body: TBlock { stmts: Vec::new(), tail: None, ty: Ty::Unit, diverges: false },
@@ -23129,7 +23185,7 @@ self.is_place(base)
         Ok(Some(TExpr {
             ty: Ty::Unit,
             span,
-            kind: TExprKind::ForDeque {
+            kind: TExprKind::ForDeque {label: None, 
                 var,
                 deque: Box::new(TExpr { ty: Ty::Adt(def), span: value.span, kind: TExprKind::Read { place } }),
                 body: TBlock { stmts: Vec::new(), tail: None, ty: Ty::Unit, diverges: false },
@@ -23180,7 +23236,7 @@ self.is_place(base)
         Ok(Some(TExpr {
             ty: Ty::Unit,
             span,
-            kind: TExprKind::ForSlice {
+            kind: TExprKind::ForSlice {label: None, 
                 var,
                 slice: Box::new(slice),
                 by_ref: false,
@@ -23275,7 +23331,7 @@ self.is_place(base)
         Ok(Some(TExpr {
             ty: Ty::Unit,
             span,
-            kind: TExprKind::ForRange {
+            kind: TExprKind::ForRange {label: None, 
                 var,
                 start: Box::new(field(start_field)),
                 end: Box::new(field(end_field)),
@@ -23340,8 +23396,8 @@ self.is_place(base)
         ];
         let body = TBlock { stmts: Vec::new(), tail: None, ty: Ty::Unit, diverges: false };
         let kind = match ty {
-            Ty::Vec { .. } => TExprKind::ForVec { var: pair, vec: Box::new(value), body },
-            _ => TExprKind::ForSlice { var: pair, slice: Box::new(value), by_ref: false, body },
+            Ty::Vec { .. } => TExprKind::ForVec { label: None, var: pair, vec: Box::new(value), body },
+            _ => TExprKind::ForSlice { label: None, var: pair, slice: Box::new(value), by_ref: false, body },
         };
         Ok(Some((kind, destructure)))
     }
@@ -23392,7 +23448,7 @@ self.is_place(base)
         let index_var = self.open_loop_binding(binding, Ty::Int(IntTy::Usize), span, true);
         let char_var = self.open_loop_binding(&Some(second.clone()), Ty::Char, span, true);
         let body = TBlock { stmts: Vec::new(), tail: None, ty: Ty::Unit, diverges: false };
-        Ok(Some(TExprKind::ForCharIndices { index_var, char_var, string: Box::new(string), body }))
+        Ok(Some(TExprKind::ForCharIndices { label: None, index_var, char_var, string: Box::new(string), body }))
     }
 
     /// `for w in s.chunks(k)`, `s.chunks_exact(k)` and `s.windows(k)`: the walk is
@@ -23571,7 +23627,7 @@ self.is_place(base)
         // before the loop rather than inside it, and travels back to the caller
         // that places it there.
         Ok(Some((
-            TExprKind::ForRange { var: index, start: Box::new(int(0)), end: Box::new(count), inclusive: false, reversed: false, body },
+            TExprKind::ForRange { label: None, var: index, start: Box::new(int(0)), end: Box::new(count), inclusive: false, reversed: false, body },
             prefix,
             before,
         )))
@@ -23579,6 +23635,7 @@ self.is_place(base)
 
     fn check_for(
         &mut self,
+        label: Option<String>,
         binding: &Option<(String, Span, bool)>,
         second: &Option<(String, Span, bool)>,
         iter: &ExprTree,
@@ -23588,7 +23645,7 @@ self.is_place(base)
         // there is no adapter value to hold the pair, so the loop is the pair built
         // where it reads it. Answered before any builtin shape, because the receiver
         // is the user's iterator and not a sequence this build walks.
-        if let Some(loop_expr) = self.for_over_enumerate_value(binding, second.as_ref(), iter, body, span)? {
+        if let Some(loop_expr) = self.for_over_enumerate_value(label.clone(), binding, second.as_ref(), iter, body, span)? {
             return Ok(loop_expr);
         }
         let item_views_before = self.item_views.len();
@@ -23694,7 +23751,7 @@ self.is_place(base)
                 };
                 let key_var = self.open_loop_binding(binding, key_ty, span, true);
                 let value_var = self.open_loop_binding(&Some(second.clone()), value_ty, span, true);
-                TExprKind::ForBTree {
+                TExprKind::ForBTree {label: None, 
                     key_var,
                     value_var,
                     map: Box::new(TExpr { ty: Ty::Adt(def), span: iterable.span, kind: TExprKind::BTreeIter { map: place, map_ty: Ty::Adt(def), index: 0 } }),
@@ -23731,7 +23788,7 @@ self.is_place(base)
             };
             let key_var = self.open_loop_binding(binding, key_ty, span, true);
             let value_var = self.open_loop_binding(&Some(second.clone()), value_ty, span, true);
-            TExprKind::ForMap {
+            TExprKind::ForMap {label: None, 
                 key_var,
                 value_var,
                 map: Box::new(TExpr { ty: Ty::Adt(def), span: iterable.span, kind: TExprKind::MapIter { map: place, map_ty: Ty::Adt(def) } }),
@@ -23762,7 +23819,7 @@ self.is_place(base)
                 let start_ty = start.ty;
                 let end = self.coerce(span, start_ty, end)?;
                 let var = self.open_loop_binding(binding, var_ty, span, true);
-                TExprKind::ForRange { var, start: Box::new(start), end: Box::new(end), inclusive: *inclusive, reversed: false, body: TBlock { stmts: Vec::new(), tail: None, ty: Ty::Unit, diverges: false } }
+                TExprKind::ForRange { label: None, var, start: Box::new(start), end: Box::new(end), inclusive: *inclusive, reversed: false, body: TBlock { stmts: Vec::new(), tail: None, ty: Ty::Unit, diverges: false } }
             }
             // `(start..end).rev()`: the range walked backwards, which is the
             // same counter stepping down from its last value. A `rev` on
@@ -23786,7 +23843,7 @@ self.is_place(base)
                 let start_ty = start.ty;
                 let end = self.coerce(span, start_ty, end)?;
                 let var = self.open_loop_binding(binding, var_ty, span, true);
-                TExprKind::ForRange { var, start: Box::new(start), end: Box::new(end), inclusive: *inclusive, reversed: true, body: TBlock { stmts: Vec::new(), tail: None, ty: Ty::Unit, diverges: false } }
+                TExprKind::ForRange { label: None, var, start: Box::new(start), end: Box::new(end), inclusive: *inclusive, reversed: true, body: TBlock { stmts: Vec::new(), tail: None, ty: Ty::Unit, diverges: false } }
             }
             // `s.chars()` and `s.bytes()`: the two iterators a `&str` has here,
             // read as loop shapes rather than as values because this build has no
@@ -23833,7 +23890,7 @@ self.is_place(base)
                 let body = TBlock { stmts: Vec::new(), tail: None, ty: Ty::Unit, diverges: false };
                 if name == "chars" {
                     let var = self.open_loop_binding(binding, Ty::Char, span, false);
-                    TExprKind::ForChars { var, string: Box::new(string), body }
+                    TExprKind::ForChars { label: None, var, string: Box::new(string), body }
                 } else {
                     let bytes = TExpr {
                         ty: Ty::Slice { elem: ElemTy::Int(IntTy::U8), mutable: false },
@@ -23841,7 +23898,7 @@ self.is_place(base)
                         kind: TExprKind::StrAsBytes(Box::new(string)),
                     };
                     let var = self.open_loop_binding(binding, Ty::Int(IntTy::U8), span, false);
-                    TExprKind::ForSlice { var, slice: Box::new(bytes), by_ref: false, body }
+                    TExprKind::ForSlice { label: None, var, slice: Box::new(bytes), by_ref: false, body }
                 }
             }
             // `for x in v.iter()`: rustc's item is `&T`, the same borrow `for x in
@@ -23887,7 +23944,7 @@ self.is_place(base)
                     other => (Ty::PrimRef { elem: other, mutable: false }, true),
                 };
                 let var = self.open_loop_binding(binding, var_ty, span, by_ref);
-                TExprKind::ForSlice {
+                TExprKind::ForSlice {label: None, 
                     var,
                     slice: Box::new(slice),
                     by_ref,
@@ -23898,12 +23955,12 @@ self.is_place(base)
                 // `for x in bag` where `Bag` has its own `impl IntoIterator`: rustc's
                 // loop is `bag.into_iter()` and then the iterator's own `next`, so the
                 // loop is that call read as an iterator.
-                if let Some(loop_expr) = self.for_over_into_iterator(binding, iter, body, span)? {
+                if let Some(loop_expr) = self.for_over_into_iterator(label.clone(), binding, iter, body, span)? {
                     return Ok(loop_expr);
                 }
                 // A value of a type with its own `impl Iterator`: the loop is the
                 // user's `next` desugared, before any builtin shape is considered.
-                if let Some(loop_expr) = self.for_over_iterator(binding, iter, body, span)? {
+                if let Some(loop_expr) = self.for_over_iterator(label.clone(), binding, iter, body, span)? {
                     return Ok(loop_expr);
                 }
                 let slice = self.check_expr(iter, None)?;
@@ -23969,7 +24026,7 @@ self.is_place(base)
                         TExprKind::BTreeSetRange { .. } => slice,
                         _ => TExpr { ty: Ty::Adt(def), span: slice.span, kind: TExprKind::BTreeSetIter { set: place, set_ty: Ty::Adt(def) } },
                     };
-                    TExprKind::ForBTreeSet {
+                    TExprKind::ForBTreeSet {label: None, 
                         var,
                         set: Box::new(walk),
                         body: TBlock { stmts: Vec::new(), tail: None, ty: Ty::Unit, diverges: false },
@@ -23990,17 +24047,17 @@ self.is_place(base)
                     // back edge may not do is move something *after* that point.
                     let var = self.open_loop_binding(binding, result, span, false);
                     let body = TBlock { stmts: Vec::new(), tail: None, ty: Ty::Unit, diverges: false };
-                    TExprKind::ForReadDir { var, iter: Box::new(slice), result, ok, err, body }
+                    TExprKind::ForReadDir { label: None, var, iter: Box::new(slice), result, ok, err, body }
                 // `for x in v` over a vector by value: every element moves into the
                 // binding and the buffer goes back to the allocator when the loop
                 // ends. Reading `v` here is what moves it, so a later use of it is
                 // rustc's E0382.
                 } else if matches!(self.representative(slice.ty), Ty::Adt(def) if Some(def) == self.store.prelude.map(|p| p.split) || Some(def) == self.store.prelude.map(|p| p.split_by)) {
                     let var = self.open_loop_binding(binding, Ty::Str, span, false);
-                    TExprKind::ForSplit { var, split: Box::new(slice), body: TBlock { stmts: Vec::new(), tail: None, ty: Ty::Unit, diverges: false } }
+                    TExprKind::ForSplit { label: None, var, split: Box::new(slice), body: TBlock { stmts: Vec::new(), tail: None, ty: Ty::Unit, diverges: false } }
                 } else if let Ty::Vec { elem } = self.representative(slice.ty) {
                     let var = self.open_loop_binding(binding, elem.ty(self.store), span, false);
-                    TExprKind::ForVec { var, vec: Box::new(slice), body: TBlock { stmts: Vec::new(), tail: None, ty: Ty::Unit, diverges: false } }
+                    TExprKind::ForVec { label: None, var, vec: Box::new(slice), body: TBlock { stmts: Vec::new(), tail: None, ty: Ty::Unit, diverges: false } }
                 } else {
                 // `for x in &v`: the borrow keeps the vector as its referent now,
                 // and a vector borrowed in a loop's head is walked as its slice —
@@ -24080,7 +24137,7 @@ self.is_place(base)
                     other => (Ty::PrimRef { elem: other, mutable: false }, true),
                 };
                 let var = self.open_loop_binding(binding, var_ty, span, by_ref);
-                TExprKind::ForSlice { var, slice: Box::new(slice), by_ref, body: TBlock { stmts: Vec::new(), tail: None, ty: Ty::Unit, diverges: false } }
+                TExprKind::ForSlice { label: None, var, slice: Box::new(slice), by_ref, body: TBlock { stmts: Vec::new(), tail: None, ty: Ty::Unit, diverges: false } }
                 }
             }
         }
@@ -24150,7 +24207,7 @@ self.is_place(base)
         // the second turn. A vector taken by value is exactly that case.
         let before = self.move_flags();
         let before_inits = self.init_flags();
-        self.loops.push(LoopInfo { broken: false, break_flags: None, break_inits: None });
+        self.loops.push(LoopInfo { label: label.clone(), broken: false, break_flags: None, break_inits: None });
         let checked = self.check_block(body, Some(Ty::Unit), span);
         if frozen.is_some() {
             self.frozen.pop();
@@ -24204,6 +24261,25 @@ self.is_place(base)
                 *body = checked;
                 rebound.push(*var);
             }
+            _ => unreachable!("check_for builds a for loop"),
+        }
+        // The label the head wrote belongs to the loop that was built, whichever
+        // shape the iterable took: a `break 'a` inside the body names this loop,
+        // and a shape built here without its name would be a target no `break`
+        // could reach.
+        match &mut kind {
+            TExprKind::ForRange { label: slot, .. }
+            | TExprKind::ForSlice { label: slot, .. }
+            | TExprKind::ForVec { label: slot, .. }
+            | TExprKind::ForChars { label: slot, .. }
+            | TExprKind::ForDeque { label: slot, .. }
+            | TExprKind::ForReadDir { label: slot, .. }
+            | TExprKind::ForCharIndices { label: slot, .. }
+            | TExprKind::ForSplit { label: slot, .. }
+            | TExprKind::ForMap { label: slot, .. }
+            | TExprKind::ForBTree { label: slot, .. }
+            | TExprKind::ForBTreeSet { label: slot, .. }
+            | TExprKind::ForList { label: slot, .. } => *slot = label,
             _ => unreachable!("check_for builds a for loop"),
         }
         if !pre_loop.is_empty() {
@@ -33283,9 +33359,9 @@ self.function_item_of(segments)
                 (elem.ty(self.store), TExprKind::Index { base, index: Box::new(index) })
             }
             ExprKind::For(payload) => {
-                let ForExpr { binding, second, iter, body } = &**payload;
+                let ForExpr { label, binding, second, iter, body } = &**payload;
 {
-                return self.check_for(binding, second, iter, body, span)
+                return self.check_for(label.clone(), binding, second, iter, body, span)
             }
             }
             ExprKind::IndexAssign { base, index, value } => {
@@ -33993,12 +34069,12 @@ self.function_item_of(segments)
             }
             }
             ExprKind::While(payload) => {
-                let WhileExpr { cond, body } = &**payload;
+                let WhileExpr { label, cond, body } = &**payload;
 {
                 let cond = self.check_expr(cond, Some(Ty::Bool))?;
                 let before = self.move_flags();
                 let before_inits = self.init_flags();
-                self.loops.push(LoopInfo { broken: false, break_flags: None, break_inits: None });
+                self.loops.push(LoopInfo { label: label.clone(), broken: false, break_flags: None, break_inits: None });
                 let body = match self.check_block(body, Some(Ty::Unit), span) {
                     Ok(body) => body,
                     Err(()) => {
@@ -34021,15 +34097,15 @@ self.function_item_of(segments)
                 if let Some(flags) = exit_inits {
                     self.merge_init_flags(&flags);
                 }
-                (Ty::Unit, TExprKind::While { cond: Box::new(cond), body })
+                (Ty::Unit, TExprKind::While { label: label.clone(), cond: Box::new(cond), body })
             }
             }
             ExprKind::Loop(payload) => {
-                let LoopExpr { body } = &**payload;
+                let LoopExpr { label, body } = &**payload;
 {
                 let before = self.move_flags();
                 let before_inits = self.init_flags();
-                self.loops.push(LoopInfo { broken: false, break_flags: None, break_inits: None });
+                self.loops.push(LoopInfo { label: label.clone(), broken: false, break_flags: None, break_inits: None });
                 let body = match self.check_block(body, Some(Ty::Unit), span) {
                     Ok(body) => body,
                     Err(()) => {
@@ -34058,7 +34134,7 @@ self.function_item_of(segments)
                     true => Ty::Unit,
                     false => Ty::Never,
                 };
-                (ty, TExprKind::Loop { body })
+                (ty, TExprKind::Loop { label: label.clone(), body })
             }
             }
             ExprKind::Block(body) => {
@@ -34107,10 +34183,11 @@ self.function_item_of(segments)
                 };
                 (Ty::Never, TExprKind::Return(value))
             }
-            ExprKind::Break => {
+            ExprKind::Break { label } => {
                 let flags = self.move_flags();
                 let inits = self.init_flags();
-                match self.loops.last_mut() {
+                let Some(target) = self.loop_target(label.as_deref(), span, "break") else { return Err(()) };
+                match self.loops.get_mut(target) {
                     Some(info) => {
                         info.broken = true;
                         match &mut info.break_flags {
@@ -34135,19 +34212,15 @@ self.function_item_of(segments)
                             None => info.break_inits = Some(inits),
                         }
                     }
-                    None => {
-                        self.diags.error(Code::BREAK_OUTSIDE_LOOP, span, "`break` outside of a loop");
-                        return Err(());
-                    }
+                    None => unreachable!("the target index came from the loop stack"),
                 }
-                (Ty::Never, TExprKind::Break)
+                (Ty::Never, TExprKind::Break { label: label.clone() })
             }
-            ExprKind::Continue => {
-                if self.loops.is_empty() {
-                    self.diags.error(Code::BREAK_OUTSIDE_LOOP, span, "`continue` outside of a loop");
+            ExprKind::Continue { label } => {
+                if self.loop_target(label.as_deref(), span, "continue").is_none() {
                     return Err(());
                 }
-                (Ty::Never, TExprKind::Continue)
+                (Ty::Never, TExprKind::Continue { label: label.clone() })
             }
             ExprKind::Fmt(payload) => {
                 let FmtExpr { target, pieces, specs } = &**payload;
@@ -35219,7 +35292,7 @@ impl Finalize<'_> {
     /// real rustc build is where the rule is pinned.
     fn diverges(&self, expr: &TExpr) -> bool {
         match &expr.kind {
-            TExprKind::Return(_) | TExprKind::Break | TExprKind::Continue => true,
+            TExprKind::Return(_) | TExprKind::Break { .. } | TExprKind::Continue { .. } => true,
             TExprKind::Block(block) => self.block_diverges(block),
             TExprKind::If { cond, then, otherwise } => {
                 let then_diverges = self.block_diverges(then);
@@ -35233,10 +35306,10 @@ impl Finalize<'_> {
                     (None, false) => false,
                 }
             }
-            TExprKind::While { cond, body } => {
-                self.const_bool(cond) == Some(true) && !self.block_breaks(body)
+            TExprKind::While { label, cond, body } => {
+                self.const_bool(cond) == Some(true) && !self.block_breaks(body, label.as_deref(), 1)
             }
-            TExprKind::Loop { body } => !self.block_breaks(body),
+            TExprKind::Loop { label, body } => !self.block_breaks(body, label.as_deref(), 1),
             _ => matches!(self.representative(expr.ty), Ty::Never),
         }
     }
@@ -35246,17 +35319,17 @@ impl Finalize<'_> {
     /// that folds away never runs, and one after a statement that cannot complete
     /// is unreachable — counting any of them would keep code alive that rustc's
     /// folding never reaches.
-    fn block_breaks(&self, block: &TBlock) -> bool {
+    fn block_breaks(&self, block: &TBlock, label: Option<&str>, level: usize) -> bool {
         for stmt in &block.stmts {
             let (breaks, diverges) = match stmt {
-                TStmt::Expr(expr) => (self.expr_breaks(expr), self.diverges(expr)),
+                TStmt::Expr(expr) => (self.expr_breaks(expr, label, level), self.diverges(expr)),
                 TStmt::Let { init, .. } => match init {
-                    Some(init) => (self.expr_breaks(init), self.diverges(init)),
+                    Some(init) => (self.expr_breaks(init, label, level), self.diverges(init)),
                     None => (false, false),
                 },
                 TStmt::LetPat { init, otherwise, .. } => (
-                    self.expr_breaks(init)
-                        || otherwise.as_ref().is_some_and(|block| self.expr_breaks(block)),
+                    self.expr_breaks(init, label, level)
+                        || otherwise.as_ref().is_some_and(|block| self.expr_breaks(block, label, level)),
                     self.diverges(init)
                         || otherwise.as_ref().is_some_and(|block| self.diverges(block)),
                 ),
@@ -35269,21 +35342,41 @@ impl Finalize<'_> {
                 return false;
             }
         }
-        block.tail.as_ref().is_some_and(|tail| self.expr_breaks(tail))
+        block.tail.as_ref().is_some_and(|tail| self.expr_breaks(tail, label, level))
     }
 
     /// Whether an expression holds a `break` for the loop around it. A `break`
     /// inside a nested `while` or `loop` targets that loop, not this one.
-    fn expr_breaks(&self, expr: &TExpr) -> bool {
+    fn expr_breaks(&self, expr: &TExpr, label: Option<&str>, level: usize) -> bool {
         match &expr.kind {
-            TExprKind::Break => true,
-            TExprKind::While { .. } | TExprKind::Loop { .. } => false,
-            TExprKind::Block(block) => self.block_breaks(block),
+            // An unlabelled `break` leaves the innermost loop, which is this one
+            // only at the first level; a labelled one leaves this loop when the
+            // name is its own, however many loops in between.
+            TExprKind::Break { label: None } => level == 1,
+            TExprKind::Break { label: Some(name) } => label == Some(name.as_str()),
+            TExprKind::While { label: inner, body, .. }
+            | TExprKind::Loop { label: inner, body }
+            | TExprKind::ForRange { label: inner, body, .. }
+            | TExprKind::ForSlice { label: inner, body, .. }
+            | TExprKind::ForReadDir { label: inner, body, .. }
+            | TExprKind::ForSplit { label: inner, body, .. }
+            | TExprKind::ForChars { label: inner, body, .. }
+            | TExprKind::ForCharIndices { label: inner, body, .. }
+            | TExprKind::ForDeque { label: inner, body, .. }
+            | TExprKind::ForBTreeSet { label: inner, body, .. }
+            | TExprKind::ForVec { label: inner, body, .. }
+            | TExprKind::ForMap { label: inner, body, .. }
+            | TExprKind::ForBTree { label: inner, body, .. }
+            | TExprKind::ForList { label: inner, body, .. } => {
+                let _ = inner;
+                self.block_breaks(body, label, level + 1)
+            }
+            TExprKind::Block(block) => self.block_breaks(block, label, level),
             TExprKind::If { cond, then, otherwise } => {
-                let then_breaks = self.block_breaks(then);
+                let then_breaks = self.block_breaks(then, label, level);
                 let else_breaks = otherwise
                     .as_ref()
-                    .is_some_and(|branch| self.expr_breaks(branch));
+                    .is_some_and(|branch| self.expr_breaks(branch, label, level));
                 match (self.const_bool(cond), otherwise.is_some()) {
                     (Some(true), _) => then_breaks,
                     (Some(false), true) => else_breaks,
@@ -35634,8 +35727,8 @@ impl Finalize<'_> {
                     self.lint(self.lints.overflowing_literals, Code::LITERAL_OUT_OF_RANGE, expr.span, message);
                 }
             }
-            TExprKind::Break => {}
-            TExprKind::Continue => {}
+            TExprKind::Break { .. } => {}
+            TExprKind::Continue { .. } => {}
             TExprKind::Bool(_) | TExprKind::Local(_) | TExprKind::Move { .. } => {}
             // A function item's type is its own and a coercion's is the pointer it
             // became; the value they name needs no further checking.
@@ -36224,7 +36317,7 @@ impl Finalize<'_> {
                     (None, false) => outer,
                 };
             }
-            TExprKind::While { cond, body } => {
+            TExprKind::While { label, cond, body } => {
                 self.expr(cond, false);
                 let outer = self.reachable;
                 let guard = self.const_bool(cond);
@@ -36232,7 +36325,7 @@ impl Finalize<'_> {
                     self.reachable = false;
                 }
                 self.block(body);
-                let leaves = self.block_breaks(body);
+                let leaves = self.block_breaks(body, label.as_deref(), 1);
                 self.reachable = outer;
                 if guard == Some(true) && !leaves {
                     // `while true { }` with no `break` never completes, so what
@@ -36240,10 +36333,10 @@ impl Finalize<'_> {
                     self.reachable = false;
                 }
             }
-            TExprKind::Loop { body } => {
+            TExprKind::Loop { label, body } => {
                 let outer = self.reachable;
                 self.block(body);
-                if !self.block_breaks(body) {
+                if !self.block_breaks(body, label.as_deref(), 1) {
                     self.reachable = false;
                 } else {
                     self.reachable = outer;
@@ -36564,8 +36657,8 @@ out.push(segments.join("::"))
             | ExprKind::Bool(_)
             | ExprKind::Char(_)
             | ExprKind::Str(_)
-            | ExprKind::Break
-            | ExprKind::Continue
+            | ExprKind::Break { .. }
+            | ExprKind::Continue { .. }
             | ExprKind::Range { .. }
             | ExprKind::Unsupported(_)
             | ExprKind::NotAValue => {
@@ -36670,7 +36763,7 @@ body.collect(out)
             }
             }
             ExprKind::While(payload) => {
-                let WhileExpr { cond, body } = &**payload;
+                let WhileExpr { label, cond, body } = &**payload;
 {
                 cond.collect(out);
                 body.collect(out);
