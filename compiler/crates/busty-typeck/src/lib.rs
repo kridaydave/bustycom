@@ -789,6 +789,11 @@ pub enum TExprKind {
     HashSetClear { set: TPlace, set_ty: Ty },
     /// A `Cow` view (`as_ref`): the borrowed text, or the owned text's view.
     CowView { value: Box<TExpr> },
+    /// `cow[..]` / `(**cow)[..]`: a range of the text a `Cow` view names. The
+    /// view is a value this build computes rather than a place it projects to, so
+    /// the range is taken of the view — the same two words narrowed — and a
+    /// missing end is the view's own length.
+    CowSliceRange { view: Box<TExpr>, start: Option<Box<TExpr>>, end: Option<Box<TExpr>>, inclusive: bool },
     /// `o.into_iter()`: the payload as a one-item `Vec`, or an empty one.
     OptionIntoIter { option: Box<TExpr> },
     /// `a.chain(b)` over two vectors: `a`'s elements, then `b`'s.
@@ -1621,8 +1626,9 @@ fn uncovered_value(
         // those payload patterns are alternatives for one value, so the arms naming
         // `Some` are unioned and asked once. The payload's type comes off `elem`
         // through the store because a payload can itself be out of line (a nested
-        // option), which an inline element cannot say.
-        Ty::Option { elem } => {
+        // option), which an inline element cannot say. `Option<&T>` is the
+        // `OptRef` shape and is the same two tags.
+        Ty::Option { elem } | Ty::OptRef { elem, .. } => {
             let mut some = covered.iter().any(|cover| matches!(cover, Cover::Variant(0)));
             if !some {
                 let mut inner: Vec<Cover> = Vec::new();
@@ -2449,6 +2455,12 @@ fn shift_expr(expr: &mut TExpr) {
             shift_block(body);
         }
         TExprKind::CowView { value } => shift_expr(value),
+        TExprKind::CowSliceRange { view, start, end, .. } => {
+            shift_expr(view);
+            for bound in [start, end].into_iter().flatten() {
+                shift_expr(bound);
+            }
+        }
         TExprKind::OptionIntoIter { option } => shift_expr(option),
         TExprKind::VecChain { first, second } => {
             shift_expr(first);
@@ -3928,6 +3940,19 @@ impl ComparisonOperand {
     }
 }
 
+/// What a name in a `let` head is when it is not a new binding: roughly rustc's
+/// answer to "may this identifier pattern be a binding here?".
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LetHead {
+    /// A unit variant or a unit struct: the head is a pattern over that value, and
+    /// the pattern checker decides `E0005`, `E0308`, or none of them. The word is
+    /// what rustc's `E0530` calls the construct a `mut` binding would shadow.
+    Pattern(&'static str),
+    /// A tuple variant or a tuple struct: a binding may not take the name at all,
+    /// so the statement is `E0530` with or without `mut`.
+    Shadowed(&'static str),
+}
+
 impl<'a> Checker<'a> {
     /// A checker for one item's code, with no locals yet: a function's body
     /// declares its parameters next, a constant's initialiser declares none.
@@ -4114,6 +4139,49 @@ impl<'a> Checker<'a> {
             }
         }
         self.res.variant_binding(self.module, name)
+    }
+
+    /// What a bare name in a `let` head is, when it is not a new binding.
+    ///
+    /// A single identifier is a binding until resolution says otherwise, and the
+    /// front end cannot tell the two apart: it parses `let None = a;` as one name.
+    /// rustc reads that head as a *pattern* when the name resolves to a unit
+    /// variant or a unit struct, which is what makes `let None = a;` an `E0005`
+    /// and `let U = n;` an `E0308` where a binding would compile a statement that
+    /// does nothing. A name a binding may not take at all — a tuple variant, a
+    /// tuple struct, or the built-in `Some`/`Ok`/`Err` — is `E0530` instead, with
+    /// or without `mut`.
+    ///
+    /// A constant is the fifth such name and is not here: this build matches on no
+    /// constant pattern anywhere yet, so the `let` head is not the layer that could
+    /// start.
+    fn let_head_pattern(&self, name: &str) -> Option<LetHead> {
+        if name == "None" {
+            return Some(LetHead::Pattern("unit variant"));
+        }
+        if let Some((variant_enum, index)) = self.variant_binding_of(name) {
+            let tuple = self
+                .res
+                .adt(variant_enum)
+                .and_then(|adt| adt.variants.get(index as usize))
+                .is_some_and(|variant| variant.tuple);
+            return Some(if tuple { LetHead::Shadowed("tuple variant") } else { LetHead::Pattern("unit variant") });
+        }
+        // `Some`, `Ok` and `Err` are the prelude's constructors and are not items a
+        // module binds, so resolution above cannot see them; a crate that does name
+        // one (`fn Some()`) shadows the prelude and is a binding again.
+        if matches!(name, "Some" | "Ok" | "Err") && self.res.lookup_value(self.store, self.module, name).is_none() {
+            return Some(LetHead::Shadowed("tuple variant"));
+        }
+        let adt = self.res.adt(self.lookup_type(name)?)?;
+        if adt.kind != AdtKind::Struct {
+            return None;
+        }
+        match adt.variants.first() {
+            Some(variant) if variant.tuple => Some(LetHead::Shadowed("tuple struct")),
+            Some(variant) if variant.fields.is_empty() => Some(LetHead::Pattern("unit struct")),
+            _ => None,
+        }
     }
 
     /// The enum and variant a *path* names, when the last segment is a variant
@@ -6991,8 +7059,56 @@ self.is_place(base)
             // hoisted it before lowering); the statement binds nothing.
             StmtForm::Item(_) => Ok(TStmt::Item),
             StmtForm::Let(payload) => {
-                let LetStmt { name, mutable, ty, init, .. } = &**payload;
+                let LetStmt { name, name_span, mutable, ty, init, .. } = &**payload;
 {
+                // A bare name is a binding until resolution says otherwise, and a
+                // name that resolves to a unit variant or a struct makes the whole
+                // head a *pattern* — `let None = a;` is `E0005` and `let U = n;`
+                // the `E0308` of a pattern over the wrong type. The front end parses
+                // both shapes as one identifier, so the statement goes to the
+                // pattern path here, where those codes are decided. A `mut` binding
+                // can never be a pattern: rustc refuses it as `E0530`, and a
+                // binding written with no initialiser has no value to match.
+                if ty.is_none() {
+                    match self.let_head_pattern(name) {
+                        // A name a binding may not take at all — a tuple variant,
+                        // a tuple struct, a built-in constructor — and a `mut`
+                        // binding over a pattern name: rustc's `E0530`, which names
+                        // the construct the name already belongs to.
+                        Some(LetHead::Shadowed(what)) => {
+                            self.diags.error(
+                                Code::SHADOWED_STRUCT,
+                                *name_span,
+                                format!("let bindings cannot shadow {what}s: `{name}` already names one"),
+                            );
+                            return Err(());
+                        }
+                        Some(LetHead::Pattern(what)) if *mutable => {
+                            self.diags.error(
+                                Code::SHADOWED_STRUCT,
+                                *name_span,
+                                format!("let bindings cannot shadow {what}s: `{name}` already names one"),
+                            );
+                            return Err(());
+                        }
+                        Some(LetHead::Pattern(_)) => {
+                            if let Some(init) = init {
+                                let pattern = PatTree::Binding {
+                                    name: name.clone(),
+                                    mutable: false,
+                                    by_ref: None,
+                                    span: *name_span,
+                                };
+                                let rewritten = StmtTree {
+                                    span: stmt.span,
+                                    form: StmtForm::LetPat(Box::new(LetPatStmt { pattern, init: init.clone(), otherwise: None })),
+                                };
+                                return self.check_stmt(&rewritten);
+                            }
+                        }
+                        None => {}
+                    }
+                }
                 // A binding is a place with a size, so an annotation that holds the
                 // unsized type by value is `E0277` in rustc — `let x: Option<CStr> =
                 // None;` and `let c: CStr = make();` both — and there is no place
@@ -14874,9 +14990,16 @@ self.is_place(base)
         // slice methods are then the ordinary ones. The target comes from the
         // resolved row, so a type this compiler has never heard of gets the same
         // treatment as `String`.
+        //
+        // A `Cow`'s own two names are answered by the checker rather than by a
+        // declared body — `as_ref` and `into_owned` are `CowView` lowerings — and
+        // `Cow` now carries the `Deref<Target = str>` impl those are read beside.
+        // Walking that step for them would hand the lookup the text instead of the
+        // `Cow` and report `as_ref` missing on `&str`, which rustc has.
         if let Ty::Adt(def) = self.representative(receiver_expr.ty) {
             let derefs_to_text = name != "deref"
                 && name != "deref_mut"
+                && !(matches!(name, "as_ref" | "into_owned") && self.cow_text(Ty::Adt(def)))
                 && self.res.deref_impl(Ty::Adt(def), false).is_some_and(|row| row.target == Ty::Str);
             if derefs_to_text {
                 if let Some((call, target)) = self.deref_call(receiver_expr.clone(), Ty::Adt(def), span, false) {
@@ -19363,6 +19486,30 @@ self.is_place(base)
         if !self.is_place(base) {
             refusal(self.diags, span, "a slice of a temporary value");
             return Err(());
+        }
+        // `cow[..]` and `(**cow)[..]`: the base is the text a `Cow` hands back
+        // through its `Deref<Target = str>`, which is a view this build computes
+        // rather than a place it can project to. The range is taken of that view
+        // — the same two words narrowed — which is `str`'s own slicing.
+        if let Some(view) = self.cow_slice_view(base) {
+            if mutable {
+                refusal(self.diags, span, "slicing `&mut str` by range");
+                return Err(());
+            }
+            let usize_ty = Ty::Int(IntTy::Usize);
+            let start = match start {
+                Some(start) => Some(Box::new(self.check_expr(start, Some(usize_ty))?)),
+                None => None,
+            };
+            let end = match end {
+                Some(end) => Some(Box::new(self.check_expr(end, Some(usize_ty))?)),
+                None => None,
+            };
+            return Ok(TExpr {
+                ty: Ty::Str,
+                span,
+                kind: TExprKind::CowSliceRange { view: Box::new(view), start, end, inclusive: *inclusive },
+            });
         }
         let (place, ty) = self.read_through_reference(base)?;
         let is_str = matches!(self.representative(ty), Ty::Str);
@@ -26434,8 +26581,12 @@ self.is_place(base)
                 }
                 // `None` against this build's `Option` names its empty tag: the
                 // parser reads a bare path as a binding, and rustc's answer is a
-                // pattern rather than a shadowing binding.
-                if name == "None" && matches!(self.representative(scrutinee_ty), Ty::Option { .. }) && !*mutable {
+                // pattern rather than a shadowing binding. `Option<&T>` is the
+                // `OptRef` shape and carries the same tag.
+                if name == "None"
+                    && matches!(self.representative(scrutinee_ty), Ty::Option { .. } | Ty::OptRef { .. })
+                    && !*mutable
+                {
                     return Ok(TPat::OptionNone);
                 }
                 // A bare name a `use` bound to an enum's variant — one named by
@@ -26463,6 +26614,20 @@ self.is_place(base)
                         parens: false,
                     };
                     return self.check_pattern(&variant, scrutinee_ty, whole_ty, scrutinee_local, mode, known_len);
+                }
+                // A bare `None` over anything but an `Option` is still that unit
+                // variant — every module has it in scope through the prelude — and
+                // no value of the scrutinee's type is it: rustc's `E0308` rather
+                // than a binding that quietly takes the name. `None` is not in the
+                // resolution table above (it is not a variant any module bound),
+                // which is why the `Option` case is answered here by hand.
+                if name == "None" && !*mutable {
+                    self.diags.error(
+                        Code::TYPE_MISMATCH,
+                        *span,
+                        "mismatched types: `None` is interpreted as a unit variant, not a new binding".to_owned(),
+                    );
+                    return Err(());
                 }
                 // A binding named the same as a variant of the matched type covers
                 // every value and swallows the arms after it, which is a program
@@ -27581,9 +27746,21 @@ self.is_place(base)
                     }
                     let mut pattern = pattern;
                     retarget_locals(&mut pattern, &retarget);
-                    // The alternative's own locals are gone: nothing reads them,
-                    // and the body resolves each name to the shared local.
-                    self.locals.truncate(mark);
+                    // The alternative's own *named* locals are gone: nothing reads
+                    // them, and the body resolves each name to the shared local. A
+                    // payload slot it created without a name (`Some(1)`'s tag
+                    // payload, the `_` of a tuple element) is another matter: this
+                    // alternative's own tests read it, and the first alternative
+                    // has no counterpart to retarget it onto. It stays alive —
+                    // truncating it leaves the tree naming a local that no longer
+                    // exists, which is the panic `let (Some(1) | Some(2)) = a;` and
+                    // `match a { Some(1) | Some(2) => … }` used to reach.
+                    let unshared_payload = pattern_locals(&pattern)
+                        .into_iter()
+                        .any(|local| self.locals[local as usize].name.is_empty());
+                    if !unshared_payload {
+                        self.locals.truncate(mark);
+                    }
                     checked.push(pattern);
                 }
                 Ok(TPat::Or(checked))
@@ -28440,6 +28617,44 @@ self.is_place(base)
             return Some(Err(()));
         }
         Some(Ok(TExpr { ty, span, kind: TExprKind::HashSetNew { elem } }))
+    }
+
+    /// Whether `ty` is a `Cow` of text: the one `B` this build lays out
+    /// (`crate::__busty_alloc_crate`'s `Cow<'a, B: ?Sized>` with a text
+    /// argument), for a type that may still be an open application in a body.
+    fn cow_text(&self, ty: Ty) -> bool {
+        let Some(cow) = self.res.builtins.cow else { return false };
+        let Some((template, args)) = self.res.decompose(self.representative(ty)) else { return false };
+        template == cow && args.len() == 1 && self.representative(args[0]).is_text()
+    }
+
+    /// The text view of a `Cow<str>` place: the two words `as_ref` answers, built
+    /// by the checker because no declared body can write that view. It is what a
+    /// `&*cow` and a `cow[..]` are, and it reads the place rather than moving it.
+    fn cow_view_of_place(&mut self, place: TPlace, ty: Ty, span: Span) -> TExpr {
+        let value = TExpr { ty, span, kind: TExprKind::Read { place } };
+        TExpr { ty: Ty::Str, span, kind: TExprKind::CowView { value: Box::new(value) } }
+    }
+
+    /// The text view a slice's base names when it is a `Cow<str>`: the `Cow`
+    /// itself (rustc's implicit deref) or `*cow` (the written one). `None` for
+    /// every other base, so the ordinary place walk keeps the shape it had.
+    fn cow_slice_view(&mut self, base: &ExprTree) -> Option<TExpr> {
+        let cow_expr = match &base.kind {
+            ExprKind::Unary(UnOp::Deref, inner) => inner,
+            _ => base,
+        };
+        if !self.is_place(cow_expr) {
+            return None;
+        }
+        // A probe: a base this build reads through a reference rather than a
+        // `Cow` is walked again by the ordinary path, and reading a place twice
+        // is the same occurrence, which `moved_overlap` already allows for.
+        let (place, ty) = self.check_place(cow_expr).ok()?;
+        if !self.cow_text(ty) {
+            return None;
+        }
+        Some(self.cow_view_of_place(place, ty, cow_expr.span))
     }
 
     /// `Cow<str>::as_ref`: the borrowed text, or the owned text's view.
@@ -31160,13 +31375,22 @@ self.function_item_of(segments)
                         }
                     }
                 }
-                // `&*w` / `&mut *w` through a user `Deref`/`DerefMut`: the call's
-                // reference *is* the borrow rustc forms, so it is returned as it
-                // stands. `&mut *w` needs `DerefMut`; with only `Deref` it falls to
-                // the place walk below, which refuses it by name.
+                // `&*c` where `c: Cow<str>`, and `&*w` / `&mut *w` through a user
+                // `Deref`/`DerefMut`: the call's reference *is* the borrow rustc
+                // forms, so it is returned as it stands. A `Cow`'s `Target` is the
+                // unsized `str`, so there is no place to project to — the borrow is
+                // the checker's own `CowView`, the same two words a written `&str`
+                // is, which no declared body can write. Every other target is
+                // sized, and `&mut *w` needs `DerefMut`: with only `Deref` it falls
+                // to the place walk below, which refuses it by name.
                 if let ExprKind::Unary(UnOp::Deref, pointed) = &inner.kind {
                     if self.is_place(pointed) {
                         if let Ok((place, pointed_ty)) = self.check_place(pointed) {
+                            if !*mutable && self.cow_text(pointed_ty) {
+                                let view = self.cow_view_of_place(place, pointed_ty, pointed.span);
+                                let ty = self.expect(span, Ty::Str, expected)?;
+                                return Ok(TExpr { ty, ..view });
+                            }
                             if self.has_user_deref(pointed_ty, *mutable) {
                                 // `&mut *w` borrows `w` mutably: a frozen binding is
                                 // rustc's E0596 ("cannot borrow `w` as mutable").
@@ -33981,6 +34205,7 @@ impl Finalize<'_> {
             TExprKind::StrTrim { base: inner, .. }
             | TExprKind::StrAsBytes(inner)
             | TExprKind::CowView { value: inner }
+            | TExprKind::CowSliceRange { view: inner, .. }
             | TExprKind::StrSplit { value: inner, .. }
             | TExprKind::StrSplitBy { value: inner, .. }
             | TExprKind::Some(inner) => self.value_sourced(inner, depth + 1),
@@ -34551,6 +34776,12 @@ impl Finalize<'_> {
                 self.block(body);
             }
             TExprKind::CowView { value } => self.expr(value, false),
+            TExprKind::CowSliceRange { view, start, end, .. } => {
+                self.expr(view, false);
+                for bound in [start, end].into_iter().flatten() {
+                    self.expr(bound, false);
+                }
+            }
             TExprKind::OptionIntoIter { option } => self.expr(option, false),
             TExprKind::VecChain { first, second } => {
                 self.expr(first, false);
