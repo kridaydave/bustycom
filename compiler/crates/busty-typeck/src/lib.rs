@@ -7253,7 +7253,7 @@ self.is_place(base)
         refusal(
             self.diags,
             span,
-            &format!("an `Option` of `{name}` (an option's payload is a number, a bool, a struct or an enum)"),
+            &format!("an `Option` of `{name}` (a payload here is {}, and `{name}` is not)", busty_resolve::PAYLOAD_ROWS),
         );
         None
     }
@@ -7608,7 +7608,7 @@ self.is_place(base)
                             refusal(
                                 self.diags,
                                 span,
-                                &format!("a vector of `{name}` (a vector element is a number, a bool, a char, a `&str`, a `String`, a struct or an enum; a container element is carried without indirection, so a vector of vectors is its own change)"),
+                                &format!("a vector of `{name}` (an element here is {}, and `{name}` is not)", busty_resolve::ELEMENT_ROWS),
                             );
                             None
                         }
@@ -7733,7 +7733,7 @@ self.is_place(base)
                     Some(elem) => Some(Ty::Array { elem, len }),
                     None => {
                         let name = self.ty_text(inner);
-                        refusal(self.diags, span, &format!("an array of `{name}` (an array element is a number, a bool, a struct or an enum)"));
+                        refusal(self.diags, span, &format!("an array of `{name}` (an element here is {}, and `{name}` is not)", busty_resolve::ELEMENT_ROWS));
                         None
                     }
                 }
@@ -7744,7 +7744,7 @@ self.is_place(base)
                     Some(elem) => Some(Ty::Slice { elem, mutable: *mutable }),
                     None => {
                         let name = self.ty_text(inner);
-                        refusal(self.diags, span, &format!("a slice of `{name}` (a slice element is a number, a bool, a struct or an enum)"));
+                        refusal(self.diags, span, &format!("a slice of `{name}` (an element here is {}, and `{name}` is not)", busty_resolve::ELEMENT_ROWS));
                         None
                     }
                 }
@@ -11061,9 +11061,11 @@ self.is_place(base)
     /// The rules an intrinsic's *instantiation* has to keep, which a signature
     /// cannot state here: `core::mem::take` is rustc's
     /// `replace(dest, T::default())`, and this build has no `Default` to call — it
-    /// writes zeros. Those are the same value for a number, a `bool`, a `char` and
-    /// an array of them, and they are not for a struct or an enum whose own
-    /// `Default` is something else, so that is the line the call is accepted on.
+    /// writes zeros. Those are the same value for a number, a `bool`, a `char`, a
+    /// `String` and a `Vec` (see `zero_is_default`), and they are not for a struct
+    /// or an enum whose own `Default` is something else, so that is the line the
+    /// call is accepted on. An array is not reached through this call: a `&mut`
+    /// of one reads as a slice (`reference_pointee`), and a slice has no default.
     fn judge_intrinsic_call(&mut self, def: DefId, shape: &FnSig, span: Span) -> bool {
         let name = self.store.def_name(def).unwrap_or_default();
         // The prelude's own `take<T>` — the one whose body is the intrinsic — and
@@ -11088,7 +11090,7 @@ self.is_place(base)
             Code::UNSUPPORTED,
             span,
             format!(
-                "`core::mem::take` of `{shown}`: this build fills the destination with zeros rather than calling `T::default()`, and only a number, a `bool`, a `char` and an array of them have zeros for their default — `core::mem::replace` writes the value you choose instead"
+                "`core::mem::take` of `{shown}`: this build fills the destination with zeros rather than calling `T::default()`, and a number, a `bool`, a `char`, a `String` and a `Vec` are the types whose all-zero bytes are their default — an array place is read here as a slice of its elements, which has none, and `core::mem::replace` writes the value you choose instead"
             ),
         );
         false
@@ -16400,7 +16402,9 @@ self.is_place(base)
                         self.diags,
                         span,
                         &format!(
-                            "a `LinkedList` of `{}` elements (an element here is a number, a bool, a char, a struct or an enum: the walk binds `&T` and a pop answers `Option<T>`)",
+                            "a `LinkedList` of `{}` elements (an element here is {}, and `{}` is not: the walk binds `&T` and a pop answers `Option<T>`)",
+                            self.shown(elem),
+                            busty_resolve::ELEMENT_ROWS,
                             self.shown(elem)
                         ),
                     );
@@ -23810,7 +23814,9 @@ self.is_place(base)
                             self.diags,
                             span,
                             &format!(
-                                "a `Box` of a slice of `{}` (a slice element is a number, a bool, a struct or an enum)",
+                                "a `Box` of a slice of `{}` (an element here is {}, and `{}` is not)",
+                                self.shown(inner),
+                                busty_resolve::ELEMENT_ROWS,
                                 self.shown(inner)
                             ),
                         );
@@ -26899,7 +26905,9 @@ self.is_place(base)
                     self.diags,
                     span,
                     &format!(
-                        "a `HashMap` of `{}` values (a map's value is a number, a bool, a char, a struct or an enum here)",
+                        "a `HashMap` of `{}` values (a value here is {}, and `{}` is not)",
+                        self.shown(value),
+                        busty_resolve::ELEMENT_ROWS,
                         self.shown(value)
                     ),
                 );
@@ -27158,7 +27166,9 @@ self.is_place(base)
                 self.diags,
                 span,
                 &format!(
-                    "a `HashMap` of `{}` values (a map's value is a number, a bool, a char, a struct or an enum here)",
+                    "a `HashMap` of `{}` values (a value here is {}, and `{}` is not)",
+                    self.shown(value),
+                    busty_resolve::ELEMENT_ROWS,
                     self.shown(value)
                 ),
             );
@@ -27247,7 +27257,7 @@ self.is_place(base)
             return Some(Err(()));
         }
         if ElemTy::of(self.store, self.representative(value)).is_none() {
-            refusal(self.diags, span, &format!("a `BTreeMap` of `{}` values (a map's value is a number, a bool, a char, a struct or an enum here)", self.shown(value)));
+            refusal(self.diags, span, &format!("a `BTreeMap` of `{}` values (a value here is {}, and `{}` is not)", self.shown(value), busty_resolve::ELEMENT_ROWS, self.shown(value)));
             return Some(Err(()));
         }
         if matches!(self.representative(value), Ty::Adt(def) if self.owns_a_read_value(Ty::Adt(def))) {
@@ -27467,7 +27477,7 @@ self.is_place(base)
             return Some(Ok(TExpr { ty: Ty::Unit, span, kind: TExprKind::ListClear { list: place, elem } }));
         }
         let Some(elem_ty) = ElemTy::of(self.store, self.representative(elem)) else {
-            refusal(self.diags, span, &format!("a `LinkedList` of `{}` elements (an `Option`'s payload is a number, a bool, a struct or an enum)", self.shown(elem)));
+            refusal(self.diags, span, &format!("a `LinkedList` of `{}` elements (an element here is {}, and `{}` is not)", self.shown(elem), busty_resolve::ELEMENT_ROWS, self.shown(elem)));
             return Some(Err(()));
         };
         Some(Ok(TExpr {
@@ -27521,7 +27531,7 @@ self.is_place(base)
         let value_elem = match ElemTy::of(self.store, self.representative(value)) {
             Some(elem) => elem,
             None => {
-                refusal(self.diags, span, &format!("a `BTreeMap` of `{}` values (a map's value is a number, a bool, a char, a struct or an enum here)", self.shown(value)));
+                refusal(self.diags, span, &format!("a `BTreeMap` of `{}` values (a value here is {}, and `{}` is not)", self.shown(value), busty_resolve::ELEMENT_ROWS, self.shown(value)));
                 return Some(Err(()));
             }
         };

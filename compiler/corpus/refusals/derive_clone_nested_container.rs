@@ -1,6 +1,6 @@
-// A container inside a container is a walk this build does not write: a vector's
-// element here is a number, a `bool`, a `char`, a struct or an enum, so the
-// derive refuses the field by name rather than writing an impl that cannot compile.
+// A container inside a container: the type itself is fine (`Vec<Vec<i64>>` is a
+// vector like any other), and the derive refuses the field by name because it
+// writes one level of element-wise walk, not two.
 #[derive(Clone)]
 struct Grid {
     rows: Vec<Vec<i64>>,

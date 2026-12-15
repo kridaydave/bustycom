@@ -1261,28 +1261,33 @@ impl TySrc {
             TySrc::ConstParam(name) => format!("the const parameter `{name}`"),
             TySrc::ConstExpr(expr) => format!("the constant expression `{}`", expr.spelling()),
             TySrc::App { name, args } => {
-                let args: Vec<String> = args.iter().map(|arg| arg.describe()).collect();
+                let args: Vec<String> = args.iter().map(|arg| arg.spelling()).collect();
                 format!("the type `{name}<{}>`", args.join(", "))
             }
-            TySrc::Ref { mutable: false, of } => format!("the type `&{}`", of.describe()),
+            TySrc::Ref { mutable: false, of } => format!("the type `&{}`", of.spelling()),
             TySrc::Fn { unsafety, params, ret } => {
-                let params: Vec<String> = params.iter().map(|param| param.describe()).collect();
-                format!("the type `{}fn({}) -> {}`", if *unsafety { "unsafe " } else { "" }, params.join(", "), ret.describe())
+                let params: Vec<String> = params.iter().map(|param| param.spelling()).collect();
+                format!("the type `{}fn({}) -> {}`", if *unsafety { "unsafe " } else { "" }, params.join(", "), ret.spelling())
             }
-            TySrc::Ref { mutable: true, of } => format!("the type `&mut {}`", of.describe()),
+            TySrc::Ref { mutable: true, of } => format!("the type `&mut {}`", of.spelling()),
             TySrc::Qualified { self_ty, trait_path, trait_args, name } => {
-                format!("the type `<{} as {}{}>::{name}`", self_ty.describe(), trait_path.join("::"), args_of(trait_args))
+                format!("the type `<{} as {}{}>::{name}`", self_ty.spelling(), trait_path.join("::"), args_of(trait_args))
             }
-            TySrc::Array { elem, len } => format!("the type `[{}; {}]`", elem.describe(), len.describe()),
-            TySrc::Slice { mutable: false, of } => format!("the type `&[{}]`", of.describe()),
-            TySrc::Slice { mutable: true, of } => format!("the type `&mut [{}]`", of.describe()),
-            TySrc::Ptr { mutable: false, of } => format!("the type `*const {}`", of.describe()),
-            TySrc::Ptr { mutable: true, of } => format!("the type `*mut {}`", of.describe()),
+            TySrc::Array { elem, len } => format!("the type `[{}; {}]`", elem.spelling(), len.describe()),
+            TySrc::Slice { mutable: false, of } => format!("the type `&[{}]`", of.spelling()),
+            TySrc::Slice { mutable: true, of } => format!("the type `&mut [{}]`", of.spelling()),
+            TySrc::Ptr { mutable: false, of } => format!("the type `*const {}`", of.spelling()),
+            TySrc::Ptr { mutable: true, of } => format!("the type `*mut {}`", of.spelling()),
             TySrc::Dyn { path, bounds } => format!("the type `{}`", dyn_spelling(path, bounds)),
             TySrc::ImplTrait { .. } => "the type `impl Trait`".to_owned(),
             TySrc::Tuple(elements) => {
-                let listed: Vec<String> = elements.iter().map(|element| element.describe()).collect();
-                format!("the type `({})`", listed.join(", "))
+                let listed: Vec<String> = elements.iter().map(|element| element.spelling()).collect();
+                // rustc writes a one-element tuple with the trailing comma that
+                // makes it one: `(u8,)`, never `(u8)`.
+                match listed.len() {
+                    1 => format!("the type `({},)`", listed[0]),
+                    _ => format!("the type `({})`", listed.join(", ")),
+                }
             }
             TySrc::Unsupported(text) => text.clone(),
         }
@@ -11025,10 +11030,12 @@ impl BuiltinExpansion {
     }
 
     /// Read the file a `mod name;` names, for a module the parse phase never saw —
-    /// one a macro wrote, or one declared inside a module this walk loaded. `mod
-    /// x;` beside `dir` is `dir/x.rs` or `dir/x/mod.rs`, the by-name search rustc
-    /// uses; `#[path]` names its own file and is refused by name rather than read
-    /// from the wrong place. Returns the parsed items and the file they came from.
+    /// one a macro wrote, or one declared inside a module this walk loaded (an
+    /// `include!`ed fragment included). `mod x;` beside `dir` is `dir/x.rs` or
+    /// `dir/x/mod.rs`, the by-name search rustc uses; this walk reads no `#[path]`
+    /// attribute, so a declaration carrying one is refused by name rather than
+    /// read from the wrong place. Returns the parsed items and the file they came
+    /// from.
     ///
     /// The count is `INCLUDE_LIMIT`, shared with `include!`, so a module that
     /// (through a macro) declares itself again reads a bounded number of files and
@@ -11045,7 +11052,7 @@ impl BuiltinExpansion {
             diags.error(
                 busty_diag::Code::UNSUPPORTED,
                 span,
-                format!("a `#[path]` on `mod {name};` is not implemented in this build: it names its own file, and a module is otherwise resolved by name"),
+                format!("a `mod {name};` carrying `#[path]` that this walk loads (one a macro wrote, or one inside a module file it read — an `include!`ed fragment included) is not implemented in this build: this walk reads no `#[path]` attribute, and finds the file by name beside the declaring file"),
             );
             return None;
         }
