@@ -3848,6 +3848,20 @@ pub(crate) const CORE_MEM: &str = r#"    pub mod mem {
             __busty_align_of::<T>()
         }
 
+        /// `mem::transmute`: a value's bytes read back as a type of the same
+        /// width. It converts nothing — the bit pattern is the answer's — which
+        /// is why it is the one way a crate reaches a register type this build
+        /// declares opaquely: `zmij` builds its sse2 vectors as
+        /// `transmute([e0, e1])` and `transmute([e0, e1, e2, e3])`, in a
+        /// `const fn`, from an array of the same sixteen bytes.
+        ///
+        /// The two types must be the same width. The refusal for the ones that
+        /// are not names both and their sizes, because a transmute that
+        /// truncated would be a wrong answer where rustc's is an error.
+        pub const fn transmute<T, U>(value: T) -> U {
+            __busty_transmute(value)
+        }
+
         pub fn swap<T>(a: &mut T, b: &mut T) {
             __busty_swap(a, b)
         }
@@ -3976,6 +3990,10 @@ pub(crate) const CORE_MEM: &str = r#"    pub mod mem {
         }
 
         fn __busty_align_of<T>() -> usize {
+            loop {}
+        }
+
+        fn __busty_transmute<T, U>(value: T) -> U {
             loop {}
         }
 

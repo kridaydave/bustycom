@@ -254,7 +254,7 @@ const ALWAYS_2: &str = r#"    // `std::any` is rustc's re-export of `core::any`,
         // because its body is this module's own.
 "#;
 
-const MEM_REEXPORT: &str = r#"        pub use crate::core::mem::{align_of, forget, replace, size_of, size_of_val, swap, take, ManuallyDrop, MaybeUninit};
+const MEM_REEXPORT: &str = r#"        pub use crate::core::mem::{align_of, forget, replace, size_of, size_of_val, swap, take, transmute, ManuallyDrop, MaybeUninit};
 "#;
 
 const ALWAYS_3: &str = r#"    }
@@ -5874,6 +5874,15 @@ pub(crate) fn declared_names(body: &'static str) -> Vec<&'static str> {
             .iter()
             .find_map(|head| line.strip_prefix(head));
         let Some(rest) = rest else { continue };
+        // The qualifier between `pub` and the kind is not the name: `pub const fn
+        // transmute` matched `pub const ` and declared the word `fn`, which every
+        // program writes, so one such item made every crate demand the module it
+        // sits in. A `pub const NAME` item still reads as NAME, because only a
+        // `fn` behind the qualifier is the case being peeled.
+        let rest = ["unsafe fn ", "async fn ", "fn "]
+            .iter()
+            .find_map(|qualifier| rest.strip_prefix(qualifier))
+            .unwrap_or(rest);
         let len = rest.find(|c: char| !(c.is_alphanumeric() || c == '_')).unwrap_or(rest.len());
         if len > 0 {
             push(&rest[..len], &mut out);
