@@ -2835,6 +2835,11 @@ fn castable(from: Ty, to: Ty) -> bool {
         // A reference is an address, but rustc still asks for the pointer to be
         // named first: `&v as usize` is E0606 and `&v as *const T` is not.
         (Ty::PrimRef { .. }, Ty::RawPtr { .. }) => true,
+        // The same rule for a reference to a struct or an enum: `NonNull::from(&v)`
+        // is written `reference as *const T` in the wrapper every crate carries,
+        // and the pointee's own type decides only what a later read through it
+        // yields. `&T` at a type parameter is the same cast one substitution up.
+        (Ty::Ref { .. } | Ty::ParamRef { .. } | Ty::AppRef { .. }, Ty::RawPtr { .. }) => true,
         // A fat pointer cast to another fat pointer (`&[MaybeUninit<u8>] as
         // *const [u8]`): the pair of words does not change, only the element
         // a later dereference would read through it.
