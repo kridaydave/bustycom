@@ -5355,7 +5355,7 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
         .as_deref()
         .filter(|path| path.as_os_str() != "-")
         .and_then(|path| path.parent().map(Path::to_path_buf));
-    if !load_modules(s, inv, &mut parsed.items, root_dir.as_deref(), 0) {
+    if !load_modules(s, inv, &mut parsed.items, root_dir.as_deref(), root_dir.as_deref(), 0) {
         s.stamps.stamp(Phase::Parse, &s.store, &s.preludes());
         return finish(s, inv, input_path.as_deref());
     }
@@ -9377,7 +9377,22 @@ fn prelude_words() -> &'static std::collections::HashSet<&'static str> {
 
 /// Read every `mod name;` under `items` into the module that declares it, and
 /// recurse into the files this pulls in.
-fn load_modules(s: &mut Session, inv: &Invocation, items: &mut [ItemTree], dir: Option<&Path>, depth: usize) -> bool {
+///
+/// `dir` is where a `mod name;` is looked up by name (`name.rs` / `name/mod.rs`).
+/// `attr_dir` is where a `#[path = "..."]` is resolved, and it is a different
+/// directory: rustc reads a `#[path]` outside an inline block relative to the file
+/// that carries the attribute, not the module directory the by-name search uses —
+/// `a.rs`'s `#[path = "b.rs"] mod inner;` names `b.rs` beside it, while its own
+/// `mod leaf;` names `a/leaf.rs`. Inside an inline block the two coincide, because
+/// the block's module directory is what rustc joins.
+fn load_modules(
+    s: &mut Session,
+    inv: &Invocation,
+    items: &mut [ItemTree],
+    dir: Option<&Path>,
+    attr_dir: Option<&Path>,
+    depth: usize,
+) -> bool {
     let mut ok = true;
     for item in items.iter_mut() {
         let ItemData::Mod(tree) = &mut item.data else { continue };
@@ -9385,16 +9400,16 @@ fn load_modules(s: &mut Session, inv: &Invocation, items: &mut [ItemTree], dir: 
         if tree.attrs.has("path") && tree.items.is_none() {
             // `#[path = "..."]` moves the file this `mod` names: it is read
             // relative to the directory of the file that declares the module
-            // (`dir` here), exactly where rustc looks — proc-macro2's
+            // (`attr_dir` here), exactly where rustc looks — proc-macro2's
             // `#[path = "wrapper.rs"] mod imp;` beside its `lib.rs` is the
             // shape. A path this build cannot read out of the attribute keeps
             // the refusal by name rather than reading the wrong file. Every
             // other attribute is the resolver's to judge, because `#[cfg]`
             // was already decided when the item was parsed.
             let named = tree.attrs.get("path").and_then(|attr| path_attr_value(&attr.args));
-            match (named, dir) {
-                (Some(rel), Some(dir)) => {
-                    if load_module_at(s, tree, item.span, dir.join(rel), depth).is_none() {
+            match (named, attr_dir) {
+                (Some(rel), Some(attr_dir)) => {
+                    if load_module_at(s, tree, item.span, attr_dir.join(rel), depth).is_none() {
                         ok = false;
                         continue;
                     }
@@ -9428,12 +9443,27 @@ fn load_modules(s: &mut Session, inv: &Invocation, items: &mut [ItemTree], dir: 
         // file's stem directory); an inline module adds a directory named after
         // itself below the file that declares it, which is what makes
         // `mod inner { pub mod leaf; }` in `src/main.rs` read `src/inner/leaf.rs`.
-        let child_dir = match &tree.file {
-            Some(file) => module_dir_of(Path::new(file)),
-            None => dir.map(|dir| dir.join(&name)),
+        // A module a `#[path]` named is not a by-name module file at all: rustc
+        // looks for its children in the directory holding that file, not in one
+        // named after its stem (`#[path = "x/impl.rs"] mod x;`'s `mod y;` is
+        // `x/y.rs`), and a `#[path]` inside it is joined onto the same directory.
+        let (child_dir, child_attr_dir) = match &tree.file {
+            Some(file) => {
+                let file = Path::new(file);
+                let parent = file.parent().map(Path::to_path_buf);
+                if tree.attrs.has("path") {
+                    (parent.clone(), parent)
+                } else {
+                    (module_dir_of(file), parent)
+                }
+            }
+            None => {
+                let nested = dir.map(|dir| dir.join(&name));
+                (nested.clone(), nested)
+            }
         };
         let Some(nested) = &mut tree.items else { continue };
-        ok &= load_modules(s, inv, nested, child_dir.as_deref(), depth + 1);
+        ok &= load_modules(s, inv, nested, child_dir.as_deref(), child_attr_dir.as_deref(), depth + 1);
     }
     ok
 }
