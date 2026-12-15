@@ -61,8 +61,20 @@ fn shrink(bytes: usize) {
     LIVE.fetch_sub(bytes as isize, Ordering::Relaxed);
 }
 
+// SAFETY: `GlobalAlloc`'s contract is a condition on the implementation as much as
+// on its callers — that it returns blocks of at least `layout.size()` bytes aligned
+// to `layout.align()`, and that it only ever sees in `dealloc`/`realloc` a pointer it
+// handed out, with the layout that was asked for. This wrapper meets it by
+// construction: every method forwards `layout`, `ptr` and `new_size` unchanged to
+// `self.inner` and returns its result untouched, so any call that is valid for
+// `Counting<A>` is a valid call for `A` and vice versa. The only code added is
+// relaxed atomic arithmetic on `usize`s, which touches no memory the allocator owns
+// and cannot fail. `A: GlobalAlloc` is therefore the whole obligation.
 unsafe impl<A: GlobalAlloc> GlobalAlloc for Counting<A> {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        // SAFETY: `alloc`'s contract is the caller's to meet — a non-zero-size layout
+        // whose alignment is a power of two — and it is forwarded unchanged, so the
+        // caller's obligation discharges `inner`'s identical one.
         let ptr = unsafe { self.inner.alloc(layout) };
         if !ptr.is_null() && ON.load(Ordering::Relaxed) {
             grow(layout.size());
@@ -71,6 +83,8 @@ unsafe impl<A: GlobalAlloc> GlobalAlloc for Counting<A> {
     }
 
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        // SAFETY: the same forwarded contract as `alloc` above; `alloc_zeroed`'s
+        // caller obligation is the same non-zero power-of-two layout.
         let ptr = unsafe { self.inner.alloc_zeroed(layout) };
         if !ptr.is_null() && ON.load(Ordering::Relaxed) {
             grow(layout.size());
@@ -82,6 +96,9 @@ unsafe impl<A: GlobalAlloc> GlobalAlloc for Counting<A> {
         if ON.load(Ordering::Relaxed) {
             shrink(layout.size());
         }
+        // SAFETY: `dealloc`'s contract — `ptr` was handed out by this allocator for
+        // exactly `layout` — is the caller's, and it is forwarded to the same
+        // allocator that handed the block out; `shrink` above touches only a counter.
         unsafe { self.inner.dealloc(ptr, layout) }
     }
 
@@ -89,6 +106,10 @@ unsafe impl<A: GlobalAlloc> GlobalAlloc for Counting<A> {
     // page of new residency, and `System.realloc` may move the block without the
     // counter ever seeing a `dealloc`.
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        // SAFETY: `realloc`'s contract — `ptr` and `layout` are the block's current
+        // ones and `new_size` is non-zero — is the caller's, forwarded unchanged to
+        // the allocator that owns the block; the counter below reads only `layout`
+        // and `new_size`.
         let moved = unsafe { self.inner.realloc(ptr, layout, new_size) };
         if !moved.is_null() && ON.load(Ordering::Relaxed) {
             match new_size.cmp(&layout.size()) {

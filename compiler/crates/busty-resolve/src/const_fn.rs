@@ -43,6 +43,11 @@ pub struct ConstFn {
 pub struct ConstFns {
     fns: HashMap<String, ConstFn>,
     ambiguous: std::collections::HashSet<String>,
+    /// The same bodies by where they were written. A name two functions share is
+    /// not evaluated, but a call that resolved to a *def* is not ambiguous: the
+    /// body belongs to that def, and registration joins the two by the item's
+    /// span.
+    by_span: HashMap<(u16, u32), ConstFn>,
 }
 
 impl ConstFns {
@@ -58,6 +63,17 @@ impl ConstFns {
 
     pub fn get(&self, name: &str) -> Option<&ConstFn> {
         self.fns.get(name)
+    }
+
+    /// A `const fn`'s body by the span it was declared at.
+    pub fn at(&self, file: u16, lo: u32) -> Option<&ConstFn> {
+        self.by_span.get(&(file, lo))
+    }
+
+    /// Record one body under its name and under where it was written.
+    pub fn insert_at(&mut self, name: String, file: u16, lo: u32, function: ConstFn) {
+        self.by_span.insert((file, lo), function.clone());
+        self.insert(name, function);
     }
 
     pub fn is_empty(&self) -> bool {
