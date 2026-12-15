@@ -1,5 +1,5 @@
 // kind = "pass"
-// stdout = "bound=<borrowed> bound=<owned>\nlossy=<dir/file name>\nview=<text>\n"
+// stdout = "bound=<borrowed> bound=<owned>\nlossy=dir/file name\nview=text\n"
 // exit = 0
 //
 // `Cow<str>: Display` as a *bound* — the shape clap_lex's own source needs at
