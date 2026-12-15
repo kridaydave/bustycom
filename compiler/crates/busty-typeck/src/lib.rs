@@ -16944,10 +16944,33 @@ self.is_place(base)
                         // there the callee would own a copy the caller still drops.
                         None if self.is_place(receiver) => {
                             if !self.res.is_copy(self.store, receiver_ty) {
-                                refusal(self.diags, span, "a by-value method receiver on a place that is not a local (`w.n.take()`)");
-                                return Err(());
+                                // A field moved out to satisfy a by-value receiver:
+                                // `self.it.count(…)`, where `Iterator::count(self)`
+                                // consumes the receiver. Every iterator adapter method
+                                // takes `self`, so refusing this refused a struct that
+                                // holds an iterator any use of its adapters.
+                                let (place, place_ty) = self.check_place(receiver)?;
+                                // The place has to *be* the receiver's type, with no
+                                // autoderef between them. `self.it` is one; `self.boxed_it`
+                                // is not — the method is found on the pointee, and moving
+                                // the root binding there read the box's pointer as the
+                                // value, printing a different number on every run. The
+                                // place's own type is what tells the two apart, because
+                                // the receiver's type is already the pointee's.
+                                let reaches_self = self.representative(place_ty) == self.representative(receiver_ty);
+                                let through_deref = place.projections.iter().any(|projection| matches!(projection, TProjection::Deref));
+                                if !reaches_self || through_deref {
+                                    refusal(self.diags, span, &format!("a by-value method receiver on a place reached through a pointer or `Box` (`{name}`)"));
+                                    return Err(());
+                                }
+                                // Moves are tracked per binding, so the field's *root* is
+                                // the one taken over: stricter than rustc, which lets the
+                                // place's other fields be read afterwards, and the one
+                                // direction that stays a refusal rather than becoming a
+                                // second owner.
+                                self.move_out(place.local, span)?;
                             }
-                        }
+                            }
                         // A field of a temporary is copied out of it, and a copy of
                         // a field read through an address is a move out of a borrow
                         // rustc refuses (E0507): the guard's pointee still owns what
