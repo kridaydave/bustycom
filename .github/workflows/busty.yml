@@ -164,11 +164,24 @@ jobs:
     # no longer the tip is a late verdict, and a run that never verifies anything is a
     # missing one. What it must never be is ambiguous — the summary names the tip it
     # checked, when the burst settled and how long it waited.
+    #
+    # Standing down is a claim about a run that does not exist yet: that the landing now
+    # holding the tip has a run of its own which will verify it. This job used to assume
+    # that, and it is true of an ordinary burst — but a stand-down on that assumption was
+    # also a run that read `success` while measuring nothing, and on 15 Dec twenty landings
+    # (`48edc6f`..`43ba9df`) read `success` that way with `build` and `selftest` skipped
+    # throughout, so a corpus regression survives in that window still. Two things changed:
+    # `verdict` fails a run that stood down (so a stand-down is never green, and
+    # `superseded_by` lets that failure name the sha and the run that owns the tip), and the
+    # claim itself is now checked before it is made — this run stands down only once a run
+    # for the superseding tip is **queued or running**, and otherwise keeps its own
+    # verification open and verifies its own tree at the cap.
     if: github.event_name == 'push'
     runs-on: ubuntu-24.04
     timeout-minutes: 8
     outputs:
       verify: ${{ steps.wait.outputs.verify }}
+      superseded_by: ${{ steps.wait.outputs.superseded_by }}
     steps:
       - name: Wait for master's tip to settle, or stand down for a newer one
         id: wait
@@ -184,6 +197,7 @@ jobs:
           stable=0
           previous=""
           verify=yes
+          superseded_by=""
           while :; do
             now=$(date +%s)
             elapsed=$((now - started))
@@ -194,20 +208,33 @@ jobs:
               continue
             fi
             if [ "$tip" != "$mine" ]; then
-              verify=no
-              echo "superseded at ${elapsed}s: master is now ${tip:0:8} and this run was ${mine:0:8}"
-              break
-            fi
-            if [ "$tip" = "$previous" ]; then
-              stable=$((stable + 10))
+              # Ask for the run this stand-down is a claim about. A `queued` or `in_progress`
+              # run for the newer tip is proof it will be verified by somebody; a `completed`
+              # one is not, because it may itself be a run that stood down for a third
+              # landing. Until one is queued or running, the honest state is "the tip is
+              # covered by this run, late" rather than "the tip is covered by a run that does
+              # not exist", so the loop keeps going and the cap decides.
+              next=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs?head_sha=${tip}&per_page=20" \
+                --jq '[.workflow_runs[] | select(.status == "queued" or .status == "in_progress")] | first | if . == null then "" else "\(.id)=\(.status)" end' 2>/dev/null || true)
+              if [ -n "$next" ]; then
+                verify=no
+                superseded_by="$tip"
+                echo "superseded at ${elapsed}s: master is now ${tip:0:8}, and run ${next%%=*} is ${next#*=} for it, so this run stands down and that one verifies the tip"
+                break
+              fi
+              echo "poll at ${elapsed}s: master moved to ${tip:0:8} but no run for it is queued or running yet, so this landing keeps its own verification open instead of standing down into nothing"
             else
-              stable=0
-            fi
-            previous="$tip"
-            echo "poll at ${elapsed}s: tip is ${tip:0:8} (this run), stable for ${stable}s of ${SETTLE_S}s"
-            if [ "$stable" -ge "$SETTLE_S" ]; then
-              echo "settled at ${elapsed}s"
-              break
+              if [ "$tip" = "$previous" ]; then
+                stable=$((stable + 10))
+              else
+                stable=0
+              fi
+              previous="$tip"
+              echo "poll at ${elapsed}s: tip is ${tip:0:8} (this run), stable for ${stable}s of ${SETTLE_S}s"
+              if [ "$stable" -ge "$SETTLE_S" ]; then
+                echo "settled at ${elapsed}s"
+                break
+              fi
             fi
             if [ "$elapsed" -ge "$CAP_S" ]; then
               echo "the cap of ${CAP_S}s was reached with the tip still moving: verifying ${mine:0:8} anyway, and this run is a late verdict rather than a missing one"
@@ -216,14 +243,17 @@ jobs:
             sleep 10
           done
           echo "verify=$verify" >> "$GITHUB_OUTPUT"
+          echo "superseded_by=$superseded_by" >> "$GITHUB_OUTPUT"
           {
             echo "### landing verification"
             echo ""
             if [ "$verify" = "yes" ]; then
               echo "- verified tip: \`${mine:0:12}\` (this run)"
               echo "- burst settled after $(( $(date +%s) - started ))s of polling, window ${SETTLE_S}s, cap ${CAP_S}s"
+              echo "- lanes this run then gates: \`build\`, \`selftest\`"
             else
-              echo "- stood down: master's tip moved to a newer landing while this run waited, so this run verifies nothing and that landing's run verifies the tip"
+              echo "- **stood down: nothing was measured.** master's tip moved to \`${superseded_by:0:12}\` while this run waited, and that landing's run verifies it."
+              echo "- \`build\` and \`selftest\` do not run here, so this run holds no verdict on \`${mine:0:12}\`. \`verdict\` fails it rather than reporting a green run: this is a run that measured nothing, not a passing trunk run."
             fi
           } >> "$GITHUB_STEP_SUMMARY"
 
@@ -715,8 +745,24 @@ jobs:
     # and `memory` had `steps: []`. Making the lanes un-skippable is the first half of the
     # answer; this is the second, and it is the half that does not depend on any single
     # `if` being right. It runs on every event, reads what each required lane actually
-    # reported, and turns a silent skip into a red run — except on a landing that `settle`
-    # deliberately stood down, which is not a skip but a decision, and says so.
+    # reported, and turns a silent skip into a red run.
+    #
+    # It used to exempt the one skip `settle` makes on purpose — a landing superseded by a
+    # newer one — as "a decision, not a silent skip", and exit 0 on it. That exemption is
+    # what made twenty unverified trunk runs read `success` (`48edc6f`..`43ba9df`, 15 Dec):
+    # it is true that the tip is verified by the run that outlives the burst, and it is true
+    # that this run verified nothing, and the run record only said the first. A reader, a
+    # merge, or `derive` looking at this run sees `success`; the crew rule is the opposite —
+    # a required check that skips must fail the run — so the exemption is gone. A stand-down
+    # is red, the summary names the sha that superseded it and the lanes that did not run,
+    # and the run list says "this landing was not verified" instead of a green tick.
+    #
+    # The evidence is read from two places on purpose. `needs` reports what the workflow's
+    # graph implies; the run's own job list, from the API, reports what this run actually
+    # contains. A lane renamed, removed, or resolved away by a matrix is `skipped` in the
+    # first and absent in the second, and a check that reads only the graph believes
+    # whatever the graph says. An unreadable job list is a transient API failure, not
+    # evidence: it falls back to `needs` with a warning rather than manufacturing a red.
     if: always()
     needs: [settle, build, selftest, memory, in-process]
     runs-on: ubuntu-24.04
@@ -724,8 +770,10 @@ jobs:
     steps:
       - name: Fail when a required lane never started
         env:
+          GH_TOKEN: ${{ github.token }}
           EVENT_NAME: ${{ github.event_name }}
           SETTLE_VERIFY: ${{ needs.settle.outputs.verify }}
+          SUPERSEDED_BY: ${{ needs.settle.outputs.superseded_by }}
           LANE_BUILD: ${{ needs.build.result }}
           LANE_SELFTEST: ${{ needs.selftest.result }}
           LANE_MEMORY: ${{ needs.memory.result }}
@@ -735,15 +783,10 @@ jobs:
         shell: bash
         run: |
           set -uo pipefail
-          if [ "$EVENT_NAME" = "push" ] && [ "$SETTLE_VERIFY" = "no" ]; then
-            echo "this landing stood down: master's tip moved to a newer landing, so nothing here was verified and nothing here is claimed"
-            {
-              echo "### this landing stood down"
-              echo ""
-              echo "Nothing was measured: master's tip moved to a newer landing while this run waited for it to settle, and that landing's run verifies the tip. This is a decision, not a silent skip."
-            } >> "$GITHUB_STEP_SUMMARY"
-            exit 0
-          fi
+          # The lanes a run's verdict is made of on this event. `memory` is not in this list
+          # because it may skip by declaration, which the block below reads together with the
+          # declaration itself; these two are the trunk's own gate on every event.
+          must='build selftest'
           if [ "$LANE_BUILD" = "failure" ] || [ "$LANE_BUILD" = "cancelled" ]; then
             echo "the build did not pass ($LANE_BUILD): the run is already red for a real reason, and the lanes behind a red build are skipped by design rather than by accident"
             exit 0
@@ -777,7 +820,39 @@ jobs:
               *) bad="$bad memory=$LANE_MEMORY" ;;
             esac
           fi
+          # The run's own job list, as a second witness to the `needs` results above.
+          jobs="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?per_page=100" --jq '.jobs[] | "\(.name)=\(.conclusion)"' 2>/dev/null || true)"
+          if [ -z "$jobs" ]; then
+            echo "::warning::run $GITHUB_RUN_ID's own job list could not be read, so this verdict rests on the \`needs\` results alone; a lane that is absent from the run rather than skipped in it would go unseen on this run"
+          else
+            for lane in $must; do
+              case " $bad " in *" $lane="*) continue ;; esac
+              got="$(printf '%s\n' "$jobs" | awk -F= -v n="$lane" '$1 == n { c = $2 } END { print c }')"
+              case "${got:-}" in
+                success|failure|cancelled) ;;
+                '') bad="$bad $lane=absent" ;;
+                *) bad="$bad $lane=$got" ;;
+              esac
+            done
+          fi
           if [ -n "$bad" ]; then
+            # Two different failures share this one verdict. A lane that vanished is a
+            # defect in the workflow and says so; a looked-for stand-down is the tip being
+            # verified somewhere else, and the conclusion is the same either way — a run
+            # that measured nothing is not a passing run.
+            if [ "$EVENT_NAME" = "push" ] && [ "$SETTLE_VERIFY" = "no" ]; then
+              echo "::error::this landing verified nothing:$bad. It stood down because master's tip moved to ${SUPERSEDED_BY:0:8} while it waited, and that landing's run is the one that verifies the tip. A run that measured nothing is not a passing run, so this one fails."
+              {
+                echo "### this landing verified nothing"
+                echo ""
+                echo "Master's tip moved to \`${SUPERSEDED_BY:0:12}\` while this run waited for it to settle, so this run stood down and \`build\` and \`selftest\` never started. The tip is verified by the landing that superseded this one, not by this run — read that run's conclusion for the trunk's verdict."
+                echo ""
+                echo "Lanes that did **not** run here:$bad"
+                echo ""
+                echo "\`verdict\` fails this run for that. A conclusion of \`success\` on a run whose required lanes never started is read as a trunk verdict and is not one: twenty landings between \`48edc6f\` and \`43ba9df\` read \`success\` that way, and the corpus regression in that window was caught only by the one run that outlived the burst."
+              } >> "$GITHUB_STEP_SUMMARY"
+              exit 1
+            fi
             echo "::error::a required lane never started:$bad. A skipped required check reads as a pass, so this job turns the skip into a failure rather than letting a merge take a tree whose gate did not run."
             {
               echo "### a required lane never started"
@@ -789,6 +864,9 @@ jobs:
             exit 1
           fi
           echo "every required lane for a $EVENT_NAME run reported a verdict: build=$LANE_BUILD selftest=$LANE_SELFTEST memory=$LANE_MEMORY"
+          if [ -n "$jobs" ]; then
+            echo "this run's own job list agrees: $(printf '%s\n' "$jobs" | grep -E '^(build|selftest)=' | tr '\n' ' ')"
+          fi
           # The LLVM arm is not one of the required lanes and nothing here may fail on it:
           # it measures, on the second backend, what `selftest` measures on the default one.
           # It runs on **every** pull request, because it is the only lane that compiles a
