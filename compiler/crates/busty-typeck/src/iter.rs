@@ -36,10 +36,10 @@
 
 use busty_diag::Code;
 use busty_span::Span;
-use busty_store::{ElemTy, FloatTy, FnSig, IntTy, Ty};
+use busty_store::{DefId, ElemTy, FloatTy, FnSig, IntTy, Ty};
 use busty_syntax::{BinOp, ClosureExpr, ExprKind, ExprTree, MethodCallExpr};
 
-use crate::{refusal, Checker, LocalDecl, LocalId, TBlock, TExpr, TExprKind, TPlace, TStmt};
+use crate::{refusal, Checker, LocalDecl, LocalId, Lookup, TBlock, TExpr, TExprKind, TPat, TPlace, TStmt};
 
 /// The calls that name a sequence: the sources.
 const SOURCES: [&str; 2] = ["iter", "into_iter"];
@@ -60,12 +60,21 @@ enum Source {
     /// A range written at the receiver (`(0..n).find(..)`): the counter a
     /// `for` over a range already walks, with no sequence behind it.
     Range { start: TExpr, end: TExpr, inclusive: bool, elem: ElemTy },
+    /// A shipped text iterator as the head of a chain: `text.bytes().count()`,
+    /// `text.chars().map(f).collect()`. Unlike the three above, the sequence is
+    /// not a buffer this loop can index — the value carries its own cursor — so
+    /// the loop asks the type's `next()` for each item, which is the shape
+    /// `while let Some(x) = it.next() {}` already lowers to.
+    Text { value: TExpr, def: DefId, elem: ElemTy },
 }
 
 impl Source {
     fn elem(&self) -> ElemTy {
         match self {
-            Source::Slice { elem, .. } | Source::Vec { elem, .. } | Source::Range { elem, .. } => *elem,
+            Source::Slice { elem, .. }
+            | Source::Vec { elem, .. }
+            | Source::Range { elem, .. }
+            | Source::Text { elem, .. } => *elem,
         }
     }
 }
@@ -402,6 +411,15 @@ impl<'a> Checker<'a> {
                     };
                     Chain { source, item, steps: Vec::new(), prelude, bound }
                 }
+                // A shipped text iterator is a head: the sequence is the value's
+                // own cursor, so every adapter and consumer above it applies to the
+                // item its `next()` answers.
+                Ty::Adt(def) if self.text_iterator_elem(def).is_some() => {
+                    let elem = self.text_iterator_elem(def).expect("checked above");
+                    let source = Source::Text { value: receiver.clone(), def, elem };
+                    let item = self.item_of(&source, span)?;
+                    Chain { source, item, steps: Vec::new(), prelude: Vec::new(), bound: None }
+                }
                 _ => return Ok(None),
             },
             _ => return Ok(None),
@@ -596,6 +614,24 @@ match name.as_str() {
     /// (see this module's note), so a chain over numbers and plain structs is
     /// unchanged, and `into_iter()` over a vector owns its buffer and hands the
     /// value itself.
+    /// The item a shipped text iterator answers, when `def` is one of them:
+    /// `Bytes` yields the byte, `Chars` the scalar, `CharIndices` the pair of the
+    /// scalar's byte offset and the scalar. `None` is a type that is not one of
+    /// the three, which is how every other `Adt` receiver keeps whatever method
+    /// lookup was going to say about it.
+    fn text_iterator_elem(&mut self, def: DefId) -> Option<ElemTy> {
+        let builtins = &self.res.builtins;
+        if builtins.bytes == Some(def) {
+            Some(ElemTy::Int(IntTy::U8))
+        } else if builtins.chars == Some(def) {
+            Some(ElemTy::Char)
+        } else if builtins.char_indices == Some(def) {
+            Some(ElemTy::Tuple(self.store.intern_tuple(&[Ty::Int(IntTy::Usize), Ty::Char])))
+        } else {
+            None
+        }
+    }
+
     fn item_of(&mut self, source: &Source, span: Span) -> Result<ElemTy, ()> {
         let elem = source.elem();
         if !matches!(source, Source::Slice { .. }) || !self.copy_is_a_second_owner(elem.ty(self.store), 0) {
@@ -1737,6 +1773,33 @@ match name.as_str() {
             }
             Input::Source(Source::Vec { value, .. }) => {
                 TExprKind::ForVec { var, vec: Box::new(value.clone()), body: block }
+            }
+            // A text iterator owns its cursor, so the loop is the one
+            // `while let Some(item) = it.next() {}` builds: the iterator bound
+            // once before the loop and stepped in the condition, a `Some` bind
+            // that breaks on `None`. Both forms are already here — no MIR or
+            // codegen kind is added for this source.
+            Input::Source(Source::Text { value, def, .. }) => {
+                let it = self.mint(value.ty, true, span);
+                out.push(TStmt::Let { local: it, init: Some(value.clone()) });
+                let Lookup::Found(method, inst) = self.applicable_method(Ty::Adt(*def), "next", span, true) else {
+                    refusal(self.diags, span, "a text iterator whose `next` this build cannot name");
+                    return Err(());
+                };
+                let sig = self.shape_of_sig(&method.sig, &inst);
+                let Some(param) = sig.params.first().copied() else {
+                    refusal(self.diags, span, "a text iterator whose `next` takes no receiver");
+                    return Err(());
+                };
+                let recv = TExpr { ty: param, span, kind: TExprKind::Borrow { place: place(it), mutable: true } };
+                let step = TStmt::LetPat {
+                    pattern: TPat::OptionSome { local: var, by_ref: false },
+                    init: TExpr { ty: sig.ret, span, kind: TExprKind::Call { callee: method.def, inst, args: vec![recv] } },
+                    otherwise: Some(diverging(TExprKind::Break, span)),
+                };
+                let mut stmts = vec![step];
+                stmts.extend(block.stmts);
+                TExprKind::Loop { body: TBlock { stmts, tail: block.tail, ty: Ty::Unit, diverges: false } }
             }
             Input::Source(Source::Range { start, end, inclusive, .. }) => {
                 TExprKind::ForRange { var, start: Box::new(start.clone()), end: Box::new(end.clone()), inclusive: *inclusive, reversed: false, body: block }
