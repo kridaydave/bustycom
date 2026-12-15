@@ -1,24 +1,22 @@
-// kind = "refuse"
-// code = "BUSTY002"
+// kind = "pass"
 // stdout = "5\n"
 // exit = 0
 //
-// A field with no layout inside an **enum variant**: `Buffered { rest:
-// vec::IntoIter<&dyn E> }` is a vector of trait-object references, an element
-// shape this build does not carry. `anyhow` writes exactly this
-// (`ChainState::Buffered { rest: vec::IntoIter<&dyn StdError> }`, `chain.rs:22`).
+// A field inside an **enum variant**: `Buffered { rest: vec::IntoIter<&dyn E> }`
+// is a vector of trait-object references. `anyhow` writes exactly this
+// (`ChainState::Buffered { rest: vec::IntoIter<&dyn StdError> }`, `chain.rs:22`),
+// and `#1046` made a borrowed object a two-word element row, so the variant is
+// laid out and the program runs.
 //
-// The refusal has to be the missing construct, not an internal invariant, and it
-// has to name the field: before this row's change the same program read `BUSTY001
-// the fields of `Chain` could not be resolved`, at the enum's own line, naming
-// neither the field nor the variant. The `code` above is therefore the assertion —
-// a build that reported the bare internal code again would fail here even though
-// it still refused the program.
+// Before that the refusal was an internal invariant, not the missing construct:
+// the same program read `BUSTY001 the fields of `Chain` could not be resolved`,
+// at the enum's own line, naming neither the field nor the variant — and `#987`
+// made it `BUSTY002` naming the field. The surface is implemented now, so the row
+// is a `pass` row and compares rustc 1.100.1's bytes.
 //
-// The field is written through `alloc::vec::IntoIter`, whose expansion is what makes
-// it a `Vec` this build has no element shape for; the refusal for the element itself
-// is `vec/vec_of_vec_index_refused.rs`'s neighbour, `vec::<&dyn>` written directly.
-// The `stdout` and `exit` lines are what rustc does with this program.
+// The field is written through `alloc::vec::IntoIter`, whose expansion is what
+// makes it a `Vec`; the element itself is `vec_of_vec_index_refused.rs`'s
+// neighbour, `vec::<&dyn>` written directly.
 // ---
 extern crate alloc;
 

@@ -197,6 +197,11 @@ impl Code {
     /// A cast from a reference to a number, which rustc asks to be written
     /// through a raw pointer first (`&v as *const T as usize`).
     pub const CAST_REF_TO_INT: Code = Code("E0606");
+    /// An address cast to a `bool`: rustc's E0054, "cannot cast as".
+    pub const CAST_TO_BOOL: Code = Code("E0054");
+    /// An address cast to a `char`: rustc's E0604, which names the one type a
+    /// `char` may come from.
+    pub const CAST_TO_CHAR: Code = Code("E0604");
     /// `break`/`continue` with no enclosing loop.
     pub const BREAK_OUTSIDE_LOOP: Code = Code("E0268");
     /// An `if` with no `else` where the `then` arm's type is not `()`.

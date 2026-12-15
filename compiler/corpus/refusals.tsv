@@ -249,5 +249,6 @@ static_overflow_5.rs	BUSTY003	this arithmetic operation will overflow `i8`
 static_overflow_6.rs	BUSTY003	this arithmetic operation will overflow `u8`: a shift by 9
 static_overflow_7.rs	BUSTY003	this arithmetic operation will overflow `u8`: a shift by 9
 labelled_break_undeclared.rs	E0426	use of undeclared label
+labelled_break_from_expansion.rs	E0426	use of undeclared label
 compound_assignment_to_a_call.rs	BUSTY002	reading that place twice would evaluate it twice
 is_x86_feature_detected.rs	BUSTY002	which CPU features it has

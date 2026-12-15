@@ -2737,6 +2737,17 @@ pub trait Expand {
     /// compiler cannot expand must not reach a later phase half-expanded.
     fn expand_body(&mut self, body: &BodyTree, diags: &mut Diags) -> Option<BodyTree>;
 
+    /// The same expansion, asked as a question rather than as the phase's own
+    /// work: the driver reads a body it is about to hoist items out of, and the
+    /// item pass still has to report a refusal in its own words, at the item that
+    /// wrote the macro. So a refusal here leaves no trace — the bounds an engine
+    /// keeps (`halted`, the expansion counts) are exactly what a refusal spends,
+    /// and spending them here would silence the pass that owns the diagnostic.
+    /// An engine that keeps no state between calls needs no override.
+    fn probe_body(&mut self, body: &BodyTree, diags: &mut Diags) -> Option<BodyTree> {
+        self.expand_body(body, diags)
+    }
+
     /// Point the engine at the item whose body it is about to expand: a call in a
     /// body is in the scope the item was written or produced in, and an item a
     /// macro wrote carries that scope from the walk that wrote it.
@@ -5888,162 +5899,181 @@ pub fn parse_item_spanned(text: &str, at: Span, cfg: &CfgSet) -> Result<ItemTree
 /// items; cloning keeps this a read, so the body a caller parsed only to look
 /// inside it can be dropped whole.
 pub fn nested_items_here(body: &BodyTree) -> Vec<ItemTree> {
-    fn from_item(item: &ItemTree, out: &mut Vec<ItemTree>) {
+    let mut out = Vec::new();
+    walk_nested_items(body, &mut |item, _| out.push(item.clone()));
+    out
+}
+
+/// The same walk, with the block each item is written in: the span of the
+/// innermost block *expression* that holds it, and `None` for an item declared
+/// at the body's own top level.
+///
+/// rustc gives a block's items that block's scope, so two statements that each
+/// invoke a macro declaring `FN` are two declarations, and neither sees the
+/// other's. The block a macro expanded to is the node its items came from, so
+/// its span is the identity a later phase compares against — the span the item
+/// and the block were expanded at, not the item's own.
+pub fn nested_items_scoped(body: &BodyTree) -> Vec<(ItemTree, Option<Span>)> {
+    let mut out = Vec::new();
+    walk_nested_items(body, &mut |item, block| out.push((item.clone(), block)));
+    out
+}
+
+fn walk_nested_items(body: &BodyTree, each: &mut impl FnMut(&ItemTree, Option<Span>)) {
+    fn from_item(item: &ItemTree, block: Option<Span>, each: &mut impl FnMut(&ItemTree, Option<Span>)) {
         // The walk stops at the declaration: what is inside the item is the item's
         // own body — or its own module's list — and the driver walks that one when
         // it reaches the item, one scope deeper.
-        out.push(item.clone());
+        each(item, block);
     }
-    fn from_body(b: &BodyTree, out: &mut Vec<ItemTree>) {
+    fn from_body(b: &BodyTree, at: Option<Span>, each: &mut impl FnMut(&ItemTree, Option<Span>)) {
         for stmt in &b.stmts {
             match &stmt.form {
-                StmtForm::Item(item) => from_item(item, out),
+                StmtForm::Item(item) => from_item(item, at, each),
                 StmtForm::Let(l) => {
                     if let Some(init) = &l.init {
-                        from_expr(init, out);
+                        from_expr(init, at, each);
                     }
                 }
                 StmtForm::LetPat(l) => {
-                    from_expr(&l.init, out);
+                    from_expr(&l.init, at, each);
                     if let Some(otherwise) = &l.otherwise {
-                        from_expr(otherwise, out);
+                        from_expr(otherwise, at, each);
                     }
                 }
-                StmtForm::Expr(e) => from_expr(e, out),
+                StmtForm::Expr(e) => from_expr(e, at, each),
                 _ => {}
             }
         }
         if let Some(tail) = &b.tail {
-            from_expr(tail, out);
+            from_expr(tail, at, each);
         }
     }
-    fn from_expr(e: &ExprTree, out: &mut Vec<ItemTree>) {
+    fn from_expr(e: &ExprTree, at: Option<Span>, each: &mut impl FnMut(&ItemTree, Option<Span>)) {
         match &e.kind {
             ExprKind::Call(c) => {
                 for a in &c.args {
-                    from_expr(a, out);
+                    from_expr(a, at, each);
                 }
             }
-            ExprKind::Field(f) => from_expr(&f.base, out),
+            ExprKind::Field(f) => from_expr(&f.base, at, each),
             ExprKind::StructLit(s) => {
                 for (_, value, _) in &s.fields {
-                    from_expr(value, out);
+                    from_expr(value, at, each);
                 }
                 if let Some(value) = &s.rest {
-                    from_expr(value, out);
+                    from_expr(value, at, each);
                 }
             }
-            ExprKind::Unary(_, inner) => from_expr(inner, out),
+            ExprKind::Unary(_, inner) => from_expr(inner, at, each),
             ExprKind::Binary(_, l, r) => {
-                from_expr(l, out);
-                from_expr(r, out);
+                from_expr(l, at, each);
+                from_expr(r, at, each);
             }
-            ExprKind::Ref { inner, .. } | ExprKind::AddrOfRaw { inner, .. } => from_expr(inner, out),
+            ExprKind::Ref { inner, .. } | ExprKind::AddrOfRaw { inner, .. } => from_expr(inner, at, each),
             ExprKind::Array { elements } => {
                 for a in elements {
-                    from_expr(a, out);
+                    from_expr(a, at, each);
                 }
             }
             ExprKind::Tuple(items) => {
                 for a in items {
-                    from_expr(a, out);
+                    from_expr(a, at, each);
                 }
             }
             ExprKind::Repeat { value, len, .. } => {
-                from_expr(value, out);
-                from_expr(len, out);
+                from_expr(value, at, each);
+                from_expr(len, at, each);
             }
             ExprKind::VecLit { elements, repeat } => {
                 for a in elements {
-                    from_expr(a, out);
+                    from_expr(a, at, each);
                 }
                 if let Some(repeat) = repeat {
-                    from_expr(repeat, out);
+                    from_expr(repeat, at, each);
                 }
             }
             ExprKind::Index { base, index } => {
-                from_expr(base, out);
-                from_expr(index, out);
+                from_expr(base, at, each);
+                from_expr(index, at, each);
             }
             ExprKind::IndexAssign { base, index, value } => {
-                from_expr(base, out);
-                from_expr(index, out);
-                from_expr(value, out);
+                from_expr(base, at, each);
+                from_expr(index, at, each);
+                from_expr(value, at, each);
             }
             ExprKind::DerefAssign { place, value } => {
-                from_expr(place, out);
-                from_expr(value, out);
+                from_expr(place, at, each);
+                from_expr(value, at, each);
             }
-            ExprKind::Unsafe(inner) => from_expr(inner, out),
-            ExprKind::Cast(c) => from_expr(&c.value, out),
+            ExprKind::Unsafe(inner) => from_expr(inner, at, each),
+            ExprKind::Cast(c) => from_expr(&c.value, at, each),
             ExprKind::Range { start, end, .. } => {
                 if let Some(x) = start {
-                    from_expr(x, out);
+                    from_expr(x, at, each);
                 }
                 if let Some(x) = end {
-                    from_expr(x, out);
+                    from_expr(x, at, each);
                 }
             }
             ExprKind::For(f) => {
-                from_expr(&f.iter, out);
-                from_body(&f.body, out);
+                from_expr(&f.iter, at, each);
+                from_body(&f.body, at, each);
             }
             ExprKind::MethodCall(m) => {
-                from_expr(&m.receiver, out);
+                from_expr(&m.receiver, at, each);
                 for a in &m.args {
-                    from_expr(a, out);
+                    from_expr(a, at, each);
                 }
             }
-            ExprKind::Closure(c) => from_expr(&c.body, out),
+            ExprKind::Closure(c) => from_expr(&c.body, at, each),
             ExprKind::Match(m) => {
-                from_expr(&m.scrutinee, out);
+                from_expr(&m.scrutinee, at, each);
                 for arm in &m.arms {
                     if let Some(guard) = &arm.guard {
-                        from_expr(guard, out);
+                        from_expr(guard, at, each);
                     }
-                    from_expr(&arm.body, out);
+                    from_expr(&arm.body, at, each);
                 }
             }
             ExprKind::If(i) => {
-                from_expr(&i.cond, out);
-                from_body(&i.then, out);
+                from_expr(&i.cond, at, each);
+                from_body(&i.then, at, each);
                 if let Some(otherwise) = &i.otherwise {
-                    from_expr(otherwise, out);
+                    from_expr(otherwise, at, each);
                 }
             }
             ExprKind::While(w) => {
-                from_expr(&w.cond, out);
-                from_body(&w.body, out);
+                from_expr(&w.cond, at, each);
+                from_body(&w.body, at, each);
             }
-            ExprKind::Loop(l) => from_body(&l.body, out),
-            ExprKind::Block(b) => from_body(b, out),
-            ExprKind::Return(Some(inner)) => from_expr(inner, out),
-            ExprKind::Try(inner) => from_expr(inner, out),
-            ExprKind::Assign(a) => from_expr(&a.value, out),
+            ExprKind::Loop(l) => from_body(&l.body, at, each),
+            ExprKind::Block(b) => from_body(b, Some(e.span), each),
+            ExprKind::Return(Some(inner)) => from_expr(inner, at, each),
+            ExprKind::Try(inner) => from_expr(inner, at, each),
+            ExprKind::Assign(a) => from_expr(&a.value, at, each),
             ExprKind::Macro(m) => {
                 if let Some(first) = &m.first {
-                    from_expr(first, out);
+                    from_expr(first, at, each);
                 }
                 for a in &m.args {
-                    from_expr(a, out);
+                    from_expr(a, at, each);
                 }
             }
             ExprKind::Fmt(f) => {
                 if let FmtTarget::Writer(inner) = &f.target {
-                    from_expr(inner, out);
+                    from_expr(inner, at, each);
                 }
                 for piece in &f.pieces {
                     if let FmtPiece::Arg { expr: inner, .. } = piece {
-                        from_expr(inner, out);
+                        from_expr(inner, at, each);
                     }
                 }
             }
             _ => {}
         }
     }
-    let mut out = Vec::new();
-    from_body(body, &mut out);
-    out
+    from_body(body, None, each);
 }
 
 #[cfg(feature = "syn-frontend")]
@@ -7562,8 +7592,12 @@ fn block_tree_at<S: SpanSource>(block: &syn::Block, lines: &S, file: FileId, dep
     let mut tail = None;
     // A block's last expression with no semicolon is its value. syn keeps it as a
     // `Stmt::Expr` with `None` for the semicolon, so it is moved out here rather
-    // than typed as a statement whose value is dropped.
-    if let Some(syn::Stmt::Expr(expr, None)) = block.stmts.last().filter(|s| stmt_keeps(lines, s)) {
+    // than typed as a statement whose value is dropped. "Last" is the last
+    // *surviving* statement, not the last one written: a `#[cfg(any())]` block after
+    // the kept one is gone in rustc too, so the kept block becomes the tail —
+    // `{ #[cfg(all())] { true } #[cfg(any())] { false } }` is `true`, and taking
+    // `block.stmts.last()` left the body with no value at all.
+    if let Some(syn::Stmt::Expr(expr, None)) = block.stmts.iter().rev().find(|s| stmt_keeps(lines, s)) {
         let tree = expr_tree(expr, lines, file);
         stmts.pop();
         tail = Some(Box::new(tree));
@@ -11680,6 +11714,16 @@ impl Expand for BuiltinExpansion {
             true => None,
             false => Some(expanded),
         }
+    }
+
+    fn probe_body(&mut self, body: &BodyTree, diags: &mut Diags) -> Option<BodyTree> {
+        let (halted, expanded, tokens, included) = (self.halted, self.expanded, self.expanded_tokens, self.included);
+        let out = self.expand_body(body, diags);
+        self.halted = halted;
+        self.expanded = expanded;
+        self.expanded_tokens = tokens;
+        self.included = included;
+        out
     }
 }
 
