@@ -987,27 +987,11 @@ fn option_payload_place(place: &Place) -> Place {
 }
 
 /// The dereferences a reference scrutinee is read through before the patterns see
-/// it: rustc's default binding mode peels every reference layer, so a pattern over
-/// `&&Option<T>` matches the option itself and a payload borrowed out of it is the
-/// payload's own address rather than the address of a pointer to it.
+/// it, one per layer. [`busty_store::pattern_layers`] is the walk — shared with the
+/// checker and the backend — so a layer this build reads through is a dereference
+/// here and a load there, and none of the three can miss a shape the others have.
 fn scrutinee_derefs(store: &Store, ty: Ty) -> Vec<Projection> {
-    let mut projections = Vec::new();
-    let mut ty = ty;
-    loop {
-        let pointee = match ty {
-            Ty::Ref { def, .. } => Ty::Adt(def),
-            Ty::AppRef { app, .. } => Ty::App(app),
-            Ty::PrimRef { elem, .. } => elem.ty(store),
-            Ty::RefTo { pointee, .. } => match store.pointee_of(pointee) {
-                Some(pointee) => pointee,
-                None => break,
-            },
-            _ => break,
-        };
-        projections.push(Projection::Deref);
-        ty = pointee;
-    }
-    projections
+    store.pattern_layers(ty).iter().map(|_| Projection::Deref).collect()
 }
 
 /// Whether a pattern takes the matched value over: some binding of it by value

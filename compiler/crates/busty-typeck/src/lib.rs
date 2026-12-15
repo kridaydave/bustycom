@@ -11344,46 +11344,14 @@ self.is_place(base)
     /// scrutinee is. `None` means the scrutinee is not a reference and its patterns
     /// match it as it is.
     fn pattern_pointee(&self, ty: Ty) -> Option<(Ty, BindMode)> {
-        let mut ty = self.representative(ty);
-        let mut mode = BindMode::Value;
-        let mut peeled = false;
-        loop {
-            // A value carried inline — a tuple, a scalar — is a `PrimRef`, and the
-            // value behind it is the pointee its element names: `match &(a, b)`
-            // matches the tuple itself, as `match &opt` matches the option.
-            let (pointee, step) = match ty {
-                Ty::Ref { def, mutable } => (Ty::Adt(def), BindMode::of(mutable)),
-                Ty::AppRef { app, mutable } => (Ty::App(app), BindMode::of(mutable)),
-                Ty::RefTo { pointee, mutable } => match self.store.pointee_of(pointee) {
-                    Some(pointee) => (self.representative(pointee), BindMode::of(mutable)),
-                    None => break,
-                },
-                // A value carried inline — a tuple, a struct, an `Option` — is a
-                // `PrimRef`, and what is behind it is the pointee its element names:
-                // `match &(a, b)` matches the tuple itself, as `match &opt` matches
-                // the option. Only a shape whose patterns are structural is read
-                // through: those tests walk the place the dereference names — a
-                // `Discriminant`, an `OptionTag` — or need no test at all. A
-                // scalar's verdict is a literal or a range, and that test compares
-                // the matched local, which a peel would leave holding the address:
-                // `match &n { 0 => … }` would compare a pointer against 0 (never
-                // matching) and a `bool` one would trap on the arm the checker
-                // proved unreachable. So a scalar behind a reference keeps the
-                // `E0308` it had until those tests read the place.
-                Ty::PrimRef { elem, mutable } => match self.representative(elem.ty(self.store)) {
-                    pointee @ (Ty::Adt(_) | Ty::Tuple(_) | Ty::Option { .. }) => (pointee, BindMode::of(mutable)),
-                    _ => break,
-                },
-                _ => break,
-            };
-            mode = mode.and(step);
-            ty = pointee;
-            peeled = true;
-        }
-        match peeled {
-            true => Some((ty, mode)),
-            false => None,
-        }
+        let layers = self.store.pattern_layers(self.representative(ty));
+        let last = layers.last()?;
+        // The mode only ever narrows: the outermost reference sets it, a `&mut`
+        // underneath a `&` leaves it shared, and a `&` underneath a `&mut` takes
+        // the mutability away — which is why `&&mut T` and `&mut T` under a `&`
+        // both bind `&T`.
+        let mode = layers.iter().fold(BindMode::Value, |mode, layer| mode.and(BindMode::of(layer.mutable)));
+        Some((self.representative(last.ty), mode))
     }
 
     /// The type one reference layer names, for a reader that emits exactly one
@@ -11391,13 +11359,7 @@ self.is_place(base)
     /// answers every layer, which is what a pattern needs and what a single
     /// dereference would overreach.
     fn pattern_pointee_once(&self, ty: Ty) -> Option<Ty> {
-        match self.representative(ty) {
-            Ty::Ref { def, .. } => Some(Ty::Adt(def)),
-            Ty::AppRef { app, .. } => Some(Ty::App(app)),
-            Ty::RefTo { pointee, .. } => self.store.pointee_of(pointee).map(|pointee| self.representative(pointee)),
-            Ty::PrimRef { elem, .. } => Some(self.representative(elem.ty(self.store))),
-            _ => None,
-        }
+        self.store.reference_layers(self.representative(ty)).first().map(|layer| self.representative(layer.ty))
     }
 
     fn bind_generics_inner(

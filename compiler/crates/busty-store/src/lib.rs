@@ -1397,10 +1397,17 @@ impl ElemTy {
     }
 
     pub fn ty(self, store: &Store) -> Ty {
+        self.ty_in(&store.pointees)
+    }
+
+    /// [`ty`](Self::ty) against the pointee table alone, for a phase that holds the
+    /// table and not the store: the backend keeps `&[Ty]` beside its module rather
+    /// than the store the table was built from.
+    pub fn ty_in(self, pointees: &[Ty]) -> Ty {
         match self.inline() {
             Some(ty) => ty,
             None => match self {
-                ElemTy::Vec(id) | ElemTy::Option(id) => store.pointee_of(id).unwrap_or(Ty::Unit),
+                ElemTy::Vec(id) | ElemTy::Option(id) => pointees.get(id as usize).copied().unwrap_or(Ty::Unit),
                 _ => unreachable!("only a container element is out of line"),
             },
         }
@@ -1460,7 +1467,81 @@ impl ElemTy {
     }
 }
 
+impl Ty {
+    /// Whether this type is a reference: the four shapes [`reference_layers`]
+    /// reads through, in one place so a caller asking "is this one?" cannot answer
+    /// it with a list that has drifted from the walk's.
+    pub fn is_reference(self) -> bool {
+        matches!(self, Ty::Ref { .. } | Ty::AppRef { .. } | Ty::RefTo { .. } | Ty::PrimRef { .. })
+    }
+}
+
+/// One reference layer between a value and the value behind it: what the layer
+/// points at, and whether it is a `&mut` (a layer that may be written through).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct ReferenceLayer {
+    pub ty: Ty,
+    pub mutable: bool,
+}
+
+/// Every reference layer between `ty` and the value behind it, outermost first;
+/// empty when `ty` is not a reference.
+///
+/// This is the one answer to "what is behind this reference, if anything", and it
+/// is here rather than in each phase because three phases ask it — the checker
+/// decides what a pattern binds, MIR how many dereferences the scrutinee's place
+/// carries, and the backend how many pointer loads its tag and payload reads
+/// need — and four copies of the walk (one of them missing a shape) is what
+/// produced a wrong-code bug: `match &n { 0 }` printing `other` where rustc
+/// printed `zero`. `pointees` is the store's row table, which is where the
+/// pointee of a `&Option<T>` or a `&Vec<T>` lives; every other layer names its
+/// own pointee.
+pub fn reference_layers(ty: Ty, pointees: &[Ty]) -> Vec<ReferenceLayer> {
+    let mut layers = Vec::new();
+    let mut ty = ty;
+    loop {
+        let (pointee, mutable) = match ty {
+            Ty::Ref { def, mutable } => (Ty::Adt(def), mutable),
+            Ty::AppRef { app, mutable } => (Ty::App(app), mutable),
+            Ty::RefTo { pointee, mutable } => match pointees.get(pointee as usize).copied() {
+                Some(pointee) => (pointee, mutable),
+                None => break,
+            },
+            // A value carried inline — a tuple, a struct, an `Option` — is a
+            // `PrimRef`, and what is behind it is the pointee its element names.
+            Ty::PrimRef { elem, mutable } => (elem.ty_in(pointees), mutable),
+            _ => break,
+        };
+        layers.push(ReferenceLayer { ty: pointee, mutable });
+        ty = pointee;
+    }
+    layers
+}
+
+/// The layers a *pattern* over `ty` is read through: [`reference_layers`],
+/// stopping before a scalar.
+///
+/// A scalar's pattern verdict is a literal or a range, and those tests compare the
+/// matched *local* rather than the place a dereference names — the local a peel
+/// would leave holding an address. Read through, `match &n { 0 }` compared a
+/// pointer against 0 and never matched, and `match &b { true }` compared it
+/// against null and reached the arm the checker had proved unreachable, which the
+/// backend lowered to a trap. So a scalar behind a reference keeps the `E0308` it
+/// had until those tests read the place.
+pub fn pattern_layers(ty: Ty, pointees: &[Ty]) -> Vec<ReferenceLayer> {
+    let mut layers = reference_layers(ty, pointees);
+    if layers.last().is_some_and(|layer| is_scalar(layer.ty)) {
+        layers.pop();
+    }
+    layers
+}
+
+fn is_scalar(ty: Ty) -> bool {
+    matches!(ty, Ty::Int(_) | Ty::Float(_) | Ty::Bool | Ty::Char)
+}
+
 /// The auto-trait bounds written beside a trait object's own trait: `dyn
+/// StdError + Send + Sync`. They are a promise about the value that no vtable/// The auto-trait bounds written beside a trait object's own trait: `dyn
 /// StdError + Send + Sync`. They are a promise about the value that no vtable
 /// entry answers — every type this build names holds all three, so the object
 /// keeps one shape — and they are part of the type's identity all the same:
@@ -2644,6 +2725,18 @@ impl Store {
         self.pointees.get(index as usize).copied()
     }
 
+    /// Every reference layer between `ty` and the value behind it, outermost
+    /// first; empty when `ty` is not a reference. See [`reference_layers`].
+    pub fn reference_layers(&self, ty: Ty) -> Vec<ReferenceLayer> {
+        reference_layers(ty, &self.pointees)
+    }
+
+    /// The layers a *pattern* over `ty` is read through — [`reference_layers`],
+    /// stopping before a scalar. See [`pattern_layers`].
+    pub fn pattern_layers(&self, ty: Ty) -> Vec<ReferenceLayer> {
+        pattern_layers(ty, &self.pointees)
+    }
+
     /// The row a pointee type already has, for a reader that names a
     /// [`Ty::RefTo`] without being able to intern one: a phase after the checker
     /// (MIR lowering) builds the reference a written `&String` already has rather
@@ -2869,6 +2962,61 @@ impl Footprint for Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The one walk the checker, MIR and the backend read a pattern's scrutinee
+    /// through. Every shape it must answer, and the two rules a caller leans on: a
+    /// layer says whether it is `&mut`, and a scalar behind a reference is not read
+    /// through at all.
+    #[test]
+    fn the_reference_walk_answers_every_shape_once() {
+        fn share(store: &mut Store, ty: Ty) -> Ty {
+            Ty::RefTo { pointee: store.intern_pointee(ty), mutable: false }
+        }
+        let mut store = Store::new();
+        let file = store.add_file("a.rs", 10).unwrap();
+        let def = store.add_def(DefRow { file, ..DefRow::default() });
+        let tuple = store.intern_tuple(&[Ty::Int(IntTy::I64), Ty::Int(IntTy::I64)]);
+        let char_ref = share(&mut store, Ty::Char);
+        let inner = share(&mut store, Ty::Bool);
+        let twin = share(&mut store, inner);
+
+        // Not a reference: no layers, and a pattern matches the value itself.
+        assert!(store.reference_layers(Ty::Int(IntTy::I64)).is_empty());
+        assert!(store.pattern_layers(Ty::Int(IntTy::I64)).is_empty());
+
+        // A struct reference: one layer, and the mutability is the layer's own.
+        assert_eq!(
+            store.reference_layers(Ty::Ref { def, mutable: true }),
+            vec![ReferenceLayer { ty: Ty::Adt(def), mutable: true }]
+        );
+
+        // A reference to a value carried inline is a `PrimRef`, whose pointee is the
+        // element's own type — the shape a `&(i64, i64)` is.
+        assert_eq!(
+            store.reference_layers(Ty::PrimRef { elem: ElemTy::Tuple(tuple), mutable: false }),
+            vec![ReferenceLayer { ty: Ty::Tuple(tuple), mutable: false }]
+        );
+
+        // A reference inside a reference: both layers, outermost first.
+        assert_eq!(
+            store.reference_layers(twin),
+            vec![
+                ReferenceLayer { ty: inner, mutable: false },
+                ReferenceLayer { ty: Ty::Bool, mutable: false },
+            ]
+        );
+
+        // A scalar behind a reference keeps no layers for a *pattern*: its verdict
+        // is a literal or a range, and those tests compare the matched local rather
+        // than the place a dereference names. The raw walk still answers it, which
+        // is what a field read of a borrowed value wants.
+        assert_eq!(store.reference_layers(char_ref).len(), 1);
+        assert!(store.pattern_layers(char_ref).is_empty());
+        // The chain ends in a scalar, so the pattern walk stops at the layer above
+        // it and a pattern over `&&bool` sees `&bool` — a shape whose verdict this
+        // build refuses rather than compares against the local.
+        assert_eq!(store.pattern_layers(twin).len(), 1);
+    }
 
     #[test]
     fn the_hir_row_is_sixteen_bytes() {
