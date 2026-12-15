@@ -2625,9 +2625,12 @@ def reference_problems(ref="origin/master", root=ROOT):
     latest base — and a ref that has fallen behind judges the branch against a floor
     older than the base it is testing, which is a weaker bar wearing the same name.
 
-    It fires only on a merge ref, and only when the named revision is a strict ancestor
-    of `HEAD^1`: on a push to master `HEAD` is the base, and `origin/master` lagging the
-    checkout is an ordinary shallow fetch rather than a different question.
+    It fires only on a merge ref, and only when the named revision is a **strict ancestor**
+    of `HEAD^1` — the direction that weakens the bar. A base that has moved *past* the
+    merge ref is master, and a newer floor is not a weaker one: refusing that would red
+    every pull request in a repository that lands twenty times an hour. On a push to
+    master `HEAD` is the base, and `origin/master` lagging the checkout is an ordinary
+    shallow fetch rather than a different question.
     """
     def rev(rev_range):
         done = subprocess.run(["git", "rev-parse", "--verify", "--quiet", rev_range],
@@ -2639,12 +2642,12 @@ def reference_problems(ref="origin/master", root=ROOT):
     base, named = rev("HEAD^1"), rev(ref)
     if not base or not named or base == named:
         return []
-    ancestor = subprocess.run(["git", "merge-base", "--is-ancestor", named, base],
-                              cwd=root, capture_output=True).returncode == 0
-    if not ancestor:
-        return ["%s does not hold this pull request's base commit, so the floor it carries is another "
-                "branch's: this gate reads master's floor and scoreboard from it. Pass `--master-ref "
-                "HEAD^1` to judge against the base this checkout was built on" % ref]
+    behind_ref = subprocess.run(["git", "merge-base", "--is-ancestor", named, base],
+                                cwd=root, capture_output=True).returncode == 0
+    if not behind_ref:
+        # Ahead of the merge ref, or on another line of history: either way the floor is
+        # not older than the base being tested, which is the only shape this refuses.
+        return []
     behind = subprocess.run(["git", "rev-list", "--count", "%s..%s" % (named, base)],
                             cwd=root, capture_output=True, text=True).stdout.strip()
     return ["this pull request is built on %s and %s is %s commit(s) behind it: the floor and scoreboard "

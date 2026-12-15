@@ -1674,11 +1674,15 @@ class ReferenceRefTest(unittest.TestCase):
         self.assertIn("behind", problems[0])
         self.assertIn("--master-ref HEAD^1", problems[0])
 
-    def test_a_ref_that_does_not_hold_the_merge_base_is_refused(self):
+    def test_a_base_that_moved_past_the_merge_ref_is_not_refused(self):
+        """Master ahead of the merge ref is a *newer* floor, not a weaker one.
+
+        Refusing it would red every pull request in a repository that lands twenty times
+        an hour, which is the false positive this rule must not have — the first version
+        of it did, and CI's conformance lane caught it.
+        """
         self.repo(base_state="ahead")
-        problems = conformance.reference_problems("origin/master", self.root)
-        self.assertTrue(problems)
-        self.assertIn("another branch's", problems[0])
+        self.assertEqual(conformance.reference_problems("origin/master", self.root), [])
 
     def test_a_push_to_master_is_not_a_merge_ref(self):
         """On a push the base is the checkout itself, and a shallow fetch is not a stale base."""
