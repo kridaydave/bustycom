@@ -5764,12 +5764,29 @@ impl SpanSource for LineIndex<'_> {
 }
 
 #[cfg(feature = "syn-frontend")]
-struct SpanMap(Span);
+struct SpanMap<'a>(Span, Option<&'a CfgSet>);
 
 #[cfg(feature = "syn-frontend")]
-impl SpanSource for SpanMap {
+impl SpanMap<'_> {
+    /// Output no statement of which is filtered: a tree walked for its
+    /// expressions, where a `#[…]` run is carried rather than decided.
+    fn plain(span: Span) -> SpanMap<'static> {
+        SpanMap(span, None)
+    }
+}
+
+#[cfg(feature = "syn-frontend")]
+impl SpanSource for SpanMap<'_> {
     fn span_of(&self, _span: proc_macro2::Span, _file: FileId) -> Span {
         self.0
+    }
+
+    /// rustc judges a `#[cfg]` in a macro's output against the crate's own set: a
+    /// transcriber's `#[cfg(feature = "logging")] { … }` is dead when the feature is
+    /// off, exactly as the same block written in source is. `None` here kept every
+    /// gated statement an arm wrote.
+    fn cfg_set(&self) -> Option<&CfgSet> {
+        self.1
     }
 }
 
@@ -5785,7 +5802,7 @@ fn item_tree<S: SpanSource>(item: &syn::Item, lines: &S, file: FileId, cfg: &Cfg
 /// One parsed item that a macro produced: every span is the invocation's.
 #[cfg(feature = "syn-frontend")]
 fn item_tree_at(item: &syn::Item, at: Span, cfg: &CfgSet) -> Option<ItemTree> {
-    let mut tree = item_tree_spans(item, &SpanMap(at), at.file, cfg)?;
+    let mut tree = item_tree_spans(item, &SpanMap::plain(at), at.file, cfg)?;
     tree.origin = None;
     Some(tree)
 }
@@ -5833,7 +5850,7 @@ pub fn parse_items(tokens: &str, at: Span, cfg: &CfgSet) -> Result<Vec<ItemTree>
     Ok(file.items.iter().flat_map(|item| match item {
         // An `extern` block a macro wrote is positioned at the invocation, like
         // every other item the expansion carries.
-        syn::Item::ForeignMod(block) => foreign_trees(block, &SpanMap(at), at.file, cfg),
+        syn::Item::ForeignMod(block) => foreign_trees(block, &SpanMap::plain(at), at.file, cfg),
         _ => item_tree_at(item, at, cfg).into_iter().collect(),
     }).collect())
 }
@@ -5862,7 +5879,7 @@ impl syn::parse::Parse for ImplItemsReader {
 #[cfg(feature = "syn-frontend")]
 fn parse_impl_items(tokens: &str, at: Span, cfg: &CfgSet) -> Result<ImplItems, String> {
     let read = syn::parse_str::<ImplItemsReader>(tokens).map_err(|err| err.to_string())?;
-    Ok(impl_items(&read.0, &SpanMap(at), at.file, cfg))
+    Ok(impl_items(&read.0, &SpanMap::plain(at), at.file, cfg))
 }
 
 /// One item written in real source text, at real spans: the text is an item's
@@ -10954,7 +10971,7 @@ impl BuiltinExpansion {
         let walked = match syn::parse_str::<syn::Expr>(&expanded.to_string()) {
             Ok(parsed) => {
                 let literals = std::mem::take(&mut self.expansion_literals);
-                let tree = as_expansion(literals.clone(), || expr_tree(&parsed, &SpanMap(at), at.file));
+                let tree = as_expansion(literals.clone(), || expr_tree(&parsed, &SpanMap::plain(at), at.file));
                 let mut failed = false;
                 // The walk is inside the frame too: a macro this expansion calls
                 // parses its own output on top of it, and a literal the outer
@@ -11149,7 +11166,7 @@ impl BuiltinExpansion {
                 return None;
             }
         };
-        let tree = expr_tree(&parsed, &SpanMap(at), at.file);
+        let tree = expr_tree(&parsed, &SpanMap::plain(at), at.file);
         let mut failed = false;
         // Everything written in the fragment is resolved in the fragment: the file
         // this splice read was found beside the invoking file, and a relative path
@@ -11183,7 +11200,7 @@ impl BuiltinExpansion {
                 return None;
             }
         };
-        let tree = expr_tree(&parsed, &SpanMap(at), at.file);
+        let tree = expr_tree(&parsed, &SpanMap::plain(at), at.file);
         let mut failed = false;
         let expanded = self.with_splice_dir(included_dir(&resolved), |engine| engine.expr(&tree, diags, &mut failed, depth + 1));
         match failed {
@@ -11207,7 +11224,10 @@ impl BuiltinExpansion {
         let made = match syn::parse_str::<syn::Block>(&wrapped) {
             Ok(block) => {
                 let literals = std::mem::take(&mut self.expansion_literals);
-                let tree = as_expansion(literals.clone(), || block_tree(&block, &SpanMap(at), at.file));
+                let tree = as_expansion(literals.clone(), || {
+                    let lines = SpanMap(at, Some(&self.cfg));
+                    block_tree(&block, &lines, at.file)
+                });
                 let mut failed = false;
                 let mut body = as_expansion(literals, || self.block(&tree, diags, &mut failed, depth + 1));
                 if failed {
@@ -11292,7 +11312,34 @@ impl BuiltinExpansion {
                 }
             }
         }
-        BodyTree { stmts, tail: body.tail.as_ref().map(|tail| Box::new(self.expr(tail, diags, failed, depth))) }
+        // A macro call in the tail is a macro call in the *statement* slot it was
+        // written in, and rustc splices it there: the arm may write several
+        // statements and the block's value is the last of them. Expanding it as one
+        // expression instead read `memchr`'s `debug!` as `log!(log::debug!(…))`,
+        // whose `#[cfg(feature = "logging")]` block is a statement and not an
+        // expression — so the dead block was expanded and refused by name rather
+        // than dropped.
+        let tail = match body.tail.as_deref() {
+            None => None,
+            Some(call @ ExprTree { kind: ExprKind::Macro(_), .. }) => {
+                let mut spliced = self.statement(call, diags, failed, depth);
+                match (spliced.len(), spliced.pop()) {
+                    (1, Some(only)) => match only.form {
+                        StmtForm::Expr(expr) => Some(Box::new(expr)),
+                        form => {
+                            stmts.push(StmtTree { span: only.span, form });
+                            None
+                        }
+                    },
+                    _ => {
+                        stmts.extend(spliced);
+                        None
+                    }
+                }
+            }
+            Some(tail) => Some(Box::new(self.expr(tail, diags, failed, depth))),
+        };
+        BodyTree { stmts, tail }
     }
 
     /// A pattern's literal is an expression, so it is expanded like one. A macro
@@ -12937,7 +12984,7 @@ fn builtin_prelude_macro(name: &str, tokens: &proc_macro2::TokenStream, span: Sp
     let parse_arguments = || {
         syn::punctuated::Punctuated::<syn::Expr, syn::Token![,]>::parse_terminated.parse2(tokens.clone())
     };
-    let tree = |expr: &syn::Expr| expr_tree(expr, &SpanMap(span), span.file);
+    let tree = |expr: &syn::Expr| expr_tree(expr, &SpanMap::plain(span), span.file);
     match name {
         // A message macro: `panic!("…")` and the three the language defines to
         // stand for "this branch is not reached".
