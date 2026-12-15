@@ -11707,16 +11707,17 @@ mod tests {
     #[test]
     fn an_unsupported_construct_stops_at_typeck_with_a_coded_refusal() {
         for (body, named) in [
-            // `match`, structs, methods, plain closures, struct patterns and the
-            // bitwise operators are constructs this layer implements now, so the
-            // refused cases move one step up: a closure that captures a capture,
-            // and a nested pattern inside a tuple pattern, whose elements this
-            // build binds but does not destructure further.
+            // `match`, structs, methods, plain closures, struct patterns, the
+            // bitwise operators and a tuple element that is itself a pattern
+            // (`let ((a, b), c) = t`, #995) are constructs this layer implements
+            // now, so the refused cases move one step up: a closure that captures
+            // a capture, and a binding that names part of a pattern (`x @ (a, b)`)
+            // inside a tuple pattern, which is a shape rustc accepts.
             (
                 "fn main() { let n = 1; let outer = |x: i32| { let inner = |y: i32| y + n; x + inner(1) }; }",
                 "a closure that captures",
             ),
-            ("fn main() { let t = ((1, 2), 3); let ((a, b), c) = t; }", "a nested pattern"),
+            ("fn main() { let t = ((1, 2), 3); let (x @ (a, b), c) = t; }", "a binding of part of a pattern"),
         ] {
             let path = write_crate(body);
             let inv = inv_for(&path, "--emit=metadata");
