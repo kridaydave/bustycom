@@ -3884,6 +3884,31 @@ impl Builder<'_> {
                 self.assign(dest, Rvalue::CowView(operand));
                 Ok(Operand::Copy(dest))
             }
+            // `cow[..]` / `(**cow)[..]`: the view is built first and the range is
+            // taken of it. The view is two words with nothing to release, so the
+            // slot holding it needs no drop; a missing end is the view's length,
+            // which is the same `Len` the place-based `SliceRange` reads.
+            TExprKind::CowSliceRange { view, start, end, inclusive } => {
+                let view = self.lower_expr(view)?;
+                let slot = self.temp(Ty::Str);
+                self.assign(slot, Rvalue::Use(view));
+                let base = Place { local: slot, projections: Vec::new() };
+                let start = match start {
+                    Some(start) => self.lower_expr(start)?,
+                    None => Operand::Int(0, Ty::Int(IntTy::Usize)),
+                };
+                let end = match end {
+                    Some(end) => self.lower_expr(end)?,
+                    None => {
+                        let len = self.temp(Ty::Int(IntTy::Usize));
+                        self.assign(len, Rvalue::Len(base.clone()));
+                        Operand::Copy(len)
+                    }
+                };
+                let temp = self.temp(expr.ty);
+                self.assign(temp, Rvalue::SliceRange { base, start, end, inclusive: *inclusive });
+                Ok(Operand::Copy(temp))
+            }
             TExprKind::OptionIntoIter { option } => {
                 let value = self.lower_expr(option)?;
                 let held = self.temp(option.ty);
