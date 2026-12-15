@@ -1656,6 +1656,8 @@ const CORE_STR: &str = r#"
     /// `ParseError` below. A parser in a crate answers it with its own error type,
     /// which is how `semver`'s `Version` implements it.
     pub mod str {
+        use crate::std::result::Result;
+
         pub struct ParseError {
             pub code: i64,
         }
@@ -3216,6 +3218,8 @@ const ALLOC_VEC_INTO_ITER: &str = r#"    pub mod vec {
 
 const CORE_PRELUDE_AFTER_ALLOC_VEC: &str = r#"
     pub mod string {
+        use crate::std::result::Result;
+
         /// `alloc::string::ToString`: declared so the import resolves; the
         /// blanket `Display` impl rustc gives it is not written here, because
         /// a `&self` receiver on a type parameter is refused at resolve in
@@ -3224,9 +3228,65 @@ const CORE_PRELUDE_AFTER_ALLOC_VEC: &str = r#"
         pub trait ToString {
             fn to_string(&self) -> String;
         }
+
     }
 
     pub mod boxed {}
+"#;
+
+/// The `alloc::string` constructors that take a byte buffer, and the failure they
+/// report. Spliced only when the crate reaches the text surface: `FromUtf8Error`
+/// names `std::str::Utf8Error`, and `std::str` is demand-gated (#703), so this
+/// block and `wants.text` are one decision — a crate that calls
+/// `String::from_utf8` writes `from_utf8`, which is in `TEXT_NAMES`.
+const ALLOC_STRING_BYTES: &str = r#"    pub mod string_bytes {
+        use crate::std::result::Result;
+
+        /// `alloc::string::FromUtf8Error`: the buffer that was not text, and
+        /// where its text ran out. rustc moves the buffer out of the failed
+        /// `String` and hands it back here, which is how a caller retries with a
+        /// lossy read.
+        pub struct FromUtf8Error {
+            bytes: Vec<u8>,
+            error: crate::std::str::Utf8Error,
+        }
+
+        impl FromUtf8Error {
+            /// The bytes the conversion was given, back in the caller's hands.
+            pub fn into_bytes(self) -> Vec<u8> {
+                self.bytes
+            }
+
+            /// The same bytes, borrowed.
+            pub fn as_bytes(&self) -> &[u8] {
+                &self.bytes
+            }
+
+            /// Where inside them the text stopped being UTF-8.
+            pub fn utf8_error(&self) -> crate::std::str::Utf8Error {
+                self.error
+            }
+        }
+
+        /// `String::from_utf8`: the buffer's text, checked. rustc moves the
+        /// allocation into the answer and this build copies its bytes into a
+        /// `String` of its own — the same value and the same failure for every
+        /// program that does not read the allocation by address.
+        pub fn from_utf8(bytes: Vec<u8>) -> Result<String, FromUtf8Error> {
+            match crate::std::str::from_utf8(&bytes) {
+                Result::Ok(text) => Result::Ok(String::from(text)),
+                Result::Err(error) => Result::Err(FromUtf8Error { bytes: bytes, error: error }),
+            }
+        }
+
+        /// `String::from_utf8_unchecked`: the caller has vouched that the bytes
+        /// are text. rustc reuses the allocation; this build copies the bytes,
+        /// for the reason `from_utf8` above does.
+        pub unsafe fn from_utf8_unchecked(bytes: Vec<u8>) -> String {
+            let text = crate::std::str::from_utf8_unchecked(&bytes);
+            String::from(text)
+        }
+    }
 "#;
 
 /// The `alloc` crate's `rc` module, spliced only when `std::rc` is.
@@ -3871,6 +3931,8 @@ fn splice_floor(wants: Floor) -> String {
             + stripped(CORE_PRELUDE_AFTER_MARKER)
             + if wants.exact_size { stripped(CORE_EXACT_SIZE_ITER) } else { 0 }
             + stripped(CORE_PRELUDE_AFTER_EXACT_SIZE_ITER)
+            + if wants.text { stripped(CORE_STR) } else { 0 }
+            + if wants.text { stripped(ALLOC_STRING_BYTES) } else { 0 }
             + if wants.scalar_rows { stripped(CORE_SCALAR_ROWS) } else { 0 }
             + stripped(CORE_PRELUDE_AFTER_SCALARS)
             + if wants.casemap { stripped(CORE_CASEMAP) } else { 0 }
@@ -3931,6 +3993,7 @@ fn splice_floor(wants: Floor) -> String {
     }
     if wants.text {
         crate::prelude::push_without_comment_lines(&mut text, CORE_STR);
+        crate::prelude::push_without_comment_lines(&mut text, ALLOC_STRING_BYTES);
     }
     if wants.ptr {
         crate::prelude::push_without_comment_lines(&mut text, CORE_PTR);
