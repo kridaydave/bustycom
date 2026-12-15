@@ -2761,6 +2761,36 @@ impl Resolution {
         self.traits.iter().find(|decl| decl.builtin && decl.name == name).map(|decl| decl.def)
     }
 
+    /// The def of a trait rustc's prelude carries, by its bare name, made on
+    /// demand. `None` for a name the prelude does not name.
+    ///
+    /// A prelude trait reaches a `Trait::method(…)` path with no `use` to bind it
+    /// and no `impl` to materialise its row first — `Default::default()`,
+    /// `ToString::to_string(&v)`. The prelude flag is the whole gate: `Borrow` is
+    /// not in it, so a bare `Borrow::borrow` stays the `E0433` rustc reports.
+    pub fn prelude_trait_def(&mut self, store: &mut Store, name: &str) -> Option<DefId> {
+        if !prelude_trait_name(name) {
+            return None;
+        }
+        Some(ensure_builtin_trait(store, self, name))
+    }
+
+    /// The receiver shape of one member of a trait, when the trait names that
+    /// member: `Some(None)` for an associated function that takes no receiver.
+    ///
+    /// A provided member the row does not declare still belongs to the trait, and
+    /// the area carrying the trait writes rustc's own signature for it — the same
+    /// table an `impl` override is judged against. `ToString::to_string` is one.
+    pub fn trait_member_receiver(
+        &mut self,
+        store: &mut Store,
+        trait_def: DefId,
+        item: &str,
+    ) -> Option<Option<ReceiverKind>> {
+        let decl = self.trait_of(trait_def)?.clone();
+        trait_member_signature(store, self, &decl, item).map(|(receiver, _, _)| receiver)
+    }
+
     /// What a subject yields under `IntoIterator`, for the shapes this build's `for`
     /// lowering walks directly: a `Vec<T>` and a `[T; N]` yield their element. Those
     /// shapes are the trait's impls here — there is no `impl` block to write them in,
