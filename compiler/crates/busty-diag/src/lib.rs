@@ -231,6 +231,12 @@ impl Code {
     /// `#[derive(Default)]` on an enum with no `#[default]` variant: rustc's own
     /// code for a derive that needs to be told which variant is the empty one.
     pub const NO_DEFAULT_VARIANT: Code = Code("E0665");
+    /// A `#[default]` written where rustc's derive cannot read it: on a variant
+    /// that is not a unit variant, or on two variants of one enum. rustc reports
+    /// both with no code at all, so this build carries one here for the same
+    /// reason [`UNCODED`] exists — a build system classifies on the
+    /// code, and the sentence is rustc's.
+    pub const DEFAULT_VARIANT_MISPLACED: Code = Code("BUSTY006");
     /// A call through a closure value with the wrong number of arguments. A named
     /// function's arity error is `E0061`; a closure's is this one.
     pub const CLOSURE_WRONG_ARG_COUNT: Code = Code("E0057");

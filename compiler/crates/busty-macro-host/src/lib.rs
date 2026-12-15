@@ -137,6 +137,9 @@ pub enum ErrorCode {
     ApiNotImplemented,
     /// The macro emitted an error diagnostic.
     MacroDiagnostic,
+    /// The host speaks a different release of the bridge protocol than this
+    /// compiler, so it is never handed a dylib to load.
+    ProtocolMismatch,
     /// A process-mode host exited without answering.
     HostExited,
     /// The macro printed so much to the host's stdout that the client could not
@@ -159,6 +162,7 @@ impl ErrorCode {
             ErrorCode::Panicked => "host/macro-panicked",
             ErrorCode::ApiNotImplemented => "host/api-not-implemented",
             ErrorCode::MacroDiagnostic => "host/macro-diagnostic",
+            ErrorCode::ProtocolMismatch => "host/protocol-mismatch",
             ErrorCode::HostExited => "host/host-exited",
             ErrorCode::Flooded => "host/flooded",
         }
@@ -177,6 +181,7 @@ impl ErrorCode {
             "host/macro-panicked" => ErrorCode::Panicked,
             "host/api-not-implemented" => ErrorCode::ApiNotImplemented,
             "host/macro-diagnostic" => ErrorCode::MacroDiagnostic,
+            "host/protocol-mismatch" => ErrorCode::ProtocolMismatch,
             "host/host-exited" => ErrorCode::HostExited,
             "host/flooded" => ErrorCode::Flooded,
             _ => return None,
@@ -248,8 +253,9 @@ impl ProcMacroCrate {
     ///
     /// # Safety
     ///
-    /// The caller must own both preconditions; neither is checked here, and a
-    /// violation can crash this process or corrupt it silently:
+    /// The caller must own the first precondition; the second is checked on the
+    /// compiler's path before this is reached, and is still the caller's to keep
+    /// when it is called directly:
     ///
     /// - **The code in `path` may run in this process.** A dylib runs arbitrary
     ///   code at load and again on every expansion, exactly as linking it would.
@@ -259,11 +265,17 @@ impl ProcMacroCrate {
     /// - **The dylib was built by the same rustc generation as this host.** The
     ///   declaration slice is read through the `proc_macro` crate's ABI, which is
     ///   version-locked: a dylib built by a different release can abort the host
-    ///   on expansion, or expand and misbehave with no diagnostic at all. Nothing on
-    ///   this path verifies the dylib's release — the symbol shape is checked and
-    ///   the release is recorded in the measurement, but the compiler cannot read
-    ///   a release out of the dylib's protocol, so the caller carries the pin.
-    ///   `docs/proc-macro-hosting.md` states this as a limit.
+    ///   on expansion, or expand and misbehave with no diagnostic at all. The
+    ///   dylib's own protocol names a crate, not a compiler, so there is no release
+    ///   to read out of the file. What establishes the generation instead is
+    ///   [`process::ONE_RELEASE`] on the pipe: the host and the compiler that
+    ///   spawned it compare [`process::identity`] — this crate's version, the
+    ///   protocol's version and the release each side was built by — before a
+    ///   request is served, and a host from another generation is refused rather
+    ///   than handed a dylib. The compiler builds the dylib with its own pinned
+    ///   toolchain, so a host that is this compiler's release is a host this
+    ///   dylib's bridge was linked against. A caller who loads a dylib directly,
+    ///   as the tests and the measurement do, owns the generation itself.
     ///
     /// What is checked here: the declarations symbol exists with rustc's
     /// documented shape (`*const &'static [ProcMacro]`), it is not null, and the

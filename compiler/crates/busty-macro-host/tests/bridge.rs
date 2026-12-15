@@ -236,6 +236,13 @@ fn the_process_transport_answers_like_the_library() {
     let mut host = HostProcess::spawn(&binary).expect("the host starts");
     let listed = host.request(&Request::list(common::fixture())).expect("the host lists");
     assert!(listed.ok, "{:?}", listed.error);
+    // The matched arm of the identifier: this host is this compiler's release, and
+    // it says so in the answer that was accepted.
+    assert_eq!(
+        listed.protocol.as_deref(),
+        Some(busty_macro_host::process::identity()),
+        "the host did not name this compiler's release"
+    );
     assert!(listed.macros.iter().any(|(name, kind)| name == "Greeting" && *kind == MacroKind::Derive));
     assert!(listed.peak_vm_hwm_kb.is_some(), "the host reports its own peak");
 
@@ -316,4 +323,162 @@ fn a_measure_stage_that_expanded_nothing_exits_non_zero() {
     assert_eq!(busty_macro_host::json::field(&reading, "expansions"), Some("0"));
     assert!(busty_macro_host::json::field(&reading, "error").is_some(), "{stdout}");
     assert!(!output.status.success(), "a zero-expansion stage exited 0: {stdout}");
+}
+
+/// One line of the process protocol, written and its answer read back.
+///
+/// The tests below drive the host as the compiler does — one request line, one
+/// answer behind the record separator — because the identifier is a property of
+/// that line and not of any function one end calls.
+fn exchange(
+    stdin: &mut impl std::io::Write,
+    stdout: &mut impl std::io::BufRead,
+    request: &str,
+    seq: u64,
+) -> busty_macro_host::process::Response {
+    writeln!(stdin, "{request}").expect("the request line is written");
+    stdin.flush().expect("the request line is flushed");
+    let mut line = String::new();
+    stdout.read_line(&mut line).expect("an answer line");
+    busty_macro_host::process::Response::parse_for(line.trim_end(), seq)
+        .unwrap_or_else(|| panic!("no answer to request {seq} in {line:?}"))
+}
+
+/// An executable file that speaks one answer and stops: a host from another
+/// release, as far as the client can tell.
+#[cfg(unix)]
+fn stub_host(name: &str, answer: &str) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = std::env::temp_dir().join(format!("busty-macro-host-tests-stub-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("a scratch directory");
+    let path = dir.join(name);
+    // The answer is framed the way the host frames it: a record separator, then
+    // one line of the object. `printf` writes the escape, the shell writes nothing
+    // else, and the client's framing rules are the ones being tested.
+    std::fs::write(&path, format!("#!/bin/sh\nread line\nprintf '{}\\n'\n", answer))
+        .expect("the stub script");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("the stub is executable");
+    path
+}
+
+#[test]
+fn a_request_from_another_release_is_refused_before_the_dylib_is_opened() {
+    use busty_macro_host::process::{identity, Response, RECORD_SEPARATOR};
+    let binary = std::path::PathBuf::from(env!("CARGO_BIN_EXE_busty-macro-host"));
+    // The path is a file that is not a proc-macro crate, so the *only* way this
+    // request can be refused under `host/not-a-proc-macro-crate` is for the loader
+    // to have run. Which code comes back is therefore the evidence about order.
+    let plain = std::env::temp_dir().join(format!("busty-macro-host-tests-plain-{}", std::process::id()));
+    std::fs::create_dir_all(&plain).expect("a scratch directory");
+    let not_a_dylib = plain.join("plain.bin");
+    std::fs::write(&not_a_dylib, b"not a dylib, and not a proc-macro crate\0").expect("the scratch file");
+
+    let mut child = std::process::Command::new(&binary)
+        .arg("serve")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("the host starts");
+    let mut stdin = child.stdin.take().expect("a piped stdin");
+    let mut stdout = std::io::BufReader::new(child.stdout.take().expect("a piped stdout"));
+
+    let foreign = "busty-macro-host 0.0.1 protocol 1 rustc 0.0.1";
+    let request = format!(
+        "{{\"seq\":1,\"protocol\":\"{foreign}\",\"op\":\"derive\",\"dylib\":\"{}\",\"name\":\"Greeting\",\
+         \"input\":\"struct Greeter;\"}}",
+        not_a_dylib.display()
+    );
+    let refused = exchange(&mut stdin, &mut stdout, &request, 1);
+    assert!(!refused.ok, "a request from another release was served: {refused:?}");
+    let error = refused.error.expect("a refusal");
+    assert_eq!(error.code, ErrorCode::ProtocolMismatch, "{}", error.message);
+    assert!(error.message.contains(foreign), "the refusal does not name the client's release: {}", error.message);
+    assert!(error.message.contains(identity()), "the refusal does not name this host: {}", error.message);
+    assert!(
+        error.message.contains(busty_macro_host::process::ONE_RELEASE),
+        "the refusal does not state the contract: {}",
+        error.message
+    );
+
+    // The same file, named by a request that speaks this release: the loader runs
+    // and refuses it as what it is. Without this half, the assertion above would
+    // pass on a host that refused everything.
+    let request = format!(
+        "{{\"seq\":2,\"protocol\":\"{}\",\"op\":\"derive\",\"dylib\":\"{}\",\"name\":\"Greeting\",\
+         \"input\":\"struct Greeter;\"}}",
+        identity(),
+        not_a_dylib.display()
+    );
+    let loaded = exchange(&mut stdin, &mut stdout, &request, 2);
+    assert!(!loaded.ok);
+    assert_eq!(
+        loaded.error.as_ref().expect("a refusal").code,
+        ErrorCode::NotAProcMacroCrate,
+        "the loader did not run for a request that agreed: {loaded:?}"
+    );
+    let _ = child.kill();
+    let _ = child.wait();
+    assert_eq!(RECORD_SEPARATOR, '\u{1e}');
+    assert!(Response::parse_for(&format!("{RECORD_SEPARATOR}{{\"seq\":9,\"ok\":true}}"), 9).is_some());
+}
+
+#[test]
+fn a_request_from_a_client_that_names_no_release_is_refused() {
+    let binary = std::path::PathBuf::from(env!("CARGO_BIN_EXE_busty-macro-host"));
+    let mut child = std::process::Command::new(&binary)
+        .arg("serve")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("the host starts");
+    let mut stdin = child.stdin.take().expect("a piped stdin");
+    let mut stdout = std::io::BufReader::new(child.stdout.take().expect("a piped stdout"));
+    let request = "{\"seq\":1,\"op\":\"list\",\"dylib\":\"/nonexistent/libnope.so\"}";
+    let refused = exchange(&mut stdin, &mut stdout, request, 1);
+    let error = refused.error.expect("a refusal");
+    assert_eq!(error.code, ErrorCode::ProtocolMismatch, "{}", error.message);
+    assert!(error.message.contains("sent no release identifier"), "{}", error.message);
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+#[cfg(unix)]
+#[test]
+fn an_answer_from_a_host_of_another_release_is_refused() {
+    // A host from another release is a different *build* of this binary, and this
+    // test cannot start a second build of itself. The foreign end is therefore a
+    // script that speaks the one-line protocol and claims another identifier: the
+    // refusal under test is the client's, which is the side that has to catch a
+    // stale `busty-macro-host` left beside a newer `bustc`.
+    let foreign = "busty-macro-host 0.0.1 protocol 1 rustc 0.0.1";
+    let stub = stub_host(
+        "other-release.sh",
+        &format!(
+            "\\036{{\"seq\":1,\"ok\":true,\"protocol\":\"{foreign}\",\"macros\":\"derive:Greeting\"}}"
+        ),
+    );
+    let mut host = HostProcess::spawn(&stub).expect("the stub starts");
+    let error = host.request(&Request::list(common::fixture())).expect_err("another release is not this one");
+    assert_eq!(error.code, ErrorCode::ProtocolMismatch, "{}", error.message);
+    assert!(error.message.contains(foreign), "{}", error.message);
+    assert!(
+        error.message.contains(busty_macro_host::process::identity()),
+        "the refusal does not name this compiler: {}",
+        error.message
+    );
+    assert!(error.message.contains(stub.to_string_lossy().as_ref()), "{}", error.message);
+}
+
+#[cfg(unix)]
+#[test]
+fn an_answer_from_a_host_that_names_no_release_is_refused() {
+    // The failure this covers is a host binary from before the identifier existed:
+    // it answers correctly and there is nothing in the answer to place it by.
+    let stub = stub_host("silent.sh", "\\036{\"seq\":1,\"ok\":true,\"macros\":\"derive:Greeting\"}");
+    let mut host = HostProcess::spawn(&stub).expect("the stub starts");
+    let error = host.request(&Request::list(common::fixture())).expect_err("an unplaced host is not trusted");
+    assert_eq!(error.code, ErrorCode::ProtocolMismatch, "{}", error.message);
+    assert!(error.message.contains("answered without a release identifier"), "{}", error.message);
 }

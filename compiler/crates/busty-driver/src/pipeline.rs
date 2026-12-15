@@ -1821,24 +1821,128 @@ const CORE_STR: &str = r#"
             }
         }
 
+        /// Where the scalar ending at `end` begins: a UTF-8 continuation byte
+        /// (`0b10xxxxxx`) carries no lead, so walking back from `end - 1` stops
+        /// on the byte that heads the scalar. Text here is valid UTF-8 by
+        /// construction, so the walk always stops, and a four-byte scalar costs
+        /// three steps. A backward step needs this because a scalar's length is
+        /// written on its first byte, which is the byte a walk from the front
+        /// reads and a walk from the end does not.
+        fn scalar_start(text: &str, end: usize) -> usize {
+            let bytes = text.as_bytes();
+            let mut at = end - 1;
+            while at > 0 && (bytes[at] & 0xC0) == 0x80 {
+                at -= 1;
+            }
+            at
+        }
+
         /// `core::str::CharIndices`: the byte index and scalar at each step of
         /// a text, with the unconsumed remainder under `as_str`. A struct of
-        /// the text and the next index, walked by its own `next` — there is
-        /// no `Iterator` trait here for it to implement, so `next` is an
-        /// inherent method and a `for` loop over one is not its shape.
+        /// the text and the two ends of what is left, an `Iterator` over the pair
+        /// below — the walk a `for` loop and a bound both reach — and the step is
+        /// the scalar's own **byte** length, so the index counts bytes: in `"éa"`
+        /// the `a` sits at 2, and not at 1. The window
+        /// has two bounds rather than one because a step from either end must
+        /// leave the other alone: `next` moves `index` up, `next_back` moves
+        /// `end` down, and `index >= end` is what "spent" means to both.
         #[derive(Clone, Debug)]
         pub struct CharIndices<'a> {
             text: &'a str,
             index: usize,
+            end: usize,
         }
 
         impl<'a> CharIndices<'a> {
             pub fn as_str(&self) -> &'a str {
-                &self.text[self.index..]
+                &self.text[self.index..self.end]
             }
 
+            /// The one step, written once: this inherent spelling and the
+            /// `Iterator` impl below are the same walk, so the method every
+            /// existing caller names forwards to the impl rather than repeating
+            /// its body.
             pub fn next(&mut self) -> Option<(usize, char)> {
-                if self.index >= self.text.len() {
+                super::iter::Iterator::next(self)
+            }
+
+            /// rustc's `DoubleEndedIterator::next_back`: the scalar whose bytes
+            /// end at `end`, answered with the byte offset a walk from the front
+            /// would have reported for it, so the two directions agree on the
+            /// index and not only on the scalar.
+            pub fn next_back(&mut self) -> Option<(usize, char)> {
+                if self.index >= self.end {
+                    return None;
+                }
+                let start = scalar_start(self.text, self.end);
+                let (c, _len) = decode_at(self.text, start);
+                self.end = start;
+                Some((start, c))
+            }
+
+            pub fn peekable(self) -> PeekableCharIndices<'a> {
+                PeekableCharIndices { inner: self, peeked: None }
+            }
+
+            /// `Iterator::count` and the other consumers below are rustc's
+            /// *provided* methods, reached there through the trait. This build's
+            /// `Iterator` declares no provided method and refuses a trait method
+            /// with a body, so each is written as an inherent method of the type —
+            /// the same shape `Bytes::len` takes, and the same call a program
+            /// writes, since an inherent method shadows the trait's.
+            pub fn count(self) -> usize {
+                let mut n = 0usize;
+                let mut it = self;
+                while it.next().is_some() {
+                    n += 1;
+                }
+                n
+            }
+
+            pub fn last(self) -> Option<(usize, char)> {
+                if self.index >= self.end {
+                    return None;
+                }
+                let start = scalar_start(self.text, self.end);
+                let (c, _len) = decode_at(self.text, start);
+                Some((start, c))
+            }
+
+            pub fn nth(&mut self, n: usize) -> Option<(usize, char)> {
+                let mut left = n;
+                while left > 0 && self.next().is_some() {
+                    left -= 1;
+                }
+                self.next()
+            }
+
+            pub fn nth_back(&mut self, n: usize) -> Option<(usize, char)> {
+                let mut left = n;
+                while left > 0 && self.next_back().is_some() {
+                    left -= 1;
+                }
+                self.next_back()
+            }
+
+            /// rustc's bounds for this type: every scalar takes at least one byte
+            /// and at most four, so the remaining byte count is the most steps
+            /// left and a quarter of it, rounded up, is the fewest.
+            pub fn size_hint(&self) -> (usize, Option<usize>) {
+                let len = self.end - self.index;
+                ((len + 3) / 4, Some(len))
+            }
+        }
+
+        /// `CharIndices` is an `Iterator` whose item is the **byte** index of each
+        /// scalar and the scalar itself — the index a lexer records when it reports
+        /// where a token began, so it counts bytes and not `char`s. The inherent
+        /// `next` above takes the same step; this impl is what a generic consumer
+        /// bounded by `Iterator` asks for, and rustc spells the walk this way.
+        impl<'a> Iterator for CharIndices<'a> {
+            type Item = (usize, char);
+
+            fn next(&mut self) -> Option<(usize, char)> {
+                if self.index >= self.end {
                     return None;
                 }
                 let start = self.index;
@@ -1846,35 +1950,97 @@ const CORE_STR: &str = r#"
                 self.index += len;
                 Some((start, c))
             }
-
-            pub fn peekable(self) -> PeekableCharIndices<'a> {
-                PeekableCharIndices { inner: self, peeked: None }
-            }
         }
 
-        /// `core::str::Chars`: the scalars of a text, one per step.
+        /// `core::str::Chars`: the scalars of a text, one per step, in the same
+        /// window `CharIndices` keeps.
         #[derive(Clone, Debug)]
         pub struct Chars<'a> {
             text: &'a str,
             index: usize,
+            end: usize,
         }
 
         impl<'a> Chars<'a> {
             pub fn as_str(&self) -> &'a str {
-                &self.text[self.index..]
+                &self.text[self.index..self.end]
             }
 
+            /// The one step, written once, forwarded to the `Iterator` impl below.
             pub fn next(&mut self) -> Option<char> {
-                if self.index >= self.text.len() {
+                super::iter::Iterator::next(self)
+            }
+
+            /// rustc's `DoubleEndedIterator::next_back`: the scalar ending at
+            /// `end`, decoded from its own first byte rather than from a count,
+            /// so a two-byte scalar steps the window down by two.
+            pub fn next_back(&mut self) -> Option<char> {
+                if self.index >= self.end {
                     return None;
                 }
-                let (c, len) = decode_at(self.text, self.index);
-                self.index += len;
+                let start = scalar_start(self.text, self.end);
+                let (c, _len) = decode_at(self.text, start);
+                self.end = start;
                 Some(c)
             }
 
             pub fn peekable(self) -> PeekableChars<'a> {
                 PeekableChars { inner: self, peeked: None }
+            }
+
+            pub fn count(self) -> usize {
+                let mut n = 0usize;
+                let mut it = self;
+                while it.next().is_some() {
+                    n += 1;
+                }
+                n
+            }
+
+            pub fn last(self) -> Option<char> {
+                if self.index >= self.end {
+                    return None;
+                }
+                let start = scalar_start(self.text, self.end);
+                let (c, _len) = decode_at(self.text, start);
+                Some(c)
+            }
+
+            pub fn nth(&mut self, n: usize) -> Option<char> {
+                let mut left = n;
+                while left > 0 && self.next().is_some() {
+                    left -= 1;
+                }
+                self.next()
+            }
+
+            pub fn nth_back(&mut self, n: usize) -> Option<char> {
+                let mut left = n;
+                while left > 0 && self.next_back().is_some() {
+                    left -= 1;
+                }
+                self.next_back()
+            }
+
+            pub fn size_hint(&self) -> (usize, Option<usize>) {
+                let len = self.end - self.index;
+                ((len + 3) / 4, Some(len))
+            }
+        }
+
+        /// `Chars` is an `Iterator` over the text's scalars, one per step: the same
+        /// step the inherent `next` takes, written as the impl a bound on
+        /// `Iterator` with `Item` of `char` resolves to.
+        impl<'a> Iterator for Chars<'a> {
+            type Item = char;
+
+            fn next(&mut self) -> Option<char> {
+                if self.index >= self.end {
+                    return None;
+                }
+                let (c, len) = decode_at(self.text, self.index);
+                self.index += len;
+                Some(c)
             }
         }
 
@@ -1887,15 +2053,16 @@ const CORE_STR: &str = r#"
         pub struct Bytes<'a> {
             text: &'a str,
             index: usize,
+            end: usize,
         }
 
         impl<'a> Bytes<'a> {
             pub fn as_str(&self) -> &'a str {
-                &self.text[self.index..]
+                &self.text[self.index..self.end]
             }
 
             pub fn next(&mut self) -> Option<u8> {
-                if self.index >= self.text.len() {
+                if self.index >= self.end {
                     return None;
                 }
                 let byte = self.text.as_bytes()[self.index];
@@ -1911,7 +2078,44 @@ const CORE_STR: &str = r#"
             /// only for a crate that names `ExactSizeIterator` — and `proc-macro2`
             /// asks `s.bytes().len()` without ever writing that name.
             pub fn len(&self) -> usize {
-                self.text.len() - self.index
+                self.end - self.index
+            }
+
+            /// `Iterator::count`, `last`, `nth` and `size_hint`: rustc provides
+            /// these on the trait and this build's `Iterator` declares no provided
+            /// method, so each is an inherent method here, as `len` is.
+            pub fn count(self) -> usize {
+                self.end - self.index
+            }
+
+            pub fn last(self) -> Option<u8> {
+                if self.index >= self.end {
+                    return None;
+                }
+                Some(self.text.as_bytes()[self.end - 1])
+            }
+
+            pub fn nth(&mut self, n: usize) -> Option<u8> {
+                let mut left = n;
+                while left > 0 && self.index < self.end {
+                    self.index += 1;
+                    left -= 1;
+                }
+                self.next()
+            }
+
+            pub fn nth_back(&mut self, n: usize) -> Option<u8> {
+                let mut left = n;
+                while left > 0 && self.index < self.end {
+                    self.end -= 1;
+                    left -= 1;
+                }
+                self.next_back()
+            }
+
+            pub fn size_hint(&self) -> (usize, Option<usize>) {
+                let left = self.end - self.index;
+                (left, Some(left))
             }
         }
 
@@ -1930,6 +2134,21 @@ const CORE_STR: &str = r#"
                 let byte = self.text.as_bytes()[self.index];
                 self.index += 1;
                 Some(byte)
+            }
+        }
+
+        /// `Bytes` also walks from the end: a byte step is one byte whichever end
+        /// it comes from, so the backward step is the only thing this impl adds and
+        /// `.rev()` is the checker building a `Rev<Bytes>` and asking for it (rustc
+        /// spells the same walk through `DoubleEndedIterator`'s provided `nth_back`,
+        /// which is the inherent method above).
+        impl<'a> DoubleEndedIterator for Bytes<'a> {
+            fn next_back(&mut self) -> Option<u8> {
+                if self.index >= self.end {
+                    return None;
+                }
+                self.end -= 1;
+                Some(self.text.as_bytes()[self.end])
             }
         }
 
@@ -1990,13 +2209,13 @@ const CORE_STR: &str = r#"
         // the checker's calls into these constructors, by name.
         impl<'a> CharIndices<'a> {
             pub fn from_text(text: &'a str) -> CharIndices<'a> {
-                CharIndices { text, index: 0 }
+                CharIndices { text, index: 0, end: text.len() }
             }
         }
 
         impl<'a> Chars<'a> {
             pub fn from_text(text: &'a str) -> Chars<'a> {
-                Chars { text, index: 0 }
+                Chars { text, index: 0, end: text.len() }
             }
         }
 
@@ -2005,7 +2224,7 @@ const CORE_STR: &str = r#"
         /// a shape registration accepts).
         impl<'a> Bytes<'a> {
             pub fn from_text(text: &'a str) -> Bytes<'a> {
-                Bytes { text, index: 0 }
+                Bytes { text, index: 0, end: text.len() }
             }
         }
 
@@ -2434,12 +2653,243 @@ const CORE_PRELUDE_AFTER_MARKER: &str = r#"    // `core::iter`: the trait a `for
         /// before writing the trait).
         pub trait Iterator {
             type Item;
+
             fn next(&mut self) -> Option<Self::Item>;
+
+            /// rustc's provided default: a walk that does not override it estimates
+            /// nothing.
+            fn size_hint(&self) -> (usize, Option<usize>) {
+                (0, None)
+            }
+
+            /// rustc's provided `count`: the walk, counted. rustc writes it as
+            /// `self.fold(0, |count, _| count + 1)`, and this body is that loop with
+            /// `fold` written out — a `fold` here would be the same walk through a
+            /// closure bound, and the loop is the whole of both.
+            fn count(mut self) -> usize
+            where
+                Self: Sized,
+            {
+                let mut n: usize = 0;
+                loop {
+                    match self.next() {
+                        Some(_) => n = n + 1,
+                        None => return n,
+                    }
+                }
+            }
+
+            /// rustc's provided `last`: every item, keeping the final one.
+            fn last(mut self) -> Option<Self::Item>
+            where
+                Self: Sized,
+            {
+                let mut last = None;
+                loop {
+                    match self.next() {
+                        Some(x) => last = Some(x),
+                        None => return last,
+                    }
+                }
+            }
+
+            /// rustc's provided `nth`: skip `n` items and answer the one after
+            /// them. `nth(0)` is `next()`.
+            fn nth(&mut self, n: usize) -> Option<Self::Item> {
+                let mut left = n;
+                loop {
+                    if left == 0 {
+                        return self.next();
+                    }
+                    match self.next() {
+                        Some(_) => left = left - 1,
+                        None => return None,
+                    }
+                }
+            }
+
+            /// rustc's provided `fold`: every item, into an accumulator. rustc
+            /// writes it as a `try_fold`, and the loop is what `try_fold` reduces
+            /// to for an iterator whose `next` cannot fail.
+            fn fold<B, F>(mut self, init: B, mut f: F) -> B
+            where
+                Self: Sized,
+                F: FnMut(B, Self::Item) -> B,
+            {
+                let mut acc = init;
+                loop {
+                    match self.next() {
+                        Some(x) => acc = f(acc, x),
+                        None => return acc,
+                    }
+                }
+            }
+
+            /// rustc's provided `reduce`: `fold` over the first item, answering
+            /// `None` for an empty walk.
+            fn reduce<F>(mut self, mut f: F) -> Option<Self::Item>
+            where
+                Self: Sized,
+                F: FnMut(Self::Item, Self::Item) -> Self::Item,
+            {
+                let first = match self.next() {
+                    Some(x) => x,
+                    None => return None,
+                };
+                let mut acc = first;
+                loop {
+                    match self.next() {
+                        Some(x) => acc = f(acc, x),
+                        None => return Some(acc),
+                    }
+                }
+            }
+
+            fn for_each<F>(mut self, mut f: F)
+            where
+                Self: Sized,
+                F: FnMut(Self::Item),
+            {
+                loop {
+                    match self.next() {
+                        Some(x) => f(x),
+                        None => return,
+                    }
+                }
+            }
+
+            fn any<F>(&mut self, mut f: F) -> bool
+            where
+                Self: Sized,
+                F: FnMut(Self::Item) -> bool,
+            {
+                loop {
+                    match self.next() {
+                        Some(x) => {
+                            if f(x) {
+                                return true;
+                            }
+                        }
+                        None => return false,
+                    }
+                }
+            }
+
+            fn all<F>(&mut self, mut f: F) -> bool
+            where
+                Self: Sized,
+                F: FnMut(Self::Item) -> bool,
+            {
+                loop {
+                    match self.next() {
+                        Some(x) => {
+                            if !f(x) {
+                                return false;
+                            }
+                        }
+                        None => return true,
+                    }
+                }
+            }
+
+            fn find<P>(&mut self, mut predicate: P) -> Option<Self::Item>
+            where
+                Self: Sized,
+                P: FnMut(&Self::Item) -> bool,
+            {
+                loop {
+                    match self.next() {
+                        Some(x) => {
+                            if predicate(&x) {
+                                return Some(x);
+                            }
+                        }
+                        None => return None,
+                    }
+                }
+            }
+
+            fn position<P>(&mut self, mut predicate: P) -> Option<usize>
+            where
+                Self: Sized,
+                P: FnMut(Self::Item) -> bool,
+            {
+                let mut n: usize = 0;
+                loop {
+                    match self.next() {
+                        Some(x) => {
+                            if predicate(x) {
+                                return Some(n);
+                            }
+                            n = n + 1;
+                        }
+                        None => return None,
+                    }
+                }
+            }
+
+            /// rustc's provided `max`: the last of the equally greatest items.
+            fn max(mut self) -> Option<Self::Item>
+            where
+                Self: Sized,
+                Self::Item: PartialOrd,
+            {
+                let mut best = None;
+                loop {
+                    match self.next() {
+                        Some(x) => {
+                            best = match best {
+                                Some(b) => {
+                                    if b > x {
+                                        Some(b)
+                                    } else {
+                                        Some(x)
+                                    }
+                                }
+                                None => Some(x),
+                            }
+                        }
+                        None => return best,
+                    }
+                }
+            }
+
+            /// rustc's provided `min`: the first of the equally least items, which
+            /// is why it keeps the earlier one where `max` keeps the later.
+            fn min(mut self) -> Option<Self::Item>
+            where
+                Self: Sized,
+                Self::Item: PartialOrd,
+            {
+                let mut best = None;
+                loop {
+                    match self.next() {
+                        Some(x) => {
+                            best = match best {
+                                Some(b) => {
+                                    if x < b {
+                                        Some(x)
+                                    } else {
+                                        Some(b)
+                                    }
+                                }
+                                None => Some(x),
+                            }
+                        }
+                        None => return best,
+                    }
+                }
+            }
         }
 
+        /// rustc's declaration carries a bound on `IntoIter`, and the bound is
+        /// what makes a *projection* an iterator: `<Vec<T> as
+        /// IntoIterator>::IntoIter: Iterator` has no impl row of this build's to
+        /// be found in — the iterator types a `for` loop walks are the lowering's
+        /// — so the declaration's promise is the only answer there is.
         pub trait IntoIterator {
             type Item;
-            type IntoIter;
+            type IntoIter: Iterator<Item = Self::Item>;
             fn into_iter(self) -> Self::IntoIter;
         }
 
@@ -3321,7 +3771,7 @@ const ALLOC_CRATE_SYNC: &str = r#"
 
 const ALLOC_CRATE_COLLECTIONS: &str = r#"
     pub mod collections {
-        pub use crate::std::collections::{BTreeMap, BTreeSet, LinkedList, VecDeque};
+        pub use crate::std::collections::{BTreeMap, BTreeSet, BinaryHeap, LinkedList, VecDeque};
 
         /// `alloc::collections::btree_map`: the submodule `BTreeMap`'s entry lives in.
         /// serde_json imports the path itself — `use alloc::collections::{btree_map,
@@ -4108,12 +4558,22 @@ const ALLOC_CRATE_MEMBERS: &str = r#"
         pub trait ToOwned {
             type Owned;
             fn to_owned(&self) -> Self::Owned;
+            /// rustc's provided body is an assignment into the target through a
+            /// `&mut` of an associated type, a shape this build does not lower as a
+            /// default, so the two impls below answer it and the trait declares the
+            /// name. `shipped/borrow.rs` has listed it in the `ToOwned` row since the
+            /// tables were split, and a row that names a method the trait does not
+            /// carry is a name that resolves and cannot run.
+            fn clone_into(&self, target: &mut Self::Owned);
         }
 
         impl ToOwned for str {
             type Owned = String;
             fn to_owned(&self) -> String {
                 String::from(self)
+            }
+            fn clone_into(&self, target: &mut String) {
+                *target = String::from(self);
             }
         }
 
@@ -4127,6 +4587,9 @@ const ALLOC_CRATE_MEMBERS: &str = r#"
             type Owned = String;
             fn to_owned(&self) -> String {
                 self.clone()
+            }
+            fn clone_into(&self, target: &mut String) {
+                *target = self.clone();
             }
         }
 
@@ -6455,6 +6918,7 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
             pointees: &s.store.pointees,
             fn_ptrs: &s.store.fn_ptrs,
             vtables: &s.store.vtables,
+            globals: &s.store.globals,
             prefix: &prefix,
             intrinsics: &intrinsics_index,
             builtin: &builtin,
@@ -6492,6 +6956,7 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
                 pointees: &s.store.pointees,
                 fn_ptrs: &s.store.fn_ptrs,
                 vtables: &s.store.vtables,
+                globals: &s.store.globals,
                 prefix: &prefix,
                 intrinsics: &intrinsics_index,
                 builtin: &builtin,
@@ -10816,7 +11281,7 @@ mod tests {
         // `std::sync::atomic`, so the module path alone would prove nothing.
         let elided = [
             "pub use crate::std::sync::Arc;",
-            "pub use crate::std::collections::{BTreeMap, BTreeSet, LinkedList, VecDeque};",
+            "pub use crate::std::collections::{BTreeMap, BTreeSet, BinaryHeap, LinkedList, VecDeque};",
             "pub use crate::std::ffi::CString;",
         ];
         let floor = core_prelude(alloc_surface());
