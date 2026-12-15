@@ -20,8 +20,10 @@
 //! the rest of rustc's versions of them is absent. What else is absent is named in
 //! `compiler/corpus/README.md` beside the surface that is present, with the
 //! reason: `Vec` and `String` (so `fs::read` and `read_to_string` have no return
-//! type here), `Path`/`PathBuf` (so a directory entry's name is a `&str`),
-//! `Iterator` (`for` walks a `ReadDir` directly), and `Drop for File`.
+//! type here), `Path`/`PathBuf` (so a directory entry's name is a `&str`), and
+//! `Iterator` (`for` walks a `ReadDir` directly). `Drop for File` is not on that
+//! list any more: the type releases its descriptor through a destructor of its
+//! own, and a program that opens files in a loop keeps its descriptors.
 
 use busty_diag::Diags;
 use busty_syntax::{Frontend, ItemTree, ParsedFile};
@@ -294,7 +296,7 @@ pub(crate) const FRAGMENTS: &[(&str, &str)] = &[
             }
 
             impl AtomicBool {
-                pub fn new(value: bool) -> AtomicBool {
+                pub const fn new(value: bool) -> AtomicBool {
                     AtomicBool { v: value }
                 }
 
@@ -327,7 +329,7 @@ pub(crate) const FRAGMENTS: &[(&str, &str)] = &[
             }
 
             impl AtomicUsize {
-                pub fn new(value: usize) -> AtomicUsize {
+                pub const fn new(value: usize) -> AtomicUsize {
                     AtomicUsize { v: value }
                 }
 
@@ -368,7 +370,7 @@ pub(crate) const FRAGMENTS: &[(&str, &str)] = &[
             }
 
             impl AtomicU64 {
-                pub fn new(value: u64) -> AtomicU64 {
+                pub const fn new(value: u64) -> AtomicU64 {
                     AtomicU64 { v: value }
                 }
 
@@ -413,7 +415,7 @@ pub(crate) const FRAGMENTS: &[(&str, &str)] = &[
             }
 
             impl AtomicU8 {
-                pub fn new(value: u8) -> AtomicU8 {
+                pub const fn new(value: u8) -> AtomicU8 {
                     AtomicU8 { v: value }
                 }
 
@@ -458,7 +460,7 @@ pub(crate) const FRAGMENTS: &[(&str, &str)] = &[
             }
 
             impl AtomicI8 {
-                pub fn new(value: i8) -> AtomicI8 {
+                pub const fn new(value: i8) -> AtomicI8 {
                     AtomicI8 { v: value }
                 }
 
@@ -503,7 +505,7 @@ pub(crate) const FRAGMENTS: &[(&str, &str)] = &[
             }
 
             impl AtomicU16 {
-                pub fn new(value: u16) -> AtomicU16 {
+                pub const fn new(value: u16) -> AtomicU16 {
                     AtomicU16 { v: value }
                 }
 
@@ -548,7 +550,7 @@ pub(crate) const FRAGMENTS: &[(&str, &str)] = &[
             }
 
             impl AtomicI16 {
-                pub fn new(value: i16) -> AtomicI16 {
+                pub const fn new(value: i16) -> AtomicI16 {
                     AtomicI16 { v: value }
                 }
 
@@ -593,7 +595,7 @@ pub(crate) const FRAGMENTS: &[(&str, &str)] = &[
             }
 
             impl AtomicU32 {
-                pub fn new(value: u32) -> AtomicU32 {
+                pub const fn new(value: u32) -> AtomicU32 {
                     AtomicU32 { v: value }
                 }
 
@@ -638,7 +640,7 @@ pub(crate) const FRAGMENTS: &[(&str, &str)] = &[
             }
 
             impl AtomicI32 {
-                pub fn new(value: i32) -> AtomicI32 {
+                pub const fn new(value: i32) -> AtomicI32 {
                     AtomicI32 { v: value }
                 }
 
@@ -746,7 +748,7 @@ pub(crate) const FRAGMENTS: &[(&str, &str)] = &[
             }
 
             impl AtomicIsize {
-                pub fn new(value: isize) -> AtomicIsize {
+                pub const fn new(value: isize) -> AtomicIsize {
                     AtomicIsize { v: value }
                 }
 
@@ -787,7 +789,7 @@ pub(crate) const FRAGMENTS: &[(&str, &str)] = &[
             }
 
             impl AtomicI64 {
-                pub fn new(value: i64) -> AtomicI64 {
+                pub const fn new(value: i64) -> AtomicI64 {
                     AtomicI64 { v: value }
                 }
 
@@ -1379,7 +1381,7 @@ pub(crate) const FRAGMENTS: &[(&str, &str)] = &[
         }
 
         impl<T> UnsafeCell<T> {
-            pub fn new(value: T) -> Self {
+            pub const fn new(value: T) -> Self {
                 UnsafeCell { value }
             }
 
@@ -1398,7 +1400,7 @@ pub(crate) const FRAGMENTS: &[(&str, &str)] = &[
         }
 
         impl<T: Copy> Cell<T> {
-            pub fn new(value: T) -> Self {
+            pub const fn new(value: T) -> Self {
                 Cell { value }
             }
 
@@ -1440,7 +1442,7 @@ pub(crate) const FRAGMENTS: &[(&str, &str)] = &[
         }
 
         impl<T> RefCell<T> {
-            pub fn new(value: T) -> Self {
+            pub const fn new(value: T) -> Self {
                 RefCell { borrow: Cell::new(0), value: UnsafeCell::new(value) }
             }
 
@@ -1868,6 +1870,109 @@ pub(crate) const FRAGMENTS: &[(&str, &str)] = &[
         pub struct VecDeque<T> {
             p: __ptr<u8>,
         }
+
+        // `BinaryHeap`: rustc's max-heap, and the one table in this module whose
+        // *order* a program can see — `pop` answers the greatest element, whatever
+        // the insertion order was. No runtime owns it: the buffer is a `Vec<T>` this
+        // declaration lays out, and every method below is a real body, so a heap of
+        // any element type is monomorphised like any other generic type.
+        //
+        // It is a **sift**, the shape std's is: `push` puts the element at the end
+        // and walks it up while it is greater than its parent, `pop` moves the last
+        // element into the root and walks it down. `Vec::swap(i, j)` takes the two
+        // indices in one call, so no borrow of the buffer is alive across a write.
+        // The complexity is the contract — `push` and `pop` are `O(log n)` and
+        // `peek` is the root — and a scan for the greatest element would be `O(n)`
+        // in both while printing exactly the same bytes, which is a shape no
+        // conformance case can see and a `while let Some(&t) = h.peek()` loop turns
+        // quadratic.
+        //
+        // The impl blocks split the way rustc's do: `len`, `is_empty`, `clear`,
+        // `reserve`, `new`, `with_capacity` and `peek` are `impl<T>`, so a
+        // `BinaryHeap<String>` has a length even though `String` is not `Ord` here
+        // yet, and only `push`/`pop` ask for the ordering they use.
+        pub struct BinaryHeap<T> {
+            data: Vec<T>,
+        }
+
+        impl<T> BinaryHeap<T> {
+            pub fn new() -> BinaryHeap<T> {
+                BinaryHeap { data: Vec::new() }
+            }
+
+            pub fn with_capacity(capacity: usize) -> BinaryHeap<T> {
+                BinaryHeap { data: Vec::with_capacity(capacity) }
+            }
+
+            pub fn len(&self) -> usize {
+                self.data.len()
+            }
+
+            pub fn is_empty(&self) -> bool {
+                self.data.is_empty()
+            }
+
+            pub fn clear(&mut self) {
+                self.data.clear()
+            }
+
+            pub fn reserve(&mut self, additional: usize) {
+                self.data.reserve(additional)
+            }
+
+            pub fn peek(&self) -> Option<&T> {
+                if self.data.len() == 0 {
+                    None
+                } else {
+                    Some(&self.data[0])
+                }
+            }
+        }
+
+        impl<T: Ord> BinaryHeap<T> {
+            pub fn push(&mut self, value: T) {
+                self.data.push(value);
+                let mut i = self.data.len() - 1;
+                while i > 0 {
+                    let parent = (i - 1) / 2;
+                    if self.data[i] > self.data[parent] {
+                        self.data.swap(i, parent);
+                        i = parent;
+                    } else {
+                        i = 0;
+                    }
+                }
+            }
+
+            pub fn pop(&mut self) -> Option<T> {
+                let n = self.data.len();
+                if n == 0 {
+                    return None;
+                }
+                self.data.swap(0, n - 1);
+                let out = self.data.pop();
+                let last = self.data.len();
+                let mut i = 0;
+                loop {
+                    let left = 2 * i + 1;
+                    if left >= last {
+                        break;
+                    }
+                    let mut big = left;
+                    let right = left + 1;
+                    if right < last && self.data[right] > self.data[left] {
+                        big = right;
+                    }
+                    if self.data[big] > self.data[i] {
+                        self.data.swap(i, big);
+                        i = big;
+                    } else {
+                        break;
+                    }
+                }
+                out
+            }
+        }
     }
 
 "#),
@@ -1915,6 +2020,21 @@ pub(crate) const FRAGMENTS: &[(&str, &str)] = &[
                 Owned(String),
             }
 
+            /// `Clone`: the borrowed variant copies its reference, the owned one its
+            /// bytes. A kernel body, because the pattern that would write it —
+            /// `match self { Cow::Borrowed(b) => b, ... }` — binds a payload through
+            /// a reference, which this build refuses at the binding.
+            impl<'a, B: ?Sized> Clone for Cow<'a, B> {
+                fn clone(&self) -> Cow<'a, B> {
+                    __busty_cow_clone(self)
+                }
+            }
+
+            fn __busty_cow_clone<'a, B: ?Sized>(each: &Cow<'a, B>) -> Cow<'a, B> {
+                loop {}
+            }
+
+
             /// `Display`: the text of whichever half is live, which is the view
             /// `as_ref` answers — a `Cow` is written as the string it borrows or
             /// owns, never as the enum. rustc declares this once over
@@ -1925,6 +2045,23 @@ pub(crate) const FRAGMENTS: &[(&str, &str)] = &[
                 pub fn fmt(&self, f: &mut crate::core::fmt::Formatter) -> crate::core::fmt::Result {
                     f.write_str(self.as_ref());
                     crate::core::fmt::Result::Ok(())
+                }
+            }
+
+            /// `Deref`: the text of whichever half is live, the same view `as_ref`
+            /// answers. `Target` is the unsized `str` — rustc's `Deref::Target` is
+            /// `?Sized` — so `&**self` over a `Cow` is the `&str` rustc answers, and
+            /// `Cow<str>`'s own methods are reached through this one level by the
+            /// method lookup that walks a user `Deref`. rustc declares it over
+            /// `B: ?Sized + ToOwned`; `str` is the only `B` this build lays out.
+            impl<'a> crate::core::ops::Deref for Cow<'a, str> {
+                type Target = str;
+
+                fn deref(&self) -> &str {
+                    match self {
+                        Cow::Borrowed(text) => *text,
+                        Cow::Owned(text) => text.as_str(),
+                    }
                 }
             }
 
@@ -2340,6 +2477,25 @@ pub(crate) const FRAGMENTS: &[(&str, &str)] = &[
 
         pub struct File {
             fd: i64,
+        }
+
+        /// One `close`, on the descriptor a `File` owns. Declared and never
+        /// compiled: a call to it is the backend's `close(2)`, and the value's
+        /// destructor below is its only caller.
+        fn __busty_close(fd: i64) {
+            loop {}
+        }
+
+        /// A `File` gives its descriptor back when the value is dropped — at the
+        /// end of the binding's scope, or at an explicit `drop`, never before the
+        /// last `read`, `write` or `seek` that borrowed it. The one thing the type
+        /// owns is that number, so the destructor is the whole of its release:
+        /// nothing is buffered here (`write` is one `write(2)`) and there is no
+        /// other resource to hand back.
+        impl Drop for File {
+            fn drop(&mut self) {
+                __busty_close(self.fd)
+            }
         }
 
         impl File {
@@ -5689,7 +5845,11 @@ pub(crate) fn declared_names(body: &'static str) -> Vec<&'static str> {
         for name in re_exported_names(line) {
             push(name, &mut out);
         }
-        let rest = ["pub struct ", "pub enum ", "pub trait ", "pub type ", "pub fn ", "pub const ", "pub mod "]
+        // `pub const fn ` comes before `pub const `: a `const fn` declares the
+        // *function's* name, and reading it under the constant head declares `fn`,
+        // which every crate writes — so one fragment's `const fn` kept every
+        // fragment that has one.
+        let rest = ["pub struct ", "pub enum ", "pub trait ", "pub type ", "pub const fn ", "pub fn ", "pub const ", "pub mod "]
             .iter()
             .find_map(|head| line.strip_prefix(head));
         let Some(rest) = rest else { continue };
@@ -5986,7 +6146,7 @@ pub fn alloc_modules<'a>(texts: impl Iterator<Item = &'a str>) -> AllocModules {
         // the module and the table. A miss here refuses the import with "`alloc`
         // ships as a module and its items are not built yet", which names the
         // wrong module and hides that the mirror was simply not spliced.
-        collections: any(&["BTreeMap", "BTreeSet", "LinkedList", "VecDeque", "collections", "btree_map"]),
+        collections: any(&["BTreeMap", "BTreeSet", "LinkedList", "VecDeque", "BinaryHeap", "collections", "btree_map"]),
         ffi: any(&["CString"]),
     }
 }
@@ -7443,6 +7603,11 @@ pub fn classify(
     // reach it without widening every other `&[u8]` parameter (TBE-380).
     let fs_write = item(fs, "write", false);
     let fs_read_dir = item(fs, "read_dir", false);
+    // `File`'s destructor hands its descriptor back through this one call. It is a
+    // declared item rather than a method of the type because the destructor takes
+    // the descriptor by value, and an item named `__busty_` is how the prelude says
+    // "this surface is the backend's".
+    let fs_close = item(fs, "__busty_close", false);
     let str_from_utf8 = item(str_mod, "from_utf8", false);
     let str_from_utf8_unchecked = item(str_mod, "from_utf8_unchecked", false);
     let env_var_os = item(env_mod, "var_os", false);
@@ -7713,6 +7878,7 @@ pub fn classify(
         (fs_remove_file, Intrinsic::FsRemoveFile.code()),
         (fs_write, Intrinsic::FsWrite.code()),
         (fs_read_dir, Intrinsic::FsReadDir.code()),
+        (fs_close, Intrinsic::FileClose.code()),
         (str_from_utf8, Intrinsic::StrFromUtf8.code()),
         (str_from_utf8_unchecked, Intrinsic::StrFromUtf8Unchecked.code()),
         (core_from_utf8_unchecked.unwrap_or(0), Intrinsic::StrFromUtf8Unchecked.code()),

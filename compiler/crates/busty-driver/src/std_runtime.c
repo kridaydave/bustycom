@@ -1303,6 +1303,66 @@ const char *busty_str_ascii_case(
  * An empty pattern is found at zero, which is rustc's rule; the scan is the same
  * left-to-right non-overlapping compare `replace` counts with, stopped at the
  * first hit. A pattern longer than the text never matches. */
+/* `str::rfind`: the byte index of the **last** occurrence, or -1. The same walk
+ * as `busty_str_find` from the far end, so a pattern that occurs many times
+ * answers the last one; an empty pattern is found at the end, which is rustc's
+ * answer (`"ab".rfind("")` is `Some(2)`). */
+long busty_str_rfind(
+    const char *text,
+    size_t text_len,
+    const char *pat,
+    size_t pat_len
+) {
+    if (pat_len == 0) {
+        return (long)text_len;
+    }
+    if (pat_len > text_len) {
+        return -1;
+    }
+    size_t at = text_len - pat_len;
+    for (;;) {
+        if (memcmp(text + at, pat, pat_len) == 0) {
+            return (long)at;
+        }
+        if (at == 0) {
+            return -1;
+        }
+        at--;
+    }
+}
+
+/* `str::trim_start_matches` (mode 0) and `str::trim_end_matches` (mode 1): the
+ * text with every repeat of the pattern removed from one end, answered as the
+ * narrowed pair — the data pointer and, through `out_len`, the length. An empty
+ * pattern strips nothing: it matches at every position, so a walk over it would
+ * never advance, and rustc answers the text unchanged. */
+const char *busty_str_trim_matches(
+    const char *text,
+    size_t text_len,
+    const char *pat,
+    size_t pat_len,
+    size_t *out_len,
+    size_t mode
+) {
+    size_t lo = 0;
+    size_t hi = text_len;
+    if (pat_len == 0) {
+        *out_len = text_len;
+        return text;
+    }
+    if (mode == 1) {
+        while (hi >= pat_len && memcmp(text + hi - pat_len, pat, pat_len) == 0) {
+            hi -= pat_len;
+        }
+    } else {
+        while (lo + pat_len <= hi && memcmp(text + lo, pat, pat_len) == 0) {
+            lo += pat_len;
+        }
+    }
+    *out_len = hi - lo;
+    return text + lo;
+}
+
 long busty_str_find(
     const char *text,
     size_t text_len,
@@ -1671,15 +1731,17 @@ __attribute__((noreturn)) void busty_catch_longjmp(busty_catch *record) {
 
 /* A `BTreeMap`, as a sorted array: `kind` is the key's scalar width in bytes
  * (`BTreeMap` over a `bool`/`char`/integer key) or 0 for a `&str` key, whose
- * content orders it. Ordering is `memcmp` over the key bytes for a scalar
- * width — little-endian signed integers do not order by their bytes, so a
- * signed key's width carries a sign flag in its top bit, set by the compiler
- * (`kind` is width, or width | 0x80 for a signed key), and the comparison
- * flips the sign bit of the first byte before comparing, which is the byte
- * order of a two's-complement value read big-endian. A `&str` orders by its
- * bytes, then by length, which is rustc's `str` order. A `BTreeSet` is this
- * table at `vsize == 0`: there is no value column, `key_at` is the whole
- * iteration, and every value-column touch below is skipped. */
+ * content orders it. A scalar width is compared byte by byte, highest byte
+ * first, because the host is little-endian and a key's low byte decides least:
+ * `memcmp` reads the low byte first and calls 256 less than 1, which ordered
+ * every unsigned key wider than a byte — and every `char` — by its remainder.
+ * A signed key's width carries a sign flag in its top bit, set by the compiler
+ * (`kind` is width, or width | 0x80 for a signed key), and the walk flips the
+ * sign bit of that highest byte, which is the byte order of a two's-complement
+ * value read big-endian: the negative keys sort below the positive ones. A
+ * `&str` orders by its bytes, then by length, which is rustc's `str` order. A
+ * `BTreeSet` is this table at `vsize == 0`: there is no value column, `key_at`
+ * is the whole iteration, and every value-column touch below is skipped. */
 typedef struct {
     size_t len;
     size_t cap;
@@ -1726,13 +1788,16 @@ static void busty_btree_release_all(busty_btree *m) {
     m->len = 0;
 }
 static int busty_btree_cmp_scalar(const unsigned char *a, const unsigned char *b, size_t width, int is_signed) {
-    if (!is_signed) {
-        return memcmp(a, b, width);
-    }
+    /* The highest differing byte decides, because a scalar is stored in the
+     * host's byte order and the host is little-endian: `memcmp` reads the low
+     * byte first and calls 256 less than 1, which ordered every unsigned key
+     * wider than a byte — and every `char` — by its remainder. The signed arm
+     * is this same walk with the sign bit flipped on the top byte, which is
+     * what makes a negative number sort below a positive one. */
     for (size_t i = width; i-- > 0;) {
         unsigned char ua = a[i];
         unsigned char ub = b[i];
-        if (i == width - 1) {
+        if (is_signed && i == width - 1) {
             ua = (unsigned char)(ua ^ 0x80u);
             ub = (unsigned char)(ub ^ 0x80u);
         }
