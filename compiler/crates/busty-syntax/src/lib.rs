@@ -8736,6 +8736,12 @@ fn pat_tree<S: SpanSource>(pat: &syn::Pat, lines: &S, file: FileId) -> PatTree {
                     }
                 }
                 syn::Lit::Bool(value) => PatTree::Literal(ExprTree { span, kind: ExprKind::Bool(value.value) }),
+                // `"text"`: a `&str` literal, compared byte for byte against a
+                // `&str` scrutinee. `syn` keeps a raw spelling as the same `Lit::Str`,
+                // and `value()` is the text either way.
+                syn::Lit::Str(value) => {
+                    PatTree::Literal(ExprTree { span, kind: ExprKind::Str(value.value()) })
+                }
                 syn::Lit::Char(value) => {
                     PatTree::Literal(ExprTree { span, kind: ExprKind::Char(value.value() as u32) })
                 }
