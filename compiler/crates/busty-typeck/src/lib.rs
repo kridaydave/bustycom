@@ -2734,6 +2734,7 @@ fn primitive_from(src: busty_store::IntTy, dst: busty_store::IntTy) -> bool {
         }
 }
 
+
 fn castable(from: Ty, to: Ty) -> bool {
     match (from, to) {
         (a, b) if a.is_numeric() && b.is_numeric() => true,
@@ -13547,6 +13548,11 @@ self.is_place(base)
         // widening table, and no floor impl spells them one by one. A pair in
         // the table is a value-preserving cast, so the call is that cast; a
         // pair outside it keeps the trait lookup's refusal below.
+        //
+        // `u64::from(flag)` is the table's neighbour: core also has
+        // `impl From<bool> for` every integer width, the flag as `1` or `0`,
+        // which is the same cast. `zmij` writes it at `src/lib.rs:190`,
+        // `u64::from(lo < p as u64)`.
         if item == "from" && args.len() == 1 {
             if let Ty::Int(dst) = self.representative(self_ty) {
                 let value = self.check_expr(&args[0], None)?;
@@ -13560,6 +13566,14 @@ self.is_place(base)
                             kind: TExprKind::Cast { value: Box::new(value), to: Ty::Int(dst) },
                         });
                     }
+                } else if self.representative(value.ty) == Ty::Bool {
+                    let value = self.coerce(span, Ty::Bool, value)?;
+                    let ty = self.expect(span, Ty::Int(dst), hint)?;
+                    return Ok(TExpr {
+                        ty,
+                        span,
+                        kind: TExprKind::Cast { value: Box::new(value), to: Ty::Int(dst) },
+                    });
                 }
             }
         }
@@ -19390,6 +19404,26 @@ self.is_place(base)
         let sequence = self.representative(ty);
         match sequence {
             Ty::Array { elem, .. } | Ty::Slice { elem, .. } | Ty::Vec { elem } => Ok((place, elem, sequence)),
+            // `boxed[i]` where the box holds an array: the box's one word is the
+            // allocation's address, so this is `(*boxed)[i]` — the star's own
+            // dereference and no field in front of it.
+            Ty::Box(pointee) => {
+                let target = self.store.pointee_of(pointee).map(|target| self.representative(target));
+                match target {
+                    Some(inner @ (Ty::Array { elem, .. } | Ty::Slice { elem, .. })) => {
+                        place.projections.push(TProjection::Deref);
+                        Ok((place, elem, inner))
+                    }
+                    _ => {
+                        refusal(
+                            self.diags,
+                            span,
+                            &format!("indexing `{}`: only an array, a slice and a vector have an index", self.shown(sequence)),
+                        );
+                        Err(())
+                    }
+                }
+            }
             other => {
                 // A smart pointer's word holds its value, so indexing one reads
                 // its pointee's index: `arc[1]` is `(*arc)[1]`, the same two
@@ -25154,6 +25188,17 @@ self.is_place(base)
                 return Err(());
             }
             return Ok(TExpr { ty: Ty::BoxStr, span, kind: TExprKind::BoxStrFrom(Box::new(source)) });
+        }
+        // `Box::from([T; N])`: rustc's `Box<[T; N]>`, one block holding the array
+        // itself. Not the `Box<[T]>` a borrowed slice makes — that spelling carries
+        // a length word beside the address, and here the length is the array's own,
+        // so the value is what `Box::new([T; N])` already builds.
+        let array_source = self.probe_rolled_back(|checked| checked.check_expr(&args[0], None).map(|value| value.ty));
+        if matches!(array_source.map(|ty| self.representative(ty)), Ok(Ty::Array { .. })) {
+            let source = self.check_expr(&args[0], None)?;
+            let pointee = self.representative(source.ty);
+            let ty = self.store.intern_box(pointee);
+            return Ok(TExpr { ty, span, kind: TExprKind::BoxNew(Box::new(source)) });
         }
         // The written `[T]`: a `Box::<[u8]>::from(…)` names the slice the box is
         // over, and nothing else in the spelling does.
@@ -31193,6 +31238,14 @@ self.function_item_of(segments)
                             return Err(());
                         }
                         if adt_def.is_some() {
+                            // A name the dependency's image *withheld* is not missing:
+                            // `Effects::BOLD` is a constant this build does not carry a
+                            // value for, and saying "cannot find variant" leaves the
+                            // reader looking for a misspelling.
+                            if let Some(reason) = self.res.extern_associated_reason(self.store, path_ty, &name) {
+                                self.diags.error(Code::UNSUPPORTED, span, reason);
+                                return Err(());
+                            }
                             self.diags.error(
                                 Code::NO_METHOD,
                                 span,

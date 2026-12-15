@@ -1,0 +1,13 @@
+[package]
+name = "glob_reexport_forward_field"
+version = "0.0.0"
+edition = "2024"
+
+[[bin]]
+name = "glob_reexport_forward_field"
+path = "main.rs"
+
+[dependencies]
+helper = { path = "helper" }
+
+[workspace]

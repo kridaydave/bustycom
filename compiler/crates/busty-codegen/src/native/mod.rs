@@ -21,18 +21,28 @@ pub struct NativeBackend {
     // `build_object` before the next item overwrites it, so the capacity
     // is allocated once for the whole crate instead of per item.
     buf: String,
+    /// Whether the crate is a shared object; see [`build_object_for_module`].
+    shared: bool,
 }
 impl NativeBackend {
     pub fn new(triple: impl Into<String>, opt_level: u8, prefix: impl Into<String>) -> NativeBackend {
         let shell = super::LlvmBackend::new(triple.into(), opt_level, prefix.into());
-        NativeBackend { shell, buf: String::new() }
+        NativeBackend { shell, buf: String::new(), shared: false }
     }
     pub fn with_llvm(triple: impl Into<String>, opt_level: u8, prefix: impl Into<String>) -> NativeBackend { Self::new(triple, opt_level, prefix) }
+    /// The crate is a shared object (`dylib`, `cdylib`, `proc-macro`): every
+    /// global it does not define is read through the global offset table.
+    pub fn shared(mut self) -> NativeBackend { self.shared = true; self }
 }
 
 /// Emit one object from IR text. Exported for tests / driver reuse.
 pub fn build_object(module_text: &str) -> Result<Vec<u8>, String> {
     build_object_from_module(parse_module(module_text)?)
+}
+
+/// The same, for a module whose crate is a shared object.
+pub fn build_object_shared(module_text: &str) -> Result<Vec<u8>, String> {
+    build_object_for_module(parse_module(module_text)?, true)
 }
 
 /// Emit one object from an already-parsed module: the shape a direct emitter
@@ -55,6 +65,15 @@ pub fn build_object(module_text: &str) -> Result<Vec<u8>, String> {
 /// The store-width self-check runs here rather than on the text, so a module
 /// built directly is held to the same widths as one that was parsed.
 pub fn build_object_from_module(mut module: Module) -> Result<Vec<u8>, String> {
+    build_object_for_module(module, false)
+}
+
+/// The same, for an artifact whose symbols the loader may place anywhere: a
+/// `dylib`, a `cdylib` or a proc-macro dylib. The one difference is how a global
+/// the object does not define is addressed — through the global offset table
+/// rather than PC-relatively — because `ld` refuses a `PC32` against a symbol a
+/// shared object merely imports.
+pub fn build_object_for_module(mut module: Module, shared: bool) -> Result<Vec<u8>, String> {
     check_store_widths(&module)?;
     // Move (not clone) the named-type table into the layouts: nothing
     // below reads `module.named` again.
@@ -76,9 +95,13 @@ pub fn build_object_from_module(mut module: Module) -> Result<Vec<u8>, String> {
     // each referenced name; both are one hash lookup into this set.
     let mut globals_set: FxHashSet<&str> = FxHashSet::with_capacity_and_hasher(module.globals.len(), Default::default());
     let mut carries: FxHashSet<&str> = FxHashSet::with_capacity_and_hasher(module.globals.len() + module.defines.len(), Default::default());
+    let mut defined_globals: FxHashSet<&str> = FxHashSet::with_capacity_and_hasher(module.globals.len(), Default::default());
     for g in &module.globals {
         globals_set.insert(g.name.as_str());
         carries.insert(g.name.as_str());
+        if !matches!(g.init, Init::External) {
+            defined_globals.insert(g.name.as_str());
+        }
     }
 
     let mut text: Vec<u8> = Vec::new();
@@ -116,7 +139,7 @@ pub fn build_object_from_module(mut module: Module) -> Result<Vec<u8>, String> {
     // defined functions
     for def in &module.defines {
         let off = text.len() as u64;
-        let lowered = lower_define(def, &layouts, &declares, &defines_sig, &globals_set)?;
+        let lowered = lower_define(def, &layouts, &declares, &defines_sig, &globals_set, &defined_globals, shared)?;
         let base = text.len() as u32;
         text.extend_from_slice(&lowered.code);
         for mut r in lowered.relocs { r.offset += base; relas_text.push(r); }
@@ -242,14 +265,14 @@ impl Backend for NativeBackend {
         // path below, whole.
         if direct_enabled() {
             if let Some(module) = direct::module_for_item(&item) {
-                let bytes = build_object_from_module(module)?;
+                let bytes = build_object_for_module(module, self.shared)?;
                 return Ok(Object { name: format!("{}.o", item.symbol), bytes });
             }
         }
         // Reuse LlvmBackend's tested module_text through the one shell
         // this backend built at construction, into its one reused buffer.
         self.shell.module_text_for_native_into(&item, &mut self.buf)?;
-        let bytes = build_object(&self.buf)?;
+        let bytes = build_object_for_module(parse_module(&self.buf)?, self.shared)?;
         Ok(Object { name: format!("{}.o", item.symbol), bytes })
     }
     fn name(&self) -> &'static str { "native" }
