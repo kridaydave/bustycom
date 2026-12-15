@@ -76,6 +76,49 @@ def shell_runner(cwd=None):
     return run
 
 
+def one_line(output):
+    return " ".join(line for line in output.splitlines() if line.strip())[:400]
+
+
+def behind(output):
+    """Whether git refused because master is ahead of this commit, or for another reason.
+
+    Two refusals read the same in a job log and mean opposite things. A landing that
+    arrived while this run measured leaves the commit *behind* master, and git answers
+    `non-fast-forward` / `fetch first` before branch protection is ever consulted. A
+    `GITHUB_TOKEN` on a protected branch gets `GH006` whenever it is refused, ahead or
+    behind, and no amount of re-stacking changes that. Only the first is a race this
+    run can lose twice without anything being wrong with it.
+    """
+    return "non-fast-forward" in output or "fetch first" in output
+
+
+def restack(run, note, master="master"):
+    """Re-apply this run's one commit on the master as it stands; return that base or "".
+
+    A measurement is ten minutes and master took twenty landings in one eight-hour
+    window, so the commit this run makes is behind the master it asks to enter nearly
+    every time. `--onto`, not a merge: the five files are one commit of generated
+    artifacts describing the tree just measured, so replaying that commit is the whole
+    of it, while merging master into it keeps a history nobody reads and a second
+    commit that is not the measurement. A conflict is a landing that carried these same
+    five files — a merged derive pull request — and there is nothing honest to resolve
+    there: that is a reason to take the pull request door, not to write a merge by hand.
+    """
+    code, out = run(["git", "fetch", "--no-tags", "origin", master])
+    if code != 0:
+        note("cannot fetch origin %s to re-apply this run's commit on it: %s" % (master, one_line(out)))
+        return ""
+    code, out = run(["git", "rev-parse", "origin/" + master])
+    fresh = out.strip().splitlines()[-1] if code == 0 and out.strip() else ""
+    code, out = run(["git", "rebase", "--onto", "origin/" + master, "HEAD^", "HEAD"])
+    if code != 0:
+        run(["git", "rebase", "--abort"])
+        note("this run's commit does not re-apply on the master as it stands: %s" % one_line(out))
+        return ""
+    return fresh
+
+
 def publish(run, note, subject=SUBJECT, branch=BRANCH, moved=None, run_url=None, root=None,
             built="artifact", verdict="success", promoted=()):
     """Land the derived files and say which door they went through.
@@ -148,8 +191,36 @@ def publish(run, note, subject=SUBJECT, branch=BRANCH, moved=None, run_url=None,
         note("::error::the push reported success and master is not this commit "
              "(master=%r, head=%r)" % (ref.strip().split("\t")[0] if ref.strip() else "", head))
         return 2
-    refusal = " ".join(line for line in out.splitlines() if line.strip())[:400]
-    note("master refused the push (%s); landing it as a pull request instead" % refusal)
+    refusal = one_line(out)
+    base = measured
+    # The race, once. A measurement takes ten minutes and master takes landings the
+    # whole time, so `non-fast-forward` is the ordinary answer to this push and it says
+    # nothing about the token: the commit is behind, not refused. Re-applied on the
+    # master as it holds now and asked again, which is the difference between "master
+    # moved" and "master will not take a bot's push" -- and if it is the second, the
+    # pull request below is the door and the retry cost one fetch.
+    if behind(out):
+        note("master moved during this measurement (%s); re-applying this run's commit on it" % refusal)
+        fresh = restack(run, note)
+        if fresh:
+            base = fresh
+            code, out = run(["git", "rev-parse", "HEAD"])
+            head = out.strip().splitlines()[-1] if code == 0 and out.strip() else head
+            code, out = run(["git", "push", "origin", "HEAD:master"])
+            if code == 0:
+                code, ref = run(["git", "ls-remote", "origin", "refs/heads/master"])
+                if code == 0 and ref.split("\t")[0].strip() == head:
+                    note("pushed to master (%s), on one retry against the master as it stood" % head[:9])
+                    return 0
+                note("::error::the retry reported success and master is not this commit "
+                     "(master=%r, head=%r)" % (ref.strip().split("\t")[0] if ref.strip() else "", head))
+                return 2
+            refusal = one_line(out)
+            note("master refused the retry too (%s); landing it as a pull request instead" % refusal)
+        else:
+            note("landing it as a pull request instead, at the base this run measured")
+    else:
+        note("master refused the push (%s); landing it as a pull request instead" % refusal)
 
     # The ordinary door: the same files, one branch, one pull request.
     keep = tempfile.mkdtemp(prefix="derive-")
@@ -221,7 +292,9 @@ def publish(run, note, subject=SUBJECT, branch=BRANCH, moved=None, run_url=None,
                      "--json", "number", "--jq", ".[0].number // empty"])
     number = out.strip().splitlines()[-1] if out.strip() else ""
     if code == 0 and number:
-        code, out = run(["gh", "pr", "comment", number, "--body", body_of(run_url, head, measured, built=built, verdict=verdict, promoted=promoted)])
+        code, out = run(["gh", "pr", "comment", number, "--body",
+                         body_of(run_url, head, measured, built=built, verdict=verdict,
+                                 promoted=promoted, base=base)])
         if code != 0:
             note("::error::cannot comment on PR #%s: %s" % (number, out.strip()[:300]))
             return 2
@@ -229,7 +302,8 @@ def publish(run, note, subject=SUBJECT, branch=BRANCH, moved=None, run_url=None,
         return 0
     code, out = run(["gh", "pr", "create", "--base", "master", "--head", branch,
                      "--title", "chore(derived): re-measure the conformance corpus and raise the floors",
-                     "--body", body_of(run_url, head, measured, built=built, verdict=verdict)])
+                     "--body", body_of(run_url, head, measured, built=built, verdict=verdict,
+                                       base=base)])
     if code != 0:
         note("::error::cannot open the derive pull request: " + out.strip()[:400])
         return 2
@@ -247,22 +321,37 @@ def publish(run, note, subject=SUBJECT, branch=BRANCH, moved=None, run_url=None,
     return 0
 
 
-def body_of(run_url, head, measured=None, built="artifact", verdict="success", promoted=()):
+def body_of(run_url, head, measured=None, built="artifact", verdict="success", promoted=(), base=None):
     """What a reader of this pull request is owed about where the numbers came from.
 
     `built` is `artifact` when the writer measured with a build a `busty` run handed it,
     and `self` when it had to compile the tree because that run never produced one. The
     second case is not a lesser measurement, but it inherits no gate: saying so is the
-    difference between a refresh and a certificate.
+    difference between a refresh and a certificate. `base` is what the commit was
+    re-applied on when master moved between the measurement and the push; it defaults to
+    the measured tree, which is the base on the ordinary day.
     """
     where = " (run %s)" % run_url if run_url else ""
-    tree = (" The tree these numbers were measured on is `%s`, and that commit is the base "
-            "of this branch." % measured[:9]) if measured else ""
+    if not measured:
+        tree = ""
+    elif base and base != measured:
+        tree = (" The tree these numbers were measured on is `%s`; master moved while they were "
+                "being taken, so the commit was re-applied on `%s`, the master that was there when "
+                "the push was refused, and that is the base of this branch." % (measured[:9], base[:9]))
+    else:
+        tree = (" The tree these numbers were measured on is `%s`, and that commit is the base "
+                "of this branch." % measured[:9])
     if built == "self":
         provenance = ("It built `bustc` for this tree itself, because the run that would have "
                       "handed it a build never produced one: the next landing cancelled it. "
                       "**No `selftest` verdict came with this measurement** — the numbers "
                       "describe the tree, they are not a certificate that it passes the gate.")
+    elif verdict == "failure":
+        provenance = ("The build is that run's artifact, and that run's `selftest` failed — on "
+                      "the record this pull request rewrites and on nothing else, which the job "
+                      "admitted it for by reading the lane's own record — so **no gate verdict "
+                      "came with these numbers**: they describe the tree, and they are what makes "
+                      "the record true again, not a certificate that the tree passes.")
     elif verdict != "success":
         provenance = ("The build is that run's artifact, but its `selftest` never concluded — "
                       "the run was cancelled — so **no gate verdict came with these numbers**: "
