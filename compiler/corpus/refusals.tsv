@@ -19,7 +19,6 @@ arithmetic_on_bool.rs	E0369	cannot add `i32` to `bool`
 unary_on_bool.rs	E0600	cannot apply unary operator `-` to type `bool`
 missing_main.rs	E0601	`main` function not found in crate
 duplicate_name.rs	E0428	the name `shared` is defined multiple times
-labelled_break.rs	BUSTY002	a labelled loop
 assign_parameter.rs	E0384	cannot assign to immutable argument `x`
 negate_unsigned.rs	E0600	cannot apply unary operator `-` to type `u8`
 constant_overflow.rs	BUSTY003	this arithmetic operation will overflow
@@ -247,3 +246,4 @@ static_overflow_4.rs	BUSTY003	this arithmetic operation will overflow `u8`
 static_overflow_5.rs	BUSTY003	this arithmetic operation will overflow `i8`
 static_overflow_6.rs	BUSTY003	this arithmetic operation will overflow `u8`: a shift by 9
 static_overflow_7.rs	BUSTY003	this arithmetic operation will overflow `u8`: a shift by 9
+labelled_break_undeclared.rs	E0426	use of undeclared label
