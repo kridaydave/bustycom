@@ -582,9 +582,13 @@ pub enum TExprKind {
     /// `()`, the unit value.
     Unit,
     /// `operand?`: the operand's `Ok` payload, or its `Err` returned from the
-    /// enclosing body. The error type is the body's own — this build has no
-    /// `From` conversion — and the checker is where that is enforced.
-    Try { operand: Box<TExpr>, ok: u32, err: u32 },
+    /// enclosing body. `convert` is the `From::from` that turns the operand's
+    /// error into the body's own when the two types differ — rustc's `?` is
+    /// `Err(From::from(e))`, so `"42".parse::<i64>()?` in a body returning
+    /// `Box<dyn Error>` is the floor's `impl From<E> for Box<dyn Error>`, built
+    /// from the concrete error by the unsizing coercion. `None` is the body's own
+    /// error type, which needs no call.
+    Try { operand: Box<TExpr>, ok: u32, err: u32, convert: Option<(DefId, Vec<Ty>)> },
     /// `for var in start..end { body }`: the counter is a local, incremented at
     /// the head so a `continue` still steps it. `reversed` is `(start..end).rev()`:
     /// the counter starts at the last value and steps down to `start`.
@@ -22335,16 +22339,14 @@ self.is_place(base)
         Ok(TExpr { ty, span, kind: TExprKind::Move { place } })
     }
 
-    /// `for x in … { … }`, over a range or over a slice. Both are lowered with the
-    /// loop machinery `while` already uses; what is new is the step at the head
-    /// `operand?`: the operand must be a `Result<T, E>` whose `E` is the enclosing
-    /// body's own error type, and the expression's type is `T`.
-    ///
-    /// rustc reaches this through the `Try` trait and converts the error with
-    /// `From`; this build has no trait impls for a std type, so the two error types
-    /// have to be the same one and a program that would have converted is refused
-    /// with the code rustc gives a `?` whose error does not convert.
-    fn check_try(&mut self, inner: &ExprTree, span: Span) -> Result<TExpr, ()> {
+    /// `operand?`: the operand must be a `Result<T, E>`, and the expression's type
+    /// is `T`. The error `E` is converted into the enclosing body's own with
+    /// `From::from` — rustc's desugaring is `Err(From::from(e))` — when the two
+    /// differ, and the conversion is looked up in the impl rows: a pair no impl
+    /// covers is refused with the code rustc gives a `?` whose error does not
+    /// convert. `expected` is the type the position wants, which settles an open
+    /// payload (`let n: i64 = "42".parse()?`) and nothing else.
+    fn check_try(&mut self, inner: &ExprTree, span: Span, expected: Option<Ty>) -> Result<TExpr, ()> {
         let operand = self.check_expr(inner, None)?;
         let ty = self.representative(operand.ty);
         let name = self.ty_text(ty);
@@ -22418,7 +22420,7 @@ self.is_place(base)
                     .variant_field_tys(def, &[], ok)
                     .and_then(|fields| fields.into_iter().next())
                     .unwrap_or(Ty::Unit);
-                let kind = TExprKind::Try { operand: Box::new(operand), ok, err };
+                let kind = TExprKind::Try { operand: Box::new(operand), ok, err, convert: None };
                 return Ok(TExpr { ty: payload, span, kind });
             }
         }
@@ -22458,25 +22460,69 @@ self.is_place(base)
             return Err(());
         }
         // The error types are compared as types, not unified: an open variable on
-        // either side is a program whose error type the source has not written,
-        // which is the `From` conversion this build does not have.
-        if self.representative(error_ty) != self.representative(ret_args[1]) {
-            self.diags.error(
-                Code::TRAIT_NOT_IMPLEMENTED,
-                span,
-                format!(
-                    "the `?` operator could not convert the error: this build has no `From` impl, so the `Err` type must be the body's own (found `{}`, the body returns `{}`)",
-                    self.shown(error_ty),
-                    self.shown(ret_args[1])
-                ),
-            );
-            return Err(());
-        }
+        // either side is a program whose error type the source has not written.
+        // When they differ, the conversion rustc inserts is `From::from`, proved
+        // the way `x.into()` at a position of the return's error type is proved —
+        // from the impl rows, so the floor's blanket `impl From<E> for
+        // Box<dyn Error>` is what makes a concrete error convertible and nothing
+        // else is. No impl for the pair is the refusal, in rustc's own words.
+        let found_err = self.representative(error_ty);
+        let ret_err = self.representative(ret_args[1]);
+        let convert = if found_err == ret_err {
+            None
+        } else {
+            match self.try_from_callee(found_err, ret_err, span) {
+                Some(callee) => Some(callee),
+                None => {
+                    self.diags.error(
+                        Code::TRAIT_NOT_IMPLEMENTED,
+                        span,
+                        format!(
+                            "the `?` operator could not convert the error: the standard library has no `From` impl for this pair (found `{}`, the body returns `{}`)",
+                            self.shown(error_ty),
+                            self.shown(ret_args[1])
+                        ),
+                    );
+                    return Err(());
+                }
+            }
+        };
         let ok = self.variant_index(prelude.result, "Ok").unwrap_or(0);
         let err = self.variant_index(prelude.result, "Err").unwrap_or(1);
-        let kind = TExprKind::Try { operand: Box::new(operand), ok, err };
-        let ty = self.expect(span, value_ty, None)?;
+        let kind = TExprKind::Try { operand: Box::new(operand), ok, err, convert };
+        // A `?` whose payload type nothing has named is the one place the
+        // position's type is evidence: `let n: i64 = "42".parse()?;` is rustc's
+        // `i64` parse, and the operand was checked before this position was read.
+        // Only an *open* payload takes the position's type — a payload that
+        // settled on its own is not the position's to rewrite.
+        let mut ty = self.expect(span, value_ty, None)?;
+        if matches!(ty, Ty::GenVar(_) | Ty::IntVar(_) | Ty::FloatVar(_)) {
+            if let Some(want) = expected {
+                ty = self.expect(span, ty, Some(want))?;
+            }
+        }
         Ok(TExpr { ty, span, kind })
+    }
+
+    /// The `From::from` a `?` operand's error needs to become the body's own: the
+    /// impl row that covers the pair, or `None` when nothing does — the direction
+    /// that must still refuse, `fn f() -> Result<(), String>` reached by a
+    /// `ParseIntError`.
+    fn try_from_callee(&mut self, found: Ty, ret: Ty, span: Span) -> Option<(DefId, Vec<Ty>)> {
+        let from_def = self.res.builtin_trait_def("From")?;
+        if !self.res.implements_args(self.store, ret, from_def, &[found], &[], &[]) {
+            return None;
+        }
+        let (method, inst) = self.conversion_method(ret, from_def, &[found], "from", span)?;
+        // The impl's own parameter is still open here — `from` takes the impl's
+        // `E`, and the impl was chosen by the return type alone. The error being
+        // converted is what settles it, the same unification `x.into()` gets from
+        // coercing its receiver, and the instance is read after this settles.
+        let sig = self.shape_of_sig(&method.sig, &inst);
+        let param = *sig.params.first()?;
+        self.expect(span, found, Some(param)).ok()?;
+        self.check_own_bounds(&method, &inst, span).ok()?;
+        Some((method.def, inst))
     }
 
     /// What a `for` loop over `ty` binds, when `ty` is a `ReadDir`: the
@@ -36926,7 +36972,7 @@ self.function_item_of(segments)
                 let block = self.check_block(body, expected, span)?;
                 (block.ty, TExprKind::Block(block))
             }
-            ExprKind::Try(inner) => return self.check_try(inner, span),
+            ExprKind::Try(inner) => return self.check_try(inner, span, expected),
             ExprKind::Return(value) => {
                 let mut ret = self.representative(self.ret);
                 // A closure that declared no return type holds an open slot, and a
@@ -38542,7 +38588,15 @@ impl Finalize<'_> {
             }
             TExprKind::StringViewTemporary { value, .. } => self.expr(value, false),
             TExprKind::Discriminant { value } => self.expr(value, false),
-            TExprKind::Try { operand, .. } => self.expr(operand, false),
+            TExprKind::Try { operand, convert, .. } => {
+                // The conversion is a call like any other: its arguments settle the
+                // impl's own parameter, so the body that answers it is an
+                // instantiation of the row rather than the row itself.
+                if let Some((callee, inst)) = convert {
+                    self.instantiate_callee(callee, inst, expr.span);
+                }
+                self.expr(operand, false);
+            }
             TExprKind::Int(value) => {
                 if negated_literal {
                     // `-128i8` is a negation of the literal 128: the range that

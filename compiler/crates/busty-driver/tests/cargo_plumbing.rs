@@ -876,7 +876,7 @@ fn a_fence_whose_prose_mentions_main_is_still_wrapped() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// A flag the stage does not understand is refused, never dropped: `--cfg` can
+/// A flag the stage does not understand is refused, never dropped: a lint level can
 /// change what a snippet compiles to, so ignoring it would report a verdict about a
 /// program built differently from what the line asked for.
 #[test]
@@ -891,26 +891,66 @@ fn an_ununderstood_doc_test_flag_is_refused() {
         dir.join("f.rs").as_os_str(),
         "--test-run-directory".as_ref(),
         dir.as_os_str(),
-        "--cfg".as_ref(),
-        "docsrs".as_ref(),
+        "--deny".as_ref(),
+        "warnings".as_ref(),
     ]);
     assert_eq!(code, Some(2), "nothing was measured:\n{stderr}");
-    assert!(stderr.contains("`--cfg` is not a flag this doc-test stage understands"), "the flag is named:\n{stderr}");
+    assert!(stderr.contains("`--deny` is not a flag this doc-test stage understands"), "the flag is named:\n{stderr}");
     assert!(stdout.is_empty(), "and no verdict is reported:\n{stdout}");
 
     // The `--name=value` spelling is the one `RUSTDOCFLAGS` usually uses, so it has
-    // to be read the same way as the split form.
+    // to be refused the same way as the split form.
     let (code, stdout, stderr) = run(&[
         "--edition=2024".as_ref(),
         "--test".as_ref(),
         dir.join("f.rs").as_os_str(),
         "--test-run-directory".as_ref(),
         dir.as_os_str(),
-        "--cfg=docsrs".as_ref(),
+        "--deny=warnings".as_ref(),
     ]);
     assert_eq!(code, Some(2), "the inline spelling is refused too:\n{stderr}");
-    assert!(stderr.contains("`--cfg`"), "and named without its value:\n{stderr}");
+    assert!(stderr.contains("`--deny`"), "and named without its value:\n{stderr}");
     assert!(stdout.is_empty(), "with no verdict:\n{stdout}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `--cfg feature="…"`, which cargo derives from a crate's features, reaches every
+/// snippet the stage compiles — rustdoc's own rule. The fence below compiles only
+/// when the flag is there, so a stage that read the flag and dropped it fails a
+/// fence the line asked to be built with it, and one that refused the flag reports
+/// no verdict at all instead of rustdoc's `ok`.
+#[test]
+fn a_cfg_on_the_doc_test_line_reaches_the_snippet() {
+    let dir = scratch("doctest-cfg-forwarded");
+    std::fs::create_dir_all(dir.join("out")).expect("an output directory");
+    std::fs::write(
+        dir.join("f.rs"),
+        "/// ```\n/// #[cfg(feature = \"extra\")]\n/// fn f() -> i64 { 1 }\n/// #[cfg(not(feature = \"extra\"))]\n/// fn f() -> i64 { 2 }\n/// fn main() { assert_eq!(f(), 1); }\n/// ```\npub fn f() -> i64 { 1 }\n",
+    )
+    .expect("the crate");
+    let (code, stdout, stderr) = run(&[
+        "--edition=2024".as_ref(),
+        "--test".as_ref(),
+        dir.join("f.rs").as_os_str(),
+        "--test-run-directory".as_ref(),
+        dir.as_os_str(),
+        "--cfg".as_ref(),
+        "feature=\"extra\"".as_ref(),
+    ]);
+    assert_eq!(code, Some(0), "the fence saw the flag:\n{stderr}{stdout}");
+    assert!(stdout.contains("test result: ok. 1 passed"), "and passed:\n{stdout}");
+
+    // Without the flag the same fence takes the other branch and fails, which is
+    // what makes the first run evidence the flag was forwarded rather than ignored.
+    let (code, stdout, stderr) = run(&[
+        "--edition=2024".as_ref(),
+        "--test".as_ref(),
+        dir.join("f.rs").as_os_str(),
+        "--test-run-directory".as_ref(),
+        dir.as_os_str(),
+    ]);
+    assert_eq!(code, Some(1), "the other branch fails:\n{stderr}");
+    assert!(stdout.contains("test result: FAILED"), "as rustdoc reports it:\n{stdout}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

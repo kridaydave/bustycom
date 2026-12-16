@@ -1584,6 +1584,24 @@ let text: &str = self;
 Box::from(text)
 }
 }
+/// `impl From<E> for Box<dyn Error>`: rustc's blanket conversion, the one `?`
+/// reaches when a body returns `Box<dyn Error>` and the `?` operand's error is a
+/// concrete type — `"42".parse::<i64>()?` in `fn main() -> Result<(),
+/// Box<dyn Error>>`. The body is the unsizing coercion this build already has
+/// (`Box::new(v)` where a `Box<dyn Error>` is wanted), so the conversion adds no
+/// machinery of its own; it is the name `?` asks for.
+impl<'a, E: crate::core::error::Error + 'a> From<E> for Box<dyn crate::core::error::Error + 'a> {
+fn from(err: E) -> Box<dyn crate::core::error::Error + 'a> {
+Box::new(err)
+}
+}
+/// The `+ Send + Sync` sibling every crate that threads an error across a thread
+/// boundary names, and the one anyhow's own payload is written against.
+impl<'a, E: crate::core::error::Error + Send + Sync + 'a> From<E> for Box<dyn crate::core::error::Error + Send + Sync + 'a> {
+fn from(err: E) -> Box<dyn crate::core::error::Error + Send + Sync + 'a> {
+Box::new(err)
+}
+}
 "#;
 
 /// `core::str`'s module: the `FromStr` impls, the scalar iterators and `ParseError`.
@@ -6815,6 +6833,24 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
             let Some(body) = body_of.get(&callee).copied() else { continue };
             scheduled.insert(callee);
             work.push_back(Job { instance: callee, template: callee, body, args: Vec::new(), chain: Vec::new() });
+        }
+        // A trait object's table names each of its methods' symbols, so those are
+        // bodies this crate emits with no call site to reach them from — the same
+        // shape as a floor type's `Drop::drop`, which the seed list carries for the
+        // same reason. A floor body waits for a call, so `Box<dyn Error>` over the
+        // floor's own `ParseIntError` named `Display::fmt` and never emitted it, and
+        // the link failed on the table's own `.rodata` entry.
+        for row in busty_mir::vtables(&mir) {
+            let Some(table) = s.store.vtables.get(row as usize) else { continue };
+            let methods = table.methods.clone();
+            for method in methods {
+                if scheduled.contains(&method) || !resolution.params(method).is_empty() {
+                    continue;
+                }
+                let Some(body) = body_of.get(&method).copied() else { continue };
+                scheduled.insert(method);
+                work.push_back(Job { instance: method, template: method, body, args: Vec::new(), chain: Vec::new() });
+            }
         }
         let item_instances = busty_mono::instantiate(&mir, &mut instances, Span::DUMMY);
         if position == 0 {
