@@ -20818,6 +20818,7 @@ self.is_place(base)
             },
             _ => match kind {
                 busty_syntax::ReceiverKind::Value => {
+                    let mut receiver_expr = receiver_expr;
                     match receiver_local {
                         Some(local) => {
                             self.move_out(local, span)?;
@@ -20849,12 +20850,19 @@ self.is_place(base)
                                     refusal(self.diags, span, &format!("a by-value method receiver on a place reached through a pointer or `Box` (`{name}`)"));
                                     return Err(());
                                 }
-                                // Moves are tracked per binding, so the field's *root* is
-                                // the one taken over: stricter than rustc, which lets the
-                                // place's other fields be read afterwards, and the one
-                                // direction that stays a refusal rather than becoming a
-                                // second owner.
-                                self.move_out(place.local, span)?;
+                                // The field leaves the binding, not the binding: the
+                                // move is recorded against the field's own path and its
+                                // slot is cut, so the sibling fields stay readable the
+                                // way rustc keeps them readable. Taking the root over
+                                // instead refused `FindIter::into_owned`, which marks
+                                // three `Copy` fields before it moves `self.finder` and
+                                // then reads `self.pos`.
+                                if !self.move_field_receiver(&mut receiver_expr, receiver, span)? {
+                                    // A place with no projection of its own — a `const`
+                                    // or a `static` read as a place — is the binding
+                                    // itself, and the whole of it goes.
+                                    self.move_out(place.local, span)?;
+                                }
                             }
                             }
                         // A field of a temporary is copied out of it, and a copy of
@@ -23545,7 +23553,7 @@ self.is_place(base)
             return Ok(());
         }
         let Some(local) = local else {
-            return self.take_option_field(receiver_expr, syntax, span);
+            return self.move_field_receiver(receiver_expr, syntax, span).map(|_| ());
         };
         let decl = &mut self.locals[local as usize];
         if decl.moved {
@@ -23625,9 +23633,9 @@ self.is_place(base)
         Ok(())
     }
 
-    /// A consuming `Option` method whose receiver is a *field* place: the payload
-    /// is moved out of the slot, so the slot has to be cut — zeroed — or the glue
-    /// that walks the parent later frees the buffer the answer now owns.
+    /// A by-value receiver that is a *field* place: the field is moved out of the
+    /// slot, so the slot has to be cut — zeroed — or the glue that walks the parent
+    /// later frees the buffer the answer now owns.
     ///
     /// A field read as a value already does this bookkeeping (`s.f` is a partial
     /// move: the read takes the value and `TExprKind::Move` empties the slot), but a
@@ -23637,10 +23645,27 @@ self.is_place(base)
     /// behind a reference or a captured environment, its parent must not implement
     /// `Drop`, the value must be one whose zeroes release nothing, and no live
     /// borrow may be watching it.
-    fn take_option_field(&mut self, receiver_expr: &mut TExpr, syntax: &ExprTree, span: Span) -> Result<(), ()> {
-        let TExprKind::Read { place } = &receiver_expr.kind else { return Ok(()) };
-        if place.projections.is_empty() || !self.owns_a_read_value(receiver_expr.ty) {
-            return Ok(());
+    ///
+    /// Answers whether the place really was a field of a binding. Anything else — a
+    /// temporary, a bare constant, a place with no projection — is left to the
+    /// caller, which knows what that receiver means.
+    ///
+    /// A field whose type owns nothing has no slot to cut: the read is a load, the
+    /// callee holds its own words, and the move is recorded only so a second read of
+    /// the field is the `E0382` rustc gives. `FindIter::into_owned` is that shape —
+    /// it moves a `Finder` of two slices and then reads three `Copy` fields beside
+    /// it — and taking the whole binding over there refused a program rustc compiles.
+    fn move_field_receiver(&mut self, receiver_expr: &mut TExpr, syntax: &ExprTree, span: Span) -> Result<bool, ()> {
+        let TExprKind::Read { place } = &receiver_expr.kind else { return Ok(false) };
+        if place.projections.is_empty() {
+            return Ok(false);
+        }
+        // A `static` is one place for the whole program, so a field of one cannot
+        // leave it: rustc's E0507, worded as the whole-value read words it.
+        if self.statics.iter().any(|(slot, _)| *slot == place.local) {
+            let name = self.locals[place.local as usize].name.clone();
+            self.diags.error(Code::MOVE_OUT_OF_REF, span, format!("cannot move out of static item `{name}`"));
+            return Err(());
         }
         let place = place.clone();
         let written = self.receiver_text(syntax, &place);
@@ -23670,7 +23695,8 @@ self.is_place(base)
             );
             return Err(());
         }
-        if !self.cut_from_place(receiver_expr.ty) {
+        let owns = self.owns_a_read_value(receiver_expr.ty);
+        if owns && !self.cut_from_place(receiver_expr.ty) {
             refusal(self.diags, span, &format!("moving a field out of a struct (`{written}`)"));
             return Err(());
         }
@@ -23683,8 +23709,10 @@ self.is_place(base)
             return Err(());
         }
         self.note_field_move(&place, &written, span)?;
-        receiver_expr.kind = TExprKind::Move { place };
-        Ok(())
+        if owns {
+            receiver_expr.kind = TExprKind::Move { place };
+        }
+        Ok(true)
     }
 
     /// How a refusal names the place a consuming method took: the field syntax the
