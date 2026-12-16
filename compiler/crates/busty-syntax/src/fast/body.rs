@@ -2127,6 +2127,24 @@ impl<'a> Parser<'a> {
         // not the binding's (`&mut b` binds a value through a mutable reference),
         // so it is eaten before the inner pattern is read — otherwise `&mut b`
         // would parse as a reference over a mutable binding.
+        //
+        // `&&` is one token — the lexer reads the joint pair as it stands in the
+        // source — so it opens two layers, and the `mut` that may follow it is the
+        // inner reference's, exactly as it is when the two are written apart.
+        if self.at_punct("&&") {
+            let joint = self.bump();
+            let mutable = self.eat_kw("mut");
+            let pattern = self.pattern_single()?;
+            // The inner layer starts at the second `&` — the joint token's last
+            // byte — which is the span `syn` gives it.
+            let hi = self.tokens[self.pos.saturating_sub(1)].hi;
+            let inner = PatTree::Reference {
+                pattern: Box::new(pattern),
+                mutable,
+                span: self.span_between(joint.lo.saturating_add(1), hi),
+            };
+            return Ok(PatTree::Reference { pattern: Box::new(inner), mutable: false, span: self.span_from(start) });
+        }
         if self.at_punct("&") {
             self.bump();
             let mutable = self.eat_kw("mut");
