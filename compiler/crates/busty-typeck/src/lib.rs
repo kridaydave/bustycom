@@ -29861,7 +29861,14 @@ self.is_place(base)
                                 });
                                 ((self.locals.len() - 1) as LocalId, held != BindMode::Value)
                             }
-                            PatTree::Tuple { elems, span: tuple_span } => {
+                            // A payload tuple whose elements are a literal and a name is refused
+                            // below by name: a nested pattern has to be *tested* before it binds,
+                            // and this build's lowering binds as it walks, so a rejected `(s, 7)`
+                            // leaves `s` holding a value the arm after it needs. The shapes it can
+                            // answer are the ones that bind nothing to lose.
+                            PatTree::Tuple { elems, span: tuple_span }
+                                if elems.iter().all(|elem| matches!(elem, PatTree::Wild | PatTree::Binding { .. })) =>
+                            {
                                 // `Some((a, b))`: the payload local holds the
                                 // tuple itself (nameless, like `Some(_)`), and
                                 // each element binds its own local, read out
@@ -30427,7 +30434,7 @@ self.is_place(base)
                 let Some(field_tys) = self.variant_field_tys(def, &inst, variant) else { return Err(()) };
                 let layout = self.res.layout(self.slot_def(scrutinee_ty, def)).ok_or(())?.clone();
                 let mut bindings = Vec::with_capacity(fields.len());
-                let nested: Vec<VariantField> = Vec::new();
+                let mut nested: Vec<VariantField> = Vec::new();
                 let mut seen = vec![false; declared.fields.len()];
                 for (written, subpattern) in fields {
                     let found =
@@ -30479,13 +30486,18 @@ self.is_place(base)
                             let local = (self.locals.len() - 1) as LocalId;
                             bindings.push((slot, local, held != BindMode::Value));
                         }
-                        other => {
-                            let (what, span) = match other {
-                                PatTree::Unsupported { what, span } => (what.clone(), *span),
-                                _ => ("a nested pattern".to_owned(), *path_span),
-                            };
-                            refusal(self.diags, span, &what);
+                        // A field whose own pattern is structure — `S { a: 1, b }`,
+                        // `P { inner: Some(x) }` — is read into a local and the
+                        // pattern matched against it, exactly as a tuple element and
+                        // an enum variant's field already are. The field is tested
+                        // where it sits, so the arm matches only the value it names.
+                        PatTree::Unsupported { what, span } => {
+                            refusal(self.diags, *span, what);
                             return Err(());
+                        }
+                        other => {
+                            let field = self.nested_field(other, ty, mode, slot, *path_span)?;
+                            nested.push(field);
                         }
                     }
                 }
