@@ -4777,7 +4777,7 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
         // over two `&'static str` branches failed on `&str: Copy` inside an `impl`
         // method while passing at the top of a file.
         if args.is_empty()
-            && self.scalar(ty)
+            && (self.scalar(ty) || borrowed_object(ty))
             && self.trait_of(trait_def).is_some_and(|decl| {
                 decl.builtin
                     && matches!(decl.name.as_str(), "Copy" | "Clone" | "Sized" | "Send" | "Sync" | "Unpin")
@@ -5320,8 +5320,10 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
         });
         // The scalar shortcut answers a bare marker bound only: an applied
         // one (`T: Into<U>`, `T: AsRef<str>`) is a real question about the
-        // argued types, and `implements_args` answers it below.
-        if marker && self.scalar(arg) && bound_args.is_empty() {
+        // argued types, and `implements_args` answers it below. A borrowed
+        // object is a scalar's peer here — `&dyn Trait` is one of the shared
+        // borrows rustc's `impl<T: ?Sized> Copy for &T` and its `Clone` answer.
+        if marker && (self.scalar(arg) || borrowed_object(arg)) && bound_args.is_empty() {
             return true;
         }
         // The floor's own formatting/hash traits are declared traits, not
@@ -17364,6 +17366,24 @@ fn marker_on_text(marker: &str, ty: Ty) -> bool {
     }
 }
 
+/// Whether `ty` is a shared borrow of an object — `&dyn Trait`, with no `Box`
+/// behind it.
+///
+/// [`Resolution::scalar`] names the shared borrows of *sized* pointees, and this is
+/// the shape its list cannot hold: `&dyn Trait` is the same two-word reference
+/// `&u8` is, so rustc's `impl<T: ?Sized> Copy for &T` and the `Clone` beside it
+/// answer it, and `#[derive(Clone)]` on a struct holding one asks that Clone.
+/// `&mut dyn Trait` is a mutable borrow and takes neither marker, which is what
+/// [`marker_on_text`] says about `&mut str`.
+///
+/// This is deliberately not an arm of `scalar` itself: that predicate is also read
+/// for the comparison, `Hash` and `{:?}` rows, where a borrowed object answers
+/// nothing — `&dyn Trait: PartialEq` needs the object to be `PartialEq` and it is
+/// not.
+fn borrowed_object(ty: Ty) -> bool {
+    matches!(ty, Ty::Dyn { owned: false, mutable: false, .. })
+}
+
 /// Whether rustc implements `From<from> for to` for two primitive types: the
 /// conversion is one of the library's `impl From` pairs exactly when every value
 /// of `from` is a value of `to`. Integers convert upward through their own
@@ -18920,9 +18940,15 @@ fn register_impl(
         // A method is declared by its `impl` block, so the block's own block is the
         // scope its signature and its body read: a body's `impl Point` names that
         // body's `Point`, and so do the methods the block declares — including the
-        // ones a derive wrote, which the body never spelled.
+        // ones a derive wrote, which the body never spelled. The block an expansion
+        // declared the impl in is the method's block too: a `use` written beside
+        // the `impl` is a name its signatures and its bodies read, exactly as the
+        // one the block declares for itself.
         if let Some(owner) = res.nested.get(&impl_def).copied() {
             res.nested.insert(def, owner);
+        }
+        if let Some(block) = res.block_scoped.get(&impl_def).copied() {
+            res.block_scoped.insert(def, block);
         }
         let method_scope = Scope {
             params: &method_params,
