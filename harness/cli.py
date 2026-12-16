@@ -406,10 +406,19 @@ def cmd_selftest(args):
     import unittest
     suite = unittest.defaultTestLoader.discover(os.path.join(ROOT, "harness", "tests"))
     result = unittest.TextTestRunner(stream=open(os.devnull, "w"), verbosity=0).run(suite)
+    # A skip is a check that does not run, so the aggregate names every one and the
+    # sentence it refused for. A harness test that reads the host -- an image's
+    # resident pages, a child's high-water mark -- skips only when that host is busy
+    # under the harness's own bar, and "1021 tests, ok" alone is indistinguishable
+    # from a run where nothing was refused.
     out = {"ran": result.testsRun, "failures": len(result.failures),
-           "errors": len(result.errors), "ok": result.wasSuccessful(),
+           "errors": len(result.errors), "skipped": len(result.skipped),
+           "refused": [f"{test}: {why}" for test, why in result.skipped],
+           "ok": result.wasSuccessful(),
            "detail": [str(t) for t, _ in result.failures + result.errors]}
-    emit(out, lambda d: f"{d['ran']} tests, {d['failures']} failures, {d['errors']} errors"
+    emit(out, lambda d: f"{d['ran']} tests, {d['skipped']} skipped, {d['failures']} failures, "
+         f"{d['errors']} errors"
+         + "".join("\nrefused: " + r for r in d["refused"])
          + ("" if d["ok"] else "\n" + "\n".join(d["detail"])), args)
     sys.exit(0 if result.wasSuccessful() else 2)
 

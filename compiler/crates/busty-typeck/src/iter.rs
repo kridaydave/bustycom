@@ -599,7 +599,17 @@ impl<'a> Checker<'a> {
                         || (bound.is_some()
                             && is_adapter(name)
                             && self.copy_is_a_second_owner(elem.ty(self.store), 0));
-                    let source = self.vec_source(&mut prelude, &receiver, elem, by_move, span)?;
+                    let mut source = self.vec_source(&mut prelude, &receiver, elem, by_move, span)?;
+                    // A vector an adapter walks *is* this build's iterator, and its
+                    // elements are already the items: `let it = v.iter();` binds the
+                    // chain's items, so `it.map(..)` over a `Vec<&i64>` hands `&i64`
+                    // — rustc's `slice::Iter<i64>`, whose item that is — and not the
+                    // address of the address the collection happens to hold. The
+                    // source's elements are read as values here; `v.iter()` on a
+                    // sequence of data is the arm that addresses them.
+                    if let Source::Slice { borrowed, .. } = &mut source {
+                        *borrowed = false;
+                    }
                     let item = match (&bound, name) {
                         (Some(_), "next") => elem,
                         _ => self.item_of(&source, span)?,
@@ -1018,11 +1028,16 @@ match name.as_str() {
         // program has, and a value handed where rustc hands a reference is a
         // program this build compiles into a copy rustc binds as an address.
         //
-        // `into_iter()` over a vector owns its buffer and hands the value itself,
-        // and an element that is already a reference is not addressed twice: a
-        // source that yields references yields them.
+        // `into_iter()` over a vector owns its buffer and hands the value itself.
+        //
+        // An element that is *already* a reference is addressed as well, because
+        // `slice::Iter<'a, T>`'s item is `&'a T` for every `T`: `words.iter()` over
+        // a `Vec<&str>` is `&&str`, and the item is one layer over the source's
+        // element rather than the element's own type. Handing the element itself
+        // dropped that layer, so a `Vec<(usize, &&str)>` and a `copied()` over a
+        // `&&str` item were both refused on a program rustc compiles.
         let borrowed = matches!(source, Source::Slice { borrowed: true, .. });
-        if !borrowed || elem.is_reference() {
+        if !borrowed {
             return Ok(elem);
         }
         let reference = reference_to(self.store, elem, false);

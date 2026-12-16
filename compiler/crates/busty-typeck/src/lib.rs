@@ -5919,6 +5919,17 @@ impl<'a> Checker<'a> {
                 }
                 None => "{tuple}".to_owned(),
             },
+            // A container names its element here rather than in the resolution's
+            // own table, because the element's row lives in this store and the
+            // table can only spell one it carries inline: `Vec<(usize, &str)>` read
+            // `Vec<{tuple}>` and a `Vec<&&str>` read `Vec<{ref}>`, which is a
+            // placeholder in the one sentence that names the program's own type.
+            Ty::Vec { elem } => format!("Vec<{}>", self.ty_text(elem.ty(self.store))),
+            Ty::Option { elem } => format!("Option<{}>", self.ty_text(elem.ty(self.store))),
+            Ty::Array { elem, len } => format!("[{}; {len}]", self.ty_text(elem.ty(self.store))),
+            Ty::Slice { elem, mutable: false } => format!("&[{}]", self.ty_text(elem.ty(self.store))),
+            Ty::Slice { elem, mutable: true } => format!("&mut [{}]", self.ty_text(elem.ty(self.store))),
+            Ty::BoxSlice { elem } => format!("Box<[{}]>", self.ty_text(elem.ty(self.store))),
             other => self.res.ty_name(other),
         }
     }
@@ -19291,6 +19302,27 @@ self.is_place(base)
                                 kind: TExprKind::StringViewTemporary { value: Box::new(receiver_expr), bytes },
                             });
                         }
+                        // A `String` read through an address — `words[0].as_str()` on
+                        // a `Vec<String>`, whose element the `&self` receiver borrows
+                        // rather than moves — is the same pair of words read where it
+                        // stands: the view points into the buffer the sequence still
+                        // owns and nothing is copied out of it. `as_bytes` is that
+                        // view's bytes.
+                        if matches!(self.representative(receiver_expr.ty), Ty::PrimRef { elem: ElemTy::String, .. }) {
+                            let view = TExpr {
+                                ty: Ty::Str,
+                                span: receiver_expr.span,
+                                kind: TExprKind::StrViewOf { value: Box::new(receiver_expr), field: None },
+                            };
+                            if name == "as_bytes" {
+                                return Ok(TExpr {
+                                    ty: Ty::Slice { elem: ElemTy::Int(IntTy::U8), mutable: false },
+                                    span,
+                                    kind: TExprKind::StrAsBytes(Box::new(view)),
+                                });
+                            }
+                            return Ok(view);
+                        }
                         let Some(place) = view_of(&receiver_expr) else {
                             refusal(
                                 self.diags,
@@ -23754,8 +23786,11 @@ self.is_place(base)
         // `&self` (`self.about.as_ref()`) is a read this checker would call a
         // move out of a borrow. A candidate that does not convert has invented
         // no fault, so the diagnostics it raised go back with the answer.
+        // `AsRef::as_ref` takes `&self` and `as_ref_call` is only ever asked for
+        // that receiver, so the read is the borrowed one: `words[0].as_ref()` is
+        // rustc's `&words[0]`.
         let mark = self.diags.checkpoint();
-        let receiver_expr = match self.check_expr(receiver, None) {
+        let receiver_expr = match self.check_borrowed(receiver, None) {
             Ok(expr) => expr,
             Err(()) => {
                 self.diags.rewind(mark);
@@ -23839,7 +23874,11 @@ self.is_place(base)
     ) -> Result<Option<TExpr>, ()> {
         let Some(formatter) = self.res.builtins.formatter else { return Ok(None) };
         let Some(display_def) = self.res.builtins.display else { return Ok(None) };
-        let receiver_expr = self.check_expr(receiver, None)?;
+        // `ToString::to_string` takes `&self`, so its receiver is read where it
+        // stands: `words[0].to_string()` is rustc's `&words[0]`, and a read that
+        // moves would be `E0507` on a program rustc compiles. The move spelling
+        // (`let a = words[0];`) is the plain `check_expr` and still refuses.
+        let receiver_expr = self.check_borrowed(receiver, None)?;
         let recv_ty = self.representative(receiver_expr.ty);
         let base_ty = match recv_ty {
             Ty::Ref { def, .. } => Ty::Adt(def),
@@ -23877,7 +23916,9 @@ self.is_place(base)
         span: Span,
     ) -> Result<Option<TExpr>, ()> {
         let Some(helper) = self.res.builtins.str_is_char_boundary else { return Ok(None) };
-        let receiver_expr = self.check_expr(receiver, None)?;
+        // `is_char_boundary` takes `&self`, so the text is read where it stands:
+        // `words[0].is_char_boundary(1)` is rustc's `&words[0]`.
+        let receiver_expr = self.check_borrowed(receiver, None)?;
         let text = match self.representative(receiver_expr.ty) {
             // A `&mut str` is the same text behind the same two words: the byte
             // question (and the iterator) only reads, and the mutability word is
@@ -23970,7 +24011,9 @@ self.is_place(base)
             _ => self.res.builtins.chars,
         };
         let Some(def) = def else { return Ok(None) };
-        let receiver_expr = self.check_expr(receiver, None)?;
+        // `chars`, `bytes`, `char_indices` and `escape_debug` take `&self`, so the
+        // text is read where it stands: `words[0].chars()` is rustc's `&words[0]`.
+        let receiver_expr = self.check_borrowed(receiver, None)?;
         let text = match self.representative(receiver_expr.ty) {
             // A `&mut str` is the same text behind the same two words: the byte
             // question (and the iterator) only reads, and the mutability word is

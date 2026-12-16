@@ -131,6 +131,7 @@ An unknown key, a key declared twice, a key the
 | `code` | `refuse`, `error` | the diagnostic code busty must emit: `BUSTY002` for a `refuse`, or the code rustc emits (`E0601`, …) for an `error` |
 | `phrase` | no | `refuse` only: a sentence the refusal's message must carry, so the row pins *which* construct the compiler named and not only the class of refusal |
 | `rustc_code` | no | `error` only: the code rustc must emit, when it differs from `code` — or `none` for a diagnostic rustc emits with no code at all, which is what `include_str!` of a non-UTF-8 file produces |
+| `rustc_codes` | no | `error` only: the whole ordered list of codes rustc emits, when it refuses the program more than once — `["E0117", "E0206"]`. It is rustc's record and is verified against rustc exactly; it is not a second demand on busty (see below) |
 | `notes` | no | a sentence for the reader; never read by the rig |
 
 A `refuse` row's `phrase` is the half a diagnostic code cannot hold. `BUSTY002` says
@@ -371,6 +372,18 @@ nothing.
   case asks for a refusal. A case that has to record two different codes is a
   `failed` row reading `code-divergence`: both compilers refuse the program, and the
   diagnostic surface is not conformant yet.
+
+`rustc_codes` is how a case states that rustc refuses a program *more than once*.
+It is a record of rustc's answer, not a second demand on busty: `code` stays the one
+code busty must emit, because a build system reads the first error and because
+`compiler/corpus/refusals.tsv` asserts exactly one diagnostic per refusal — a second
+error at one site is the shape a derived cascade has. Where the list does not open
+with `code`, the row is a `passed` diagnostic that carries `divergence` (and
+`--text` prints it), which is the compiler declining to say something rustc says.
+The list is checked on both sides, so the record cannot rot: a rustc that stops
+emitting the second code fails the row as stale, and a bustc that starts emitting it
+fails the row until the list and the demand are made equal. The three unsized `Copy`
+subjects are the cases that carry one today.
 
 ## The three verdicts
 

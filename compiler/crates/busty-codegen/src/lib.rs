@@ -2473,7 +2473,16 @@ impl LlvmBackend {
             if needs_glue(item, Ty::Adt(table.concrete)) {
                 emit_drop(item, Ty::Adt(table.concrete), "%p".to_owned(), &mut drop_temps, &mut body, &mut glues)?;
             }
-            body.push_str("  call void @free(ptr %p)\n");
+            // A payload with no bytes was never allocated: `Box::new` stores the
+            // alignment word as the object's address, so slot 0 is handed that word
+            // — `0x1` at alignment 1 — and not a block. Its release is nothing at
+            // all, because a zero-size allocation needs no deallocation, and the
+            // `free` of it is the one way this goes wrong loudly. The frame's own
+            // box release skips the same case; this is the only other code that
+            // knows the concrete type and so the only other place that can ask.
+            if zero_sized_align(item, Ty::Adt(table.concrete)).is_none() {
+                body.push_str("  call void @free(ptr %p)\n");
+            }
             ir.push_str("entry:\n");
             let slots = drop_temps.take_scratch();
             ir.push_str(&slots);
@@ -2841,7 +2850,15 @@ impl LlvmBackend {
                         // A box of a type with no size releases the same one word a
                         // box does: the first of its pair is the allocation.
                         match ty {
-                            Ty::Box(_) => {
+                            Ty::Box(row) => {
+                                // A box of a type with no size holds the alignment
+                                // word rather than a block, and the release of
+                                // nothing at all is no release: the `free` of that
+                                // address is the one way this goes wrong loudly.
+                                let pointee = item.pointees.get(row as usize).copied();
+                                if pointee.and_then(|pointee| zero_sized_align(item, pointee)).is_some() {
+                                    continue;
+                                }
                                 let allocation = temps.next();
                                 irwrite::load_ty(ir, &allocation, "ptr", &pointer);
                                 ir.push_str(&format!("  call void @free(ptr %{allocation})\n"));

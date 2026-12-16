@@ -171,7 +171,7 @@ def name_class(name: str, exe: str) -> str:
         return "own_anon"
     if name.startswith("[vdso") or name == "[vvar]" or name == "[vsyscall]":
         return "vdso"
-    if exe and (name == exe or name.endswith(" (deleted)") and name[:-10] == exe):
+    if exe and (name == exe or name.endswith(DELETED) and name.split(DELETED)[0] == exe):
         return "own_text"
     base = os.path.basename(name)
     return "libc_ld" if any(base.startswith(p) for p in _LIBC_LIKE) else "other"
@@ -182,6 +182,12 @@ def name_class(name: str, exe: str) -> str:
 # and `madvise(MADV_RANDOM)` does not change it. So a text row is charged in these
 # windows, and `blocks entered` is the number of them the compiler walked into.
 BLOCK_KB = 64
+
+# What the kernel appends to a mapping's name when the file behind it was replaced
+# or removed while the process kept running. `/proc/<pid>/exe` carries it too, and
+# a mapping of an image that was deleted is the *same image*, so both sides of every
+# comparison between the two are stripped of it.
+DELETED = " (deleted)"
 
 
 def _page_kb() -> int:
@@ -222,8 +228,17 @@ def image_pages(pid: int, exe: str = None) -> dict:
     Taken under [`frozen`], so the pages cannot move between the walk and the count.
     Returns `{}` when the kernel refuses pagemap for this process; a count that could
     not be read is null, never zero.
+
+    A mapping of an image that was replaced on disk while its process ran is named
+    `/path/to/exe (deleted)` in `maps`, where `/proc/<pid>/exe` still reads
+    `/path/to/exe`: matching the two literally found no mapping at all and returned
+    a page count of zero for a process whose text was entirely resident, which is a
+    measurement that reads as "the image is not there". On a self-hosted runner that
+    is an ordinary hour -- an interpreter or a toolchain upgraded under a running
+    test -- so the suffix is stripped from both sides before they are compared.
     """
     exe = exe or exe_link(pid)
+    named = exe.split(DELETED)[0]
     page_kb = _page_kb()
     per_block = max(1, BLOCK_KB // page_kb)
     out = {"own_image_pages": 0, "own_image_blocks": 0, "own_text_pages": 0,
@@ -240,7 +255,7 @@ def image_pages(pid: int, exe: str = None) -> dict:
     with pm:
         for line in maps:
             fields = line.split()
-            if len(fields) < 6 or fields[5] != exe:
+            if len(fields) < 6 or fields[5].split(DELETED)[0] != named:
                 continue
             lo, hi = (int(x, 16) for x in fields[0].split("-"))
             pages = (hi - lo) // page_bytes
