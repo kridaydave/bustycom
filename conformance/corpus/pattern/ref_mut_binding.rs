@@ -13,11 +13,10 @@
 // `String` case prints `abc` because `t.push('c')` wrote the field's buffer
 // through the borrow rather than into a copy of its three words.
 //
-// Every field is bound through the long form (`a: ref mut x`). The shorthand
-// (`S { ref mut a }`) is the same binding and the checker reads it, but this
-// build's fast pattern parser reads the field name before the mode and declines
-// that body, so `syn` parses it and the differential test over the corpus would
-// record a refusal rather than the binding this case is about.
+// The two spellings are the same binding and both are here: the shorthand
+// (`S { ref mut a }`, which reads its mode in front of the field's own name —
+// `ref_mut_shorthand_refused.rs` is that reading on its own) and the long form
+// (`a: ref mut x`, whose mode belongs behind the colon).
 //
 // Two shapes are not written here, each for a reason of its own. A `&mut`
 // scrutinee makes the same binding legal, but edition 2024 — which every case is
@@ -44,8 +43,8 @@ enum E {
 
 fn main() {
     let mut s = S { a: 1, b: 2 };
-    let S { a: ref mut x, .. } = s;
-    *x += 10;
+    let S { ref mut a, .. } = s;
+    *a += 10;
     println!("{}", s.a);
 
     let mut t = S { a: 100, b: 0 };
