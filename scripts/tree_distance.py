@@ -270,8 +270,17 @@ def build_arm(tag, compiler, tree, profile, jobs, timeout):
 # ---------------------------------------------------------------- classifying
 
 
-def classify(arm, names):
-    """Per-package outcome from cargo's JSON messages, never from rendered text."""
+def classify(arm, names, arguments_refused=None):
+    """Per-package outcome from cargo's JSON messages, never from rendered text.
+
+    A refusal with no span is not evidence about the command line. A wall inside a
+    crate carries no location whenever the stage it stops in has none to point at —
+    codegen refusing an item it cannot lower, `heck`'s 12-byte store into an 8-byte
+    destination — and it is the crate's wall all the same. Whether the compiler
+    refused the *arguments* is a question only the compiler answers, so
+    `arguments_refused(package, target)` is asked, and a spanless refusal it does
+    not call an argument refusal is the crate's.
+    """
     built = {}
     errors = {}
     for message in arm["messages"]:
@@ -288,9 +297,8 @@ def classify(arm, names):
             spans = inner.get("spans") or [{}]
             primary = next((s for s in spans if s.get("is_primary")), spans[0] if spans else {})
             code = (inner.get("code") or {}).get("code")
-            # A diagnostic on the dummy span is the compiler refusing its own
-            # arguments, not the crate's source: the two are different walls.
-            dummy = not primary.get("file_name")
+            spanless = not primary.get("file_name")
+            target = (message.get("target") or {}).get("name")
             errors.setdefault(package, []).append(
                 {
                     "code": code,
@@ -298,7 +306,8 @@ def classify(arm, names):
                     "line": primary.get("line_start"),
                     "column": primary.get("column_start"),
                     "message": inner.get("message") or "",
-                    "usage": dummy,
+                    "usage": spanless
+                    and bool(arguments_refused and arguments_refused(package, target)),
                 }
             )
 
@@ -337,6 +346,93 @@ def classify(arm, names):
             "first_wall": first,
         }
     return rows
+
+
+PROBE_SOURCE = "fn main() {}\npub fn probe() -> u8 { 1 }\n"
+
+
+def refuses_arguments(bustc, invocation, tree, scratch):
+    """Whether the compiler refuses this command line, asked of the compiler.
+
+    bustc codes a refused argument `BUSTY002`, and a codegen wall with no source
+    location to point at carries that same code when the backend named the
+    construct and `BUSTY001` when it could not — so code and span together identify
+    neither. The compiler does answer the question: a refusal of its own arguments
+    never depends on the source it was handed, so the same argv over a trivial
+    source compiles, and a wall inside the crate does not follow it there.
+    """
+    source = invocation.get("source")
+    if not source:
+        return False
+    args = list(invocation["argv"])
+    args[0] = bustc
+    out_dir = os.path.join(scratch, "out")
+    os.makedirs(out_dir, exist_ok=True)
+    probe = os.path.join(scratch, "probe.rs")
+    with open(probe, "w") as f:
+        f.write(PROBE_SOURCE)
+    swapped = False
+    for i, arg in enumerate(args):
+        if arg.startswith("-"):
+            if arg == "--out-dir" and i + 1 < len(args):
+                # The probe writes its artifact where it likes: an unwritable
+                # `--out-dir` is the build's business, not the argument list's.
+                args[i + 1] = out_dir
+            elif arg.startswith("--out-dir="):
+                args[i] = "--out-dir=" + out_dir
+            continue
+        if i and os.path.abspath(os.path.join(tree, arg)) == source:
+            args[i] = probe
+            swapped = True
+    if not swapped:
+        return False
+    out = sh(args, cwd=tree)
+    if out.returncode == 0:
+        return False
+    for line in (out.stderr + out.stdout).splitlines():
+        try:
+            message = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        inner = message.get("message") or {}
+        spans = inner.get("spans") or []
+        if inner.get("level") == "error" and spans and not spans[0].get("file_name"):
+            return True
+    return False
+
+
+def argument_refusals(arm, names, bustc, tree):
+    """`arguments_refused(package, target)` for an arm: the compiler's answer, asked once.
+
+    A package's build script and its library are separate units with separate
+    command lines, so the question is put to the unit that reported the refusal.
+    """
+    stems = {}
+    by_name = {}
+    for package in names.values():
+        name, version = package.split()
+        stems[f"/{name}-{version}/"] = package
+        by_name.setdefault(name, package)
+    scratch = os.path.join(WORK, "arg-probe")
+    answers = {}
+
+    def unit_of(invocation, target=None):
+        source = invocation.get("source") or ""
+        for stem, package in stems.items():
+            if stem in source:
+                return package
+        return by_name.get(invocation.get("crate") or "")
+
+    def arguments_refused(package, target=None):
+        key = (package, target)
+        if key not in answers:
+            units = [inv for inv in arm["invocations"] if unit_of(inv) == package]
+            invocation = next((inv for inv in units if inv.get("crate") == target), None)
+            invocation = invocation or (units[0] if units else None)
+            answers[key] = bool(invocation) and refuses_arguments(bustc, invocation, tree, scratch)
+        return answers[key]
+
+    return arguments_refused
 
 
 def peaks(arm, names, field="peak_kb"):
@@ -599,7 +695,9 @@ def run(args):
     reference_peaks = peaks(reference, names)
 
     attempt = build_arm("bustc", os.path.abspath(bustc), tree, args.profile, args.jobs, args.timeout)
-    attempt_rows = classify(attempt, names)
+    attempt_rows = classify(
+        attempt, names, argument_refusals(attempt, names, os.path.abspath(bustc), tree)
+    )
     attempt_peaks = peaks(attempt, names)
 
     packages = set(reference_rows) | set(attempt_rows)
