@@ -15897,6 +15897,10 @@ self.is_place(base)
                 );
                 return Err(());
             }
+            if let Some(reason) = self.res.extern_associated_reason(self.store, self_ty, item) {
+                self.diags.error(Code::UNSUPPORTED, callee_span, reason);
+                return Err(());
+            }
             self.diags.error(
                 Code::NO_METHOD,
                 callee_span,
@@ -20631,6 +20635,14 @@ self.is_place(base)
                     // rather than as a method the program never declared.
                     if matches!(self.representative(base_ty), Ty::Float(_)) {
                         refusal(self.diags, name_span, &format!("a float method this build does not implement (`{name}`)"));
+                        return Err(());
+                    }
+                    // A method a dependency's image *withheld* — `zmij`'s
+                    // `Buffer::format<F>` — is a name that crate exports and this
+                    // one cannot reach yet, and `E0599` would say the method does
+                    // not exist, which is false about a program rustc compiles.
+                    if let Some(reason) = self.res.extern_associated_reason(self.store, base_ty, name) {
+                        self.diags.error(Code::UNSUPPORTED, name_span, reason);
                         return Err(());
                     }
                     let out_of_scope = self.res.out_of_scope_trait(self.store, base_ty, name, self.module);
