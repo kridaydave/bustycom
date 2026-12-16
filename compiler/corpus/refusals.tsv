@@ -254,3 +254,4 @@ labelled_break_from_expansion.rs	E0426	use of undeclared label
 compound_assignment_to_a_call.rs	BUSTY002	reading that place twice would evaluate it twice
 is_x86_feature_detected.rs	BUSTY002	which CPU features it has
 projection_bound_ambiguous.rs	E0282	type annotations needed
+path_call_bound_ambiguous.rs	E0282	type annotations needed
