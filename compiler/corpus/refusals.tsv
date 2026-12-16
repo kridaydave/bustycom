@@ -264,5 +264,10 @@ projection_bound_ambiguous.rs	E0282	type annotations needed
 path_call_bound_ambiguous.rs	E0282	type annotations needed
 is_x86_feature_detected_unknown.rs	BUSTY002	has no `cpuid` bit for
 option_is_some_and_moves.rs	E0382	use of moved value: `o`
+impl_foreign_trait_for_array.rs	E0117	only traits defined in the current crate can be implemented
+impl_foreign_trait_for_reference.rs	E0117	only traits defined in the current crate can be implemented
+impl_foreign_trait_for_box.rs	E0117	only traits defined in the current crate can be implemented
+impl_foreign_trait_uncovered_parameter.rs	E0210	must be covered by another type when it appears before the first local type
+impl_foreign_trait_no_local_type.rs	E0210	must be used as an argument to some local type
 field_through_user_deref_missing.rs	E0609	no field `y` on type `W`
 field_through_user_deref_move.rs	E0507	cannot move out of dereference of `W`

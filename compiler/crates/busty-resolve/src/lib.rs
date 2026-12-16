@@ -18122,6 +18122,203 @@ fn register_trait(
     }
 }
 
+/// Whether a module belongs to the shipped floor: `core`, `std`, or the `alloc`
+/// crate the floor splices in beside them.
+///
+/// `is_floor` names the first two. The alloc root is an ordinary child of the crate
+/// root and is not in that list, yet a trait it declares (`Borrow`, `ToOwned`,
+/// `ToString`) is as foreign to the crate as one `core` declares, and a floor impl
+/// written inside it must be exempt for the same reason. `module_name` spells that
+/// root `alloc` for a reader; this is its internal name.
+fn shipped_module(res: &Resolution, module: ModuleId) -> bool {
+    let mut at = module;
+    loop {
+        if res.is_floor(at) {
+            return true;
+        }
+        let row = res.module(at);
+        if row.name == "__busty_alloc_crate" && row.parent == Some(CRATE_ROOT) {
+            return true;
+        }
+        match row.parent {
+            Some(parent) => at = parent,
+            None => return false,
+        }
+    }
+}
+
+/// Whether a struct or an enum is one *this crate* declares, rather than one the
+/// shipped floor carries or a dependency's image named. Those are rustc's two
+/// kinds of foreign definition, and the orphan rule turns on the difference.
+fn local_definition(res: &Resolution, def: DefId) -> bool {
+    let module = res.module_of(def);
+    !shipped_module(res, module) && res.extern_image_of(module).is_none()
+}
+
+/// Whether a trait is one this crate does not declare, and so may be implemented
+/// only where the header names something local.
+fn foreign_trait(res: &Resolution, def: DefId) -> bool {
+    match res.trait_of(def) {
+        Some(declared) => declared.builtin || declared.prelude || declared.foreign.is_some() || shipped_module(res, res.module_of(def)),
+        // A def with no declaration row is not a trait this crate wrote, and the
+        // reading the rule must not take is that it therefore may be implemented.
+        None => false,
+    }
+}
+
+/// The name of the type that makes an `impl` header local, when one does: the type
+/// itself for a struct or enum this crate declares, and for a reference to one,
+/// because `&T` and `&mut T` are *fundamental* — rustc lets a local pointee make the
+/// reference local. `Box<T>` is fundamental the same way, so its pointee is asked. A
+/// trait object is local when its principal trait is, which is what keeps `impl
+/// Display for dyn Local` legal while `for dyn std::fmt::Debug` is E0117. An array, a
+/// tuple, a slice, `str` and every shipped container are foreign however local their
+/// elements, which is why `impl Display for (Local, u8)` is rustc's E0117.
+fn local_type(res: &Resolution, store: &Store, ty: Ty) -> Option<String> {
+    match ty {
+        Ty::Adt(def) | Ty::Ref { def, .. } => {
+            local_definition(res, def).then(|| res.adt_name(def).map(str::to_owned).unwrap_or_else(|| "{struct}".to_owned()))
+        }
+        Ty::DynPointee { def, .. } => (!foreign_trait(res, def)).then(|| format!("dyn {}", res.trait_name_of(def))),
+        Ty::Dyn { def, owned: true, .. } => (!foreign_trait(res, def)).then(|| format!("Box<dyn {}>", res.trait_name_of(def))),
+        Ty::Dyn { def, mutable, .. } => (!foreign_trait(res, def)).then(|| {
+            let borrow = if mutable { "&mut " } else { "&" };
+            format!("{borrow}dyn {}", res.trait_name_of(def))
+        }),
+        // A reference whose pointee is itself a reference (`&&Local`) is a row of
+        // its own, because `Ty::Ref` carries a def and a reference has none.
+        Ty::Box(index) | Ty::BoxUnsized(index) | Ty::RefTo { pointee: index, .. } => {
+            store.pointees.get(index as usize).and_then(|pointee| local_type(res, store, *pointee))
+        }
+        _ => None,
+    }
+}
+
+/// The type parameter a type leaves uncovered, when it leaves one.
+///
+/// rustc's second clause is about *uncovered* parameters: `impl<T> AsRef<Local> for
+/// Vec<T>` is allowed because `Vec` covers the `T` inside it, while the same header
+/// `for &T` is refused because a reference is fundamental and shows the parameter
+/// through. A local struct covers its arguments the same way `Vec` does, so only a
+/// bare parameter and a parameter behind a fundamental wrapper are uncovered.
+fn uncovered_parameter(store: &Store, ty: Ty) -> Option<u32> {
+    match ty {
+        Ty::Param(index) | Ty::ParamRef { index, .. } => Some(index),
+        Ty::Box(index) | Ty::BoxUnsized(index) | Ty::RefTo { pointee: index, .. } => {
+            store.pointees.get(index as usize).and_then(|pointee| uncovered_parameter(store, *pointee))
+        }
+        _ => None,
+    }
+}
+
+/// The tail rustc's E0117 writes after "only traits defined in the current crate
+/// can be implemented". Which of the three it is depends on the subject alone: a
+/// primitive says so, a shipped struct or enum is named as outside the crate, and
+/// an array, a tuple, a slice, `str`, a reference or an object is arbitrary.
+fn foreign_subject_phrase(self_ty: Ty) -> &'static str {
+    match self_ty {
+        Ty::Int(_) | Ty::Float(_) | Ty::Bool | Ty::Char => "for primitive types",
+        Ty::Adt(_) | Ty::Vec { .. } | Ty::String | Ty::Option { .. } | Ty::Box(_) | Ty::BoxUnsized(_) | Ty::BoxSlice { .. } | Ty::BoxStr => {
+            "for types defined outside of the crate"
+        }
+        _ => "for arbitrary types",
+    }
+}
+
+/// rustc's orphan rule for one trait `impl`. Given
+/// `impl<P1..Pn> ForeignTrait<T1..Tn> for T0`, the impl is allowed only when some
+/// type in `T0..=Tn` is local and no uncovered type parameter appears before the
+/// first local one — a *positional* rule, not "one side is local".
+///
+/// The three refusals it can report, each in rustc's own words:
+///
+/// - a local type at position `i` with an uncovered parameter before it is `E0210`
+///   ("must be covered by another type"), which is `impl<T> AsRef<Local> for &T`;
+/// - no local type and an uncovered parameter anywhere is `E0210` again ("must be
+///   used as an argument to some local type"), which is `impl<T> AsRef<T> for u8`;
+/// - no local type and no uncovered parameter is `E0117`, which is
+///   `impl Copy for [u8; 4]`, `for &'static str` and `for Box<u8>`.
+///
+/// Returns `false` after reporting the refusal.
+#[allow(clippy::too_many_arguments)]
+fn orphan_rule_holds(
+    store: &Store,
+    res: &Resolution,
+    module: ModuleId,
+    trait_def: DefId,
+    impl_def: DefId,
+    self_ty: Ty,
+    trait_args: &[Ty],
+    params: &[GenericParam],
+    unsized_self: Option<&str>,
+    span: Span,
+    diags: &mut Diags,
+) -> bool {
+    // The floor is the shipped `std`, written in this crate's own source: its
+    // `impl`s stand for another crate's and the rule does not judge them.
+    if shipped_module(res, module) {
+        return true;
+    }
+    // `impl Copy for [u8]` has two things wrong with it and rustc reports both,
+    // E0117 and E0206. This build's refusal table allows one diagnostic per case, so
+    // the sharper rule owns the case: a subject with no size has no values to copy,
+    // and that sentence names the construct while this one names the crate boundary.
+    if unsized_self.is_some() && res.trait_of(trait_def).is_some_and(|declared| declared.builtin && declared.name == "Copy") {
+        return true;
+    }
+    // A trait this crate declares may be implemented for anything.
+    if !foreign_trait(res, trait_def) {
+        return true;
+    }
+    // A written argument the header could not resolve leaves the row holding fewer
+    // arguments than it wrote, and the sequence the rule reads would be missing the
+    // type that decides it. Judging what this build did not read could refuse a
+    // program rustc accepts, so the header is left to the diagnostic that already
+    // named the argument.
+    if res.written_open_args(impl_def).is_some() {
+        return true;
+    }
+    let sequence: Vec<Ty> = std::iter::once(self_ty).chain(trait_args.iter().copied()).collect();
+    let parameter = |index: u32| -> String {
+        params.get(index as usize).map(|param| param.name.clone()).unwrap_or_else(|| "{type parameter}".to_owned())
+    };
+    match sequence.iter().position(|ty| local_type(res, store, *ty).is_some()) {
+        // A local type exists: the rule forbids an uncovered parameter in front of it.
+        Some(index) => {
+            let Some(param) = sequence[..index].iter().find_map(|ty| uncovered_parameter(store, *ty)) else {
+                return true;
+            };
+            let name = parameter(param);
+            let first = local_type(res, store, sequence[index]).unwrap_or_else(|| "{struct}".to_owned());
+            diags.error(
+                Code::ORPHAN_UNCOVERED_PARAMETER,
+                span,
+                format!("type parameter `{name}` must be covered by another type when it appears before the first local type (`{first}`)"),
+            );
+            false
+        }
+        // No local type: an uncovered parameter is rustc's other E0210 sentence, and
+        // otherwise the impl is for foreign types with nothing local to root it.
+        None => {
+            if let Some(param) = sequence.iter().find_map(|ty| uncovered_parameter(store, *ty)) {
+                let name = parameter(param);
+                diags.error(
+                    Code::ORPHAN_UNCOVERED_PARAMETER,
+                    span,
+                    format!("type parameter `{name}` must be used as an argument to some local type (e.g. `MyStruct<{name}>`)"),
+                );
+                return false;
+            }
+            diags.error(
+                Code::FOREIGN_IMPL,
+                span,
+                format!("only traits defined in the current crate can be implemented {}", foreign_subject_phrase(self_ty)),
+            );
+            false
+        }
+    }
+}
+
 /// Register one `impl` block: its self type, its methods, its constants, and the
 /// row the coherence pass reads.
 fn register_impl(
@@ -18541,6 +18738,13 @@ fn register_impl(
     // followed down to it: `impl<T> Wrap<S<T>>` owes `T: Show` through `S`.
     if !impl_header_bounds(store, res, self_ty, &params, tree.self_ty_span, diags) {
         return;
+    }
+    // Coherence: a foreign trait may be implemented only where the header names a
+    // type this crate declares, and only after any type parameter it wrote.
+    if let Some(def) = trait_def {
+        if !orphan_rule_holds(store, res, module, def, impl_def, self_ty, &trait_args, &params, unsized_self.as_deref(), tree.self_ty_span, diags) {
+            return;
+        }
     }
 
 
@@ -20726,5 +20930,36 @@ mod tests {
         assert_eq!(res.ty_name(Ty::Dyn { def: 7, mutable: false, owned: false, markers }), "&dyn Measure");
         assert_eq!(res.ty_name(Ty::Dyn { def: 7, mutable: true, owned: false, markers }), "&mut dyn Measure");
         assert_eq!(res.ty_name(Ty::Dyn { def: 7, mutable: false, owned: true, markers }), "Box<dyn Measure>");
+    }
+
+    /// The orphan rule's two clauses over the shapes that are pure syntax.
+    ///
+    /// A bare parameter and a parameter behind a reference are uncovered, because a
+    /// reference is fundamental and shows what it points at; a tuple covers the
+    /// parameter inside it, so `impl<T> AsRef<Local> for (T, u8)` is legal while the
+    /// same header `for &T` is rustc's E0210. Coherence's accept and refuse
+    /// directions are in the corpus; this pins the reading the rule is built on.
+    #[test]
+    fn a_parameter_is_uncovered_bare_and_behind_a_reference_but_not_inside_a_tuple() {
+        let store = Store::default();
+        assert_eq!(uncovered_parameter(&store, Ty::Param(2)), Some(2));
+        assert_eq!(uncovered_parameter(&store, Ty::ParamRef { index: 1, mutable: true }), Some(1));
+        assert_eq!(uncovered_parameter(&store, Ty::Tuple(0)), None);
+        assert_eq!(uncovered_parameter(&store, Ty::Array { elem: busty_store::ElemTy::Param(0), len: 4 }), None);
+        assert_eq!(uncovered_parameter(&store, Ty::Str), None);
+    }
+
+    /// rustc's E0117 sentence follows the subject's kind: a primitive says so, a
+    /// shipped struct or enum is named as outside the crate, and an array, tuple,
+    /// slice, `str` or reference is arbitrary.
+    #[test]
+    fn the_foreign_subject_sentence_follows_the_subject() {
+        assert_eq!(foreign_subject_phrase(Ty::Int(busty_store::IntTy::U8)), "for primitive types");
+        assert_eq!(foreign_subject_phrase(Ty::Bool), "for primitive types");
+        assert_eq!(foreign_subject_phrase(Ty::Adt(3)), "for types defined outside of the crate");
+        assert_eq!(foreign_subject_phrase(Ty::String), "for types defined outside of the crate");
+        assert_eq!(foreign_subject_phrase(Ty::Array { elem: busty_store::ElemTy::Int(busty_store::IntTy::U8), len: 4 }), "for arbitrary types");
+        assert_eq!(foreign_subject_phrase(Ty::Str), "for arbitrary types");
+        assert_eq!(foreign_subject_phrase(Ty::Tuple(0)), "for arbitrary types");
     }
 }
