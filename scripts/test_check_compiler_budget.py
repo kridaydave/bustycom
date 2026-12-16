@@ -133,6 +133,11 @@ class BudgetCheck(unittest.TestCase):
              # and a `pass` case may carry neither: the derive writer's promotion is
              # a case file the parser reads back, and that is what this gate checks.
              "python3 scripts/test_conformance_promote.py -v",
+             # A pull request is judged against the base its merge ref was built on,
+             # not `origin/master` at fetch time: the fixture is one tree read as a
+             # merge ref (passes) and as a push on master (fails), which is the only
+             # place that distinction is checked.
+             "python3 scripts/test_conformance_base.py -v",
              "python3 scripts/stub_body_audit.py --check",
              "python3 scripts/test_stub_body_audit.py -v",
              "python3 scripts/test_head_to_head.py -v",
