@@ -262,6 +262,11 @@ fn copied(ty: &TySrc) -> bool {
         // A tuple is copied when each of its elements is, which is rustc's
         // builtin `Copy` for tuples.
         TySrc::Tuple(elements) => elements.iter().all(copied),
+        // `Option<T>` copies when its payload does — this build's own `is_copy`
+        // answers an `Option` as its element's answer — which is what decides how a
+        // variant's payload binds: an `Option<&T>` field binds by value, so a walk
+        // over it reads the bind itself and not the place behind it.
+        TySrc::App { name, args } if name == "Option" && args.len() == 1 => copied(&args[0]),
         _ => false,
     }
 }
@@ -606,6 +611,18 @@ fn binds_through_ref(ty: &TySrc) -> bool {
 fn clone_binding(ty: &TySrc, bind: &str, variant: &busty_syntax::VariantTree) -> Result<String, Refusal> {
     if copied(ty) {
         return Ok(bind.to_owned());
+    }
+    // A payload that owns a buffer is cloned the way a field of the same type is:
+    // the binding is `&payload`, so the text reads as its view through the borrow
+    // and a container is cloned from the place behind it. rustc's expansion writes
+    // the same thing — its pattern binds the payload by reference and `Clone::clone`
+    // receives that reference — and the field path below already reaches every shape
+    // here, which is why a `Raw(String)` variant is the same unit as `struct Raw(String)`.
+    if is_string(ty) {
+        return Ok(format!("String::from({bind}.as_str())"));
+    }
+    if container_of(ty).is_some() {
+        return clone_value(&variant.name, ty, &format!("(*{bind})"));
     }
     if binds_through_ref(ty) {
         // The binding is `&payload`, and `clone` on it is the payload's own
@@ -1410,14 +1427,7 @@ fn debug_body(shape: &Shape) -> Result<String, Refusal> {
             for variant in &enumeration.variants {
                 let mut binds = Vec::new();
                 for field in &variant.fields {
-                    if !copied(&field.ty) && !binds_through_ref(&field.ty) {
-                        return Err(Refusal::not_built(format!(
-                            "a `#[derive(Debug)]` on enum `{}` with a payload of type {} in `{}`: this build binds a payload through a reference by copying it, so only a copied type (a number, a `bool`, a `char`, a reference or a raw pointer) can be printed there",
-                            enumeration.name,
-                            describe(&field.ty),
-                            variant.name
-                        )));
-                    }
+                    debug_check(shape, &field.ty)?;
                     binds.push(format!("v{}", field.index));
                 }
                 let pattern = variant_pattern(&enumeration.name, variant, &binds);
@@ -1614,6 +1624,15 @@ fn debug_check(shape: &Shape, ty: &TySrc) -> Result<(), Refusal> {
             }
             TySrc::Named(_) | TySrc::Path(_) => Ok(()),
             TySrc::App { name, .. } if name == "String" => Ok(()),
+            // A trait object prints through its vtable, which the formatter's `{:?}`
+            // leaf reaches: `Box<dyn Error + Send + Sync>` and `&dyn Error` both write
+            // the pointee's `Debug` (`BOOM` from an impl that writes `BOOM`). Whether
+            // the object's own bounds promise `Debug` is the checker's question and
+            // its answer is rustc's: a `&dyn Shape` with no `Debug` bound is
+            // `E0277: dyn Shape doesn't implement Debug` at the `{:?}`, not a refusal
+            // of a program rustc compiles. clap_builder's `ErrorInner.source` is this
+            // shape.
+            TySrc::Dyn { .. } => Ok(()),
             // `PhantomData<T>` prints its own type argument, which the source has
             // to spell exactly: `PhantomData<&[u8]>`. Anything whose name only
             // resolution knows is refused here rather than printed short.
@@ -1625,9 +1644,6 @@ fn debug_check(shape: &Shape, ty: &TySrc) -> Result<(), Refusal> {
             // argument, or the argument's `Debug`) is the checker's question. Its
             // answer is rustc's `E0277`, not a refusal of a program rustc compiles.
             TySrc::App { .. } => Ok(()),
-            // A trait object is written through its vtable, and the floor's
-            // formatter has no `Debug` entry point to dispatch: refused by name
-            // rather than written as an impl the `{:?}` cannot reach.
             _ => Err(Refusal::not_built(format!(
                 "a `#[derive(Debug)]` on `{holder}` with a field of type {}: this build's `{{:?}}` writes an integer, a `bool`, a `char`, a `&str`, a `String` and a type with its own `Debug` impl, and has no leaf for this one",
                 describe(ty)
@@ -1671,8 +1687,15 @@ fn debug_value(
             lines.push(format!("{pad}f.write_str(\"]\");"));
         }
         Some(Container::Option(inner)) => {
+            // The option is borrowed before it is matched, as `clone_value`'s own
+            // `Option` arm does: a field behind `&self` is a place the borrow owns,
+            // so matching it by value is a move out of it (`E0507`) for every payload
+            // that is not `Copy`. Matching `&Option<T>` binds the payload as its
+            // reference, which each leaf below already prints through.
+            let borrowed = names.next("r");
             let item = names.next("item");
-            lines.push(format!("{pad}match {place} {{"));
+            lines.push(format!("{pad}let {borrowed} = &{place};"));
+            lines.push(format!("{pad}match {borrowed} {{"));
             lines.push(format!("{pad}    Some({item}) => {{"));
             lines.push(format!("{pad}        f.write_str(\"Some(\");"));
             debug_value(shape, inner, &item, lines, depth + 2, names)?;
@@ -1681,9 +1704,15 @@ fn debug_value(
             lines.push(format!("{pad}    None => {{ f.write_str(\"None\"); }}"));
             lines.push(format!("{pad}}}"));
         }
-        Some(Container::Boxed(inner)) => {
-            debug_value(shape, inner, &format!("(*{place})"), lines, depth, names)?;
-        }
+        Some(Container::Boxed(inner)) => match inner {
+            // A boxed object prints through the object's own `Debug`, which the
+            // formatter's `{:?}` writes for a `Box<dyn T>` place — the box is the
+            // object pair and `{:?}` already opens it, so a `(*place)` here would ask
+            // the pair itself to be dereferenced (`E0614`). clap_builder's
+            // `ErrorInner.source` holds this shape behind an `Option`.
+            TySrc::Dyn { .. } => lines.push(format!("{pad}write!(f, \"{{:?}}\", {place});")),
+            _ => debug_value(shape, inner, &format!("(*{place})"), lines, depth, names)?,
+        },
         None => match ty {
             // An array of non-literal length walks by `iter()`, the vector's
             // loop: the indices are the type's own, not a literal to unroll.
