@@ -370,6 +370,39 @@ class PublishTest(unittest.TestCase):
         self.assertNotIn("promoted", derive_publish.body_of("https://example/run/1",
                                                            "2a14b1eb5aaaaaaaaaaaaaaaaaaa"))
 
+    def test_the_updated_pull_request_is_told_what_was_retired(self):
+        """Both doors pass the lists, and that is not the same statement as `body_of` does it.
+
+        The comment on an existing pull request is the ordinary door -- a landing night
+        opens one `capy/derive` and every later run comments on it -- and it was the one
+        call that forgot. Run 49864522176 retired `crate/enum_variant_payload.rs` from
+        master's floor and the pull request it updated said nothing about it, while the
+        job summary, which reads the same argument, did.
+        """
+        shell = Shell(push_master=(1, "GH006"), existing_pr="41\n")
+        notes = []
+        code = derive_publish.publish(shell, notes.append, run_url="https://example/run/1",
+                                      root=self.tree.name,
+                                      moved=[(["conformance/scoreboard.json"], True)],
+                                      retired=["refused_exempt: conformance/corpus/crate/x.rs"])
+        self.assertEqual(code, 0, notes)
+        comment = shell.ran("gh", "pr", "comment")
+        self.assertEqual(len(comment), 1, notes)
+        self.assertIn("It also retired 1 stale exemption(s)", comment[0][-1])
+
+    def test_a_newly_opened_pull_request_is_told_what_was_promoted(self):
+        """The create door dropped `promoted` while the update door carried it."""
+        shell = Shell(push_master=(1, "GH006"), existing_pr="")
+        notes = []
+        code = derive_publish.publish(shell, notes.append, run_url="https://example/run/1",
+                                      root=self.tree.name,
+                                      moved=[(["conformance/scoreboard.json"], True)],
+                                      promoted=["conformance/corpus/crate/x.rs"])
+        self.assertEqual(code, 0, notes)
+        opened = shell.ran("gh", "pr", "create")
+        self.assertEqual(len(opened), 1, notes)
+        self.assertIn("It also promoted 1 row(s)", opened[0][-1])
+
     def test_the_body_names_what_was_retired(self):
         body = derive_publish.body_of("https://example/run/1", "2a14b1eb5aaaaaaaaaaaaaaaaaaa",
                                       retired=["refused_exempt: conformance/corpus/crate/x.rs"])
