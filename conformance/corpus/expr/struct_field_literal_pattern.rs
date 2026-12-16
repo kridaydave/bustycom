@@ -1,5 +1,5 @@
 // kind = "pass"
-// stdout = "one 2\nother 3\ntail 9\n"
+// stdout = "one 2\nother 3\ntail 9\nnested [deep] 4\n"
 // exit = 0
 //
 // A literal in a struct field's pattern. `S { a: 1, b }` tests `a` where the field
@@ -16,6 +16,10 @@ struct S {
     b: i32,
 }
 
+struct P {
+    inner: (String, i32),
+}
+
 fn main() {
     let first = S { a: 1, b: 2 };
     match first {
@@ -30,5 +34,10 @@ fn main() {
     let wrapped = S { a: 9, b: 9 };
     match wrapped {
         S { a: _, b } => println!("tail {}", b),
+    }
+    let pair = P { inner: (String::from("deep"), 4) };
+    match pair {
+        P { inner: (s, 3) } => println!("three [{}]", s),
+        P { inner: (s, n) } => println!("nested [{}] {}", s, n),
     }
 }

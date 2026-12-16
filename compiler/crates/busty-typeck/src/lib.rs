@@ -2754,25 +2754,6 @@ fn simple_for_head(
     }
 }
 
-/// Whether a checked pattern tests a value it does not name: a literal, a range, an
-/// alternative, a variant's tag, or a slice's length. That is what can fail *after*
-/// a name beside it was bound, which is the one shape a nested pattern is not
-/// lowered for yet — the lowering binds as it walks, so a rejected arm would leave
-/// the name holding a value the arm after it reads. A pattern that only binds and
-/// wildcards has no such edge.
-fn pattern_tests_a_value(pattern: &TPat) -> bool {
-    match pattern {
-        TPat::Bool(_) | TPat::Str(_) | TPat::Int { .. } | TPat::IntRange { .. } => true,
-        // A variant's own tag is tested before any of its fields bind, so it is not
-        // this question; a field's pattern can be tested after a neighbour bound.
-        TPat::Variant { nested, .. } => nested.iter().any(|field| pattern_tests_a_value(&field.inner)),
-        TPat::Or(alternatives) => alternatives.iter().any(pattern_tests_a_value),
-        TPat::RefDeref { inner, .. } | TPat::OptionNested { inner, .. } => pattern_tests_a_value(inner),
-        TPat::Slice { test, .. } => !matches!(test, SliceTest::Always),
-        _ => false,
-    }
-}
-
 /// Every local a pattern binds, once each: an or-pattern's alternatives write the
 /// same locals, so the local they share is one binding.
 pub fn pattern_locals(pattern: &TPat) -> Vec<LocalId> {
@@ -29501,28 +29482,8 @@ self.is_place(base)
                                 // `some_nested_pattern` holds the payload the way
                                 // the binding mode says it may and matches the inner
                                 // pattern against it.
-                                let mark = self.locals.len();
                                 let nested =
                                     self.some_nested_pattern(other, payload, mode, *path_span).ok_or(())?;
-                                // A nested pattern that binds a name is refused where it
-                                // is written: the lowering binds as it walks, so an inner
-                                // test that fails after a name was bound leaves that name
-                                // holding a value the arm after it needs, and a literal
-                                // beside a name is the shape that can fail that way.
-                                if pattern_tests_a_value(&nested)
-                                    && let Some(local) = pattern_locals(&nested)
-                                        .into_iter()
-                                        .find(|local| !self.locals[*local as usize].name.is_empty())
-                                {
-                                    let at = self.locals[local as usize].span;
-                                    self.locals.truncate(mark);
-                                    refusal(
-                                        self.diags,
-                                        at,
-                                        "a name bound beside a literal in a nested pattern (this build tests a nested pattern as it binds it)",
-                                    );
-                                    return Err(());
-                                }
                                 return Ok(nested);
                             }
                         };
@@ -29974,28 +29935,7 @@ self.is_place(base)
                             return Err(());
                         }
                         other => {
-                            // A field whose pattern binds a name is refused here: the
-                            // lowering tests a nested pattern as it binds it, so a test
-                            // that fails after a name was bound leaves that name holding
-                            // a value the arm after it needs. `S { a: 1, b }` runs the
-                            // literal field's test and binds `b` as a field of its own,
-                            // which is the shape this answers.
-                            let mark = self.locals.len();
                             let field = self.nested_field(other, ty, mode, slot, *path_span)?;
-                            if pattern_tests_a_value(&field.inner)
-                                && let Some(local) = pattern_locals(&field.inner)
-                                    .into_iter()
-                                    .find(|local| !self.locals[*local as usize].name.is_empty())
-                            {
-                                let at = self.locals[local as usize].span;
-                                self.locals.truncate(mark);
-                                refusal(
-                                    self.diags,
-                                    at,
-                                    "a name bound inside a struct field's nested pattern (this build tests a nested pattern as it binds it)",
-                                );
-                                return Err(());
-                            }
                             nested.push(field);
                         }
                     }

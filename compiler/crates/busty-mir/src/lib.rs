@@ -6733,6 +6733,24 @@ impl Builder<'_> {
                     true => Rvalue::Borrow(option_payload_place(place)),
                     false => Rvalue::OptionPayload(Operand::Copy(place.local)),
                 };
+                // Every test in the payload's own pattern, asked against a temp
+                // read of the payload and before any binding takes it: a refused
+                // inner test must leave the option whole for the arm after this one.
+                {
+                    let payload_ty = self.mir.locals.get(*payload as usize).copied().unwrap_or(Ty::Unit);
+                    let held = self.temp(payload_ty);
+                    let watched = match by_ref {
+                        true => Rvalue::Borrow(option_payload_place(place)),
+                        false => Rvalue::OptionPayload(Operand::Copy(place.local)),
+                    };
+                    self.assign(held, watched);
+                    let held_place = Place { local: held, projections: Vec::new() };
+                    if let Some(cond) = self.pattern_tests_deep(inner, &held_place) {
+                        let passed = self.new_block();
+                        self.terminate(Terminator::Switch { cond, then_bb: passed, else_bb: on_fail });
+                        self.switch_to(passed);
+                    }
+                }
                 self.assign(Local(*payload), value);
                 let through = match by_ref {
                     true => vec![Projection::Deref],

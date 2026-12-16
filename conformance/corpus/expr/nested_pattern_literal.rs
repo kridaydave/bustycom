@@ -1,5 +1,5 @@
 // kind = "pass"
-// stdout = "0 a\n1 nl\n2 b\n1\nnine\nseven taken\nother [kept]\n"
+// stdout = "0 a\n1 nl\n2 b\n1\nnine\nseven taken\nother [kept]\nnamed seven [held]\nnamed other [later]\n"
 // exit = 0
 //
 // A literal inside a nested pattern. `Some((_, '\n'))` is a tuple pattern one
@@ -45,5 +45,17 @@ fn main() {
         Some((_, 7)) => println!("seven"),
         Some((s, _)) => println!("other [{}]", s),
         _ => println!("none"),
+    }
+    let named = Some((String::from("held"), 7));
+    match named {
+        Some((s, 7)) => println!("named seven [{}]", s),
+        Some((s, _)) => println!("named other [{}]", s),
+        _ => println!("named none"),
+    }
+    let moved = Some((String::from("later"), 8));
+    match moved {
+        Some((s, 7)) => println!("named seven [{}]", s),
+        Some((s, _)) => println!("named other [{}]", s),
+        _ => println!("named none"),
     }
 }
