@@ -584,6 +584,12 @@ pub struct TraitDef {
     /// associated type), and a trait object's vtable flattens them, so this is what
     /// says which methods a `dyn` value has beyond its own.
     pub supertraits: Vec<SuperTrait>,
+    /// The *marker* bounds the supertrait list wrote, by name — `trait Num: Copy`
+    /// records `Copy`. A marker is not a trait this build implements, so it is kept
+    /// by name beside `supertraits` rather than resolved into one: a parameter bound
+    /// that reaches this trait promises the marker, and whether a `Copy` row
+    /// happened to exist when the declaration was read must not decide that.
+    pub markers: Vec<String>,
     /// Whether this is one of the language's own traits (`Drop`, `Deref`,
     /// `DerefMut`) rather than one the crate declares. A user `trait Drop` shadows
     /// the prelude's name and is not the lang item, exactly as rustc reads it, so
@@ -7368,6 +7374,7 @@ fn register_items<'a>(
                         consts: Vec::new(),
                         assoc_types,
                         supertraits: Vec::new(),
+                        markers: Vec::new(),
                         prelude: false,
                         builtin: false,
                         auto: false,
@@ -8044,6 +8051,7 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
                 consts: Vec::new(),
                 assoc_types: Vec::new(),
                 supertraits: Vec::new(),
+                markers: Vec::new(),
                 prelude: false,
                 builtin: false,
                 auto: false,
@@ -9170,6 +9178,7 @@ fn ensure_builtin_trait(store: &mut Store, res: &mut Resolution, name: &str) -> 
         methods,
         consts: Vec::new(),
         supertraits,
+        markers: Vec::new(),
         assoc_types,
         prelude: false,
         builtin: true,
@@ -11100,6 +11109,13 @@ pub fn register(
         let params = res.params(*def).to_vec();
         let scope = Scope { params: &params, self_ty: Some(Ty::Param(0)), self_trait: Some(*def), bindings: &[], owner: res.nested.get(def).copied(), blocks: res.block_scoped.get(def).copied().into_iter().collect() };
         let mut supertraits = Vec::new();
+        // The marker bounds the list wrote, by name. A marker is a promise no
+        // `impl` answers here, so it is recorded rather than resolved into
+        // `supertraits` — and recorded whether or not a row for it exists yet,
+        // because `fn f<T: Copy>` somewhere else in the crate decides that, and a
+        // parameter bound reaching this trait has to promise the same thing either
+        // way.
+        let mut markers: Vec<String> = Vec::new();
         for bound in &t.supertraits {
             let (name, written, bound_bindings): (&String, &[TySrc], &[(String, TySrc)]) = match bound {
                 BoundTree::Trait(name) => (name, &[], &[]),
@@ -11127,8 +11143,16 @@ pub fn register(
             // has to reach the row an impl header materialises exactly as
             // `T: core::ops::Add` does.
             let found = match bound_trait(store, &mut res, *module, name) {
-                Some(def) => def,
-                None if marker_bound(name) => continue,
+                Some(def) => {
+                    if let Some(marker) = resolved_marker_name(&res, def) {
+                        markers.push(marker.to_owned());
+                    }
+                    def
+                }
+                None if marker_bound(name) => {
+                    markers.push(marker_name(name).to_owned());
+                    continue;
+                }
                 // A prelude trait that no `impl` or import has materialised yet gets
                 // its row here, exactly as it does in a parameter's bound: the
                 // supertraits are resolved before any body is, and `zmij`'s
@@ -11224,6 +11248,7 @@ pub fn register(
         }
         if let Some(declared) = res.traits.iter_mut().find(|declared| declared.def == *def) {
             declared.supertraits = supertraits;
+            declared.markers = markers;
         }
     }
 
@@ -17461,6 +17486,7 @@ fn operator_trait(store: &mut Store, res: &mut Resolution, name: &str) -> Option
         consts: Vec::new(),
         assoc_types: outputs,
         supertraits: Vec::new(),
+        markers: Vec::new(),
         // Not `prelude`: that flag means the language's own glue traits (`Drop`,
         // `Deref`), whose bindings are read into the glue rather than checked
         // against the declaration. An operator trait's `Output` *is* checked.
@@ -17585,6 +17611,7 @@ fn prelude_trait(store: &mut Store, res: &mut Resolution, path: &str) -> Option<
         // [`DerefImpl`] rather than into this list, so no projection selects it.
         assoc_types: Vec::new(),
         supertraits: Vec::new(),
+        markers: Vec::new(),
         prelude: true,
         builtin: false,
         auto: false,
@@ -17781,6 +17808,7 @@ fn register_trait(
             consts: Vec::new(),
             assoc_types,
             supertraits: Vec::new(),
+            markers: Vec::new(),
             prelude: false,
             builtin: false,
             auto,
@@ -17959,6 +17987,7 @@ fn register_trait(
             consts: Vec::new(),
             assoc_types: Vec::new(),
             supertraits: Vec::new(),
+            markers: Vec::new(),
             prelude: false,
             builtin: false,
             auto: false,
@@ -18884,9 +18913,15 @@ fn register_impl(
         // A method is declared by its `impl` block, so the block's own block is the
         // scope its signature and its body read: a body's `impl Point` names that
         // body's `Point`, and so do the methods the block declares — including the
-        // ones a derive wrote, which the body never spelled.
+        // ones a derive wrote, which the body never spelled. The block an expansion
+        // declared the impl in is the method's block too: a `use` written beside
+        // the `impl` is a name its signatures and its bodies read, exactly as the
+        // one the block declares for itself.
         if let Some(owner) = res.nested.get(&impl_def).copied() {
             res.nested.insert(def, owner);
+        }
+        if let Some(block) = res.block_scoped.get(&impl_def).copied() {
+            res.block_scoped.insert(def, block);
         }
         let method_scope = Scope {
             params: &method_params,
@@ -20535,6 +20570,7 @@ mod tests {
             consts: Vec::new(),
             assoc_types: Vec::new(),
             supertraits: Vec::new(),
+            markers: Vec::new(),
             prelude: false,
             builtin: false,
             auto: false,
