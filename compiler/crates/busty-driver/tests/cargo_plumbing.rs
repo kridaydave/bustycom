@@ -1863,3 +1863,146 @@ fn a_fence_that_divides_by_zero_fails_in_both_stages() {
     assert!(stdout.contains("test result: FAILED. 0 passed; 1 failed"), "the summary counts it:\n{stdout}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// An `impl` of a **dependency's** trait, in a dependent: the block's methods and
+/// associated types are judged against the declaration the image carried.
+///
+/// The image writes a trait's methods as names, the ones it provides a body for,
+/// its associated types, and whether the defining crate read the declaration whole.
+/// Before that, the dependent's `impl` was judged against an empty member list: an
+/// `impl Serializer for Json` over `serde_core` was 51 `E0407`s and 9 `E0437`s for
+/// the methods and bindings the declaration does name. The three rulings are pinned
+/// here — a member is accepted, a name the declaration never wrote is `E0407`, and a
+/// required method the block leaves out is `E0046`, while a *provided* one it leaves
+/// out is not.
+#[test]
+fn an_impl_of_a_dependencys_trait_is_judged_against_its_declaration() {
+    let dir = scratch("foreign-trait-impl");
+    compile_dependency(
+        &dir,
+        "pub trait Shape {\n\
+             type Unit;\n\
+             fn area(&self) -> i64;\n\
+             fn scale<X: Copy>(&self, by: X) -> i64;\n\
+             fn name(&self) -> i64 { 3 }\n\
+         }\n\
+         pub struct Square { pub side: i64 }\n",
+    );
+    let (code, stderr) = compile_dependent(
+        &dir,
+        "use dep::Shape;\n\
+         struct Box2 { w: i64 }\n\
+         impl Shape for Box2 {\n\
+             type Unit = i64;\n\
+             fn area(&self) -> i64 { self.w * self.w }\n\
+             fn scale<X: Copy>(&self, _by: X) -> i64 { self.w }\n\
+         }\n\
+         fn main() { let b = Box2 { w: 4 }; println!(\"{} {}\", b.area(), b.area()); }\n",
+    );
+    assert_eq!(code, Some(0), "a dependency's declaration judges the block's members:\n{stderr}");
+    let output = Command::new(dir.join("out").join("app")).output().expect("the program runs");
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "16 16\n", "the block's own method runs");
+
+    // A name the declaration never wrote is still `E0407`, and one it *requires*
+    // but the block left out is `E0046` — the provided method it may leave out.
+    let (code, stderr) = compile_dependent(
+        &dir,
+        "use dep::Shape;\n\
+         struct B2 { w: i64 }\n\
+         impl Shape for B2 {\n\
+             type Unit = i64;\n\
+             fn area(&self) -> i64 { self.w }\n\
+             fn extra(&self) -> i64 { 1 }\n\
+         }\n\
+         fn main() { let b = B2 { w: 4 }; println!(\"{}\", b.area()); }\n",
+    );
+    assert_ne!(code, Some(0), "a name the declaration never wrote:\n{stderr}");
+    assert!(stderr.contains("method `extra` is not a member of trait `Shape`"), "E0407 names it:\n{stderr}");
+    assert!(stderr.contains("not all trait items implemented, missing: `scale` of trait `Shape`"), "E0046 names the required one:\n{stderr}");
+    assert!(!stderr.contains("missing: `name`"), "and not the provided one:\n{stderr}");
+
+    // An associated type the declaration does not name is `E0437`, and one it names
+    // is nameable as a projection from the dependent.
+    let (code, stderr) = compile_dependent(
+        &dir,
+        "use dep::Shape;\n\
+         struct B3 { w: i64 }\n\
+         impl Shape for B3 { type Size = i64; fn area(&self) -> i64 { 1 } fn scale<X: Copy>(&self, _b: X) -> i64 { 1 } }\n\
+         fn main() { }\n",
+    );
+    assert_ne!(code, Some(0), "a type the declaration never named:\n{stderr}");
+    assert!(stderr.contains("type `Size` is not a member of trait `Shape`"), "E0437 names it:\n{stderr}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The three shapes the serde_core brief named, each as a program.
+///
+/// 1. `Ref<dyn …>` as a `?Sized` generic argument: an associated function whose
+///    return names the impl's own parameter is settled by the caller's expectation
+///    before its arguments are checked, and read from the signature again once the
+///    arguments have settled it. Before that the call answered `Ref<{generic}>` and
+///    `let r: Ref<'_, dyn Debug> = Ref::new(d)` was an `E0308` for a program rustc
+///    builds — while the free-function spelling of the same shape landed.
+/// 2. `Cow<'a, str>` behind a reference: a method reached through a user `Deref` on
+///    a receiver that is *already* a reference is reborrowed (`&*r`), not borrowed
+///    (`&r`). `&r` handed `Cow::deref` the address of the reference, so its `match
+///    self` read the variant tag out of the pointer's bytes: `c.len()` answered a
+///    stack address and the inlined `deref` reached an unreachable block.
+/// 3. The `Option<T>` arms: `Option` of a type parameter, as a return type of a
+///    generic trait method and as a generic function's parameter.
+#[test]
+fn the_three_serde_shapes_compile_and_print_what_rustc_prints() {
+    let dir = scratch("serde-shapes");
+    let program = "\
+use std::borrow::Cow;\n\
+use std::fmt::Debug;\n\
+use std::marker::PhantomData;\n\
+use std::ops::Deref;\n\
+\n\
+struct Ref2<'a, T: ?Sized> { m: PhantomData<&'a T> }\n\
+impl<'a, T: ?Sized> Ref2<'a, T> { fn new(v: &'a T) -> Ref2<'a, T> { let _ = v; Ref2 { m: PhantomData } } }\n\
+struct W;\n\
+impl Debug for W { fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, \"W\") } }\n\
+fn takes(_r: Ref2<'_, dyn Debug>) -> i64 { 1 }\n\
+\n\
+struct Wrap { s: String }\n\
+impl Deref for Wrap { type Target = str; fn deref(&self) -> &str { self.s.as_str() } }\n\
+fn through_ref(w: &Wrap) -> usize { w.len() }\n\
+\n\
+trait Acc { fn next_element<T>(&mut self) -> Option<T>; }\n\
+struct A;\n\
+impl Acc for A { fn next_element<T>(&mut self) -> Option<T> { None } }\n\
+fn pick<T>(o: Option<T>) -> Option<T> { o }\n\
+\n\
+fn main() {\n\
+    let w = W;\n\
+    let d: &dyn Debug = &w;\n\
+    let r: Ref2<'_, dyn Debug> = Ref2::new(d);\n\
+    println!(\"one {}\", takes(r));\n\
+    let cow: Cow<'static, str> = Cow::Borrowed(\"hi\");\n\
+    let rc: &Cow<'static, str> = &cow;\n\
+    println!(\"two {}\", rc.len());\n\
+    let wrap = Wrap { s: \"four\".to_string() };\n\
+    println!(\"two-deref {}\", through_ref(&wrap));\n\
+    let mut a = A;\n\
+    let none: Option<u8> = a.next_element();\n\
+    println!(\"three {} {} {}\", pick(Some(5u8)).is_some(), pick::<u8>(None).is_none(), none.is_some());\n\
+}\n";
+    std::fs::write(dir.join("main.rs"), program).expect("the program");
+    let (code, _, stderr) = run(&[
+        "--crate-name".as_ref(),
+        "app".as_ref(),
+        "--edition=2024".as_ref(),
+        "--out-dir".as_ref(),
+        dir.as_os_str(),
+        dir.join("main.rs").as_os_str(),
+    ]);
+    assert_eq!(code, Some(0), "the three shapes compile:\n{stderr}");
+    let output = Command::new(dir.join("app")).output().expect("the program runs");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "one 1\ntwo 2\ntwo-deref 4\nthree true true false\n",
+        "and print what rustc prints"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

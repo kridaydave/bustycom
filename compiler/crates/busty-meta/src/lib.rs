@@ -6,17 +6,19 @@
 //! (`RUSTC_META_VERSION`). That lock is why the reader is its own crate: it is the
 //! only place in the tree where a rustc upgrade is a code change.
 //!
-//! Our own image is a line-oriented text format, `BUSTYMETA5`, because the one
+//! Our own image is a line-oriented text format, `BUSTYMETA9`, because the one
 //! thing a metadata reader has to be is readable when it goes wrong: a crate that
 //! cannot read its dependency says which record it stopped at, and a byte dump
 //! says nothing. It carries the public surface a dependent crate can name — the
 //! `pub fn`s with their registered signatures and their linker symbols, the
 //! `pub struct`/`pub enum` shapes those signatures mention, the public constants
 //! whose initialisers folded to scalars with their folded values, the public
-//! modules a path passes through, the public traits by name and method, the
-//! `#[macro_export]` macros with their token bodies, the inherent methods of
-//! those types with their receiver and symbol, and the public re-exports under
-//! both spellings — and nothing else.
+//! modules a path passes through, the public traits by the shape of their
+//! declarations (their methods, which of them the declaration provides a body
+//! for, and their associated types — what an `impl` of the trait in a *dependent*
+//! is judged against), the `#[macro_export]` macros with their token bodies, the
+//! inherent methods of those types with their receiver and symbol, and the public
+//! re-exports under both spellings — and nothing else.
 //!
 //! What it cannot carry is carried as a *name* instead, so a dependent that
 //! reaches for it is told why: a `withheld` record names a public item the image
@@ -41,6 +43,16 @@ pub const RUSTC_META_VERSION: &str = "1.99.0";
 
 /// Our image's magic, version included: a v1 image and a v2 image are different
 /// formats, and a reader that guessed would decode one as the other.
+///
+/// `BUSTYMETA9` is the first whose `trait` record carries the declaration's
+/// *shape* rather than only its method names: the methods it provides a body for,
+/// the associated types it names, and whether the declaration was read whole. A
+/// `BUSTYMETA8` record writes one member field where this reader reads four, so
+/// an impl of a dependency's trait would be judged against a truncated list — the
+/// number is the difference between a version refusal and a wrong `E0407`. What the
+/// fields answer is the membership question an `impl` in a *dependent* asks,
+/// which `serde_core` needs: `impl Serializer for Json` is 51 `E0407`s and 9
+/// `E0437`s without them.
 ///
 /// `BUSTYMETA8` is the first that carries a type's **associated constants**
 /// (`assoc-const` records): the name a dependent writes after `Adt::` for a value,
@@ -71,7 +83,7 @@ pub const RUSTC_META_VERSION: &str = "1.99.0";
 /// not what that image says. So a v3 image is refused by name ([`MetaError::Version`])
 /// and the driver turns that into "rebuild the dependency": the dependency is
 /// recompiled, and its new image carries the bodies.
-pub const MAGIC: &str = "BUSTYMETA8";
+pub const MAGIC: &str = "BUSTYMETA9";
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum MetaError {
@@ -535,17 +547,48 @@ pub struct MetaOpaque {
     pub shape: MetaShape,
 }
 
-/// One public trait: the path a dependent spells and the names of the methods
-/// the declaration writes.
+/// One public trait: the path a dependent spells, the names of the methods the
+/// declaration writes with the ones it provides a body for, and the names of the
+/// associated types it declares.
 ///
 /// The names are carried and the signatures are not, and that is a stated limit:
 /// a dependent can import the trait and name it in a bound, and a *call* to one
 /// of its methods is refused by name. The method a call runs is an impl's, an
 /// impl lives in the crate that wrote it, and its symbol is not in this image.
+///
+/// What the names do answer is two questions an `impl` of this trait in a
+/// *dependent* asks about the declaration's shape, both of which rustc asks
+/// against the declaration: whether a method the block writes is a member
+/// (`E0407`), and whether a method the declaration requires is absent from the
+/// block (`E0046`). `provided` is what separates the second from the first — a
+/// method with a body is one an impl may leave out. `assoc_types` is what makes a
+/// projection nameable (`Self::Ok`, `S::Error`) and a block's binding a member
+/// rather than `E0437`. The bounds written after an associated type are not
+/// carried, so a binding is not held to them; that is the same stated limit as a
+/// missing signature, one layer up.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MetaTrait {
     pub path: String,
     pub methods: Vec<String>,
+    /// The subset of `methods` the declaration gives a body: an impl of this
+    /// trait may leave each one out, and a call through the impl runs the body.
+    pub provided: Vec<String>,
+    /// The associated types the declaration names, in the order written.
+    pub assoc_types: Vec<String>,
+    /// Whether the defining crate read the declaration whole. A declaration it
+    /// stopped reading part way carries the members it reached and no others, and
+    /// a dependent that judged an `impl` against that list would call every
+    /// method it never reached a name the trait does not have — so a partial list
+    /// is a list no dependent judges against.
+    pub whole: bool,
+}
+
+impl MetaTrait {
+    /// Whether the declaration requires `name`: it writes the name and provides
+    /// no body for it.
+    pub fn requires(&self, name: &str) -> bool {
+        self.methods.iter().any(|method| method == name) && !self.provided.iter().any(|method| method == name)
+    }
 }
 
 /// One `#[macro_export]` macro: the name it is invoked by and the arms it expands
@@ -861,8 +904,16 @@ pub fn write_meta(index: &MetaIndex) -> Vec<u8> {
         out.push_str(&trait_item.path);
         // `name|name`: a method name is an identifier, so `|` cannot appear in
         // one. An empty list is written as an empty field, not as a trailing one.
+        // Four fields: the methods, the provided subset of them, the associated
+        // types, and whether the declaration was read whole.
         out.push('\t');
         out.push_str(&trait_item.methods.join("|"));
+        out.push('\t');
+        out.push_str(&trait_item.provided.join("|"));
+        out.push('\t');
+        out.push_str(&trait_item.assoc_types.join("|"));
+        out.push('\t');
+        out.push_str(if trait_item.whole { "whole" } else { "partial" });
         out.push('\n');
     }
     for item in &index.opaque {
@@ -1034,12 +1085,19 @@ pub fn read_meta(bytes: &[u8]) -> Result<MetaIndex, MetaError> {
                 // A trait with no methods writes the field empty, and the line's
                 // trailing tab is trimmed with the newline — so an absent field and
                 // an empty one are the same record.
-                let methods = parts.next().unwrap_or("");
-                let methods = match methods.is_empty() {
-                    true => Vec::new(),
-                    false => methods.split('|').map(str::to_owned).collect(),
+                let list = |field: Option<&str>| match field.unwrap_or("") {
+                    "" => Vec::new(),
+                    text => text.split('|').map(str::to_owned).collect(),
                 };
-                index.traits.push(MetaTrait { path: path.to_owned(), methods });
+                let methods = list(parts.next());
+                let provided = list(parts.next());
+                let assoc_types = list(parts.next());
+                let whole = match parts.next().unwrap_or("whole") {
+                    "whole" => true,
+                    "partial" => false,
+                    _ => return Err(MetaError::Record(line.to_owned())),
+                };
+                index.traits.push(MetaTrait { path: path.to_owned(), methods, provided, assoc_types, whole });
             }
             Some("withheld") => {
                 let path = parts.next().ok_or_else(|| MetaError::Record(line.to_owned()))?;
@@ -1416,8 +1474,14 @@ mod tests {
         let mut index = MetaIndex { name: "dep".to_owned(), ..MetaIndex::default() };
         index.modules.push(MetaModule { path: "inner".to_owned() });
         index.modules.push(MetaModule { path: "a::b".to_owned() });
-        index.traits.push(MetaTrait { path: "Named".to_owned(), methods: vec!["name".to_owned(), "title".to_owned()] });
-        index.traits.push(MetaTrait { path: "de::Reader".to_owned(), methods: Vec::new() });
+        index.traits.push(MetaTrait {
+            path: "Named".to_owned(),
+            methods: vec!["name".to_owned(), "title".to_owned()],
+            provided: vec!["title".to_owned()],
+            assoc_types: vec!["Item".to_owned()],
+            whole: true,
+        });
+        index.traits.push(MetaTrait { path: "de::Reader".to_owned(), methods: Vec::new(), provided: Vec::new(), assoc_types: Vec::new(), whole: false });
         index.opaque.push(MetaOpaque { path: "id".to_owned(), shape: MetaShape::Generic });
         index.opaque.push(MetaOpaque { path: "Holder".to_owned(), shape: MetaShape::Unspellable });
         index.opaque.push(MetaOpaque { path: "Id".to_owned(), shape: MetaShape::TypeAlias });

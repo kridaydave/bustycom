@@ -7633,6 +7633,29 @@ fn shipped_def(store: &Store, preludes: &[FileId], def: DefId) -> bool {
         .unwrap_or(false)
 }
 
+/// One public trait's record for the metadata image, from the declaration this
+/// crate read. Carries the shape a dependent's `impl` of the trait is judged
+/// against — the methods, which of them are provided, the associated types, and
+/// whether the declaration was read whole — and not one signature: a call through
+/// a foreign trait runs an impl that lives in the crate this image belongs to.
+fn meta_trait(path: String, declaration: Option<&busty_resolve::TraitDef>) -> busty_meta::MetaTrait {
+    let Some(declaration) = declaration else {
+        return busty_meta::MetaTrait { path, methods: Vec::new(), provided: Vec::new(), assoc_types: Vec::new(), whole: false };
+    };
+    busty_meta::MetaTrait {
+        path,
+        methods: declaration.methods.iter().map(|method| method.name.clone()).collect(),
+        provided: declaration
+            .methods
+            .iter()
+            .filter(|method| method.default.is_some())
+            .map(|method| method.name.clone())
+            .collect(),
+        assoc_types: declaration.assoc_types.iter().map(|assoc| assoc.name.clone()).collect(),
+        whole: declaration.methods_read,
+    }
+}
+
 /// The public surface this crate's metadata image carries: its public functions
 /// with their signatures and symbols, the public structs and enums those
 /// signatures mention, the modules a dependent's path passes through, the public
@@ -8097,13 +8120,7 @@ fn metadata_image(
             let kind = store.defs.get(entry.def as usize).map(|row| row.kind);
             match kind {
                 Some(busty_store::def_kind::TRAIT) => {
-                    let methods = res
-                        .trait_of(entry.def)
-                        .map(|trait_def| {
-                            trait_def.methods.iter().map(|method| method.name.clone()).collect::<Vec<_>>()
-                        })
-                        .unwrap_or_default();
-                    index.traits.push(busty_meta::MetaTrait { path: item_path.join("::"), methods });
+                    index.traits.push(meta_trait(item_path.join("::"), res.trait_of(entry.def)));
                 }
                 // A `type` alias is a name in the type namespace this image has no
                 // record for: carried as withheld, so a dependent that names one is
@@ -8478,11 +8495,7 @@ fn publish_reexports(
                 };
                 match kind {
                     busty_store::def_kind::TRAIT => {
-                        let methods = res
-                            .trait_of(*def)
-                            .map(|trait_def| trait_def.methods.iter().map(|method| method.name.clone()).collect())
-                            .unwrap_or_default();
-                        new_traits.push(busty_meta::MetaTrait { path: path.clone(), methods });
+                        new_traits.push(meta_trait(path.clone(), res.trait_of(*def)));
                         published.push((*def, path));
                     }
                     busty_store::def_kind::STRUCT | busty_store::def_kind::ENUM => match carried.iter().find(|(id, _)| id == def) {

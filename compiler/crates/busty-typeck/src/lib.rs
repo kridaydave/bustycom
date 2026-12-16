@@ -16040,7 +16040,26 @@ self.is_place(base)
         // same way a method call's own turbofish does.
         let mut inst = inst;
         self.apply_written_type_args(&method, &mut inst, written, callee_span)?;
-        let sig = self.shape_of_sig(&method.sig, &inst);
+        let mut sig = self.shape_of_sig(&method.sig, &inst);
+        // The caller's expectation reaches the callee's parameters before the
+        // arguments are checked, which is rustc's order and the free-function
+        // path's: `let r: Ref<'_, dyn Debug> = Ref::new(d)` settles `T` on the
+        // annotation, and the argument then agrees with it. Without this the
+        // parameter was settled by the argument alone — and a `&dyn Trait` argument
+        // binds the object *pair* where §the written annotation names the pointee,
+        // so the call answered `Ref<&dyn Debug>` against an expected
+        // `Ref<dyn Debug>` and refused a program rustc builds. A mismatch here is
+        // not reported: the call's own `expect` reports it against what was
+        // written.
+        if let Some(expected) = hint {
+            if self.unify(sig.ret, expected).is_some() {
+                let settled_now: Vec<Ty> = inst.iter().map(|ty| self.settled(*ty)).collect();
+                for (slot, param) in sig.params.iter_mut().zip(method.sig.params.iter()) {
+                    *slot = self.res.subst_shape(&mut *self.store, *param, &settled_now);
+                }
+                sig.ret = self.res.subst_shape(&mut *self.store, method.sig.ret, &settled_now);
+            }
+        }
         // An associated function answers a closure's own signature the same way a
         // method does — the callee's parameter list is where a `Fn(..)` bound is
         // read from, whoever declares it.
@@ -16060,10 +16079,24 @@ self.is_place(base)
             self.settle_assoc_params(&params, &inst);
         }
         self.check_own_bounds(&method, &inst, span)?;
+        // The answer is read from the signature again once the arguments have
+        // settled the parameters, exactly as the free-function path reads it: a
+        // return type built while they were still open names a parameter nothing
+        // substitutes afterwards. `Ref::new(d)` for `fn new(v: &'a T) -> Ref<'a, T>`
+        // with `T: ?Sized` and `d: &dyn Debug` settled `T` on the argument and the
+        // call still answered `Ref<{generic}>`, so `let r: Ref<'_, dyn Debug> =
+        // Ref::new(d)` was an `E0308` for a program rustc builds — while the same
+        // shape written as a free function, or with `&str`/`&[u8]` as the argument,
+        // landed. The argument is the only place a `?Sized` parameter is settled.
+        let settled: Vec<Ty> = inst.iter().map(|ty| self.settled(*ty)).collect();
+        let def = method.def;
+        let ret = self.res.subst_shape(&mut *self.store, method.sig.ret, &settled);
+        let ret = self.projection(ret);
+        let ret = self.call_answer(def, ret);
         if let Some(id) = self.res.builtins.methods.get(&method.def).copied() {
-            return Ok(TExpr { ty: sig.ret, span, kind: TExprKind::Intrinsic { id, receiver: None, args: checked } });
+            return Ok(TExpr { ty: ret, span, kind: TExprKind::Intrinsic { id, receiver: None, args: checked } });
         }
-        let ty = self.call_answer(method.def, sig.ret);
+        let ty = ret;
         Ok(TExpr { ty, span, kind: TExprKind::Call { callee: method.def, inst, args: checked } })
     }
 
@@ -21537,6 +21570,25 @@ self.is_place(base)
         let name = match row.mutable {
             true => "deref_mut",
             false => "deref",
+        };
+        // A receiver that is *already* the reference this method takes — `r.len()`
+        // where `r: &Cow<str>`, the walk that reaches `Cow`'s text through one
+        // level of `Deref` — is reborrowed, not borrowed: `&r` hands the callee the
+        // address of the *reference*, so `Cow::deref`'s `match self` reads the
+        // variant tag out of the pointer's own bytes, and the text it answers is a
+        // stack address read as a length. Measured on master `742301d2`: `fn
+        // f(c: &Cow<'static, str>) -> usize { c.len() }` answers `140728104381784`
+        // instead of `2`, and the same shape over `Cow`'s inlined `deref` reaches
+        // an unreachable block. `&*r` is the place rustc passes, and it is what the
+        // loop below builds for every other receiver.
+        let receiver = match self.representative(receiver.ty) {
+            Ty::Ref { def, .. } if Ty::Adt(def) == base_ty => {
+                TExpr { ty: base_ty, span, kind: TExprKind::DerefRead { base: Box::new(receiver) } }
+            }
+            Ty::AppRef { app, .. } if Ty::App(app) == base_ty => {
+                TExpr { ty: base_ty, span, kind: TExprKind::DerefRead { base: Box::new(receiver) } }
+            }
+            _ => receiver,
         };
         let Lookup::Found(method, inst) = self.applicable_method(base_ty, name, span, true) else {
             return None;
