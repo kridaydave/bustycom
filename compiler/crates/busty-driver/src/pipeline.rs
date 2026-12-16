@@ -5630,6 +5630,9 @@ pub struct Session {
     /// by `finish`. `None` for every other build, which writes the store's own
     /// per-item files where a link line can name them.
     pub single_object_dir: Option<PathBuf>,
+    /// The sharded object-store directories this run created, named for this
+    /// process, taken back whole by `finish`.
+    pub object_shards: Vec<PathBuf>,
     /// One lowered body per body row, in `bodies` order. A body is *taken* by the
     /// item pass and dropped with its object, which is the residency rule the
     /// measured per-body cost is a statement about; `None` is a body already
@@ -5844,6 +5847,7 @@ impl Session {
             pack: None,
             stream_archive: matches!(Artifact::of(inv), Artifact::Archive | Artifact::StaticArchive) && !inv.emit.obj,
             single_object_dir: None,
+            object_shards: Vec::new(),
             bodies: Vec::new(),
             hoisted: Vec::new(),
             block_uses: Vec::new(),
@@ -11522,6 +11526,13 @@ fn record_object(s: &mut Session, inv: &Invocation, stem: &str, def: DefId, obje
     };
     let object_path = write_object(inv, stem, def, object, scratch.as_deref(), &mut s.diags);
     if scratch.is_none() {
+        // The store's directory is this run's to take back: `finish` removes it
+        // whole, so a build leaves no `obj` row beside a source it does not own.
+        if let Some(dir) = object_path.parent() {
+            if !s.object_shards.iter().any(|known| known == dir) {
+                s.object_shards.push(dir.to_path_buf());
+            }
+        }
         wrote_object(s, &object_path);
     }
 }
@@ -11619,7 +11630,13 @@ fn write_object(
     let path = match scratch {
         Some(dir) => dir.join(format!("{stem}.{def}.o")),
         None => {
-            let shard = Path::new(&inv.out_dir).join(format!("{stem}.obj{}", def % 64));
+            // The directory is named for this *process* as well as the shard: two
+            // compilations sharing a working directory — `bustc a.rs -o a` beside
+            // `bustc b.rs -o b`, which is what a test that compiles three programs
+            // at once does — wrote the same `busty_out.objN/busty_out.N.o` paths
+            // and linked each other's objects: `a.out` printed what `b.rs` prints.
+            // The pid is the same scoping `single_object_dir` already uses.
+            let shard = Path::new(&inv.out_dir).join(format!("{stem}.obj{}.{}", std::process::id(), def % 64));
             let _ = std::fs::create_dir_all(&shard);
             shard.join(format!("{stem}.{def}.o"))
         }
@@ -11724,6 +11741,12 @@ reading is reported for `{}`",
     // merge that consumed them is the artifact, and a copy left beside it reads
     // as objects a later link could name.
     if let Some(dir) = s.single_object_dir.take() {
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    // The sharded object store is scratch too, and its directories are named for
+    // this process, so they are nobody else's to read: left behind, an empty
+    // `obj` row is an artifact beside a source that does not own it.
+    for dir in s.object_shards.drain(..) {
         let _ = std::fs::remove_dir_all(&dir);
     }
     if s.diags.has_errors() {
@@ -12558,23 +12581,15 @@ mod tests {
         // bins in one `--out-dir` share the symbol and must not share the file. Its
         // number is the item's def, which is the prelude's declarations plus this
         // crate's own, so the name is read rather than guessed.
-        let out = path.parent().unwrap().join("out");
-        // Objects are sharded by def under `{stem}.obj<N>` subdirectories (see
-        // `write_object`), so the one object is found by walking, not by
-        // listing the out-dir's top level.
-        fn objects_under(dir: &std::path::Path, found: &mut Vec<String>) {
-            for entry in std::fs::read_dir(dir).unwrap() {
-                let entry = entry.unwrap();
-                let path = entry.path();
-                if path.is_dir() {
-                    objects_under(&path, found);
-                } else {
-                    found.push(entry.file_name().into_string().unwrap());
-                }
-            }
-        }
-        let mut objects: Vec<String> = Vec::new();
-        objects_under(&out, &mut objects);
+        // The run's record of what it wrote, not a walk of the out-dir: the shard
+        // directories are scratch and `finish` takes them back, so by the time this
+        // reads there is nothing left on disk to find them by.
+        let objects: Vec<String> = s
+            .written
+            .iter()
+            .filter(|path| path.extension().is_some_and(|extension| extension == "o"))
+            .filter_map(|path| path.file_name().map(|name| name.to_string_lossy().into_owned()))
+            .collect();
         assert_eq!(objects.len(), 1, "one item, one object: {objects:?}");
         assert!(objects[0].starts_with("hello.") && objects[0].ends_with(".o"), "named for its crate: {objects:?}");
     }
