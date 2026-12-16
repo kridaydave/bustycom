@@ -181,6 +181,12 @@ pub struct CodegenItem<'a> {
     /// dependency exported each under. A symbol cannot be derived here: it was
     /// chosen when the dependency was compiled, from that crate's own def ids.
     pub externs: &'a ByDef<String>,
+    /// Every `extern "C"` declaration in this crate, by def. A callee here is
+    /// another object's function, so the `declare` beside its call names the C
+    /// calling convention — the fact the native encoder reads to emit a SysV call
+    /// rather than one this compiler's own convention would pass the wrong
+    /// registers for.
+    pub c_abi: &'a ByDef<()>,
     /// Every `static` with storage, by the row a body's global local names: the
     /// declared type and the value the initialiser folded to. A static is one
     /// place for the program, so each body that names it emits the same
@@ -409,6 +415,7 @@ impl<'a> CodegenItem<'a> {
                     },
                     Rvalue::PtrOffset { value, count } => vec![value, count],
                     Rvalue::PtrCopy { src, dst, count, .. } => vec![src, dst, count],
+                    Rvalue::PtrWriteBytes { dst, value, count } => vec![dst, value, count],
                     Rvalue::OptionSome(value) => vec![value],
                     Rvalue::OptionUnwrapOr { option, default } => vec![option, default],
                     Rvalue::FloatMethod { value, .. } | Rvalue::FloatFromBits { value, .. } => vec![value],
@@ -594,7 +601,7 @@ impl<'a> CodegenItem<'a> {
         if layout.is_zst() {
             return;
         }
-        for member in layout.members() {
+        for member in layout.members(self.layouts, self.tuples, self.pointees) {
             self.collect_adts_into(member, order, seen);
         }
         // A `LinkedList`'s element is not one of its members — the value is three
@@ -698,6 +705,10 @@ pub fn codegen_item(
         Err(reason) => {
             match reason.strip_prefix(CODEGEN_REFUSAL) {
                 Some(what) => diags.error(Code::UNSUPPORTED, span, what.to_owned()),
+                // Reached only by a backend failure that does not carry the
+                // `refused: ` prefix, which is a backend defect rather than a
+                // construct: every refusal a program can provoke is classified
+                // above. Kept so an unclassified failure cannot pass as a build.
                 None => diags.error(
                     Code::NOT_BUILT,
                     span,
@@ -728,6 +739,13 @@ static EMPTY_LAYOUTS: std::sync::OnceLock<busty_resolve::Table<AdtLayout>> = std
 #[cfg(test)]
 fn empty_sigs() -> &'static busty_resolve::Table<FnSig> {
     EMPTY_SIGS.get_or_init(busty_resolve::Table::new)
+}
+
+/// No `extern "C"` declaration: a test body calls nothing across the C ABI.
+#[cfg(test)]
+fn empty_c_abi() -> &'static ByDef<()> {
+    static ONCE: std::sync::OnceLock<ByDef<()>> = std::sync::OnceLock::new();
+    ONCE.get_or_init(ByDef::new)
 }
 
 #[cfg(test)]
@@ -1177,9 +1195,15 @@ impl Backend for LlvmBackend {
 
 /// The linker symbol one `static`'s storage has: the crate's prefix and the def,
 /// never the Rust name — two modules may declare the same name, and a static is
-/// one place for the whole program.
-pub(crate) fn global_symbol(item: &CodegenItem<'_>, def: busty_store::DefId) -> String {
-    format!("{}.static.{}", item.prefix, def)
+/// one place for the whole program. A **promoted** temporary has no item behind
+/// it, so its number names it: the checker numbers the promotions of a crate and
+/// the symbol keeps that number, which is what lets two promotions of one value
+/// be two places.
+pub(crate) fn global_symbol(item: &CodegenItem<'_>, global: &busty_store::Global) -> String {
+    match global.promoted {
+        0 => format!("{}.static.{}", item.prefix, global.def),
+        promoted => format!("{}.promoted.{}", item.prefix, promoted),
+    }
 }
 
 /// The row of [`CodegenItem::globals`] a local stands for, when it is a `static`
@@ -1240,6 +1264,14 @@ fn const_data_ir(
         (Ty::Int(_), ConstData::Int(value, _)) => Ok((ty_text, value.to_string())),
         (Ty::Option { elem }, ConstData::Option(inner)) => {
             let element = elem_ty(item, elem);
+            // A niche'd option is the payload's own constant, and its `None` the
+            // pattern no value of that type has.
+            if let Some(niche) = busty_store::elem_niche(elem) {
+                return match inner {
+                    Some(value) => const_data_ir(item, element, value, arrays, promoted, written),
+                    None => Ok((ty_text.clone(), niche_none_text(item, ty_text.as_str(), niche))),
+                };
+            }
             let payload = match inner {
                 Some(value) => {
                     let (member_ty, member) = const_data_ir(item, element, value, arrays, promoted, written)?;
@@ -1271,13 +1303,21 @@ fn const_data_ir(
             let chosen_variant = tag.unwrap_or(0);
             for (index, variant) in layout.variants.iter().enumerate() {
                 let chosen = index as u32 == chosen_variant;
-                for (field, field_ty) in variant.fields.iter().enumerate() {
+                // The members are written in the order the type declares them, which
+                // for a `repr(Rust)` struct is rustc's alignment order and not the
+                // order the fields were written in. A constant laid out in
+                // declaration order against a type declared in member order is a
+                // static whose bytes are read as different fields: `struct Table {
+                // data: [u16; 4], count: u32 }` put `count` where `data[0]` is read.
+                for field in layout.member_order(index as u32, item.layouts, item.tuples, item.pointees) {
+                    let field = field as usize;
+                    let field_ty = variant.fields[field];
                     match (chosen, payload.get(field)) {
                         (true, Some(value)) => {
-                            let (member_ty, member) = const_data_ir(item, *field_ty, value, arrays, promoted, written)?;
+                            let (member_ty, member) = const_data_ir(item, field_ty, value, arrays, promoted, written)?;
                             members.push(format!("{member_ty} {member}"));
                         }
-                        _ => members.push(zero_member(item, *field_ty)),
+                        _ => members.push(zero_member(item, field_ty)),
                     }
                 }
             }
@@ -1391,6 +1431,15 @@ fn const_data_ir(
             promoted.push(format!("@{label} = private unnamed_addr constant {target_ty} {target_value}\n"));
             Ok(("ptr".to_owned(), format!("@{label}")))
         }
+        // A function's address, where the type is the pointer it is: one `ptr` to
+        // the function's own symbol, which the linker resolves. An integer target
+        // is refused rather than written, because a number in read-only data is an
+        // address that is wrong the moment the program is linked.
+        (Ty::FnPtr(_), ConstData::FnAddr(def)) => Ok(("ptr".to_owned(), format!("@{}", item.symbol_at(*def)))),
+        (Ty::Int(_), ConstData::FnAddr(_)) => Err(
+            "a `static` of an integer whose initialiser is a function's address (rustc places the address; this build places an address only in a `fn` pointer)"
+                .to_owned(),
+        ),
         (other, _) => Err(format!("a `static` of `{}` whose initialiser this backend cannot place", other.name())),
     }
 }
@@ -1477,7 +1526,9 @@ impl LlvmBackend {
     /// One item's module, as LLVM IR text. This is the whole of this backend's
     /// context: it exists between the call and the assembler, and nothing of it
     /// survives the object.
-    pub(crate) fn module_text_for_native_into(&self, item: &CodegenItem<'_>, ir: &mut String) -> Result<(), String> { self.module_text_into(item, ir) }
+    pub(crate) fn module_text_for_native_into(&self, item: &CodegenItem<'_>, ir: &mut String) -> Result<(), String> {
+        self.module_text_into(item, ir)
+    }
     pub(crate) fn module_text(&self, item: &CodegenItem<'_>) -> Result<String, String> {
         let mut ir = String::new();
         self.module_text_into(item, &mut ir)?;
@@ -1534,7 +1585,7 @@ impl LlvmBackend {
             irwrite::dec(&mut ir, def as u64);
             ir.push_str(" = type { ");
             let mut first = true;
-            for ty in layout.members() {
+            for ty in layout.members(item.layouts, item.tuples, item.pointees) {
                 if !first {
                     ir.push_str(", ");
                 }
@@ -1573,7 +1624,7 @@ impl LlvmBackend {
             let Some(global) = item.globals.get(*row as usize) else {
                 return Err(format!("a static names row {row}, which the store does not hold"));
             };
-            let symbol = global_symbol(item, global.def);
+            let symbol = global_symbol(item, global);
             let (ty, value) = const_data_ir(item, global.ty, &global.value, &mut arrays, &mut promoted, &mut written)?;
             if irwrite::is_void(item, global.ty) {
                 // A zero-sized static has no bytes to hold; one does not need any,
@@ -1705,6 +1756,7 @@ impl LlvmBackend {
                     name,
                     "__busty_arc_new"
                         | "__busty_mutex_new"
+                        | "__busty_rwlock_new"
                         | "__busty_once_lock_store"
                         | "__busty_once_lock_init"
                         | "__busty_release"
@@ -1866,6 +1918,9 @@ impl LlvmBackend {
                     Rvalue::PtrCopy { .. } if !needed_libc.contains(&"llvm.memcpy") => {
                         needed_libc.push("llvm.memcpy");
                     }
+                    Rvalue::PtrWriteBytes { .. } if !needed_libc.contains(&"llvm.memset") => {
+                        needed_libc.push("llvm.memset");
+                    }
                     _ => {}
                 }
                 if let Rvalue::ArrayLiteral(elements) = rvalue {
@@ -1915,8 +1970,17 @@ impl LlvmBackend {
                             .filter(|ty| moves_bytes(item, **ty))
                             .map(|ty| format!("{} noundef", item.llvm(*ty)))
                             .collect();
+                        // `ccc` is LLVM's own token for the C calling convention,
+                        // and it is written only where the callee is another
+                        // object's C function: a declaration in an `extern "C"`
+                        // block. The native encoder reads it back to choose SysV;
+                        // for LLVM it is the convention it already assumed.
+                        let convention = match item.c_abi.get(*def) {
+                            Some(()) => "ccc ",
+                            None => "",
+                        };
                         declares.push_str(&format!(
-                            "declare {} @{}({})\n",
+                            "declare {convention}{} @{}({})\n",
                             item.llvm(sig.ret),
                             symbol_of_with(&self.prefix, item.externs, *def),
                             params.join(", ")
@@ -2500,7 +2564,7 @@ impl LlvmBackend {
             if let Some(row) = global_local(item, index as u32) {
                 let global = item.globals.get(row as usize).ok_or_else(|| format!("a static names row {row}, which the store does not hold"))?;
                 ir.push_str(" = getelementptr i8, ptr @");
-                ir.push_str(&global_symbol(item, global.def));
+                ir.push_str(&global_symbol(item, global));
                 ir.push_str(", i64 0\n");
                 continue;
             }
@@ -2568,10 +2632,22 @@ impl LlvmBackend {
             if global_local(item, index as u32).is_some() {
                 continue;
             }
-            if matches!(ty, Ty::Vec { .. } | Ty::String | Ty::Option { .. }) {
+            let empty = match ty {
+                Ty::Vec { .. } | Ty::String => Some("zeroinitializer".to_owned()),
+                // `None` is the unused pattern where the option has one — not
+                // zero, which for a `char` payload is a value.
+                Ty::Option { .. } | Ty::OptRef { .. } => Some(match busty_store::option_niche(ty) {
+                    Some(niche) => niche_none_text(item, item.llvm(ty).as_str(), niche),
+                    None => "zeroinitializer".to_owned(),
+                }),
+                _ => None,
+            };
+            if let Some(empty) = empty {
                 ir.push_str("  store ");
                 irwrite::ty(&mut ir, item, ty);
-                ir.push_str(" zeroinitializer, ptr %l");
+                ir.push(' ');
+                ir.push_str(&empty);
+                ir.push_str(", ptr %l");
                 irwrite::dec(&mut ir, index as u64);
                 ir.push_str("\n");
             }
@@ -3022,7 +3098,7 @@ impl LlvmBackend {
                                     // member exists in the struct and holds nothing.
                                     continue;
                                 }
-                                let Some(slot) = layout.llvm_index(variant_index, index as u32) else {
+                                let Some(slot) = layout.llvm_index(variant_index, index as u32, item.layouts, item.tuples, item.pointees) else {
                                     return Err(format!("no slot for field {index} of variant {variant_index}"));
                                 };
                                 let temp = temps.next();
@@ -3404,7 +3480,7 @@ impl LlvmBackend {
                         list::emit_step(item, *cursor, *dest, dest_ty, &mut temps, &mut ir)?;
                     }
                     Rvalue::ListPop { list: list_place, elem, from_front } => {
-                        list::emit_pop(item, list_place, *elem, *from_front, *dest, &mut temps, &mut ir)?;
+                        list::emit_pop(item, list_place, *elem, *from_front, *dest, dest_ty, &mut temps, &mut ir)?;
                     }
                     // `list.clear()`: the caller's own module empties the list, so
                     // the element's destructor is a call this body can make.
@@ -3514,7 +3590,7 @@ impl LlvmBackend {
                         let (none_bb, some_bb, join_bb) = (temps.next(), temps.next(), temps.next());
                         ir.push_str(&format!("  br i1 %{empty}, label %{none_bb}, label %{some_bb}\n"));
                         ir.push_str(&format!("{none_bb}:\n"));
-                        ir.push_str(&format!("  store {option_ty} zeroinitializer, ptr %l{}\n", dest.0));
+                        store_option_none(item, &mut ir, dest_ty, *dest);
                         ir.push_str(&format!("  br label %{join_bb}\n"));
                         ir.push_str(&format!("{some_bb}:\n"));
                         let data = temps.next();
@@ -3537,11 +3613,15 @@ impl LlvmBackend {
                             "  call void @llvm.memmove.p0.p0.i64(ptr %{data}, ptr %{from}, i64 %{bytes}, i1 false)\n"
                         ));
                         ir.push_str(&format!("  store i64 %{rest}, ptr {len_slot}\n"));
-                        let tagged = temps.next();
-                        ir.push_str(&format!("  %{tagged} = insertvalue {option_ty} undef, i1 true, 0\n"));
-                        let full = temps.next();
-                        ir.push_str(&format!("  %{full} = insertvalue {option_ty} %{tagged}, {elem_ty} %{value}, 1\n"));
-                        ir.push_str(&format!("  store {option_ty} %{full}, ptr %l{}\n", dest.0));
+                        store_option_some(
+                            item,
+                            &mut ir,
+                            &mut temps,
+                            dest_ty,
+                            &elem_ty,
+                            &irwrite::ssa(&value),
+                            *dest,
+                        );
                         ir.push_str(&format!("  br label %{join_bb}\n"));
                         ir.push_str(&format!("{join_bb}:\n"));
                     }
@@ -3555,7 +3635,7 @@ impl LlvmBackend {
                         let (none_bb, some_bb, join_bb) = (temps.next(), temps.next(), temps.next());
                         ir.push_str(&format!("  br i1 %{empty}, label %{none_bb}, label %{some_bb}\n"));
                         ir.push_str(&format!("{none_bb}:\n"));
-                        ir.push_str(&format!("  store {option_ty} zeroinitializer, ptr %l{}\n", dest.0));
+                        store_option_none(item, &mut ir, dest_ty, *dest);
                         ir.push_str(&format!("  br label %{join_bb}\n"));
                         ir.push_str(&format!("{some_bb}:\n"));
                         let last = temps.next();
@@ -3582,11 +3662,15 @@ impl LlvmBackend {
                         ir.push_str(&format!("  %{at} = getelementptr inbounds {elem_ty}, ptr %{data}, i64 %{last}\n"));
                         let value = temps.next();
                         ir.push_str(&format!("  %{value} = load {elem_ty}, ptr %{at}\n"));
-                        let tagged = temps.next();
-                        ir.push_str(&format!("  %{tagged} = insertvalue {option_ty} undef, i1 true, 0\n"));
-                        let full = temps.next();
-                        ir.push_str(&format!("  %{full} = insertvalue {option_ty} %{tagged}, {elem_ty} %{value}, 1\n"));
-                        ir.push_str(&format!("  store {option_ty} %{full}, ptr %l{}\n", dest.0));
+                        store_option_some(
+                            item,
+                            &mut ir,
+                            &mut temps,
+                            dest_ty,
+                            &elem_ty,
+                            &irwrite::ssa(&value),
+                            *dest,
+                        );
                         ir.push_str(&format!("  store i64 %{last}, ptr {len_slot}\n"));
                         ir.push_str(&format!("  br label %{join_bb}\n"));
                         ir.push_str(&format!("{join_bb}:\n"));
@@ -3600,23 +3684,68 @@ impl LlvmBackend {
                         let Ty::Option { elem } = ty else {
                             return Err(format!("an `as_ref` of a `{}`, which is not an option", ty.name()));
                         };
-                        let payload_ty = item.value_llvm(elem_ty(item, elem));
-                        let option_ty = format!("{{ i1, {payload_ty} }}");
-                        let tag_at = temps.next();
+                        // An *untagged* option whose payload is two words — `&str`,
+                        // `&[u8]`, `&dyn Trait` — would make the answer an
+                        // `Option<&&str>`, a shape this build has no reference for;
+                        // it is refused by name rather than stored as one word of
+                        // two. A tagged option's payload address is a field's, which
+                        // is one word whatever the payload is.
+                        if busty_store::elem_niche(elem).is_some()
+                            && elem.inline().is_some_and(|pointee| irwrite::ty_is_pair(item, pointee))
+                        {
+                            return Err(format!(
+                                "an `as_ref` of an `{}`, whose payload is two words",
+                                ty.name()
+                            ));
+                        }
+                        let option_ty = item.llvm(ty);
+                        // The tag: the niche word's test, or the field a tagged
+                        // option keeps it in.
+                        let tag = match busty_store::elem_niche(elem) {
+                            Some(niche) => {
+                                let word_at = temps.next();
+                                ir.push_str(&format!(
+                                    "  %{word_at} = getelementptr i8, ptr {pointer}, i64 {}\n",
+                                    niche.at
+                                ));
+                                let word = temps.next();
+                                irwrite::load_ty(ir, &word, niche_word_llvm(niche), &irwrite::ssa(&word_at));
+                                let tag = temps.next();
+                                ir.push_str(&format!(
+                                    "  %{tag} = icmp ne {} %{word}, {}\n",
+                                    niche_word_llvm(niche),
+                                    niche_pattern(niche)
+                                ));
+                                tag
+                            }
+                            None => {
+                                let tag_at = temps.next();
+                                ir.push_str(&format!(
+                                    "  %{tag_at} = getelementptr inbounds {option_ty}, ptr {pointer}, i32 0, i32 0\n"
+                                ));
+                                let tag = temps.next();
+                                irwrite::load_ty(ir, &tag, "i1", &irwrite::ssa(&tag_at));
+                                tag
+                            }
+                        };
+                        // The payload's address: the option itself where the niche
+                        // is its payload's first word, its second field otherwise.
+                        let payload = match busty_store::elem_niche(elem) {
+                            Some(_) => pointer,
+                            None => {
+                                let payload = temps.next();
+                                ir.push_str(&format!(
+                                    "  %{payload} = getelementptr inbounds {option_ty}, ptr {pointer}, i32 0, i32 1\n"
+                                ));
+                                irwrite::ssa(&payload)
+                            }
+                        };
+                        // `Option<&T>` is the reference, and `None` its null word.
+                        let borrowed = temps.next();
                         ir.push_str(&format!(
-                            "  %{tag_at} = getelementptr inbounds {option_ty}, ptr {pointer}, i32 0, i32 0\n"
+                            "  %{borrowed} = select i1 %{tag}, ptr {payload}, ptr null\n"
                         ));
-                        let tag = temps.next();
-                        irwrite::load_ty(ir, &tag, "i1", &irwrite::ssa(&tag_at));
-                        let payload = temps.next();
-                        ir.push_str(&format!(
-                            "  %{payload} = getelementptr inbounds {option_ty}, ptr {pointer}, i32 0, i32 1\n"
-                        ));
-                        let tagged = temps.next();
-                        ir.push_str(&format!("  %{tagged} = insertvalue {{ i1, ptr }} undef, i1 %{tag}, 0\n"));
-                        let full = temps.next();
-                        ir.push_str(&format!("  %{full} = insertvalue {{ i1, ptr }} %{tagged}, ptr %{payload}, 1\n"));
-                        ir.push_str(&format!("  store {{ i1, ptr }} %{full}, ptr %l{}\n", dest.0));
+                        ir.push_str(&format!("  store ptr %{borrowed}, ptr %l{}\n", dest.0));
                     }
                     // `v.remove(i)`: the element moves out into the destination and
                     // the tail moves down over the hole it left. What the buffer
@@ -3675,23 +3804,42 @@ impl LlvmBackend {
                         // so the tag is loaded from the field the option's own layout
                         // puts it in.
                         let (value, pointee, through) = through_references(item, value, ty, &mut temps, &mut ir)?;
-                        let option_ty = match pointee {
-                            Ty::Option { elem } => format!("{{ i1, {} }}", item.value_llvm(elem_ty(item, elem))),
-                            Ty::OptRef { .. } => "{ i1, ptr }".to_owned(),
-                            other => {
-                                return Err(format!("a tag read from a `{}`, which is not an option", other.name()));
+                        let tag = match busty_store::option_niche(pointee) {
+                            // A niche'd option has no tag: `Some` is "the word is not
+                            // the pattern no value of the payload type has".
+                            Some(niche) => {
+                                option_niche_tag(item, &mut ir, &mut temps, &value, pointee, through, niche)
+                            }
+                            None => {
+                                let option_ty = match pointee {
+                                    Ty::Option { elem } => {
+                                        format!("{{ i1, {} }}", item.value_llvm(elem_ty(item, elem)))
+                                    }
+                                    // A raw pointer's null is a value, so its tag
+                                    // sits beside the address.
+                                    Ty::OptRef { .. } => "{ i1, ptr }".to_owned(),
+                                    other => {
+                                        return Err(format!(
+                                            "a tag read from a `{}`, which is not an option",
+                                            other.name()
+                                        ));
+                                    }
+                                };
+                                let tag = temps.next();
+                                if through {
+                                    let at = temps.next();
+                                    ir.push_str(&format!(
+                                        "  %{at} = getelementptr inbounds {option_ty}, ptr {value}, i32 0, i32 0\n"
+                                    ));
+                                    irwrite::load_ty(ir, &tag, "i1", &irwrite::ssa(&at));
+                                } else {
+                                    ir.push_str(&format!(
+                                        "  %{tag} = extractvalue {option_ty} {value}, 0\n"
+                                    ));
+                                }
+                                tag
                             }
                         };
-                        let tag = temps.next();
-                        if through {
-                            let at = temps.next();
-                            ir.push_str(&format!(
-                                "  %{at} = getelementptr inbounds {option_ty}, ptr {value}, i32 0, i32 0\n"
-                            ));
-                            irwrite::load_ty(ir, &tag, "i1", &irwrite::ssa(&at));
-                        } else {
-                            ir.push_str(&format!("  %{tag} = extractvalue {option_ty} {value}, 0\n"));
-                        }
                         if *negated {
                             let flipped = temps.next();
                             ir.push_str(&format!("  %{flipped} = xor i1 %{tag}, true\n"));
@@ -3967,15 +4115,13 @@ impl LlvmBackend {
                                         "  %{address} = getelementptr inbounds {element_ty}, ptr {data}, i64 %{safe}\n"
                                     )),
                                 }
-                                let tagged = temps.next();
+                                // `Option<&T>` is the reference, and an index that
+                                // missed is its null word.
+                                let chosen = temps.next();
                                 ir.push_str(&format!(
-                                    "  %{tagged} = insertvalue {{ i1, ptr }} undef, i1 %{inside}, 0\n"
+                                    "  %{chosen} = select i1 %{inside}, ptr %{address}, ptr null\n"
                                 ));
-                                let full = temps.next();
-                                ir.push_str(&format!(
-                                    "  %{full} = insertvalue {{ i1, ptr }} %{tagged}, ptr %{address}, 1\n"
-                                ));
-                                ir.push_str(&format!("  store {{ i1, ptr }} %{full}, ptr %l{}\n", dest.0));
+                                ir.push_str(&format!("  store ptr %{chosen}, ptr %l{}\n", dest.0));
                             }
                             false => {
                                 // `get_unchecked`: the caller promised the index is in
@@ -3998,21 +4144,31 @@ impl LlvmBackend {
                         let (default, _) = value_of(item, default, &mut temps, &mut ir)?;
                         // `Option<&T>` only: an `Option<T>` is master's own
                         // `OptionUnwrapOr`, which reads the payload at the element's
-                        // own type.
-                        let option_ty = match ty {
-                            Ty::OptRef { .. } => "{ i1, ptr }",
-                            other => {
-                                return Err(format!("`unwrap_or` on a `{}`, which is not an `Option<&T>`", other.name()));
+                        // own type. A reference's option *is* the reference, so the
+                        // payload is the value and the tag is the null word's test.
+                        let (tag, payload) = match busty_store::option_niche(ty) {
+                            Some(niche) => (
+                                option_niche_tag(item, &mut ir, &mut temps, &value, ty, false, niche),
+                                value.clone(),
+                            ),
+                            None => {
+                                let Ty::OptRef { .. } = ty else {
+                                    return Err(format!(
+                                        "`unwrap_or` on a `{}`, which is not an `Option<&T>`",
+                                        ty.name()
+                                    ));
+                                };
+                                let tag = temps.next();
+                                ir.push_str(&format!("  %{tag} = extractvalue {{ i1, ptr }} {value}, 0\n"));
+                                let payload = temps.next();
+                                ir.push_str(&format!("  %{payload} = extractvalue {{ i1, ptr }} {value}, 1\n"));
+                                (tag, irwrite::ssa(&payload))
                             }
                         };
                         let payload_ty = "ptr";
-                        let tag = temps.next();
-                        ir.push_str(&format!("  %{tag} = extractvalue {option_ty} {value}, 0\n"));
-                        let payload = temps.next();
-                        ir.push_str(&format!("  %{payload} = extractvalue {option_ty} {value}, 1\n"));
                         let chosen = temps.next();
                         ir.push_str(&format!(
-                            "  %{chosen} = select i1 %{tag}, {payload_ty} %{payload}, {payload_ty} {default}\n"
+                            "  %{chosen} = select i1 %{tag}, {payload_ty} {payload}, {payload_ty} {default}\n"
                         ));
                         ir.push_str(&format!("  store {payload_ty} %{chosen}, ptr %l{}\n", dest.0));
                     }
@@ -4090,6 +4246,36 @@ impl LlvmBackend {
                             ));
                         }
                     }
+                    Rvalue::PtrWriteBytes { dst, value, count } => {
+                        let (to, _) = value_of(item, dst, &mut temps, &mut ir)?;
+                        let (val, _) = value_of(item, value, &mut temps, &mut ir)?;
+                        let (n, _) = value_of(item, count, &mut temps, &mut ir)?;
+                        let elem = match dest_ty {
+                            Ty::Unit => match operand_ty(item, dst) {
+                                Some(Ty::RawPtr { elem, .. }) => elem,
+                                _ => ElemTy::Int(busty_store::IntTy::U8),
+                            },
+                            Ty::RawPtr { elem, .. } => elem,
+                            other => {
+                                return Err(format!("a fill of a `{}`, which is not a raw pointer", other.name()))
+                            }
+                        };
+                        // The count is in elements of the pointee, so the length
+                        // is scaled here exactly as `PtrCopy`'s is: a
+                        // `write_bytes::<u32>(p, 0, 2)` fills eight bytes. The
+                        // fill byte itself is never scaled — it is a `u8` at
+                        // every pointee width.
+                        let size = elem_bytes(item, elem);
+                        let bytes = temps.next();
+                        if size == 1 {
+                            ir.push_str(&format!("  %{bytes} = mul i64 {n}, 1\n"));
+                        } else {
+                            ir.push_str(&format!("  %{bytes} = mul i64 {n}, {size}\n"));
+                        }
+                        ir.push_str(&format!(
+                            "  call void @llvm.memset.p0.i64(ptr {to}, i8 {val}, i64 %{bytes}, i1 false)\n"
+                        ));
+                    }
                     Rvalue::Use(operand) => {
                         // The same copy through an operand: a wide aggregate is
                         // bytes in one place and bytes in the other, never an SSA
@@ -4119,27 +4305,51 @@ impl LlvmBackend {
                             }
                         }
                     }
-                    // `Option` is `{ i1, T }`: the tag, then the payload.
+                    // `Option` is `{ i1, T }` — the tag, then the payload — or, where
+                    // the payload leaves a bit pattern unused, the payload itself.
                     Rvalue::OptionSome(value) => {
                         let (payload, _) = value_of(item, value, &mut temps, &mut ir)?;
                         let option = item.llvm(dest_ty);
-                        let tagged = temps.next();
-                        ir.push_str(&format!("  %{tagged} = insertvalue {option} undef, i1 1, 0\n"));
-                        let filled = temps.next();
-                        let filled_operand = match dest_ty {
-                            Ty::Option { elem } => item.operand_llvm(elem_ty(item, elem), &payload),
-                            // An `OptRef` is `{ i1, ptr }`: its payload is the address.
-                            Ty::OptRef { .. } => format!("ptr {payload}"),
-                            _ => return Err(format!("`Some` into a `{}`", dest_ty.name())),
-                        };
-                        ir.push_str(&format!("  %{filled} = insertvalue {option} %{tagged}, {filled_operand}, 1\n"));
-                        ir.push_str(&format!("  store {option} %{filled}, ptr %l{}\n", dest.0));
+                        match busty_store::option_niche(dest_ty) {
+                            // `Some(v)` *is* `v`: a reference, a box, a function
+                            // pointer or a char, with the tag in the value.
+                            Some(_) => {
+                                ir.push_str(&format!("  store {option} {payload}, ptr %l{}\n", dest.0));
+                            }
+                            None => {
+                                let tagged = temps.next();
+                                ir.push_str(&format!("  %{tagged} = insertvalue {option} undef, i1 1, 0\n"));
+                                let filled = temps.next();
+                                let filled_operand = match dest_ty {
+                                    Ty::Option { elem } => item.operand_llvm(elem_ty(item, elem), &payload),
+                                    // A raw pointer's null is a value, so its tag
+                                    // stays beside the address.
+                                    Ty::OptRef { raw: true, .. } => format!("ptr {payload}"),
+                                    other => {
+                                        return Err(format!("`Some` into a `{}`", other.name()));
+                                    }
+                                };
+                                ir.push_str(&format!(
+                                    "  %{filled} = insertvalue {option} %{tagged}, {filled_operand}, 1\n"
+                                ));
+                                ir.push_str(&format!("  store {option} %{filled}, ptr %l{}\n", dest.0));
+                            }
+                        }
                     }
                     Rvalue::OptionNone { .. } => {
                         let option = item.llvm(dest_ty);
-                        let tagged = temps.next();
-                        ir.push_str(&format!("  %{tagged} = insertvalue {option} undef, i1 0, 0\n"));
-                        ir.push_str(&format!("  store {option} %{tagged}, ptr %l{}\n", dest.0));
+                        match busty_store::option_niche(dest_ty) {
+                            // The pattern no value of the payload type has.
+                            Some(niche) => {
+                                let empty = niche_none_text(item, option.as_str(), niche);
+                                ir.push_str(&format!("  store {option} {empty}, ptr %l{}\n", dest.0));
+                            }
+                            None => {
+                                let tagged = temps.next();
+                                ir.push_str(&format!("  %{tagged} = insertvalue {option} undef, i1 0, 0\n"));
+                                ir.push_str(&format!("  store {option} %{tagged}, ptr %l{}\n", dest.0));
+                            }
+                        }
                     }
                     // The payload of an `{ i1, T }`: the caller has branched on
                     // the tag, so the member is the one the option wrote.
@@ -4149,13 +4359,33 @@ impl LlvmBackend {
                         // the payload is too: a `&Option<T>`'s member is the field of
                         // the option it points at, not of the pointer.
                         let (value, pointee, through) = through_references(item, value, ty, &mut temps, &mut ir)?;
-                        // An `OptRef` is `{ i1, ptr }`: its payload is the pointer.
-                        let (elem, pointee_is_optref) = match pointee {
+                        let payload_ty = item.value_llvm(dest_ty);
+                        // A niche'd option *is* its payload, so nothing is taken
+                        // apart: the value is the reference, the box, the char.
+                        if busty_store::option_niche(pointee).is_some() {
+                            if !irwrite::is_void(item, dest_ty) {
+                                if through {
+                                    let temp = temps.next();
+                                    ir.push_str(&format!("  %{temp} = load {payload_ty}, ptr {value}\n"));
+                                    ir.push_str(&format!("  store {payload_ty} %{temp}, ptr %l{}\n", dest.0));
+                                } else {
+                                    ir.push_str(&format!("  store {payload_ty} {value}, ptr %l{}\n", dest.0));
+                                }
+                            }
+                            continue;
+                        }
+                        // A raw pointer's payload is the address; its tag is the
+                        // field beside it, because its null is a value.
+                        let (elem, is_optref) = match pointee {
                             Ty::Option { elem } => (elem, false),
                             Ty::OptRef { elem, .. } => (elem, true),
                             other => return Err(format!("a payload read from a `{}`", other.name())),
                         };
-                        let payload_ty = if pointee_is_optref { "ptr".to_owned() } else { item.value_llvm(elem_ty(item, elem)) };
+                        let payload_ty = if is_optref {
+                            "ptr".to_owned()
+                        } else {
+                            item.value_llvm(elem_ty(item, elem))
+                        };
                         let temp = temps.next();
                         if through {
                             let at = temps.next();
@@ -4175,26 +4405,42 @@ impl LlvmBackend {
                         let (value, ty) = value_of(item, option, &mut temps, &mut ir)?;
                         let (fallback, _) = value_of(item, default, &mut temps, &mut ir)?;
                         // The payload's type is the element, not the option: the
-                        // slot is `{ i1, T }`'s second field.
-                        let Ty::Option { elem } = ty else {
-                            return Err(format!("`unwrap_or` on a `{}`", ty.name()));
-                        };
-                        let payload_ty = item.value_llvm(elem_ty(item, elem));
+                        // slot is `{ i1, T }`'s second field, or the whole value
+                        // where the option is its payload.
+                        let payload_ty = item.value_llvm(dest_ty);
                         // A payload of no bytes has nothing to select between and
                         // nothing to store: `select i1 …, {} %t, {} 0` is a constant
                         // of the wrong type, the same shape the array literal's store
                         // had one layer down. The answer is the value that occupies
                         // no bytes, which is no instruction at all.
-                        if irwrite::is_void(item, elem_ty(item, elem)) {
+                        if irwrite::is_void(item, dest_ty) {
                             continue;
                         }
-                        // The payload slot of an `{ i1, T }` is field 1.
-                        let tag = temps.next();
-                        ir.push_str(&format!("  %{tag} = extractvalue {} {value}, 0\n", item.llvm(ty)));
-                        let payload = temps.next();
-                        ir.push_str(&format!("  %{payload} = extractvalue {} {value}, 1\n", item.llvm(ty)));
+                        let (tag, payload) = match busty_store::option_niche(ty) {
+                            Some(niche) => {
+                                let tag =
+                                    option_niche_tag(item, &mut ir, &mut temps, &value, ty, false, niche);
+                                (tag, value.clone())
+                            }
+                            None => {
+                                let Ty::Option { .. } = ty else {
+                                    return Err(format!("`unwrap_or` on a `{}`", ty.name()));
+                                };
+                                let tag = temps.next();
+                                ir.push_str(&format!(
+                                    "  %{tag} = extractvalue {} {value}, 0\n",
+                                    item.llvm(ty)
+                                ));
+                                let payload = temps.next();
+                                ir.push_str(&format!(
+                                    "  %{payload} = extractvalue {} {value}, 1\n",
+                                    item.llvm(ty)
+                                ));
+                                (tag, irwrite::ssa(&payload))
+                            }
+                        };
                         let picked = temps.next();
-                        ir.push_str(&format!("  %{picked} = select i1 %{tag}, {payload_ty} %{payload}, {payload_ty} {fallback}\n"));
+                        ir.push_str(&format!("  %{picked} = select i1 %{tag}, {payload_ty} {payload}, {payload_ty} {fallback}\n"));
                         ir.push_str(&format!("  store {payload_ty} %{picked}, ptr %l{}\n", dest.0));
                     }
                     Rvalue::Binary(op, left, right) => {
@@ -5130,6 +5376,11 @@ fn scan_rvalue_uses(rvalue: &Rvalue, site: u32, uses: &mut Vec<Vec<u32>>) -> boo
             note(dst, site, uses);
             note(count, site, uses);
         }
+        Rvalue::PtrWriteBytes { dst, value, count } => {
+            note(dst, site, uses);
+            note(value, site, uses);
+            note(count, site, uses);
+        }
         Rvalue::Call { callee, args } => {
             for arg in args {
                 note(arg, site, uses);
@@ -5665,6 +5916,191 @@ fn emit_arc_release(
     Ok(())
 }
 
+/// Where an option keeps its answer on a type that leaves a bit pattern unused:
+/// the niche is the whole tag, so `Some` is the payload and `None` is the pattern.
+///
+/// The word's LLVM type is a pointer for the null data word every reference, box
+/// and function pointer leaves, and an integer for the `char` encodings that name
+/// no scalar value.
+fn niche_word_llvm(niche: busty_store::Niche) -> &'static str {
+    match (niche.size, niche.value) {
+        (8, 0) => "ptr",
+        (4, _) => "i32",
+        (8, _) => "i64",
+        _ => "i128",
+    }
+}
+
+/// The constant a niche's word is compared against, and written as its `None`:
+/// `null` for the null data word, the unused pattern otherwise.
+fn niche_pattern(niche: busty_store::Niche) -> String {
+    match (niche_word_llvm(niche), niche.value) {
+        ("ptr", 0) => "null".to_owned(),
+        (_, value) => value.to_string(),
+    }
+}
+
+/// The constant a niche'd option's `None` is written as, in the spelling of the
+/// option's own LLVM type: `null` for a word of pointers, `zeroinitializer` for a
+/// pair, the pattern itself for an integer.
+pub(crate) fn niche_none_text(item: &CodegenItem<'_>, ty: &str, niche: busty_store::Niche) -> String {
+    let _ = item;
+    match niche.value {
+        0 if ty == "ptr" => "null".to_owned(),
+        0 if ty.starts_with('{') => "zeroinitializer".to_owned(),
+        0 => "0".to_owned(),
+        value => value.to_string(),
+    }
+}
+
+/// Whether a niche'd option's payload is a pair of words rather than one scalar:
+/// `&str`, `&[u8]`, `&dyn Trait` and `&CStr` are two, and the niche is the first.
+fn niche_payload_is_pair(item: &CodegenItem<'_>, ty: Ty) -> bool {
+    irwrite::ty_is_pair(item, ty)
+}
+
+/// The SSA holding the word a niche lives in, of an option `value` — or of the
+/// option `value` points at, when `through`.
+fn niche_word(
+    item: &CodegenItem<'_>,
+    ir: &mut String,
+    temps: &mut TempCounter,
+    value: &str,
+    ty: Ty,
+    through: bool,
+    niche: busty_store::Niche,
+) -> String {
+    if through {
+        let at = temps.next();
+        ir.push_str(&format!("  %{at} = getelementptr i8, ptr {value}, i64 {}\n", niche.at));
+        let word = temps.next();
+        irwrite::load_ty(ir, &word, niche_word_llvm(niche), &irwrite::ssa(&at));
+        irwrite::ssa(&word)
+    } else if niche_payload_is_pair(item, ty) {
+        let word = temps.next();
+        ir.push_str(&format!("  %{word} = extractvalue {} {value}, 0\n", item.llvm(ty)));
+        irwrite::ssa(&word)
+    } else {
+        value.to_owned()
+    }
+}
+
+/// An `i1` set when a niche'd option holds a payload: the word is not the pattern
+/// no value of its type has.
+fn option_niche_tag(
+    item: &CodegenItem<'_>,
+    ir: &mut String,
+    temps: &mut TempCounter,
+    value: &str,
+    ty: Ty,
+    through: bool,
+    niche: busty_store::Niche,
+) -> String {
+    let word = niche_word(item, ir, temps, value, ty, through, niche);
+    let tag = temps.next();
+    ir.push_str(&format!(
+        "  %{tag} = icmp ne {} {word}, {}\n",
+        niche_word_llvm(niche),
+        niche_pattern(niche)
+    ));
+    tag
+}
+
+
+/// `None` of an option whose type may have a niche, stored into `dest`: the
+/// pattern no payload value has, or the tagged `{ i1 false, ... }` pair.
+fn store_option_none(
+    item: &CodegenItem<'_>,
+    ir: &mut String,
+    dest_ty: Ty,
+    dest: Local,
+) {
+    let option_ty = item.llvm(dest_ty);
+    let empty = match busty_store::option_niche(dest_ty) {
+        Some(niche) => niche_none_text(item, option_ty.as_str(), niche),
+        None => "zeroinitializer".to_owned(),
+    };
+    ir.push_str(&format!("  store {option_ty} {empty}, ptr %l{}\n", dest.0));
+}
+
+/// `Some(payload)` of an option whose type may have a niche, stored into `dest`:
+/// the payload itself, or the `{ i1 true, payload }` pair.
+fn store_option_some(
+    item: &CodegenItem<'_>,
+    ir: &mut String,
+    temps: &mut TempCounter,
+    dest_ty: Ty,
+    elem_ty: &str,
+    value: &str,
+    dest: Local,
+) {
+    let option_ty = item.llvm(dest_ty);
+    if busty_store::option_niche(dest_ty).is_some() {
+        ir.push_str(&format!("  store {elem_ty} {value}, ptr %l{}\n", dest.0));
+        return;
+    }
+    let tagged = temps.next();
+    ir.push_str(&format!("  %{tagged} = insertvalue {option_ty} undef, i1 true, 0\n"));
+    let full = temps.next();
+    ir.push_str(&format!("  %{full} = insertvalue {option_ty} %{tagged}, {elem_ty} {value}, 1\n"));
+    ir.push_str(&format!("  store {option_ty} %{full}, ptr %l{}\n", dest.0));
+}
+
+/// The two shapes `Option` reaches a body in, so an answer this lowering builds and
+/// one a `match` reads cannot disagree: the builtin niche'd payload, the builtin
+/// tag-and-payload (`{ i1, T }`, Some's tag 1) and the shipped enum's own layout.
+struct OptionParts {
+    ty: String,
+    member: String,
+    some: String,
+    none: String,
+    slot: u32,
+    niche: Option<busty_store::Niche>,
+}
+
+/// The value of an option of `parts`' type: `Some` when a payload is given, `None`
+/// otherwise. A niche'd option is its payload and the pattern; a tagged one is the
+/// pair, the tag first.
+fn option_build(
+    item: &CodegenItem<'_>,
+    ir: &mut String,
+    temps: &mut TempCounter,
+    parts: &OptionParts,
+    payload: Option<&str>,
+) -> String {
+    if let Some(niche) = parts.niche {
+        return match payload {
+            Some(payload) => payload.to_owned(),
+            None => niche_none_text(item, parts.ty.as_str(), niche),
+        };
+    }
+    let ty = &parts.ty;
+    match payload {
+        Some(payload) => {
+            let tagged = temps.next();
+            ir.push_str(&format!("  %{tagged} = insertvalue {ty} zeroinitializer, {}, 0\n", parts.some));
+            let full = temps.next();
+            ir.push_str(&format!(
+                "  %{full} = insertvalue {ty} %{tagged}, {} {payload}, {}\n",
+                parts.member, parts.slot
+            ));
+            irwrite::ssa(&full)
+        }
+        None => {
+            let empty = temps.next();
+            ir.push_str(&format!("  %{empty} = insertvalue {ty} zeroinitializer, {}, 0\n", parts.none));
+            irwrite::ssa(&empty)
+        }
+    }
+}
+
+/// `option_shape` beside the niche the return type has, if it has one: the whole
+/// description of how a value of that option type is built.
+fn option_parts(item: &CodegenItem<'_>, what: &str) -> Result<OptionParts, String> {
+    let (ty, _payload_ty, member, some, none, slot) = option_shape(item, what)?;
+    Ok(OptionParts { ty, member, some, none, slot, niche: busty_store::option_niche(item.mir.ret) })
+}
+
 /// The two shapes `Option` reaches a body in, so an answer this lowering builds and
 /// one a `match` reads cannot disagree: the builtin tag-and-payload (`{ i1, T }`,
 /// Some's tag 1) and the shipped enum's own layout. Answers the option's LLVM type,
@@ -5697,7 +6133,7 @@ fn option_shape(
             let some = layout.variants.iter().position(|variant| !variant.fields.is_empty()).unwrap_or(0);
             let none = layout.variants.iter().position(|variant| variant.fields.is_empty()).unwrap_or(1);
             let payload_ty = layout.variants[some].fields.first().copied().unwrap_or(Ty::Unit);
-            let Some(slot) = layout.llvm_index(some as u32, 0) else {
+            let Some(slot) = layout.llvm_index(some as u32, 0, item.layouts, item.tuples, item.pointees) else {
                 return Err(format!("the `Option` `{what}` returns has no payload slot"));
             };
             let member = member_llvm(item, payload_ty);
@@ -5815,6 +6251,85 @@ fn size_answer_has_no_size(item: &CodegenItem<'_>, ty: Ty) -> bool {
     }
 }
 
+/// The refusal for a `size_of` whose answer rustc would not give, or `None` when
+/// the layouts agree.
+///
+/// A struct's fields are laid out in rustc's order — sorted by alignment — so a
+/// struct's size is rustc's. A **tuple**'s elements are not: this build lays them
+/// out in declaration order and reads them back the same way, consistently, so the
+/// only place the difference shows is the number itself. `(u8, u64, u16)` is 24
+/// bytes here and 16 in rustc, and an array or a `Vec` of one strides 24. Answering
+/// 24 would be a number rustc never gives, so the call refuses and names the type;
+/// a tuple whose two orders agree (`(u8, u64)` is 16 either way) is answered.
+fn size_answer_reorders_a_tuple(item: &CodegenItem<'_>, ty: Ty) -> Option<String> {
+    let offending = first_padded_tuple(item, ty)?;
+    let (ours, rustc) = match offending {
+        Ty::Tuple(row) => busty_store::tuple_sizes(item.tuples.get(row as usize)?, item.layouts, item.tuples, item.pointees),
+        _ => return None,
+    };
+    Some(format!(
+        "`size_of` of {}, which rustc lays out in a different order: a tuple's elements are stored in declaration order here and sorted by alignment there, so this would answer {ours} bytes where rustc answers {rustc}. Wrap the elements in a struct, whose fields this build does lay out the way rustc does",
+        rust_spelling(item, offending)
+    ))
+}
+
+/// The first tuple inside `ty` whose repr(Rust) size this build's declaration order
+/// gets wrong.
+fn first_padded_tuple(item: &CodegenItem<'_>, ty: Ty) -> Option<Ty> {
+    match ty {
+        Ty::Tuple(row) => {
+            let elements = item.tuples.get(row as usize)?;
+            if busty_store::tuple_size_disagrees(elements, item.layouts, item.tuples, item.pointees) {
+                return Some(ty);
+            }
+            elements.iter().find_map(|element| first_padded_tuple(item, *element))
+        }
+        Ty::Array { elem, .. } | Ty::Option { elem } => elem.inline().and_then(|element| first_padded_tuple(item, element)),
+        Ty::Adt(def) => {
+            let layout = item.layout(def)?;
+            if layout.union {
+                return None;
+            }
+            layout
+                .variants
+                .iter()
+                .flat_map(|variant| variant.fields.iter())
+                .find_map(|field| first_padded_tuple(item, *field))
+        }
+        _ => None,
+    }
+}
+
+/// A tuple's source spelling, for a refusal a program's author reads: `(u8, u64,
+/// u16)`, `([u8; 3], f64)`. Only the members a tuple can hold by value are spelled
+/// out; anything else — a struct with no name in this table — is "a struct".
+fn rust_spelling(item: &CodegenItem<'_>, ty: Ty) -> String {
+    match ty {
+        Ty::Bool => "bool".to_owned(),
+        Ty::Char => "char".to_owned(),
+        Ty::Int(int) => int.name().to_owned(),
+        Ty::Float(float) => float.name().to_owned(),
+        Ty::Unit => "()".to_owned(),
+        Ty::Array { elem, len } => match elem.inline() {
+            Some(element) => format!("[{}; {len}]", rust_spelling(item, element)),
+            None => "an array".to_owned(),
+        },
+        Ty::Tuple(row) => match item.tuples.get(row as usize) {
+            Some(elements) => {
+                let members: Vec<String> = elements.iter().map(|element| rust_spelling(item, *element)).collect();
+                match members.len() {
+                    1 => format!("({},)", members[0]),
+                    _ => format!("({})", members.join(", ")),
+                }
+            }
+            None => "a tuple".to_owned(),
+        },
+        Ty::Ref { mutable: true, .. } => "a `&mut` reference".to_owned(),
+        Ty::Ref { .. } => "a reference".to_owned(),
+        _ => "a struct".to_owned(),
+    }
+}
+
 /// The `TypeId` a type carries: FNV-1a 64 over a canonical spelling of it.
 ///
 /// The spelling is a function of the type's *identity*, never of a def id that
@@ -5892,8 +6407,16 @@ fn type_id_spelling(item: &CodegenItem<'_>, ty: Ty, out: &mut String) -> Result<
             type_id_elem(item, elem, out)?;
             out.push(')');
         }
-        Ty::OptRef { elem, mutable } => {
-            out.push_str(if mutable { "optrefmut(" } else { "optref(" });
+        // The payload's spelling is part of the type: `Option<&u8>` and
+        // `Option<*const u8>` are the same `{ i1, ptr }` layout and two types,
+        // so one instantiation apiece gets one mangled name apiece.
+        Ty::OptRef { elem, mutable, raw } => {
+            out.push_str(match (raw, mutable) {
+                (false, false) => "optref(",
+                (false, true) => "optrefmut(",
+                (true, false) => "optraw(",
+                (true, true) => "optrawmut(",
+            });
             type_id_elem(item, elem, out)?;
             out.push(')');
         }
@@ -6077,6 +6600,12 @@ fn type_id_elem(item: &CodegenItem<'_>, elem: ElemTy, out: &mut String) -> Resul
             let ty = type_id_pointee(item, row)?;
             type_id_spelling(item, ty, out)?;
         }
+        // A raw pointer's row is the `Ty::RawPtr` itself, and `TypeId::of` spells
+        // it the way every other pointer is spelled.
+        ElemTy::RawPtr { pointee, .. } => {
+            let ty = type_id_pointee(item, pointee)?;
+            type_id_spelling(item, ty, out)?;
+        }
         other => {
             return Err(format!(
                 "`TypeId::of` of an element `{}` the instantiation reached the backend unsettled",
@@ -6131,8 +6660,12 @@ fn intrinsic_call(
             // The two *write* indices, which only this arm needs: everything it
             // reads — which variant is which, and how the tag is compared — comes
             // from `cow_halves`, so the convention lives in one place.
-            let borrowed_at = layout.llvm_index(0, 0).ok_or_else(|| "the `Cow` layout has no borrowed half".to_string())?;
-            let owned_at = layout.llvm_index(1, 0).ok_or_else(|| "the `Cow` layout has no owned half".to_string())?;
+            let borrowed_at = layout
+                .llvm_index(0, 0, item.layouts, item.tuples, item.pointees)
+                .ok_or_else(|| "the `Cow` layout has no borrowed half".to_string())?;
+            let owned_at = layout
+                .llvm_index(1, 0, item.layouts, item.tuples, item.pointees)
+                .ok_or_else(|| "the `Cow` layout has no owned half".to_string())?;
             let value = temps.next();
             ir.push_str(&format!("  %{value} = load {adt_ty}, ptr {pointer}\n"));
             let (borrowed, owned, owned_flag) = cow_halves(item, ret_ty, &format!("%{value}"), temps, ir)?;
@@ -6293,6 +6826,44 @@ fn intrinsic_call(
             ir.push_str(&format!("  %{observed} = extractvalue {{ i8, i1 }} %{pair}, 0\n"));
             ir.push_str(&format!("  %{value} = trunc i8 %{observed} to i1\n"));
             store_result(ir, "i1", &irwrite::ssa(&value));
+        }
+        // `AtomicPtr<T>`: one pointer, so every operation is the eight-byte
+        // family's at `ptr`. The `store` is an `atomicrmw xchg` rather than a
+        // `store atomic` because the native backend lowers a `store atomic` as a
+        // plain `mov` — atomic, and a release store, but not the `seq_cst` store
+        // the ordering argument asks for — while `xchg` carries the lock prefix
+        // that makes the write sequentially consistent. A pointer's address is
+        // the value; nothing here reads through it.
+        "__busty_atomic_load_ptr" => {
+            let (pointer, _) = argument(0, temps, ir)?;
+            let value = temps.next();
+            ir.push_str(&format!("  %{value} = load atomic ptr, ptr {pointer} seq_cst, align 8\n"));
+            store_result(ir, "ptr", &irwrite::ssa(&value));
+        }
+        "__busty_atomic_store_ptr" => {
+            let (pointer, _) = argument(0, temps, ir)?;
+            let (value, _) = argument(1, temps, ir)?;
+            let previous = temps.next();
+            ir.push_str(&format!("  %{previous} = atomicrmw xchg ptr {pointer}, ptr {value} seq_cst\n"));
+        }
+        "__busty_atomic_swap_ptr" => {
+            let (pointer, _) = argument(0, temps, ir)?;
+            let (value, _) = argument(1, temps, ir)?;
+            let previous = temps.next();
+            ir.push_str(&format!("  %{previous} = atomicrmw xchg ptr {pointer}, ptr {value} seq_cst\n"));
+            store_result(ir, "ptr", &irwrite::ssa(&previous));
+        }
+        "__busty_atomic_compare_exchange_ptr" => {
+            let (pointer, _) = argument(0, temps, ir)?;
+            let (current, _) = argument(1, temps, ir)?;
+            let (new, _) = argument(2, temps, ir)?;
+            let pair = temps.next();
+            let observed = temps.next();
+            ir.push_str(&format!(
+                "  %{pair} = cmpxchg ptr {pointer}, ptr {current}, ptr {new} seq_cst seq_cst\n"
+            ));
+            ir.push_str(&format!("  %{observed} = extractvalue {{ ptr, i1 }} %{pair}, 0\n"));
+            store_result(ir, "ptr", &irwrite::ssa(&observed));
         }
         // An `Arc` is the same block an `Rc` is: `{ value: T, strong: i64, weak:
         // i64 }`, which is what makes it one word wherever it is held and what
@@ -6528,7 +7099,8 @@ fn intrinsic_call(
             let (this, this_ty) = argument(0, temps, ir)?;
             let value_ty = arc_value_ty(item, this_ty);
             let (strong_at, _) = refcount_offsets(item, value_ty);
-            let (option_ty, _payload_ty, member, some_tag, none_tag, payload_slot) = option_shape(item, "Weak::upgrade")?;
+            let parts = option_parts(item, "Weak::upgrade")?;
+            let option_ty = parts.ty.clone();
             let block = temps.next();
             irwrite::load_ty(ir, &block, "ptr", &this);
             let none = temps.label();
@@ -6556,17 +7128,13 @@ fn intrinsic_call(
             ir.push_str(&format!("  br label %{none}\n"));
             ir.push_str(&format!("{some_label}:\n"));
             let rc = temps.next();
-            ir.push_str(&format!("  %{rc} = insertvalue {member} undef, ptr %{block}, 0\n"));
-            let tagged = temps.next();
-            ir.push_str(&format!("  %{tagged} = insertvalue {option_ty} zeroinitializer, {some_tag}, 0\n"));
-            let value = temps.next();
-            ir.push_str(&format!("  %{value} = insertvalue {option_ty} %{tagged}, {member} %{rc}, {payload_slot}\n"));
-            ir.push_str(&format!("  store {option_ty} %{value}, ptr %l{}\n", dest.0));
+            ir.push_str(&format!("  %{rc} = insertvalue {} undef, ptr %{block}, 0\n", parts.member));
+            let value = option_build(item, ir, temps, &parts, Some(&irwrite::ssa(&rc)));
+            ir.push_str(&format!("  store {option_ty} {value}, ptr %l{}\n", dest.0));
             ir.push_str(&format!("  br label %{done}\n"));
             ir.push_str(&format!("{none}:\n"));
-            let empty = temps.next();
-            ir.push_str(&format!("  %{empty} = insertvalue {option_ty} zeroinitializer, {none_tag}, 0\n"));
-            ir.push_str(&format!("  store {option_ty} %{empty}, ptr %l{}\n", dest.0));
+            let empty = option_build(item, ir, temps, &parts, None);
+            ir.push_str(&format!("  store {option_ty} {empty}, ptr %l{}\n", dest.0));
             ir.push_str(&format!("  br label %{done}\n"));
             ir.push_str(&format!("{done}:\n"));
         }
@@ -6580,7 +7148,8 @@ fn intrinsic_call(
             let (this, this_ty) = argument(0, temps, ir)?;
             let value_ty = arc_value_ty(item, this_ty);
             let (strong_at, weak_at) = refcount_offsets(item, value_ty);
-            let (option_ty, _payload_ty, member, some_tag, none_tag, payload_slot) = option_shape(item, name)?;
+            let parts = option_parts(item, name)?;
+            let option_ty = parts.ty.clone();
             let block = temps.next();
             let strong_slot = temps.next();
             let weak_slot = temps.next();
@@ -6602,16 +7171,12 @@ fn intrinsic_call(
             ir.push_str(&format!("  %{unique} = and i1 %{one_strong}, %{one_weak}\n"));
             ir.push_str(&format!("  br i1 %{unique}, label %{some_label}, label %{none}\n"));
             ir.push_str(&format!("{some_label}:\n"));
-            let tagged = temps.next();
-            ir.push_str(&format!("  %{tagged} = insertvalue {option_ty} zeroinitializer, {some_tag}, 0\n"));
-            let value = temps.next();
-            ir.push_str(&format!("  %{value} = insertvalue {option_ty} %{tagged}, {member} %{block}, {payload_slot}\n"));
-            ir.push_str(&format!("  store {option_ty} %{value}, ptr %l{}\n", dest.0));
+            let value = option_build(item, ir, temps, &parts, Some(&irwrite::ssa(&block)));
+            ir.push_str(&format!("  store {option_ty} {value}, ptr %l{}\n", dest.0));
             ir.push_str(&format!("  br label %{done}\n"));
             ir.push_str(&format!("{none}:\n"));
-            let empty = temps.next();
-            ir.push_str(&format!("  %{empty} = insertvalue {option_ty} zeroinitializer, {none_tag}, 0\n"));
-            ir.push_str(&format!("  store {option_ty} %{empty}, ptr %l{}\n", dest.0));
+            let empty = option_build(item, ir, temps, &parts, None);
+            ir.push_str(&format!("  store {option_ty} {empty}, ptr %l{}\n", dest.0));
             ir.push_str(&format!("  br label %{done}\n"));
             ir.push_str(&format!("{done}:\n"));
         }
@@ -6633,15 +7198,26 @@ fn intrinsic_call(
                 emit_drop(item, value_ty, irwrite::ssa(&slot), temps, ir, glues)?;
             }
         }
-        // A `Mutex` is one pointer to the value it holds. There is no exclusion to
-        // take: this build's programs are single-threaded, so `lock` hands out a
-        // guard that points at the value and dropping the guard frees nothing.
-        "__busty_mutex_new" => {
+        // A `Mutex`/`RwLock` is a block holding the value, beside the word that says
+        // whether it is taken. The word is a field of the handle, not of the block, so
+        // a guard borrows the word its lock holds rather than a copy of it — a copy
+        // would be a lock each guard alone could see, and two guards of one handle
+        // would both win.
+        "__busty_mutex_new" | "__busty_rwlock_new" => {
             let value_ty = param(0);
             let (value, _) = argument(0, temps, ir)?;
             let block = temps.next();
-            let mutex = temps.next();
-            let mutex_ty = item.llvm(item.mir.ret);
+            let lock_ty = item.llvm(item.mir.ret);
+            let Ty::Adt(lock_def) = item.mir.ret else {
+                return Err("a lock's `new` did not return the lock".to_owned());
+            };
+            let Some(layout) = item.layout(lock_def) else {
+                return Err("a lock's `new` returned a type with no layout".to_owned());
+            };
+            let Some(word_ty) = layout.variants.first().and_then(|variant| variant.fields.get(1).copied()) else {
+                return Err("a lock has no word field".to_owned());
+            };
+            let word_llvm = item.llvm(word_ty);
             let bytes = size_of(item, value_ty).max(1);
             ir.push_str(&format!("  %{block} = call ptr @malloc(i64 {bytes})\n"));
             ir.push_str(&format!(
@@ -6649,34 +7225,13 @@ fn intrinsic_call(
                 item.llvm(value_ty),
                 align_of(item, value_ty)
             ));
-            ir.push_str(&format!("  %{mutex} = insertvalue {mutex_ty} undef, ptr %{block}, 0\n"));
-            store_result(ir, &mutex_ty, &irwrite::ssa(&mutex));
-        }
-        "__busty_mutex_lock" => {
-            let (this, _) = argument(0, temps, ir)?;
-            let result_ty = item.mir.ret;
-            let Ty::Adt(result_def) = result_ty else {
-                return Err("`lock` did not return a `Result`".to_owned());
-            };
-            let Some(layout) = item.layout(result_def) else {
-                return Err("`lock`'s `Result` has no layout".to_owned());
-            };
-            let Some(guard_ty) = layout.variants.first().and_then(|variant| variant.fields.first().copied()) else {
-                return Err("`lock`'s `Result` has no `Ok` payload".to_owned());
-            };
-            let block = temps.next();
-            let guard = temps.next();
-            let tagged = temps.next();
-            let result = temps.next();
-            let result_llvm = item.llvm(result_ty);
-            let guard_llvm = item.llvm(guard_ty);
-            irwrite::load_ty(ir, &block, "ptr", &this);
-            ir.push_str(&format!("  %{guard} = insertvalue {guard_llvm} undef, ptr %{block}, 0\n"));
-            ir.push_str(&format!("  %{tagged} = insertvalue {result_llvm} undef, i32 0, 0\n"));
+            let held = temps.next();
+            let lock = temps.next();
+            ir.push_str(&format!("  %{held} = insertvalue {lock_ty} undef, ptr %{block}, 0\n"));
             ir.push_str(&format!(
-                "  %{result} = insertvalue {result_llvm} %{tagged}, {guard_llvm} %{guard}, 1\n"
+                "  %{lock} = insertvalue {lock_ty} %{held}, {word_llvm} zeroinitializer, 1\n"
             ));
-            store_result(ir, &result_llvm, &irwrite::ssa(&result));
+            store_result(ir, &lock_ty, &irwrite::ssa(&lock));
         }
         // A `OnceLock` is the address of a value (null until it has one) beside a
         // flag. Both are the struct's own storage, so `set` on a `&self` receiver is
@@ -6754,6 +7309,9 @@ fn intrinsic_call(
             if size_answer_has_no_size(item, ty) {
                 return Err(format!("`size_of` of `{}`, a type with no size: this build's sized stand-in would answer 0, so the call is refused", ty.name()));
             }
+            if let Some(disagreement) = size_answer_reorders_a_tuple(item, ty) {
+                return Err(disagreement);
+            }
             store_result(ir, "i64", &size_of(item, ty).to_string());
         }
         "__busty_align_of" => {
@@ -6780,6 +7338,9 @@ fn intrinsic_call(
                     ty.name()
                 ));
             };
+            if let Some(disagreement) = size_answer_reorders_a_tuple(item, pointee) {
+                return Err(disagreement);
+            }
             store_result(ir, "i64", &size_of(item, pointee).to_string());
         }
         // `core::any::TypeId::of`: the type argument is the whole of the answer,
@@ -7003,6 +7564,11 @@ fn elem_ty(item: &CodegenItem<'_>, elem: ElemTy) -> Ty {
         // A container element is the row the module's pointee table holds: a
         // `Vec<T>`'s, or a nested option's `Option<T>`.
         ElemTy::Vec(id) | ElemTy::Option(id) => item.pointees.get(id as usize).copied().unwrap_or(Ty::Unit),
+        // A reference row and a raw pointer's row are the type itself, so the slot's
+        // type is read from the table rather than guessed at.
+        ElemTy::RefTo(pointee) | ElemTy::RawPtr { pointee, .. } => {
+            item.pointees.get(pointee as usize).copied().unwrap_or(Ty::Unit)
+        }
         other => other.inline_ty().unwrap_or(Ty::Unit),
     }
 }
@@ -7015,6 +7581,14 @@ fn elem_for(item: &CodegenItem<'_>, ty: Ty) -> Option<ElemTy> {
         Ty::Option { .. } => {
             item.pointees.iter().position(|row| *row == ty).map(|index| ElemTy::Option(index as u32))
         }
+        // A raw pointer is an element by its own row, which the item already
+        // carries: the slot is one word (two for a `no_size` pointee) and the
+        // element must not decay to the thing it points at.
+        Ty::RawPtr { .. } => item
+            .pointees
+            .iter()
+            .position(|row| *row == ty)
+            .map(|index| ElemTy::RawPtr { pointee: index as u32, mutable: matches!(ty, Ty::RawPtr { mutable: true, .. }) }),
         other => ElemTy::inline_of(other),
     }
 }
@@ -7082,7 +7656,10 @@ fn needs_glue(item: &CodegenItem<'_>, ty: Ty) -> bool {
             // pointer, so the layout walk below reads it as inert and the value leaks
             // whole; nothing a conformance gate looks at can see that, and a valgrind
             // run on one program can.
-            if item.builtin_kind(def).is_some_and(busty_store::BuiltinKind::owns_storage) {
+            if item
+                .builtin_kind(def)
+                .is_some_and(|kind| kind.owns_storage() || kind.releases_lock())
+            {
                 return true;
             }
             // `ManuallyDrop` is the one kind that answers for its payload's glue as
@@ -7682,13 +8259,12 @@ fn shape_fields(item: &CodegenItem<'_>, shape: GlueShape) -> Result<Vec<GlueFiel
                     if !needs_glue(item, *field_ty) {
                         continue;
                     }
-                    let slot = if layout.has_tag {
-                        layout
-                            .llvm_index(variant as u32, field as u32)
-                            .ok_or_else(|| format!("no slot for field {field} of variant {variant}"))?
-                    } else {
-                        field as u32
-                    };
+                    // The field's slot, not its declared index: a repr(Rust)
+                    // payload's members sit in rustc's order, so field 3 of a
+                    // struct may be member 0 of the aggregate.
+                    let slot = layout
+                        .llvm_index(variant as u32, field as u32, item.layouts, item.tuples, item.pointees)
+                        .ok_or_else(|| format!("no slot for field {field} of variant {variant}"))?;
                     fields.push(GlueField { variant, slot: Some(slot), release: RecordRelease::Value(*field_ty) });
                 }
                 // A struct has one variant to walk; an enum's other arms are
@@ -7840,13 +8416,17 @@ enum BuiltinRelease {
     SharedBorrow,
     /// A `Ref`'s exclusive counterpart: its release clears the count to zero.
     ExclusiveBorrow,
+    /// A lock guard's word put back: `shared` gives one reader's count back and the
+    /// exclusive arm clears the word. Nothing is freed — a guard owns no block.
+    Unlock { shared: bool },
 }
 
 fn builtin_release(kind: busty_store::BuiltinKind) -> BuiltinRelease {
     use busty_store::BuiltinKind;
     match kind {
+        BuiltinKind::MutexGuard | BuiltinKind::RwLockWriteGuard => BuiltinRelease::Unlock { shared: false },
+        BuiltinKind::RwLockReadGuard => BuiltinRelease::Unlock { shared: true },
         BuiltinKind::Ordering
-        | BuiltinKind::MutexGuard
         | BuiltinKind::PoisonError
         | BuiltinKind::Result
         | BuiltinKind::Option
@@ -7861,7 +8441,7 @@ fn builtin_release(kind: busty_store::BuiltinKind) -> BuiltinRelease {
         BuiltinKind::VecDeque => BuiltinRelease::Deque,
         BuiltinKind::Rc | BuiltinKind::Weak => BuiltinRelease::Counted { arc: false },
         BuiltinKind::Arc => BuiltinRelease::Counted { arc: true },
-        BuiltinKind::Mutex => BuiltinRelease::Cell,
+        BuiltinKind::Mutex | BuiltinKind::RwLock => BuiltinRelease::Cell,
         BuiltinKind::RefGuard => BuiltinRelease::SharedBorrow,
         BuiltinKind::RefMutGuard => BuiltinRelease::ExclusiveBorrow,
         // A `OnceLock` is the same cell, and null until `set` writes one: `new()`
@@ -7928,6 +8508,25 @@ fn emit_adt_glue(
         // (`Ref`) or clears it (`RefMut`). The count is a `Cell<isize>` — an
         // eight-byte field at the cell's address — so the store is `i64` at the
         // reference the guard holds, with no type knowledge the guard lacks.
+        // A lock guard gives its lock's word back and gives nothing else: the guard's
+        // second field is a reference to the handle's own word, so the release is one
+        // atomic at the address that field names. A reader's arm gives one count back,
+        // and a writer's clears the word — the same store a `Mutex` guard's release
+        // makes, because a `Mutex` is a word with the top bit alone.
+        BuiltinRelease::Unlock { shared } => {
+            let guard_ty = item.llvm(ty);
+            let word = temps.next();
+            let slot = temps.next();
+            ir.push_str(&format!("  %{word} = getelementptr {guard_ty}, ptr {pointer}, i32 0, i32 1\n"));
+            ir.push_str(&format!("  %{slot} = load ptr, ptr %{word}\n"));
+            if shared {
+                let previous = temps.next();
+                ir.push_str(&format!("  %{previous} = atomicrmw sub ptr %{slot}, i64 1 seq_cst\n"));
+            } else {
+                ir.push_str(&format!("  store atomic i64 0, ptr %{slot} seq_cst, align 8\n"));
+            }
+            return Ok(());
+        }
         BuiltinRelease::SharedBorrow | BuiltinRelease::ExclusiveBorrow => {
             let field = temps.next();
             let cell = temps.next();
@@ -8038,12 +8637,17 @@ fn emit_adt_glue(
             if !needs_glue(item, *field_ty) {
                 continue;
             }
+            // Declaration order is the release order rustc gives a struct's fields;
+            // the address is the member's, which rustc's layout may have moved.
+            let Some(slot) = layout.llvm_index(0, field as u32, item.layouts, item.tuples, item.pointees) else {
+                return Err(format!("no slot for field {field} of `{}`", ty.name()));
+            };
             let address = temps.next();
             ir.push_str(&format!(
-                "  %{address} = getelementptr inbounds {}, ptr {pointer}, i32 0, i32 {field}\n",
+                "  %{address} = getelementptr inbounds {}, ptr {pointer}, i32 0, i32 {slot}\n",
                 item.llvm(ty)
             ));
-            let entry = plan.and_then(|plan| plan.entry(&GlueField { variant: 0, slot: Some(field as u32), release: RecordRelease::Value(*field_ty) }));
+            let entry = plan.and_then(|plan| plan.entry(&GlueField { variant: 0, slot: Some(slot), release: RecordRelease::Value(*field_ty) }));
             emit_field_release(item, RecordRelease::Value(*field_ty), &irwrite::ssa(&address), entry, temps, ir, glues)?;
         }
         return Ok(());
@@ -8081,7 +8685,7 @@ fn emit_adt_glue(
             if !needs_glue(item, *field_ty) {
                 continue;
             }
-            let Some(slot) = layout.llvm_index(index as u32, field as u32) else {
+            let Some(slot) = layout.llvm_index(index as u32, field as u32, item.layouts, item.tuples, item.pointees) else {
                 return Err(format!("no slot for field {field} of variant {index}"));
             };
             let address = temps.next();
@@ -8368,8 +8972,9 @@ fn sequence_parts(
         }
         // A boxed slice is the same two words again, with the block's address in
         // the first: `boxed.len()`, `boxed[i]` and a subslice of it read them
-        // exactly as a slice's fat pointer is read.
-        Ty::BoxSlice { elem } => {
+        // exactly as a slice's fat pointer is read. `Box<str>` is that pair whose
+        // bytes are text, so `boxed.as_bytes()` reads through the same arm.
+        Ty::BoxSlice { .. } | Ty::BoxStr => {
             let slot = temps.next();
             irwrite::gep(ir, &slot, item, ty, &pointer);
             ir.push_str(", i32 0, i32 0\n");
@@ -8381,7 +8986,11 @@ fn sequence_parts(
             ));
             let length = temps.next();
             irwrite::load_ty(ir, &length, "i64", &irwrite::ssa(&length_slot));
-            Ok((irwrite::ssa(&data), irwrite::ssa(&length), elem_ty(item, elem)))
+            let elem = match ty {
+                Ty::BoxSlice { elem } => elem_ty(item, elem),
+                _ => Ty::Int(busty_store::IntTy::U8),
+            };
+            Ok((irwrite::ssa(&data), irwrite::ssa(&length), elem))
         }
         // A vector's buffer and its live length are the same pair a slice's fat
         // pointer is, so an index, a subslice and a `for` over one are the array's
@@ -9930,8 +10539,8 @@ fn cow_halves(item: &CodegenItem<'_>, ty: Ty, v: &str, temps: &mut TempCounter, 
         return Err(format!("no layout for def {def}"));
     };
     let adt_ty = item.llvm(ty);
-    let borrowed_slot = layout.llvm_index(0, 0).ok_or_else(|| "the `Cow` layout has no borrowed half".to_string())?;
-    let owned_slot = layout.llvm_index(1, 0).ok_or_else(|| "the `Cow` layout has no owned half".to_string())?;
+    let borrowed_slot = layout.llvm_index(0, 0, item.layouts, item.tuples, item.pointees).ok_or_else(|| "the `Cow` layout has no borrowed half".to_string())?;
+    let owned_slot = layout.llvm_index(1, 0, item.layouts, item.tuples, item.pointees).ok_or_else(|| "the `Cow` layout has no owned half".to_string())?;
     let tag = temps.next();
     ir.push_str(&format!("  %{tag} = extractvalue {adt_ty} {v}, 0\n"));
     let owned_flag = temps.next();
@@ -10476,6 +11085,15 @@ fn place_address(
                 // reference takes this field's address, which is the one place a
                 // borrowed option's payload can be borrowed from.
                 if let Ty::Option { elem } = ty {
+                    // A niche'd option is its payload, so member one is the option's
+                    // own address and there is no member zero to address at all.
+                    if busty_store::elem_niche(elem).is_some() {
+                        ty = match *index {
+                            0 => Ty::Bool,
+                            _ => elem_ty(item, elem),
+                        };
+                        continue;
+                    }
                     let temp = temps.next();
                     ir.push_str("  %");
                     ir.push_str(&temp);
@@ -10511,6 +11129,18 @@ fn place_address(
                         .ok_or_else(|| format!("union def {def} has no field {index}"))?;
                     continue;
                 }
+                // The place names the field by its **declared** index, which is
+                // the order a payload is written in, not the order codegen stores
+                // it in: a repr(Rust) struct's members follow rustc's alignment
+                // order. An enum's payload keeps its declared position plus the
+                // tag, because its members are declaration-ordered here and a
+                // projection cannot say which variant it is inside.
+                let member = match layout.has_tag {
+                    true => *index,
+                    false => layout
+                        .llvm_index(0, *index, item.layouts, item.tuples, item.pointees)
+                        .ok_or_else(|| format!("def {def} has no field {index}"))?,
+                };
                 let temp = temps.next();
                 ir.push_str("  %");
                 ir.push_str(&temp);
@@ -10519,11 +11149,11 @@ fn place_address(
                 ir.push_str(", ptr ");
                 ir.push_str(&pointer);
                 ir.push_str(", i32 0, i32 ");
-                irwrite::dec(ir, *index as u64);
+                irwrite::dec(ir, member as u64);
                 ir.push('\n');
                 pointer = irwrite::ssa(&temp);
                 // The tag is an `i32`; every other slot has its payload's type.
-                ty = layout.field_ty(*index).unwrap_or(Ty::Int(busty_store::IntTy::I32));
+                ty = layout.field_ty(member, item.layouts, item.tuples, item.pointees).unwrap_or(Ty::Int(busty_store::IntTy::I32));
             }
         }
     }
@@ -10761,6 +11391,14 @@ fn cast_value(
         }
         (Ty::Int(_), Ty::RawPtr { .. }) => {
             irwrite::cast(ir, &temp, "inttoptr", &from_llvm, text, "ptr")
+        }
+        // A function item's operand is already the address it names (`@symbol`)
+        // and a function pointer's value is one, so the cast is the same two
+        // instructions a data pointer's is: nothing at all to a raw pointer, and
+        // `ptrtoint` to an integer.
+        (Ty::FnItem(_) | Ty::FnPtr(_), Ty::RawPtr { .. }) => return Ok(text.to_owned()),
+        (Ty::FnItem(_) | Ty::FnPtr(_), Ty::Int(_)) => {
+            irwrite::cast(ir, &temp, "ptrtoint", "ptr", text, &to_llvm)
         }
         (Ty::RawPtr { .. } | Ty::PrimRef { .. }, Ty::Int(_)) => {
             irwrite::cast(ir, &temp, "ptrtoint", "ptr", text, &to_llvm)
@@ -11798,6 +12436,14 @@ fn int_method(
             }
         }
         IntMethod::SwapBytes => Ok(swap_bytes_of(&llvm_ty, bits, value, temps, ir)),
+        // rustc's byte-order conversions of a value, as `swap_bytes` already is one
+        // of them: the answer is the value read as if the target had the named byte
+        // order. The one target this build emits for is little-endian, so the
+        // little-endian reading is the value and the big-endian one is its bytes
+        // reversed. A one-byte width is the identity on both sides, which
+        // `swap_bytes_of` answers by returning the value untouched.
+        IntMethod::ToLe | IntMethod::FromLe => Ok(value.to_owned()),
+        IntMethod::ToBe | IntMethod::FromBe => Ok(swap_bytes_of(&llvm_ty, bits, value, temps, ir)),
         IntMethod::ToLeBytes | IntMethod::ToBeBytes => {
             // The bytes of the value in memory, which is what the conversion is:
             // the register is stored at its own width and the answer is the byte
@@ -12053,6 +12699,7 @@ fn libc_declaration(name: &str) -> &'static str {
         "llvm.umin" => "declare i64 @llvm.umin.i64(i64, i64)\n",
         "llvm.memcpy" => "declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)\n",
         "llvm.memmove" => "declare void @llvm.memmove.p0.p0.i64(ptr, ptr, i64, i1)\n",
+        "llvm.memset" => "declare void @llvm.memset.p0.i64(ptr, i8, i64, i1)\n",
         "open" => "declare i32 @open(ptr noundef, i32 noundef, i32 noundef)\n",
         "close" => "declare i32 @close(i32 noundef)\n",
         "read" => "declare i64 @read(i32 noundef, ptr noundef, i64 noundef)\n",
@@ -13856,7 +14503,7 @@ mod tests {
             intrinsics: empty_strings(),
             builtin: empty_builtins(),
             drops: empty_drops(),
-            externs: empty_strings(),
+            externs: empty_strings(), c_abi: empty_c_abi(),
             globals: &[],
             instance_args: empty_instance_args(),
         }
@@ -14017,7 +14664,7 @@ mod tests {
     fn one_item_is_one_module_with_its_literal_and_its_call() {
         let backend = backend();
         let mir = hello_mir();
-        let item = CodegenItem { def: 0, symbol: "main", mir: &mir, instances: &[], sigs: empty_sigs(), layouts: empty_layouts(), closures: &[], pointees: &[], fn_ptrs: &[], vtables: &[], globals: &[], tuples: &[], prefix: "busty_", intrinsics: empty_strings(), builtin: empty_builtins(), drops: empty_drops(), externs: empty_strings(), instance_args: empty_instance_args() };
+        let item = CodegenItem { def: 0, symbol: "main", mir: &mir, instances: &[], sigs: empty_sigs(), layouts: empty_layouts(), closures: &[], pointees: &[], fn_ptrs: &[], vtables: &[], globals: &[], tuples: &[], prefix: "busty_", intrinsics: empty_strings(), builtin: empty_builtins(), drops: empty_drops(), externs: empty_strings(), c_abi: empty_c_abi(), instance_args: empty_instance_args() };
         let text = backend.module_text(&item).expect("a module");
         // The label is a function of the bytes — `hello\n` and its terminator —
         // so it is the same name in every module that holds them.
@@ -14042,7 +14689,7 @@ mod tests {
         mir.literals.clear();
         mir.blocks[0].statements.clear();
         mir.blocks[0].terminator = Some(Terminator::Return(Some(Operand::Copy(Local(1)))));
-        let item = CodegenItem { def: 3, symbol: "busty_3", mir: &mir, instances: &[], sigs: empty_sigs(), layouts: empty_layouts(), closures: &[], pointees: &[], fn_ptrs: &[], vtables: &[], globals: &[], tuples: &[], prefix: "busty_", intrinsics: empty_strings(), builtin: empty_builtins(), drops: empty_drops(), externs: empty_strings(), instance_args: empty_instance_args() };
+        let item = CodegenItem { def: 3, symbol: "busty_3", mir: &mir, instances: &[], sigs: empty_sigs(), layouts: empty_layouts(), closures: &[], pointees: &[], fn_ptrs: &[], vtables: &[], globals: &[], tuples: &[], prefix: "busty_", intrinsics: empty_strings(), builtin: empty_builtins(), drops: empty_drops(), externs: empty_strings(), c_abi: empty_c_abi(), instance_args: empty_instance_args() };
         let text = backend.module_text(&item).expect("a module");
         assert!(text.contains("define i64 @busty_3(i32 noundef %p0, i64 noundef %p1)"), "{text}");
         assert!(text.contains("%l0 = alloca i32"), "{text}");
@@ -14063,7 +14710,7 @@ mod tests {
         ));
         mir.blocks[0].terminator = Some(Terminator::Return(None));
         let sigs: busty_resolve::Table<FnSig> = [(7u32, FnSig { unsafety: false, params: vec![Ty::Int(IntTy::I32)], ret: Ty::Int(IntTy::I32) })].into_iter().collect();
-        let item = CodegenItem { def: 0, symbol: "main", mir: &mir, instances: &[], sigs: &sigs, layouts: empty_layouts(), closures: &[], pointees: &[], fn_ptrs: &[], vtables: &[], globals: &[], tuples: &[], prefix: "busty_", intrinsics: empty_strings(), builtin: empty_builtins(), drops: empty_drops(), externs: empty_strings(), instance_args: empty_instance_args() };
+        let item = CodegenItem { def: 0, symbol: "main", mir: &mir, instances: &[], sigs: &sigs, layouts: empty_layouts(), closures: &[], pointees: &[], fn_ptrs: &[], vtables: &[], globals: &[], tuples: &[], prefix: "busty_", intrinsics: empty_strings(), builtin: empty_builtins(), drops: empty_drops(), externs: empty_strings(), c_abi: empty_c_abi(), instance_args: empty_instance_args() };
         let text = backend.module_text(&item).expect("a module");
         assert!(text.contains("declare i32 @hello_7(i32 noundef)"), "{text}");
         assert!(text.contains("call i32 @hello_7(i32 2)"), "{text}");
@@ -14085,6 +14732,10 @@ mod tests {
                     VariantLayout { first: 1, fields: Vec::new(), tag: 0 },
                     VariantLayout { first: 1, fields: vec![Ty::Int(IntTy::I32), Ty::Bool], tag: 1 },
                 ],
+                // A payload's members follow rustc's order here, so an enum whose
+                // second variant is `(i32, bool)` is declared `{ i32, i32, i1 }` —
+                // the 4-byte alignment first, then the byte.
+                reorder: true,
                 align: 0,
                 no_size: false,
             },
@@ -14094,7 +14745,7 @@ mod tests {
         mir.literals.clear();
         mir.blocks[0].statements.clear();
         mir.blocks[0].terminator = Some(Terminator::Return(None));
-        let item = CodegenItem { def: 0, symbol: "main", mir: &mir, instances: &[], sigs: empty_sigs(), layouts: &layouts, closures: &[], pointees: &[], fn_ptrs: &[], vtables: &[], globals: &[], tuples: &[], prefix: "busty_", intrinsics: empty_strings(), builtin: empty_builtins(), drops: empty_drops(), externs: empty_strings(), instance_args: empty_instance_args() };
+        let item = CodegenItem { def: 0, symbol: "main", mir: &mir, instances: &[], sigs: empty_sigs(), layouts: &layouts, closures: &[], pointees: &[], fn_ptrs: &[], vtables: &[], globals: &[], tuples: &[], prefix: "busty_", intrinsics: empty_strings(), builtin: empty_builtins(), drops: empty_drops(), externs: empty_strings(), c_abi: empty_c_abi(), instance_args: empty_instance_args() };
         let text = backend.module_text(&item).expect("a module");
         assert!(text.contains("%adt0 = type { i32, i32, i1 }"), "{text}");
         assert!(text.contains("%l0 = alloca %adt0"), "{text}");
@@ -14126,7 +14777,7 @@ mod tests {
         let fn_ptrs = vec![FnSig { unsafety: false, params: Vec::new(), ret: Ty::Int(IntTy::I64) }];
         let vtables = vec![busty_store::VTableRow { trait_def: 5, concrete: 9, methods: vec![42, 43] }];
         use busty_store::VariantLayout;
-        let layouts: busty_resolve::Table<AdtLayout> = [(9, AdtLayout { has_tag: false, union: false, variants: vec![VariantLayout { first: 0, fields: vec![Ty::Int(IntTy::I64)], tag: 0 }], align: 0, no_size: false })].into_iter().collect();
+        let layouts: busty_resolve::Table<AdtLayout> = [(9, AdtLayout { has_tag: false, union: false, variants: vec![VariantLayout { first: 0, fields: vec![Ty::Int(IntTy::I64)], tag: 0 }], reorder: true, align: 0, no_size: false })].into_iter().collect();
         let drops: ByDef<DefId> = [(9, 44)].into_iter().collect();
         let item = CodegenItem {
             def: 0,
@@ -14144,7 +14795,7 @@ mod tests {
             intrinsics: empty_strings(),
             builtin: empty_builtins(),
             drops: &drops,
-            externs: empty_strings(),
+            externs: empty_strings(), c_abi: empty_c_abi(),
             globals: &[],
             instance_args: empty_instance_args(),
         };
@@ -14211,7 +14862,7 @@ mod builtin_release_tests {
     #[test]
     fn every_builtin_kind_says_where_its_storage_goes() {
         for &kind in BuiltinKind::ALL {
-            let owns = kind.owns_storage();
+            let owns = kind.owns_storage() || kind.releases_lock();
             let release = builtin_release(kind);
             let released = release != BuiltinRelease::Nothing;
             let exemption = KNOWN_UNRELEASED.iter().find(|(known, _)| *known == kind);

@@ -411,8 +411,27 @@ class SimulationTest(unittest.TestCase):
         self.assertFalse(result["ok"], "the old layout merged cleanly, so nothing here was ever a conflict")
         for order in result["orders"]:
             with self.subTest(into=order["into"]):
-                self.assertTrue(order["conflicts"], "no conflict reported where the old layout had them")
-                self.assertIn("conformance/floor.json", order["conflicts"])
+                self.assertEqual([path for path in check_derived.PRE_CHANGE_SHARED
+                                  if path not in order["conflicts"]], [],
+                                 "the old layout stopped conflicting in a file it shared")
+        self.assertEqual(check_derived.control_problems(result), [],
+                         "the control's own verdict refuses the layout it is the control for")
+
+    def test_the_control_refuses_a_layout_that_stopped_conflicting(self):
+        """The control is a claim, so it has to be able to fail.
+
+        `--simulate --legacy` exits 0 in CI, and a mode that exits 0 on every tree is
+        a mode that proves nothing — the phrase it replaced (`grep -q 'conflicted in'`)
+        passed on any conflict at all. One of the four files dropping out of one order
+        is enough for the control to refuse, and it names the file.
+        """
+        result = check_derived.simulate(legacy=True)
+        result["orders"][0]["conflicts"].remove("conformance/floor.json")
+        problems = check_derived.control_problems(result)
+        self.assertTrue(any("conformance/floor.json" in problem for problem in problems), problems)
+        result["carried"] = []
+        self.assertTrue(any("carries conformance/floor.json" in problem
+                            for problem in check_derived.control_problems(result)), problems)
 
 
 class MasterPushRuleTest(unittest.TestCase):
@@ -1759,30 +1778,35 @@ class DirectRunTest(unittest.TestCase):
 
 
 class SelfHostedLaneTest(unittest.TestCase):
-    """A pull-request lane runs on the worker only where the worker can carry it.
+    """No pull-request lane asks for the worker, and the alarm that names one is derived.
 
-    Round two of the same question. The first answer was "everything on the box", and when
-    `poopmachine`'s runner went offline `build`, `in-process` and the required `memory` went
-    with it: nothing could merge and the repair could not get its last lane either. The
-    second answer was "nothing on the box", which is safe and pays hosted minutes for a
-    release build and a corpus this machine runs all night. This is the split the box
-    actually supports — and each group is an anchor, so neither can be changed by editing a
-    job and a lane can only join the box by taking the anchor it is about.
+    Round three of the same question, and the answer is the one #965 called its own way
+    back: `PR_LANE_RUNNER` is the hosted image on every event.
 
-    Off the box, for reasons that live in this workflow rather than in a run's history:
-    `in-process` links LLVM 23's development headers and a `--features llvm` build on the
-    box has never been green, and `memory` grades the 10x block, whose graded row is
-    `cox.local` — a laptop row is a different host class, not a cheaper one.
+    Round one put every pull-request lane on the box, and when the box went away the merge
+    path went with it. Round two (#965) was "the box carries what it can carry" — `build`,
+    `selftest` and `refuse-freshness` on the worker, `memory` and `in-process` on the graded
+    image — on the argument that three runners sat idle while the queue paid hosted minutes.
+    Measured on 15 Dec over 62 pull-request runs, that argument had inverted: the box served
+    ten jobs an hour against fifty-five of demand while sitting 93% idle, 75 of its jobs were
+    still waiting at a median of 65 minutes, and the required `selftest` produced no verdict
+    in three hours because nine of its ten jobs never started. Nothing those three lanes need
+    is a property of that host: the toolchain is the pin `rust-env` installs on either image,
+    valgrind is installed by `scripts/gate_lanes.sh` where sudo exists, the corpus is CPU and
+    the page gates are python. `selftest` already runs on this image for a landing.
 
-    What is read out of the workflow here: which lanes take which anchor, that the box
-    anchor cannot resolve to the box off a pull request, that nothing names a self-hosted
-    label inline, and that the composite still installs rustup on a box that lacks it.
+    What this class reads out of the workflow, in the currency a reader can check: that no
+    lane's resolved selector names a non-hosted label, that the two lanes whose *subject* is
+    the host keep their own anchor, and that `preflight` derives the lanes it watches from
+    the labels a run actually asked for instead of a list that can drift, holding the run
+    open past `SLOW_S` when the label answers everybody but it.
     """
 
-    LANES = ("build", "selftest", "refuse-freshness")
     GRADED = ("in-process", "memory")
     ANCHOR = "pr-lane-runner"
     GRADED_ANCHOR = "graded-runner"
+    # Everything a pull-request run starts once `settle` says the landing still owns the tip.
+    LANES = ("build", "selftest", "refuse-freshness")
 
     def read(self, path):
         with open(os.path.join(ROOT, path), encoding="utf-8") as f:
@@ -1809,19 +1833,20 @@ class SelfHostedLaneTest(unittest.TestCase):
         return one.group(1).strip() if one else None
 
     def selector(self, job):
-        """A job's `runs-on`, with a `*anchor` resolved to the thing that decides the host."""
+        """A job's `runs-on` with a `*anchor` resolved, and every `x && a || b` branch kept."""
         found = self.value(job, "runs-on") or ""
         if found.startswith("*"):
             return self.anchor(found[1:]) or found
         return found
 
-    def test_every_pull_request_lane_takes_its_host_from_one_of_two_places(self):
-        """Two anchors, two groups. A selector copied into a job is a place to forget.
+    def test_no_lane_resolves_to_a_self_hosted_runner(self):
+        """The host is decided in one place and that place names an image, not a machine.
 
-        `PR_LANE_RUNNER` is where a lane joins the box and `GRADED_RUNNER` is where the two
-        that must not stay. Inlining either one into a job would put a third place in the
-        file, and the failure that comes with it is silent: the next host move edits the
-        anchor, the copied lane keeps reading the old host, and no run says so.
+        A risk-free selection is the point: a pull request that needs a machine is a pull
+        request whose verdict depends on somebody's laptop being awake, and a queued job
+        never fails, so the dependency shows up as a merge that quietly stops. The rule is
+        read as the resolved selector rather than as the literal text of each job, because
+        an anchor can hold an expression and only its value says where the job lands.
         """
         text = self.read(".github/workflows/busty.yml")
         self.assertIn("PR_LANE_RUNNER: &%s" % self.ANCHOR, text,
@@ -1830,95 +1855,66 @@ class SelfHostedLaneTest(unittest.TestCase):
         self.assertIn("GRADED_RUNNER: &%s" % self.GRADED_ANCHOR, text,
                       "the workflow no longer defines the graded anchor, so the two lanes the "
                       "box is not for are selected inline again")
-        jobs = self.jobs()
-        for name in self.LANES:
-            self.assertIn(name, jobs, "the workflow no longer has a `%s` job" % name)
-            self.assertEqual(self.value(jobs[name], "runs-on"), "*%s" % self.ANCHOR,
-                             "`%s` does not take `PR_LANE_RUNNER`, so it is on a host nobody "
-                             "decided for it" % name)
-        for name in self.GRADED:
-            self.assertIn(name, jobs, "the workflow no longer has a `%s` job" % name)
-            self.assertEqual(self.value(jobs[name], "runs-on"), "*%s" % self.GRADED_ANCHOR,
-                             "`%s` follows the box anchor: it needs something the box does not "
-                             "have, or grades a number a laptop row cannot claim" % name)
-        selectors = re.findall(r"(?m)^    runs-on: (.+)$", text.split("jobs:")[1])
-        self.assertFalse([s for s in selectors if "self-hosted" in s],
-                         "a job still selects a self-hosted label inline: with the box offline that "
-                         "lane, or the one that needs it, cannot go green")
+        live = self.anchor(self.ANCHOR)
+        self.assertEqual(live, "ubuntu-24.04",
+                         "the pull-request lanes no longer resolve to a hosted image (%r). If a "
+                         "lane is going back on `poopmachine`, that is a decision with a "
+                         "measurement behind it: `preflight` will watch it from its labels, and "
+                         "a run that never starts is now named at SLOW_S rather than excused" % live)
+        for name, job in self.jobs().items():
+            selector = self.selector(job)
+            self.assertNotIn("self-hosted", selector,
+                             "`%s` selects a self-hosted label inline: with the box offline that "
+                             "lane, or the one that needs it, cannot go green" % name)
+            self.assertNotIn("poopmachine", selector,
+                             "`%s` asks for the box, and no lane does that any more: the box's "
+                             "discharge rate was a fifth of demand (15 Dec) and the required "
+                             "`selftest` got no verdict there in three hours" % name)
 
-    def test_the_box_anchor_cannot_resolve_to_the_box_off_a_pull_request(self):
-        """A landing is the run whose answer is read, and it cannot wait on a sleeping lid."""
-        lanes = self.anchor(self.ANCHOR)
-        self.assertIsNotNone(lanes, "the lane-runner anchor has no value")
-        self.assertIn("poopmachine", lanes,
-                      "the anchor never asks for the box: the runners are selected by their own "
-                      "label, which is what makes a string selector enough")
-        self.assertIn("github.event_name == 'pull_request'", lanes,
-                      "the anchor resolves to the box on an event that is not a pull request: a "
-                      "push lane must not depend on a machine a person turns off")
-        self.assertIn("|| 'ubuntu-24.04'", lanes,
-                      "the anchor has no hosted fallback, so the guard is only half a selector")
-        self.assertEqual(self.anchor(self.GRADED_ANCHOR), "ubuntu-24.04",
-                         "the graded anchor is not the hosted image: `memory` grades a number "
-                         "this machine cannot produce a comparable reading for")
-
-    def test_the_two_lanes_the_box_was_never_right_for_are_named(self):
-        """`in-process` needs LLVM 23's headers; `memory` grades a number.
+    def test_the_two_lanes_the_machine_is_the_subject_of_keep_their_own_anchor(self):
+        """`in-process` needs LLVM 23's headers; `memory` grades a number, not a tree.
 
         Both reasons are in the workflow, not in a run's history. The `llvm` feature links
         LLVM 23's development headers, which the box does not have — no `--features llvm`
         build there has been green. `memory` ran there — 503-614 s — and the row it produced
         is the problem: the 10x block is a claim about a host class, and the same binary read
         9.82x on a busy box and 10.46x on a quiet one. Those minutes bought a weaker number,
-        which is worse than no number.
+        which is worse than no number. `selftest` keeps saying what it needs from a host, so
+        the next box without valgrind fails by naming the tool.
         """
+        jobs = self.jobs()
+        for name in self.GRADED:
+            self.assertIn(name, jobs, "the workflow no longer has a `%s` job" % name)
+            self.assertEqual(self.value(jobs[name], "runs-on"), "*%s" % self.GRADED_ANCHOR,
+                             "`%s` left the graded anchor: it needs something the image decides, "
+                             "or grades a number another host cannot claim" % name)
+        self.assertEqual(self.anchor(self.GRADED_ANCHOR), "ubuntu-24.04",
+                         "the graded anchor is not the hosted image: `memory` grades a number "
+                         "this machine cannot produce a comparable reading for")
         text = self.read(".github/workflows/busty.yml")
         self.assertIn("development headers", text,
-                      "the workflow no longer says why `in-process` cannot run on the box")
+                      "the workflow no longer says why `in-process` cannot use the box")
         self.assertIn("graded class", text,
                       "the workflow no longer says why `memory` is not a candidate for the box: "
                       "a ratio measured on a laptop is a different claim")
-        # `selftest` is on the box now, and the one thing that kept it off was valgrind: the
-        # lane has to keep saying so, because the next box without it must fail by naming the
-        # tool rather than by hanging on an `apt-get` password prompt.
         self.assertIn("valgrind", text,
                       "the workflow no longer says what `selftest` needs on the host it runs on")
 
     def test_a_landing_and_the_nightly_stay_on_hosted(self):
-        """A landing is the run whose answer is read: the worker is not in it."""
+        """A landing is the run whose answer is read, and the nightly is where nobody asks."""
         jobs = self.jobs()
         hosted = [name for name, job in jobs.items()
                   if (self.value(job, "runs-on") or "").endswith("ubuntu-24.04")]
         for name in ("distance", "compat", "codegen", "benchmark", "coverage"):
             self.assertIn(name, hosted,
-                          "`%s` moved to the worker: it runs on the nightly, and the nightly is "
-                          "where the box is not asked for anything" % name)
-        # A push lane may name the worker, but only behind the guard that makes a push
-        # resolve to hosted: the expression `pull_request && worker || ubuntu-24.04` is
-        # the shape, and a selector without both halves is one where a landing can land
-        # on a box that is meant for pull requests. The anchor is resolved here rather than
-        # read as `*name`, because the guard lives in the anchor's value and a job that only
-        # names the anchor would otherwise pass this check without being read at all.
-        # `build` now asks `settle` whether this landing still owns the tip, so the walk
-        # supplies the answer a verified landing gets: the question here is which lanes a
-        # push starts at all, not which of them the gate stood down.
+                          "`%s` moved off the hosted image: it runs on the nightly, and the "
+                          "nightly is where the box is not asked for anything" % name)
         verified = {"settle": {"verify": "yes"}}
         push = [name for name, job in jobs.items()
                 if MergeQueueTest.runs(self, MergeQueueTest.condition(self, job, name), "push",
                                        needs=verified)]
-        self.assertIn("build", push)
-        self.assertIn("build", [name for name in push if "poopmachine" in self.selector(jobs[name])],
-                      "`build` runs on a landing and no longer resolves to a selector that can "
-                      "name the worker, so the guard below is not being exercised")
-        for name in push:
-            selector = self.selector(jobs[name])
-            if "poopmachine" not in selector:
-                continue
-            self.assertIn("github.event_name == 'pull_request'", selector,
-                          "`%s` runs on a push and can resolve to the worker: the selector is not "
-                          "guarded on the event" % name)
-            self.assertIn("|| 'ubuntu-24.04'", selector,
-                          "`%s` runs on a push and has no hosted fallback in its selector" % name)
+        for name in ("build", "selftest"):
+            self.assertIn(name, push, "`%s` no longer runs on a landing" % name)
 
     def test_an_offline_worker_is_named_and_not_a_silent_queue(self):
         jobs = self.jobs()
@@ -1935,20 +1931,31 @@ class SelfHostedLaneTest(unittest.TestCase):
         self.assertLessEqual(int(window.group(1)), 300,
                              "the watch window is longer than five minutes, which is not a fast "
                              "failure")
-        # Watching nothing is a diagnostic that always passes: every lane the box anchor
-        # sends out on a pull request has to be in the watch list, or an offline box has one
-        # fewer witness and the run still reads green.
-        watched = re.search(r"(?m)^          WATCHED: '([^']*)'$", preflight)
-        self.assertIsNotNone(watched, "`preflight` watches no named lane")
-        names = set(watched.group(1).split())
-        for name in self.LANES:
-            runs_on_pull_request = MergeQueueTest.runs(
-                self, MergeQueueTest.condition(self, jobs[name], name), "pull_request",
-                needs={"build": {"result": "success"}})
-            if runs_on_pull_request:
-                self.assertIn(name, names,
-                              "`%s` runs on a pull request on the box and `preflight` does not "
-                              "watch it, so an offline box is never named" % name)
+        # The watched set is read from the run rather than written down: every job carries the
+        # labels it was dispatched with, so a lane that takes the box is watched the moment it
+        # exists, and the "add it to WATCHED" rule that #965 had to write cannot be missed.
+        self.assertNotIn("WATCHED:", preflight,
+                         "`preflight` keeps a hand-written lane list again: it is a second copy "
+                         "of the routing decision, and it drifts in the direction where a lane "
+                         "on the box has one fewer witness")
+        step = preflight[preflight.index("run: |"):]
+        self.assertIn(".labels", step,
+                      "`preflight` does not read the resolved labels of this run's jobs, so it "
+                      "cannot tell which lanes asked for a self-hosted runner")
+        self.assertIn("HOSTED_PREFIX", step,
+                      "`preflight` has no notion of a hosted label, so every job of a hosted run "
+                      "would look like a lane on the box")
+        slow = re.search(r"SLOW_S: '(\d+)'", preflight)
+        self.assertIsNotNone(slow, "`preflight` has no starvation deadline: `busy` then means "
+                                   "a box that answers other runs is a pass forever")
+        self.assertGreater(int(slow.group(1)), int(window.group(1)),
+                           "the starvation deadline is inside the watch window, so a box that is "
+                           "still legitimately busy is reported as starving it")
+        cap = re.search(r"timeout-minutes: (\d+)", preflight)
+        self.assertIsNotNone(cap, "`preflight` has no timeout")
+        self.assertGreater(int(cap.group(1)) * 60, int(slow.group(1)),
+                           "`preflight`'s own timeout is shorter than the deadline it reports: a "
+                           "job killed by its timeout names nothing")
         self.assertIn("poopmachine", preflight,
                       "`preflight` does not name the label it is reporting on")
         self.assertIn("$GITHUB_STEP_SUMMARY", preflight,
@@ -1956,51 +1963,60 @@ class SelfHostedLaneTest(unittest.TestCase):
         self.assertNotIn("preflight", ("selftest", "memory"),
                          "making `preflight` required would block every merge on a diagnostic")
 
-    def test_the_watchdog_is_silent_while_the_box_is_busy(self):
-        """A box working for somebody else is not an absent box, and only one of them is red.
+    def test_the_watchdog_names_a_box_that_answers_every_run_but_this_one(self):
+        """Three ways to be mute, and the one that stayed green through 15 Dec.
 
-        The first version asked "is every lane off the queue" and failed at 18:40Z, while
-        `memory` was 600 s into a step on the box: an offline-worker alarm about a worker
-        that was working. The second asked "did anything in *this* run start", which is the
-        same answer for a dead box and for a saturated one — a three-runner box with two
-        10-minute corpus lanes in flight answers a new run nothing for ten minutes, and it
-        failed that way three times on 15 Dec while `poopmachine-1` was mid-step.
+        The first version asked "is every lane off the queue" and failed while `memory` was
+        600 s into a step: an alarm about a working worker. The second asked the queue across
+        the repository — a job in progress carrying the label is a runner that exists — and
+        treated that as a pass. Existence is not service: on 15 Dec, 75 pull-request jobs
+        waited a median of 65 minutes, the oldest 170, with the required `selftest` among
+        them, and every one of those runs read green here because some box job was always in
+        progress *somewhere*. So `busy` now holds the run open and a lane still unstarted at
+        `SLOW_S` is a named failure.
 
-        So the step asks the queue across the repository, which is the one fact that
-        separates them: a job in progress carrying `poopmachine` is a runner that exists.
-        This runs the step itself against five snapshots with a stubbed clock and a stubbed
-        `gh`, and reads both its exit code and the line it printed.
+        This runs the step itself against six snapshots with a stubbed clock and a stubbed
+        `gh`, and reads both its exit code and what it printed.
         """
         jobs = self.jobs()
         preflight = jobs["preflight"]
-        at = preflight.index("gh api")
-        self.assertIn("answered", preflight[at:],
-                      "`preflight` judges the box by whether every lane left the queue, which a "
-                      "one-runner box makes false whenever a lane waits behind another")
+        self.assertIn("starv", preflight,
+                      "`preflight` cannot name a box that is busy for everybody else and never "
+                      "for this run, which is the shape the 15 Dec queue actually had")
         block = preflight[preflight.index("run: |") + len("run: |"):]
         stop = re.search(r"(?m)^  [A-Za-z][\w-]*:$", block)
         if stop:
             block = block[:stop.start()]
         script = textwrap.dedent("\n".join(
             line for line in block.split("\n") if line.strip()))
-        watched_done = """{"jobs": [
-            {"name": "build", "status": "completed", "conclusion": "success"},
-            {"name": "in-process", "status": "completed", "conclusion": "success"},
-            {"name": "memory", "status": "completed", "conclusion": "success"},
-            {"name": "refuse-freshness", "status": "completed", "conclusion": "success"},
-            {"name": "preflight", "status": "queued", "conclusion": null}]}"""
-        watched_working = """{"jobs": [
-            {"name": "build", "status": "completed", "conclusion": "success"},
-            {"name": "in-process", "status": "in_progress", "conclusion": null},
-            {"name": "refuse-freshness", "status": "queued", "conclusion": null},
-            {"name": "memory", "status": "in_progress", "conclusion": null},
-            {"name": "selftest", "status": "queued", "conclusion": null}]}"""
-        watched_waiting = """{"jobs": [
-            {"name": "build", "status": "queued", "conclusion": null},
-            {"name": "in-process", "status": "queued", "conclusion": null},
-            {"name": "memory", "status": "queued", "conclusion": null},
-            {"name": "refuse-freshness", "status": "queued", "conclusion": null},
-            {"name": "selftest", "status": "queued", "conclusion": null}]}"""
+        box = ["poopmachine"]
+        hosted = ["ubuntu-24.04"]
+
+        def run(jobs_):
+            return json.dumps({"jobs": jobs_})
+
+        def job(name, status, labels, conclusion=None):
+            return {"name": name, "status": status, "conclusion": conclusion, "labels": labels}
+
+        watched_done = run([job("build", "completed", box, "success"),
+                            job("in-process", "completed", hosted, "success"),
+                            job("memory", "completed", hosted, "success"),
+                            job("refuse-freshness", "completed", box, "success"),
+                            job("preflight", "queued", hosted)])
+        watched_working = run([job("build", "completed", box, "success"),
+                               job("in-process", "in_progress", hosted),
+                               job("refuse-freshness", "queued", box),
+                               job("memory", "in_progress", hosted),
+                               job("selftest", "queued", box)])
+        watched_waiting = run([job("build", "queued", box),
+                               job("in-process", "queued", hosted),
+                               job("memory", "queued", hosted),
+                               job("refuse-freshness", "queued", box),
+                               job("selftest", "queued", box)])
+        all_hosted = run([job("build", "completed", hosted, "success"),
+                          job("selftest", "completed", hosted, "success"),
+                          job("refuse-freshness", "queued", hosted),
+                          job("memory", "queued", hosted)])
         no_run = '{"workflow_runs": []}'
         a_sibling = ('{"workflow_runs": [{"id": 2, "head_branch": "sibling", '
                      '"path": ".github/workflows/busty.yml"}]}')
@@ -2011,13 +2027,16 @@ class SelfHostedLaneTest(unittest.TestCase):
         other_label = ('{"jobs": [{"name": "selftest", "status": "in_progress", "conclusion": null, '
                        '"labels": ["graded-runner"], "runner_name": "box-a"}]}')
         snapshots = {
-            # "busy" and "saturated" are the same answer for the box and different evidence:
-            # one has a lane of this run on it, the other has nothing of ours started at all.
+            # The lane this run asked for was answered by a box runner: nothing to report.
+            "answered": (watched_working, no_run, no_run),
+            # Every lane finished: the cheapest pass there is.
             "idle": (watched_done, no_run, no_run),
-            "busy": (watched_working, no_run, no_run),
-            "saturated": (watched_waiting, a_sibling, box_on_it),
+            # Queued behind a box that is working for another run, and only for so long.
+            "starved": (watched_waiting, a_sibling, box_on_it),
             "offline": (watched_waiting, a_sibling, hosted_on_it),
             "label": (watched_waiting, a_sibling, other_label),
+            # Today's shape: nothing in this run asks for a machine at all.
+            "all_hosted": (all_hosted, no_run, no_run),
         }
         with tempfile.TemporaryDirectory() as tmp:
             bindir = os.path.join(tmp, "bin")
@@ -2028,20 +2047,32 @@ class SelfHostedLaneTest(unittest.TestCase):
             for name in ("own.json", "runs.json", "sibling.json"):
                 open(os.path.join(tmp, name), "w").write("{}")
             # One stub for all three shapes the step asks for: this run's jobs, the
-            # in-progress runs, and the jobs of each of those runs. `--jq` is applied the
-            # way the real `gh` applies it, because the step sends that query to `gh`.
+            # in-progress runs, and the jobs of each of those runs. It selects the body by
+            # URL and hands every other argument (`--jq`, `--arg`) to the real `jq`, because
+            # the step sends its query to `gh` and `gh` applies it.
             gh = os.path.join(bindir, "gh")
             open(gh, "w").write(textwrap.dedent("""\
-                #!/bin/sh
-                jqexpr=""; prev=""
-                for a in "$@"; do [ "$prev" = "--jq" ] && jqexpr="$a"; prev="$a"; done
-                body="$FAKE_DIR/own.json"
-                case "$2" in
-                  *status=in_progress*) body="$FAKE_DIR/runs.json" ;;
-                  *"/actions/runs/1/jobs"*) body="$FAKE_DIR/own.json" ;;
-                  *"/actions/runs/"*) body="$FAKE_DIR/sibling.json" ;;
-                esac
-                if [ -n "$jqexpr" ]; then jq -r "$jqexpr" "$body"; else cat "$body"; fi
+                #!/usr/bin/env python3
+                import os, sys
+                # `gh api <path> ...` — the verb is not a `jq` argument.
+                argv = sys.argv[2:]
+                url = [a for a in argv if a.startswith("repos/")][0]
+                rest = [a for a in argv if not a.startswith("repos/")]
+                d = os.environ["FAKE_DIR"]
+                if "status=in_progress" in url:
+                    body = os.path.join(d, "runs.json")
+                elif "/actions/runs/1/jobs" in url:
+                    body = os.path.join(d, "own.json")
+                elif "/actions/runs/" in url:
+                    body = os.path.join(d, "sibling.json")
+                else:
+                    body = os.path.join(d, "own.json")
+                if "--jq" in rest:
+                    # `--jq` is `gh`'s flag; the reader underneath is `jq -r`, and the step
+                    # depends on both, so the stub translates rather than pretending.
+                    at = rest.index("--jq")
+                    os.execvp("jq", ["jq", "-r"] + rest[:at] + [rest[at + 1]] + [body])
+                sys.stdout.write(open(body).read())
                 """))
             for name, body in (("sleep", "#!/bin/sh\nexit 0\n"),
                                ("date", "#!/bin/sh\nn=$(cat \"$FAKE_CLOCK\")\n"
@@ -2052,35 +2083,39 @@ class SelfHostedLaneTest(unittest.TestCase):
                 os.chmod(os.path.join(bindir, name), 0o755)
             env = {"PATH": bindir + ":/usr/bin:/bin", "HOME": tmp,
                    "FAKE_DIR": tmp, "FAKE_CLOCK": clock, "WATCH_S": "240",
-                   "PROBE_AFTER": "45", "MAX_RUNS": "40", "BOX_LABEL": "poopmachine",
-                   "WATCHED": "build selftest refuse-freshness",
+                   "SLOW_S": "1800", "PROBE_AFTER": "45", "MAX_RUNS": "40",
+                   "BOX_LABEL": "poopmachine", "HOSTED_PREFIX": "ubuntu-",
                    "GITHUB_REPOSITORY": "o/r", "GITHUB_RUN_ID": "1",
                    "GITHUB_STEP_SUMMARY": os.devnull}
             outcomes = {}
+
             def write(path, body):
                 with open(path, "w", encoding="utf-8") as f:
                     f.write(body)
+
             for name, (own, runs, sibling) in snapshots.items():
                 write(os.path.join(tmp, "own.json"), own)
                 write(os.path.join(tmp, "runs.json"), runs)
                 write(os.path.join(tmp, "sibling.json"), sibling)
                 write(clock, "0\n")
                 done = subprocess.run(["bash", "-c", script], env=env,
-                                      capture_output=True, text=True, timeout=120)
+                                      capture_output=True, text=True, timeout=180)
                 outcomes[name] = (done.returncode, done.stdout + done.stderr)
             self.assertEqual(outcomes["idle"][0], 0,
                              "`preflight` fails a run whose lanes all finished: %s" % outcomes["idle"][1])
-            self.assertEqual(outcomes["busy"][0], 0,
-                             "`preflight` fails while the box is working through another lane: %s"
-                             % outcomes["busy"][1])
-            self.assertEqual(outcomes["saturated"][0], 0,
-                             "`preflight` fails a run that is queued behind a box working for "
-                             "another pull request, which is what it did three times on 15 Dec: %s"
-                             % outcomes["saturated"][1])
-            self.assertIn("queued behind the box", outcomes["saturated"][1],
-                          "`preflight` passed a saturated run without saying the box is working, so "
-                          "the next reader cannot tell it from a run whose lanes were fine: %s"
-                          % outcomes["saturated"][1])
+            self.assertEqual(outcomes["answered"][0], 0,
+                             "`preflight` fails while the box is working through this run's "
+                             "lanes: %s" % outcomes["answered"][1])
+            self.assertIn("answered", outcomes["answered"][1],
+                          "`preflight` passed this run without saying the box answered it: %s"
+                          % outcomes["answered"][1])
+            self.assertEqual(outcomes["starved"][0], 1,
+                             "`preflight` passes a run whose lanes a busy box has not started in "
+                             "%ds, which is the green read that let 75 jobs wait 65 minutes on 15 "
+                             "Dec: %s" % (1800, outcomes["starved"][1]))
+            self.assertIn("starving", outcomes["starved"][1],
+                          "the starvation failure does not separate a box that answers other "
+                          "runs from an absent one: %s" % outcomes["starved"][1])
             self.assertEqual(outcomes["offline"][0], 1,
                              "`preflight` passes a run whose lanes were never picked up: %s"
                              % outcomes["offline"][1])
@@ -2096,6 +2131,13 @@ class SelfHostedLaneTest(unittest.TestCase):
             self.assertIn("different label set", outcomes["label"][1],
                           "the label failure does not separate a wrong registration from an "
                           "offline box: %s" % outcomes["label"][1])
+            self.assertEqual(outcomes["all_hosted"][0], 0,
+                             "`preflight` fails a run that asks for no machine at all, which is "
+                             "every pull-request run of this workflow today: %s"
+                             % outcomes["all_hosted"][1])
+            self.assertNotIn("poopmachine", outcomes["all_hosted"][1].split("###")[0],
+                             "`preflight` names a missing label on a run that asked for none: %s"
+                             % outcomes["all_hosted"][1])
 
     def test_a_tool_the_box_may_lack_is_named_rather_than_apt_failing(self):
         """`selftest` installs valgrind for one test, and on a box without sudo that fails.
@@ -2791,6 +2833,13 @@ class MergeQueueTest(unittest.TestCase):
         skipped, a pull request whose `memory` skipped, a landing that stood down, and a
         landing that skipped its build without standing down, and a red build whose dependents are
         skipped by design rather than by a gate.
+
+        The step also reads three things the runner supplies — `GITHUB_REPOSITORY`,
+        `GITHUB_RUN_ID`, and `settle`'s `SUPERSEDED_BY` output — and one it must not trust,
+        the `gh` on `PATH`. This test runs off a runner, so it supplies the first three and
+        answers `gh` from the case: an abort under `set -u` on a variable a runner would have
+        set is a red run for a reason that is not the lanes, and a verdict whose second
+        witness is whatever `gh` this machine happens to have is a verdict about this machine.
         """
         jobs = self.jobs(self.read("busty.yml"))
         self.assertIn("verdict", jobs, "no verdict job: a skipped required lane is still a pass")
@@ -2830,9 +2879,13 @@ class MergeQueueTest(unittest.TestCase):
             "a pull request whose build failed": (
                 {"EVENT_NAME": "pull_request", "SETTLE_VERIFY": "",
                  "LANE_BUILD": "failure", "LANE_SELFTEST": "skipped", "LANE_MEMORY": "skipped"}, 0),
+            # `#991` made this one red rather than exempt: a landing that stood down measured
+            # nothing, and a run that measured nothing is not a passing run — twenty of them
+            # read `success` between `48edc6f` and `43ba9df`. The line it prints is "this
+            # landing verified nothing", and the sha it names is `settle`'s own output.
             "a landing that stood down": (
-                {"EVENT_NAME": "push", "SETTLE_VERIFY": "no",
-                 "LANE_BUILD": "skipped", "LANE_SELFTEST": "skipped", "LANE_MEMORY": "skipped"}, 0),
+                {"EVENT_NAME": "push", "SETTLE_VERIFY": "no", "SUPERSEDED_BY": "43ba9df1c2e3",
+                 "LANE_BUILD": "skipped", "LANE_SELFTEST": "skipped", "LANE_MEMORY": "skipped"}, 1),
             "a landing that skipped its build without standing down": (
                 {"EVENT_NAME": "push", "SETTLE_VERIFY": "",
                  "LANE_BUILD": "skipped", "LANE_SELFTEST": "skipped", "LANE_MEMORY": "skipped"}, 1),
@@ -2852,17 +2905,90 @@ class MergeQueueTest(unittest.TestCase):
                 {"EVENT_NAME": "pull_request", "SETTLE_VERIFY": "",
                  "LANE_BUILD": "success", "LANE_SELFTEST": "success", "LANE_MEMORY": "success",
                  "LANE_INPROCESS": "failure"}, 0),
+            # The second witness, which `#991` added so that a lane absent from the run rather
+            # than skipped in it is caught too — the case `needs` alone cannot see.
+            "a run whose own job list is readable and agrees": (
+                {"EVENT_NAME": "pull_request", "SETTLE_VERIFY": "",
+                 "LANE_BUILD": "success", "LANE_SELFTEST": "success", "LANE_MEMORY": "success",
+                 "JOB_LIST": "build=success\nselftest=success\nmemory=success"}, 0),
+            "a run whose own job list does not contain a required lane": (
+                {"EVENT_NAME": "pull_request", "SETTLE_VERIFY": "",
+                 "LANE_BUILD": "success", "LANE_SELFTEST": "success", "LANE_MEMORY": "success",
+                 "JOB_LIST": "build=success\nmemory=success"}, 1),
+            # The step reads three variables off the runner and none of them is this step's
+            # to require: absent is a verdict on `needs` alone, never an abort. This case is a
+            # stand-down so that the branch which *names* the superseding sha is walked too,
+            # and it carries all three missing at once — a bare `$GITHUB_REPOSITORY`, or a
+            # `SUPERSEDED_BY` trimmed without a default, cannot come back unnoticed here.
+            "a landing that stood down with none of the runner's variables set": (
+                {"EVENT_NAME": "push", "SETTLE_VERIFY": "no",
+                 "GITHUB_REPOSITORY": None, "GITHUB_RUN_ID": None, "SUPERSEDED_BY": None,
+                 "LANE_BUILD": "skipped", "LANE_SELFTEST": "skipped", "LANE_MEMORY": "skipped"}, 1),
+            # `gh` printed its answer *and* failed, which is what an error body on stdout looks
+            # like: a 404 from an API that answers unauthenticated. A failed read is no
+            # evidence, so the run must fall back to `needs` rather than report every lane
+            # absent — a red run for a reason that is not the tree.
+            "a run whose gh answered an error body on stdout": (
+                {"EVENT_NAME": "pull_request", "SETTLE_VERIFY": "",
+                 "LANE_BUILD": "success", "LANE_SELFTEST": "success", "LANE_MEMORY": "success",
+                 "JOB_LIST": '{"message":"Not Found","status":"404"}',
+                 "JOB_LIST_EXIT": "1"}, 0),
         }
-        for label, (env, expected) in cases.items():
-            # The LLVM arm's answer, defaulted to the skip a landing and a merge-queue entry
-            # get (it runs on every pull request) and overridden by the two cases about it.
-            given = dict({"LANE_INPROCESS": "skipped"}, **env)
-            done = subprocess.run(["bash", "-c", script],
-                                  env=dict(os.environ, GITHUB_STEP_SUMMARY=os.devnull, **given),
-                                  capture_output=True, text=True, timeout=60)
-            self.assertEqual(done.returncode, expected,
-                             "%s: the verdict job exited %d, expected %d\n%s"
-                             % (label, done.returncode, expected, (done.stdout + done.stderr)[-800:]))
+        with tempfile.TemporaryDirectory() as tmp:
+            # `gh` answers from `BUSTY_JOB_LIST`, which is empty for every case that is not
+            # about the second witness: empty is the runner with no `GH_TOKEN`, where `gh`
+            # exits non-zero with nothing on stdout and the step falls back to `needs` with a
+            # warning. A developer's own authenticated `gh` answers for github.com and would
+            # make this test's evidence another repository's.
+            bin_ = os.path.join(tmp, "bin")
+            os.mkdir(bin_)
+            gh = os.path.join(bin_, "gh")
+            with open(gh, "w", encoding="utf-8") as f:
+                f.write('#!/bin/sh\n'
+                        'if [ -z "${BUSTY_JOB_LIST:-}" ]; then\n'
+                        '  echo "gh: set the GH_TOKEN environment variable" >&2\n'
+                        '  exit 1\n'
+                        'fi\n'
+                        'printf "%s\\n" "$BUSTY_JOB_LIST"\n'
+                        'exit "${BUSTY_JOB_LIST_EXIT:-0}"\n')
+            os.chmod(gh, 0o755)
+            for label, (env, expected) in cases.items():
+                # The LLVM arm's answer, defaulted to the skip a landing and a merge-queue
+                # entry get (it runs on every pull request) and overridden by the two cases
+                # about it.
+                given = dict({"LANE_INPROCESS": "skipped", "JOB_LIST": ""}, **env)
+                job_list = given.pop("JOB_LIST")
+                job_list_exit = given.pop("JOB_LIST_EXIT", "0")
+                # What the runner supplies, with the case overriding any of it.
+                runner = {"GITHUB_STEP_SUMMARY": os.devnull,
+                          "GITHUB_REPOSITORY": "kridaydave/bustycom",
+                          "GITHUB_RUN_ID": "49570726551", "SUPERSEDED_BY": "",
+                          "BUSTY_JOB_LIST": job_list,
+                          "BUSTY_JOB_LIST_EXIT": job_list_exit,
+                          # The abort below is refused by the words `bash` puts on stderr, so
+                          # the language it puts them in is pinned rather than inherited.
+                          "LC_ALL": "C",
+                          "PATH": bin_ + os.pathsep + os.environ.get("PATH", "")}
+                # A `None` removes a runner-supplied variable instead of setting it, which is
+                # the only way to ask the step what it does when one is missing.
+                for key, value in given.items():
+                    if value is None:
+                        runner.pop(key, None)
+                    else:
+                        runner[key] = value
+                done = subprocess.run(["bash", "-c", script],
+                                      env=dict(os.environ, **runner),
+                                      capture_output=True, text=True, timeout=60)
+                # A step that dies on an unset variable exits 1 in some shells and 127 in
+                # others, and half these cases expect 1: the exit code alone cannot tell a
+                # verdict on a lane from an abort, so the abort is refused by name.
+                self.assertNotIn("unbound variable", done.stderr,
+                                 "%s: the verdict job aborted on a variable the runner supplies, "
+                                 "so it failed for a reason that is not the lanes\n%s"
+                                 % (label, done.stderr[-800:]))
+                self.assertEqual(done.returncode, expected,
+                                 "%s: the verdict job exited %d, expected %d\n%s"
+                                 % (label, done.returncode, expected, (done.stdout + done.stderr)[-800:]))
 
     def test_the_peak_declaration_is_what_skips_the_memory_lane(self):
         """`memory` skips on one value and runs on everything else, including nothing.
@@ -3019,6 +3145,91 @@ class MergeQueueTest(unittest.TestCase):
     def test_the_writer_is_never_started_by_a_merge_queue_entry(self):
         self.assertNotIn("merge_group", self.trigger(self.read("derive.yml")),
                          "the writer measures a tree somebody landed; a merge group is not on master")
+
+
+class LaneOrderTest(unittest.TestCase):
+    """A lane no merge waits on is not *eligible* before the run's own `build`.
+
+    GitHub hands a free runner to whichever job is next eligible across every run in the
+    account, not to the run that asked first — so eligibility, not intent, decides who gets
+    the slot. `selftest` and `memory` both `needs: build`; a lane with no `needs` is
+    eligible from second zero and can hold the runner the required pair is waiting for.
+    Measured on 15 Dec over 80 pull-request runs (18:35Z-23:23Z): `in-process` queued a p90
+    of 5.6 minutes and a worst of 52.9 against `build`'s 0.1, and in the 22:37Z/22:47Z
+    burst it held a slot 12.7 and 14.7 minutes while `build`'s 0.5-minute job waited 35.5
+    and 24.5 minutes (runs 49665185310, 49666984504), so neither required check could
+    report until +42 and +29 minutes. Ordering, not capping: the arm is cheap to delay and
+    the pair is not, and nothing is cancelled.
+
+    The rule is one-directional and both directions are asserted here, because only one of
+    them is safe: a lane nothing waits on may be ordered behind `build`, and a required
+    lane may never be ordered behind one. `preflight` is the exception with a reason — its
+    whole subject is a lane that is not starting, so a `preflight` that waits for the build
+    it is watching is blind exactly when it is needed.
+    """
+
+    REQUIRED = ("selftest", "memory")
+
+    def read(self, name):
+        with open(os.path.join(ROOT, ".github", "workflows", name), encoding="utf-8") as f:
+            return f.read()
+
+    def jobs(self, text):
+        body = text[text.index("\njobs:\n"):]
+        marks = [(m.start(), m.group(1)) for m in re.finditer(r"(?m)^  ([A-Za-z][\w-]*):$", body)]
+        return {name: body[at:(marks[i + 1][0] if i + 1 < len(marks) else len(body))]
+                for i, (at, name) in enumerate(marks)}
+
+    def needs(self, job):
+        found = re.search(r"(?m)^    needs: (.+)$", job)
+        if not found:
+            return []
+        return [n.strip().strip("'\"") for n in found.group(1).strip("[]").split(",") if n.strip()]
+
+    def condition(self, job):
+        found = re.search(r"(?m)^    if: (.+)$", job)
+        return found.group(1).strip() if found else None
+
+    def test_the_arm_is_not_eligible_before_the_run_build(self):
+        job = self.jobs(self.read("busty.yml"))["in-process"]
+        self.assertIn("build", self.needs(job),
+                      "`in-process` is eligible before the run's own `build`, so it can take a runner "
+                      "`selftest` and `memory` are queued for, and the required pair reports nothing "
+                      "until the arm finishes")
+        condition = self.condition(job) or ""
+        self.assertIn("always()", condition,
+                      "`in-process` needs `build` and its `if` has no `always()`, so a skipped "
+                      "`settle` two levels up skips the arm while its own condition is true")
+        self.assertIn("needs.build.result == 'success'", condition,
+                      "`in-process` runs on a tree whose build failed")
+
+    def test_the_stall_watch_is_not_ordered_behind_what_it_watches(self):
+        job = self.jobs(self.read("busty.yml"))["preflight"]
+        self.assertEqual(self.needs(job), [],
+                         "`preflight` waits for another lane, so a `build` still queued is a lane it "
+                         "cannot observe — the one answer it exists to give is 'this lane never started'")
+        self.assertNotIn("needs.", self.condition(job) or "",
+                         "`preflight` is the only witness a queued lane has, and a condition that reads "
+                         "another lane's result is skipped while that lane is still queued")
+
+    def test_no_required_lane_waits_on_a_lane_no_merge_waits_on(self):
+        jobs = self.jobs(self.read("busty.yml"))
+        for name in self.REQUIRED:
+            for need in self.needs(jobs[name]):
+                self.assertIn(need, ("settle", "build"),
+                              "`%s` is required and needs `%s`, which no merge waits on: an ordering "
+                              "that makes a required lane wait on an unrequired one is the starvation "
+                              "this rule removes, in the other direction" % (name, need))
+
+    def test_no_job_carries_a_concurrency_group(self):
+        body = self.read("busty.yml")
+        body = body[body.index("\njobs:\n"):]
+        found = re.findall(r"(?m)^    concurrency:", body)
+        self.assertEqual(found, [],
+                         "a job-level concurrency group cancels *running* jobs even with "
+                         "`cancel-in-progress: false` (#1052, reverted in #1068), and a cancelled "
+                         "lane is not a red, so the coverage loss is silent")
+
 
 if __name__ == "__main__":
     unittest.main()

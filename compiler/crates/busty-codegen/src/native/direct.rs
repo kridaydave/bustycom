@@ -290,7 +290,7 @@ impl Builder<'_, '_> {
         let rows: Vec<u32> = item.mir.globals.iter().map(|(_, row)| *row).collect();
         for row in rows {
             let global = item.globals.get(row as usize)?;
-            let symbol = crate::global_symbol(item, global.def);
+            let symbol = crate::global_symbol(item, global);
             if self.module.globals.iter().any(|row| row.name == symbol) {
                 continue;
             }
@@ -331,6 +331,21 @@ impl Builder<'_, '_> {
             (Ty::Int(_), ConstData::Int(value, _)) => Some((ir_ty.clone(), Init::Int(*value as u128, ir_ty))),
             (Ty::Option { elem }, ConstData::Option(inner)) => {
                 let element = elem_ty(self.item, elem);
+                // A niche'd option is the payload's own constant, and its `None` the
+                // pattern no value of that type has.
+                if let Some(niche) = busty_store::elem_niche(elem) {
+                    let ty = self.ty(element);
+                    return match inner {
+                        Some(value) => Some((ty, self.const_data(element, value)?.1)),
+                        None => {
+                            let init = match niche.value {
+                                0 => Init::Zero,
+                                value => Init::Int(u128::from(value), ty.clone()),
+                            };
+                            Some((ty, init))
+                        }
+                    };
+                }
                 let payload = match inner {
                     Some(value) => self.const_data(element, value)?.1,
                     None => Init::Zero,
@@ -354,10 +369,16 @@ impl Builder<'_, '_> {
                 let chosen_variant = tag.unwrap_or(0);
                 for (index, variant) in layout.variants.iter().enumerate() {
                     let chosen = index as u32 == chosen_variant;
-                    for (field, field_ty) in variant.fields.iter().enumerate() {
+                    // Members in the order the type declares them: a repr(Rust)
+                    // struct's are rustc's alignment order, not the order the fields
+                    // were written in, and a constant laid out in written order
+                    // against that declaration reads as different fields.
+                    for field in layout.member_order(index as u32, self.item.layouts, self.item.tuples, self.item.pointees) {
+                        let field = field as usize;
+                        let field_ty = variant.fields[field];
                         match (chosen, payload.get(field)) {
-                            (true, Some(value)) => members.push(self.const_data(*field_ty, value)?),
-                            _ => members.push((self.ty(*field_ty), Init::Zero)),
+                            (true, Some(value)) => members.push(self.const_data(field_ty, value)?),
+                            _ => members.push((self.ty(field_ty), Init::Zero)),
                         }
                     }
                 }
@@ -424,6 +445,14 @@ impl Builder<'_, '_> {
                 }
                 let label = blob(self, bytes.clone(), false);
                 Some((IrTy::Ptr, Init::Ptr(label)))
+            }
+            // A function's address is one relocated word pointing at the
+            // function's own symbol — the same `Abs64` a `&str` static's pointer
+            // is, with the callee where the bytes would be. An integer target is
+            // left to the text path, which refuses it by name.
+            (Ty::FnPtr(_), ConstData::FnAddr(def)) => {
+                let symbol = symbol_of_with(self.item.prefix, self.item.externs, *def);
+                Some((IrTy::Ptr, Init::Ptr(symbol)))
             }
             // `&[a, b]` and `&value` in a `static`: the referent is a constant of
             // its own, so it becomes a read-only global and the static carries its
@@ -520,7 +549,7 @@ impl Builder<'_, '_> {
         let adts = item.adt_defs();
         for def in adts.iter().copied() {
             let Some(layout) = item.layout(def) else { continue };
-            let members: Vec<IrTy> = layout.members().iter().map(|ty| self.value_ty(*ty)).collect();
+            let members: Vec<IrTy> = layout.members(self.item.layouts, self.item.tuples, self.item.pointees).iter().map(|ty| self.value_ty(*ty)).collect();
             let mut name = String::from("adt");
             irwrite::dec(&mut name, def as u64);
             self.module.named.insert(name, IrTy::Struct(members));
@@ -553,7 +582,7 @@ impl Builder<'_, '_> {
             // A `static`'s local is not a frame slot: it is the address of the
             // one global the whole program shares.
             if let Some(row) = item.mir.globals.iter().find(|(slot, _)| slot.0 == index as u32).map(|(_, row)| *row) {
-                let symbol = crate::global_symbol(item, item.globals[row as usize].def);
+                let symbol = crate::global_symbol(item, &item.globals[row as usize]);
                 entry.push(Instr::Gep { dest, ty: IrTy::I8, base: Operand::Global(symbol), indices: vec![(IrTy::I64, Operand::Int(0))] });
                 continue;
             }
@@ -781,7 +810,7 @@ impl Builder<'_, '_> {
                     if irwrite::is_void(self.item, ty) {
                         continue;
                     }
-                    let Some(slot_index) = layout.llvm_index(0, index as u32) else { return Err("no slot for an aggregate field".into()) };
+                    let Some(slot_index) = layout.llvm_index(0, index as u32, self.item.layouts, self.item.tuples, self.item.pointees) else { return Err("no slot for an aggregate field".into()) };
                     let temp = self.temps.new();
                     self.emit(Instr::Insert {
                         dest: temp.clone(),
@@ -1024,13 +1053,22 @@ impl Builder<'_, '_> {
                         }
                         Ty::Adt(def) => {
                             let Some(layout) = self.item.layout(def) else { return Err("no layout for a field's struct".into()) };
-                            let field_ty = layout.field_ty(*index).unwrap_or(Ty::Int(busty_store::IntTy::I32));
+                            // A place names the field by its declared index; an
+                            // enum's members keep declaration order beside the tag,
+                            // and a struct's follow rustc's alignment order.
+                            let member = match layout.has_tag {
+                                true => *index,
+                                false => layout
+                                    .llvm_index(0, *index, self.item.layouts, self.item.tuples, self.item.pointees)
+                                    .ok_or_else(|| format!("def {def} has no field {index}"))?,
+                            };
+                            let field_ty = layout.field_ty(member, self.item.layouts, self.item.tuples, self.item.pointees).unwrap_or(Ty::Int(busty_store::IntTy::I32));
                             let temp = self.temps.new();
                             self.emit(Instr::Gep {
                                 dest: temp.clone(),
                                 ty: self.ty(ty),
                                 base: pointer,
-                                indices: vec![(IrTy::I32, Operand::Int(0)), (IrTy::I32, Operand::Int(*index as i128))],
+                                indices: vec![(IrTy::I32, Operand::Int(0)), (IrTy::I32, Operand::Int(member as i128))],
                             });
                             pointer = Operand::Var(temp);
                             ty = field_ty;
@@ -1267,7 +1305,8 @@ impl Builder<'_, '_> {
         let Some(sig) = self.item.sig(def) else { return };
         let params: Vec<IrTy> = sig.params.iter().filter(|ty| moves_bytes(self.item, **ty)).map(|ty| self.ty(*ty)).collect();
         let ret = self.ty(sig.ret);
-        self.module.declares.push(Declare { ret, name: symbol.to_string(), params, variadic: false });
+        let c_abi = self.item.c_abi.get(def).is_some();
+        self.module.declares.push(Declare { ret, name: symbol.to_string(), params, variadic: false, c_abi });
     }
 
     /// The lowerer's type for one of this compiler's types, built rather than
@@ -1297,8 +1336,16 @@ impl Builder<'_, '_> {
                 IrTy::Struct(vec![IrTy::Ptr, IrTy::I64])
             }
             Ty::Vec { .. } | Ty::String => IrTy::Struct(vec![IrTy::Ptr, IrTy::I64, IrTy::I64]),
-            Ty::Option { elem } => IrTy::Struct(vec![IrTy::I1, self.value_ty(elem_ty(self.item, elem))]),
-            Ty::OptRef { .. } => IrTy::Struct(vec![IrTy::I1, IrTy::Ptr]),
+            // An option whose payload leaves a bit pattern unused is that payload:
+            // `None` is the pattern, so no tag sits beside it.
+            Ty::Option { elem } => match busty_store::elem_niche(elem) {
+                Some(_) => self.value_ty(elem_ty(self.item, elem)),
+                None => IrTy::Struct(vec![IrTy::I1, self.value_ty(elem_ty(self.item, elem))]),
+            },
+            Ty::OptRef { elem, mutable, raw } => match raw {
+                true => IrTy::Struct(vec![IrTy::I1, IrTy::Ptr]),
+                false => self.value_ty(Ty::optref_payload(elem, mutable, false)),
+            },
             Ty::Closure(_) | Ty::Dyn { .. } => IrTy::Struct(vec![IrTy::Ptr, IrTy::Ptr]),
             Ty::Adt(def) => match self.item.layout(def) {
                 Some(layout) if layout.is_zst() => IrTy::Void,

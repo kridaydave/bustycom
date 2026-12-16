@@ -19,7 +19,6 @@ arithmetic_on_bool.rs	E0369	cannot add `i32` to `bool`
 unary_on_bool.rs	E0600	cannot apply unary operator `-` to type `bool`
 missing_main.rs	E0601	`main` function not found in crate
 duplicate_name.rs	E0428	the name `shared` is defined multiple times
-labelled_break.rs	BUSTY002	a labelled loop
 assign_parameter.rs	E0384	cannot assign to immutable argument `x`
 negate_unsigned.rs	E0600	cannot apply unary operator `-` to type `u8`
 constant_overflow.rs	BUSTY003	this arithmetic operation will overflow
@@ -202,7 +201,6 @@ generic_trait_two_arguments.rs	BUSTY002	on a type the crate implements at more t
 generic_trait_object.rs	E0107	missing generics for trait `Push`
 const_argument_at_type_slot.rs	BUSTY002	written where the type parameter `T` of `Buf` expects a type
 const_parameter_at_type_slot.rs	BUSTY002	used where a type is expected
-compound_assignment_to_a_call.rs	BUSTY002	a compound assignment to `slots [index_of ()]`
 macro_block_fragment.rs	BUSTY002	the fragment specifier `block`
 macro_stmt_fragment.rs	BUSTY002	the fragment specifier `stmt`
 macro_vis_fragment.rs	BUSTY002	the fragment specifier `vis`
@@ -212,6 +210,9 @@ include_str_missing.rs	BUSTY002	couldn't read
 type_alias_value_slot.rs	E0423	cannot find value `P` in this scope
 const_in_type_position.rs	E0573	cannot find type `C` in this scope
 returned_borrow_of_local.rs	BUSTY002	a returned borrow of a place this function owns
+returned_constructor_temporary.rs	E0515	cannot return reference to temporary value
+returned_drop_temporary.rs	E0515	cannot return reference to temporary value
+mut_ref_of_const_pointer.rs	E0596	cannot borrow the pointee of a `*const` pointer as mutable
 slice_mutable_return_from_shared.rs	BUSTY002	a function that returns a reference
 slice_return_without_source.rs	BUSTY002	a function that returns a reference
 slice_view_of_local.rs	BUSTY002	a returned borrow of a place this function owns
@@ -227,10 +228,10 @@ for_mut_ref_container.rs	BUSTY002	a `for` loop over a `&mut [T]`
 int128_spec.rs	BUSTY002	a placeholder's flags on a 128-bit integer
 float_f32_out_of_range.rs	BUSTY003	literal out of range for `f32`
 path_file_name_temporary.rs	BUSTY002	a temporary path
+static_lock_refused.rs	BUSTY002	constant expression required
+sync_condvar_refused.rs	BUSTY002	an import of `std::sync::Condvar` is not implemented in this build
 higher_ranked_one_lifetime.rs	BUSTY002	higher-ranked bound whose type is implemented for one lifetime only
 float_method_sqrt.rs	BUSTY002	a float method this build does not implement (`sqrt`)
-sync_rwlock_read_refused.rs	BUSTY002	a call to `RwLock::read`
-sync_rwlock_write_refused.rs	BUSTY002	a call to `RwLock::write`
 system_time_now_refused.rs	BUSTY002	a call to `SystemTime::now`
 trim_view_of_local.rs	BUSTY002	a returned borrow of a place this function owns
 trim_view_of_temporary.rs	BUSTY002	a returned borrow of a place this function owns
@@ -247,3 +248,7 @@ static_overflow_5.rs	BUSTY003	this arithmetic operation will overflow `i8`
 static_overflow_6.rs	BUSTY003	this arithmetic operation will overflow `u8`: a shift by 9
 static_overflow_7.rs	BUSTY003	this arithmetic operation will overflow `u8`: a shift by 9
 static_reference_to_number.rs	BUSTY002	a reference to a static this build cannot place in read-only data
+labelled_break_undeclared.rs	E0426	use of undeclared label
+labelled_break_from_expansion.rs	E0426	use of undeclared label
+compound_assignment_to_a_call.rs	BUSTY002	reading that place twice would evaluate it twice
+is_x86_feature_detected.rs	BUSTY002	which CPU features it has

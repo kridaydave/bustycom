@@ -252,6 +252,24 @@ writer run, the corpus is ahead of its record, and that is the writer's *input*.
 `--gate` refuses there is a true statement about a master nobody has re-recorded yet —
 it is not a case that broke, and it is not a reason to refuse the job that re-records.
 
+**Which side of that divergence is a failure is the tree's, not the flag's.** Refusing
+the divergence on every head made every case-adding pull request red for being one: a
+branch may not write the record and may not raise a rung, so on 2026-12-15, the hour
+master's record reached exact parity (1,840 rows, 1,840 cases), `#1044` and four other
+case-adding heads failed `selftest` on that one line and nothing else, where `#1034` —
+the only head of the hour that added no case — was green. So the rule splits by head.
+A **case added** and not recorded is a failure on master, which is where the writer
+raises the record, so a stalled writer is still visible and `#999`'s silence stays
+closed; on a branch the same cases are `unrecorded` in the artifact and fail nothing,
+because the row they wait on is the writer's and arrives after they land. A **case
+deleted** while the record still counts it fails on every head — that is the
+anti-shrink direction, and a branch falling behind master is the same shape. The
+comparison is over *sets of cases*, not counts, so the message can name the case.
+`conformance.py::on_masters_history` decides the head by `git` (`HEAD` equal to, or an
+ancestor of, `origin/master`), and refuses rather than guesses when it cannot: it is
+deliberately not the `--writer` exemption, which admits `capy/derive`'s own pull
+request — a branch, judged like one.
+
 **A branch writes none of them, and its gate does not read them either.** Three files
 are master-only — `conformance/scoreboard.json`, `conformance/floor.json`,
 `compiler/corpus/floor.tsv` — and `scripts/check_derived.py` fails a branch that moves
@@ -349,6 +367,15 @@ layout and none of them does now, in either order, with no human resolution. The
 simulation also asserts that both cases survive the merge and that the page and
 `src/bin` still agree, and the CI job runs it in both layouts — a simulation that
 passed in both would be proving nothing.
+
+The `--legacy` run is the **control**, and it is judged by that claim rather than by
+the tree it writes: green means each of the four still conflicts in both orders and a
+branch still carries `floor.json`, red means one of them stopped and the simulation
+above it has nothing left to prove. It prints every line prefixed `control:`. Before
+this, the CI step ran it through `|| true` and then `grep -q 'conflicted in'`, which
+passed on any conflict at all and — in the same log, three lines under the real
+verdict, in the same words a red gate uses — read as a failed `--simulate` on master's
+tree to two threads that went looking for one.
 
 ## What this does not cover
 

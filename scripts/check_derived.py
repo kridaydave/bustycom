@@ -47,7 +47,8 @@ default: the check cannot tell what may regenerate it.
   ./scripts/check_derived.py --check              # this branch against its merge base
   ./scripts/check_derived.py --check --base HEAD~3
   ./scripts/check_derived.py --simulate           # two concurrent PRs, both merge orders
-  ./scripts/check_derived.py --simulate --legacy  # ... as the repository was laid out before this
+  ./scripts/check_derived.py --simulate --legacy  # the control: the layout before this change, which
+                                                  # is meant to conflict, judged by whether it still does
   ./scripts/check_derived.py --raise-floors       # the writer: raise the corpus floors, never lower one
   ./scripts/check_derived.py --writer-input       # the writer's precondition: the tree it is handed
   ./scripts/check_derived.py --mutate             # every rule proved to fail on its own mutation
@@ -94,6 +95,15 @@ MASTER_ONLY = {
     "conformance/floor.json": "scripts/conformance.py --write",
     "compiler/corpus/floor.tsv": "scripts/check_derived.py --raise-floors",
 }
+
+# The four files the layout before this change made every branch rewrite. They are the
+# control's own assertion: `--simulate --legacy` rebuilds that layout on purpose and is
+# green only while each of these still conflicts in both orders. The caller's check used
+# to be a phrase (`grep -q 'conflicted in'`), which passed on any conflict at all — and,
+# printed three lines under the real simulation's verdict in the same log, read as a red
+# gate on master's tree to two threads that went looking for one.
+PRE_CHANGE_SHARED = ("compiler/corpus/Cargo.toml", "compiler/corpus/programs.tsv",
+                     "compiler/corpus/refusals.tsv", "conformance/floor.json")
 
 CORPUS_FLOOR = "compiler/corpus/floor.tsv"
 RETIRED = "compiler/corpus/retirements.tsv"
@@ -1336,6 +1346,53 @@ def _branch_gates(clone, head):
     return problems
 
 
+def simulation_problems(result):
+    """What a run of the layout under test is judged by: no conflict, nothing carried."""
+    problems = []
+    for order in result["orders"]:
+        where = "merging %s into %s" % (order["from_branch"], order["into"])
+        if not order["clean"]:
+            problems.append("%s conflicted in %s" % (where, ", ".join(order["conflicts"]) or "?"))
+        if order["conflict_markers"]:
+            problems.append("%s left markers in %s" % (where, ", ".join(order["conflict_markers"])))
+        if not order["both_cases"]:
+            problems.append("%s lost a case: %s" % (where, order["cases"]))
+        if not order["unique_rows"]:
+            problems.append("%s duplicated a row or a table entry" % where)
+        if not order["bijection"]:
+            problems.append("%s left the corpus page and src/bin disagreeing" % where)
+    for path in result.get("carried") or []:
+        problems.append("a simulated branch carries %s, which is written on master" % path)
+    for name, branch_problems in (result.get("branches") or {}).items():
+        for problem in branch_problems:
+            problems.append("simulated branch %s does not pass its own gate: %s" % (name, problem))
+    return problems
+
+
+def control_problems(result):
+    """What `--simulate --legacy` is judged by: the conflicts it exists to demonstrate.
+
+    The pre-change layout is the control for the simulation, so the question it answers
+    is whether that layout still conflicts in each of `PRE_CHANGE_SHARED`, in both
+    orders, with a branch carrying one of them — never whether the tree it writes is
+    well-formed, which by construction it is not. Its branch gates failing is the
+    evidence, not a finding: a branch that passes its own gate in this layout would be
+    a branch the old flow accepted, and then the simulation above it proves nothing.
+    """
+    problems = []
+    for order in result["orders"]:
+        where = "merging %s into %s" % (order["from_branch"], order["into"])
+        missing = [path for path in PRE_CHANGE_SHARED if path not in order["conflicts"]]
+        if missing:
+            problems.append("%s no longer conflicts in %s: the pre-change layout is the control for the "
+                            "simulation, and a control that has stopped demonstrating leaves it proving nothing"
+                            % (where, ", ".join(missing)))
+    if "conformance/floor.json" not in (result.get("carried") or []):
+        problems.append("a simulated branch no longer carries conformance/floor.json, one of the files the "
+                        "pre-change layout made every branch rewrite")
+    return problems
+
+
 def _markers(clone):
     """Files a merge left conflict markers in."""
     found = []
@@ -1518,8 +1575,10 @@ def mutate():
     return results
 
 
-def report(ok, problems, text, extra=None):
+def report(ok, problems, text, extra=None, notes=()):
     if text:
+        for note in notes:
+            print(note)
         print("ok" if ok else "not ok")
         for problem in problems:
             print("  " + problem)
@@ -1545,7 +1604,11 @@ def main(argv=None):
                            "a floor under its corpus and a corpus page behind it are that job's own next steps and "
                            "not findings. A rung above its corpus is still a finding, and no branch's gate runs "
                            "this way")
-    ap.add_argument("--legacy", action="store_true", help="with --simulate: add what a branch had to write before")
+    ap.add_argument("--legacy", action="store_true",
+                    help="with --simulate: the control — add what a branch had to write before this change, and "
+                         "judge it by whether the files that layout shared still conflict, never by how this "
+                         "tree is formed. Green here means the control still demonstrates; a red here means the "
+                         "simulation above it has stopped proving anything")
     ap.add_argument("--writer", action="store_true",
                     help="this caller is the `capy/derive` pull request the derive workflow opens when master refuses its "
                          "push: the publisher's own five files and nothing else, granted by that branch's name and "
@@ -1571,25 +1634,31 @@ def main(argv=None):
                 report(False, [result["error"]], args.text, {"simulation": result})
                 # 4 is this script's "the clone cannot answer", not "the branch is wrong".
                 return 4 if result.get("shallow") else 2
-            problems = []
-            for order in result["orders"]:
-                where = "merging %s into %s" % (order["from_branch"], order["into"])
-                if not order["clean"]:
-                    problems.append("%s conflicted in %s" % (where, ", ".join(order["conflicts"]) or "?"))
-                if order["conflict_markers"]:
-                    problems.append("%s left markers in %s" % (where, ", ".join(order["conflict_markers"])))
-                if not order["both_cases"]:
-                    problems.append("%s lost a case: %s" % (where, order["cases"]))
-                if not order["unique_rows"]:
-                    problems.append("%s duplicated a row or a table entry" % where)
-                if not order["bijection"]:
-                    problems.append("%s left the corpus page and src/bin disagreeing" % where)
-            for path in result.get("carried") or []:
-                problems.append("a simulated branch carries %s, which is written on master" % path)
-            for name, branch_problems in (result.get("branches") or {}).items():
-                for problem in branch_problems:
-                    problems.append("simulated branch %s does not pass its own gate: %s" % (name, problem))
-            return report(result["ok"] and not problems, problems, args.text, {"simulation": result})
+            if args.legacy:
+                # The control, and this branch of the CLI is what says so: `ok` answers
+                # whether the pre-change layout still conflicts, not whether this tree
+                # is well-formed, and every line is prefixed `control:` so that a log
+                # holding this under a real verdict cannot be read as one. `--text` is
+                # how CI runs it, and the JSON key is `control` rather than
+                # `simulation` for the same reason.
+                problems = control_problems(result)
+                notes = ["control: merging %s into %s conflicted in %s — as designed, this layout is what the "
+                         "simulation above it exists to avoid"
+                         % (order["from_branch"], order["into"], ", ".join(order["conflicts"]) or "nothing")
+                         for order in result["orders"]]
+                notes.append("control: a branch carries %s — as designed"
+                             % (", ".join(result.get("carried") or []) or "no artifact"))
+                return report(not problems, problems, args.text, {"control": {
+                    "expected": list(PRE_CHANGE_SHARED),
+                    "carried": result.get("carried") or [],
+                    "orders": [{"into": order["into"], "from_branch": order["from_branch"],
+                                "clean": order["clean"], "conflicts": order["conflicts"]}
+                               for order in result["orders"]]}}, notes)
+            problems = simulation_problems(result)
+            notes = ["simulation: merging %s into %s merged cleanly, %d programs and %d rows after it, and a "
+                     "branch carries no artifact" % (order["from_branch"], order["into"], order["programs"], order["rows"])
+                     for order in result["orders"]]
+            return report(result["ok"] and not problems, problems, args.text, {"simulation": result}, notes)
         if args.raise_floors:
             counts, changed = raise_corpus_floors()
             return report(True, [], args.text, {"corpus": counts, "raised": changed})
