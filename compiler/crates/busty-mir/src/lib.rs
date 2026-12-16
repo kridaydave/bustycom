@@ -6783,7 +6783,13 @@ impl Builder<'_> {
             }
             _ => {
                 let matched = self.new_block();
-                match self.pattern_test(pattern, place) {
+                // Every test in the tree, at every depth, before any binding: a test
+                // reads the value and takes nothing, so running them all first is
+                // free — and it is what keeps a refused arm from having moved a value
+                // the arm after it reads. `match (String::from("x"), 8) { (s, 7) =>
+                // .., (s, _) => .. }` printed an empty `s` because the binding ran
+                // before the literal's test.
+                match self.pattern_tests_deep(pattern, place) {
                     // Covers everything: no test, straight to the bindings.
                     None => self.terminate(Terminator::Goto(matched)),
                     Some(cond) => self.terminate(Terminator::Switch { cond, then_bb: matched, else_bb: on_fail }),
@@ -6827,6 +6833,67 @@ impl Builder<'_> {
     /// `None` for a pattern that covers everything. An or-pattern's test is the
     /// disjunction of its alternatives', which is a `bool` `|` and not a `||`:
     /// both sides are a read of the same place and neither can fail.
+    /// Two tests as one: neither side can fail, so the conjunction is a `bool`
+    /// `&` rather than a branch.
+    fn both_tests(&mut self, left: Option<Operand>, right: Option<Operand>) -> Option<Operand> {
+        match (left, right) {
+            (None, right) => right,
+            (left, None) => left,
+            (Some(left), Some(right)) => {
+                let both = self.temp(Ty::Bool);
+                self.assign(both, Rvalue::Binary(BinOp::BitAnd, left, right));
+                Some(Operand::Copy(both))
+            }
+        }
+    }
+
+    /// Every test a pattern makes, at every depth, against the value in `place` —
+    /// a read of the value, never a move, so all of them can be asked before any of
+    /// the pattern's bindings run. `None` when nothing in the tree can fail.
+    ///
+    /// A field's test is the one this exists for: a variant, a struct or a tuple
+    /// binds its fields and *then* tested them, so a refuted field left the binding
+    /// holding a value it had already moved out of the scrutinee.
+    fn pattern_tests_deep(&mut self, pattern: &TPat, place: &Place) -> Option<Operand> {
+        let mut cond = self.pattern_test(pattern, place);
+        match pattern {
+            TPat::Variant { nested, .. } => {
+                for field in nested {
+                    // Read the field into a temp and test *that*: a test reads one
+                    // operand, and an operand is a whole local here, so a place with
+                    // projections is not one. The read is the copy the binding walk
+                    // makes for the same field, and this temp is never dropped — the
+                    // scrutinee keeps the value until a bind takes it.
+                    let mut projections = place.projections.clone();
+                    projections.push(Projection::Field(field.slot));
+                    let field_place = Place { local: place.local, projections };
+                    let ty = self.mir.locals.get(field.local as usize).copied().unwrap_or(Ty::Unit);
+                    let held = self.temp(ty);
+                    self.assign(held, Rvalue::Read(field_place));
+                    let held_place = Place { local: held, projections: Vec::new() };
+                    let extra = self.pattern_tests_deep(&field.inner, &held_place);
+                    cond = self.both_tests(cond, extra);
+                }
+            }
+            // A reference pattern always matches; its inner pattern's tests are made
+            // against the pointee, read into a temp for the same reason.
+            TPat::RefDeref { inner, .. } => {
+                let mut projections = place.projections.clone();
+                projections.push(Projection::Deref);
+                let pointee = Place { local: place.local, projections };
+                let ty = self.mir.locals.get(place.local.0 as usize).copied().unwrap_or(Ty::Unit);
+                let _ = ty;
+                let held = self.temp(self.mir.locals.get(place.local.0 as usize).copied().unwrap_or(Ty::Unit));
+                self.assign(held, Rvalue::Read(pointee));
+                let held_place = Place { local: held, projections: Vec::new() };
+                let extra = self.pattern_tests_deep(inner, &held_place);
+                cond = self.both_tests(cond, extra);
+            }
+            _ => {}
+        }
+        cond
+    }
+
     fn pattern_test(&mut self, pattern: &TPat, place: &Place) -> Option<Operand> {
         // A reference pattern always matches: its test is the inner pattern's,
         // made against the value read out of the reference, which `lower_pattern`
@@ -7658,7 +7725,7 @@ mod tests {
         let mut store = Store::new();
         let mut diags = Diags::new();
         let file = busty_syntax::ParsedFile { file: busty_span::FileId(0), items: Vec::new(), attrs: Vec::new() };
-        let res = busty_resolve::register(&mut store, &[file], Default::default(), &Default::default(), &[], &mut diags);
+        let res = busty_resolve::register(&mut store, &[file], Default::default(), &Default::default(), &[], &[], &mut diags);
         assert!(!diags.has_errors(), "an empty crate resolves without diagnostics: {:?}", diags.items());
         (store, res)
     }
