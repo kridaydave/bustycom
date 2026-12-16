@@ -25598,6 +25598,67 @@ self.is_place(base)
         }))
     }
 
+    /// `for b in s.bytes()` and `for c in s.chars()`: the two iterators a `&str`
+    /// has here, read as loop shapes rather than as values because the walk is the
+    /// buffer's own. `Ok(None)` for a receiver that is not text, so a **user**
+    /// method of the same name answers instead: proc-macro2's `Cursor::bytes`
+    /// returns a `core::str::Bytes` value, and the loop over that value is the
+    /// `for` head's own fallback rather than a text walk. Refusing here read the
+    /// method's name as the surface and would have refused every `bytes` a crate
+    /// writes for itself.
+    fn for_over_text_method(
+        &mut self,
+        binding: &Option<(String, Span, bool)>,
+        iter: &ExprTree,
+        span: Span,
+    ) -> Result<Option<TExprKind>, ()> {
+        let ExprKind::MethodCall(payload) = &iter.kind else { return Ok(None) };
+        let MethodCallExpr { receiver, name, args, .. } = &**payload;
+        if !args.is_empty() || !(name == "chars" || name == "bytes") {
+            return Ok(None);
+        }
+        // `a_string.chars()`: rustc reaches the `str` methods through `Deref`, and
+        // this build reads the same two words off the string. A `String` is read,
+        // never moved: the loop looks at its buffer, so a program that uses the
+        // string after the loop is ordinary Rust.
+        //
+        // Asking the receiver's type means checking it, and a receiver that is not
+        // text is checked again by the `for` head's own fallback — where the second
+        // check is the one that counts. So the first one's findings are rewound
+        // when it does not answer text: a diagnostic about the receiver would
+        // otherwise be reported twice, and a move it recorded would refuse a
+        // program whose only move is the one the fallback's walk makes.
+        let mark = self.diags.checkpoint();
+        let before = self.locals.clone();
+        let string = match self.text_method_receiver(receiver) {
+            Ok(string) if matches!(self.representative(string.ty), Ty::Str | Ty::StrMut) => string,
+            _ => {
+                self.diags.rewind(mark);
+                self.locals = before;
+                return Ok(None);
+            }
+        };
+        // A `&mut str` walks as the `str` it views: the loop only reads the
+        // bytes, and the write permission is the type's word.
+        let string = match self.representative(string.ty) {
+            Ty::StrMut => TExpr { ty: Ty::Str, ..string },
+            _ => string,
+        };
+        let body = TBlock { stmts: Vec::new(), tail: None, ty: Ty::Unit, diverges: false };
+        Ok(Some(if name == "chars" {
+            let var = self.open_loop_binding(binding, Ty::Char, span, false);
+            TExprKind::ForChars { label: None, var, string: Box::new(string), body }
+        } else {
+            let bytes = TExpr {
+                ty: Ty::Slice { elem: ElemTy::Int(IntTy::U8), mutable: false },
+                span: string.span,
+                kind: TExprKind::StrAsBytes(Box::new(string)),
+            };
+            let var = self.open_loop_binding(binding, Ty::Int(IntTy::U8), span, false);
+            TExprKind::ForSlice { label: None, var, slice: Box::new(bytes), by_ref: false, body }
+        }))
+    }
+
     /// `for (i, c) in s.char_indices()`: rustc's item is the pair `(usize, char)`,
     /// and this build binds the two halves as the byte offset and the scalar rather
     /// than building a tuple the body would then take apart — the loop is the pair
@@ -25909,6 +25970,8 @@ self.is_place(base)
                 // the pair apart where the walk hands it over.
                 return self.for_head_pattern(label, head, iter, body, span);
             }
+        } else if let Some(kind) = self.for_over_text_method(binding, iter, span)? {
+            kind
         } else if let Some((kind, prefix, before)) = self.for_over_slice_windows(binding, iter, span)? {
             // `for w in s.chunks(k)`: the binding is the subslice at the walk's
             // own index, read out inside the body before the crate's statements.
@@ -25957,49 +26020,6 @@ self.is_place(base)
                 let end = self.coerce(span, start_ty, end)?;
                 let var = self.open_loop_binding(binding, var_ty, span, true);
                 TExprKind::ForRange { label: None, var, start: Box::new(start), end: Box::new(end), inclusive: *inclusive, reversed: true, body: TBlock { stmts: Vec::new(), tail: None, ty: Ty::Unit, diverges: false } }
-            }
-            // `s.chars()` and `s.bytes()`: the two iterators a `&str` has here,
-            // read as loop shapes rather than as values because this build has no
-            // `Iterator` trait to carry one.
-            ExprKind::MethodCall(payload)
-                if payload.args.is_empty() && (payload.name == "chars" || payload.name == "bytes") =>
-            {
-                let MethodCallExpr { receiver, name, .. } = &**payload;
-                // `a_string.chars()`: rustc reaches the `str` methods through
-                // `Deref`, and this build reads the same two words off the string.
-                // A `String` is read, never moved: the loop looks at its buffer, so
-                // a program that uses the string after the loop is ordinary Rust.
-                let string = self.text_method_receiver(receiver)?;
-                if !matches!(self.representative(string.ty), Ty::Str | Ty::StrMut) {
-                    refusal(
-                        self.diags,
-                        span,
-                        &format!(
-                            "`{name}` on a `{}` (this build has it on `&str` and on a `String` that is a place)",
-                            self.shown(string.ty)
-                        ),
-                    );
-                    return Err(());
-                }
-                // A `&mut str` walks as the `str` it views: the loop only reads
-                // the bytes, and the write permission is the type's word.
-                let string = match self.representative(string.ty) {
-                    Ty::StrMut => TExpr { ty: Ty::Str, ..string },
-                    _ => string,
-                };
-                let body = TBlock { stmts: Vec::new(), tail: None, ty: Ty::Unit, diverges: false };
-                if name == "chars" {
-                    let var = self.open_loop_binding(binding, Ty::Char, span, false);
-                    TExprKind::ForChars { label: None, var, string: Box::new(string), body }
-                } else {
-                    let bytes = TExpr {
-                        ty: Ty::Slice { elem: ElemTy::Int(IntTy::U8), mutable: false },
-                        span: string.span,
-                        kind: TExprKind::StrAsBytes(Box::new(string)),
-                    };
-                    let var = self.open_loop_binding(binding, Ty::Int(IntTy::U8), span, false);
-                    TExprKind::ForSlice { label: None, var, slice: Box::new(bytes), by_ref: false, body }
-                }
             }
             // `for x in v.iter()`: rustc's item is `&T`, the same borrow `for x in
             // &v` binds, so the loop reads the elements where they are instead of
