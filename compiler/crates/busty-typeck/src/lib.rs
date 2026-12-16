@@ -6565,7 +6565,12 @@ impl<'a> Checker<'a> {
         // compiled into a double free rather than refusing.
         if self.guard_bindings.contains(&local) && !self.locals[local as usize].moved {
             let ty = self.representative(self.locals[local as usize].ty);
-            if !self.res.is_copy(self.store, ty) {
+            // The same question the move below asks: whether this read takes the
+            // value out. Asking the `Copy` marker here instead made an exclusive
+            // payload's guard a refusal — `match &mut slot { Some(n) if *n > 1 }`
+            // binds `n: &mut i64` and reads through it — while the read itself is
+            // answered as a copy a few lines down.
+            if !self.copy_on_read(ty) {
                 let name = self.locals[local as usize].name.clone();
                 self.diags.error(
                     Code::MOVE_OUT_OF_REF,
