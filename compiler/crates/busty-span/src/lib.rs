@@ -94,6 +94,17 @@ impl SourceMap {
         self.files.get(file.0 as usize)
     }
 
+    /// How many files the crate holds, which is the id the next one is handed: a
+    /// phase that reads a file of its own mints the id against this and the caller
+    /// registers the text under it afterwards.
+    pub fn len(&self) -> usize {
+        self.files.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.files.is_empty()
+    }
+
     /// Every file's text, in id order: what a pass that asks the crate's own
     /// words a question reads instead of its item tree.
     pub fn iter(&self) -> impl Iterator<Item = &SourceFile> {

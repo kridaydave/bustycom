@@ -4632,6 +4632,7 @@ impl LlvmBackend {
                                 | Intrinsic::ThreadJoin
                                 | Intrinsic::ThreadSleep
                                 | Intrinsic::AvailableParallelism
+                                | Intrinsic::CpuFeature
                                 | Intrinsic::RawAllocError),
                             ) => {
                                 os::emit(item, *intrinsic, args, *dest, dest_ty, &mut temps, &mut ir)?;
@@ -12848,6 +12849,9 @@ fn libc_declaration(name: &str) -> &'static str {
         "pthread_join" => "declare i32 @pthread_join(i64 noundef, ptr noundef)\n",
         "nanosleep" => "declare i32 @nanosleep(ptr noundef, ptr noundef)\n",
         "sysconf" => "declare i64 @sysconf(i32 noundef)\n",
+        // The runtime's `cpuid` leaf, which `is_x86_feature_detected!` calls: the
+        // argument is the feature's id, the answer `1` or `0`.
+        "busty_cpu_feature" => "declare i32 @busty_cpu_feature(i32 noundef)\n",
         _ => "",
     }
 }

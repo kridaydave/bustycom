@@ -27,9 +27,18 @@ build (measured while writing this script: rustc itself produced one
 `build-finished` and nothing else).
 
   ./scripts/tree_distance.py run                 # one JSON object on stdout
-  ./scripts/tree_distance.py run --text          # the crate table
+  ./scripts/tree_distance.py run --text          # the summary line and the crate table
   ./scripts/tree_distance.py run --reps 3        # three reference reps, spread reported
   ./scripts/tree_distance.py wrap LOG -- CMD...  # internal: the measured wrapper
+
+A count on its own is not comparable across shas. `summary.line` is the one line
+two runs are compared by -- `N of M compiled at <sha> with <flags> and bustc <md5>`
+-- and every fact in it is pinned rather than assumed: the sha and the source
+digest come from the build manifest written beside the binary
+(`scripts/build_manifest.py`), the md5 from the file itself, and the flags from the
+argv cargo actually passed. A binary with no manifest is reported `unpinned` with
+the reason, never as this checkout's HEAD: that is how one night's count moved by
+one and nobody could say which compiler had produced either number.
 
 The ratio is only stated when both arms finish the tree, or over the crates both
 arms compiled; a refused crate has no RSS to compare and the row says so.
@@ -38,6 +47,7 @@ Exit 0 when the harness measured the tree (refusals are data, not failures),
 """
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -71,7 +81,10 @@ def wrap(log_path, argv):
             crate = argv[i + 1]
         elif arg.startswith("--crate-name="):
             crate = arg.split("=", 1)[1]
-        elif not arg.startswith("-") and i > 0 and not argv[i - 1].startswith("-C"):
+        elif not arg.startswith("-") and arg.endswith(".rs") and source is None:
+            # The source operand is the first `.rs` path on the line. "The last
+            # argument that is not a flag" is what this read before, and `--cap-lints
+            # allow` made `allow` the source of every crate cargo passed it to.
             source = arg
     if source:
         source = os.path.abspath(source)
@@ -149,6 +162,140 @@ def compiler_version(binary):
     return (out.stdout or out.stderr).strip()
 
 
+def provenance(binary):
+    """The commit a binary was built from, the digest of its bytes, and what proves it.
+
+    A census that names a sha by reading the checkout's HEAD is guessing when the
+    binary came from somewhere else -- which is exactly how a field count moves by
+    one overnight with nothing in the artifact to explain it. The pin is the build
+    manifest (`scripts/build_manifest.py`) written beside the binary at build time:
+    `head_sha` names the commit the build was made from, `binaries[].sha256` proves
+    this file is the one that build produced, and `sources.sha256` is a content
+    digest over every compiler source the build read, so a rebuild from a dirty tree
+    is a different pin at the same commit. No manifest beside the binary, or one
+    that describes another file, leaves the sha `None` and says which: the summary
+    line then reads `unpinned`, which is a fact a reader can act on.
+    """
+    path = os.path.abspath(binary)
+    target = os.path.dirname(os.path.dirname(path))
+    rel = os.path.relpath(path, target)
+    with open(path, "rb") as f:
+        body = f.read()
+    live = hashlib.sha256(body).hexdigest()
+    commit = {
+        "sha": None,
+        "short": None,
+        "source": "no build manifest beside the binary",
+        "sources_sha256": None,
+    }
+    manifest_path = os.path.join(target, "build-manifest.json")
+    if os.path.exists(manifest_path):
+        try:
+            with open(manifest_path, encoding="utf-8") as f:
+                manifest = json.load(f)
+        except (OSError, ValueError) as error:
+            commit["source"] = "an unreadable build manifest beside the binary: %s" % error
+        else:
+            record = next(
+                (b for b in (manifest.get("binaries") or []) if b.get("path") == rel), None
+            )
+            if record is None:
+                commit["source"] = "the build manifest beside the binary names no %s" % rel
+            elif record.get("sha256") != live:
+                commit["source"] = (
+                    "the build manifest beside the binary describes another build of %s "
+                    "(sha256 %s, this file is %s)"
+                    % (rel, str(record.get("sha256"))[:16], live[:16])
+                )
+            else:
+                head_sha = manifest.get("head_sha")
+                commit = {
+                    "sha": head_sha,
+                    "short": head_sha[:9] if head_sha else None,
+                    "source": "the build manifest beside the binary",
+                    "sources_sha256": (manifest.get("sources") or {}).get("sha256"),
+                }
+    return {
+        "path": path,
+        "md5": hashlib.md5(body).hexdigest(),
+        "sha256": live,
+        "bytes": len(body),
+        "mtime": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(os.stat(path).st_mtime)),
+        "commit": commit,
+    }
+
+
+def cargo_flags(reference):
+    """The build configuration cargo chose, taken from the argv it passed.
+
+    `--cfg` is not a detail: `feature="std"` and `feature="alloc"` decide which
+    `cfg!` arms a crate compiles, so they decide which walls are even reachable, and
+    two runs whose locks resolved different crate versions differ here without
+    either one naming it. Cargo's own probes (`crate` is `None` or `___`) are
+    excluded: they ask what the compiler is, they do not build a crate.
+    """
+    cfgs = {}
+    for invocation in reference["invocations"]:
+        crate = invocation.get("crate")
+        if crate in (None, "___"):
+            continue
+        for spec in specs(invocation["argv"]):
+            if spec.startswith("--cfg "):
+                cfgs.setdefault(spec, set()).add(crate)
+    return {
+        "cfg": [
+            {"spec": spec, "crates": len(crates), "names": sorted(crates)}
+            for spec, crates in sorted(cfgs.items())
+        ]
+    }
+
+
+def refusals(rows):
+    """The refusal split: whose wall stopped a crate, its own code or a dependency's.
+
+    `refused` is the compiler reading this crate and stopping. `blocked` is cargo
+    never handing the crate over, so no build of it exists and its blocker's wall is
+    the one that matters. Reading the two as one number is how a field that lost a
+    crate to an unresolved lock looks identical to one that lost it to a compiler
+    refusal.
+    """
+    out = {"own_code": [], "arguments": [], "blocked_behind": [], "unattributed": []}
+    for row in rows:
+        kind = row.get("refusal")
+        if kind in out and kind != "blocked_behind":
+            out[kind].append(row["package"])
+        elif kind == "blocked_behind":
+            out["blocked_behind"].append({"crate": row["package"], "by": row["blocked_by"]})
+    return out
+
+
+def summarise(counted, refusal_split, commit, flags, profile, jobs, md5):
+    """The one line two runs are compared by, and the fields behind it.
+
+    Every token is pinned: `<sha>` is the commit the binary's build manifest names
+    (or `unpinned`), `<flags>` are the flags cargo passed -- the cfg set and the two
+    cargo flags that change what a peak means -- and `<md5>` is the binary's own.
+    """
+    where = commit["short"] or "unpinned"
+    header = " ".join([row["spec"] for row in flags["cfg"]] + ["--profile " + profile, "--jobs %d" % jobs])
+    return {
+        "line": "%d of %d compiled at %s with %s and bustc %s"
+        % (counted["compiled"], counted["crates"], where, header, md5[:8]),
+        "compiled": counted["compiled"],
+        "crates": counted["crates"],
+        "sha": commit["sha"],
+        "sha_source": commit["source"],
+        "flags": header,
+        "bustc_md5": md5,
+        "profile": profile,
+        "jobs": jobs,
+        "refused_own_code": len(refusal_split["own_code"]),
+        "refused_arguments": len(refusal_split["arguments"]),
+        "blocked_behind_refusal": len(refusal_split["blocked_behind"]),
+        "unattributed": len(refusal_split["unattributed"]),
+    }
+
+
 def stage_tree():
     """A fresh copy of the fixture, so two arms never share a target directory."""
     if os.path.isdir(WORK):
@@ -166,6 +313,20 @@ def metadata(tree):
     if out.returncode != 0:
         raise SystemExit(json.dumps({"error": "cargo metadata failed", "stderr": out.stderr[-2000:]}))
     return json.loads(out.stdout)
+
+
+def lockfile_digest(tree):
+    """The lock the build actually resolved, as a content pin.
+
+    Crate *versions* decide which walls exist: a lock that resolved `memchr 2.8.3`
+    and one that resolved `2.8.4` are two different fields, and neither `N of M` nor
+    the sha says which one was measured.
+    """
+    path = os.path.join(tree, "Cargo.lock")
+    if not os.path.exists(path):
+        return None
+    with open(path, "rb") as f:
+        return hashlib.sha256(f.read()).hexdigest()
 
 
 def id_names(meta):
@@ -270,8 +431,17 @@ def build_arm(tag, compiler, tree, profile, jobs, timeout):
 # ---------------------------------------------------------------- classifying
 
 
-def classify(arm, names):
-    """Per-package outcome from cargo's JSON messages, never from rendered text."""
+def classify(arm, names, arguments_refused=None):
+    """Per-package outcome from cargo's JSON messages, never from rendered text.
+
+    A refusal with no span is not evidence about the command line. A wall inside a
+    crate carries no location whenever the stage it stops in has none to point at —
+    codegen refusing an item it cannot lower, `heck`'s 12-byte store into an 8-byte
+    destination — and it is the crate's wall all the same. Whether the compiler
+    refused the *arguments* is a question only the compiler answers, so
+    `arguments_refused(package, target)` is asked, and a spanless refusal it does
+    not call an argument refusal is the crate's.
+    """
     built = {}
     errors = {}
     for message in arm["messages"]:
@@ -288,9 +458,8 @@ def classify(arm, names):
             spans = inner.get("spans") or [{}]
             primary = next((s for s in spans if s.get("is_primary")), spans[0] if spans else {})
             code = (inner.get("code") or {}).get("code")
-            # A diagnostic on the dummy span is the compiler refusing its own
-            # arguments, not the crate's source: the two are different walls.
-            dummy = not primary.get("file_name")
+            spanless = not primary.get("file_name")
+            target = (message.get("target") or {}).get("name")
             errors.setdefault(package, []).append(
                 {
                     "code": code,
@@ -298,7 +467,9 @@ def classify(arm, names):
                     "line": primary.get("line_start"),
                     "column": primary.get("column_start"),
                     "message": inner.get("message") or "",
-                    "usage": dummy,
+                    "usage": spanless
+                    and bool(arguments_refused
+                             and arguments_refused(package, target, inner.get("message") or "")),
                 }
             )
 
@@ -334,9 +505,135 @@ def classify(arm, names):
             "units": units,
             "build_script": "compiled" if any(u["kind"] == "custom-build" for u in units) else None,
             "errors": len(refusals),
+            "source_errors": len(source_refusals),
+            "usage_errors": len(usage_refusals),
             "first_wall": first,
         }
     return rows
+
+
+def refusal_kind(status, blocked_by, arguments=False):
+    """Which of the three walls a row met: its own code, its arguments, or a dependency.
+
+    A `refused` row whose argv still refuses a source that cannot fail is the
+    compiler refusing the arguments cargo handed it -- a different thing from
+    refusing the code, and not this crate's wall at all.
+    """
+    if status == "compiled":
+        return None
+    if status == "refused":
+        return "arguments" if arguments else "own_code"
+    return "blocked_behind" if blocked_by else "unattributed"
+
+
+PROBE_SOURCE = "fn main() {}\npub fn probe() -> u8 { 1 }\n"
+
+
+def refuses_arguments(bustc, invocation, tree, scratch, refusal=None):
+    """Whether the compiler refuses this command line, asked of the compiler.
+
+    bustc codes a refused argument `BUSTY002`, and a codegen wall with no source
+    location to point at carries that same code when the backend named the
+    construct and `BUSTY001` when it could not — so code and span together identify
+    neither. The compiler does answer the question: a refusal of its own arguments
+    never depends on the source it was handed, so the same argv over a trivial
+    source compiles, and a wall inside the crate does not follow it there.
+
+    `refusal` is the sentence this crate's own build reported, and when it is given
+    the probe has to say **the same thing** to count: a command line can refuse a
+    one-line source for a reason that is neither the arguments nor this crate's code
+    -- `clap_builder`'s `--extern` rlibs carry an `anstyle` metadata this build
+    cannot represent, so its argv refuses the probe with a different sentence --
+    and reading "the probe exited non-zero" alone files that crate's dependencies
+    under the compiler's command line.
+    """
+    source = invocation.get("source")
+    if not source:
+        return False
+    args = list(invocation["argv"])
+    args[0] = bustc
+    out_dir = os.path.join(scratch, "out")
+    os.makedirs(out_dir, exist_ok=True)
+    probe = os.path.join(scratch, "probe.rs")
+    with open(probe, "w") as f:
+        f.write(PROBE_SOURCE)
+    swapped = False
+    for i, arg in enumerate(args):
+        if arg.startswith("-"):
+            if arg == "--out-dir" and i + 1 < len(args):
+                # The probe writes its artifact where it likes: an unwritable
+                # `--out-dir` is the build's business, not the argument list's.
+                args[i + 1] = out_dir
+            elif arg.startswith("--out-dir="):
+                args[i] = "--out-dir=" + out_dir
+            continue
+        if i and os.path.abspath(os.path.join(tree, arg)) == source:
+            args[i] = probe
+            swapped = True
+    if not swapped:
+        return False
+    out = sh(args, cwd=tree)
+    if out.returncode == 0:
+        return False
+    for line in (out.stderr + out.stdout).splitlines():
+        try:
+            message = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        inner = message.get("message") or {}
+        # The compiler's own JSON carries `message` as a sentence; cargo wraps that
+        # same diagnostic one level down in its `compiler-message`.
+        if isinstance(inner, str):
+            if message.get("level") == "error" and inner:
+                if refusal is not None:
+                    return inner == refusal
+                spans = message.get("spans") or []
+                return bool(spans) and not spans[0].get("file_name")
+            continue
+        spans = inner.get("spans") or []
+        if inner.get("level") != "error":
+            continue
+        if refusal is not None:
+            return inner.get("message") == refusal
+        if spans and not spans[0].get("file_name"):
+            return True
+    return False
+
+
+def argument_refusals(arm, names, bustc, tree):
+    """`arguments_refused(package, target)` for an arm: the compiler's answer, asked once.
+
+    A package's build script and its library are separate units with separate
+    command lines, so the question is put to the unit that reported the refusal.
+    """
+    stems = {}
+    by_name = {}
+    for package in names.values():
+        name, version = package.split()
+        stems[f"/{name}-{version}/"] = package
+        by_name.setdefault(name, package)
+    scratch = os.path.join(WORK, "arg-probe")
+    answers = {}
+
+    def unit_of(invocation, target=None):
+        source = invocation.get("source") or ""
+        for stem, package in stems.items():
+            if stem in source:
+                return package
+        return by_name.get(invocation.get("crate") or "")
+
+    def arguments_refused(package, target=None, refusal=None):
+        key = (package, target, refusal)
+        if key not in answers:
+            units = [inv for inv in arm["invocations"] if unit_of(inv) == package]
+            invocation = next((inv for inv in units if inv.get("crate") == target), None)
+            invocation = invocation or (units[0] if units else None)
+            answers[key] = bool(invocation) and refuses_arguments(
+                bustc, invocation, tree, scratch, refusal
+            )
+        return answers[key]
+
+    return arguments_refused
 
 
 def peaks(arm, names, field="peak_kb"):
@@ -375,6 +672,8 @@ def peaks(arm, names, field="peak_kb"):
         if peak > by_package.get(package, 0):
             by_package[package] = peak
     return by_package
+
+
 
 
 def refused_under(package, rows, nodes, seen=None):
@@ -599,7 +898,9 @@ def run(args):
     reference_peaks = peaks(reference, names)
 
     attempt = build_arm("bustc", os.path.abspath(bustc), tree, args.profile, args.jobs, args.timeout)
-    attempt_rows = classify(attempt, names)
+    attempt_rows = classify(
+        attempt, names, argument_refusals(attempt, names, os.path.abspath(bustc), tree)
+    )
     attempt_peaks = peaks(attempt, names)
 
     packages = set(reference_rows) | set(attempt_rows)
@@ -607,14 +908,21 @@ def run(args):
     for package in sorted(packages):
         ref = reference_rows.get(package, {"status": "blocked"})
         got = attempt_rows.get(package, {"status": "blocked"})
+        blocked_by = refused_under(package, attempt_rows, nodes) if got["status"] == "blocked" else None
         rows[package] = {
             "package": package,
             "status": got["status"],
+            # The compiler answered whether this crate's refusals were its own
+            # arguments, so the class follows from what `classify` recorded.
+            "refusal": refusal_kind(
+                got["status"], blocked_by,
+                bool(got.get("usage_errors")) and not got.get("source_errors"),
+            ),
             "rustc_status": ref["status"],
             "first_wall": got.get("first_wall"),
             "build_script": got.get("build_script"),
             "errors": got.get("errors", 0),
-            "blocked_by": refused_under(package, attempt_rows, nodes) if got["status"] == "blocked" else None,
+            "blocked_by": blocked_by,
             "rustc_peak_kb": reference_peaks.get(package),
             "bustc_peak_kb": attempt_peaks.get(package),
         }
@@ -626,6 +934,7 @@ def run(args):
         "blocked": sum(1 for r in rows.values() if r["status"] == "blocked"),
         "attempted": sum(1 for r in rows.values() if r["status"] in ("compiled", "refused")),
     }
+    split = refusals([rows[p] for p in sorted(rows)])
     reachable = consumable({p: r for p, r in attempt_rows.items()}, nodes)
 
     ref_peak = max(reference_peaks.values()) if reference_peaks else None
@@ -670,12 +979,19 @@ def run(args):
         readings = [max(peaks(a, names).values()) for a in arms if peaks(a, names)]
         spread = {"reps": args.reps, "peak_kb": readings, "spread_pct": round(100.0 * (max(readings) - min(readings)) / max(readings), 1)}
 
+    binary = provenance(os.path.abspath(bustc))
+    passed = cargo_flags(reference)
+    checkout = git_rev(ROOT)
+    binary["commit"]["checkout"] = checkout
+    binary["commit"]["checkout_matches"] = binary["commit"]["sha"] == checkout if binary["commit"]["sha"] else None
+
     result = {
         "tree": {
             "path": os.path.relpath(TREE, ROOT),
             "packages": len(meta["packages"]),
             "external": len(meta["packages"]) - 1,
             "lockfile": os.path.exists(os.path.join(TREE, "Cargo.lock")),
+            "lockfile_sha256": lockfile_digest(tree),
         },
         "cargo": cargo_version(),
         "rustc": rustc_version(),
@@ -683,15 +999,23 @@ def run(args):
             inv["argv"] for inv in reference["invocations"] if inv.get("crate") in (None, "___")
         ][:3],
         "flags": flag_surface(reference, os.path.abspath(bustc), tree),
+        "cargo_flags": passed,
         "profile": args.profile,
         "jobs": args.jobs,
         "bustc": {
             "path": os.path.relpath(os.path.abspath(bustc), ROOT),
             "version": compiler_version(os.path.abspath(bustc)),
             "build": "release" if "/release/" in os.path.abspath(bustc) else "debug",
+            "md5": binary["md5"],
+            "sha256": binary["sha256"],
+            "bytes": binary["bytes"],
+            "mtime": binary["mtime"],
+            "commit": binary["commit"],
         },
-        "master": git_rev(ROOT),
+        "master": checkout,
+        "summary": summarise(counted, split, binary["commit"], passed, args.profile, args.jobs, binary["md5"]),
         "counts": counted,
+        "refusals": split,
         "rows": [rows[p] for p in sorted(rows)],
         "consumable": reachable,
         "peaks_kb": {"rustc": ref_peak, "bustc": got_peak},
@@ -721,6 +1045,27 @@ def run(args):
 
 def text(result):
     lines = []
+    summary = result["summary"]
+    lines.append(summary["line"])
+    if summary["sha"] is None:
+        lines.append(
+            "unpinned: %s. The count is comparable only with another run of the same binary."
+            % summary["sha_source"]
+        )
+    elif result["bustc"]["commit"].get("checkout_matches") is False:
+        lines.append(
+            "the binary was built at %s and this checkout is %s: the measurement describes the binary."
+            % (summary["sha"][:9], str(result["master"])[:9])
+        )
+    split = result["refusals"]
+    refusals_line = "%d refused this crate's own code" % len(split["own_code"])
+    if split["arguments"]:
+        refusals_line += ", %d refused the compiler's own arguments" % len(split["arguments"])
+    refusals_line += ", %d blocked behind another crate's refusal" % len(split["blocked_behind"])
+    if split["unattributed"]:
+        refusals_line += ", %d blocked with no refused dependency named" % len(split["unattributed"])
+    lines.append(refusals_line + ".")
+    lines.append("")
     lines.append(
         "| crate | status | first wall | line | construct | consumable |"
     )
@@ -735,6 +1080,12 @@ def text(result):
         mark = "-" if row["status"] != "compiled" else ("yes" if consumed.get("consumable") else "unproven")
         where = f"{file}:{wall.get('line')}" if file else "-"
         status = row["status"]
+        if row.get("refusal") == "arguments":
+            status += " (its arguments)"
+        elif row.get("refusal") == "blocked_behind":
+            status += " (behind %s)" % str(row.get("blocked_by") or "?").split(" ")[0]
+        elif row.get("refusal") == "unattributed":
+            status += " (no dependency named)"
         if row.get("build_script") == "compiled" and row["status"] != "compiled":
             status += " (build script compiled)"
         cells = [row["package"], status, where, construct or "-", mark]

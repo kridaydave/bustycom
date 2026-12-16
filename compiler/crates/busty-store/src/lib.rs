@@ -685,6 +685,13 @@ pub enum Intrinsic {
     /// descriptor with it. `ReadDir`'s destructor is the only caller. Appended
     /// after `CommandDrop` so neither landing moves the other's id.
     ReadDirClose,
+    /// `is_x86_feature_detected!("…")`'s leaf: `busty_cpu_feature(feature)` in
+    /// `std_runtime.c`, one `cpuid` (and, where the answer depends on the
+    /// operating system having enabled the state, one `xgetbv`) of the machine
+    /// this binary *runs* on. `feature` is the id `busty_syntax` assigns the
+    /// literal, and the answer is `1` or `0`, which the caller reads as a `bool`.
+    /// Appended last so no existing id moves.
+    CpuFeature,
 }
 
 impl Intrinsic {
@@ -882,6 +889,7 @@ impl Intrinsic {
             133 => Intrinsic::FileClose,
             134 => Intrinsic::CommandDrop,
             135 => Intrinsic::ReadDirClose,
+            136 => Intrinsic::CpuFeature,
             // `101` and `102` are `CellGet` and `CellSet`'s enum positions, and no
             // code maps them: `from_code` answers `None` there, as it did before
             // the spec leaves were appended, because a `Cell` call is lowered from

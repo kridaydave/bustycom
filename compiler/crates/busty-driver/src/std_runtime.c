@@ -2475,3 +2475,131 @@ void *busty_deque_at(void *dp, size_t i) {
     }
     return (void *)busty_deque_slot(d, i);
 }
+
+/* ------------------------------------------------------- CPU feature query */
+
+/* `is_x86_feature_detected!("…")`'s leaf: `feature` is the id `busty_syntax`
+ * attaches to the literal, and the answer is whether the machine this binary is
+ * *running* on has it, which is a question only `cpuid` can answer.
+ *
+ * The ids match `CPU_FEATURES` in `crates/busty-syntax/src/lib.rs`, and a corpus
+ * case runs every one of them beside rustc's own answer on the same machine, so
+ * a bit attached to the wrong name is a red case rather than a quiet `false`.
+ *
+ * The four features that describe a state the operating system has to enable —
+ * `avx`, and the three that are only meaningful once it has: `avx2`, `fma`,
+ * `f16c`, plus `avx512f` — are answered together with `XCR0`. A CPU can report
+ * AVX2 while the kernel saves only the first 128 bits of the vector state, and
+ * executing a 256-bit instruction there is a fault; `std_detect` asks the same
+ * two questions and answers `false` in that case, and so does this.
+ *
+ * One `cpuid` per call rather than `std_detect`'s once-per-process cache: the
+ * answer cannot change while the process runs, so the cache buys time and costs
+ * a static, and this leaf is not on any hot path a corpus case or a judgement
+ * walks. */
+#if defined(__x86_64__) || defined(__i386__)
+#include <cpuid.h>
+
+static void busty_cpuid(unsigned int leaf, unsigned int subleaf, unsigned int out[4]) {
+    out[0] = out[1] = out[2] = out[3] = 0;
+    __get_cpuid_count(leaf, subleaf, &out[0], &out[1], &out[2], &out[3]);
+}
+
+/* The state components the OS has enabled: `xgetbv` of index 0 is only legal
+ * once `OSXSAVE` says the OS supports it, which every caller checks first. */
+static unsigned long long busty_xcr0(void) {
+    unsigned int lo = 0;
+    unsigned int hi = 0;
+    __asm__ volatile("xgetbv" : "=a"(lo), "=d"(hi) : "c"(0));
+    return ((unsigned long long)hi << 32) | lo;
+}
+
+static int busty_leaf1_ecx(int bit) {
+    unsigned int r[4];
+    busty_cpuid(1, 0, r);
+    return (int)((r[2] >> bit) & 1u);
+}
+
+static int busty_leaf1_edx(int bit) {
+    unsigned int r[4];
+    busty_cpuid(1, 0, r);
+    return (int)((r[3] >> bit) & 1u);
+}
+
+/* Leaf 7's subleaf 0 answers `cpuid`'s own maximum leaf, so a CPU older than
+ * leaf 7 answers every extended bit `false` rather than reading garbage. */
+static int busty_leaf7_ebx(int bit) {
+    unsigned int r[4];
+    unsigned int max = 0;
+    busty_cpuid(0, 0, r);
+    max = r[0];
+    if (max < 7) {
+        return 0;
+    }
+    busty_cpuid(7, 0, r);
+    return (int)((r[1] >> bit) & 1u);
+}
+
+static int busty_leaf8000_0001_ecx(int bit) {
+    unsigned int r[4];
+    busty_cpuid(0x80000000u, 0, r);
+    if (r[0] < 0x80000001u) {
+        return 0;
+    }
+    busty_cpuid(0x80000001u, 0, r);
+    return (int)((r[2] >> bit) & 1u);
+}
+
+/* Whether the OS enables the vector state a 256-bit register needs: `OSXSAVE`
+ * and the two `XCR0` bits for XMM and YMM. */
+static int busty_os_avx(void) {
+    if (!busty_leaf1_ecx(27)) {
+        return 0;
+    }
+    return (busty_xcr0() & 0x6ull) == 0x6ull;
+}
+
+static int busty_os_avx512(void) {
+    if (!busty_leaf1_ecx(27)) {
+        return 0;
+    }
+    return (busty_xcr0() & 0xe6ull) == 0xe6ull;
+}
+
+int busty_cpu_feature(unsigned int feature) {
+    switch (feature) {
+    case 0: return busty_leaf1_edx(25);                 /* sse */
+    case 1: return busty_leaf1_edx(26);                 /* sse2 */
+    case 2: return busty_leaf1_ecx(0);                  /* sse3 */
+    case 3: return busty_leaf1_ecx(9);                  /* ssse3 */
+    case 4: return busty_leaf1_ecx(19);                 /* sse4.1 */
+    case 5: return busty_leaf1_ecx(20);                 /* sse4.2 */
+    case 6: return busty_leaf1_ecx(23);                 /* popcnt */
+    case 7: return busty_leaf1_ecx(25);                 /* aes */
+    case 8: return busty_leaf1_ecx(1);                  /* pclmulqdq */
+    case 9: return busty_leaf1_ecx(22);                 /* movbe */
+    case 10: return busty_leaf1_ecx(13);                /* cmpxchg16b */
+    case 11: return busty_leaf1_ecx(29) && busty_os_avx(); /* f16c */
+    case 12: return busty_leaf1_ecx(28) && busty_os_avx(); /* avx */
+    case 13: return busty_leaf7_ebx(5) && busty_leaf1_ecx(28) && busty_os_avx(); /* avx2 */
+    case 14: return busty_leaf1_ecx(12) && busty_leaf1_ecx(28) && busty_os_avx(); /* fma */
+    case 15: return busty_leaf7_ebx(3);                 /* bmi1 */
+    case 16: return busty_leaf7_ebx(8);                 /* bmi2 */
+    case 17: return busty_leaf1_ecx(30);                /* rdrand */
+    case 18: return busty_leaf7_ebx(18);                /* rdseed */
+    case 19: return busty_leaf7_ebx(29);                /* sha */
+    case 20: return busty_leaf7_ebx(19);                /* adx */
+    case 21: return busty_leaf8000_0001_ecx(5);         /* lzcnt */
+    case 22: return busty_leaf7_ebx(16) && busty_os_avx512(); /* avx512f */
+    default: return 0;
+    }
+}
+#else
+/* The query is an x86 `cpuid` and this build emits for one target: another
+ * architecture has no routine here, and a program on it asks a name the macro
+ * does not expand to. */
+int busty_cpu_feature(unsigned int feature) {
+    (void)feature;
+    return 0;
+}
+#endif

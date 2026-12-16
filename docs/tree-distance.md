@@ -10,7 +10,7 @@ whose lock file resolves 21 crates from crates.io — `serde`, `serde_derive`,
 `serde_json`, `csv`, `clap`, `anyhow` and their dependencies.
 
 ```
-./scripts/tree_distance.py run --text          # the table below
+./scripts/tree_distance.py run --text          # the summary line and the table
 ./scripts/tree_distance.py run --reps 3        # with a noise reading on the reference
 ```
 
@@ -19,6 +19,54 @@ pull request labelled `heavy`, and uploads `distance-run.json`. It does not run 
 landing: a landing pays `build` and the corpus gate and nothing else (see the `distance`
 job's comment in `.github/workflows/busty.yml`), so the series here is nightly points, not
 one per merge.
+
+## 0. The summary line, and what pins it
+
+One line per run, comparable by reading it (this one is a real measurement, at
+`495cbcab7`, on `poopmachine`):
+
+```
+6 of 22 compiled at 495cbcab7 with --cfg fast_arithmetic="64" --cfg feature="alloc" --cfg feature="clone-impls" --cfg feature="default" --cfg feature="derive" --cfg feature="full" --cfg feature="parsing" --cfg feature="printing" --cfg feature="proc-macro" --cfg feature="result" --cfg feature="serde_derive" --cfg feature="std" --cfg if_docsrs_then_no_serde_core --cfg proc_macro_span_file --cfg proc_macro_span_location --cfg wrap_proc_macro --profile release --jobs 1 and bustc b1c8cff8
+```
+
+`summary.line` in `distance-run.json` carries it, and every token in it is
+**pinned rather than assumed**, because a count with an unpinned rest is what makes
+two censuses incomparable while looking identical:
+
+- **`<sha>`** is the commit the *binary* was built from, read from the build
+  manifest `scripts/build_manifest.py` writes beside it (`head_sha`), and accepted
+  only when that manifest's `binaries[].sha256` equals the sha256 of the file in
+  hand. A binary with no manifest — or one whose manifest describes another build —
+  is reported **`unpinned`** with the reason in `summary.sha_source`; it is never
+  labelled with the checkout's HEAD, which is exactly the guess that lets a binary
+  from one worktree publish the sha of another.
+- **`<flags>`** are the flags cargo passed, taken from the argv cargo actually
+  used, not from the probe table beside them: the union of `--cfg` values over the
+  crates cargo built (so a lock that resolved a crate with a different feature set
+  is a different line), then `--profile` and `--jobs`, which decide what a peak
+  means. They are recorded per crate in `cargo_flags.cfg` with the crates that got
+  each.
+- **`<md5>`** is the binary's own, `bustc.md5` without truncation, beside its
+  sha256, size and mtime.
+- **`tree.lockfile_sha256`** pins the crate *versions* the run measured. Two runs
+  at one sha whose locks resolved `memchr 2.8.3` and `2.8.4` are two different
+  fields, and nothing else in the artifact says so.
+
+The count itself is split, because a total cannot say whose wall stopped a crate:
+
+```
+6 refused this crate's own code, 10 blocked behind another crate's refusal.
+```
+
+`summary.refused_own_code` is the compiler reading that crate's source and
+stopping; `blocked_behind_refusal` is cargo never handing the crate over, so no
+build of it exists and its blocker's wall is the one that matters;
+`refused_arguments` is the compiler refusing the argv cargo handed it — the class the
+same argv answers when it is replayed over a source that cannot fail and refuses it in
+the same words (§ below) — which is neither. `refusals` lists the crates in each class, and every
+row carries the same `refusal` field. Counts survive a busy host — this harness
+measures no timing and no memory in that line — while a peak or a ratio taken at
+load above 2.0 does not, which the row's `noise` field says separately.
 
 ## 1. Can cargo drive bustc?
 
@@ -51,7 +99,8 @@ cargo asks a compiler three things before it builds a crate (`distance-run.json`
 The flag surface is not asserted from reading the compiler's parser. The script
 collects every spec cargo actually passed, then runs each one back through bustc
 with a trivial source and classifies the answer from bustc's JSON (a refusal is
-an error whose span is the dummy file). 101 distinct specs over this tree and
+an error whose span is the dummy file, which over a trivial source can only be
+about the flag). 101 distinct specs over this tree and
 **every one is accepted**; the seven marked `not probed` are structural
 (`--crate-name`, `--crate-type`, `--out-dir`, `--extern`, `-C metadata`,
 `-C extra-filename`, `-L dependency=`), whose values are per-crate paths and
@@ -78,12 +127,43 @@ their public surface is methods on types their metadata image cannot spell
 
 ## 2. The scoreboard
 
+**The newest pinned pair, and the one difference between them.** Both binaries were
+built from their own checkout with `scripts/build_manifest.py` beside them, both
+runs used the same locked tree (`tree.lockfile_sha256` `a1d14de3…`), the same
+cargo/rustc (1.100.1), the same `--cfg` set, `--profile release` and `--jobs 1`:
+
+```
+6 of 22 compiled at 495cbcab7 with … and bustc b1c8cff8   6 refused this crate's own code, 10 blocked
+5 of 22 compiled at f78667b97 with … and bustc 5f803c40   7 refused this crate's own code, 10 blocked
+```
+
+The crate that moved is `heck 0.5.0`: compiled at `495cbcab7`, refused in **codegen**
+at `f78667b97` (`a store of 12 bytes into a 8-byte destination (%l43): { i64, i32 } is
+wider than the %l43 it is stored through`), which also moves `clap_derive`'s blocker
+from `proc-macro2` to `heck`. Three other rows stopped later than they did at
+`495cbcab7` — `anyhow`, `clap_builder`, `memchr` — so the field is not simply worse;
+it lost one crate to a codegen regression while three walls moved forward. Both runs
+were taken at load 5–6 with one rep, so the counts are the verdict and the peaks in
+those two artifacts are not a claim.
+
 Measured by the harness, not asserted from a build: `./scripts/tree_distance.py run --jobs 1
 --bustc compiler/target/release/bustc` at `8a7c9454` plus the change that makes an `unsafe` block reach
 a closure written inside it, on a 2 vCPU / 8 GiB cloud host at load 1.65–1.71, cargo 1.99.0 /
 rustc 1.99.0, `bustc` md5 `08405ab3…`, two reps reading the same row. The per-crate rows come from
 cargo's own `--message-format=json`: a status is whether an artifact was reported, a wall is the
 diagnostic's code and span.
+
+**A refusal with no span is not a usage error.** The stage a crate stops in has no location to
+point at whenever the item it refuses has none: codegen says `BUSTY001` on the dummy span for an
+item it cannot lower, and `heck` 0.5.0's first wall is exactly that — a store of 12 bytes into an
+8-byte destination, def 1447. A refused *argument* is `BUSTY002` on that same dummy span, and a
+codegen wall that named its construct is `BUSTY002` too, so neither the code nor the span says
+which of the two a refusal is. The harness asks the compiler: the crate's own argv is replayed
+with every option intact and only the source swapped for a trivial one — `fn main() {}` and a
+plain function, accepted as a lib, a bin and a proc-macro — so an argv the parser refuses is
+refused again while a wall inside the crate does not follow it there. `usage` in a row therefore
+means the compiler refused the command line it was handed, and a spanless wall it does not call
+an argument refusal is filed as `unit: "crate"`.
 
 Re-measured at `9d861badd` — release `bustc` md5 `8ac4ad50…` (mtime 2026-12-15 09:11), on
 `poopmachine` at load 19, one rep, `--jobs 1`, cargo 1.100.1 / rustc 1.100.1 — the compiled set
