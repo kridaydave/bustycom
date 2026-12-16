@@ -10,9 +10,9 @@
 // `Pair { ref mut left: other }` and asks for the modifier after the colon
 // rather than reading the written one as a prefix of the member.
 //
-// `ref mut` on a shorthand field is the same mutable-borrow-of-a-place this
-// build refuses by name rather than by spelling; `ref_mut_shorthand_refused`
-// in this category is that reading, in the shorthand.
+// `ref mut` on a shorthand field is the same mutable borrow of the matched place,
+// and `ref_mut_shorthand_refused` in this category is that reading on its own —
+// the file keeps its name from the build that refused it.
 struct Pair {
     left: i32,
     right: i32,
