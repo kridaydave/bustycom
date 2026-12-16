@@ -1,33 +1,19 @@
-//! A `#[derive(Debug)]` payload's `PhantomData` argument: refused by name when the
-//! source cannot spell it, never an ICE.
+//! A `#[derive(Debug)]` payload's `PhantomData` argument, printed as rustc prints
+//! it.
 //!
-//! `PhantomData<T>`'s `{:?}` writes `PhantomData<` + `T`'s `type_name` + `>`, and
-//! this build can spell that text from the source for a number, a reference, a
-//! slice, an array of literal length, a tuple or a pointer only. A named argument
-//! (`PhantomData<Foo>`) carries the crate or module path rustc qualifies it with,
-//! which only resolution knows, so the derive refuses it.
+//! `PhantomData<T>`'s `{:?}` is `PhantomData<` + `T`'s `type_name` + `>`, and the
+//! name is the *instantiation's*: `struct P<T>(PhantomData<T>)` prints
+//! `PhantomData<u8>` for `P<u8>` and `PhantomData<u64>` for `P<u64>`. So the
+//! derived printer calls `core::any::type_name` and the text is computed where the
+//! type is settled. Three things are checked here and each one has failed before:
 //!
-//! The refusal is checked on the struct path by `debug_check`, which walks every
-//! field before the printer does. The enum path's guard is `binds_through_ref`, and
-//! that predicate accepts any application type — so a variant payload of
-//! `PhantomData<Foo>` reached the printer with the name still unknown and the
-//! printer *asserted* the check had run. It had not: the compiler exited 101 with
-//! `panicked at derive.rs: "debug_check refused the name"` on
-//!
-//! ```text
-//! enum E { A(PhantomData<Foo>) }
-//! ```
-//!
-//! and on `A(Option<PhantomData<Foo>>)`, which is the same arm one container down.
-//! Both now answer the struct path's own `BUSTY002`. The `PhantomData<&[u8]>`
-//! payload below is the control: it printed before and still prints, so the guard
-//! did not become a blanket refusal of `PhantomData` payloads.
-//!
-//! The refusal names which of the two reasons applies, because they prescribe
-//! different work: a named type's path is resolution's, and a type parameter's
-//! text does not exist until an instantiation picks it (`P<u8>` and `P<u64>` print
-//! two different `PhantomData<..>` from one declaration). clap_builder's four
-//! walls are the second shape.
+//! * two instantiations of one declaration print two different texts (the answer
+//!   is *not* the parameter's own spelling, which is what a derive that read the
+//!   source printed — the silent wrong output this facility exists to prevent);
+//! * a named argument prints the crate-qualified path rustc prints
+//!   (`probe::Foo`), which used to be a refusal because only resolution knows it;
+//! * a shape the backend cannot spell exactly — a trait object — is still a
+//!   refusal with a `BUSTY` code, never a plausible-looking wrong name.
 
 use std::path::PathBuf;
 use std::process::Command;
@@ -90,81 +76,68 @@ fn phantom_field(declaration: &str) -> &str {
     panic!("the shape's `PhantomData` application closes: {declaration}");
 }
 
-/// The two payload shapes that reached the printer with the name unknown. Each is
-/// a refusal with the struct path's message — and the exit status is rustc's
-/// compilation error, not the 101 an internal error gets.
+/// The case the whole facility exists for: a `PhantomData` of a *type parameter*,
+/// at two instantiations. The two texts are rustc's, and they differ.
 #[test]
-fn a_phantom_argument_only_resolution_can_name_is_refused_not_an_ice() {
-    const SHAPES: [(&str, &str); 2] = [
-        ("a bare", "enum E { A(PhantomData<Foo>) }"),
-        ("one container down", "enum E { A(Option<PhantomData<Foo>>) }"),
+fn a_phantom_argument_that_is_a_parameter_prints_the_instantiation() {
+    let source = "\
+use core::marker::PhantomData;
+#[derive(Debug)]
+struct P<T>(PhantomData<T>);
+fn main() {
+    let a: P<u8> = P(PhantomData);
+    let b: P<u64> = P(PhantomData);
+    println!(\"{:?} {:?}\", a, b);
+}
+";
+    let (status, _, ran, stdout) = compile(source, "param");
+    assert_eq!(status, Some(0), "a `PhantomData` of a parameter is printed: {status:?}");
+    assert_eq!(ran, Some(0), "and the program runs");
+    assert_eq!(stdout.trim_end(), "P(PhantomData<u8>) P(PhantomData<u64>)", "rustc's two texts");
+}
+
+/// A named argument carries the crate and module path rustc qualifies it with. The
+/// two shapes below reach the printer by two different walks — a struct checks
+/// every field first, the enum path's guard is `binds_through_ref` — and both used
+/// to be refusals with the struct path's message.
+#[test]
+fn a_phantom_argument_that_is_a_named_type_prints_its_path() {
+    let cases = [
+        (
+            "struct",
+            "struct S { data: PhantomData<Foo>, tag: u8 }\nfn main() {\n    println!(\"{:?}\", S { data: PhantomData, tag: 1 });\n}\n",
+            "S { data: PhantomData<probe::Foo>, tag: 1 }",
+        ),
+        (
+            "enum",
+            "enum E { A(PhantomData<Foo>) }\nfn main() {\n    println!(\"{:?}\", E::A(PhantomData));\n}\n",
+            "A(PhantomData<probe::Foo>)",
+        ),
     ];
-    for (shape, declaration) in SHAPES {
-        let source = format!(
-            "use core::marker::PhantomData;\nstruct Foo;\n#[derive(Debug)]\n{declaration}\nfn main() {{}}\n"
-        );
-        let (status, stdout, _, stderr) = compile(&source, &shape.replace(' ', "-"));
-        assert_eq!(
-            status,
-            Some(1),
-            "{shape}: a payload the source cannot spell is a refusal, not an ICE, and not a panic: \
-             status {status:?} stdout {stdout:?} stderr {stderr}"
-        );
-        assert!(!stderr.contains("panicked at"), "{shape}: the compiler panicked:\n{stderr}");
-        assert!(stderr.contains("BUSTY002"), "{shape}: the refusal carries its code:\n{stderr}");
-        // The message quotes the field's type the way `describe` spells it: one
-        // pair of backticks around the source's own text. Building the phrase that
-        // way is what keeps it from carrying a backtick inside the quoted type.
-        let named = format!("with a field of type `{}`", phantom_field(declaration));
-        assert!(
-            stderr.contains(&named),
-            "{shape}: the refusal names the payload's own type as {named}:\n{stderr}"
-        );
+    for (shape, body, expected) in cases {
+        let source = format!("use core::marker::PhantomData;\nstruct Foo;\n#[derive(Debug)]\n{body}");
+        let (status, stdout, ran, printed) = compile(&source, shape);
+        assert_eq!(status, Some(0), "{shape}: accepted: {stdout}");
+        assert_eq!(ran, Some(0), "{shape}: runs");
+        assert_eq!(printed.trim_end(), expected, "{shape}: rustc's path");
     }
 }
 
-/// The two reasons an argument's text can be missing, which are two different
-/// units of work. A named type's text is `resolution`'s — the defining crate and
-/// module path rustc prints (`core::option::Option<u8>`) — and the refusal says so.
-/// A type parameter's text is nobody's until the parameter is instantiated:
-/// rustc answers `P::<u8>`'s field with `PhantomData<u8>` and `P::<u64>`'s with
-/// `PhantomData<u64>` from the same declaration, so a refusal that called the
-/// parameter a path resolution could name would send the reader to the wrong fix.
-/// clap_builder's four `#[derive(Debug)]` walls are all this shape.
+/// A shape whose rustc name this build cannot spell — a trait object — is refused
+/// by class, with a code, rather than printed as a plausible-looking wrong name.
 #[test]
-fn a_type_parameter_argument_is_refused_as_a_parameter_not_as_a_path() {
-    const SHAPES: [(&str, &str); 2] = [
-        // These names key the scratch directory the helper stages, and the names
-        // the named-type test above uses are its own: two tests in one process
-        // share a pid, so a repeated name hands one test the other's output when
-        // the file runs at CI's default parallelism.
-        ("a parameter", "PhantomData<T>"),
-        ("a parameter behind a reference", "PhantomData<&'static T>"),
-    ];
-    for (shape, field) in SHAPES {
-        // The instantiation is written as a typed `let`, not a turbofish: the
-        // shape under test is the derive's text, and a construction this build
-        // refuses for its own reason would make the assertion pass vacuously.
-        let source = format!(
-            "use core::marker::PhantomData;\n#[derive(Debug)]\nstruct P<T>({field});\nfn main() {{ let a: P<u8> = P(PhantomData); println!(\"{{:?}}\", a); }}\n"
-        );
-        let (status, stdout, _, stderr) = compile(&source, &shape.replace(' ', "-"));
-        assert_eq!(
-            status,
-            Some(1),
-            "{shape}: a parameter argument is a refusal: status {status:?} stdout {stdout:?} stderr {stderr}"
-        );
-        assert!(!stderr.contains("panicked at"), "{shape}: the compiler panicked:\n{stderr}");
-        assert!(stderr.contains("BUSTY002"), "{shape}: the refusal carries its code:\n{stderr}");
-        assert!(
-            stderr.contains("`T` is a type parameter"),
-            "{shape}: the refusal names the parameter as one:\n{stderr}"
-        );
-        assert!(
-            !stderr.contains("only resolution knows"),
-            "{shape}: a parameter is not a path resolution holds, so the sentence may not claim one:\n{stderr}"
-        );
-    }
+fn a_phantom_argument_no_build_can_spell_is_refused_not_guessed() {
+    let source = "\
+use core::marker::PhantomData;
+#[derive(Debug)]
+struct S(PhantomData<&'static dyn core::fmt::Debug>);
+fn main() {}
+";
+    let (status, stdout, _, stderr) = compile(source, "dyn-object");
+    assert_eq!(status, Some(1), "a trait object is a refusal: status {status:?} stdout {stdout:?} stderr {stderr}");
+    assert!(!stderr.contains("panicked at"), "the compiler panicked:\n{stderr}");
+    assert!(stderr.contains("BUSTY002"), "the refusal carries its code:\n{stderr}");
+    assert!(stderr.contains("a trait object"), "the refusal names the class:\n{stderr}");
 }
 
 /// The control: an argument the source spells is the text rustc's `type_name`

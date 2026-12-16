@@ -307,6 +307,10 @@ pub enum Rvalue {
     /// The block is sized `len * size_of::<T>()` at run time, so the length being
     /// copied is a word of the value rather than a constant of the type.
     BoxSliceFrom(Operand),
+    /// A `Box<[T; N]>` where a `Box<[T]>` is wanted: the block's address the box
+    /// already holds, beside the length its type fixes. Nothing is allocated,
+    /// copied or freed — the pair is the block's one owner where the box was.
+    BoxUnsize { value: Operand, len: u64 },
     /// `slice.to_vec()`: one block holding a copy of the slice's elements, as the
     /// block, length and capacity a `Vec<T>` is.
     VecFromSlice(Operand),
@@ -600,6 +604,7 @@ fn operands_of(rvalue: &Rvalue) -> Vec<&Operand> {
         | Rvalue::Heap(operand)
         | Rvalue::Deref(operand)
         | Rvalue::BoxSliceFrom(operand)
+        | Rvalue::BoxUnsize { value: operand, .. }
         | Rvalue::VecFromSlice(operand) => {
             vec![operand]
         }
@@ -4360,6 +4365,21 @@ impl Builder<'_> {
                 self.assign(temp, Rvalue::Use(value));
                 Ok(Operand::Copy(temp))
             }
+            // `Box<[T; N]>` where a `Box<[T]>` was wanted: the address the box
+            // holds beside the length the array's type fixed. The block does not
+            // move and is not copied — the pair owns it from here, so a binding the
+            // expression named gives its box up exactly as `into_raw`'s does.
+            TExprKind::BoxUnsize { value: inner, len } => {
+                let value = self.lower_expr(inner)?;
+                if let Some(place) = self.place_of_expr(inner) {
+                    if place.projections.is_empty() {
+                        self.set_flag(place.local, false);
+                    }
+                }
+                let temp = self.temp(expr.ty);
+                self.assign(temp, Rvalue::BoxUnsize { value, len: *len });
+                Ok(Operand::Copy(temp))
+            }
             // The object's second word is the table the coercion chose in the
             // checker: the value is one word already, and building the pair moves
             // nothing the value owns.
@@ -7679,6 +7699,7 @@ pub fn borrow_check(mir: &mut MirBody, diags: &mut Diags) -> bool {
                         Rvalue::ClosureFnPtr(operand)
                         | Rvalue::Heap(operand)
                         | Rvalue::BoxSliceFrom(operand)
+                        | Rvalue::BoxUnsize { value: operand, .. }
                         | Rvalue::VecFromSlice(operand)
                         | Rvalue::MakeDyn { value: operand, .. } => read.extend(operand_local(operand)),
                         Rvalue::MakeStr(place) => read.push(place.local),
