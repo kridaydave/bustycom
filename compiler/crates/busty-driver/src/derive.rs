@@ -324,35 +324,17 @@ fn container_of(ty: &TySrc) -> Option<Container<'_>> {
     }
 }
 
-/// Whether the nested walk this build writes for a container's element is one it
-/// can carry out.
-///
-/// An `Option`'s payload is stepped into through a borrow, and a `Box`'s through
-/// its pointee, so either may hold a container in turn — `Option<Option<Str>>` is
-/// the `clap_builder` field this walk was written for, and its three payload
-/// walks (a `String`, an `Option`, a `Vec`) answer the same bytes as rustc's.
-///
-/// A `Vec` or an array whose element is itself a `Vec` is refused rather than
-/// walked: the element a `push` takes there is the inner vector's three words, and
-/// this build copies them out of the temporary the walk built, leaving two owners
-/// of one buffer. Measured, not assumed: `#[derive(Clone)] struct S { f:
-/// Vec<Vec<u32>> }` compiled and `t.f.iter()` freed the same block twice. The
-/// refusal is the safe direction and it is the one this build already took.
-fn nests_soundly(ty: &TySrc) -> bool {
-    match container_of(ty) {
-        Some(Container::Vec(inner)) | Some(Container::Array(inner, _)) => !matches!(container_of(inner), Some(Container::Vec(_))) && nests_soundly(inner),
-        Some(Container::Option(inner)) | Some(Container::Boxed(inner)) => nests_soundly(inner),
-        None => true,
-    }
-}
-
 /// A container whose own element is a container: `Vec<Vec<i32>>`, `Option<Box<T>>`.
 ///
-/// One container at a time is the walk this build writes: the element of a
-/// vector is a number, a `bool`, a `char`, a struct or an enum here, so a vector
-/// of vectors is refused by the type itself, and a derive that wrote the nested
-/// walk would be an impl that does not compile. Refused by name, naming the
-/// derive and the field's type.
+/// The walks that read an element by copying it out of a reference keep the
+/// refusal: `PartialEq`, `Ord`, `PartialOrd` and `Hash` bind a payload through a
+/// borrow and copy it, so a `String` or a `Vec` payload has no comparison there
+/// and the derive that wrote one would be an impl that does not compile. Refused
+/// by name, naming the derive and the field's type.
+///
+/// `Debug` and `Clone` do not come through here any more: printing only borrows
+/// what it reads, and a clone walks an element of any shape into a value of its
+/// own, so both step into the element at every depth.
 fn nested_container(holder: &str, trait_name: &str, ty: &TySrc) -> Refusal {
     Refusal::not_built(format!(
         "a `#[derive({trait_name})]` on `{holder}` with a field of type {}: this build walks one container at a time, and an element that is itself a container has no element-wise {trait_name} here",
@@ -452,9 +434,6 @@ fn clone_value(holder: &str, ty: &TySrc, place: &str) -> Result<String, Refusal>
     }
     if let Some(container) = container_of(ty) {
         let inner = container.inner();
-        if !nests_soundly(ty) {
-            return Err(nested_container(holder, "Clone", ty));
-        }
         return Ok(match container {
             // The chain's item is the reference `iter()` hands, so an element this
             // build copies is taken out of it by `cloned` and one it does not is
@@ -500,7 +479,11 @@ fn clone_value(holder: &str, ty: &TySrc, place: &str) -> Result<String, Refusal>
             Container::Array(_, len) => {
                 // A text element is borrowed into a local before its view is
                 // taken: `as_str` on an element read out of an index is refused by
-                // name, and the borrow is the place the view is of.
+                // name, and the borrow is the place the view is of. An element that
+                // is itself a container is borrowed for the same reason and one of
+                // its own: the clone of a container is an expression over a place,
+                // and reading the slot by value would move an array that is not
+                // `Copy` out of the field (`[Vec<i64>; 2]`).
                 let mut lets = String::new();
                 let mut values = Vec::new();
                 for index in 0..len {
@@ -508,6 +491,9 @@ fn clone_value(holder: &str, ty: &TySrc, place: &str) -> Result<String, Refusal>
                     if is_string(inner) {
                         lets.push_str(&format!("let __e{index} = &{element}; "));
                         values.push(format!("String::from(__e{index}.as_str())"));
+                    } else if container_of(inner).is_some() {
+                        lets.push_str(&format!("let __e{index} = &{element}; "));
+                        values.push(clone_element(holder, inner, &format!("__e{index}"))?);
                     } else {
                         values.push(clone_element(holder, inner, &element)?);
                     }
@@ -1535,15 +1521,16 @@ fn debug_check(shape: &Shape, ty: &TySrc) -> Result<(), Refusal> {
             // by element exactly as the array itself does. A *struct* behind the box
             // does not come out this way — a `Box<Inner<T>>` field refuses later, at
             // the place rule ("moving a value out of a box reached through a field"),
-            // which is a gap of its own and not a promise this check makes. One
-            // container inside another that is not a box on either side keeps the
-            // refusal by name.
-            if container_of(container.inner()).is_some()
-                && !matches!(&container, Container::Boxed(_))
-                && !matches!(container_of(container.inner()), Some(Container::Boxed(_)))
-            {
-                return Err(nested_container(holder, "Debug", ty));
-            }
+            // which is a gap of its own and not a promise this check makes.
+            //
+            // One container inside another is looked through rather than refused:
+            // printing reads nothing it owns, so the walk that prints a vector's
+            // element prints a vector's element again as deep as the type nests —
+            // `Vec<Vec<AnyValue>>` is `clap_builder`'s `MatchedArg.vals`, and
+            // `Option<Option<Str>>` its `Arg::help_heading`. What a container's
+            // element may itself contain is this recursion's question, not a
+            // boundary: `[Vec<i64>; 2]` prints by borrowing each slot, and the
+            // element of a `Vec` arrives as the reference its `iter` hands.
             debug_check(shape, container.inner())
         }
         None => match ty {
@@ -1640,7 +1627,19 @@ fn debug_value(
                 if index > 0 {
                     lines.push(format!("{pad}f.write_str(\", \");"));
                 }
-                debug_value(shape, inner, &format!("{place}[{index}]"), lines, depth, names)?;
+                // An element that is itself a container is borrowed first: the
+                // slot's own place (`self.field[0]`) is what a scalar's `{:?}`
+                // reads, and a container's walk wants the reference its `iter`
+                // or its `match` reads through — `[Vec<i64>; 2]` is the field
+                // this arm is written for.
+                match container_of(inner).is_some() {
+                    true => {
+                        let borrow = names.next("e");
+                        lines.push(format!("{pad}let {borrow} = &{place}[{index}];"));
+                        debug_value(shape, inner, &format!("(*{borrow})"), lines, depth, names)?;
+                    }
+                    false => debug_value(shape, inner, &format!("{place}[{index}]"), lines, depth, names)?,
+                }
             }
             lines.push(format!("{pad}f.write_str(\"]\");"));
         }
@@ -1681,7 +1680,12 @@ fn debug_value(
                 lines.push(format!("{pad}let mut {first}: bool = true;"));
                 lines.push(format!("{pad}for {item} in {place}.iter() {{"));
                 lines.push(format!("{pad}    if {first} {{ {first} = false; }} else {{ f.write_str(\", \"); }}"));
-                debug_value(shape, elem, &item, lines, depth + 1, names)?;
+                // The loop hands a reference, so a container element is walked
+                // through its pointee and a scalar element prints the reference.
+                match container_of(elem).is_some() {
+                    true => debug_value(shape, elem, &format!("(*{item})"), lines, depth + 1, names)?,
+                    false => debug_value(shape, elem, &item, lines, depth + 1, names)?,
+                }
                 lines.push(format!("{pad}}}"));
                 lines.push(format!("{pad}f.write_str(\"]\");"));
             }
