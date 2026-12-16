@@ -1400,6 +1400,64 @@ fn a_generic_trait_impl_of_a_dependency_is_refused_by_name() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A method the image **withholds** is a name the dependency exports and this
+/// dependent cannot reach, in two shapes: one that declares type parameters of its
+/// own (`Buffer::format<F>`) and one whose signature names a type only its own crate
+/// can spell (`Holder::peek`). Both are refused in the shape that withheld them, at
+/// both positions a call is written — a method call and a path call — because `E0599`
+/// would say the method does not exist, which is false about a program rustc compiles.
+#[test]
+fn a_withheld_method_of_a_dependency_is_refused_by_name() {
+    let dir = scratch("withheld-method");
+    compile_dependency(
+        &dir,
+        "pub struct Buffer { n: i64 }\n\
+         struct Hidden { v: i64 }\n\
+         pub struct Holder { pub v: i64 }\n\
+         impl Buffer {\n\
+             pub fn new() -> Buffer { Buffer { n: 7 } }\n\
+             pub fn count(&self) -> i64 { self.n }\n\
+             pub fn format<F: Copy>(&mut self, f: F) -> i64 { let _ = f; self.n }\n\
+         }\n\
+         impl Holder {\n\
+             pub fn peek(&self) -> Hidden { Hidden { v: self.v } }\n\
+         }\n",
+    );
+    for (what, source, shape) in [
+        (
+            "a method call to a generic method",
+            "fn main() { let mut b = dep::Buffer::new(); let _ = b.format(1.0f64); }\n",
+            "which is generic, and this build's metadata carries no generic items",
+        ),
+        (
+            "a path call to a generic method",
+            "fn main() { let mut b = dep::Buffer::new(); let _ = dep::Buffer::format(&mut b, 1.0f64); }\n",
+            "which is generic, and this build's metadata carries no generic items",
+        ),
+        (
+            "a path call to a method whose return type is unspellable",
+            "fn main() { let h = dep::Holder { v: 3 }; let _ = dep::Holder::peek(&h); }\n",
+            "which is of a shape this build's metadata image has no spelling for",
+        ),
+    ] {
+        let (code, stderr) = compile_dependent(&dir, source);
+        assert_ne!(code, Some(0), "{what} is not in the image:\n{stderr}");
+        assert!(
+            stderr.contains("`dep` exports `") && stderr.contains(shape),
+            "{what} is refused by the shape that withheld it:\n{stderr}"
+        );
+        assert!(
+            !stderr.contains("no method named") && !stderr.contains("no function or associated item named"),
+            "{what} does not claim the method is missing:\n{stderr}"
+        );
+    }
+    let (code, stderr) = compile_dependent(&dir, "fn main() { let b = dep::Buffer::new(); println!(\"{}\", b.count()); }\n");
+    assert_eq!(code, Some(0), "a method the image carries still resolves:\n{stderr}");
+    let output = Command::new(dir.join("out").join("app")).output().expect("the program runs");
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "7\n");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// An `impl` of a **shipped** trait crosses: the derive's own body and symbol are in
 /// the dependency, the image carries it as a `trait-method` row under the name a
 /// program writes (`Clone`), and a dependent's `s.clone()` runs it. Both shapes —

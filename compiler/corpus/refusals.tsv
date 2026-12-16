@@ -166,7 +166,6 @@ derive_eq_without_partial_eq.rs	E0277	can't compare `Tag` with `Tag`
 derive_copy_unbounded_parameter.rs	E0204	the trait `Copy` cannot be implemented for this type
 derive_clone_vec_of_not_clone.rs	E0277	the trait bound `Plain: Clone` is not satisfied
 derive_debug_vec_of_not_debug.rs	E0277	the trait bound `Plain: Debug` is not satisfied
-derive_clone_nested_container.rs	BUSTY002	walks one container at a time
 derive_debug_box_of_struct.rs	E0277	the trait bound `Plain: Debug` is not satisfied
 derive_copy_without_clone_impl.rs	E0277	the trait bound `Tag: Clone` is not satisfied
 copy_generic_bound_failed.rs	E0382	moved value: `w`
@@ -264,6 +263,7 @@ projection_bound_ambiguous.rs	E0282	type annotations needed
 path_call_bound_ambiguous.rs	E0282	type annotations needed
 is_x86_feature_detected_unknown.rs	BUSTY002	has no `cpuid` bit for
 option_is_some_and_moves.rs	E0382	use of moved value: `o`
+copy_bound_exclusive_borrow_impl.rs	E0277	the trait bound `&mut u8: Copy` is not satisfied
 impl_foreign_trait_for_array.rs	E0117	only traits defined in the current crate can be implemented
 impl_foreign_trait_for_reference.rs	E0117	only traits defined in the current crate can be implemented
 impl_foreign_trait_for_box.rs	E0117	only traits defined in the current crate can be implemented

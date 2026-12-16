@@ -324,40 +324,21 @@ fn container_of(ty: &TySrc) -> Option<Container<'_>> {
     }
 }
 
-/// Whether the nested walk this build writes for a container's element is one it
-/// can carry out.
+/// The expression a comparison, an order or a hash reads a variant payload as.
 ///
-/// An `Option`'s payload is stepped into through a borrow, and a `Box`'s through
-/// its pointee, so either may hold a container in turn — `Option<Option<Str>>` is
-/// the `clap_builder` field this walk was written for, and its three payload
-/// walks (a `String`, an `Option`, a `Vec`) answer the same bytes as rustc's.
-///
-/// A `Vec` or an array whose element is itself a `Vec` is refused rather than
-/// walked: the element a `push` takes there is the inner vector's three words, and
-/// this build copies them out of the temporary the walk built, leaving two owners
-/// of one buffer. Measured, not assumed: `#[derive(Clone)] struct S { f:
-/// Vec<Vec<u32>> }` compiled and `t.f.iter()` freed the same block twice. The
-/// refusal is the safe direction and it is the one this build already took.
-fn nests_soundly(ty: &TySrc) -> bool {
-    match container_of(ty) {
-        Some(Container::Vec(inner)) | Some(Container::Array(inner, _)) => !matches!(container_of(inner), Some(Container::Vec(_))) && nests_soundly(inner),
-        Some(Container::Option(inner)) | Some(Container::Boxed(inner)) => nests_soundly(inner),
-        None => true,
+/// A payload is bound by reference out of `match self` (`String` and every
+/// container included), so the binding is `&payload` and the walk's own
+/// statements want the payload: `(*v0)` is the place it was matched out of, read
+/// where it lies. Comparing the binding instead would compare two references —
+/// which the operator answers for `==` and a hash method answers by forwarding,
+/// but not for `<` on a borrowed `String`, and never by walking a container's
+/// elements. A payload this build binds by value (`&str`, a slice) is already the
+/// value the walk read.
+fn payload_place(ty: &TySrc, bind: &str) -> String {
+    match payload_binds_by_reference(ty) {
+        true => format!("(*{bind})"),
+        false => bind.to_owned(),
     }
-}
-
-/// A container whose own element is a container: `Vec<Vec<i32>>`, `Option<Box<T>>`.
-///
-/// One container at a time is the walk this build writes: the element of a
-/// vector is a number, a `bool`, a `char`, a struct or an enum here, so a vector
-/// of vectors is refused by the type itself, and a derive that wrote the nested
-/// walk would be an impl that does not compile. Refused by name, naming the
-/// derive and the field's type.
-fn nested_container(holder: &str, trait_name: &str, ty: &TySrc) -> Refusal {
-    Refusal::not_built(format!(
-        "a `#[derive({trait_name})]` on `{holder}` with a field of type {}: this build walks one container at a time, and an element that is itself a container has no element-wise {trait_name} here",
-        describe(ty)
-    ))
 }
 
 /// The names a derive's own statements bind, so two containers in one body do
@@ -452,9 +433,6 @@ fn clone_value(holder: &str, ty: &TySrc, place: &str) -> Result<String, Refusal>
     }
     if let Some(container) = container_of(ty) {
         let inner = container.inner();
-        if !nests_soundly(ty) {
-            return Err(nested_container(holder, "Clone", ty));
-        }
         return Ok(match container {
             // The chain's item is the reference `iter()` hands, so an element this
             // build copies is taken out of it by `cloned` and one it does not is
@@ -500,7 +478,11 @@ fn clone_value(holder: &str, ty: &TySrc, place: &str) -> Result<String, Refusal>
             Container::Array(_, len) => {
                 // A text element is borrowed into a local before its view is
                 // taken: `as_str` on an element read out of an index is refused by
-                // name, and the borrow is the place the view is of.
+                // name, and the borrow is the place the view is of. An element that
+                // is itself a container is borrowed for the same reason and one of
+                // its own: the clone of a container is an expression over a place,
+                // and reading the slot by value would move an array that is not
+                // `Copy` out of the field (`[Vec<i64>; 2]`).
                 let mut lets = String::new();
                 let mut values = Vec::new();
                 for index in 0..len {
@@ -508,6 +490,9 @@ fn clone_value(holder: &str, ty: &TySrc, place: &str) -> Result<String, Refusal>
                     if is_string(inner) {
                         lets.push_str(&format!("let __e{index} = &{element}; "));
                         values.push(format!("String::from(__e{index}.as_str())"));
+                    } else if container_of(inner).is_some() {
+                        lets.push_str(&format!("let __e{index} = &{element}; "));
+                        values.push(clone_element(holder, inner, &format!("__e{index}"))?);
                     } else {
                         values.push(clone_element(holder, inner, &element)?);
                     }
@@ -691,12 +676,12 @@ fn copy_impl(shape: &Shape) -> Result<String, Refusal> {
 /// for an enum the variant pair first.
 fn partial_eq_impl(shape: &Shape) -> Result<String, Refusal> {
     let (generics, self_ty) = generics_of(shape, "PartialEq")?;
+    let params: Vec<String> = shape.generics().params.iter().filter(|param| !param.is_const).map(|param| param.name.clone()).collect();
     if let Shape::Enum(enumeration) = shape {
-        return eq_enum(enumeration, &generics, &self_ty);
+        return eq_enum(enumeration, &generics, &self_ty, &params);
     }
     let mut lines = Vec::new();
     let mut names = Names::default();
-    let params: Vec<String> = shape.generics().params.iter().filter(|param| !param.is_const).map(|param| param.name.clone()).collect();
     for field in struct_fields(shape) {
         eq_value(shape.name(), &field.ty, &place("self", field), &place("other", field), &mut lines, 0, &mut names, &params)?;
     }
@@ -745,6 +730,47 @@ fn element_operands(
     (format!("{a}.as_str()"), format!("{b}.as_str()"))
 }
 
+/// The two operand expressions for one element of a container that is itself a
+/// container.
+///
+/// A nested element is borrowed into a row of its own before the walk steps into
+/// it: `&v[i][j]` — a borrow of a place that is itself an index — is refused by
+/// name here, while `&v[i]` is a borrow of an index and `&row[j]` of the row
+/// local. The row is the element's own place, so the walk reads it where it lies
+/// and nothing is copied out of it.
+fn row_operands(
+    pad: &str,
+    left: &str,
+    right: &str,
+    index: &str,
+    lines: &mut Vec<String>,
+    names: &mut Names,
+) -> (String, String) {
+    let a = names.next("r");
+    let b = names.next("r");
+    lines.push(format!("{pad}let {a} = &{left}[{index}];"));
+    lines.push(format!("{pad}let {b} = &{right}[{index}];"));
+    (format!("(*{a})"), format!("(*{b})"))
+}
+
+/// One element of a container, borrowed the way its own shape needs: a nested
+/// container through a row of its own, text through its `&str` view, and anything
+/// else as the place the index names.
+fn slot_operands(
+    pad: &str,
+    inner: &TySrc,
+    left: &str,
+    right: &str,
+    index: &str,
+    lines: &mut Vec<String>,
+    names: &mut Names,
+) -> (String, String) {
+    if container_of(inner).is_some() {
+        return row_operands(pad, left, right, index, lines, names);
+    }
+    element_operands(pad, inner, &format!("{left}[{index}]"), &format!("{right}[{index}]"), lines, names)
+}
+
 /// The operand expression for a payload matched through a reference: it is
 /// already a place, so a text payload reads as its `&str` view directly.
 fn payload_operand(ty: &TySrc, expr: &str) -> String {
@@ -776,9 +802,6 @@ fn eq_value(
     let pad = " ".repeat(8 + depth * 4);
     if let Some(container) = container_of(ty) {
         let inner = container.inner();
-        if container_of(inner).is_some() && !matches!(&container, Container::Boxed(_)) && !matches!(container_of(inner), Some(Container::Boxed(_))) {
-            return Err(nested_container(holder, "PartialEq", ty));
-        }
         match container {
             Container::Vec(_) => {
                 comparable(holder, inner, "PartialEq")?;
@@ -787,14 +810,8 @@ fn eq_value(
                 lines.push(format!("{pad}let mut {index}: usize = 0;"));
                 lines.push(format!("{pad}while {index} < {left}.len() {{"));
                 let inner_pad = format!("{pad}    ");
-                let (element_left, element_right) = element_operands(
-                    &inner_pad,
-                    inner,
-                    &format!("{left}[{index}]"),
-                    &format!("{right}[{index}]"),
-                    lines,
-                    names,
-                );
+                let (element_left, element_right) =
+                    slot_operands(&inner_pad, inner, left, right, &index.to_string(), lines, names);
                 eq_value(holder, inner, &element_left, &element_right, lines, depth + 1, names, params)?;
                 lines.push(format!("{pad}    {index} = {index} + 1;"));
                 lines.push(format!("{pad}}}"));
@@ -802,14 +819,7 @@ fn eq_value(
             Container::Array(_, len) => {
                 comparable(holder, inner, "PartialEq")?;
                 for index in 0..len {
-                    let (element_left, element_right) = element_operands(
-                        &pad,
-                        inner,
-                        &format!("{left}[{index}]"),
-                        &format!("{right}[{index}]"),
-                        lines,
-                        names,
-                    );
+                    let (element_left, element_right) = slot_operands(&pad, inner, left, right, &index.to_string(), lines, names);
                     eq_value(holder, inner, &element_left, &element_right, lines, depth, names, params)?;
                 }
             }
@@ -900,29 +910,37 @@ fn comparable(holder: &str, ty: &TySrc, trait_name: &str) -> Result<(), Refusal>
     }
 }
 
-fn eq_enum(enumeration: &EnumTree, generics: &str, self_ty: &str) -> Result<String, Refusal> {
+fn eq_enum(enumeration: &EnumTree, generics: &str, self_ty: &str, params: &[String]) -> Result<String, Refusal> {
     let mut arms = Vec::new();
+    let mut names = Names::default();
     for variant in &enumeration.variants {
         let mut left = Vec::new();
         let mut right = Vec::new();
-        let mut compares = Vec::new();
         for field in &variant.fields {
-            if !copied(&field.ty) && !binds_through_ref(&field.ty) {
-                return Err(Refusal::not_built(format!(
-                    "a `#[derive(PartialEq)]` on enum `{}` with a payload of type {} in `{}`: this build binds a payload through a reference by copying it, so only a copied type can be compared there",
-                    enumeration.name,
-                    describe(&field.ty),
-                    variant.name
-                )));
-            }
             left.push(format!("a{}", field.index));
             right.push(format!("b{}", field.index));
-            compares.push(format!("a{} == b{}", field.index, field.index));
         }
         let pattern = variant_pattern(&enumeration.name, variant, &left);
-        let equality = match compares.is_empty() {
+        // A payload is compared by the same walk a field of its type is: the
+        // payload bound by reference is read where it lies, so a `String` or a
+        // container of them compares without a copy, and a payload that is itself
+        // a container is stepped into rather than refused.
+        let mut lines = Vec::new();
+        for field in &variant.fields {
+            eq_value(
+                &enumeration.name,
+                &field.ty,
+                &payload_place(&field.ty, &format!("a{}", field.index)),
+                &payload_place(&field.ty, &format!("b{}", field.index)),
+                &mut lines,
+                3,
+                &mut names,
+                params,
+            )?;
+        }
+        let equality = match lines.is_empty() {
             true => "true".to_owned(),
-            false => compares.join(" && "),
+            false => format!("{{\n{}\n                    true\n                }}", lines.join("\n")),
         };
         arms.push(format!(
             "            {pattern} => match other {{\n                {} => {equality},\n                _ => false,\n            }},",
@@ -1031,9 +1049,6 @@ fn ord_value(
     let pad = " ".repeat(8 + depth * 4);
     if let Some(container) = container_of(ty) {
         let inner = container.inner();
-        if container_of(inner).is_some() && !matches!(&container, Container::Boxed(_)) && !matches!(container_of(inner), Some(Container::Boxed(_))) {
-            return Err(nested_container(holder, "Ord", ty));
-        }
         match container {
             Container::Vec(_) => {
                 ordered(holder, inner, "Ord")?;
@@ -1041,14 +1056,8 @@ fn ord_value(
                 lines.push(format!("{pad}let mut {index}: usize = 0;"));
                 lines.push(format!("{pad}while {index} < {left}.len() && {index} < {right}.len() {{"));
                 let inner_pad = format!("{pad}    ");
-                let (element_left, element_right) = element_operands(
-                    &inner_pad,
-                    inner,
-                    &format!("{left}[{index}]"),
-                    &format!("{right}[{index}]"),
-                    lines,
-                    names,
-                );
+                let (element_left, element_right) =
+                    slot_operands(&inner_pad, inner, left, right, &index.to_string(), lines, names);
                 ord_value(holder, inner, &element_left, &element_right, lines, depth + 1, names)?;
                 lines.push(format!("{pad}    {index} = {index} + 1;"));
                 lines.push(format!("{pad}}}"));
@@ -1058,14 +1067,7 @@ fn ord_value(
             Container::Array(_, len) => {
                 ordered(holder, inner, "Ord")?;
                 for index in 0..len {
-                    let (element_left, element_right) = element_operands(
-                        &pad,
-                        inner,
-                        &format!("{left}[{index}]"),
-                        &format!("{right}[{index}]"),
-                        lines,
-                        names,
-                    );
+                    let (element_left, element_right) = slot_operands(&pad, inner, left, right, &index.to_string(), lines, names);
                     ord_value(holder, inner, &element_left, &element_right, lines, depth, names)?;
                 }
             }
@@ -1154,6 +1156,7 @@ fn ordered(holder: &str, ty: &TySrc, trait_name: &str) -> Result<(), Refusal> {
 
 fn ord_enum(enumeration: &EnumTree, generics: &str, self_ty: &str) -> Result<String, Refusal> {
     let mut arms = Vec::new();
+    let mut names = Names::default();
     for (index, variant) in enumeration.variants.iter().enumerate() {
         let mut binds = Vec::new();
         for field in &variant.fields {
@@ -1170,14 +1173,6 @@ fn ord_enum(enumeration: &EnumTree, generics: &str, self_ty: &str) -> Result<Str
                         variant.name
                     ),
                 ));
-            }
-            if !copied(&field.ty) && !binds_through_ref(&field.ty) {
-                return Err(Refusal::not_built(format!(
-                    "a `#[derive(Ord)]` on enum `{}` with a payload of type {} in `{}`: this build binds a payload through a reference by copying it, so only a copied type can be ordered there",
-                    enumeration.name,
-                    describe(&field.ty),
-                    variant.name
-                )));
             }
             binds.push(format!("a{}", field.index));
         }
@@ -1196,14 +1191,23 @@ fn ord_enum(enumeration: &EnumTree, generics: &str, self_ty: &str) -> Result<Str
                 std::cmp::Ordering::Less => "core::cmp::Ordering::Greater".to_owned(),
                 std::cmp::Ordering::Greater => "core::cmp::Ordering::Less".to_owned(),
                 std::cmp::Ordering::Equal => {
+                    // A payload is ordered by the same walk a field of its type
+                    // is, read where the match bound it.
                     let mut lines = Vec::new();
-                    for b in 0..binds.len() {
-                        lines.push(format!("if a{b} < b{b} {{ return core::cmp::Ordering::Less; }}"));
-                        lines.push(format!("if b{b} < a{b} {{ return core::cmp::Ordering::Greater; }}"));
+                    for field in &variant.fields {
+                        ord_value(
+                            &enumeration.name,
+                            &field.ty,
+                            &payload_place(&field.ty, &format!("a{}", field.index)),
+                            &payload_place(&field.ty, &format!("b{}", field.index)),
+                            &mut lines,
+                            3,
+                            &mut names,
+                        )?;
                     }
                     match lines.is_empty() {
                         true => "core::cmp::Ordering::Equal".to_owned(),
-                        false => format!("{{ {} core::cmp::Ordering::Equal }}", lines.join(" ")),
+                        false => format!("{{\n{}\n                    core::cmp::Ordering::Equal\n                }}", lines.join("\n")),
                     }
                 }
             };
@@ -1267,9 +1271,6 @@ fn lt_value(
     }
     if let Some(container) = container_of(ty) {
         let inner = container.inner();
-        if container_of(inner).is_some() && !matches!(&container, Container::Boxed(_)) && !matches!(container_of(inner), Some(Container::Boxed(_))) {
-            return Err(nested_container(holder, "PartialOrd", ty));
-        }
         match container {
             Container::Vec(_) => {
                 ordered(holder, inner, "PartialOrd")?;
@@ -1277,14 +1278,8 @@ fn lt_value(
                 lines.push(format!("{pad}let mut {index}: usize = 0;"));
                 lines.push(format!("{pad}while {index} < {left}.len() && {index} < {right}.len() {{"));
                 let inner_pad = format!("{pad}    ");
-                let (element_left, element_right) = element_operands(
-                    &inner_pad,
-                    inner,
-                    &format!("{left}[{index}]"),
-                    &format!("{right}[{index}]"),
-                    lines,
-                    names,
-                );
+                let (element_left, element_right) =
+                    slot_operands(&inner_pad, inner, left, right, &index.to_string(), lines, names);
                 lt_value(holder, inner, &element_left, &element_right, lines, depth + 1, names)?;
                 lines.push(format!("{pad}    {index} = {index} + 1;"));
                 lines.push(format!("{pad}}}"));
@@ -1294,14 +1289,7 @@ fn lt_value(
             Container::Array(_, len) => {
                 ordered(holder, inner, "PartialOrd")?;
                 for index in 0..len {
-                    let (element_left, element_right) = element_operands(
-                        &pad,
-                        inner,
-                        &format!("{left}[{index}]"),
-                        &format!("{right}[{index}]"),
-                        lines,
-                        names,
-                    );
+                    let (element_left, element_right) = slot_operands(&pad, inner, left, right, &index.to_string(), lines, names);
                     lt_value(holder, inner, &element_left, &element_right, lines, depth, names)?;
                 }
             }
@@ -1363,6 +1351,7 @@ fn float_in(ty: &TySrc) -> Option<&'static str> {
 
 fn partial_ord_enum(enumeration: &EnumTree, generics: &str, self_ty: &str) -> Result<String, Refusal> {
     let mut arms = Vec::new();
+    let mut names = Names::default();
     for (index, variant) in enumeration.variants.iter().enumerate() {
         let mut binds = Vec::new();
         for field in &variant.fields {
@@ -1374,14 +1363,6 @@ fn partial_ord_enum(enumeration: &EnumTree, generics: &str, self_ty: &str) -> Re
                     "a `#[derive(PartialOrd)]` on enum `{}` with a payload of type `{}` in `{}`: rustc's `partial_cmp` answers nothing for a `NaN` pair, and this build's `PartialOrd` — `lt`/`le`/`gt`/`ge`, with no `Option<Ordering>` to answer in — would answer `Equal`. Refused rather than answered wrongly",
                     enumeration.name,
                     float.name(),
-                    variant.name
-                )));
-            }
-            if !copied(&field.ty) && !binds_through_ref(&field.ty) {
-                return Err(Refusal::not_built(format!(
-                    "a `#[derive(PartialOrd)]` on enum `{}` with a payload of type {} in `{}`: this build binds a payload through a reference by copying it, so only a copied type can be ordered there",
-                    enumeration.name,
-                    describe(&field.ty),
                     variant.name
                 )));
             }
@@ -1399,14 +1380,23 @@ fn partial_ord_enum(enumeration: &EnumTree, generics: &str, self_ty: &str) -> Re
                 std::cmp::Ordering::Less => "false".to_owned(),
                 std::cmp::Ordering::Greater => "true".to_owned(),
                 std::cmp::Ordering::Equal => {
+                    // A payload's `lt` is the same walk a field of its type takes,
+                    // read where the match bound it.
                     let mut lines = Vec::new();
-                    for b in 0..binds.len() {
-                        lines.push(format!("if a{b} < b{b} {{ return true; }}"));
-                        lines.push(format!("if b{b} < a{b} {{ return false; }}"));
+                    for field in &variant.fields {
+                        lt_value(
+                            &enumeration.name,
+                            &field.ty,
+                            &payload_place(&field.ty, &format!("a{}", field.index)),
+                            &payload_place(&field.ty, &format!("b{}", field.index)),
+                            &mut lines,
+                            3,
+                            &mut names,
+                        )?;
                     }
                     match lines.is_empty() {
                         true => "false".to_owned(),
-                        false => format!("{{ {} false }}", lines.join(" ")),
+                        false => format!("{{\n{}\n                    false\n                }}", lines.join("\n")),
                     }
                 }
             };
@@ -1535,15 +1525,16 @@ fn debug_check(shape: &Shape, ty: &TySrc) -> Result<(), Refusal> {
             // by element exactly as the array itself does. A *struct* behind the box
             // does not come out this way — a `Box<Inner<T>>` field refuses later, at
             // the place rule ("moving a value out of a box reached through a field"),
-            // which is a gap of its own and not a promise this check makes. One
-            // container inside another that is not a box on either side keeps the
-            // refusal by name.
-            if container_of(container.inner()).is_some()
-                && !matches!(&container, Container::Boxed(_))
-                && !matches!(container_of(container.inner()), Some(Container::Boxed(_)))
-            {
-                return Err(nested_container(holder, "Debug", ty));
-            }
+            // which is a gap of its own and not a promise this check makes.
+            //
+            // One container inside another is looked through rather than refused:
+            // printing reads nothing it owns, so the walk that prints a vector's
+            // element prints a vector's element again as deep as the type nests —
+            // `Vec<Vec<AnyValue>>` is `clap_builder`'s `MatchedArg.vals`, and
+            // `Option<Option<Str>>` its `Arg::help_heading`. What a container's
+            // element may itself contain is this recursion's question, not a
+            // boundary: `[Vec<i64>; 2]` prints by borrowing each slot, and the
+            // element of a `Vec` arrives as the reference its `iter` hands.
             debug_check(shape, container.inner())
         }
         None => match ty {
@@ -1640,7 +1631,19 @@ fn debug_value(
                 if index > 0 {
                     lines.push(format!("{pad}f.write_str(\", \");"));
                 }
-                debug_value(shape, inner, &format!("{place}[{index}]"), lines, depth, names)?;
+                // An element that is itself a container is borrowed first: the
+                // slot's own place (`self.field[0]`) is what a scalar's `{:?}`
+                // reads, and a container's walk wants the reference its `iter`
+                // or its `match` reads through — `[Vec<i64>; 2]` is the field
+                // this arm is written for.
+                match container_of(inner).is_some() {
+                    true => {
+                        let borrow = names.next("e");
+                        lines.push(format!("{pad}let {borrow} = &{place}[{index}];"));
+                        debug_value(shape, inner, &format!("(*{borrow})"), lines, depth, names)?;
+                    }
+                    false => debug_value(shape, inner, &format!("{place}[{index}]"), lines, depth, names)?,
+                }
             }
             lines.push(format!("{pad}f.write_str(\"]\");"));
         }
@@ -1681,7 +1684,12 @@ fn debug_value(
                 lines.push(format!("{pad}let mut {first}: bool = true;"));
                 lines.push(format!("{pad}for {item} in {place}.iter() {{"));
                 lines.push(format!("{pad}    if {first} {{ {first} = false; }} else {{ f.write_str(\", \"); }}"));
-                debug_value(shape, elem, &item, lines, depth + 1, names)?;
+                // The loop hands a reference, so a container element is walked
+                // through its pointee and a scalar element prints the reference.
+                match container_of(elem).is_some() {
+                    true => debug_value(shape, elem, &format!("(*{item})"), lines, depth + 1, names)?,
+                    false => debug_value(shape, elem, &item, lines, depth + 1, names)?,
+                }
                 lines.push(format!("{pad}}}"));
                 lines.push(format!("{pad}f.write_str(\"]\");"));
             }
@@ -1869,14 +1877,6 @@ fn hash_impl(shape: &Shape) -> Result<String, Refusal> {
             for (index, variant) in enumeration.variants.iter().enumerate() {
                 let mut binds = Vec::new();
                 for field in &variant.fields {
-                    if !copied(&field.ty) && !binds_through_ref(&field.ty) {
-                        return Err(Refusal::not_built(format!(
-                            "a `#[derive(Hash)]` on enum `{}` with a payload of type {} in `{}`: this build binds a payload through a reference by copying it, so only a copied type can be hashed there",
-                            enumeration.name,
-                            describe(&field.ty),
-                            variant.name
-                        )));
-                    }
                     binds.push(format!("v{}", field.index));
                 }
                 let pattern = variant_pattern(&enumeration.name, variant, &binds);
@@ -1885,7 +1885,7 @@ fn hash_impl(shape: &Shape) -> Result<String, Refusal> {
                     hash_value(
                         &enumeration.name,
                         &field.ty,
-                        &format!("v{}", field.index),
+                        &payload_place(&field.ty, &format!("v{}", field.index)),
                         &mut arm,
                         4,
                         &mut names,
@@ -1918,9 +1918,6 @@ fn hash_value(
     let pad = " ".repeat(depth * 4);
     if let Some(container) = container_of(ty) {
         let inner = container.inner();
-        if container_of(inner).is_some() && !matches!(&container, Container::Boxed(_)) && !matches!(container_of(inner), Some(Container::Boxed(_))) {
-            return Err(nested_container(holder, "Hash", ty));
-        }
         match container {
             Container::Vec(_) | Container::Array(..) => {
                 lines.push(format!("{pad}state.write_u64({value}.len() as u64);"));

@@ -40,3 +40,4 @@ compiler/corpus/refusals/match_guard.rs	compiler/corpus/src/bin/p_match_guard.rs
 compiler/corpus/refusals/vec_zero_sized_element.rs	compiler/corpus/src/bin/p_vec_of_zero_sized.rs
 compiler/corpus/refusals/sync_rwlock_read_refused.rs	compiler/corpus/src/bin/sync_rwlock.rs
 compiler/corpus/refusals/sync_rwlock_write_refused.rs	compiler/corpus/src/bin/sync_rwlock.rs
+compiler/corpus/refusals/derive_clone_nested_container.rs	compiler/corpus/src/bin/p_derive_nested_container.rs
