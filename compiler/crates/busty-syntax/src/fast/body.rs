@@ -2275,19 +2275,22 @@ impl<'a> Parser<'a> {
             return Ok(PatTree::Struct { path: segments, path_span, fields, rest });
         }
         if self.at_punct("@") {
-            self.bump();
-            // The sub-pattern is a pattern, or a `..` rest (`rest @ ..` in a slice),
-            // which `syn` reads as a rest element and the checker refuses by name.
-            if self.at_punct("..") {
-                self.bump();
-            } else {
-                let _ = self.pattern()?;
+            if segments.len() != 1 || segments[0].contains("::") {
+                return Err(self.unexpected("a pattern"));
             }
-            // `syn` renders the refusal against the whole `ident @ sub` binding, so
-            // the span reaches the end of the sub-pattern too.
+            self.bump();
+            // `name @ P`: the whole value is bound to `name` and `P` is matched
+            // against it, so `P` is read by the same parse any other pattern
+            // takes — a parenthesised or-pattern (`ch @ ('\n' | '\r')`), a tuple,
+            // a range. A `rest @ ..` inside a slice is read by `slice_pattern`,
+            // which sees the `..` before this point.
+            let sub = self.pattern()?;
+            // The span is the whole `name @ sub`, as the `syn` front end's is:
+            // the two trees must agree on every span they carry.
             let hi = self.tokens[self.pos.saturating_sub(1)].hi;
             let span = self.span_between(path_span.lo, hi);
-            return Ok(PatTree::Unsupported { what: "a binding of part of a pattern".to_owned(), span });
+            let name = segments.into_iter().next().unwrap_or_default();
+            return Ok(PatTree::At { name, mutable, by_ref, pattern: Box::new(sub), span });
         }
         if segments.len() == 1 && !segments[0].contains("::") {
             let name = segments.into_iter().next().unwrap();
