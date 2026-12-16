@@ -17,6 +17,7 @@ fn locate(store: &Store, res: &Resolution, out: &mut Builtins) {
     out.char_indices = item(store, res, &["core", "str", "CharIndices"]);
     out.chars = item(store, res, &["core", "str", "Chars"]);
     out.bytes = item(store, res, &["core", "str", "Bytes"]);
+    out.str_escape_debug = item(store, res, &["core", "str", "EscapeDebug"]);
     // The two byte questions a lexer asks are functions rather than types — the
     // floor's source, reached by the checker the way `chars()` reaches
     // `Chars::from_text`.

@@ -481,6 +481,12 @@ fn clone_value(holder: &str, ty: &TySrc, place: &str) -> Result<String, Refusal>
             // `Box<&str>`, which is not the field's type: the two-word box is the
             // string's, so the copy is the boxed-string constructor.
             Container::Boxed(_) if matches!(inner, TySrc::Str) => format!("Box::from(*{place})"),
+            // `Box<[T]>`: the box owns a block of elements, so its clone is a new
+            // block holding a copy of them. `Box::new` would name a `Box<Box<[T]>>`
+            // and the pointee is an unsized value with no read of its own, so the
+            // copy is the boxed slice's constructor over a view of what the box
+            // holds.
+            Container::Boxed(_) if matches!(inner, TySrc::Slice { .. }) => format!("Box::from(&{place}[..])"),
             Container::Boxed(_) => format!("Box::new({})", clone_value(holder, inner, &format!("(*{place})"))?),
             Container::Array(_, len) => {
                 // A text element is borrowed into a local before its view is
@@ -1471,98 +1477,19 @@ fn phantom_argument(ty: &TySrc) -> Option<&TySrc> {
     }
 }
 
-/// rustc's `type_name` for a type this build can spell from the source alone.
+/// The type argument a `PhantomData` application names, as the source spells it,
+/// or `None` when the field is not one.
 ///
-/// `PhantomData<T>`'s `Debug` prints `PhantomData<` + `type_name::<T>()` + `>`, so
-/// the text has to be rustc's character for character. These are the shapes whose
-/// name is in the source: numbers, `bool`, `char`, `str`, references (a lifetime
-/// is elided), slices, arrays with a literal length, tuples, raw pointers and
-/// function pointers. A path is **not** — rustc prints `core::option::Option<u8>`
-/// and `crate_name::Foo`, which only resolution can name, and printing
-/// `Option<u8>` there would be a silent wrong output — so a path answers `None`
-/// and the caller refuses. A type parameter is not either, for a reason of its
-/// own: the name it prints is the one it is instantiated with, and that is not in
-/// the declaration at all (see `parameter_in`).
-fn type_name_text(ty: &TySrc) -> Option<String> {
-    Some(match ty {
-        TySrc::Unit => "()".to_owned(),
-        TySrc::Never => "!".to_owned(),
-        TySrc::Bool => "bool".to_owned(),
-        TySrc::Char => "char".to_owned(),
-        TySrc::Str => "str".to_owned(),
-        TySrc::Int(int) => int.name().to_owned(),
-        TySrc::Float(float) => float.name().to_owned(),
-        TySrc::Ref { mutable, of } => {
-            format!("&{}{}", if *mutable { "mut " } else { "" }, type_name_text(of)?)
-        }
-        TySrc::Slice { bare, mutable, of } => match bare {
-            true => format!("[{}]", type_name_text(of)?),
-            false => format!("&{}[{}]", if *mutable { "mut " } else { "" }, type_name_text(of)?),
-        },
-        TySrc::Ptr { mutable, of } => {
-            format!("*{} {}", if *mutable { "mut" } else { "const" }, type_name_text(of)?)
-        }
-        TySrc::Array { elem, len } => match len {
-            ArrayLen::Lit(length) => format!("[{}; {}]", type_name_text(elem)?, length),
-            _ => return None,
-        },
-        TySrc::Tuple(items) if items.len() == 1 => format!("({},)", type_name_text(&items[0])?),
-        TySrc::Tuple(items) => {
-            let written: Vec<String> = items.iter().map(type_name_text).collect::<Option<_>>()?;
-            format!("({})", written.join(", "))
-        }
-        TySrc::Fn { unsafety, params, ret } => {
-            let written: Vec<String> = params.iter().map(type_name_text).collect::<Option<_>>()?;
-            let head = if *unsafety { "unsafe fn" } else { "fn" };
-            match **ret {
-                TySrc::Unit => format!("{head}({})", written.join(", ")),
-                _ => format!("{head}({}) -> {}", written.join(", "), type_name_text(ret)?),
-            }
-        }
-        _ => return None,
-    })
-}
-
-/// The type parameter a `PhantomData` argument names, when it names one.
-///
-/// A parameter is spelled like a type and is not one: `PhantomData<E>`'s `{:?}`
-/// is `type_name::<E>()`, and rustc answers that with the name of the type the
-/// parameter is instantiated with. The declaration holds no such name, so the
-/// derive has no text to write — a different reason from a named type, whose
-/// text exists and belongs to resolution. A parameter under a reference, an
-/// array or an application is the same fact one level in, so the walk answers
-/// the innermost name it finds.
-fn parameter_in(shape: &Shape, ty: &TySrc) -> Option<String> {
-    let params = shape.generics();
-    match ty {
-        TySrc::Named(name) if params.params.iter().any(|param| !param.is_const && param.name == *name) => Some(name.clone()),
-        TySrc::Ref { of, .. } | TySrc::Slice { of, .. } | TySrc::Ptr { of, .. } => parameter_in(shape, of),
-        TySrc::Array { elem, .. } => parameter_in(shape, elem),
-        TySrc::Tuple(items) => items.iter().find_map(|item| parameter_in(shape, item)),
-        TySrc::App { args, .. } => args.iter().find_map(|arg| parameter_in(shape, arg)),
-        _ => None,
-    }
-}
-
-/// The text a `PhantomData<..>` field's `{:?}` writes, or `None` when the field
-/// is not one. Refused when the type argument's name is not in the source: see
-/// `type_name_text`.
-fn phantom_debug_text(shape: &Shape, ty: &TySrc) -> Result<Option<String>, Refusal> {
-    let holder = shape.name();
-    let Some(inner) = phantom_argument(ty) else { return Ok(None) };
-    let Some(text) = type_name_text(inner) else {
-        return Err(Refusal::not_built(match parameter_in(shape, inner) {
-            Some(parameter) => format!(
-                "a `#[derive(Debug)]` on `{holder}` with a field of type {}: `PhantomData`'s `{{:?}}` writes the name of its type argument as rustc's `type_name` spells it, and `{parameter}` is a type parameter — the name it prints is the one `{parameter}` is instantiated with, which the declaration does not carry and this build writes no type name for anywhere, so there is no text here to write",
-                describe(ty)
-            ),
-            None => format!(
-                "a `#[derive(Debug)]` on `{holder}` with a field of type {}: `PhantomData`'s `{{:?}}` writes the name of its type argument as rustc's `type_name` spells it, and this build can write that from the source for a number, a reference, a slice, an array of literal length, a tuple or a pointer — a named type's name carries the crate or module path rustc qualifies it with (`core::option::Option`), which only resolution knows",
-                describe(ty)
-            ),
-        }));
-    };
-    Ok(Some(text))
+/// `PhantomData<T>`'s `{:?}` is `PhantomData<` + rustc's `type_name` for `T` +
+/// `>`, and the name is the *instantiation's*: `struct P<T>(PhantomData<T>)` prints
+/// `PhantomData<u8>` for `P<u8>` and `PhantomData<u64>` for `P<u64>`, one
+/// declaration and two texts. So the printer calls `type_name` rather than
+/// spelling the answer here, and the text is computed where the type is settled —
+/// which is the only place a parameter like `T` has an answer at all. The
+/// argument's source spelling is exactly what the turbofish takes: `T`, `Foo`,
+/// `&[u8]`, `Option<u8>`.
+fn phantom_debug_argument(ty: &TySrc) -> Option<String> {
+    phantom_argument(ty).map(|inner| inner.spelling())
 }
 
 /// Whether `{:?}` writes this type in this build: a leaf the formatter has, or a
@@ -1633,10 +1560,10 @@ fn debug_check(shape: &Shape, ty: &TySrc) -> Result<(), Refusal> {
             // of a program rustc compiles. clap_builder's `ErrorInner.source` is this
             // shape.
             TySrc::Dyn { .. } => Ok(()),
-            // `PhantomData<T>` prints its own type argument, which the source has
-            // to spell exactly: `PhantomData<&[u8]>`. Anything whose name only
-            // resolution knows is refused here rather than printed short.
-            _ if phantom_debug_text(shape, ty)?.is_some() => Ok(()),
+            // `PhantomData<T>` prints its own type argument: the printer asks
+            // `core::any::type_name` for it, so the argument's name is the
+            // instantiation's and nothing here has to spell it.
+            _ if phantom_argument(ty).is_some() => Ok(()),
             // Any other type with arguments — `Inner<u8>`, memchr's
             // `generic::One<__m128i>` — prints through its own `Debug` impl, the
             // same delegation a `Named` field gets: the source names the type, and
@@ -1736,17 +1663,17 @@ fn debug_value(
             TySrc::Ref { of, .. } if !matches!(**of, TySrc::Str) => {
                 debug_value(shape, of, &format!("(*{place})"), lines, depth, names)?;
             }
-            // `PhantomData<T>`'s `{:?}` is `PhantomData<` + the argument's type
-            // name + `>`: no value is read, because there is none. The text is
-            // `phantom_debug_text`'s answer and it is *asked* here rather than
-            // assumed: the struct path runs `debug_check` over every field before
-            // this walk, and the enum path does not (its guard is
-            // `binds_through_ref`), so a variant payload of
-            // `Option<PhantomData<Foo>>` arrives at a type argument whose name
-            // only resolution knows. That is a refusal with the struct path's own
-            // message, not an assertion about a check that did not run.
-            _ => match phantom_debug_text(shape, ty)? {
-                Some(text) => lines.push(format!("{pad}f.write_str({:?});", format!("PhantomData<{text}>"))),
+            // `PhantomData<T>`'s `{:?}` is `PhantomData<` + the instantiation's
+            // `type_name` + `>`: no value is read, because there is none. The
+            // name is asked of the type rather than spelled here, because it is
+            // the *instantiation's* — `P<u8>` and `P<u64>` are one declaration
+            // and two texts — and only the settled type knows it.
+            _ => match phantom_debug_argument(ty) {
+                Some(argument) => {
+                    lines.push(format!("{pad}f.write_str(\"PhantomData<\");"));
+                    lines.push(format!("{pad}f.write_str(::core::any::type_name::<{argument}>());"));
+                    lines.push(format!("{pad}f.write_str(\">\");"));
+                }
                 None => lines.push(format!("{pad}write!(f, \"{{:?}}\", {place});")),
             },
         },

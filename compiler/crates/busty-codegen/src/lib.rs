@@ -201,6 +201,15 @@ pub struct CodegenItem<'a> {
     /// beside it: a second `ByDef<Vec<Ty>>` was one allocation per ADT instance to
     /// restate arguments this table already holds.
     pub instance_args: &'a busty_resolve::Instances,
+    /// Every struct, enum and trait def's crate-qualified path, as rustc's
+    /// `type_name` spells one: `core::option::Option`, `alloc::rc::Rc`,
+    /// `clap_builder::builder::value_parser::PossibleValue`. A path is a fact only
+    /// resolution holds — a def row carries its own name and its parent module,
+    /// never the chain of names above it — so the driver resolves each one and the
+    /// backend reads it here. Nothing else in this crate wants a path: every
+    /// other place a type is named says `core::option::Option` through a builtin
+    /// kind or not at all.
+    pub type_names: &'a ByDef<String>,
 }
 
 impl<'a> CodegenItem<'a> {
@@ -779,6 +788,12 @@ fn empty_drops() -> &'static ByDef<DefId> {
 fn empty_instance_args() -> &'static busty_resolve::Instances {
     static ONCE: std::sync::OnceLock<busty_resolve::Instances> = std::sync::OnceLock::new();
     ONCE.get_or_init(busty_resolve::Instances::new)
+}
+
+#[cfg(test)]
+fn empty_type_names() -> &'static ByDef<String> {
+    static ONCE: std::sync::OnceLock<ByDef<String>> = std::sync::OnceLock::new();
+    ONCE.get_or_init(ByDef::new)
 }
 
 #[cfg(test)]
@@ -4633,6 +4648,7 @@ impl LlvmBackend {
                                 | Intrinsic::ThreadSleep
                                 | Intrinsic::AvailableParallelism
                                 | Intrinsic::CpuFeature
+                                | Intrinsic::EscapeKind
                                 | Intrinsic::RawAllocError),
                             ) => {
                                 os::emit(item, *intrinsic, args, *dest, dest_ty, &mut temps, &mut ir)?;
@@ -4758,7 +4774,7 @@ impl LlvmBackend {
                                 // A `std` primitive: the call is the instruction, so
                                 // nothing is declared and nothing is called.
                                 if let Some(name) = item.intrinsic(*def) {
-                                    intrinsic_call(item, name, *def, args, *dest, &mut temps, &mut ir, &mut glues)?;
+                                    intrinsic_call(item, name, *def, args, *dest, &mut temps, &mut ir, &mut glues, &mut const_globals)?;
                                     continue;
                                 }
                                 let Some(sig) = item.sig(*def) else {
@@ -6675,6 +6691,243 @@ fn type_id_elem(item: &CodegenItem<'_>, elem: ElemTy, out: &mut String) -> Resul
     Ok(())
 }
 
+/// rustc's `type_name` text for a type the backend has settled, appended to `out`.
+///
+/// The text is rustc's character for character, because the two places it is read
+/// print it: a program that writes `type_name::<T>()`, and `PhantomData<T>`'s
+/// derived `{:?}`. rustc's rules are: a primitive is its own name; a lifetime is
+/// elided (`&[u8]`, not `&'static [u8]`); a tuple is `(u8, u16)` and a one-tuple
+/// `(u8,)`; an array carries its length (`[u8; 4]`); and a *named* type carries the
+/// crate and module path resolution gave it (`core::option::Option<u8>`,
+/// `alloc::rc::Rc<u8>`), which is why that path is in [`CodegenItem::type_names`]
+/// and not spelled here.
+///
+/// A shape rustc names in a way this build cannot: a closure is
+/// `crate::fn_name::{{closure}}`, a function item `crate::fn_name`, a trait object
+/// `dyn core::error::Error + Send + Sync`. Each of those is refused rather than
+/// approximated, because a `type_name` that reads plausibly and differs from
+/// rustc's is a silent wrong string — the failure this facility exists to avoid.
+fn type_name_text(item: &CodegenItem<'_>, ty: Ty, out: &mut String) -> Result<(), String> {
+    match ty {
+        Ty::Unit => out.push_str("()"),
+        Ty::Never => out.push('!'),
+        Ty::Bool => out.push_str("bool"),
+        Ty::Char => out.push_str("char"),
+        Ty::Int(int) => out.push_str(int.name()),
+        Ty::Float(float) => out.push_str(float.name()),
+        Ty::String => out.push_str("alloc::string::String"),
+        Ty::Str => out.push_str("&str"),
+        Ty::StrMut => out.push_str("&mut str"),
+        Ty::StrPointee => out.push_str("str"),
+        Ty::Adt(def) => type_name_adt(item, def, out)?,
+        // A reference to a named type names the pointee by its def, and a `&mut`
+        // differs from a `&` in the word between the sigil and the name.
+        Ty::Ref { def, mutable } => {
+            out.push_str(if mutable { "&mut " } else { "&" });
+            type_name_adt(item, def, out)?;
+        }
+        Ty::PrimRef { elem, mutable } => {
+            out.push_str(if mutable { "&mut " } else { "&" });
+            type_name_elem(item, elem, out)?;
+        }
+        Ty::RawPtr { elem, mutable } => {
+            out.push_str(if mutable { "*mut " } else { "*const " });
+            type_name_elem(item, elem, out)?;
+        }
+        // `Option<&T>` and `Option<*const T>` are `Option` with a one-word payload,
+        // and rustc spells the option like any other.
+        Ty::OptRef { elem, mutable, raw } => {
+            out.push_str("core::option::Option<");
+            out.push_str(match (raw, mutable) {
+                (false, false) => "&",
+                (false, true) => "&mut ",
+                (true, false) => "*const ",
+                (true, true) => "*mut ",
+            });
+            type_name_elem(item, elem, out)?;
+            out.push('>');
+        }
+        Ty::Array { elem, len } => {
+            out.push('[');
+            type_name_elem(item, elem, out)?;
+            out.push_str(&format!("; {len}]"));
+        }
+        Ty::Slice { elem, mutable } => {
+            out.push_str(if mutable { "&mut [" } else { "&[" });
+            type_name_elem(item, elem, out)?;
+            out.push(']');
+        }
+        Ty::Vec { elem } => {
+            out.push_str("alloc::vec::Vec<");
+            type_name_elem(item, elem, out)?;
+            out.push('>');
+        }
+        // `Option<T>` and `Result<A, B>` are prelude types whose def is this
+        // compilation's own, so their rustc names are fixed rather than resolved.
+        Ty::Option { elem } => {
+            out.push_str("core::option::Option<");
+            type_name_elem(item, elem, out)?;
+            out.push('>');
+        }
+        Ty::Tuple(row) => {
+            let members = item
+                .tuples
+                .get(row as usize)
+                .ok_or_else(|| "`type_name` of a tuple with no row: the type and the table disagree".to_owned())?;
+            out.push('(');
+            for (position, member) in members.iter().enumerate() {
+                if position > 0 {
+                    out.push_str(", ");
+                }
+                type_name_text(item, *member, out)?;
+            }
+            // rustc writes a one-tuple with the trailing comma that makes it a
+            // tuple, and a two-tuple without one.
+            if members.len() == 1 {
+                out.push(',');
+            }
+            out.push(')');
+        }
+        // A pointer this build carries for a captured place or a container's
+        // interior is the `&T` rustc would have written there.
+        Ty::Ptr(row) | Ty::RefTo { pointee: row, .. } => {
+            let mutable = matches!(ty, Ty::RefTo { mutable: true, .. });
+            out.push_str(if mutable { "&mut " } else { "&" });
+            let pointee = item
+                .pointees
+                .get(row as usize)
+                .copied()
+                .ok_or_else(|| "`type_name` of a pointer with no pointee row: the type and the table disagree".to_owned())?;
+            type_name_text(item, pointee, out)?;
+        }
+        Ty::Box(row) | Ty::BoxUnsized(row) => {
+            out.push_str("alloc::boxed::Box<");
+            let pointee = item
+                .pointees
+                .get(row as usize)
+                .copied()
+                .ok_or_else(|| "`type_name` of a box with no pointee row: the type and the table disagree".to_owned())?;
+            type_name_text(item, pointee, out)?;
+            out.push('>');
+        }
+        Ty::BoxSlice { elem } => {
+            out.push_str("alloc::boxed::Box<[");
+            type_name_elem(item, elem, out)?;
+            out.push_str("]>");
+        }
+        Ty::BoxStr => out.push_str("alloc::boxed::Box<str>"),
+        // `fn(A, B) -> C` is the signature itself, and rustc drops the arrow when
+        // the return type is the unit — the same rule the derive's own spelling
+        // follows for a `PhantomData<fn(..)>` field.
+        Ty::FnPtr(row) => {
+            let sig = item
+                .fn_ptrs
+                .get(row as usize)
+                .ok_or_else(|| "`type_name` of a function pointer with no signature: the type and the table disagree".to_owned())?;
+            out.push_str(if sig.unsafety { "unsafe fn(" } else { "fn(" });
+            for (position, param) in sig.params.iter().enumerate() {
+                if position > 0 {
+                    out.push_str(", ");
+                }
+                type_name_text(item, *param, out)?;
+            }
+            out.push(')');
+            if sig.ret != Ty::Unit {
+                out.push_str(" -> ");
+                type_name_text(item, sig.ret, out)?;
+            }
+        }
+        // rustc names each of these by something this build has no spelling for: a
+        // closure is `crate::fn_name::{{closure}}`, a function item
+        // `crate::fn_name`, a trait object `dyn core::error::Error + Send + Sync`.
+        // The refusal names the *class* rather than the type, because the type has
+        // no spelling here — printing one would be the defect.
+        other => {
+            let class = match other {
+                Ty::Closure(_) => "a closure",
+                Ty::FnItem(_) => "a function item",
+                Ty::Dyn { .. } | Ty::DynPointee { .. } => "a trait object",
+                Ty::Param(_) | Ty::ParamRef { .. } | Ty::GenVar(_) | Ty::GenRef { .. } => "a type parameter",
+                Ty::App(_) | Ty::AppRef { .. } | Ty::Assoc(_) | Ty::AssocRef { .. } => "a type whose arguments are still open",
+                Ty::ArrayParam { .. } | Ty::ConstParam(_) => "a const parameter",
+                Ty::Opaque(_) => "an `impl Trait` return type",
+                _ => "a shape this build does not name",
+            };
+            return Err(format!(
+                "{CODEGEN_REFUSAL}`type_name` of {class}: rustc names one by a path this build does not spell, and a name that read plausibly and differed from rustc's would be a silent wrong string"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// One named type's `type_name`: its path, then the arguments an instantiation
+/// supplied. A generic application's arguments are read from the clone's row, so
+/// `Wrapper<u8>` and `Wrapper<u64>` are one path and two texts.
+fn type_name_adt(item: &CodegenItem<'_>, def: DefId, out: &mut String) -> Result<(), String> {
+    match (item.instance_template(def), item.instance_types(def)) {
+        (Some(template), Some(args)) => {
+            type_name_base(item, template, out)?;
+            out.push('<');
+            for (position, arg) in args.iter().enumerate() {
+                if position > 0 {
+                    out.push_str(", ");
+                }
+                type_name_text(item, *arg, out)?;
+            }
+            out.push('>');
+        }
+        _ => type_name_base(item, def, out)?,
+    }
+    Ok(())
+}
+
+/// A def's crate-qualified path, from the table the driver resolved. A def with no
+/// row is refused rather than named by its own bare name: `Option` where rustc
+/// writes `core::option::Option` is the silent wrong string this whole facility
+/// exists to avoid.
+fn type_name_base(item: &CodegenItem<'_>, def: DefId, out: &mut String) -> Result<(), String> {
+    let Some(path) = item.type_names.get(def) else {
+        return Err(format!(
+            "`type_name` of `{}`: no crate-qualified path was resolved for it, and rustc's `type_name` writes one",
+            item.symbol_at(def)
+        ));
+    };
+    out.push_str(path);
+    Ok(())
+}
+
+/// One element's `type_name`, by the type the element row names.
+fn type_name_elem(item: &CodegenItem<'_>, elem: ElemTy, out: &mut String) -> Result<(), String> {
+    match elem {
+        // A container or pointer element is a type of its own in the pointee
+        // table, and its text is the text that type has anywhere else.
+        ElemTy::Vec(row) | ElemTy::Option(row) | ElemTy::RefTo(row) | ElemTy::RawPtr { pointee: row, .. } => {
+            let ty = item
+                .pointees
+                .get(row as usize)
+                .copied()
+                .ok_or_else(|| "`type_name` of an element with no row: the type and the table disagree".to_owned())?;
+            type_name_text(item, ty, out)
+        }
+        ElemTy::Adt(def) => type_name_adt(item, def, out),
+        ElemTy::Unit => {
+            out.push_str("()");
+            Ok(())
+        }
+        ElemTy::Str => {
+            out.push_str("&str");
+            Ok(())
+        }
+        ElemTy::String => {
+            out.push_str("alloc::string::String");
+            Ok(())
+        }
+        ElemTy::Tuple(row) => type_name_text(item, Ty::Tuple(row), out),
+        other => type_name_text(item, elem_ty(item, other), out),
+    }
+}
+
 fn intrinsic_call(
     item: &CodegenItem<'_>,
     name: &str,
@@ -6684,6 +6937,7 @@ fn intrinsic_call(
     temps: &mut TempCounter,
     ir: &mut String,
     glues: &mut Glues,
+    const_globals: &mut Vec<Vec<u8>>,
 ) -> Result<(), String> {
     let sig = item.sig(def).cloned();
     let param = |index: usize| -> Ty { sig.as_ref().and_then(|sig| sig.params.get(index).copied()).unwrap_or(Ty::Unit) };
@@ -7416,6 +7670,26 @@ fn intrinsic_call(
                 .ok_or_else(|| "`TypeId::of` was called with no type argument: the instantiation and the call disagree".to_owned())?;
             let value = type_id_number(item, ty)?;
             store_result(ir, "i64", &(value as i64).to_string());
+        }
+        // `core::any::type_name`: the instantiated type's own name, which is the
+        // whole answer and differs per instantiation — `type_name::<u8>()` and
+        // `type_name::<u64>()` share one declaration and two texts, so the string
+        // is built from the row the instantiation wrote rather than from anything
+        // the declaration says. The bytes go in the module's read-only data beside
+        // the body's own literals: one global per distinct text, which the linker
+        // merges across the modules that hold the same name.
+        "__busty_type_name" => {
+            let ty = item
+                .instance_types(def)
+                .and_then(|args| args.first().copied())
+                .ok_or_else(|| "`type_name` was called with no type argument: the instantiation and the call disagree".to_owned())?;
+            let mut text = String::new();
+            type_name_text(item, ty, &mut text)?;
+            let name = format!(".constarr.{}", const_globals.len());
+            const_globals.push(text.clone().into_bytes());
+            let ret = sig.as_ref().map(|sig| sig.ret).unwrap_or(Ty::Str);
+            let ret_ty = item.llvm(ret);
+            store_result(ir, &ret_ty, &format!("{{ ptr @{name}, i64 {} }}", text.len()));
         }
         "__busty_swap" => {
             let (a, a_ty) = argument(0, temps, ir)?;
@@ -12852,6 +13126,8 @@ fn libc_declaration(name: &str) -> &'static str {
         // The runtime's `cpuid` leaf, which `is_x86_feature_detected!` calls: the
         // argument is the feature's id, the answer `1` or `0`.
         "busty_cpu_feature" => "declare i32 @busty_cpu_feature(i32 noundef)\n",
+        // `str::escape_debug`'s table lookup, one `unsigned int` either way.
+        "busty_escape_kind" => "declare i32 @busty_escape_kind(i32 noundef)\n",
         _ => "",
     }
 }
@@ -14619,6 +14895,7 @@ mod tests {
             externs: empty_strings(), c_abi: empty_c_abi(),
             globals: &[],
             instance_args: empty_instance_args(),
+            type_names: empty_type_names(),
         }
     }
 
@@ -14777,7 +15054,7 @@ mod tests {
     fn one_item_is_one_module_with_its_literal_and_its_call() {
         let backend = backend();
         let mir = hello_mir();
-        let item = CodegenItem { def: 0, symbol: "main", mir: &mir, instances: &[], sigs: empty_sigs(), layouts: empty_layouts(), closures: &[], pointees: &[], fn_ptrs: &[], vtables: &[], globals: &[], tuples: &[], prefix: "busty_", intrinsics: empty_strings(), builtin: empty_builtins(), drops: empty_drops(), externs: empty_strings(), c_abi: empty_c_abi(), instance_args: empty_instance_args() };
+        let item = CodegenItem { def: 0, symbol: "main", mir: &mir, instances: &[], sigs: empty_sigs(), layouts: empty_layouts(), closures: &[], pointees: &[], fn_ptrs: &[], vtables: &[], globals: &[], tuples: &[], prefix: "busty_", intrinsics: empty_strings(), builtin: empty_builtins(), drops: empty_drops(), externs: empty_strings(), c_abi: empty_c_abi(), instance_args: empty_instance_args(), type_names: empty_type_names() };
         let text = backend.module_text(&item).expect("a module");
         // The label is a function of the bytes — `hello\n` and its terminator —
         // so it is the same name in every module that holds them.
@@ -14802,7 +15079,7 @@ mod tests {
         mir.literals.clear();
         mir.blocks[0].statements.clear();
         mir.blocks[0].terminator = Some(Terminator::Return(Some(Operand::Copy(Local(1)))));
-        let item = CodegenItem { def: 3, symbol: "busty_3", mir: &mir, instances: &[], sigs: empty_sigs(), layouts: empty_layouts(), closures: &[], pointees: &[], fn_ptrs: &[], vtables: &[], globals: &[], tuples: &[], prefix: "busty_", intrinsics: empty_strings(), builtin: empty_builtins(), drops: empty_drops(), externs: empty_strings(), c_abi: empty_c_abi(), instance_args: empty_instance_args() };
+        let item = CodegenItem { def: 3, symbol: "busty_3", mir: &mir, instances: &[], sigs: empty_sigs(), layouts: empty_layouts(), closures: &[], pointees: &[], fn_ptrs: &[], vtables: &[], globals: &[], tuples: &[], prefix: "busty_", intrinsics: empty_strings(), builtin: empty_builtins(), drops: empty_drops(), externs: empty_strings(), c_abi: empty_c_abi(), instance_args: empty_instance_args(), type_names: empty_type_names() };
         let text = backend.module_text(&item).expect("a module");
         assert!(text.contains("define i64 @busty_3(i32 noundef %p0, i64 noundef %p1)"), "{text}");
         assert!(text.contains("%l0 = alloca i32"), "{text}");
@@ -14823,7 +15100,7 @@ mod tests {
         ));
         mir.blocks[0].terminator = Some(Terminator::Return(None));
         let sigs: busty_resolve::Table<FnSig> = [(7u32, FnSig { unsafety: false, params: vec![Ty::Int(IntTy::I32)], ret: Ty::Int(IntTy::I32) })].into_iter().collect();
-        let item = CodegenItem { def: 0, symbol: "main", mir: &mir, instances: &[], sigs: &sigs, layouts: empty_layouts(), closures: &[], pointees: &[], fn_ptrs: &[], vtables: &[], globals: &[], tuples: &[], prefix: "busty_", intrinsics: empty_strings(), builtin: empty_builtins(), drops: empty_drops(), externs: empty_strings(), c_abi: empty_c_abi(), instance_args: empty_instance_args() };
+        let item = CodegenItem { def: 0, symbol: "main", mir: &mir, instances: &[], sigs: &sigs, layouts: empty_layouts(), closures: &[], pointees: &[], fn_ptrs: &[], vtables: &[], globals: &[], tuples: &[], prefix: "busty_", intrinsics: empty_strings(), builtin: empty_builtins(), drops: empty_drops(), externs: empty_strings(), c_abi: empty_c_abi(), instance_args: empty_instance_args(), type_names: empty_type_names() };
         let text = backend.module_text(&item).expect("a module");
         assert!(text.contains("declare i32 @hello_7(i32 noundef)"), "{text}");
         assert!(text.contains("call i32 @hello_7(i32 2)"), "{text}");
@@ -14858,7 +15135,7 @@ mod tests {
         mir.literals.clear();
         mir.blocks[0].statements.clear();
         mir.blocks[0].terminator = Some(Terminator::Return(None));
-        let item = CodegenItem { def: 0, symbol: "main", mir: &mir, instances: &[], sigs: empty_sigs(), layouts: &layouts, closures: &[], pointees: &[], fn_ptrs: &[], vtables: &[], globals: &[], tuples: &[], prefix: "busty_", intrinsics: empty_strings(), builtin: empty_builtins(), drops: empty_drops(), externs: empty_strings(), c_abi: empty_c_abi(), instance_args: empty_instance_args() };
+        let item = CodegenItem { def: 0, symbol: "main", mir: &mir, instances: &[], sigs: empty_sigs(), layouts: &layouts, closures: &[], pointees: &[], fn_ptrs: &[], vtables: &[], globals: &[], tuples: &[], prefix: "busty_", intrinsics: empty_strings(), builtin: empty_builtins(), drops: empty_drops(), externs: empty_strings(), c_abi: empty_c_abi(), instance_args: empty_instance_args(), type_names: empty_type_names() };
         let text = backend.module_text(&item).expect("a module");
         assert!(text.contains("%adt0 = type { i32, i32, i1 }"), "{text}");
         assert!(text.contains("%l0 = alloca %adt0"), "{text}");
@@ -14911,6 +15188,7 @@ mod tests {
             externs: empty_strings(), c_abi: empty_c_abi(),
             globals: &[],
             instance_args: empty_instance_args(),
+            type_names: empty_type_names(),
         };
         let text = backend.module_text(&item).expect("a module");
         assert!(text.contains("%l0 = alloca { ptr, ptr }"), "a trait object is two words: {text}");

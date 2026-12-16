@@ -582,9 +582,13 @@ pub enum TExprKind {
     /// `()`, the unit value.
     Unit,
     /// `operand?`: the operand's `Ok` payload, or its `Err` returned from the
-    /// enclosing body. The error type is the body's own — this build has no
-    /// `From` conversion — and the checker is where that is enforced.
-    Try { operand: Box<TExpr>, ok: u32, err: u32 },
+    /// enclosing body. `convert` is the `From::from` that turns the operand's
+    /// error into the body's own when the two types differ — rustc's `?` is
+    /// `Err(From::from(e))`, so `"42".parse::<i64>()?` in a body returning
+    /// `Box<dyn Error>` is the floor's `impl From<E> for Box<dyn Error>`, built
+    /// from the concrete error by the unsizing coercion. `None` is the body's own
+    /// error type, which needs no call.
+    Try { operand: Box<TExpr>, ok: u32, err: u32, convert: Option<(DefId, Vec<Ty>)> },
     /// `for var in start..end { body }`: the counter is a local, incremented at
     /// the head so a `continue` still steps it. `reversed` is `(start..end).rev()`:
     /// the counter starts at the last value and steps down to `start`.
@@ -1582,6 +1586,17 @@ impl BindMode {
         }
     }
 
+    /// What a pattern over the value this mode holds may borrow mutably: the local
+    /// a field pattern is matched through is a copy in `Value`, the shared borrow
+    /// `Shared` is, and only `Mutable` is a place a write reaches.
+    fn scrutinee(self) -> PatternScrutinee {
+        match self {
+            BindMode::Value => PatternScrutinee::Copied,
+            BindMode::Shared => PatternScrutinee::BehindShared,
+            BindMode::Mutable => PatternScrutinee::Write,
+        }
+    }
+
     /// The mode after reading one more reference through this one. rustc peels
     /// every reference layer, and the mode only ever narrows: the outermost
     /// reference sets it, a `&mut` underneath a `&` leaves it shared, and a `&`
@@ -1594,6 +1609,43 @@ impl BindMode {
             (BindMode::Mutable, BindMode::Mutable | BindMode::Value) => BindMode::Mutable,
         }
     }
+}
+
+/// What an explicit `ref mut` binding may borrow, read off the scrutinee the
+/// pattern is matched against.
+///
+/// rustc's rule for `ref mut` is a place rule and not a type rule: the binding is
+/// a `&mut` to the matched place, so the place has to be one a write may reach.
+/// The pattern's own types cannot answer it — two programs with the same types
+/// differ only in whether the scrutinee is a `mut` binding — so it is asked once,
+/// at the root of the pattern, and carried here.
+#[derive(Clone, PartialEq, Eq, Debug)]
+enum PatternScrutinee {
+    /// A place this build may write through, or a `&mut` scrutinee the expression
+    /// checker already admitted: the binding is a `&mut` to it.
+    Write,
+    /// Behind a `&`: rustc's E0596, which names the reference rather than a
+    /// binding.
+    BehindShared,
+    /// A place whose own binding is not `mut`: E0596 with the binding named.
+    NotMutable(String),
+    /// A place a live `for` loop is reading through a slice of: E0502.
+    Frozen(String),
+    /// A value with no place behind it — a call, an arithmetic value, a literal —
+    /// whose storage this build releases where the statement that made it ends. A
+    /// borrow of it does not outlive that statement, so the binding would name
+    /// freed storage; keeping the temporary alive for the binding's scope is a
+    /// lifetime rule this build does not have yet.
+    Temporary,
+    /// A field read out of the scrutinee into a local of its own, which is how a
+    /// pattern with structure inside a field is matched. The local is a copy, so a
+    /// `&mut` into it would name the copy and a write through the binding would
+    /// never reach the field.
+    Copied,
+    /// A place reached through a field or a dereference (`match s.field`), which
+    /// this build reads into a local before the pattern sees it. Same failure as
+    /// `Copied`, one level up: the borrow would name the copy.
+    Projected,
 }
 
 /// What a slice pattern tests before it binds: rustc's length check.
@@ -2809,6 +2861,27 @@ fn simple_for_head(
     }
 }
 
+/// Whether a written pattern asks for a mutable borrow of the place it matches:
+/// `ref mut x` anywhere in the tree, including inside `@` and an or-pattern.
+///
+/// The binding mode's own rules read the scrutinee's storage, which the root of
+/// the pattern is the one thing that knows, so this is what tells the root whether
+/// the question is worth asking at all.
+fn pattern_borrows_mutably(pattern: &PatTree) -> bool {
+    match pattern {
+        PatTree::Binding { by_ref, .. } => *by_ref == Some(true),
+        PatTree::At { by_ref, pattern, .. } => *by_ref == Some(true) || pattern_borrows_mutably(pattern),
+        PatTree::Reference { pattern, .. } => pattern_borrows_mutably(pattern),
+        PatTree::Range { lo, hi, .. } => pattern_borrows_mutably(lo) || pattern_borrows_mutably(hi),
+        PatTree::Variant { args, .. } | PatTree::Tuple { elems: args, .. } | PatTree::Slice { elems: args, .. } => {
+            args.iter().any(pattern_borrows_mutably)
+        }
+        PatTree::Struct { fields, .. } => fields.iter().any(|(_, field)| pattern_borrows_mutably(field)),
+        PatTree::Or { alternatives, .. } => alternatives.iter().any(pattern_borrows_mutably),
+        PatTree::Wild | PatTree::Literal(_) | PatTree::Unsupported { .. } => false,
+    }
+}
+
 /// Every local a pattern binds, once each: an or-pattern's alternatives write the
 /// same locals, so the local they share is one binding.
 pub fn pattern_locals(pattern: &TPat) -> Vec<LocalId> {
@@ -3630,6 +3703,10 @@ struct Checker<'a> {
     /// that with E0502, and this build has no borrow checker to reach the same
     /// answer any other way.
     frozen: Vec<TPlace>,
+    /// What an explicit `ref mut` in the pattern being checked may borrow. Set at
+    /// the root of a `match` arm's pattern and of a `let`'s, because it is the
+    /// scrutinee's own storage that decides and only the root knows it.
+    pattern_scrutinee: PatternScrutinee,
     /// The locals a live `for` loop borrows *part* of. A method call on one of
     /// them takes `&mut` of the whole value — the call does not say which field it
     /// writes — so it is refused where a direct write to a sibling field is not,
@@ -4415,6 +4492,7 @@ impl<'a> Checker<'a> {
             next_scope: 1,
             loops: Vec::new(),
             frozen: Vec::new(),
+            pattern_scrutinee: PatternScrutinee::Write,
             frozen_roots: Vec::new(),
             borrows: Vec::new(),
             frame: 0,
@@ -8566,7 +8644,14 @@ self.is_place(base)
                     assigned: true,
                     untyped: false,
                 });
-                let checked = self.check_pattern(pattern, pattern_ty, whole_ty, scrutinee, mode, known_len)?;
+                let scrutinee_state = match pattern_borrows_mutably(pattern) {
+                    true => self.ref_mut_scrutinee(&init, mode),
+                    false => PatternScrutinee::Write,
+                };
+                let before_scrutinee = std::mem::replace(&mut self.pattern_scrutinee, scrutinee_state);
+                let checked = self.check_pattern(pattern, pattern_ty, whole_ty, scrutinee, mode, known_len);
+                self.pattern_scrutinee = before_scrutinee;
+                let checked = checked?;
                 self.check_pattern_bindings_unique(&checked)?;
                 // A payload that copies consumes nothing, so the place the
                 // initialiser read is still there to read again — rustc binds
@@ -10896,6 +10981,35 @@ self.is_place(base)
         // the slice agree rather than the array being the one that refuses.
         Ty::Array { elem: ElemTy::Int(IntTy::U8), .. } if debug => {
             TFmtPart::SliceDbg { expr: Box::new(arg), elem: ElemTy::Int(IntTy::U8) }
+        }
+        // A `Box<[u8]>` is that same pair once more, owning the block: rustc reaches
+        // it through `impl<T: Debug> Debug for Box<T>` and `[T]`'s own impl, so the
+        // element list is the pointee's and not a rendering of the box. This build
+        // formats `[u8]` and not every slice, so a boxed slice answers exactly where
+        // its pointee would and refuses where the pointee does.
+        Ty::BoxSlice { elem } => {
+            if !debug {
+                let name = format!("[{}]", self.ty_text(elem.ty(self.store)));
+                self.diags.error(
+                    Code::TRAIT_NOT_IMPLEMENTED,
+                    arg.span,
+                    format!("`{name}` doesn't implement `std::fmt::Display`: a slice is formatted with `{{:?}}`"),
+                );
+                return Err(());
+            }
+            match elem {
+                ElemTy::Int(IntTy::U8) => TFmtPart::SliceDbg { expr: Box::new(arg), elem },
+                other => {
+                    let name = self.ty_text(ty);
+                    let _ = other;
+                    refusal(
+                        self.diags,
+                        arg.span,
+                        &format!("formatting a `{name}` with `Debug` (this build formats `Box<[u8]>` and `&[u8]`, not every boxed slice)"),
+                    );
+                    return Err(());
+                }
+            }
         }
         // A `&str` is the same two words a `&[u8]` slice is —
         // a pointer and a length — so a formatter writes it
@@ -15165,7 +15279,11 @@ self.is_place(base)
         // bridge below re-takes when it re-checks the receiver, so the bridge
         // starts from the borrows the call found rather than the ones it made.
         let borrows_before = self.borrows.len();
-        let receiver_expr = self.check_expr(receiver_arg, None)?;
+        // The receiver is an argument position, so a borrow of a temporary widens
+        // here as it does in any other argument: `Display::fmt(&s.escape_debug(),
+        // f)` borrows a value the call itself made, and the borrow lives exactly as
+        // long as the call does.
+        let receiver_expr = self.check_expr_temp_ok(receiver_arg, None)?;
         let receiver_ty = self.representative(receiver_expr.ty);
         // The reference written here is the call's receiver and not a binding: it
         // lives for the call, exactly as the one a method call's autoref builds
@@ -16886,7 +17004,7 @@ self.is_place(base)
                 return Ok(call);
             }
         }
-        if matches!(name, "char_indices" | "chars" | "bytes") && args.is_empty() {
+        if matches!(name, "char_indices" | "chars" | "bytes" | "escape_debug") && args.is_empty() {
             if let Some(call) = self.probe_borrowing(|c| c.str_iter_call(receiver, name, span))? {
                 return Ok(call);
             }
@@ -17647,6 +17765,49 @@ self.is_place(base)
                     ),
                 );
                 return Err(());
+            }
+        }
+        // `x.clone()` on a `Box<[T]>`: rustc's `impl<T: Clone> Clone for Box<[T]>`
+        // copies the elements into a **fresh** block, so the clone owns its own
+        // bytes and the original keeps its. The copy is read from the pair the box
+        // holds, where it lies: reading the elements out as a value would copy a
+        // header out of storage the original still frees. A boxed slice has no
+        // per-element clone to call here, so the copy is the bytes of elements that
+        // copy by reading them — an element that owns storage would be two owners
+        // of it, and is refused rather than copied.
+        if name == "clone" && args.is_empty() {
+            if let Ty::BoxSlice { elem } = base_ty {
+                let element = elem.ty(self.store);
+                if self.owns_a_read_value(element) {
+                    refusal(
+                        self.diags,
+                        span,
+                        &format!(
+                            "a `clone` of a box of a slice of `{}` (the copy is a block of the elements' bytes, and an element that owns storage would be two owners of it)",
+                            self.shown(element)
+                        ),
+                    );
+                    return Err(());
+                }
+                let place = match &receiver_expr.kind {
+                    TExprKind::Local(local) => Some(TPlace { local: *local, projections: Vec::new() }),
+                    TExprKind::Read { place } => Some(place.clone()),
+                    _ => None,
+                };
+                let Some(place) = place else {
+                    refusal(
+                        self.diags,
+                        span,
+                        "a `clone` of a box of a slice that is not a place (bind the box to a `let` first, because its elements are copied where they lie)",
+                    );
+                    return Err(());
+                };
+                let view = TExpr {
+                    ty: Ty::Slice { elem, mutable: false },
+                    span,
+                    kind: TExprKind::MakeSlice { place, mutable: false, elem, len: 0 },
+                };
+                return Ok(TExpr { ty: base_ty, span, kind: TExprKind::BoxSliceFrom(Box::new(view)) });
             }
         }
         // `clone` on a tuple is rustc's builtin `Clone`: element by element, which
@@ -22182,16 +22343,14 @@ self.is_place(base)
         Ok(TExpr { ty, span, kind: TExprKind::Move { place } })
     }
 
-    /// `for x in … { … }`, over a range or over a slice. Both are lowered with the
-    /// loop machinery `while` already uses; what is new is the step at the head
-    /// `operand?`: the operand must be a `Result<T, E>` whose `E` is the enclosing
-    /// body's own error type, and the expression's type is `T`.
-    ///
-    /// rustc reaches this through the `Try` trait and converts the error with
-    /// `From`; this build has no trait impls for a std type, so the two error types
-    /// have to be the same one and a program that would have converted is refused
-    /// with the code rustc gives a `?` whose error does not convert.
-    fn check_try(&mut self, inner: &ExprTree, span: Span) -> Result<TExpr, ()> {
+    /// `operand?`: the operand must be a `Result<T, E>`, and the expression's type
+    /// is `T`. The error `E` is converted into the enclosing body's own with
+    /// `From::from` — rustc's desugaring is `Err(From::from(e))` — when the two
+    /// differ, and the conversion is looked up in the impl rows: a pair no impl
+    /// covers is refused with the code rustc gives a `?` whose error does not
+    /// convert. `expected` is the type the position wants, which settles an open
+    /// payload (`let n: i64 = "42".parse()?`) and nothing else.
+    fn check_try(&mut self, inner: &ExprTree, span: Span, expected: Option<Ty>) -> Result<TExpr, ()> {
         let operand = self.check_expr(inner, None)?;
         let ty = self.representative(operand.ty);
         let name = self.ty_text(ty);
@@ -22265,7 +22424,7 @@ self.is_place(base)
                     .variant_field_tys(def, &[], ok)
                     .and_then(|fields| fields.into_iter().next())
                     .unwrap_or(Ty::Unit);
-                let kind = TExprKind::Try { operand: Box::new(operand), ok, err };
+                let kind = TExprKind::Try { operand: Box::new(operand), ok, err, convert: None };
                 return Ok(TExpr { ty: payload, span, kind });
             }
         }
@@ -22305,25 +22464,69 @@ self.is_place(base)
             return Err(());
         }
         // The error types are compared as types, not unified: an open variable on
-        // either side is a program whose error type the source has not written,
-        // which is the `From` conversion this build does not have.
-        if self.representative(error_ty) != self.representative(ret_args[1]) {
-            self.diags.error(
-                Code::TRAIT_NOT_IMPLEMENTED,
-                span,
-                format!(
-                    "the `?` operator could not convert the error: this build has no `From` impl, so the `Err` type must be the body's own (found `{}`, the body returns `{}`)",
-                    self.shown(error_ty),
-                    self.shown(ret_args[1])
-                ),
-            );
-            return Err(());
-        }
+        // either side is a program whose error type the source has not written.
+        // When they differ, the conversion rustc inserts is `From::from`, proved
+        // the way `x.into()` at a position of the return's error type is proved —
+        // from the impl rows, so the floor's blanket `impl From<E> for
+        // Box<dyn Error>` is what makes a concrete error convertible and nothing
+        // else is. No impl for the pair is the refusal, in rustc's own words.
+        let found_err = self.representative(error_ty);
+        let ret_err = self.representative(ret_args[1]);
+        let convert = if found_err == ret_err {
+            None
+        } else {
+            match self.try_from_callee(found_err, ret_err, span) {
+                Some(callee) => Some(callee),
+                None => {
+                    self.diags.error(
+                        Code::TRAIT_NOT_IMPLEMENTED,
+                        span,
+                        format!(
+                            "the `?` operator could not convert the error: the standard library has no `From` impl for this pair (found `{}`, the body returns `{}`)",
+                            self.shown(error_ty),
+                            self.shown(ret_args[1])
+                        ),
+                    );
+                    return Err(());
+                }
+            }
+        };
         let ok = self.variant_index(prelude.result, "Ok").unwrap_or(0);
         let err = self.variant_index(prelude.result, "Err").unwrap_or(1);
-        let kind = TExprKind::Try { operand: Box::new(operand), ok, err };
-        let ty = self.expect(span, value_ty, None)?;
+        let kind = TExprKind::Try { operand: Box::new(operand), ok, err, convert };
+        // A `?` whose payload type nothing has named is the one place the
+        // position's type is evidence: `let n: i64 = "42".parse()?;` is rustc's
+        // `i64` parse, and the operand was checked before this position was read.
+        // Only an *open* payload takes the position's type — a payload that
+        // settled on its own is not the position's to rewrite.
+        let mut ty = self.expect(span, value_ty, None)?;
+        if matches!(ty, Ty::GenVar(_) | Ty::IntVar(_) | Ty::FloatVar(_)) {
+            if let Some(want) = expected {
+                ty = self.expect(span, ty, Some(want))?;
+            }
+        }
         Ok(TExpr { ty, span, kind })
+    }
+
+    /// The `From::from` a `?` operand's error needs to become the body's own: the
+    /// impl row that covers the pair, or `None` when nothing does — the direction
+    /// that must still refuse, `fn f() -> Result<(), String>` reached by a
+    /// `ParseIntError`.
+    fn try_from_callee(&mut self, found: Ty, ret: Ty, span: Span) -> Option<(DefId, Vec<Ty>)> {
+        let from_def = self.res.builtin_trait_def("From")?;
+        if !self.res.implements_args(self.store, ret, from_def, &[found], &[], &[]) {
+            return None;
+        }
+        let (method, inst) = self.conversion_method(ret, from_def, &[found], "from", span)?;
+        // The impl's own parameter is still open here — `from` takes the impl's
+        // `E`, and the impl was chosen by the return type alone. The error being
+        // converted is what settles it, the same unification `x.into()` gets from
+        // coercing its receiver, and the instance is read after this settles.
+        let sig = self.shape_of_sig(&method.sig, &inst);
+        let param = *sig.params.first()?;
+        self.expect(span, found, Some(param)).ok()?;
+        self.check_own_bounds(&method, &inst, span).ok()?;
+        Some((method.def, inst))
     }
 
     /// What a `for` loop over `ty` binds, when `ty` is a `ReadDir`: the
@@ -23259,6 +23462,7 @@ self.is_place(base)
         let def = match name {
             "char_indices" => self.res.builtins.char_indices,
             "bytes" => self.res.builtins.bytes,
+            "escape_debug" => self.res.builtins.str_escape_debug,
             _ => self.res.builtins.chars,
         };
         let Some(def) = def else { return Ok(None) };
@@ -25517,6 +25721,67 @@ self.is_place(base)
         }))
     }
 
+    /// `for b in s.bytes()` and `for c in s.chars()`: the two iterators a `&str`
+    /// has here, read as loop shapes rather than as values because the walk is the
+    /// buffer's own. `Ok(None)` for a receiver that is not text, so a **user**
+    /// method of the same name answers instead: proc-macro2's `Cursor::bytes`
+    /// returns a `core::str::Bytes` value, and the loop over that value is the
+    /// `for` head's own fallback rather than a text walk. Refusing here read the
+    /// method's name as the surface and would have refused every `bytes` a crate
+    /// writes for itself.
+    fn for_over_text_method(
+        &mut self,
+        binding: &Option<(String, Span, bool)>,
+        iter: &ExprTree,
+        span: Span,
+    ) -> Result<Option<TExprKind>, ()> {
+        let ExprKind::MethodCall(payload) = &iter.kind else { return Ok(None) };
+        let MethodCallExpr { receiver, name, args, .. } = &**payload;
+        if !args.is_empty() || !(name == "chars" || name == "bytes") {
+            return Ok(None);
+        }
+        // `a_string.chars()`: rustc reaches the `str` methods through `Deref`, and
+        // this build reads the same two words off the string. A `String` is read,
+        // never moved: the loop looks at its buffer, so a program that uses the
+        // string after the loop is ordinary Rust.
+        //
+        // Asking the receiver's type means checking it, and a receiver that is not
+        // text is checked again by the `for` head's own fallback — where the second
+        // check is the one that counts. So the first one's findings are rewound
+        // when it does not answer text: a diagnostic about the receiver would
+        // otherwise be reported twice, and a move it recorded would refuse a
+        // program whose only move is the one the fallback's walk makes.
+        let mark = self.diags.checkpoint();
+        let before = self.locals.clone();
+        let string = match self.text_method_receiver(receiver) {
+            Ok(string) if matches!(self.representative(string.ty), Ty::Str | Ty::StrMut) => string,
+            _ => {
+                self.diags.rewind(mark);
+                self.locals = before;
+                return Ok(None);
+            }
+        };
+        // A `&mut str` walks as the `str` it views: the loop only reads the
+        // bytes, and the write permission is the type's word.
+        let string = match self.representative(string.ty) {
+            Ty::StrMut => TExpr { ty: Ty::Str, ..string },
+            _ => string,
+        };
+        let body = TBlock { stmts: Vec::new(), tail: None, ty: Ty::Unit, diverges: false };
+        Ok(Some(if name == "chars" {
+            let var = self.open_loop_binding(binding, Ty::Char, span, false);
+            TExprKind::ForChars { label: None, var, string: Box::new(string), body }
+        } else {
+            let bytes = TExpr {
+                ty: Ty::Slice { elem: ElemTy::Int(IntTy::U8), mutable: false },
+                span: string.span,
+                kind: TExprKind::StrAsBytes(Box::new(string)),
+            };
+            let var = self.open_loop_binding(binding, Ty::Int(IntTy::U8), span, false);
+            TExprKind::ForSlice { label: None, var, slice: Box::new(bytes), by_ref: false, body }
+        }))
+    }
+
     /// `for (i, c) in s.char_indices()`: rustc's item is the pair `(usize, char)`,
     /// and this build binds the two halves as the byte offset and the scalar rather
     /// than building a tuple the body would then take apart — the loop is the pair
@@ -25828,6 +26093,8 @@ self.is_place(base)
                 // the pair apart where the walk hands it over.
                 return self.for_head_pattern(label, head, iter, body, span);
             }
+        } else if let Some(kind) = self.for_over_text_method(binding, iter, span)? {
+            kind
         } else if let Some((kind, prefix, before)) = self.for_over_slice_windows(binding, iter, span)? {
             // `for w in s.chunks(k)`: the binding is the subslice at the walk's
             // own index, read out inside the body before the crate's statements.
@@ -25876,49 +26143,6 @@ self.is_place(base)
                 let end = self.coerce(span, start_ty, end)?;
                 let var = self.open_loop_binding(binding, var_ty, span, true);
                 TExprKind::ForRange { label: None, var, start: Box::new(start), end: Box::new(end), inclusive: *inclusive, reversed: true, body: TBlock { stmts: Vec::new(), tail: None, ty: Ty::Unit, diverges: false } }
-            }
-            // `s.chars()` and `s.bytes()`: the two iterators a `&str` has here,
-            // read as loop shapes rather than as values because this build has no
-            // `Iterator` trait to carry one.
-            ExprKind::MethodCall(payload)
-                if payload.args.is_empty() && (payload.name == "chars" || payload.name == "bytes") =>
-            {
-                let MethodCallExpr { receiver, name, .. } = &**payload;
-                // `a_string.chars()`: rustc reaches the `str` methods through
-                // `Deref`, and this build reads the same two words off the string.
-                // A `String` is read, never moved: the loop looks at its buffer, so
-                // a program that uses the string after the loop is ordinary Rust.
-                let string = self.text_method_receiver(receiver)?;
-                if !matches!(self.representative(string.ty), Ty::Str | Ty::StrMut) {
-                    refusal(
-                        self.diags,
-                        span,
-                        &format!(
-                            "`{name}` on a `{}` (this build has it on `&str` and on a `String` that is a place)",
-                            self.shown(string.ty)
-                        ),
-                    );
-                    return Err(());
-                }
-                // A `&mut str` walks as the `str` it views: the loop only reads
-                // the bytes, and the write permission is the type's word.
-                let string = match self.representative(string.ty) {
-                    Ty::StrMut => TExpr { ty: Ty::Str, ..string },
-                    _ => string,
-                };
-                let body = TBlock { stmts: Vec::new(), tail: None, ty: Ty::Unit, diverges: false };
-                if name == "chars" {
-                    let var = self.open_loop_binding(binding, Ty::Char, span, false);
-                    TExprKind::ForChars { label: None, var, string: Box::new(string), body }
-                } else {
-                    let bytes = TExpr {
-                        ty: Ty::Slice { elem: ElemTy::Int(IntTy::U8), mutable: false },
-                        span: string.span,
-                        kind: TExprKind::StrAsBytes(Box::new(string)),
-                    };
-                    let var = self.open_loop_binding(binding, Ty::Int(IntTy::U8), span, false);
-                    TExprKind::ForSlice { label: None, var, slice: Box::new(bytes), by_ref: false, body }
-                }
             }
             // `for x in v.iter()`: rustc's item is `&T`, the same borrow `for x in
             // &v` binds, so the loop reads the elements where they are instead of
@@ -26887,6 +27111,7 @@ self.is_place(base)
             next_scope: 1,
             loops: Vec::new(),
             frozen: Vec::new(),
+            pattern_scrutinee: PatternScrutinee::Write,
             frozen_roots: Vec::new(),
             borrows: Vec::new(),
             frame: 0,
@@ -29131,8 +29356,11 @@ self.is_place(base)
         Ok((TPlace { local: base_local, projections }, ty))
     }
 
-    /// `&mut place`: the same two mutability rules, with the borrow's own wording.
-    fn check_place_can_write(&mut self, place: &TPlace, span: Span, writing: bool) -> Result<(), ()> {
+    /// The two mutability answers a place's projections give, with nothing said:
+    /// whether the place may be written and whether the walk reached it through a
+    /// `&`. [`check_place_can_write`](Self::check_place_can_write) reports them, and
+    /// an explicit `ref mut` binding asks them without a second sentence.
+    fn place_write_state(&mut self, place: &TPlace) -> (bool, bool) {
         let local = &self.locals[place.local as usize];
         // Writability follows the projections the place walks, exactly as
         // `check_place_target` follows them for an assignment: a plain binding is
@@ -29224,6 +29452,13 @@ self.is_place(base)
                 }
             }
         }
+        (writable, through_shared)
+    }
+
+    /// `&mut place`: the same two mutability rules, with the borrow's own wording.
+    fn check_place_can_write(&mut self, place: &TPlace, span: Span, writing: bool) -> Result<(), ()> {
+        let (writable, through_shared) = self.place_write_state(place);
+        let local = &self.locals[place.local as usize];
         if through_shared {
             // An assignment behind a `&` is rustc's E0594 and a `&mut` borrow of
             // one is its E0596: the two codes name the two different things the
@@ -29369,14 +29604,17 @@ self.is_place(base)
             let scope = self.next_scope;
             self.next_scope += 1;
             self.scopes.push(scope);
-            let pattern = match self.check_pattern(
-                &arm.pattern,
-                scrutinee_ty,
-                whole_ty,
-                scrutinee_local,
-                mode,
-                known_len,
-            ) {
+            // Every arm's pattern is matched against this one scrutinee, so what an
+            // explicit `ref mut` in an arm may borrow is one answer, asked once per
+            // arm only when that arm asks it.
+            let scrutinee_state = match pattern_borrows_mutably(&arm.pattern) {
+                true => self.ref_mut_scrutinee(&scrutinee, mode),
+                false => PatternScrutinee::Write,
+            };
+            let before_scrutinee = std::mem::replace(&mut self.pattern_scrutinee, scrutinee_state);
+            let checked = self.check_pattern(&arm.pattern, scrutinee_ty, whole_ty, scrutinee_local, mode, known_len);
+            self.pattern_scrutinee = before_scrutinee;
+            let pattern = match checked {
                 Ok(pattern) => pattern,
                 Err(()) => {
                     self.scopes.pop();
@@ -29635,6 +29873,44 @@ self.is_place(base)
         })
     }
 
+    /// What an explicit `ref mut` in a pattern over `expr` may borrow, with nothing
+    /// said: the root of the pattern asks this once and every binding in it reads
+    /// the answer.
+    ///
+    /// A `&mut` scrutinee needs no place of its own — the bindings are reborrows of
+    /// the one the expression checker admitted — and a `&` one is E0596 whatever
+    /// the place is. Off a reference the question is the place's: the same walk
+    /// `&mut place` takes, so a field behind a `&` and a binding that is not `mut`
+    /// answer with rustc's two different sentences.
+    fn ref_mut_scrutinee(&mut self, expr: &TExpr, mode: BindMode) -> PatternScrutinee {
+        match mode {
+            BindMode::Mutable => PatternScrutinee::Write,
+            BindMode::Shared => PatternScrutinee::BehindShared,
+            // A place the arms match where it is: the binding's address is the
+            // field's own only when the scrutinee is the local itself. Everything
+            // else — a call, a field, a dereference — is read into a local before
+            // the pattern sees it, and a borrow of the copy is not a borrow of the
+            // place.
+            BindMode::Value => match (&expr.kind, option_ref_place(expr)) {
+                // Only a bare local is matched where it is; every other place is
+                // read into a local first, and a borrow of that names the copy.
+                (TExprKind::Read { .. }, _) => PatternScrutinee::Projected,
+                (_, Some(place)) => {
+                    let (writable, through_shared) = self.place_write_state(&place);
+                    let name = self.locals[place.local as usize].name.clone();
+                    let frozen_here = self.frozen.iter().any(|frozen| frozen.local == place.local && frozen.projections == place.projections);
+                    match (through_shared, frozen_here, writable) {
+                        (true, _, _) => PatternScrutinee::BehindShared,
+                        (false, true, _) => PatternScrutinee::Frozen(name),
+                        (false, false, true) => PatternScrutinee::Write,
+                        (false, false, false) => PatternScrutinee::NotMutable(name),
+                    }
+                }
+                _ => PatternScrutinee::Temporary,
+            },
+        }
+    }
+
     /// The type a pattern binding for one payload gets, and the mode the local it
     /// fills holds — `Value` for a copy of the payload, and the reference the
     /// scrutinee is when MIR fills the local with the payload's address.
@@ -29648,11 +29924,64 @@ self.is_place(base)
     /// value, as before.
     fn pattern_binding_ty(&mut self, ty: Ty, mode: BindMode, explicit: Option<bool>, mutable: bool, span: Span) -> Option<(Ty, BindMode)> {
         match explicit {
-            // `ref mut x`: the binding is a `&mut` to the matched place, which is a
-            // write through a pattern this build does not give out.
+            // `ref mut x`: the binding is a `&mut` to the matched place, so the place
+            // has to be one this build may write — and the ways it may not are
+            // rustc's own: a `&` in the way is E0596 naming the reference, a binding
+            // that is not `mut` is E0596 naming the binding, and a temporary is a
+            // borrow this build cannot keep alive past the statement that made it.
             Some(true) => {
-                refusal(self.diags, span, "a `ref mut` binding (a mutable borrow of a matched place)");
-                return None;
+                match self.pattern_scrutinee.clone() {
+                    PatternScrutinee::Write => {}
+                    PatternScrutinee::BehindShared => {
+                        self.diags.error(
+                            Code::BORROW_AS_MUTABLE,
+                            span,
+                            "cannot borrow as mutable, as it is behind a `&` reference".to_owned(),
+                        );
+                        return None;
+                    }
+                    PatternScrutinee::NotMutable(name) => {
+                        self.diags.error(
+                            Code::BORROW_AS_MUTABLE,
+                            span,
+                            format!("cannot borrow `{name}` as mutable, as it is not declared as mutable"),
+                        );
+                        return None;
+                    }
+                    PatternScrutinee::Frozen(name) => {
+                        self.diags.error(
+                            Code::BORROW_CONFLICT,
+                            span,
+                            format!("cannot borrow `{name}` as mutable because it is also borrowed as immutable"),
+                        );
+                        return None;
+                    }
+                    PatternScrutinee::Temporary => {
+                        refusal(
+                            self.diags,
+                            span,
+                            "a `ref mut` binding of a temporary (this build releases the temporary where the statement that made it ends, so the borrow would not outlive it)",
+                        );
+                        return None;
+                    }
+                    PatternScrutinee::Projected => {
+                        refusal(
+                            self.diags,
+                            span,
+                            "a `ref mut` binding of a place reached through a field or a dereference (this build reads such a place into a local before the pattern sees it, so the borrow would name that local rather than the place)",
+                        );
+                        return None;
+                    }
+                    PatternScrutinee::Copied => {
+                        refusal(
+                            self.diags,
+                            span,
+                            "a `ref mut` binding inside a field's own pattern (this build matches such a field through a copy of it, so a write through the binding would not reach the field)",
+                        );
+                        return None;
+                    }
+                }
+                return self.borrowed_payload_ty(ty, span, BindMode::Mutable);
             }
             // `ref x`: a borrow whatever the payload is, including a payload this
             // build copies — `ref n` on a `u8` is `&u8` in rustc. The `mut` before
@@ -29747,7 +30076,7 @@ self.is_place(base)
     /// written `ref` there is the borrow of a tagged value's slot this build does
     /// not have.
     fn some_payload_binding(&mut self, ty: Ty, mode: BindMode, written: Option<bool>, mutable: bool, span: Span) -> Option<(Ty, BindMode)> {
-        if mode == BindMode::Value && written.is_some() {
+        if mode == BindMode::Value && written == Some(false) {
             refusal(self.diags, span, "a `ref` binding of a `Some` payload (an owned option moves its payload into the binding, and only a payload read through a reference is bound by reference)");
             return None;
         }
@@ -29782,7 +30111,10 @@ self.is_place(base)
         // The inner pattern sees the payload behind whatever reference the local
         // holds, so `Some(Ok(x))` over a `&Option<Result<..>>` binds the way
         // rustc's default binding mode does.
-        let inner = self.check_pattern(inner_tree, payload, payload, payload_local, held_mode, None).ok()?;
+        let before_scrutinee = std::mem::replace(&mut self.pattern_scrutinee, held_mode.scrutinee());
+        let inner = self.check_pattern(inner_tree, payload, payload, payload_local, held_mode, None);
+        self.pattern_scrutinee = before_scrutinee;
+        let inner = inner.ok()?;
         // Does the nested pattern cover every value of the payload's own type?
         // Only then does the whole pattern cover `Some(_)`, which is what the
         // exhaustiveness walk reads.
@@ -29803,6 +30135,9 @@ self.is_place(base)
     /// applies to a binding — and the nested pattern then binds through the borrow.
     fn nested_field(&mut self, arg: &PatTree, ty: Ty, mode: BindMode, slot: u32, span: Span) -> Result<VariantField, ()> {
         let (held_ty, held_mode) = self.pattern_binding_ty(ty, mode, None, false, span).ok_or(())?;
+        // The inner pattern sees the field through the local just declared, so an
+        // explicit `ref mut` in it may borrow exactly what that local holds.
+        let before_scrutinee = std::mem::replace(&mut self.pattern_scrutinee, held_mode.scrutinee());
         self.locals.push(LocalDecl {
             name: String::new(),
             ty: held_ty,
@@ -29817,7 +30152,9 @@ self.is_place(base)
             untyped: false,
         });
         let local = (self.locals.len() - 1) as LocalId;
-        let inner = self.check_pattern(arg, held_ty, held_ty, local, held_mode, None)?;
+        let inner = self.check_pattern(arg, held_ty, held_ty, local, held_mode, None);
+        self.pattern_scrutinee = before_scrutinee;
+        let inner = inner?;
         let covers_all = covers_every_value(self.res, self.store, &inner, held_ty);
         Ok(VariantField { slot, local, inner: Box::new(inner), covers_all })
     }
@@ -36640,7 +36977,7 @@ self.function_item_of(segments)
                 let block = self.check_block(body, expected, span)?;
                 (block.ty, TExprKind::Block(block))
             }
-            ExprKind::Try(inner) => return self.check_try(inner, span),
+            ExprKind::Try(inner) => return self.check_try(inner, span, expected),
             ExprKind::Return(value) => {
                 let mut ret = self.representative(self.ret);
                 // A closure that declared no return type holds an open slot, and a
@@ -38256,7 +38593,15 @@ impl Finalize<'_> {
             }
             TExprKind::StringViewTemporary { value, .. } => self.expr(value, false),
             TExprKind::Discriminant { value } => self.expr(value, false),
-            TExprKind::Try { operand, .. } => self.expr(operand, false),
+            TExprKind::Try { operand, convert, .. } => {
+                // The conversion is a call like any other: its arguments settle the
+                // impl's own parameter, so the body that answers it is an
+                // instantiation of the row rather than the row itself.
+                if let Some((callee, inst)) = convert {
+                    self.instantiate_callee(callee, inst, expr.span);
+                }
+                self.expr(operand, false);
+            }
             TExprKind::Int(value) => {
                 if negated_literal {
                     // `-128i8` is a negation of the literal 128: the range that
@@ -39496,6 +39841,26 @@ fn laid_out_shape(res: &mut Resolution, store: &mut busty_store::Store, ty: Ty) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The question the root of a pattern asks before it looks at the scrutinee:
+    /// a `ref mut` anywhere in the tree, including under `@` and inside an
+    /// alternative, and nothing for the two spellings that borrow shared or not at
+    /// all. Getting this wrong in the false direction leaves an explicit `ref mut`
+    /// reporting whatever the last pattern left in the field, which is a wrong
+    /// answer rather than a refusal.
+    #[test]
+    fn a_pattern_says_whether_it_borrows_mutably() {
+        let span = Span::DUMMY;
+        let bind = |by_ref| PatTree::Binding { name: "x".to_owned(), mutable: false, by_ref, span };
+        let field = |inner| PatTree::Struct { path: vec!["S".to_owned()], path_span: span, fields: vec![("a".to_owned(), inner)], rest: false };
+        assert!(pattern_borrows_mutably(&field(bind(Some(true)))));
+        assert!(!pattern_borrows_mutably(&field(bind(Some(false)))));
+        assert!(!pattern_borrows_mutably(&field(bind(None))));
+        assert!(pattern_borrows_mutably(&PatTree::Tuple { elems: vec![bind(None), bind(Some(true))], span }));
+        assert!(pattern_borrows_mutably(&PatTree::Or { alternatives: vec![bind(None), field(bind(Some(true)))], span }));
+        assert!(pattern_borrows_mutably(&PatTree::At { name: "y".to_owned(), mutable: false, by_ref: None, pattern: Box::new(field(bind(Some(true)))), span }));
+        assert!(!pattern_borrows_mutably(&PatTree::Wild));
+    }
 
     /// The formatting traits a spec's type character has to find, on the values
     /// this build names. Measured against rustc 1.99: `{:x}` of an `f64`, a `bool`,

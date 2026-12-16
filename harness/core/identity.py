@@ -22,21 +22,38 @@ import time
 # bump changes what the binary is without touching a `.rs` file.
 SOURCE_ROOTS = ("compiler/crates", "compiler/Cargo.toml", "compiler/Cargo.lock")
 
+# What counts as a source under those roots. `.c` and `.h` are here because two of them
+# are compiled into the binary -- `compiler/crates/busty-driver/src/hashmap_runtime.c` and
+# `std_runtime.c` -- so a frozen binary built before a runtime edit matched every `.rs`
+# stamp and still answered `stale: false`, which is exactly the false green this module
+# exists to prevent. `build.rs` needs no entry: it ends in `.rs`.
+SOURCE_SUFFIXES = (".rs", ".c", ".h")
+SOURCE_NAMES = ("Cargo.toml",)
 
-def source_mtimes(root):
-    """Every `.rs` file and manifest under the compiler, with its mtime."""
-    stamps = []
+
+def source_paths(root):
+    """Every file `source_mtimes` reads, as a path.
+
+    The paths, not only the stamps, because a gate runner has to *freeze* the same set the
+    check reads: a runner that spells its own pattern by hand (`-name '*.rs'`) freezes a
+    narrower tree than the check it is protecting, which is how a runtime `.c` edit went
+    unseen until it was widened here. `scripts/freeze_sources.py` walks this function.
+    """
     for rel in SOURCE_ROOTS:
         full = os.path.join(root, rel)
         if os.path.isfile(full):
-            stamps.append(os.path.getmtime(full))
+            yield full
             continue
         for base, dirs, files in os.walk(full):
             dirs[:] = [d for d in dirs if d != "target"]
             for name in files:
-                if name.endswith(".rs") or name == "Cargo.toml":
-                    stamps.append(os.path.getmtime(os.path.join(base, name)))
-    return stamps
+                if name.endswith(SOURCE_SUFFIXES) or name in SOURCE_NAMES:
+                    yield os.path.join(base, name)
+
+
+def source_mtimes(root):
+    """Every `.rs`, `.c`, `.h` file and manifest under the compiler, with its mtime."""
+    return [os.path.getmtime(path) for path in source_paths(root)]
 
 
 def binary_identity(path, root):
