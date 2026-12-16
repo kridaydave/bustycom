@@ -158,10 +158,12 @@ const FLOOR_MIRRORS: &[(&str, &str, &[&str])] = &[
     ),
     ("std::panic", "core::panic", &["Location"]),
     ("std::str", "core::str", &["Split", "from_utf8"]),
-    // `slice::from_raw_parts` is `core::slice`'s in rustc and re-exported at
-    // `std::slice`, and a crate spells whichever it imports — `anyhow` writes `use
-    // core::slice;` and `ryu` writes `std::slice` under `std`.
-    ("core::slice", "std::slice", &["from_raw_parts"]),
+    // `slice::from_raw_parts` and `slice::Iter` are `core::slice`'s in rustc and
+    // re-exported at `std::slice`, and a crate spells whichever it imports —
+    // `anyhow` writes `use core::slice;` and `ryu` writes `std::slice` under
+    // `std`. `Iter` is spliced only when the crate writes the word, so the row is
+    // skipped for a crate whose `core::slice` never opened.
+    ("core::slice", "std::slice", &["from_raw_parts", "Iter"]),
     // `ParseIntError` is `core::num`'s in rustc and the text surface's here, and a
     // crate names it by either path: `csv`'s `deserialize_int` answers a
     // `Result<$inttype, ParseIntError>` built by `<$inttype>::from_str_radix`. The
