@@ -270,3 +270,4 @@ impl_foreign_trait_uncovered_parameter.rs	E0210	must be covered by another type 
 impl_foreign_trait_no_local_type.rs	E0210	must be used as an argument to some local type
 field_through_user_deref_missing.rs	E0609	no field `y` on type `W`
 field_through_user_deref_move.rs	E0507	cannot move out of dereference of `W`
+index_temporary_get_unchecked.rs	BUSTY002	an index into a temporary value
