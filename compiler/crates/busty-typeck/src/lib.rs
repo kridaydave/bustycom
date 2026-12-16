@@ -29546,7 +29546,10 @@ self.is_place(base)
             // a call, which is exactly why the body's own bookkeeping has to read it
             // here rather than asking the impls.
             param.markers.iter().any(|marker| marker == "Copy")
-                || param.bounds.iter().any(|bound| self.res.implies_marker(*bound, "Copy"))
+                || self
+                    .bound_trait_closure(param.bounds.iter().map(|bound| (*bound, Vec::new())).collect())
+                    .iter()
+                    .any(|(def, _)| self.res.trait_of(*def).is_some_and(|decl| decl.markers.iter().any(|name| name == "Copy")))
         })
     }
 

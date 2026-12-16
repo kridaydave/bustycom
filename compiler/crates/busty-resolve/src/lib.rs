@@ -587,9 +587,8 @@ pub struct TraitDef {
     /// The *marker* bounds the supertrait list wrote, by name — `trait Num: Copy`
     /// records `Copy`. A marker is not a trait this build implements, so it is kept
     /// by name beside `supertraits` rather than resolved into one: a parameter bound
-    /// that reaches this trait promises the marker (`Resolution::implies_marker`),
-    /// and whether a `Copy` row happened to exist when the declaration was read must
-    /// not decide that.
+    /// that reaches this trait promises the marker, and whether a `Copy` row
+    /// happened to exist when the declaration was read must not decide that.
     pub markers: Vec<String>,
     /// Whether this is one of the language's own traits (`Drop`, `Deref`,
     /// `DerefMut`) rather than one the crate declares. A user `trait Drop` shadows
@@ -4681,32 +4680,6 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
             seen.push(def);
             let Some(decl) = self.trait_of(def) else { continue };
             if decl.supertraits.iter().any(|bound| bound.def == wanted) {
-                return true;
-            }
-            stack.extend(decl.supertraits.iter().map(|bound| bound.def));
-        }
-        false
-    }
-
-    /// Whether naming `declared` as a bound promises the marker `marker`: the trait
-    /// writes it as a supertrait (`trait Num: Copy`), or one of its supertraits
-    /// does. `T: Num` is `T: Copy` in rustc for that reason, and this is the walk
-    /// that says so; `T: Copy` itself is not a question here — a parameter that
-    /// writes the marker declares it outright, and asks in `markers`.
-    ///
-    /// [`Resolution::implies`] answers the same question about an ordinary trait and
-    /// cannot answer this one: a marker has no impl row to reach, so it is kept by
-    /// name on the trait rather than resolved into `supertraits`.
-    pub fn implies_marker(&self, declared: DefId, marker: &str) -> bool {
-        let mut stack = vec![declared];
-        let mut seen: Vec<DefId> = Vec::new();
-        while let Some(def) = stack.pop() {
-            if seen.contains(&def) || seen.len() > 32 {
-                continue;
-            }
-            seen.push(def);
-            let Some(decl) = self.trait_of(def) else { continue };
-            if decl.markers.iter().any(|name| name == marker) {
                 return true;
             }
             stack.extend(decl.supertraits.iter().map(|bound| bound.def));
@@ -11141,7 +11114,7 @@ pub fn register(
         // `supertraits` — and recorded whether or not a row for it exists yet,
         // because `fn f<T: Copy>` somewhere else in the crate decides that, and a
         // parameter bound reaching this trait has to promise the same thing either
-        // way (`Resolution::implies_marker`).
+        // way.
         let mut markers: Vec<String> = Vec::new();
         for bound in &t.supertraits {
             let (name, written, bound_bindings): (&String, &[TySrc], &[(String, TySrc)]) = match bound {
