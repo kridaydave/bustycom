@@ -2132,6 +2132,120 @@ pub fn from_text(text: &'a str) -> Bytes<'a> {
 Bytes { text, index: 0, end: text.len() }
 }
 }
+/// `core::str::EscapeDebug`: a text's characters as `Debug for str` writes
+/// them, unquoted — what `s.escape_debug()` answers.
+///
+/// The escape set is rustc's `str::escape_debug` one, not the `{:?}` one: the
+/// single quote is escaped here where `Debug for str` prints it, and a
+/// grapheme-extended scalar (`U+0301`, the accent in `e\u{301}`) is escaped
+/// only when it opens the text. The runtime's table decides that, through
+/// [`__busty_escape_kind`], so the set is one table rather than two — a
+/// `Debug`-formatted string is not this value.
+///
+/// rustc walks the source and decides each scalar as it goes; this build
+/// escapes the text once in `from_text` and hands its characters back one at a
+/// time, so the price is one allocation per iterator rather than one per step.
+#[derive(Clone, Debug)]
+pub struct EscapeDebug<'a> {
+text: &'a str,
+escaped: String,
+index: usize,
+}
+impl<'a> EscapeDebug<'a> {
+/// The constructor `s.escape_debug()` reads, spelled by the checker the way
+/// `chars()` reads `Chars::from_text` (an inherent `impl str` is not a shape
+/// registration accepts).
+pub fn from_text(text: &'a str) -> EscapeDebug<'a> {
+EscapeDebug { text, escaped: escaped_text(text), index: 0 }
+}
+}
+impl<'a> Iterator for EscapeDebug<'a> {
+type Item = char;
+fn next(&mut self) -> Option<char> {
+if self.index >= self.escaped.len() {
+return None;
+}
+let (c, len) = decode_at(self.escaped.as_str(), self.index);
+self.index += len;
+Some(c)
+}
+}
+/// `Display` is the escaped text without quotes, which is what anyhow reaches:
+/// `impl Write for Quoted`'s body is `Display::fmt(&s.escape_debug(), ..)`.
+impl<'a> crate::core::fmt::Display for EscapeDebug<'a> {
+fn fmt(&self, f: &mut crate::core::fmt::Formatter) -> crate::core::fmt::Result {
+f.write_str(self.escaped.as_str());
+crate::core::fmt::Result::Ok(())
+}
+}
+/// The lowercase hex digits a `\u{…}` escape is spelled with.
+const ESCAPE_HEX: [char; 16] = ['0','1','2','3','4','5','6','7','8','9','a','b','c','d','e','f'];
+/// The whole text in `str::escape_debug`'s spelling: each scalar through
+/// [`escape_into`], the first one told apart because a leading
+/// grapheme-extended scalar is escaped and a later one is not.
+fn escaped_text(text: &str) -> String {
+let mut out = String::new();
+let mut at = 0usize;
+let mut first = true;
+while at < text.len() {
+let (c, len) = decode_at(text, at);
+escape_into(&mut out, c, first);
+at += len;
+first = false;
+}
+out
+}
+/// One scalar's escape appended to `out`: rustc's short spellings for the
+/// characters it names, then `\u{…}` for the rest of the table's set, then the
+/// scalar's own bytes.
+fn escape_into(out: &mut String, c: char, first: bool) {
+let code = c as u32;
+if code == 0 {
+out.push_str("\\0");
+} else if code == 9 {
+out.push_str("\\t");
+} else if code == 10 {
+out.push_str("\\n");
+} else if code == 13 {
+out.push_str("\\r");
+} else if code == 92 {
+out.push_str("\\\\");
+} else if code == 39 {
+out.push_str("\\'");
+} else if code == 34 {
+out.push_str("\\\"");
+} else {
+let kind = __busty_escape_kind(code);
+if kind == 1 || (kind == 2 && first) {
+out.push_str("\\u{");
+let mut shift = 28u32;
+let mut started = false;
+loop {
+let digit = ((code >> shift) & 15) as usize;
+if digit != 0 {
+started = true;
+}
+if started || shift == 0 {
+out.push(ESCAPE_HEX[digit]);
+}
+if shift == 0 {
+break;
+}
+shift = shift - 4;
+}
+out.push('}');
+} else {
+out.push(c);
+}
+}
+}
+/// rustc's escape decision for one scalar, as `busty_escape_kind` in
+/// `std_runtime.c` answers it: `0` printed as its own bytes, `1` escaped wherever
+/// it sits, `2` escaped only as a text's first scalar. The table behind it is the
+/// runtime's, so this build carries one escape table and not two.
+fn __busty_escape_kind(code: u32) -> u32 {
+loop {}
+}
 /// `str::is_char_boundary`'s rule: a byte offset is a boundary when it is
 /// zero, when it is the length — the one past the end — or when the byte
 /// there is not a continuation. Any further offset is no boundary and not a

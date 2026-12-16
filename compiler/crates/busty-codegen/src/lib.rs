@@ -4633,6 +4633,7 @@ impl LlvmBackend {
                                 | Intrinsic::ThreadSleep
                                 | Intrinsic::AvailableParallelism
                                 | Intrinsic::CpuFeature
+                                | Intrinsic::EscapeKind
                                 | Intrinsic::RawAllocError),
                             ) => {
                                 os::emit(item, *intrinsic, args, *dest, dest_ty, &mut temps, &mut ir)?;
@@ -12852,6 +12853,8 @@ fn libc_declaration(name: &str) -> &'static str {
         // The runtime's `cpuid` leaf, which `is_x86_feature_detected!` calls: the
         // argument is the feature's id, the answer `1` or `0`.
         "busty_cpu_feature" => "declare i32 @busty_cpu_feature(i32 noundef)\n",
+        // `str::escape_debug`'s table lookup, one `unsigned int` either way.
+        "busty_escape_kind" => "declare i32 @busty_escape_kind(i32 noundef)\n",
         _ => "",
     }
 }

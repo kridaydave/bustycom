@@ -110,6 +110,9 @@ pub fn declarations(intrinsic: Intrinsic) -> &'static [&'static str] {
         // is a symbol of this build's own runtime rather than a libc one and takes
         // the feature's id.
         Intrinsic::CpuFeature => &["busty_cpu_feature"],
+        // `EscapeDebug`'s escape question: the runtime's own table lookup, one
+        // `unsigned int` in and one out.
+        Intrinsic::EscapeKind => &["busty_escape_kind"],
         Intrinsic::EnvVar => &["getenv", "strlen"],
         Intrinsic::EnvVarOs => &["getenv", "strlen", "malloc", "llvm.memcpy"],
         Intrinsic::ArgsOs => &["malloc", "strlen", "llvm.memcpy"],
@@ -632,6 +635,16 @@ pub fn emit(
             let truth = temps.next();
             ir.push_str(&format!("  %{truth} = icmp ne i32 %{answer}, 0\n"));
             ir.push_str(&format!("  store i1 %{truth}, ptr %l{}\n", dest.0));
+            Ok(())
+        }
+        // `EscapeDebug`'s per-scalar question: `busty_escape_kind(code)` answers
+        // `0`, `1` or `2` — printed, escaped, or escaped only as a first scalar —
+        // and the surface reads it as the `u32` it declares.
+        Intrinsic::EscapeKind => {
+            let (code, _) = value_of(item, &args.first().cloned().unwrap_or(Operand::Unit), temps, ir)?;
+            let answer = temps.next();
+            ir.push_str(&format!("  %{answer} = call i32 @busty_escape_kind(i32 {code})\n"));
+            ir.push_str(&format!("  store i32 %{answer}, ptr %l{}\n", dest.0));
             Ok(())
         }
         Intrinsic::DirEntryFileName => {
