@@ -16926,12 +16926,17 @@ self.is_place(base)
             // forms answer an `Option` this build does not build here.
             if let ExprKind::Range { .. } = &args[0].kind {
                 if checked {
-                    refusal(
-                        self.diags,
-                        span,
-                        &format!("a `{name}` with a range argument (an `Option` slice this build does not build)"),
-                    );
-                    return Err(());
+                    if mutable {
+                        refusal(
+                            self.diags,
+                            span,
+                            &format!("a `{name}` with a range argument over a mutable reference: this build answers the checked range for a shared slice"),
+                        );
+                        return Err(());
+                    }
+                    let sub = self.checked_range_get(receiver, &args[0], span)?;
+                    let ty = self.expect(span, sub.ty, expected)?;
+                    return Ok(TExpr { ty, ..sub });
                 }
                 let subslice = self.check_slice_range(receiver, &args[0], mutable, span)?;
                 let ty = self.expect(span, subslice.ty, expected)?;
@@ -21586,6 +21591,114 @@ self.is_place(base)
             ty: Ty::Tuple(tuple),
             span,
             kind: TExprKind::Tuple(vec![first, second]),
+        })
+    }
+
+    /// `s.get(a..b)` — the checked range form: the subslice when the range is inside
+    /// the sequence and an empty option when it is not.
+    ///
+    /// rustc answers `Option<&[T]>`, and the shape is the one `strip_prefix` already
+    /// composes — a guard, a `SliceRange`, and `None` past it — so nothing reaches MIR
+    /// or either backend that they did not already carry. The guard is the range's own
+    /// bounds (`start <= end && end <= len`) where `strip_prefix`'s is a byte test. The
+    /// range ends are evaluated **once**, here, and the trees are reused: asking
+    /// `check_slice_range` for the subslice afterwards would evaluate them a second time.
+    fn checked_range_get(&mut self, base: &ExprTree, index: &ExprTree, span: Span) -> Result<TExpr, ()> {
+        let ExprKind::Range { start, end, inclusive } = &index.kind else {
+            unreachable!("checked_range_get is called on a range index only")
+        };
+        let (place, elem, sequence) = self.check_index_base(base, span)?;
+        // The payload an `Option` of a slice view holds: the two words `strip_prefix`
+        // and `strip_suffix` already answer. A slice of any other element has no
+        // element type here, which is a refusal by name rather than a mislabelled
+        // payload.
+        let payload = match (sequence, elem) {
+            (Ty::Str, _) => ElemTy::Str,
+            (_, ElemTy::Int(IntTy::U8)) => ElemTy::Bytes,
+            (other, _) => {
+                refusal(
+                    self.diags,
+                    span,
+                    &format!("a `get` with a range on a slice of `{}`: this build answers `Option<&[u8]>` and `Option<&str>`", self.shown(other)),
+                );
+                return Err(());
+            }
+        };
+        // The view the subslice is: a slice of the same element, or the text. The
+        // *sequence* may be an array or a vector, whose own type is not two words, so
+        // the subslice's type is never the sequence's.
+        let view_ty = match sequence {
+            Ty::Str => Ty::Str,
+            _ => Ty::Slice { elem, mutable: false },
+        };
+        let usize_ty = Ty::Int(IntTy::Usize);
+        let len = TExpr {
+            ty: usize_ty,
+            span,
+            kind: TExprKind::Len(Box::new(TExpr { ty: sequence, span, kind: TExprKind::Read { place: place.clone() } })),
+        };
+        let start_expr = match start {
+            Some(start) => self.check_expr(start, Some(usize_ty))?,
+            None => TExpr { ty: usize_ty, span, kind: TExprKind::Int(0) },
+        };
+        let mut end_expr = match end {
+            Some(end) => self.check_expr(end, Some(usize_ty))?,
+            None => len.clone(),
+        };
+        if *inclusive {
+            end_expr = TExpr {
+                ty: usize_ty,
+                span,
+                kind: TExprKind::Binary(
+                    BinOp::Add,
+                    Box::new(end_expr),
+                    Box::new(TExpr { ty: usize_ty, span, kind: TExprKind::Int(1) }),
+                ),
+            };
+        }
+        let inside = TExpr {
+            ty: Ty::Bool,
+            span,
+            kind: TExprKind::Binary(
+                BinOp::And,
+                Box::new(TExpr {
+                    ty: Ty::Bool,
+                    span,
+                    kind: TExprKind::Binary(BinOp::Le, Box::new(start_expr.clone()), Box::new(end_expr.clone())),
+                }),
+                Box::new(TExpr {
+                    ty: Ty::Bool,
+                    span,
+                    kind: TExprKind::Binary(BinOp::Le, Box::new(end_expr.clone()), Box::new(len.clone())),
+                }),
+            ),
+        };
+        let option_ty = Ty::Option { elem: payload };
+        let sub = TExpr {
+            ty: view_ty,
+            span,
+            kind: TExprKind::SliceRange { base: place, start: Some(Box::new(start_expr)), end: Some(Box::new(end_expr)), inclusive: false, elem },
+        };
+        let then = TBlock {
+            stmts: Vec::new(),
+            tail: Some(Box::new(TExpr { ty: option_ty, span, kind: TExprKind::Some(Box::new(sub)) })),
+            ty: option_ty,
+            diverges: false,
+        };
+        let otherwise = TBlock {
+            stmts: Vec::new(),
+            tail: Some(Box::new(TExpr { ty: option_ty, span, kind: TExprKind::None { elem: payload } })),
+            ty: option_ty,
+            diverges: false,
+        };
+        Ok(TExpr {
+            ty: option_ty,
+            span,
+            kind: TExprKind::If {
+                cond: Box::new(inside),
+                then,
+                otherwise: Some(Box::new(TExpr { ty: option_ty, span, kind: TExprKind::Block(otherwise) })),
+            },
         })
     }
 
