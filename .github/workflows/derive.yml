@@ -267,7 +267,19 @@ jobs:
         # commit a run that failed the floor.
         run: |
           set -o pipefail
-          ./scripts/conformance.py --write --as-writer --json > write.json
+          status=0
+          ./scripts/conformance.py --write --as-writer --json > write.json || status=$?
+          # A refusal has to be audible. This step's stdout *is* the record, so a writer
+          # that says why only in the JSON said it nowhere a reader of the log looks:
+          # run 49845400007 exited 2 here with twelve minutes of measurement behind it
+          # and not one line between the env block and the error, and twelve runs were
+          # read as silent failures because of it. The record is a kilobyte, not the
+          # rows, so printing it costs nothing.
+          if [ "$status" -ne 0 ]; then
+            echo "::error::the writer refused (exit $status); its record says:"
+            cat write.json 2>/dev/null || echo "(it wrote no record)"
+            exit "$status"
+          fi
           test -s write.json
 
       - name: Gate the writer's own mode against the pair it just wrote

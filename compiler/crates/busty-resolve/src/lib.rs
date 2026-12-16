@@ -3024,11 +3024,36 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
             | Ty::BoxStr
             | Ty::Dyn { owned: true, .. } => false,
             // The text family shares one head, so the head cannot answer this: `&str`
-            // is a copyable pair, `&mut str` is a mutable borrow like any other, and
-            // the bare `str` is unsized and never a value — rustc's E0277 for
-            // `fn f<T: Copy>(x: &T)` given a `&str` is about the pointee, not the
-            // reference.
-            Ty::StrMut | Ty::StrPointee | Ty::DynPointee { .. } => false,
+            // is a copyable pair and the bare `str` is unsized and never a value —
+            // rustc's E0277 for `fn f<T: Copy>(x: &T)` given a `&str` is about the
+            // pointee, not the reference. `&mut str` is an exclusive borrow and is
+            // answered with the rest of them below.
+            Ty::StrPointee | Ty::DynPointee { .. } => false,
+            // A reference answers by its **own** mutability word and never by its
+            // pointee's: rustc's builtin `impl<T: ?Sized> Copy for &T` covers the
+            // shared borrows alone, because a copy of an exclusive one is two live
+            // `&mut` naming one place. So `&mut u8`, `&mut S`, `&mut [T]`, `&mut
+            // dyn Trait` and `&mut str` all answer false while their shared
+            // spellings answer true — one word distinguishes them, and it says the
+            // same thing about a reference shape added later. The shapes are listed
+            // because this match is exhaustive over `Ty`, so a new one is a compile
+            // error here rather than a silently wrong answer; the *decision* is
+            // [`Ty::is_exclusive_borrow`], which owns it.
+            Ty::StrMut
+            | Ty::Ref { .. }
+            | Ty::PrimRef { .. }
+            | Ty::AppRef { .. }
+            | Ty::RefTo { .. }
+            | Ty::ParamRef { .. }
+            | Ty::GenRef { .. }
+            | Ty::AssocRef { .. }
+            | Ty::Slice { .. }
+            | Ty::Dyn { owned: false, .. } => !ty.is_exclusive_borrow(),
+            // An `Option<&T>` is the `&T` it holds beside a tag, so the mutable
+            // spelling takes the same answer; a raw pointer stays `Copy` either way,
+            // because rustc's builtin impl covers `*const T` and `*mut T`.
+            Ty::OptRef { mutable: true, raw: false, .. } => false,
+            Ty::OptRef { mutable: false, .. } | Ty::OptRef { raw: true, .. } => true,
             // A number, a `char`, a `bool`, and the shapes that name storage someone
             // else owns: a word or two that copies no owner.
             Ty::Bool
@@ -3039,23 +3064,11 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
             | Ty::FloatVar(_)
             | Ty::Unit
             | Ty::Never
-            | Ty::Ref { .. }
-            | Ty::PrimRef { .. }
-            | Ty::AppRef { .. }
-            | Ty::RefTo { .. }
-            | Ty::ParamRef { .. }
-            | Ty::GenRef { .. }
-            | Ty::AssocRef { .. }
             | Ty::RawPtr { .. }
-            | Ty::OptRef { .. }
-            | Ty::Slice { .. }
             | Ty::Str
             | Ty::Ptr(_)
             | Ty::FnPtr(_)
-            | Ty::FnItem(_)
-            // `&dyn Trait` / `&mut dyn Trait`: two words naming an object someone else
-            // owns. The owning spelling is `Box<dyn Trait>` and answers above.
-            | Ty::Dyn { owned: false, .. } => true,
+            | Ty::FnItem(_) => true,
             // An array and an `Option` are their element's answer: a length and a
             // tag own nothing.
             Ty::Array { elem, .. } | Ty::ArrayParam { elem, .. } | Ty::Option { elem } => {
@@ -7567,10 +7580,14 @@ fn register_module(
 /// Bind the name an `extern crate` item introduces.
 ///
 /// A `--extern` dependency is already a module at the crate root and a spliced
-/// `core`/`std` is too, so for those the item has nothing left to do. `alloc` is a
-/// sysroot crate this build ships as [`__busty_alloc_crate`]: the item binds its
-/// name to that module, and the module joins the floor roots so `alloc::…` starts
-/// a path from any module, exactly as rustc's extern prelude does.
+/// `core`/`std` is a floor root, so an item in the crate root has nothing left to
+/// do. In any other module the item still binds the crate's name where it is
+/// written — `mod m { extern crate std; }` makes `std` a path `m` may start, and
+/// rustc accepts it — so the target is found by name and the name is bound in the
+/// declaring module. `alloc` is a sysroot crate this build ships as
+/// [`__busty_alloc_crate`]: the item binds its name to that module, and the module
+/// joins the floor roots so `alloc::…` starts a path from any module, exactly as
+/// rustc's extern prelude does.
 ///
 /// `proc_macro` is the same shape with one difference that is rustc's rule and not
 /// a choice here: it is **not** in the extern prelude of a crate that is not itself
@@ -7585,6 +7602,28 @@ fn bind_extern_crates(
 ) {
     for (module, krate, bind) in crates {
         if res.child(store, *module, bind).is_some() {
+            continue;
+        }
+        // A crate this build has already stood up at the crate root — a spliced
+        // `core`/`std`, a `--extern` dependency — needs only the binding: every
+        // path in the crate already starts at that root, and the item is what
+        // names it where the item is written. A crate the root does not hold is
+        // one of the hidden-name arms below. A module the *crate itself* declares
+        // is not a crate at all, so it is not a target: `extern crate std` in a
+        // crate with a `mod std` still means the shipped one, and an `extern crate`
+        // naming a crate nothing passed is rustc's `E0463`.
+        let standing = res.floor_root(krate).or_else(|| {
+            res.child(store, CRATE_ROOT, bind)
+                .map(|child| child.module)
+                .filter(|module| res.module(*module).def.is_none())
+        });
+        if let Some(target) = standing {
+            res.modules.modules[*module as usize].children.push(Child {
+                name: store.intern_str(bind),
+                module: target,
+                vis: Vis::Public,
+                imported: true,
+            });
             continue;
         }
         let target = match krate.as_str() {
