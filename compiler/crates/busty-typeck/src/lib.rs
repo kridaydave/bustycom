@@ -21795,7 +21795,19 @@ self.is_place(base)
         span: Span,
         expected: Option<Ty>,
     ) -> Result<Option<TExpr>, ()> {
-        let Some(target) = expected.map(|ty| self.representative(ty)) else { return Ok(None) };
+        // A position that names no type leaves the target to the receiver's own
+        // bounds: a parameter written `T: UInt` where `UInt: Into<u64>` converts
+        // to `u64` and nothing else, which is how `(bits << 1u8 >> 9).into() as
+        // i64` is a program at all. Two bounds naming different targets is
+        // rustc's `E0282`, never a pick — the value would otherwise convert to
+        // whichever bound was met first.
+        let target = match expected.map(|ty| self.representative(ty)) {
+            Some(target) => target,
+            None => match self.into_bound_target(receiver, span)? {
+                Some(target) => target,
+                None => return Ok(None),
+            },
+        };
         let receiver_expr = self.check_expr(receiver, None)?;
         let recv_ty = self.representative(receiver_expr.ty);
         if recv_ty == target {
@@ -21857,6 +21869,73 @@ self.is_place(base)
             return Ok(Some(TExpr { ty: sig.ret, span, kind: TExprKind::Intrinsic { id, receiver: None, args: vec![arg] } }));
         }
         Ok(Some(TExpr { ty: sig.ret, span, kind: TExprKind::Call { callee: method.def, inst, args: vec![arg] } }))
+    }
+
+    /// The one `Into<U>` a receiver's own bounds name, when the call's position
+    /// names no target. `Ok(None)` when nothing is bound — the ordinary lookup
+    /// then answers as it always has — and `Err(())` when two bounds name
+    /// different targets, which rustc reports as `E0282 type annotations needed`.
+    ///
+    /// Only a parameter's bounds are read here. A receiver that is a field or an
+    /// index has no bound of its own, and its type is settled by then, so the
+    /// question has no answer rather than a guessed one.
+    fn into_bound_target(&mut self, receiver: &busty_syntax::ExprTree, span: Span) -> Result<Option<Ty>, ()> {
+        let Some(local) = self.receiver_param(receiver) else { return Ok(None) };
+        let Some(into_def) = self.res.builtin_trait_def("Into") else { return Ok(None) };
+        let params = self.res.params(self.param_owner).to_vec();
+        let Some(param) = params.get(local as usize) else { return Ok(None) };
+        let mut targets: Vec<Ty> = Vec::new();
+        let mut collect = |targets: &mut Vec<Ty>, args: &[Ty]| {
+            if let [target] = args {
+                let target = *target;
+                if matches!(target, Ty::Unit | Ty::Param(_)) {
+                    return;
+                }
+                if !targets.iter().any(|seen| self.representative(*seen) == self.representative(target)) {
+                    targets.push(target);
+                }
+            }
+        };
+        // `T: Into<u64>` written on the parameter itself.
+        for (def, args) in &param.applied {
+            if *def == into_def {
+                collect(&mut targets, args);
+            }
+        }
+        // `T: UInt` where `trait UInt: Into<u64>`: the bound is one level out, and
+        // its arguments are in the declaring trait's own parameter scope.
+        for def in &param.bounds {
+            let Some(decl) = self.res.trait_of(*def) else { continue };
+            for super_trait in &decl.supertraits {
+                if super_trait.def != into_def {
+                    continue;
+                }
+                let Some(args) = &super_trait.args else { continue };
+                collect(&mut targets, args);
+            }
+        }
+        match targets.as_slice() {
+            [one] => Ok(Some(*one)),
+            [] => Ok(None),
+            _ => {
+                let mut message = String::from("type annotations needed");
+                let _ = &mut message;
+                self.diags.error(Code::TYPE_ANNOTATIONS_NEEDED, span, "type annotations needed");
+                Err(())
+            }
+        }
+    }
+
+    /// The index of the parameter a bare name stands for, when the name is one.
+    fn receiver_param(&self, receiver: &busty_syntax::ExprTree) -> Option<usize> {
+        let busty_syntax::ExprKind::Path(payload) = &receiver.kind else { return None };
+        let [name] = payload.segments.as_slice() else { return None };
+        let local = self.lookup_local(name)?;
+        let decl = self.locals.get(local as usize)?;
+        if !decl.param {
+            return None;
+        }
+        Some(local as usize)
     }
 
     /// `core::convert::Infallible`, the floor's empty enum: the `Err` of a
