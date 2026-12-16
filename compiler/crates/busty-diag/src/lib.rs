@@ -650,6 +650,26 @@ impl Diags {
         self.warnings = mark.2;
     }
 
+    /// The diagnostics pushed since `mark`, taken out of the stream instead of
+    /// counted: a speculative walk's words, which the caller either drops — the
+    /// same question [`Self::rewind`] asks when the answer is always no — or puts
+    /// back with [`Self::replay`] once the speculation turns out to be the only
+    /// answer there is.
+    pub fn take_since(&mut self, mark: (usize, u32, u32)) -> Vec<Diagnostic> {
+        let taken = self.items.split_off(mark.0);
+        self.errors = mark.1;
+        self.warnings = mark.2;
+        taken
+    }
+
+    /// Put back what [`Self::take_since`] took, at the end of the stream and with
+    /// the counters they had when they were taken.
+    pub fn replay(&mut self, taken: Vec<Diagnostic>) {
+        for diagnostic in taken {
+            self.push(diagnostic);
+        }
+    }
+
     pub fn has_errors(&self) -> bool {
         self.errors > 0
     }
