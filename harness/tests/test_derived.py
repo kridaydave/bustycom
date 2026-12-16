@@ -3221,6 +3221,26 @@ class LaneOrderTest(unittest.TestCase):
                               "that makes a required lane wait on an unrequired one is the starvation "
                               "this rule removes, in the other direction" % (name, need))
 
+    def test_the_arm_is_written_after_the_lanes_that_decide_landings(self):
+        """Definition order is the tie-break when several jobs become eligible at once.
+
+        `needs` decides *eligibility*; it does not decide who wins a runner when a run's
+        `build` succeeds and this lane, `selftest` and `memory` all become runnable in the
+        same second. GitHub dispatches those in the order the jobs are written, and measured
+        on 15 Dec over the 38 runs where both the arm and `selftest` started, the arm was
+        dispatched first in 37 of them (one tie), a median of 0.7 minutes ahead and 14.4 at
+        the worst. So the arm's block belongs below both required lanes, and that is the
+        whole of the change here: no group, no `needs` in that direction, no wait added.
+        """
+        text = self.read("busty.yml")
+        body = text[text.index("\njobs:\n"):]
+        at = {name: body.index("\n  %s:\n" % name) for name in ("selftest", "memory", "in-process")}
+        for lane in self.REQUIRED:
+            self.assertLess(at[lane], at["in-process"],
+                            "`in-process` is written above `%s`, so it is dispatched first when "
+                            "both become eligible in the same second — the arm takes the runner "
+                            "the required check was about to get" % lane)
+
     def test_no_job_carries_a_concurrency_group(self):
         body = self.read("busty.yml")
         body = body[body.index("\njobs:\n"):]
