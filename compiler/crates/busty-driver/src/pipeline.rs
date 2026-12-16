@@ -73,8 +73,8 @@ pub(crate) const CORE_PRELUDE: &str = r#"pub mod core {
 /// names the backend matches, like every other intrinsic in the prelude.
 /// `forget` is a marker too, and the marker is an empty emission on purpose:
 /// the value left its scope by being passed here.
-/// `core::any`: the one name in this module a crate reaches for, which is
-/// `TypeId`.
+/// `core::any`: the two names in this module a crate reaches for, `TypeId` and
+/// the `Any` trait the module is named for.
 ///
 /// The type is a number, not a name: it answers "is this the same type" for
 /// two instantiations that may sit in different crates, which is what
@@ -104,11 +104,11 @@ pub struct TypeId {
 t: u64,
 }
 impl TypeId {
-pub fn of<T: 'static>() -> TypeId {
+pub fn of<T: ?Sized + 'static>() -> TypeId {
 TypeId { t: __busty_type_id::<T>() }
 }
 }
-fn __busty_type_id<T>() -> u64 {
+fn __busty_type_id<T: ?Sized>() -> u64 {
 loop {}
 }
 /// `core::any::type_name`: how rustc spells the type it was built with.
@@ -125,6 +125,36 @@ __busty_type_name::<T>()
 }
 fn __busty_type_name<T: ?Sized>() -> &'static str {
 loop {}
+}
+"#;
+
+/// `core::any::Any`: the trait whose one question is "which type is this really",
+/// and the blanket row that answers it for every type.
+///
+/// The row is rustc's: one `impl<T: ?Sized + 'static> Any for T` reaching every
+/// `T`, with `type_id`'s body the *instantiated* type's identity. So `x.type_id()`
+/// on a `Val` is `TypeId::of::<Val>()`, and `(&x).type_id()` is the same number —
+/// rustc's probe list asks the receiver's own type for a `self` receiver and a
+/// borrow of it in the same rank, so the `&self` row for `Val` is what a `&Val`
+/// receiver finds, not the `&self` row for `&Val`.
+///
+/// Spliced only for a crate that writes `Any`: a program naming none of it parses
+/// none of it, and the row costs nothing in every compile that does not.
+const CORE_ANY: &str = r#"
+/// `core::any::Any`: the one-question trait, "which type is this really".
+///
+/// rustc declares it a supertrait of `'static` and impls it once for every type —
+/// `impl<T: ?Sized + 'static> Any for T` — so that blanket row is what a caller's
+/// `T: Any` bound is satisfied by and what `x.type_id()` reaches. The answer is
+/// `TypeId::of::<T>()`, the *payload* type and never the reference a caller
+/// happened to hold it by.
+pub trait Any: 'static {
+fn type_id(&self) -> TypeId;
+}
+impl<T: ?Sized + 'static> Any for T {
+fn type_id(&self) -> TypeId {
+TypeId::of::<T>()
+}
 }
 }
 "#;
@@ -4376,6 +4406,10 @@ pub(crate) struct Floor {
     /// what a program that touches the API gets there), and inside one the crate
     /// *is* the macro, so the surface has to hold and walk real token trees.
     pub proc_macro_build: bool,
+    /// `core::any::Any`: the trait and its blanket row. Named by a crate that
+    /// imports it and by no crate that does not, so it costs a compile nothing
+    /// until a program writes the name.
+    pub any: bool,
 }
 
 impl Floor {
@@ -4414,6 +4448,7 @@ impl Floor {
             char_predicates: true,
             alloc: crate::prelude::AllocModules { sync: true, collections: true, ffi: true },
             proc_macro_build: false,
+            any: true,
         }
     }
 }
@@ -4438,6 +4473,7 @@ fn floor_parts(wants: Floor) -> Vec<(&'static str, &'static str, bool)> {
     let with_alloc = wants.alloc_crate;
     vec![
         ("core", CORE_PRELUDE, true),
+        ("any", CORE_ANY, wants.any),
         ("arch", CORE_ARCH, wants.arch),
         ("casemap", CORE_CASEMAP, wants.casemap),
         ("builders", CORE_FMT_BUILDERS, wants.builders),
@@ -4492,6 +4528,7 @@ fn splice_floor(wants: Floor) -> String {
     let stripped = |body: &str| crate::prelude::without_comment_lines_len(body);
     let mut text = String::with_capacity(
         stripped(CORE_PRELUDE)
+            + stripped(CORE_ANY)
             + stripped(CORE_STRING_ERROR)
             + if wants.mem { stripped(CORE_MEM) } else { 0 }
             + if wants.cmp { stripped(CORE_CMP) } else { 0 }
@@ -4539,6 +4576,14 @@ fn splice_floor(wants: Floor) -> String {
             + if wants.proc_macro { stripped(crate::prelude::PROC_MACRO_CRATE) } else { 0 },
     );
     crate::prelude::push_without_comment_lines(&mut text, CORE_PRELUDE);
+    // `core::any`'s trait is inside the module `CORE_PRELUDE` opens, so the
+    // fragment that closes it is this one — and a crate that does not name `Any`
+    // gets the closing brace alone.
+    if wants.any {
+        crate::prelude::push_without_comment_lines(&mut text, CORE_ANY);
+    } else {
+        text.push('}');
+    }
     crate::prelude::push_without_comment_lines(&mut text, CORE_STRING_ERROR);
     // `core::{mem, cmp, ops}`: modules a `fn main()` that names none of their items
     // should not parse. Their text is inside `pub mod core`, so it goes before the
@@ -6182,6 +6227,7 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
                     slice_iter: crate::prelude::names_slice_iter(texts.clone()),
                     slice_parts: crate::prelude::names_slice_parts(texts.clone()),
                     char_predicates: crate::prelude::names_char_predicates(texts.clone()),
+                    any: crate::prelude::names_any(texts.clone()),
                     num: crate::prelude::names_num(texts.clone()),
                     hint: crate::prelude::names_hint(texts.clone()),
                     marker: crate::prelude::names_marker(texts.clone()),

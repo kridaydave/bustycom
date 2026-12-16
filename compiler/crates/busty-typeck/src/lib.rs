@@ -4430,6 +4430,24 @@ fn finalize_closure_body(
     true
 }
 
+/// Which `self` receivers a method probe accepts.
+///
+/// rustc's probe list is a list of receiver *types*, so one type is asked for two
+/// spellings of `self` that arrive at it from different sides: an impl for `&T`
+/// whose method takes `self`, and an impl for `T` whose method takes `&self`. A
+/// receiver written as a reference is therefore asked by value before it is asked
+/// for a borrow — the order that makes `(&x).type_id()` answer the payload's
+/// `TypeId`, where the reference's own `&self` row would answer the reference's.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReceiverShape {
+    /// The method's `self` is the probed type itself.
+    ByValue,
+    /// The method borrows the probed type: `&self` or `&mut self`.
+    Borrow,
+    /// Either, in the order the probe list reaches them.
+    Any,
+}
+
 /// What a method lookup found: the one that applies, several that could, or none.
 enum Lookup {
     Found(busty_resolve::Method, Vec<Ty>),
@@ -16276,6 +16294,15 @@ self.is_place(base)
     }
 
     fn applicable_method(&mut self, ty: Ty, name: &str, span: Span, needs_receiver: bool) -> Lookup {
+        self.applicable_method_of(ty, name, span, needs_receiver, ReceiverShape::Any)
+    }
+
+    /// The same lookup, asking only about one shape of `self`: rustc probes the
+    /// receiver's own type by value before it probes a borrow of it, and the two
+    /// answers can differ — `(&x).type_id()` is the payload's `TypeId` because the
+    /// payload's `&self` row is asked first, and `(&bag).into_iter()` is the
+    /// reference's impl because that one takes `self`.
+    fn applicable_method_of(&mut self, ty: Ty, name: &str, span: Span, needs_receiver: bool, shape: ReceiverShape) -> Lookup {
         // A bound that stops *this* lookup, not one an earlier lookup met: the
         // candidates below may each be rejected for a different reason, and only
         // this question's answer is reported.
@@ -16285,6 +16312,11 @@ self.is_place(base)
             .candidates(ty, name)
             .into_iter()
             .filter(|method| method.receiver.is_some() == needs_receiver)
+            .filter(|method| match shape {
+                ReceiverShape::Any => true,
+                ReceiverShape::ByValue => matches!(method.receiver, Some(busty_syntax::ReceiverKind::Value)),
+                ReceiverShape::Borrow => !matches!(method.receiver, Some(busty_syntax::ReceiverKind::Value)),
+            })
             // A trait's methods are candidates only where the trait is in scope:
             // rustc's rule, and the reason `hasher.finish()` needs `Hasher`
             // imported. An inherent method is always one.
@@ -20653,11 +20685,35 @@ self.is_place(base)
         // hid every impl a crate wrote for a reference, so `(&bag).into_iter()`
         // was E0599 for an impl that registered.
         let mut walked_reference: Option<Ty> = None;
+        // A reference receiver is asked about in four shapes before the walk, and
+        // this names which: rustc's probe list is made of *receiver types*, and for
+        // `&T` the first two entries are both `&T` — an impl for `&T` whose method
+        // takes `self`, and an impl for `T` whose method takes `&self`. So the
+        // written reference taking `self` (`impl IntoIterator for &Bag`) and the
+        // pointee taking `&self` (`Any::type_id`, whose receiver type *is* the
+        // reference) answer before the reference's own `&self`, whose receiver is
+        // `&&T`. Reading the pointee first hid every `impl Trait for &Bag`; asking
+        // the reference with any receiver first answered `(&x).type_id()` with the
+        // reference's row where rustc answers the payload's.
+        let mut reference_pass = match receiver_ty {
+            Ty::Ref { def, .. } => Some((0u8, Ty::Adt(def))),
+            Ty::AppRef { app, .. } => Some((0, Ty::App(app))),
+            Ty::PrimRef { elem, .. } => Some((0, elem.ty(self.store))),
+            _ => None,
+        };
         // What this lookup asks about. It starts as the receiver written and moves
         // to the pointee one step in; the receiver itself stays what the call's
         // own borrow machinery reads below.
         let mut probe_ty = receiver_ty;
         let (method, inst, base_ty) = 'lookup: loop {
+            // The written receiver by value, the pointee's borrow of it, the
+            // receiver's own borrow, then the pointee itself — after which the
+            // walk below asks about every type it reaches with no filter at all.
+            let shape = match reference_pass {
+                Some((0, _)) => ReceiverShape::ByValue,
+                Some((1, _)) | Some((2, _)) => ReceiverShape::Borrow,
+                _ => ReceiverShape::Any,
+            };
             let base_ty = match probe_ty {
                 // The reference itself: the head its own impls are filed under.
                 Ty::Ref { .. } | Ty::AppRef { .. } | Ty::PrimRef { .. } if walked_reference != Some(probe_ty) => probe_ty,
@@ -20687,7 +20743,7 @@ self.is_place(base)
             if let Ty::Dyn { def: trait_def, mutable, owned, .. } = base_ty {
                 return self.check_dyn_call(trait_def, mutable, owned, receiver_expr, receiver, receiver_local, name, name_span, args, span);
             }
-            match self.applicable_method(base_ty, name, span, true) {
+            match self.applicable_method_of(base_ty, name, span, true, shape) {
                 Lookup::Found(method, inst) => break (method, inst, base_ty),
                 Lookup::Ambiguous(undetermined) => {
                     // Two impls of *one generic trait* at two argument lists on one
@@ -20770,6 +20826,23 @@ self.is_place(base)
                     return Err(());
                 }
                 Lookup::Missing => {
+                    // The reference's other two shapes before its pointee's walk:
+                    // the pointee's own `&self` — whose receiver type is the
+                    // reference as written, so it is the entry after the reference
+                    // taking `self` — and then the reference's `&self`, whose
+                    // receiver is a borrow of the reference itself.
+                    if let Some((pass, pointee)) = reference_pass {
+                        if pass < 3 {
+                            reference_pass = Some((pass + 1, pointee));
+                            // The pointee is a walk step of its own, and the
+                            // reference's own borrow is the shape between the two.
+                            probe_ty = if pass + 1 == 2 { receiver_ty } else { pointee };
+                            if pass + 1 == 3 {
+                                walked_reference = Some(receiver_ty);
+                            }
+                            continue 'lookup;
+                        }
+                    }
                     // The step after the reference as written: its pointee, which
                     // is where a method the reference itself does not implement is
                     // declared. Every other receiver starts on its own type.
