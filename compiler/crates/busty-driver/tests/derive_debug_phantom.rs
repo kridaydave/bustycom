@@ -134,8 +134,12 @@ fn a_phantom_argument_only_resolution_can_name_is_refused_not_an_ice() {
 #[test]
 fn a_type_parameter_argument_is_refused_as_a_parameter_not_as_a_path() {
     const SHAPES: [(&str, &str); 2] = [
-        ("a bare", "PhantomData<T>"),
-        ("under a reference", "PhantomData<&'static T>"),
+        // These names key the scratch directory the helper stages, and the names
+        // the named-type test above uses are its own: two tests in one process
+        // share a pid, so a repeated name hands one test the other's output when
+        // the file runs at CI's default parallelism.
+        ("a parameter", "PhantomData<T>"),
+        ("a parameter behind a reference", "PhantomData<&'static T>"),
     ];
     for (shape, field) in SHAPES {
         // The instantiation is written as a typed `let`, not a turbofish: the
