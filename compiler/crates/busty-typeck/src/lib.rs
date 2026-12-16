@@ -1384,7 +1384,10 @@ enum TextKind {
 
 /// A float's own methods this build lowers. `to_bits`/`from_bits` are a
 /// reinterpretation, `abs` the magnitude, `classify` the kind the value falls
-/// into and `is_nan` the one comparison no ordered test answers; the arithmetic a
+/// into, `is_nan` the one comparison no ordered test answers, and `is_finite`
+/// the exponent's every-bit-set read in the integer domain — which is the same
+/// read `classify` makes, so a `NaN` needs no ordered comparison that would be
+/// false for it on both sides; the arithmetic a
 /// float method would name (`fract`, `sqrt`, …) is refused by name where it is
 /// written. An inherent method wins over a trait's, so this table is read first
 /// and a name it does not carry falls through to the impls in scope — that is how
@@ -1395,6 +1398,7 @@ pub enum FloatMethod {
     Abs,
     Classify,
     IsNan,
+    IsFinite,
 }
 
 impl FloatMethod {
@@ -1404,6 +1408,7 @@ impl FloatMethod {
             "abs" => FloatMethod::Abs,
             "classify" => FloatMethod::Classify,
             "is_nan" => FloatMethod::IsNan,
+            "is_finite" => FloatMethod::IsFinite,
             _ => return None,
         })
     }
@@ -2662,6 +2667,18 @@ fn borrowed_object(ty: Ty) -> Ty {
     }
 }
 
+/// Whether two places name overlapping storage: one lies inside the other, or
+/// they are the same place. A sibling field is disjoint, which is what keeps
+/// `&self.finder` and `&mut self.prestate` two borrows of one struct.
+fn places_overlap(a: &TPlace, b: &TPlace) -> bool {
+    if a.local != b.local {
+        return false;
+    }
+    let inside = a.projections.len() <= b.projections.len() && b.projections[..a.projections.len()] == a.projections[..];
+    let holds = b.projections.len() <= a.projections.len() && a.projections[..b.projections.len()] == b.projections[..];
+    inside || holds
+}
+
 fn option_ref_place(expr: &TExpr) -> Option<TPlace> {
     match &expr.kind {
         TExprKind::Local(local) => Some(TPlace { local: *local, projections: Vec::new() }),
@@ -3527,6 +3544,16 @@ struct Checker<'a> {
     /// where the checked signature has the instantiation substituted in. A call
     /// through such a parameter is decided by the bound the name carries.
     written_params: Vec<Option<Ty>>,
+    /// An item's parameter types as its **template** wrote them — `Ty::Param` and
+    /// `Ty::Assoc` and all — in the order this body's parameter locals were
+    /// declared, where the checked signature has the instantiation substituted in.
+    /// The settled local is what the body is checked against, and it is exactly
+    /// what erases the declaration a conversion with no expected type has to read:
+    /// `bits: Self::SigType` where the trait declared `type SigType: UInt` and
+    /// `UInt: Into<u64>` converts to `u64` and nothing else, and only the written
+    /// type still says so. Empty for a closure shim, whose written parameters are
+    /// [`Self::written_params`].
+    declared_params: Vec<Ty>,
     /// The generic arguments a call site left open, and the span that site is at.
     /// A body finalised with one of these still unbound is rustc's E0282: there is
     /// no fallback for a type parameter, and guessing one would compile a program
@@ -3600,6 +3627,22 @@ struct Checker<'a> {
     /// Liveness is the block rather than the last use: a borrow that ends earlier
     /// costs a refusal someone reports, and the other error writes memory.
     borrows: Vec<(TPlace, usize)>,
+    /// The call whose arguments are being checked. Two borrows written as
+    /// arguments of **one** call are held at the same moment, so a shared and a
+    /// mutable one that overlap are rustc's E0502; two borrows under **different**
+    /// calls in one statement are not, because the earlier call has returned
+    /// before the later borrow is taken — `count(&v)` beside `wipe(&mut v)` is
+    /// `vec/deref_ref_place.rs`, and rustc runs it.
+    frame: usize,
+    next_frame: usize,
+    /// The borrows this statement has taken so far, with whether each is mutable.
+    /// Two borrows inside one statement are both alive at the same moment
+    /// whatever a later statement does with them, so an overlap here is the one
+    /// conflict this build can decide without asking where a borrow's last use
+    /// is: `f(&s.a, &mut s.a)` is rustc's E0502 in every reading of the program,
+    /// while `let r = &s.a; use(r); w(&mut s.a);` is legal under NLL and is
+    /// decided by nothing here. Cleared at every statement boundary.
+    stmt_borrows: Vec<(TPlace, bool, usize)>,
     /// Set while a format argument is being checked. The formatter reads a place
     /// and prints it without taking it — its copy is never dropped — so a field
     /// printed through `&self` stays a read there, and every other read behind a
@@ -3927,6 +3970,15 @@ pub fn check_body(
     // and this said the two phases disagreed. Resolution refuses the written type
     // now (`report_instantiation_failure`), so this stays as the guard that notices
     // if a future path leaves a def without a signature and without a sentence.
+    // The types the **template** wrote for its parameters, in the order this body's
+    // parameter locals are declared. The instantiation's own row is substituted, so
+    // this is the only copy of a declaration like `bits: Self::SigType` left once
+    // the body is checked — and that declaration is what a conversion with no
+    // expected type reads its target from.
+    let declared_params = {
+        let template = res.instantiation_of(row.owner).unwrap_or(row.owner);
+        res.sig(template).map(|declared| declared.params.clone()).unwrap_or_default()
+    };
     let Some(template_sig) = res.sig(row.owner).cloned() else {
         diags.error(
             Code::NOT_BUILT,
@@ -4009,6 +4061,7 @@ pub fn check_body(
     // so the block is the first one in the stack rather than a later one.
     let declared_in = res.block_of(row.owner);
     let mut checker = Checker::new(store, res, diags, module, row.owner, owner_name, sig.ret, subst.to_vec(), self_ty, prelude.to_vec());
+    checker.declared_params = declared_params;
     checker.block_scopes.extend(declared_in);
     checker.self_unsized = self_unsized;
     // An `unsafe fn`'s body is an unsafe context of its own, as rustc reads
@@ -4328,6 +4381,7 @@ impl<'a> Checker<'a> {
             param_owner,
             prelude,
             written_params: Vec::new(),
+            declared_params: Vec::new(),
             generic: Vec::new(),
             vars: Vec::new(),
             locals: Vec::new(),
@@ -4338,6 +4392,9 @@ impl<'a> Checker<'a> {
             frozen: Vec::new(),
             frozen_roots: Vec::new(),
             borrows: Vec::new(),
+            frame: 0,
+            next_frame: 1,
+            stmt_borrows: Vec::new(),
             in_format_arg: false,
             receiver_borrow: 0,
             place_base: 0,
@@ -6555,19 +6612,45 @@ impl<'a> Checker<'a> {
     /// Remember that this expression's place was borrowed, with the scope that
     /// keeps the borrow alive. A place that is not one (`&compute()`) owns
     /// nothing any move could empty.
-    fn note_borrow_of(&mut self, inner: &ExprTree) {
+    ///
+    /// A shared and a mutable borrow of overlapping places held at the same
+    /// moment are rustc's E0502, and no reading of the program makes them safe.
+    /// This is the only borrow conflict decided here, and it is decided only where
+    /// "the same moment" needs no last use: two borrows among one call's
+    /// arguments, or two borrows in one statement outside any call. What it does
+    /// not decide is `let r = &s.a; w(&mut s.a); use(r)`, which rustc refuses and
+    /// which needs a last use to tell from the legal order of the same statements.
+    fn note_borrow_of(&mut self, inner: &ExprTree, mutable: bool, span: Span) -> Result<(), ()> {
         // `ptr::addr_of!` reads a place's address and forms no reference, so the
         // place is not left borrowed: the arm that lowers it sets this while the
         // borrow walk runs, and a raw pointer never blocks a later write.
         if self.suppress_borrow_note {
-            return;
+            return Ok(());
         }
-        if self.is_place(inner) {
-            if let Ok((place, _)) = self.check_place_quietly(inner) {
-                let scope = *self.scopes.last().unwrap_or(&0);
-                self.borrows.push((place, scope));
-            }
+        if !self.is_place(inner) {
+            return Ok(());
         }
+        let Ok((place, _)) = self.check_place_quietly(inner) else { return Ok(()) };
+        if self
+            .stmt_borrows
+            .iter()
+            .any(|(prior, prior_mutable, frame)| *frame == self.frame && *prior_mutable != mutable && places_overlap(prior, &place))
+        {
+            let name = self.locals[place.local as usize].name.clone();
+            // rustc's two sentences for the two orders: the borrow written second
+            // is the one it names, so `f(&x, &mut x)` and `f(&mut x, &x)` differ in
+            // a word.
+            let message = match mutable {
+                true => format!("cannot borrow `{name}` as mutable because it is also borrowed as immutable"),
+                false => format!("cannot borrow `{name}` as immutable because it is also borrowed as mutable"),
+            };
+            self.diags.error(Code::BORROW_CONFLICT, span, message);
+            return Err(());
+        }
+        self.stmt_borrows.push((place.clone(), mutable, self.frame));
+        let scope = *self.scopes.last().unwrap_or(&0);
+        self.borrows.push((place, scope));
+        Ok(())
     }
 
     /// `check_place` without the diagnostics: the borrow question is asked about a
@@ -6585,16 +6668,9 @@ impl<'a> Checker<'a> {
     /// borrow is live while the block that took it is still open, which is the
     /// one lifetime question this build can answer without a borrow checker.
     fn live_borrow_of(&self, place: &TPlace) -> Option<&TPlace> {
-        self.borrows.iter().find_map(|(borrowed, scope)| {
-            if borrowed.local != place.local || !self.scopes.contains(scope) {
-                return None;
-            }
-            let inside = borrowed.projections.len() <= place.projections.len()
-                && place.projections[..borrowed.projections.len()] == borrowed.projections[..];
-            let holds = place.projections.len() <= borrowed.projections.len()
-                && borrowed.projections[..place.projections.len()] == place.projections[..];
-            (inside || holds).then_some(borrowed)
-        })
+        self.borrows
+            .iter()
+            .find_map(|(borrowed, scope)| (self.scopes.contains(scope) && places_overlap(borrowed, place)).then_some(borrowed))
     }
 
     /// Record that a field left its binding: the parent keeps everything the move
@@ -7793,6 +7869,16 @@ self.is_place(base)
     }
 
     fn check_block(&mut self, block: &BodyTree, expected: Option<Ty>, span: Span) -> Result<TBlock, ()> {
+        // A block is an expression of its own inside whatever holds it: the borrows
+        // its statements take end with it, so they are not alive beside a borrow the
+        // enclosing expression writes next.
+        let enclosing = std::mem::take(&mut self.stmt_borrows);
+        let checked = self.check_block_inner(block, expected, span);
+        self.stmt_borrows = enclosing;
+        checked
+    }
+
+    fn check_block_inner(&mut self, block: &BodyTree, expected: Option<Ty>, span: Span) -> Result<TBlock, ()> {
         // What a block that cannot complete does to a value does not reach the code
         // after it: `if c { return take(p); } p.x` uses `p` on the one path that
         // runs. The flags are restored at the end when the block diverges.
@@ -7828,6 +7914,9 @@ self.is_place(base)
             }
             stmts.push(checked);
         }
+        // A block's tail is its own statement: the borrows the last statement took
+        // are not alive in it.
+        self.stmt_borrows.clear();
         let tail = match &block.tail {
             None => None,
             Some(tail) => {
@@ -7955,6 +8044,7 @@ self.is_place(base)
     }
 
     fn check_stmt(&mut self, stmt: &StmtTree) -> Result<TStmt, ()> {
+        self.stmt_borrows.clear();
         match &stmt.form {
             // A block's `use` is resolved when the block opens, so this is only
             // reachable from a body position this build does not read as a block.
@@ -13413,6 +13503,24 @@ self.is_place(base)
     /// A call's arguments against a signature: arity first (rustc's E0061), then
     /// each argument against its parameter's type.
     fn check_args(
+        &mut self,
+        sig: &FnSig,
+        args: &[ExprTree],
+        span: Span,
+        hints: &[Option<FnSig>],
+        callee: Option<DefId>,
+    ) -> Result<Vec<TExpr>, ()> {
+        // This call's arguments are one borrow frame: two overlapping borrows
+        // written among them are both alive when the callee is entered.
+        let saved = self.frame;
+        self.frame = self.next_frame;
+        self.next_frame += 1;
+        let answer = self.check_args_in_frame(sig, args, span, hints, callee);
+        self.frame = saved;
+        answer
+    }
+
+    fn check_args_in_frame(
         &mut self,
         sig: &FnSig,
         args: &[ExprTree],
@@ -19214,7 +19322,7 @@ self.is_place(base)
                             };
                             Ty::Adt(prelude.fp_category)
                         }
-                        FloatMethod::IsNan => Ty::Bool,
+                        FloatMethod::IsNan | FloatMethod::IsFinite => Ty::Bool,
                     };
                     // A borrow of a float is the float's own method set, the same
                     // rule the integer arm above states: `r.is_nan()` on `r: &f64`
@@ -21893,7 +22001,19 @@ self.is_place(base)
         span: Span,
         expected: Option<Ty>,
     ) -> Result<Option<TExpr>, ()> {
-        let Some(target) = expected.map(|ty| self.representative(ty)) else { return Ok(None) };
+        // A position that names no type leaves the target to the receiver's own
+        // bounds: a parameter written `T: UInt` where `UInt: Into<u64>` converts
+        // to `u64` and nothing else, which is how `(bits << 1u8 >> 9).into() as
+        // i64` is a program at all. Two bounds naming different targets is
+        // rustc's `E0282`, never a pick — the value would otherwise convert to
+        // whichever bound was met first.
+        let target = match expected.map(|ty| self.representative(ty)) {
+            Some(target) => target,
+            None => match self.into_bound_target(receiver, span)? {
+                Some(target) => target,
+                None => return Ok(None),
+            },
+        };
         let receiver_expr = self.check_expr(receiver, None)?;
         let recv_ty = self.representative(receiver_expr.ty);
         if recv_ty == target {
@@ -21955,6 +22075,177 @@ self.is_place(base)
             return Ok(Some(TExpr { ty: sig.ret, span, kind: TExprKind::Intrinsic { id, receiver: None, args: vec![arg] } }));
         }
         Ok(Some(TExpr { ty: sig.ret, span, kind: TExprKind::Call { callee: method.def, inst, args: vec![arg] } }))
+    }
+
+    /// The one `Into<U>` the *declared* type of a receiver's origin names, when the
+    /// call's position names no target. `Ok(None)` when nothing is bound — the
+    /// ordinary lookup then answers as it always has — and `Err(())` when two
+    /// bounds name different targets, which rustc reports as `E0282 type
+    /// annotations needed`.
+    ///
+    /// The declaration is what is read, not the type the body was checked at: a
+    /// body is checked per instantiation, so `bits: Self::SigType` is a settled
+    /// `u32` local by the time the call is seen, and the `Into` the trait declared
+    /// on the projection (`type SigType: UInt`, `trait UInt: Into<u64>`) survives
+    /// only in the template's own parameter list. Anything with no declared origin
+    /// — a field, an index, a call's answer — has no bound of its own, so the
+    /// question has no answer rather than a guessed one.
+    fn into_bound_target(&mut self, receiver: &busty_syntax::ExprTree, span: Span) -> Result<Option<Ty>, ()> {
+        let Some(local) = self.receiver_param(receiver) else { return Ok(None) };
+        let Some(into_def) = self.res.builtin_trait_def("Into") else { return Ok(None) };
+        let Some(declared) = self.declared_param_ty(local) else { return Ok(None) };
+        // The traits the declaration promises, and the ones it promises with
+        // arguments: `T: UInt` fills the first, `T: Into<u64>` and `C: Carrier<u8>`
+        // the second.
+        let mut bounds: Vec<DefId> = Vec::new();
+        let mut applied: Vec<(DefId, Vec<Ty>)> = Vec::new();
+        match declared {
+            Ty::Param(index) => {
+                let params = self.res.params(self.param_owner).to_vec();
+                let Some(param) = params.get(index as usize) else { return Ok(None) };
+                bounds.extend(param.bounds.iter().copied());
+                applied.extend(param.applied.iter().cloned());
+            }
+            // `Self::SigType`: the bound is the one the *declaration* wrote, which is
+            // the trait the projection names. The impl's binding answers what the
+            // projection resolves to, and says nothing about what it may convert to.
+            Ty::Assoc(id) => {
+                let Some(row) = self.res.projection_row(id) else { return Ok(None) };
+                let name = self.store.get_str(row.name).map(str::to_owned);
+                let Some(name) = name else { return Ok(None) };
+                let Some(declaration) = self.res.trait_of(row.trait_def) else { return Ok(None) };
+                let Some(assoc) = declaration.assoc_types.iter().find(|assoc| assoc.name == name) else { return Ok(None) };
+                for bound in &assoc.bounds {
+                    bounds.push(bound.def);
+                    if let Some(args) = &bound.args {
+                        applied.push((bound.def, args.clone()));
+                    }
+                }
+            }
+            _ => return Ok(None),
+        }
+        let mut targets: Vec<Ty> = Vec::new();
+        let mut collect = |targets: &mut Vec<Ty>, args: &[Ty]| {
+            if let [target] = args {
+                let target = *target;
+                if matches!(target, Ty::Unit | Ty::Param(_)) {
+                    return;
+                }
+                if !targets.iter().any(|seen| self.representative(*seen) == self.representative(target)) {
+                    targets.push(target);
+                }
+            }
+        };
+        // `T: Into<u64>`, `type SigType: Into<u64>`: written on the declaration itself.
+        for (def, args) in &applied {
+            if *def == into_def {
+                collect(&mut targets, args);
+            }
+        }
+        // `T: UInt` where `trait UInt: Into<u64>`: the bound is one level out, and
+        // its arguments are in the declaring trait's own parameter scope.
+        for def in &bounds {
+            if *def == into_def {
+                continue;
+            }
+            let Some(decl) = self.res.trait_of(*def) else { continue };
+            for super_trait in &decl.supertraits {
+                if super_trait.def != into_def {
+                    continue;
+                }
+                let Some(args) = &super_trait.args else { continue };
+                collect(&mut targets, args);
+            }
+        }
+        match targets.as_slice() {
+            [one] => Ok(Some(*one)),
+            [] => Ok(None),
+            _ => {
+                self.diags.error(Code::TYPE_ANNOTATIONS_NEEDED, span, "type annotations needed");
+                Err(())
+            }
+        }
+    }
+
+    /// The type a parameter was **declared** with, before the instantiation
+    /// substituted its arguments — `Ty::Param` or `Ty::Assoc` where the body's local
+    /// holds the settled type. `None` when this body carries no declaration for it,
+    /// which is the answer for a body checked without one rather than a settlement
+    /// read back as a declaration.
+    fn declared_param_ty(&self, local: LocalId) -> Option<Ty> {
+        if !self.locals.get(local as usize)?.param {
+            return None;
+        }
+        let ordinal = self.locals[..=local as usize].iter().filter(|inner| inner.param).count().checked_sub(1)?;
+        let total = self.locals.iter().filter(|inner| inner.param).count();
+        // A closure shim's list has the environment in front of its own parameters,
+        // so the count is anchored at the end, as the call-trait lookup does it.
+        if !self.written_params.is_empty() {
+            let index = (self.written_params.len() + ordinal).checked_sub(total)?;
+            return match self.written_params.get(index) {
+                Some(Some(ty)) => Some(*ty),
+                _ => None,
+            };
+        }
+        let index = (self.declared_params.len() + ordinal).checked_sub(total)?;
+        self.declared_params.get(index).copied()
+    }
+
+    /// The parameter a receiver is computed from, when it is one: a bare name, or
+    /// the left operand of a chain of number operators, whose result is that
+    /// operand's own type. `None` for anything else — a field, an index, a call —
+    /// so a bound is never read off a declaration the value was not written with.
+    fn receiver_param(&self, receiver: &busty_syntax::ExprTree) -> Option<LocalId> {
+        match &receiver.kind {
+            busty_syntax::ExprKind::Path(payload) => {
+                let [name] = payload.segments.as_slice() else { return None };
+                let local = self.lookup_local(name)?;
+                if !self.locals.get(local as usize)?.param {
+                    return None;
+                }
+                Some(local)
+            }
+            // `bits << 1u8 >> 9`: an operator over a primitive number answers the
+            // operand's type, because core's is the only impl a settled number
+            // reaches and its `Output` is `Self`. The operand is required to *be* a
+            // primitive number, so a crate's own `Shl` — whose `Output` may be
+            // anything — never lends this walk a type it did not compute.
+            busty_syntax::ExprKind::Binary(op, left, _) if Self::keeps_operand_ty(*op) => {
+                let local = self.receiver_param(left)?;
+                match self.representative(self.locals.get(local as usize)?.ty) {
+                    Ty::Int(_) | Ty::Float(_) | Ty::IntVar(_) | Ty::FloatVar(_) => Some(local),
+                    _ => None,
+                }
+            }
+            busty_syntax::ExprKind::Unary(busty_syntax::UnOp::Neg, inner) => {
+                let local = self.receiver_param(inner)?;
+                match self.representative(self.locals.get(local as usize)?.ty) {
+                    Ty::Int(_) | Ty::Float(_) | Ty::IntVar(_) | Ty::FloatVar(_) => Some(local),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether an operator over a primitive number answers its left operand's type:
+    /// the arithmetic and bitwise operators, whose core impls have `Output = Self`.
+    /// A comparison answers `bool`, and no number operator answers anything else.
+    fn keeps_operand_ty(op: busty_syntax::BinOp) -> bool {
+        use busty_syntax::BinOp;
+        matches!(
+            op,
+            BinOp::Add
+                | BinOp::Sub
+                | BinOp::Mul
+                | BinOp::Div
+                | BinOp::Rem
+                | BinOp::BitAnd
+                | BinOp::BitOr
+                | BinOp::BitXor
+                | BinOp::Shl
+                | BinOp::Shr
+        )
     }
 
     /// `core::convert::Infallible`, the floor's empty enum: the `Err` of a
@@ -25390,10 +25681,7 @@ self.is_place(base)
                     for projection in &place.projections {
                         let TProjection::Field(index) = projection else { break };
                         let next = match self.representative(ty) {
-                            Ty::Adt(def) => self
-                                .res
-                                .layout(def)
-                                .and_then(|layout| layout.field_ty(*index, &self.res.layouts, &self.store.tuples, &self.store.pointees)),
+                            Ty::Adt(def) => self.res.layout(def).and_then(|layout| layout.declared_field_ty(*index)),
                             _ => None,
                         };
                         let Some(next) = next else { break };
@@ -26044,6 +26332,7 @@ self.is_place(base)
             owner_trait: self.owner_trait,
             param_owner: self.param_owner,
             written_params: written.clone(),
+            declared_params: Vec::new(),
             generic: outer_generic,
             vars: outer_vars,
             locals: Vec::new(),
@@ -26053,6 +26342,9 @@ self.is_place(base)
             frozen: Vec::new(),
             frozen_roots: Vec::new(),
             borrows: Vec::new(),
+            frame: 0,
+            next_frame: 1,
+            stmt_borrows: Vec::new(),
             in_format_arg: false,
             receiver_borrow: 0,
             place_base: 0,
@@ -28355,10 +28647,7 @@ self.is_place(base)
                         }
                     }
                     let next = match self.representative(ty) {
-                        Ty::Adt(def) => self
-                            .res
-                            .layout(def)
-                            .and_then(|layout| layout.field_ty(*index, &self.res.layouts, &self.store.tuples, &self.store.pointees)),
+                        Ty::Adt(def) => self.res.layout(def).and_then(|layout| layout.declared_field_ty(*index)),
                         _ => None,
                     };
                     if let Some(next) = next {
@@ -34068,7 +34357,7 @@ self.function_item_of(segments)
                 // A borrow a cut could empty under: `let r = &s; let x = s.v;` is
                 // rustc's E0505, and the scope that holds the borrow is what says
                 // whether it is still live when the move happens.
-                self.note_borrow_of(inner);
+                self.note_borrow_of(inner, *mutable, span)?;
                 // `&v` where `v`'s own type is a literal still waiting for its
                 // fallback (`let v = 7; f(&v)`, and `(1..=3).contains(&2)`): the
                 // reference's expected type settles it here, which is the same

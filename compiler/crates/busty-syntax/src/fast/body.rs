@@ -95,13 +95,17 @@ pub fn parse_body_cfg(src: &str, file: FileId, base: u32, cfg: &CfgSet) -> Resul
 }
 
 /// What the `#[…]` run in front of a position decided: whether a `#[cfg]` in it
-/// drops the position, and whether anything it carries is an attribute the `syn`
-/// front end refuses on a statement — which is why this parser hands the body back
-/// rather than reading past it. See [`Parser::gated_attributes`].
+/// drops the position, whether a `#[cfg_attr]` among them wrote an attribute this
+/// parser cannot read — which is why it hands the body back rather than reading past
+/// it — and, when what it wrote is an attribute the `syn` front end refuses on a
+/// binding or a macro statement, the sentence that refusal carries. The sentence is
+/// built by [`crate::stmt_attr_refusal`], the same function the `syn` front end uses,
+/// so the two trees hold the same node. See [`Parser::gated_attributes`].
 #[derive(Default)]
 struct AttrGate {
     gated_out: bool,
     foreign: bool,
+    refused: Option<String>,
 }
 
 struct Parser<'a> {
@@ -345,14 +349,19 @@ impl<'a> Parser<'a> {
                 }
                 continue;
             }
-            // A binding and an expression statement are the two positions the `syn`
-            // front end refuses an attribute it has no rule for, so this parser
-            // hands the body back rather than reading past one it cannot judge.
+            // A `cfg_attr` whose meta this parser cannot read is the one case it still
+            // hands back: the `syn` front end names it, and a parser that guessed
+            // would read a position neither tree could compare.
             if gate.foreign {
                 return Err(Refusal { span: self.tok_span(self.tokens[start]), message: "a statement attribute".to_owned() });
             }
             if self.starts_item_stmt() {
-                let stmt = self.item_stmt(start)?;
+                // A binding is the statement the `syn` front end refuses an
+                // unjudged attribute on before it reads the pattern, so the
+                // refusal is decided before `item_stmt` builds the binding.
+                let binding = self.at_kw("let");
+                let mut stmt = self.item_stmt(start)?;
+                stmt.form = attribute_judged(gate.refused.as_deref(), stmt.form, binding);
                 if !gated_out {
                     stmts.push(stmt);
                     bare_last = None;
@@ -373,7 +382,7 @@ impl<'a> Parser<'a> {
                 // span on the inner expression too (that is how `Stmt::Macro` reads).
                 let expr = if is_macro { ExprTree { span, kind: expr.kind } } else { expr };
                 if !gated_out {
-                    stmts.push(StmtTree { span, form: StmtForm::Expr(expr) });
+                    stmts.push(StmtTree { span, form: attribute_judged(gate.refused.as_deref(), StmtForm::Expr(expr), false) });
                     bare_last = None;
                 }
             } else if self.at_close(Delim::Brace) || self.at_eof() {
@@ -392,7 +401,8 @@ impl<'a> Parser<'a> {
                 // on the next is the source's own error, so the body is refused
                 // here and the `syn` front end names the token.
                 if !gated_out {
-                    stmts.push(StmtTree { span: expr.span, form: StmtForm::Expr(expr) });
+                    let span = expr.span;
+                    stmts.push(StmtTree { span, form: attribute_judged(gate.refused.as_deref(), StmtForm::Expr(expr), false) });
                     bare_last = Some(stmts.len() - 1);
                 }
             } else {
@@ -1799,10 +1809,12 @@ impl<'a> Parser<'a> {
     /// downstream rather than dropping something quietly. `carried` holds whatever
     /// survives that is not itself a decision — a `#[cfg_attr]` expands to the
     /// attributes it wrote — and only a lint level among those is inert
-    /// ([`crate::lint_level_attr`]); any other one keeps the position foreign, so the
-    /// `syn` front end refuses it by name, and this parser hands the body back rather
-    /// than swallowing what it cannot judge. Both trees ask the same predicate, so
-    /// they cannot disagree about which names a statement may drop.
+    /// ([`crate::lint_level_attr`]). Any other one is judged where the `syn` front end
+    /// judges it, on a binding or a macro statement: `refused` carries the sentence
+    /// [`crate::stmt_attr_refusal`] builds, and the statement keeps that refusal
+    /// instead of handing the body back — a body this parser can read must produce a
+    /// tree, or the two front ends disagree about a case neither of them compiled.
+    /// Only a `cfg_attr` whose meta this parser cannot read at all stays `foreign`.
     fn gated_attributes(&mut self) -> Result<AttrGate, Refusal> {
         let mut gate = AttrGate::default();
         while self.at_punct("#") {
@@ -1826,7 +1838,11 @@ impl<'a> Parser<'a> {
                 Ok(meta) => {
                     let run = crate::attr_run([&meta], Some(&self.cfg));
                     gate.gated_out |= run.gated_out;
-                    gate.foreign |= run.carried.iter().any(|attr| !crate::lint_level_attr(&attr.path));
+                    for attr in &run.carried {
+                        if gate.refused.is_none() && !crate::lint_level_attr(&attr.path) {
+                            gate.refused = Some(crate::stmt_attr_refusal(attr));
+                        }
+                    }
                 }
                 // Nothing this parser can read: the `syn` front end refuses it by
                 // name, and this one must not read past it.
@@ -3181,6 +3197,24 @@ fn const_arg_from_tree(expr: &ExprTree) -> Option<ConstArgExpr> {
 /// block expression: `if`, `match`, `while`, `loop`, `for`, a bare block, and an
 /// `unsafe` block. Rust accepts these as statements with no semicolon, and
 /// nothing else.
+/// What a statement is once the `#[…]` run in front of it is judged: a lint level is
+/// inert and drops, and any other attribute is refused by name on a binding or a macro
+/// statement — the two shapes the `syn` front end judges (`syn::Stmt::Local` and
+/// `syn::Stmt::Macro`). An attribute written on any other statement is dropped, which
+/// is what that tree does with one, so this puts the refusal on the same statements
+/// rather than on a wider set. A binding is refused before its pattern is read, which
+/// is why `binding` decides it rather than the shape the pattern parser produced.
+fn attribute_judged(refused: Option<&str>, form: StmtForm, binding: bool) -> StmtForm {
+    let Some(what) = refused else { return form };
+    if binding {
+        return StmtForm::Unsupported(what.to_owned());
+    }
+    match &form {
+        StmtForm::Expr(expr) if matches!(expr.kind, ExprKind::Macro(_)) => StmtForm::Unsupported(what.to_owned()),
+        _ => form,
+    }
+}
+
 fn ends_statement_bare(kind: &ExprKind) -> bool {
     match kind {
         ExprKind::If(_) | ExprKind::Match(_) | ExprKind::While(_) | ExprKind::Loop(_) | ExprKind::For(_) => true,
