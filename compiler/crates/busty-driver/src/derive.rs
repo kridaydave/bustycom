@@ -1384,7 +1384,7 @@ fn debug_body(shape: &Shape) -> Result<String, Refusal> {
         Shape::Union(_) => return Err(Refusal::not_built("a `#[derive(Debug)]` on a union")),
         Shape::Struct(structure) => {
             for field in &structure.fields {
-                debug_check(&structure.name, &field.ty)?;
+                debug_check(shape, &field.ty)?;
             }
             lines.push(format!("        f.write_str({:?});", structure.name));
             if !structure.fields.is_empty() {
@@ -1400,7 +1400,7 @@ fn debug_body(shape: &Shape) -> Result<String, Refusal> {
                     if structure.style == FieldsStyle::Named {
                         lines.push(format!("        f.write_str({:?});", format!("{}: ", field.describe())));
                     }
-                    debug_value(&structure.name, &field.ty, &place("self", field), &mut lines, 2, &mut names)?;
+                    debug_value(shape, &field.ty, &place("self", field), &mut lines, 2, &mut names)?;
                 }
                 lines.push(format!("        f.write_str({close:?});"));
             }
@@ -1435,7 +1435,7 @@ fn debug_body(shape: &Shape) -> Result<String, Refusal> {
                         if variant.style == FieldsStyle::Named {
                             arm.push(format!("                f.write_str({:?});", format!("{}: ", field.describe())));
                         }
-                        debug_value(&enumeration.name, &field.ty, &format!("v{}", field.index), &mut arm, 4, &mut names)?;
+                        debug_value(shape, &field.ty, &format!("v{}", field.index), &mut arm, 4, &mut names)?;
                     }
                     arm.push(format!("                f.write_str({close:?});"));
                 }
@@ -1470,7 +1470,9 @@ fn phantom_argument(ty: &TySrc) -> Option<&TySrc> {
 /// function pointers. A path is **not** — rustc prints `core::option::Option<u8>`
 /// and `crate_name::Foo`, which only resolution can name, and printing
 /// `Option<u8>` there would be a silent wrong output — so a path answers `None`
-/// and the caller refuses.
+/// and the caller refuses. A type parameter is not either, for a reason of its
+/// own: the name it prints is the one it is instantiated with, and that is not in
+/// the declaration at all (see `parameter_in`).
 fn type_name_text(ty: &TySrc) -> Option<String> {
     Some(match ty {
         TySrc::Unit => "()".to_owned(),
@@ -1511,23 +1513,52 @@ fn type_name_text(ty: &TySrc) -> Option<String> {
     })
 }
 
+/// The type parameter a `PhantomData` argument names, when it names one.
+///
+/// A parameter is spelled like a type and is not one: `PhantomData<E>`'s `{:?}`
+/// is `type_name::<E>()`, and rustc answers that with the name of the type the
+/// parameter is instantiated with. The declaration holds no such name, so the
+/// derive has no text to write — a different reason from a named type, whose
+/// text exists and belongs to resolution. A parameter under a reference, an
+/// array or an application is the same fact one level in, so the walk answers
+/// the innermost name it finds.
+fn parameter_in(shape: &Shape, ty: &TySrc) -> Option<String> {
+    let params = shape.generics();
+    match ty {
+        TySrc::Named(name) if params.params.iter().any(|param| !param.is_const && param.name == *name) => Some(name.clone()),
+        TySrc::Ref { of, .. } | TySrc::Slice { of, .. } | TySrc::Ptr { of, .. } => parameter_in(shape, of),
+        TySrc::Array { elem, .. } => parameter_in(shape, elem),
+        TySrc::Tuple(items) => items.iter().find_map(|item| parameter_in(shape, item)),
+        TySrc::App { args, .. } => args.iter().find_map(|arg| parameter_in(shape, arg)),
+        _ => None,
+    }
+}
+
 /// The text a `PhantomData<..>` field's `{:?}` writes, or `None` when the field
 /// is not one. Refused when the type argument's name is not in the source: see
 /// `type_name_text`.
-fn phantom_debug_text(holder: &str, ty: &TySrc) -> Result<Option<String>, Refusal> {
+fn phantom_debug_text(shape: &Shape, ty: &TySrc) -> Result<Option<String>, Refusal> {
+    let holder = shape.name();
     let Some(inner) = phantom_argument(ty) else { return Ok(None) };
-    match type_name_text(inner) {
-        Some(text) => Ok(Some(text)),
-        None => Err(Refusal::not_built(format!(
-            "a `#[derive(Debug)]` on `{holder}` with a field of type {}: `PhantomData`'s `{{:?}}` writes the name of its type argument as rustc's `type_name` spells it, and this build can write that from the source for a number, a reference, a slice, an array of literal length, a tuple or a pointer — a named type's name carries the crate or module path rustc qualifies it with (`core::option::Option`), which only resolution knows",
-            describe(ty)
-        ))),
-    }
+    let Some(text) = type_name_text(inner) else {
+        return Err(Refusal::not_built(match parameter_in(shape, inner) {
+            Some(parameter) => format!(
+                "a `#[derive(Debug)]` on `{holder}` with a field of type {}: `PhantomData`'s `{{:?}}` writes the name of its type argument as rustc's `type_name` spells it, and `{parameter}` is a type parameter — the name it prints is the one `{parameter}` is instantiated with, which the declaration does not carry and this build writes no type name for anywhere, so there is no text here to write",
+                describe(ty)
+            ),
+            None => format!(
+                "a `#[derive(Debug)]` on `{holder}` with a field of type {}: `PhantomData`'s `{{:?}}` writes the name of its type argument as rustc's `type_name` spells it, and this build can write that from the source for a number, a reference, a slice, an array of literal length, a tuple or a pointer — a named type's name carries the crate or module path rustc qualifies it with (`core::option::Option`), which only resolution knows",
+                describe(ty)
+            ),
+        }));
+    };
+    Ok(Some(text))
 }
 
 /// Whether `{:?}` writes this type in this build: a leaf the formatter has, or a
 /// container of one.
-fn debug_check(holder: &str, ty: &TySrc) -> Result<(), Refusal> {
+fn debug_check(shape: &Shape, ty: &TySrc) -> Result<(), Refusal> {
+    let holder = shape.name();
     match container_of(ty) {
         Some(container) => {
             // A `Box` is unwrapped here as in the other walks: the pointee is
@@ -1545,7 +1576,7 @@ fn debug_check(holder: &str, ty: &TySrc) -> Result<(), Refusal> {
             {
                 return Err(nested_container(holder, "Debug", ty));
             }
-            debug_check(holder, container.inner())
+            debug_check(shape, container.inner())
         }
         None => match ty {
             TySrc::Unit | TySrc::Int(_) | TySrc::Float(_) | TySrc::Bool | TySrc::Char | TySrc::Str | TySrc::Ptr { .. } => Ok(()),
@@ -1559,15 +1590,15 @@ fn debug_check(holder: &str, ty: &TySrc) -> Result<(), Refusal> {
             // A reference prints the value it points at, which this build prints
             // for a `&str` (quoted and escaped) and for a reference to a type that
             // has a `Debug` impl of its own.
-            TySrc::Ref { of, .. } => debug_check(holder, of),
+            TySrc::Ref { of, .. } => debug_check(shape, of),
             // An array whose length is not a literal here (`[u8; CAP]`) prints
             // by walking it, as a vector does: the length is the type's, and
             // the walk needs no number this table cannot read.
-            TySrc::Array { elem, .. } => debug_check(holder, elem),
+            TySrc::Array { elem, .. } => debug_check(shape, elem),
             // A slice prints through `{:?}` on the slice itself, the leaf the
             // formatter already writes for a byte slice (memchr's `&[u8]`
             // haystack fields): the element check is the array's.
-            TySrc::Slice { of, .. } => debug_check(holder, of),
+            TySrc::Slice { of, .. } => debug_check(shape, of),
             // A tuple is its own `Debug` shape — elements between parentheses,
             // one comma-joined list, a one-element tuple keeping its trailing
             // comma — which the formatter's lowering already writes for any
@@ -1577,7 +1608,7 @@ fn debug_check(holder: &str, ty: &TySrc) -> Result<(), Refusal> {
             // `aliases: Vec<(Str, bool)>`.
             TySrc::Tuple(items) => {
                 for item in items {
-                    debug_check(holder, item)?;
+                    debug_check(shape, item)?;
                 }
                 Ok(())
             }
@@ -1586,7 +1617,7 @@ fn debug_check(holder: &str, ty: &TySrc) -> Result<(), Refusal> {
             // `PhantomData<T>` prints its own type argument, which the source has
             // to spell exactly: `PhantomData<&[u8]>`. Anything whose name only
             // resolution knows is refused here rather than printed short.
-            _ if phantom_debug_text(holder, ty)?.is_some() => Ok(()),
+            _ if phantom_debug_text(shape, ty)?.is_some() => Ok(()),
             // Any other type with arguments — `Inner<u8>`, memchr's
             // `generic::One<__m128i>` — prints through its own `Debug` impl, the
             // same delegation a `Named` field gets: the source names the type, and
@@ -1609,7 +1640,7 @@ fn debug_check(holder: &str, ty: &TySrc) -> Result<(), Refusal> {
 /// container is printed element by element between its own brackets, so a `Vec`
 /// comes out `[1, 2]` and an `Option` `Some(1)` or `None`.
 fn debug_value(
-    holder: &str,
+    shape: &Shape,
     ty: &TySrc,
     place: &str,
     lines: &mut Vec<String>,
@@ -1625,7 +1656,7 @@ fn debug_value(
             lines.push(format!("{pad}let mut {first}: bool = true;"));
             lines.push(format!("{pad}for {item} in {place}.iter() {{"));
             lines.push(format!("{pad}    if {first} {{ {first} = false; }} else {{ f.write_str(\", \"); }}"));
-            debug_value(holder, inner, &item, lines, depth + 1, names)?;
+            debug_value(shape, inner, &item, lines, depth + 1, names)?;
             lines.push(format!("{pad}}}"));
             lines.push(format!("{pad}f.write_str(\"]\");"));
         }
@@ -1635,7 +1666,7 @@ fn debug_value(
                 if index > 0 {
                     lines.push(format!("{pad}f.write_str(\", \");"));
                 }
-                debug_value(holder, inner, &format!("{place}[{index}]"), lines, depth, names)?;
+                debug_value(shape, inner, &format!("{place}[{index}]"), lines, depth, names)?;
             }
             lines.push(format!("{pad}f.write_str(\"]\");"));
         }
@@ -1644,14 +1675,14 @@ fn debug_value(
             lines.push(format!("{pad}match {place} {{"));
             lines.push(format!("{pad}    Some({item}) => {{"));
             lines.push(format!("{pad}        f.write_str(\"Some(\");"));
-            debug_value(holder, inner, &item, lines, depth + 2, names)?;
+            debug_value(shape, inner, &item, lines, depth + 2, names)?;
             lines.push(format!("{pad}        f.write_str(\")\");"));
             lines.push(format!("{pad}    }}"));
             lines.push(format!("{pad}    None => {{ f.write_str(\"None\"); }}"));
             lines.push(format!("{pad}}}"));
         }
         Some(Container::Boxed(inner)) => {
-            debug_value(holder, inner, &format!("(*{place})"), lines, depth, names)?;
+            debug_value(shape, inner, &format!("(*{place})"), lines, depth, names)?;
         }
         None => match ty {
             // An array of non-literal length walks by `iter()`, the vector's
@@ -1663,7 +1694,7 @@ fn debug_value(
                 lines.push(format!("{pad}let mut {first}: bool = true;"));
                 lines.push(format!("{pad}for {item} in {place}.iter() {{"));
                 lines.push(format!("{pad}    if {first} {{ {first} = false; }} else {{ f.write_str(\", \"); }}"));
-                debug_value(holder, elem, &item, lines, depth + 1, names)?;
+                debug_value(shape, elem, &item, lines, depth + 1, names)?;
                 lines.push(format!("{pad}}}"));
                 lines.push(format!("{pad}f.write_str(\"]\");"));
             }
@@ -1674,7 +1705,7 @@ fn debug_value(
                 lines.push(format!("{pad}write!(f, \"{{:?}}\", {place});"));
             }
             TySrc::Ref { of, .. } if !matches!(**of, TySrc::Str) => {
-                debug_value(holder, of, &format!("(*{place})"), lines, depth, names)?;
+                debug_value(shape, of, &format!("(*{place})"), lines, depth, names)?;
             }
             // `PhantomData<T>`'s `{:?}` is `PhantomData<` + the argument's type
             // name + `>`: no value is read, because there is none. The text is
@@ -1685,7 +1716,7 @@ fn debug_value(
             // `Option<PhantomData<Foo>>` arrives at a type argument whose name
             // only resolution knows. That is a refusal with the struct path's own
             // message, not an assertion about a check that did not run.
-            _ => match phantom_debug_text(holder, ty)? {
+            _ => match phantom_debug_text(shape, ty)? {
                 Some(text) => lines.push(format!("{pad}f.write_str({:?});", format!("PhantomData<{text}>"))),
                 None => lines.push(format!("{pad}write!(f, \"{{:?}}\", {place});")),
             },

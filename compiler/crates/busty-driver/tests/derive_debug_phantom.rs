@@ -22,6 +22,12 @@
 //! Both now answer the struct path's own `BUSTY002`. The `PhantomData<&[u8]>`
 //! payload below is the control: it printed before and still prints, so the guard
 //! did not become a blanket refusal of `PhantomData` payloads.
+//!
+//! The refusal names which of the two reasons applies, because they prescribe
+//! different work: a named type's path is resolution's, and a type parameter's
+//! text does not exist until an instantiation picks it (`P<u8>` and `P<u64>` print
+//! two different `PhantomData<..>` from one declaration). clap_builder's four
+//! walls are the second shape.
 
 use std::path::PathBuf;
 use std::process::Command;
@@ -113,6 +119,46 @@ fn a_phantom_argument_only_resolution_can_name_is_refused_not_an_ice() {
         assert!(
             stderr.contains(&named),
             "{shape}: the refusal names the payload's own type as {named}:\n{stderr}"
+        );
+    }
+}
+
+/// The two reasons an argument's text can be missing, which are two different
+/// units of work. A named type's text is `resolution`'s — the defining crate and
+/// module path rustc prints (`core::option::Option<u8>`) — and the refusal says so.
+/// A type parameter's text is nobody's until the parameter is instantiated:
+/// rustc answers `P::<u8>`'s field with `PhantomData<u8>` and `P::<u64>`'s with
+/// `PhantomData<u64>` from the same declaration, so a refusal that called the
+/// parameter a path resolution could name would send the reader to the wrong fix.
+/// clap_builder's four `#[derive(Debug)]` walls are all this shape.
+#[test]
+fn a_type_parameter_argument_is_refused_as_a_parameter_not_as_a_path() {
+    const SHAPES: [(&str, &str); 2] = [
+        ("a bare", "PhantomData<T>"),
+        ("under a reference", "PhantomData<&'static T>"),
+    ];
+    for (shape, field) in SHAPES {
+        // The instantiation is written as a typed `let`, not a turbofish: the
+        // shape under test is the derive's text, and a construction this build
+        // refuses for its own reason would make the assertion pass vacuously.
+        let source = format!(
+            "use core::marker::PhantomData;\n#[derive(Debug)]\nstruct P<T>({field});\nfn main() {{ let a: P<u8> = P(PhantomData); println!(\"{{:?}}\", a); }}\n"
+        );
+        let (status, stdout, _, stderr) = compile(&source, &shape.replace(' ', "-"));
+        assert_eq!(
+            status,
+            Some(1),
+            "{shape}: a parameter argument is a refusal: status {status:?} stdout {stdout:?} stderr {stderr}"
+        );
+        assert!(!stderr.contains("panicked at"), "{shape}: the compiler panicked:\n{stderr}");
+        assert!(stderr.contains("BUSTY002"), "{shape}: the refusal carries its code:\n{stderr}");
+        assert!(
+            stderr.contains("`T` is a type parameter"),
+            "{shape}: the refusal names the parameter as one:\n{stderr}"
+        );
+        assert!(
+            !stderr.contains("only resolution knows"),
+            "{shape}: a parameter is not a path resolution holds, so the sentence may not claim one:\n{stderr}"
         );
     }
 }
