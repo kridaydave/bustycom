@@ -18,6 +18,10 @@ fn locate(store: &Store, res: &Resolution, out: &mut Builtins) {
     out.chars = item(store, res, &["core", "str", "Chars"]);
     out.bytes = item(store, res, &["core", "str", "Bytes"]);
     out.str_escape_debug = item(store, res, &["core", "str", "EscapeDebug"]);
+    // The scalar's twin, in the module rustc names it in. It lives in the same
+    // `core::str` fragment because the escape itself is one table and one
+    // `escape_into`, so a crate that reaches either reaches both.
+    out.char_escape_debug = item(store, res, &["core", "char", "EscapeDebug"]);
     // The two byte questions a lexer asks are functions rather than types — the
     // floor's source, reached by the checker the way `chars()` reaches
     // `Chars::from_text`.

@@ -985,14 +985,18 @@ match name.as_str() {
     /// value itself.
     /// The item a shipped text iterator answers, when `def` is one of them:
     /// `Bytes` yields the byte, `Chars` the scalar, `CharIndices` the pair of the
-    /// scalar's byte offset and the scalar. `None` is a type that is not one of
-    /// the three, which is how every other `Adt` receiver keeps whatever method
+    /// scalar's byte offset and the scalar, and both `escape_debug`s yield the
+    /// scalar of the escape they walk. `None` is a type that is not one of
+    /// these, which is how every other `Adt` receiver keeps whatever method
     /// lookup was going to say about it.
     fn text_iterator_elem(&mut self, def: DefId) -> Option<ElemTy> {
         let builtins = &self.res.builtins;
         if builtins.bytes == Some(def) {
             Some(ElemTy::Int(IntTy::U8))
-        } else if builtins.chars == Some(def) || builtins.str_escape_debug == Some(def) {
+        } else if builtins.chars == Some(def)
+            || builtins.str_escape_debug == Some(def)
+            || builtins.char_escape_debug == Some(def)
+        {
             Some(ElemTy::Char)
         } else if builtins.char_indices == Some(def) {
             Some(ElemTy::Tuple(self.store.intern_tuple(&[Ty::Int(IntTy::Usize), Ty::Char])))

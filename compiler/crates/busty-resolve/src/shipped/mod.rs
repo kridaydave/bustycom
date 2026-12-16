@@ -154,6 +154,9 @@ pub struct Builtins {
     /// `core::str::EscapeDebug`: what `s.escape_debug()` answers, built by the
     /// checker through `EscapeDebug::from_text` for the same reason as `chars`.
     pub str_escape_debug: Option<DefId>,
+    /// `core::char::EscapeDebug`: what `c.escape_debug()` answers, built by the
+    /// checker through `EscapeDebug::from_char`, the same shape as the text's.
+    pub char_escape_debug: Option<DefId>,
     /// `core::fmt::CaseMap`: the floor's full case expansion, constructed by
     /// the checker for `char::to_lowercase` / `char::to_uppercase` so the
     /// multi-scalar mappings (`ß` to `SS`, `İ` to `i` and U+0307) are carried
