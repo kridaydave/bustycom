@@ -570,8 +570,15 @@ impl<'a> CodegenItem<'a> {
     fn collect_adts_into(&self, ty: Ty, order: &mut Vec<DefId>, seen: &mut Vec<DefId>) {
         // A captured address's pointee is named by the module too: it is a struct
         // the environment field points at. So is a box's: every field read
-        // through it is a `getelementptr` into a type this module declares.
-        if let Ty::Ptr(pointee) | Ty::Box(pointee) = ty {
+        // through it is a `getelementptr` into a type this module declares. And so
+        // is the pointee of a reference row: `&&P` is a `RefTo` whose pointee is
+        // the `&P`, and the field read through both layers is a `getelementptr`
+        // into `P` — a struct a body that only ever sees it through two `&`s names
+        // nowhere else. A module that leaves it out declares no `%adt` for it, and
+        // the native encoder's `field_offset` answers zero for a name it does not
+        // hold, so every such read addressed the first field while `main` — which
+        // also holds a `P` of its own — read the right one.
+        if let Ty::Ptr(pointee) | Ty::Box(pointee) | Ty::BoxUnsized(pointee) | Ty::RefTo { pointee, .. } = ty {
             if let Some(target) = self.pointees.get(pointee as usize).copied() {
                 self.collect_adts_into(target, order, seen);
             }
