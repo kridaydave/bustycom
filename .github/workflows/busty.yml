@@ -110,44 +110,71 @@ env:
   # Where a pull-request lane runs. ONE place by design, so the host is decided in two
   # places in this file and a lane joins a host by taking one of them.
   #
-  # It is the hosted image, on every event, and that is a measurement rather than a
-  # preference. #965 put `build`, `selftest` and `refuse-freshness` on `poopmachine` because
-  # three runners sat idle while the queue paid hosted minutes. Measured on 15 Dec, 13:20Z to
-  # 16:08Z, over 62 pull-request runs and 336 of their jobs, that premise had inverted:
+  # The split is by **what a lane measures**, not by which host has room this hour. A lane
+  # whose subject is the tree — does this tree compile, does this corpus case still print
+  # what rustc prints, is this refusal still true of the build on master — reads the same
+  # answer on either host, and it belongs on the box whenever the box is the host with
+  # capacity. A lane whose subject is the machine — a resident peak, a ratio against
+  # `rustc`, an instrument that links LLVM's development headers — belongs on
+  # `GRADED_RUNNER` below, and it is never a candidate for this anchor however idle the box
+  # is: an idle box is precisely the host a graded row must not be taken on.
   #
-  #   hosted pull-request lanes   224 jobs, queue wait median 0.0 min, p95 0.07, worst 4.2
-  #   box pull-request lanes      112 jobs, 20 of them ever held a runner
+  # Today the box is the host that runs and the image is the host that queues. Measured at
+  # 15:22Z on 16 Dec, at `b5aa83e`: three pull requests queued at 15:09, 15:14 and 15:15 and
+  # **no job of this workflow in progress anywhere in the repository**; the last job to
+  # finish anywhere was 14:53:29Z (a trunk run the next landing cancelled), so a full queue
+  # sat on an idle pool for 28 minutes. The two hosted jobs that did start were 47 and 58
+  # minutes into their runs — `refuse-freshness` in 49817201425 at 15:02Z for a run created
+  # at 14:15:22Z, `in-process` in 49818068346 at 15:18:28Z for one created at 14:19:29Z.
+  # Meanwhile all three runners on `poopmachine` were active with no worker: `gh-runner-1/2/3`
+  # running, three `Runner.Listener` processes, zero `cargo`/`rustc`, load 1.03. A hosted
+  # minute this account cannot allocate is not a cheaper minute, it is a lane that does not
+  # run — the same sentence this file wrote on 15 Dec in the other direction.
   #
-  # The box served ten jobs an hour against fifty-five an hour of demand while sitting 93%
-  # idle (0.22 of three runners busy, never more than two at once, 27.2 runner-minutes in 123
-  # minutes), so its lanes queued without bound: 75 still waiting, median 65 min, oldest 170.
-  # `selftest` is the number that settles it — ten of its jobs asked the box, nine never
-  # started, the tenth was cancelled, and the required check produced no verdict in three
-  # hours. A queue that long is not a slow host, it is a lane that does not run.
+  # The 15 Dec measurement is kept here because it is the counter-evidence and a reader
+  # should know which way this has flipped before. Over 62 pull-request runs (13:20Z-16:08Z,
+  # 336 jobs) the box served ten jobs an hour against fifty-five an hour of demand while
+  # sitting 93% idle: 75 of its jobs still waiting, median 65 min, oldest 170, and the
+  # required `selftest` produced no verdict in three hours because nine of its ten jobs
+  # never started. That was the box failing to discharge demand the image took in 0.0
+  # minutes. What changed is not the box's rate; it is that the image now discharges
+  # nothing, and the box's rate beats zero. If the image starts answering again, the 15 Dec
+  # numbers are the argument for going back and they are the paragraph above this one.
   #
-  # Nothing these three lanes need is a property of that host, which is why they can leave:
-  # the toolchain is the pin `rust-env` installs on either image, valgrind is present on the
-  # box and installed from apt by `scripts/gate_lanes.sh::ensure_valgrind` on hosted, the
-  # corpus is CPU and the page gates are python. `selftest` already runs on this image for a
-  # landing, a merge-queue entry and the nightly, and its proc-macro measurement says in so
-  # many words that two hosts do not have one floor — so a pull-request arm on the same image
-  # as the landing arm is the same instrument, not a cheaper one.
+  # **A pull request only**, and that half is about reliability rather than subject. A
+  # landing and the nightly verify the trunk, and their verdict is what everybody reads; a
+  # laptop asleep at 02:00 IST, when the nightly's cron runs, would leave master with no
+  # verdict at all, which this repository has already paid for once. A merge-queue entry is
+  # held to a pull request's shape everywhere else in this file but stays on the image too:
+  # `memory` is one of the two required checks and it cannot be served anywhere else. So the
+  # expression gives the queue to the box and keeps the merge path on the image.
   #
-  # Putting a lane back on the box is this one line. It is not free: `preflight` derives the
-  # lanes it watches from the labels a run actually asked for, so a lane that takes
-  # `poopmachine` is watched automatically, and past `SLOW_S` a box that answers everybody
-  # else is named as starvation instead of being excused as saturation.
+  # Nothing these three lanes need is a property of that host: the toolchain is the pin
+  # `rust-env` installs on either machine, valgrind is on the box (`valgrind-3.28.1`) and
+  # installed from apt by `scripts/gate_lanes.sh::ensure_valgrind` where sudo exists, the
+  # corpus is CPU and the page gates are python. `preflight` derives the lanes it watches
+  # from the labels a run actually asked for, so these three are watched the moment they
+  # ask for the box, and a box that answers everybody but this run is named as starvation
+  # instead of being excused as saturation.
+  #
+  # The trade is stated rather than avoided: `poopmachine` is also a thread host — four
+  # cores and 7 GB shared with crew work — so a lane here competes with a build somebody is
+  # measuring, and its own load is part of the cost. Measured on the box on 15 Dec: `build`
+  # 0.7 min (worst of five, 1.8), `refuse-freshness` 0.2 min, `selftest` 6.5-8.7 min with
+  # the box to itself and 26.2 min under three-way contention, inside its own 60-minute cap.
+  # The contention costs wall on the lanes that wait behind each other and buys every one of
+  # them a runner, where the image was buying none.
   # A single label string rather than `fromJSON('["self-hosted","poopmachine"]')`: GitHub's
   # workflow reader rejects a bracketed sequence in an anchored value, and every job copying
   # it dies at *Set up job* while still reporting a runner name. A string selector needs no
   # JSON, and `poopmachine` is carried by all three of our runners and by no hosted image.
-  PR_LANE_RUNNER: &pr-lane-runner ubuntu-24.04
+  PR_LANE_RUNNER: &pr-lane-runner ${{ github.event_name == 'pull_request' && 'poopmachine' || 'ubuntu-24.04' }}
 
-  # The two lanes that need a property of the host rather than a host. They are on their own
-  # anchor rather than an inline `ubuntu-24.04` so that this file has exactly two places a
-  # host is decided, and this one is the host a measurement is taken on. `PR_LANE_RUNNER`
-  # happens to name the same image today; it is a different decision, and a lane belongs here
-  # when its subject is the machine rather than the tree.
+  # The lanes whose subject is the machine rather than the tree. They are on their own anchor
+  # rather than an inline `ubuntu-24.04` so that this file has exactly two places a host is
+  # decided, and this one is the host a measurement is taken on — the half of the split above
+  # that does not move with capacity. A lane belongs here when its verdict is a reading of the
+  # host, and neither of these two is a candidate for `poopmachine` however idle it is.
   #
   #   `in-process`  links LLVM 23's **development headers**. The box has the 23 runtime and
   #                 not the headers, and a `--features llvm` build on it is not viable
@@ -316,9 +343,10 @@ jobs:
     #
     # Which lanes it watches is read from the run, not kept in a string: every job carries
     # the labels it was dispatched with, so the watched set is the lanes of this run that
-    # asked for something other than a hosted image. Today that set is empty and this job
-    # says so and passes in seconds; the derivation is what keeps the next lane that takes
-    # the box watched without anybody remembering to add it.
+    # asked for something other than a hosted image. Since 16 Dec that set is `build`,
+    # `selftest` and `refuse-freshness`, and a run whose lanes all landed on the box is a
+    # run this job has something to say about; the derivation is what keeps the next lane
+    # that takes the box watched without anybody remembering to add it.
     #
     # It is a diagnostic and not a gate, and it is **hosted on purpose**: it runs on hosted
     # so it can speak while the worker is mute. A preflight on `poopmachine` would not be
@@ -584,20 +612,16 @@ jobs:
     # builds the test binaries as well as `bustc`, so the gate below runs them
     # instead of building them.
     #
-    # A pull request runs on the same hosted image as master and the nightly. It ran on
-    # `poopmachine` for a day (#965) on the argument that a worker is a warm disk and no
-    # queue, and the second half of that turned out to be false: over 62 pull-request runs
-    # the box started ten jobs an hour against fifty-five of demand, and this lane's own jobs
-    # waited a median of 65 minutes and up to 170 for a 2-minute compile. Nothing here needs
-    # the host. The rented minute is free on a public repository, so the trade was never
-    # minutes for minutes — it was minutes for a queue.
-    #
-    # What kept this reverted was `rustup: command not found` on the box: the composite
-    # assumed a toolchain and exited at step one. It now installs rustup when it is
-    # absent (and treats a rustup whose shims point at nothing as absent), installs the
-    # pinned channel only when that channel is not already there, and never reaches the
-    # network for what is present — so the box is either usable or says which toolchain
-    # it could not get.
+    # A pull request runs on `poopmachine` and a landing on the hosted image (see
+    # `PR_LANE_RUNNER`), which is the split by subject and not by convenience: what this job
+    # produces is a `bustc` and a tar of the tree, and both read the same on either host. It
+    # ran on the box for a day (#965) and was moved back when the box was the slower queue;
+    # on 16 Dec the image was the queue that served nothing, and the box's 0.7 min is a
+    # runner this lane did not otherwise have. The one thing the box must not do is fail for
+    # want of a toolchain: `rustup: command not found` is what kept it reverted, so the
+    # composite below installs rustup when it is absent (and treats a rustup whose shims
+    # point at nothing as absent), installs the pinned channel only when that channel is not
+    # already there, and never reaches the network for what is present.
     #
     # `timeout-minutes` is deliberately short: a hung build must fail the check in
     # minutes, not hold a merge open. (It does not cover a worker that is offline — a
@@ -1174,13 +1198,18 @@ jobs:
     # at once on this runner — the wall is what a fold pays, and three runners
     # were three queues. The name is the required check; branch protection wants
     # exactly `selftest` and `memory`.
-    # A pull request runs on the same hosted image as master, a merge-queue entry and the
-    # nightly, which is what makes a pull-request verdict and a landing verdict the same
-    # instrument. It ran on `poopmachine` for a day (#965) because the box had valgrind, and
-    # valgrind was never the reason to choose a host: `scripts/gate_lanes.sh` probes for it
-    # and installs it from apt where sudo is available, on either image. What the box did to
-    # this lane is in the anchor's comment — ten jobs, nine never started, no verdict in
-    # three hours on a required check.
+    # A pull request runs on `poopmachine` and a landing, a merge-queue entry and the nightly
+    # run on the hosted image (see `PR_LANE_RUNNER`), and the two verdicts are still the same
+    # instrument because a case verdict is bytes, an exit code and a row count — never a
+    # reading of the host. The one host reading this lane takes is `compiler_slice.py
+    # --measure`, which is uploaded as an artifact and compared to nothing: the committed
+    # phase stamps the README renders are `poopmachine` readings by their own note, so a host
+    # that disagreed with them would not be a red here. It ran on the box for a day (#965)
+    # because the box had valgrind, and valgrind was never the reason to choose a host:
+    # `scripts/gate_lanes.sh` probes for it and installs it from apt where sudo is available,
+    # on either machine. What sent it back then is the other direction of the same question —
+    # ten jobs, nine never started, no verdict in three hours on a required check — and the
+    # anchor's comment says why the image is no longer the host that can answer.
     # Runs on `labeled`/`unlabeled` too, and that is a repair rather than a widening of the
     # bar: the verdict job turns a skipped required lane into a red run, so with this guard
     # in place *any* label toggle on a pull request started a run in which this lane skipped

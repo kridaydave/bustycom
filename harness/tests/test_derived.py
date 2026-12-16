@@ -1778,25 +1778,29 @@ class DirectRunTest(unittest.TestCase):
 
 
 class SelfHostedLaneTest(unittest.TestCase):
-    """No pull-request lane asks for the worker, and the alarm that names one is derived.
+    """The host is split by what a lane measures, and the alarm that names a mute box is derived.
 
-    Round three of the same question, and the answer is the one #965 called its own way
-    back: `PR_LANE_RUNNER` is the hosted image on every event.
+    Round four of the same question. `PR_LANE_RUNNER` is `poopmachine` for a pull request and
+    the hosted image for everything else, and the two lanes whose *subject* is the machine
+    keep their own anchor.
 
     Round one put every pull-request lane on the box, and when the box went away the merge
     path went with it. Round two (#965) was "the box carries what it can carry" — `build`,
     `selftest` and `refuse-freshness` on the worker, `memory` and `in-process` on the graded
     image — on the argument that three runners sat idle while the queue paid hosted minutes.
-    Measured on 15 Dec over 62 pull-request runs, that argument had inverted: the box served
-    ten jobs an hour against fifty-five of demand while sitting 93% idle, 75 of its jobs were
-    still waiting at a median of 65 minutes, and the required `selftest` produced no verdict
-    in three hours because nine of its ten jobs never started. Nothing those three lanes need
-    is a property of that host: the toolchain is the pin `rust-env` installs on either image,
-    valgrind is installed by `scripts/gate_lanes.sh` where sudo exists, the corpus is CPU and
-    the page gates are python. `selftest` already runs on this image for a landing.
+    Round three measured that inverted: over 62 pull-request runs on 15 Dec the box served ten
+    jobs an hour against fifty-five of demand while sitting 93% idle, and the required
+    `selftest` produced no verdict in three hours because nine of its ten jobs never started.
+    So the anchor named the image on every event. On 16 Dec at `b5aa83e` the image stopped
+    answering altogether — three pull requests queued at 15:09, 15:14 and 15:15 with no job of
+    this workflow in progress anywhere, the last job anywhere finished at 14:53:29Z, and three
+    idle runners on the box — which is the state the anchor is written for: the split is by
+    subject, and the trunk keeps the image because a landing's or the nightly's verdict must
+    not need a laptop awake.
 
-    What this class reads out of the workflow, in the currency a reader can check: that no
-    lane's resolved selector names a non-hosted label, that the two lanes whose *subject* is
+    What this class reads out of the workflow, in the currency a reader can check: that the
+    lane anchor resolves to the box for a pull request and the image otherwise, that no other
+    lane names a non-hosted label, that the two lanes whose *subject* is
     the host keep their own anchor, and that `preflight` derives the lanes it watches from
     the labels a run actually asked for instead of a list that can drift, holding the run
     open past `SLOW_S` when the label answers everybody but it.
@@ -1839,14 +1843,17 @@ class SelfHostedLaneTest(unittest.TestCase):
             return self.anchor(found[1:]) or found
         return found
 
-    def test_no_lane_resolves_to_a_self_hosted_runner(self):
-        """The host is decided in one place and that place names an image, not a machine.
+    def test_the_lane_anchor_is_the_box_for_a_pull_request_and_the_image_for_the_trunk(self):
+        """The host is decided in one place, and it decides by subject and by event.
 
-        A risk-free selection is the point: a pull request that needs a machine is a pull
-        request whose verdict depends on somebody's laptop being awake, and a queued job
-        never fails, so the dependency shows up as a merge that quietly stops. The rule is
-        read as the resolved selector rather than as the literal text of each job, because
-        an anchor can hold an expression and only its value says where the job lands.
+        Two claims, and each has a failure that costs a merge. The subject claim: a lane whose
+        verdict reads the tree lands on the box when the box is the host with capacity, and a
+        graded lane never does. The event claim: a landing and the nightly verify the trunk, so
+        their selector must fall through to the image — a queued job never fails, and a laptop
+        asleep at the nightly's cron would leave master with no verdict and nothing saying so.
+
+        The rule is read as the resolved selector rather than as the literal text of each job,
+        because the anchor holds an expression and only its value says where the job lands.
         """
         text = self.read(".github/workflows/busty.yml")
         self.assertIn("PR_LANE_RUNNER: &%s" % self.ANCHOR, text,
@@ -1856,20 +1863,29 @@ class SelfHostedLaneTest(unittest.TestCase):
                       "the workflow no longer defines the graded anchor, so the two lanes the "
                       "box is not for are selected inline again")
         live = self.anchor(self.ANCHOR)
-        self.assertEqual(live, "ubuntu-24.04",
-                         "the pull-request lanes no longer resolve to a hosted image (%r). If a "
-                         "lane is going back on `poopmachine`, that is a decision with a "
-                         "measurement behind it: `preflight` will watch it from its labels, and "
-                         "a run that never starts is now named at SLOW_S rather than excused" % live)
+        self.assertIn("github.event_name == 'pull_request'", live,
+                      "the lane anchor no longer scopes itself to a pull request (%r): on a push "
+                      "it would put the trunk's own verdict on a machine that can be closed" % live)
+        self.assertIn("'poopmachine'", live,
+                      "the lane anchor no longer names the box (%r), so the pull-request queue is "
+                      "back on an image this account cannot allocate" % live)
+        self.assertTrue(live.rstrip().endswith("'ubuntu-24.04' }}") or live == "ubuntu-24.04",
+                        "the lane anchor's fallback is not the hosted image (%r): a landing and "
+                        "the nightly read the trunk verdict and must not fall through to a "
+                        "machine somebody can shut" % live)
+        lanes = set(self.LANES)
         for name, job in self.jobs().items():
             selector = self.selector(job)
-            self.assertNotIn("self-hosted", selector,
-                             "`%s` selects a self-hosted label inline: with the box offline that "
-                             "lane, or the one that needs it, cannot go green" % name)
-            self.assertNotIn("poopmachine", selector,
-                             "`%s` asks for the box, and no lane does that any more: the box's "
-                             "discharge rate was a fifth of demand (15 Dec) and the required "
-                             "`selftest` got no verdict there in three hours" % name)
+            on_box = "poopmachine" in selector or "self-hosted" in selector
+            if on_box and "*%s" % self.ANCHOR not in (self.value(job, "runs-on") or ""):
+                self.fail("`%s` asks for the box inline rather than through `%s`: the host is "
+                          "decided in one place, so that a lane joins a host by taking an anchor"
+                          % (name, self.ANCHOR))
+            if on_box and name not in lanes:
+                self.fail("`%s` resolves to the box but is not one of the lanes whose subject is "
+                          "the tree (%s): a lane whose verdict reads a byte, a millisecond or a "
+                          "ratio belongs on `%s`" % (name, ", ".join(sorted(lanes)),
+                                                     self.GRADED_ANCHOR))
 
     def test_the_two_lanes_the_machine_is_the_subject_of_keep_their_own_anchor(self):
         """`in-process` needs LLVM 23's headers; `memory` grades a number, not a tree.
@@ -1915,6 +1931,14 @@ class SelfHostedLaneTest(unittest.TestCase):
                                        needs=verified)]
         for name in ("build", "selftest"):
             self.assertIn(name, push, "`%s` no longer runs on a landing" % name)
+        # And a landing's selector is the image, not the box: these two jobs are the trunk's
+        # verdict on every push, so their `runs-on` expression has to fall through on an event
+        # that is not a pull request. Read off the anchor's fallback branch, because the job
+        # that owns that expression is the anchor, not the lane.
+        fallback = self.anchor(self.ANCHOR)
+        self.assertIn("|| 'ubuntu-24.04'", fallback,
+                      "the lane anchor has no hosted fallback (%r): `build` and `selftest` run on "
+                      "a landing and on the nightly, and neither can wait on a laptop" % fallback)
 
     def test_an_offline_worker_is_named_and_not_a_silent_queue(self):
         jobs = self.jobs()
