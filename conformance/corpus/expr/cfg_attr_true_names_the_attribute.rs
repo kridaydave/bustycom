@@ -9,8 +9,12 @@
 //
 // The resolution is the half being pinned: a build that refused the `cfg_attr` itself
 // would refuse a program rustc accepts, and a build that dropped the whole statement
-// instead of the attribute fails on the missing `y` rather than passing quietly. The
-// attribute that is *not* inert still refuses by the name the predicate produced —
+// instead of the attribute fails on the missing `y` rather than passing quietly.
+//
+// The case keeps the path it was written under when it was a refusal: a case named in
+// master's scoreboard is removed by a decision recorded on master, never by a branch,
+// so promoting it to `pass` is the edit a branch may make. The attribute that is *not*
+// inert still refuses by the name the predicate produced —
 // `cfg_attr_writes_a_repr_on_a_statement_refused.rs` is that direction.
 // ---
 fn main() {
