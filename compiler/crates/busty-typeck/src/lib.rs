@@ -6166,6 +6166,16 @@ impl<'a> Checker<'a> {
                 {
                     return Ok(self.representative(ty));
                 }
+                // A reference where a raw pointer is expected. It is the same
+                // word, so the position's own type is the answer here rather than
+                // the value's — and every position that hands a value an expected
+                // type comes through this one seam, which is why the coercion is
+                // answered here and not at each call site: `f(r)` for
+                // `fn f(p: *const T)` on a binding `r` is the shape that used to
+                // refuse while `f(&x)` compiled.
+                if let Some(raw) = self.raw_pointer_from_reference(expected, ty) {
+                    return Ok(raw);
+                }
                 let diverges = matches!(self.representative(ty), Ty::Never);
                 let open = matches!(
                     self.representative(expected),
@@ -6267,6 +6277,87 @@ impl<'a> Checker<'a> {
             Ty::Slice { elem, mutable: true } => Some(Ty::Slice { elem, mutable: false }),
             Ty::StrMut => Some(Ty::StrPointee),
             _ => None,
+        }
+    }
+
+    /// rustc's reference-to-raw-pointer coercion: `&T` where a `*const T` is
+    /// wanted and `&mut T` where a `*mut T` is, plus `&mut T` into `*const T`.
+    /// A reference is one word and so is a raw pointer, so the conversion is a
+    /// retype with nothing to build.
+    ///
+    /// **The other direction is not a coercion and never becomes one.** A `&T`
+    /// handed a `*mut T` position would give the callee write access to a shared
+    /// borrow, so rustc refuses it with `E0308` and this answers `None` — the
+    /// same `E0308`, from the same position.
+    ///
+    /// The pointee is *unified* with the pointer's element rather than compared
+    /// to it, because an open callee has not settled what it points at yet:
+    /// `ptr::read(&m.inner)` inside `fn read<T>(src: *const T)` is `&RcVec<u8>`
+    /// against `*const {generic}`, which is where proc-macro2's `fallback.rs`
+    /// stops. Unifying is also what joins the two spellings of one instantiation
+    /// (`&Wrap<u8>` as an application against a `*const Wrap<u8>` written at the
+    /// specialised def), the way `unify`'s own `Adt`/`App` arm does.
+    ///
+    /// Guessing here would make a coercion part of candidate resolution — the
+    /// reason [`Self::reborrows_shared`] refuses while a call is being probed —
+    /// so this answers nothing then.
+    fn raw_pointer_from_reference(&mut self, want: Ty, have: Ty) -> Option<Ty> {
+        if self.probing_candidates {
+            return None;
+        }
+        let Ty::RawPtr { elem: want_elem, mutable: want_mut } = self.representative(want) else {
+            return None;
+        };
+        let (pointee, got_mut) = self.reference_pointee_and_mutability(have)?;
+        if want_mut && !got_mut {
+            return None;
+        }
+        let joined = self.unify(pointee, want_elem.ty(&self.store))?;
+        let joined = self.representative(joined);
+        let elem = ElemTy::of(&mut self.store, joined)?;
+        Some(Ty::RawPtr { elem, mutable: want_mut })
+    }
+
+    /// What a reference names, and whether it may be written through: the pointee
+    /// of `&T` in every spelling this build has for one. An open generic argument
+    /// is read through the variable it settled on, or left as the variable itself
+    /// so the position this is asked from can bind it.
+    fn reference_pointee_and_mutability(&mut self, ty: Ty) -> Option<(Ty, bool)> {
+        Some(match self.representative(ty) {
+            Ty::PrimRef { elem, mutable } => (elem.ty(self.store), mutable),
+            Ty::Ref { def, mutable } => (Ty::Adt(def), mutable),
+            Ty::AppRef { app, mutable } => (Ty::App(app), mutable),
+            Ty::RefTo { pointee, mutable } => (self.store.pointee_of(pointee)?, mutable),
+            Ty::ParamRef { index, mutable } => (Ty::Param(index), mutable),
+            Ty::GenRef { var, mutable } => (
+                self.generic.get(var as usize).and_then(|cell| cell.0).unwrap_or(Ty::GenVar(var)),
+                mutable,
+            ),
+            _ => return None,
+        })
+    }
+
+    /// The raw pointer a `ptr::` intrinsic's argument is when the program wrote a
+    /// reference there. `ptr::read(&x)` infers the pointee from the reference, so
+    /// the argument *is* the pointer — and no signature settles it first, which is
+    /// why this is not `expect`'s answer: the intrinsic checks its argument with
+    /// no expected type at all. `mutable` is the pointer the intrinsic needs, and
+    /// a shared borrow where it wants `*mut` is left as it came so the caller's
+    /// own mutability refusal is the one the program sees.
+    fn raw_pointer_argument(&mut self, value: TExpr, mutable: bool) -> TExpr {
+        if matches!(self.representative(value.ty), Ty::RawPtr { .. }) {
+            return value;
+        }
+        let Some((pointee, got_mut)) = self.reference_pointee_and_mutability(value.ty) else {
+            return value;
+        };
+        if mutable && !got_mut {
+            return value;
+        }
+        let pointee = self.representative(pointee);
+        match ElemTy::of(&mut self.store, pointee) {
+            Some(elem) => TExpr { ty: Ty::RawPtr { elem, mutable }, ..value },
+            None => value,
         }
     }
 
@@ -6596,7 +6687,12 @@ impl<'a> Checker<'a> {
         // compiled into a double free rather than refusing.
         if self.guard_bindings.contains(&local) && !self.locals[local as usize].moved {
             let ty = self.representative(self.locals[local as usize].ty);
-            if !self.res.is_copy(self.store, ty) {
+            // The same question the move below asks: whether this read takes the
+            // value out. Asking the `Copy` marker here instead made an exclusive
+            // payload's guard a refusal — `match &mut slot { Some(n) if *n > 1 }`
+            // binds `n: &mut i64` and reads through it — while the read itself is
+            // answered as a copy a few lines down.
+            if !self.copy_on_read(ty) {
                 let name = self.locals[local as usize].name.clone();
                 self.diags.error(
                     Code::MOVE_OUT_OF_REF,
@@ -12794,7 +12890,8 @@ self.is_place(base)
                     return Err(());
                 }
                 self.require_unsafe(span, "a call to `ptr::write`")?;
-                let ptr = self.check_expr(&args[0], None)?;
+                let written = self.check_expr(&args[0], None)?;
+                let ptr = self.raw_pointer_argument(written, true);
                 let (elem_ty, mutable) = match self.representative(ptr.ty) {
                     Ty::RawPtr { elem, mutable } => (elem.ty(self.store), mutable),
                     other => {
@@ -12826,7 +12923,8 @@ self.is_place(base)
                     return Err(());
                 }
                 self.require_unsafe(span, "a call to `ptr::read`")?;
-                let ptr = self.check_expr(&args[0], None)?;
+                let read = self.check_expr(&args[0], None)?;
+                let ptr = self.raw_pointer_argument(read, false);
                 let elem_ty = match self.representative(ptr.ty) {
                     Ty::RawPtr { elem, .. } => elem.ty(self.store),
                     other => {
@@ -12846,8 +12944,10 @@ self.is_place(base)
                 }
                 let overlapping = item == "copy";
                 self.require_unsafe(span, if overlapping { "a call to `ptr::copy`" } else { "a call to `ptr::copy_nonoverlapping`" })?;
-                let src = self.check_expr(&args[0], None)?;
-                let dst = self.check_expr(&args[1], None)?;
+                let from = self.check_expr(&args[0], None)?;
+                let src = self.raw_pointer_argument(from, false);
+                let into = self.check_expr(&args[1], None)?;
+                let dst = self.raw_pointer_argument(into, true);
                 let count = self.check_expr(&args[2], Some(Ty::Int(IntTy::Usize)))?;
                 let count = self.coerce(span, Ty::Int(IntTy::Usize), count)?;
                 let elem_of = |ty: Ty| match self.representative(ty) {
@@ -12891,7 +12991,8 @@ self.is_place(base)
                     return Err(());
                 }
                 self.require_unsafe(span, "a call to `ptr::write_bytes`")?;
-                let dst = self.check_expr(&args[0], None)?;
+                let into = self.check_expr(&args[0], None)?;
+                let dst = self.raw_pointer_argument(into, true);
                 let (elem, mutable) = match self.representative(dst.ty) {
                     Ty::RawPtr { elem, mutable } => (elem.ty(self.store), mutable),
                     other => {
@@ -14179,7 +14280,13 @@ self.is_place(base)
         // the signature promises the two-word pair hands back a length read out of
         // whatever followed the address — a program that prints, and prints a
         // number that means nothing.
-        match view || self.unsizes_a_box(want, value.ty) {
+        // A body answering a raw pointer with a reference — `fn as_ptr(&self) ->
+        // *const T { &self.field }` — is the argument position's coercion one
+        // seam over. Answering the value unchanged would hand back a `&T` where
+        // the signature promises a `*const T`: the same address, and a type the
+        // caller then writes through.
+        let retyped = self.raw_pointer_from_reference(want, value.ty).is_some();
+        match view || self.unsizes_a_box(want, value.ty) || retyped {
             true => self.coerce(span, want, value),
             false => Ok(value),
         }
@@ -14419,20 +14526,19 @@ self.is_place(base)
             (Ty::Slice { elem: ElemTy::Int(IntTy::U8), mutable: false }, Ty::Str) => {
                 Ok(TExpr { ty: expected, ..found })
             }
-            // A reference passes where a raw pointer to its pointee is wanted
+            // A reference where a raw pointer to its pointee is wanted
             // (`read_at(&x)` for `p: *const u8`): one word either way, and the
-            // element is the pointee's own.
-            (Ty::RawPtr { elem: want, .. }, Ty::PrimRef { elem: got, .. }) if want == got => {
-                Ok(TExpr { ty: expected, ..found })
-            }
-            (Ty::RawPtr { elem: want, .. }, Ty::RefTo { pointee, .. }) => {
-                match self.store.pointee_of(pointee).map(|ty| ElemTy::of(self.store, self.representative(ty))) {
-                    Some(Some(got)) if got == want => Ok(TExpr { ty: expected, ..found }),
-                    _ => self.mismatch(span, expected, self.representative(found.ty)),
+            // element is the pointee's own. Every reference spelling is the same
+            // question, and the pair that is not a coercion — a shared borrow
+            // where a `*mut` is wanted — is refused here rather than retyped.
+            (
+                Ty::RawPtr { .. },
+                Ty::PrimRef { .. } | Ty::Ref { .. } | Ty::AppRef { .. } | Ty::RefTo { .. } | Ty::ParamRef { .. } | Ty::GenRef { .. },
+            ) => {
+                match self.raw_pointer_from_reference(expected, found.ty) {
+                    Some(raw) => Ok(TExpr { ty: raw, ..found }),
+                    None => self.mismatch(span, expected, self.representative(found.ty)),
                 }
-            }
-            (Ty::RawPtr { elem: want, .. }, Ty::Ref { def, .. }) if ElemTy::of(self.store, Ty::Adt(def)) == Some(want) => {
-                Ok(TExpr { ty: expected, ..found })
             }
             (Ty::Ptr(want), Ty::RefTo { pointee: got, .. }) if want == got => {
                 Ok(TExpr { ty: expected, ..found })
@@ -27333,8 +27439,17 @@ self.is_place(base)
                 PatTree::Binding { name, mutable, by_ref: None, .. } => {
                     ParamBinding::Itself { name: name.clone(), mutable: *mutable }
                 }
+                // A `&P` parameter pattern consumes the one reference the parameter
+                // is, and the prelude reads `*param` to match `P` against what it
+                // names. `RefTo` is one of those references — `&Vec<T>`, `&String`,
+                // and a borrow of an item that is itself a reference, which is
+                // `|&&c|`'s parameter at `&&char` — so leaving it out sent the
+                // whole written pattern at the reference instead of at its pointee.
                 PatTree::Reference { pattern, .. }
-                    if matches!(self.representative(ty), Ty::Ref { .. } | Ty::PrimRef { .. } | Ty::AppRef { .. }) =>
+                    if matches!(
+                        self.representative(ty),
+                        Ty::Ref { .. } | Ty::PrimRef { .. } | Ty::AppRef { .. } | Ty::RefTo { .. }
+                    ) =>
                 {
                     ParamBinding::Pattern { pattern: pattern.as_ref().clone(), deref: true }
                 }
@@ -28092,7 +28207,16 @@ self.is_place(base)
         let ty = self.settled(self.representative(ty));
         match ty {
             Ty::Param(index) => self.param_copies(index),
-            Ty::StrMut => true,
+            // A read of an exclusive borrow leaves the binding live. rustc does
+            // that by *reborrowing* — `fn f(x: &mut u8)` called with a `&mut u8`
+            // binding borrows through it, so the binding is still there after the
+            // call — and this build has no reborrow model, so the read is answered
+            // as a copy of the two words instead. The `Copy` marker itself is a
+            // different question and answers false for every one of these shapes
+            // ([`Resolution::is_copy`], [`Ty::is_exclusive_borrow`]); answering it
+            // here would move a reference rustc borrows, which is a refusal of
+            // correct code and not a narrower hole.
+            other if other.is_exclusive_borrow() => true,
             Ty::Array { elem, .. } | Ty::ArrayParam { elem, .. } | Ty::Option { elem } => {
                 self.copy_on_read(elem.ty(self.store))
             }
@@ -30237,13 +30361,14 @@ self.is_place(base)
     /// fills holds — `Value` for a copy of the payload, and the reference the
     /// scrutinee is when MIR fills the local with the payload's address.
     ///
-    /// Through a shared reference, a payload this build does not copy binds as
-    /// `&payload` in the one-word reference shapes a borrow already takes; a
-    /// payload with no such shape (a `String`, a `Vec`, a fat `&[T; N]`) keeps the
-    /// refusal by name. Through a `&mut` one every payload binds as `&mut payload`,
-    /// copied or not: that is the mode a write through the binding needs, and a
-    /// copy would write into itself. Off a reference the binding is the payload by
-    /// value, as before.
+    /// Through a shared reference every payload with a reference shape this build
+    /// can name binds as `&payload` — copied or not, which is rustc's default
+    /// binding mode and what makes `if let Some(v) = &opt { *v }` read through the
+    /// binding; a payload with no such shape (a `str`, a slice, a trait object)
+    /// keeps the copy, the one place the two still differ. Through a `&mut` one
+    /// every payload binds as `&mut payload`: that is the mode a write through the
+    /// binding needs, and a copy would write into itself. Off a reference the
+    /// binding is the payload by value, as before.
     fn pattern_binding_ty(&mut self, ty: Ty, mode: BindMode, explicit: Option<bool>, mutable: bool, span: Span) -> Option<(Ty, BindMode)> {
         match explicit {
             // `ref mut x`: the binding is a `&mut` to the matched place, so the place
@@ -30339,8 +30464,17 @@ self.is_place(base)
         }
         match mode {
             BindMode::Value => Some((ty, BindMode::Value)),
-            BindMode::Shared if self.res.is_copy(self.store, self.representative(ty)) => Some((ty, BindMode::Value)),
-            mode => self.borrowed_payload_ty(ty, span, mode),
+            // rustc's default binding mode reads a payload out of a reference as a
+            // reference whether or not the payload is `Copy`: `if let Some(v) = &opt`
+            // over an `Option<i32>` binds `v: &i32`, and the body dereferences it.
+            // Binding the copy instead made the `*v` ordinary code writes an `E0614`
+            // on a payload that was never a pointer. A payload with no reference
+            // shape this build can name (a `str`, a slice, a trait object) keeps the
+            // copy, which is where the two still differ.
+            mode => match self.payload_borrow(ty, mode == BindMode::Mutable) {
+                Some(borrowed) => Some((borrowed, mode)),
+                None => Some((ty, BindMode::Value)),
+            },
         }
     }
 
@@ -30357,26 +30491,30 @@ self.is_place(base)
     /// than a copy of a header out of a borrow.
     fn borrowed_payload_ty(&mut self, ty: Ty, span: Span, mode: BindMode) -> Option<(Ty, BindMode)> {
         let mutable = mode == BindMode::Mutable;
-        let borrowed = match self.representative(ty) {
-            Ty::Dyn { .. } | Ty::StrMut | Ty::StrPointee => Ty::Unit,
-            // A payload whose type is the body's own parameter borrows as the `&T`
-            // a signature writes: the reference's pointee is open, and the refusal
-            // below is about a pointee no borrow can name at all. Without this arm
-            // no generic impl could read a container's payload behind a reference,
-            // so `impl<T: Clone> Clone for Option<T>` could not bind `Some(v)` out
-            // of `&Option<T>`.
-            payload @ Ty::Param(_) => Ty::RefTo { pointee: self.store.intern_pointee(payload), mutable },
-            payload => match self.closed_pointee(payload) {
-                Some(_) => self.reference_of(payload, mutable),
-                None => Ty::Unit,
-            },
-        };
-        match borrowed {
-            Ty::Unit => {
+        match self.payload_borrow(ty, mutable) {
+            Some(borrowed) => Some((borrowed, BindMode::of(mutable))),
+            None => {
                 refusal(self.diags, span, &format!("a payload bound through a reference (`{}`)", self.shown(ty)));
                 None
             }
-            borrowed => Some((borrowed, BindMode::of(mutable))),
+        }
+    }
+
+    /// The reference a payload takes when its binding borrows it, and `None` for a
+    /// payload that has no reference shape this build can name. The one place the
+    /// shape list lives, so a binding that takes the borrow and a `ref` that asks
+    /// for it cannot answer differently.
+    fn payload_borrow(&mut self, ty: Ty, mutable: bool) -> Option<Ty> {
+        match self.representative(ty) {
+            Ty::Dyn { .. } | Ty::StrMut | Ty::StrPointee => None,
+            // A payload whose type is the body's own parameter borrows as the `&T`
+            // a signature writes: the reference's pointee is open, and this is not
+            // the refusal about a pointee no borrow can name at all. Without this
+            // arm no generic impl could read a container's payload behind a
+            // reference, so `impl<T: Clone> Clone for Option<T>` could not bind
+            // `Some(v)` out of `&Option<T>`.
+            payload @ Ty::Param(_) => Some(Ty::RefTo { pointee: self.store.intern_pointee(payload), mutable }),
+            payload => self.closed_pointee(payload).map(|payload| self.reference_of(payload, mutable)),
         }
     }
 
@@ -30447,9 +30585,12 @@ self.is_place(base)
             });
             (self.locals.len() - 1) as LocalId
         };
-        // The inner pattern sees the payload behind whatever reference the local
-        // holds, so `Some(Ok(x))` over a `&Option<Result<..>>` binds the way
-        // rustc's default binding mode does.
+        // The inner pattern sees the payload where the payload is: rustc's default
+        // binding mode decides how a *binding* takes the payload, not what type the
+        // pattern is matched against, which is why `Some(&v)` over `&Option<i32>` is
+        // rustc's `E0308` — the payload is an `i32`, not the `&i32` the written `&`
+        // needs — while `Some(v)` binds `v: &i32`, and `Some(Ok(x))` over a
+        // `&Option<Result<..>>` binds the way the mode says.
         let before_scrutinee = std::mem::replace(&mut self.pattern_scrutinee, held_mode.scrutinee());
         let inner = self.check_pattern(inner_tree, payload, payload, payload_local, held_mode, None);
         self.pattern_scrutinee = before_scrutinee;
@@ -31416,10 +31557,6 @@ self.is_place(base)
                     }
                     return Err(());
                 };
-                if path.len() > 2 {
-                    refusal(self.diags, *path_span, "a qualified variant path");
-                    return Err(());
-                }
                 let Some(field_tys) = self.variant_field_tys(def, &inst, variant) else { return Err(()) };
                 let declared = self.adt(def).and_then(|adt| adt.variants.get(variant as usize).cloned());
                 let tuple = declared.as_ref().is_some_and(|variant| variant.tuple);
@@ -35537,9 +35674,17 @@ self.function_item_of(segments)
                     // A borrowed place stays a copy: the formatter reads a field
                     // through `&self` to print it and never takes it, and that is
                     // the only read behind a reference left. A formatting argument
-                    // that names a place is the same read without the reference —
-                    // `println!("{:?}", h.opt)` borrows the field for the call — so
-                    // it takes nothing out of the place either.
+                    // that *names* a place is the same read without the reference —
+                    // `println!("{}", h.text)` borrows the field for the call — so it
+                    // takes nothing out of the place either, and a field that is not
+                    // `Copy` can be printed twice.
+                    //
+                    // Only the argument itself, though: a value *built* inside it
+                    // moves what it names, and `println!("{:?}", ("x", h.s))` then
+                    // reading `h.s` is rustc's `E0382 borrow of moved value`. The
+                    // whole argument subtree is `in_format_arg`, so that flag cannot
+                    // tell the two apart — `borrow_place` is set for a place-shaped
+                    // argument alone.
                     let cut = owns && self.place_behind_ref(&place).is_none() && !self.borrow_place;
                     if cut {
                         let written = field_text(base, field);

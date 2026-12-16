@@ -5548,6 +5548,16 @@ fn stmt_attr_refusal(attr: &Attr) -> String {
     format!("the attribute `{}` on a statement", attr_text(attr))
 }
 
+/// The sentence a struct pattern's field carrying an attribute this build has no
+/// rule for is refused with, written once for both front ends for the reason
+/// [`stmt_attr_refusal`] is. A lint level is the only family that changes nothing
+/// where it stands, and rustc answers a `repr(C)` there with `the `repr(C)`
+/// attribute cannot be used on pattern fields` — same family, so the same refusal
+/// rather than a field dropped as if the attribute were absent.
+fn pattern_attr_refusal(attr: &Attr) -> String {
+    format!("the attribute `{}` on a pattern field", attr_text(attr))
+}
+
 /// Whether the attributes written on this node keep it in the build: no
 /// `#[cfg]` is `false` — however many `cfg_attr`s it was written inside — and a
 /// `#[test]`/`#[bench]` item in a block is `#[cfg(test)]` too, so it is dropped
@@ -9125,18 +9135,42 @@ fn pat_tree<S: SpanSource>(pat: &syn::Pat, lines: &S, file: FileId) -> PatTree {
             PatTree::Slice { elems, rest, bound, span: lines.span_of(slice.span(), file) }
         }
         // `P { x, y: only, .. }`: a named-field struct or struct variant.
+        //
+        // A `#[cfg]` in front of a field decides whether that field is written at
+        // all — the rule a struct literal's field initializer and a match arm
+        // already get, and the one that makes `proc-macro2`'s two `Literal` arms
+        // one field rather than two. An attribute that survives the run is refused
+        // by name on the attribute's own span, so the tree holds the same node the
+        // zero-`syn` parser builds for it.
         syn::Pat::Struct(structure) => PatTree::Struct {
             path: path_segments(&structure.path),
             path_span: lines.span_of(structure.path.span(), file),
             fields: structure
                 .fields
                 .iter()
-                .map(|field| {
+                .filter_map(|field| {
+                    let mut gated_out = false;
+                    let mut refused: Option<PatTree> = None;
+                    for attr in &field.attrs {
+                        let run = attr_run([&attr.meta], lines.cfg_set());
+                        gated_out |= run.gated_out;
+                        if refused.is_none() {
+                            if let Some(written) = run.carried.iter().find(|attr| !lint_level_attr(&attr.path)) {
+                                refused = Some(PatTree::Unsupported {
+                                    what: pattern_attr_refusal(written),
+                                    span: lines.span_of(attr.span(), file),
+                                });
+                            }
+                        }
+                    }
+                    if gated_out {
+                        return None;
+                    }
                     let member = match &field.member {
                         syn::Member::Named(name) => name.to_string(),
                         syn::Member::Unnamed(index) => index.index.to_string(),
                     };
-                    (member, pat_tree(&field.pat, lines, file))
+                    Some((member, refused.unwrap_or_else(|| pat_tree(&field.pat, lines, file))))
                 })
                 .collect(),
             rest: structure.rest.is_some(),
