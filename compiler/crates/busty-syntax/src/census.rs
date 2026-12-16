@@ -316,7 +316,8 @@ fn payload_of(kind: &ExprKind) -> u64 {
         ExprKind::ByteStr(bytes) => bytes.capacity() as u64,
         ExprKind::Path(path) => path.segments.iter().map(|s| s.capacity() as u64).sum(),
         ExprKind::QualifiedPath(path) => {
-            path.name.capacity() as u64 + path.trait_path.iter().map(|s| s.capacity() as u64).sum::<u64>()
+            path.items.iter().map(|s| s.capacity() as u64).sum::<u64>()
+                + path.trait_path.iter().map(|s| s.capacity() as u64).sum::<u64>()
         }
         ExprKind::Call(call) => call.callee.iter().map(|s| s.capacity() as u64).sum(),
         ExprKind::Unsupported(what) => what.capacity() as u64,

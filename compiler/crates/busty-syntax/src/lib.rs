@@ -2035,12 +2035,19 @@ pub struct PathExpr {
     pub span: Span,
 }
 
-/// [`ExprKind::QualifiedPath`]: `<T as Trait>::N`.
+/// [`ExprKind::QualifiedPath`]: `<T as Trait>::N`, or with a tail —
+/// `<<V as Vector>::Eq as CmpEq>::Mask::first_offset`.
+///
+/// `trait_path` fixes the *first* item, which is the associated type the rest of
+/// the path walks through: `<T as Trait>::Mask::first_offset` reads `Mask` through
+/// `Trait` and then `first_offset` on whatever type `Mask` settled to. Every item
+/// but the last names an associated type; the last is the constant or function the
+/// expression reads.
 #[derive(Clone, Debug)]
 pub struct QualifiedPathExpr {
     pub self_ty: TySrc,
     pub trait_path: Vec<String>,
-    pub name: String,
+    pub items: Vec<String>,
     pub span: Span,
 }
 
@@ -7144,6 +7151,46 @@ fn array_len_path(path: &syn::ExprPath, cfg: Option<&CfgSet>) -> Option<ArrayLen
     Some(ArrayLen::Assoc { self_ty: Box::new(self_ty), trait_path: None, name: name.ident.to_string() })
 }
 
+/// `<T as Trait>::A::B` as the three parts a qualified path is built from: the
+/// self type, the trait that fixes the first item (empty when none is written),
+/// and every item after the qualifier.
+///
+/// `None` for a shape this build does not read: a type argument on the trait
+/// (`<T as Carrier<u8>>::N`, which no projection row is keyed on — a lifetime
+/// argument erases, as it does everywhere), an argument list on an item, a path
+/// with no item at all, or a self type this layer cannot carry.
+fn qualified_path_src(path: &syn::ExprPath, cfg: Option<&CfgSet>) -> Option<(TySrc, Vec<String>, Vec<String>)> {
+    let qself = path.qself.as_ref()?;
+    let segments = &path.path.segments;
+    // `position` is how many leading segments name the trait, so everything after
+    // it is the tail the path walks.
+    let position = qself.position;
+    let lifetime_only = |segment: &syn::PathSegment| match &segment.arguments {
+        syn::PathArguments::None => true,
+        syn::PathArguments::AngleBracketed(args) => args.args.iter().all(|arg| matches!(arg, syn::GenericArgument::Lifetime(_))),
+        syn::PathArguments::Parenthesized(_) => false,
+    };
+    if segments.iter().take(position).any(|segment| !lifetime_only(segment)) {
+        return None;
+    }
+    let mut items = Vec::new();
+    for segment in segments.iter().skip(position) {
+        if !matches!(segment.arguments, syn::PathArguments::None) {
+            return None;
+        }
+        items.push(segment.ident.to_string());
+    }
+    if items.is_empty() {
+        return None;
+    }
+    let trait_path = segments.iter().take(position).map(|segment| segment.ident.to_string()).collect();
+    let self_ty = ty_src(&qself.ty, cfg);
+    if matches!(self_ty, TySrc::Unsupported(_)) {
+        return None;
+    }
+    Some((self_ty, trait_path, items))
+}
+
 /// A constant expression an array length may be folded from: integer literals and
 /// `bool`s, paths (to a module-level `const`, a `use`-introduced constant, or an
 /// associated one written through its type), the integer and comparison operators,
@@ -8197,21 +8244,14 @@ fn expr_tree_at<S: SpanSource>(expr: &syn::Expr, lines: &S, file: FileId) -> Exp
                 false => ExprKind::Path(Box::new(PathExpr { segments, span })),
             }
         }
-        syn::Expr::Path(path) => match array_len_path(path, cfg) {
-            // `<T as Trait>::N`: an associated constant read through a trait, the
-            // same shape an array length may write.
-            Some(ArrayLen::Assoc { self_ty, trait_path: Some(trait_path), name }) => {
-                ExprKind::QualifiedPath(Box::new(QualifiedPathExpr { self_ty: *self_ty, trait_path, name, span }))
+        // `<T as Trait>::N`: an associated constant read through a trait, or a
+        // chain of associated types ending in the constant or function the
+        // expression reads (`<<V as Vector>::Eq as CmpEq>::Mask::first_offset`).
+        syn::Expr::Path(path) => match qualified_path_src(path, cfg) {
+            Some((self_ty, trait_path, items)) => {
+                ExprKind::QualifiedPath(Box::new(QualifiedPathExpr { self_ty, trait_path, items, span }))
             }
-            // `<T>::N`: the qualified spelling with no trait named — a
-            // primitive's own bound (`<u8>::MAX`, which `itoa`'s
-            // `MAX_STR_LEN` initialiser is built from) or an inherent impl's
-            // constant. The trait path is empty; resolution reads it as the
-            // type's own item.
-            Some(ArrayLen::Assoc { self_ty, trait_path: None, name }) => {
-                ExprKind::QualifiedPath(Box::new(QualifiedPathExpr { self_ty: *self_ty, trait_path: Vec::new(), name, span }))
-            }
-            _ => ExprKind::Unsupported(format!("the path `{}`", quote::quote!(#path))),
+            None => ExprKind::Unsupported(format!("the path `{}`", quote::quote!(#path))),
         },
         syn::Expr::Field(field) => {
             let field_name = match &field.member {
