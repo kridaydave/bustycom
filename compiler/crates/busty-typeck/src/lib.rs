@@ -26451,6 +26451,21 @@ self.is_place(base)
     /// so the value is the variant's own discriminant — and one with several reads
     /// the tag it stores. `None` for anything that is not a fieldless enum, which
     /// is rustc's E0605.
+    /// Whether a function item's own signature is the function pointer's: rustc
+    /// casts between the two spellings of one address when the parameters and the
+    /// return type agree, and refuses it as `E0605` when they do not. Unsafety may
+    /// differ in one direction only — a safe function coerces into an `unsafe fn`
+    /// pointer and not back — which is the coercion a `#[target_feature]` body and
+    /// `memchr`'s `unsafe_ifunc!` both rely on.
+    fn fn_item_is_the_pointer(&self, def: DefId, id: u32) -> bool {
+        let (Some(item), Some(ptr)) = (self.res.sig(def), self.store.fn_ptrs.get(id as usize)) else { return false };
+        if item.params != ptr.params || item.ret != ptr.ret {
+            return false;
+        }
+        let item_unsafe = self.store.defs.get(def as usize).is_some_and(|row| row.sig & busty_store::def_sig::UNSAFE != 0);
+        ptr.unsafety || !item_unsafe
+    }
+
     fn enum_tag(&mut self, value: TExpr, span: Span) -> Option<TExpr> {
         let Ty::Adt(def) = self.representative(value.ty) else { return None };
         let adt = self.res.adt(def)?;
@@ -32959,7 +32974,17 @@ self.function_item_of(segments)
                         return Ok(TExpr { ty, span, kind: TExprKind::Cast { value: Box::new(tag), to } });
                     }
                 }
-                if !castable(from, to) {
+                // A function item cast to a function pointer of the same shape is
+                // the same address spelled twice, and rustc accepts it; a pointer of
+                // a different shape stays the refusal below. The item's signature is
+                // the registration's, and the pointer's is the one the target type
+                // wrote, so this compares the two rather than the types' bytes.
+                let casts = castable(from, to)
+                    || match (from, to) {
+                        (Ty::FnItem(def), Ty::FnPtr(id)) => self.fn_item_is_the_pointer(def, id),
+                        _ => false,
+                    };
+                if !casts {
                     // rustc names these two with E0606 rather than E0605: a cast
                     // that has no primitive target at all is E0605.
                     let (code, message) = match (from, to) {

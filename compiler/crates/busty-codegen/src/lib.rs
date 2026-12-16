@@ -11394,6 +11394,11 @@ fn cast_value(
         // instructions a data pointer's is: nothing at all to a raw pointer, and
         // `ptrtoint` to an integer.
         (Ty::FnItem(_) | Ty::FnPtr(_), Ty::RawPtr { .. }) => return Ok(text.to_owned()),
+        // A function item cast to a function pointer of its own shape is the
+        // address it already is — the operand is `@symbol`, a pointer's value is one
+        // opaque word, and the checker compared the two signatures before admitting
+        // it — so the cast moves nothing.
+        (Ty::FnItem(_), Ty::FnPtr(_)) => return Ok(text.to_owned()),
         (Ty::FnItem(_) | Ty::FnPtr(_), Ty::Int(_)) => {
             irwrite::cast(ir, &temp, "ptrtoint", "ptr", text, &to_llvm)
         }
