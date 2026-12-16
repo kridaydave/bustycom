@@ -214,4 +214,5 @@ p_cfg_tail_survives	a `#[cfg]` block dropped after a kept one leaves the kept bl
 p59_widening_bound	a bound `T: Into<u64>` discharged at each widening width, plus a crate-declared `From` and a concrete `.into()`
 p62_projection_carried_bound	a bound carried by an associated-type projection, read where the body's local holds only the settled type; and two parameters whose bounds sit in the opposite order to their positions
 p64_copy_through_a_supertrait	`Copy` promised by a supertrait of a parameter's bound — `T: Num` with `trait Num: Copy`, one and two levels deep — so a value of `T` is read twice without moving
+p65_impl_proves_its_marker_supertrait	an `impl` proves its trait's marker supertraits — `impl Num for S` under `trait Num: Copy` for a derived-`Copy` struct, a hand-written `impl Copy`, a tuple, and a two-deep chain
 p63_cpu_features	`is_x86_feature_detected!` for every x86 feature this build answers, read from the running machine and compared with rustc's own answers
