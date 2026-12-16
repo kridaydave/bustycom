@@ -137,6 +137,9 @@ pub struct Builtins {
     pub manually_drop: Option<DefId>,
     /// `std::alloc::borrow::Cow`.
     pub cow: Option<DefId>,
+    /// `std::alloc::borrow::from_utf8_lossy`: the body `String::from_utf8_lossy`
+    /// lowers to, spliced with the `Cow` it answers.
+    pub from_utf8_lossy: Option<DefId>,
     /// `std::result::Result`, `std::option::Option`, `std::sync::PoisonError`.
     pub std_result: Option<DefId>,
     pub option: Option<DefId>,

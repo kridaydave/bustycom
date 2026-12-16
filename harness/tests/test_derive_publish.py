@@ -370,6 +370,14 @@ class PublishTest(unittest.TestCase):
         self.assertNotIn("promoted", derive_publish.body_of("https://example/run/1",
                                                            "2a14b1eb5aaaaaaaaaaaaaaaaaaa"))
 
+    def test_the_body_names_what_was_retired(self):
+        body = derive_publish.body_of("https://example/run/1", "2a14b1eb5aaaaaaaaaaaaaaaaaaa",
+                                      retired=["refused_exempt: conformance/corpus/crate/x.rs"])
+        self.assertIn("It also retired 1 stale exemption(s)", body)
+        self.assertIn("`refused_exempt: conformance/corpus/crate/x.rs`", body)
+        self.assertNotIn("retired", derive_publish.body_of("https://example/run/1",
+                                                           "2a14b1eb5aaaaaaaaaaaaaaaaaaa"))
+
     def test_nothing_moved_commits_nothing_and_opens_nothing(self):
         shell = Shell(status="")
         code, notes = self.run_publish(shell, moved=[(["conformance/scoreboard.json"], False)])

@@ -2040,6 +2040,50 @@ class WriteRefusalTest(unittest.TestCase):
             self.assertEqual(code, 2)
             self.assertIn("scheduled writer", out.getvalue())
 
+    @unittest.skipUnless(WRITER, "the writer's mode: BUSTY_WRITER is set by the derive workflow")
+    def test_the_write_retires_a_stale_refusal_exemption_it_measured_dead(self):
+        """The regression: master held an exemption #1165 outgrew, and the write refused.
+
+        The only problem in derive run 49845400007's record was the stale entry, so the
+        step that would have raised `min_passed` over the case exited 2 and nothing
+        landed. The writer retires it now, in the same write, on this run's own evidence.
+
+        `persist` is stubbed out because it needs the artifact and the corpus to agree,
+        which only a measurement makes true; the floor is written for real, before it.
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            page = os.path.join(tmp, "README.md")
+            shutil.copy(PAGE, page)
+            artifact = json.loads(json.dumps(json.load(open(ARTIFACT))))
+            dead = next(row["case"] for row in artifact["cases"]
+                        if row["kind"] == "pass" and row["verdict"] == "passed")
+            floor = conformance.load_floor()
+            floor["min_cases"] = artifact["totals"]["cases"]
+            floor["min_passed"] = artifact["totals"]["passed"]
+            alive = list(floor.get("refused_exempt") or [])
+            floor["refused_exempt"] = alive + [{"case": dead, "code": "BUSTY002",
+                                               "phrase": "a variant path", "reason": "a surface it waits on"}]
+            floor_path = os.path.join(tmp, "floor.json")
+            with open(floor_path, "w", encoding="utf-8") as f:
+                json.dump(floor, f)
+            real_measure, real_persist = conformance.measure, conformance.persist
+            conformance.measure = lambda corpus, bustc: json.loads(json.dumps(artifact))
+            conformance.persist = lambda *args, **kwargs: None
+            try:
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    code = conformance.main(["--write", "--as-writer", "--json", "--corpus", CORPUS,
+                                             "--artifact", os.path.join(tmp, "scoreboard.json"),
+                                             "--page", page, "--floor", floor_path])
+            finally:
+                conformance.measure, conformance.persist = real_measure, real_persist
+            self.assertEqual(code, 0, out.getvalue())
+            self.assertEqual(json.loads(out.getvalue())["retired"], ["refused_exempt: " + dead])
+            written = json.load(open(floor_path))
+            self.assertEqual([entry["case"] for entry in written["refused_exempt"]],
+                             [entry["case"] for entry in alive], "an entry the run still owes was retired too")
+            self.assertEqual(written["min_passed"], artifact["totals"]["passed"])
+
 
 class WriteTest(unittest.TestCase):
     """`persist()` replaces the artifact and the page together or leaves both alone.
@@ -2408,6 +2452,48 @@ class FloorTest(unittest.TestCase):
                                    self.totals(passed=11, refused=20, failed=0), [])
         self.assertFalse(gate["ok"])
         self.assertTrue(any("stale" in reason for reason in gate["reasons"]))
+
+    def refusal_exemption(self, case, code="BUSTY002", phrase="a float argument"):
+        return {"case": case, "code": code, "phrase": phrase, "reason": "floats"}
+
+    def test_the_writer_retires_a_refusal_exemption_it_measured_dead(self):
+        """`gate_of` asks for the removal; only the writer may make it, so the write does.
+
+        Asked of the gate alone this is a loop: the landing that makes an exempted case
+        pass reddens the write that would raise `min_passed` over it, and every later
+        writer run refuses the same entry (derive run 49845400007).
+        """
+        floor = self.refused_floor([self.refusal_exemption("c")])
+        passed = [{"case": "c", "kind": "pass", "verdict": "passed"}]
+        retired_floor, retired = conformance.retire_dead_exemptions(floor, passed)
+        self.assertEqual(retired, ["refused_exempt: c"])
+        self.assertEqual(retired_floor["refused_exempt"], [])
+        gate = conformance.gate_of(retired_floor, self.totals(passed=11, refused=20, failed=0), passed)
+        self.assertTrue(gate["ok"], gate["reasons"])
+
+    def test_a_failed_exemption_the_run_no_longer_fails_is_retired(self):
+        floor = self.floor(exempt=["a"])
+        retired_floor, retired = conformance.retire_dead_exemptions(floor, [{"case": "a", "verdict": "passed"}])
+        self.assertEqual(retired, ["failed_exempt: a"])
+        self.assertEqual(retired_floor["failed_exempt"], [])
+
+    def test_an_exemption_whose_case_still_refuses_is_left_for_the_gate(self):
+        """A different refusal of the same case is a different defect, not a dead entry."""
+        floor = self.refused_floor([self.refusal_exemption("c")])
+        rows = [{"case": "c", "kind": "pass", "verdict": "refused", "refusal": "BUSTY004",
+                 "refusal_message": "a closure call is not implemented in this build"}]
+        retired_floor, retired = conformance.retire_dead_exemptions(floor, rows)
+        self.assertEqual(retired, [])
+        self.assertEqual(retired_floor["refused_exempt"], floor["refused_exempt"])
+        self.assertFalse(conformance.gate_of(retired_floor, self.totals(), rows)["ok"])
+
+    def test_an_exemption_for_a_case_the_run_did_not_measure_is_left_alone(self):
+        """An absent case is a corpus decision for a person, not something a run retired."""
+        floor = self.refused_floor([self.refusal_exemption("gone")])
+        retired_floor, retired = conformance.retire_dead_exemptions(
+            floor, [{"case": "other", "kind": "pass", "verdict": "passed"}])
+        self.assertEqual(retired, [])
+        self.assertTrue(retired_floor["refused_exempt"])
 
     def test_a_refusal_exemption_without_a_phrase_is_refused(self):
         """Without a phrase the exemption covers every `BUSTY002` of that case."""
