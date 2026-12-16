@@ -106,12 +106,12 @@ run does not mean anything until it is fixed.
 
 ## 4. The corpus: root seeds and groups
 
-Seventy-five small programs in `compiler/probe/`, one file each, each one a shape
+Seventy-seven small programs in `compiler/probe/`, one file each, each one a shape
 somebody writes. Adding a case is adding a file; there is nothing to register and no
 count to edit. [§8](#8-adding-a-program-and-adding-a-group) has the rules and
 [§9](#9-the-sweep-of-16-dec-75-programs-what-they-found) what the first sweep found.
 
-The nineteen at the root were written one at a time when something needed proving. The
+The twenty-one at the root were written one at a time when something needed proving. The
 rest live one directory per area a user is in when they hit the shape, and a program in
 a group is named `<group>/<file>` in every report row:
 
@@ -150,6 +150,7 @@ The root seeds, in the order they were written:
 | `borrow_pattern.rs` | matching a reference: `if let Some(v) = &opt` and `match` over `shapes.iter()` — agrees since #1160 |
 | `debug_read_after_ref_binding.rs` | a field bound by `ref`, then read twice through `{:?}` — **refuses with E0382**; the narrowing is in the file's own header |
 | `cfg_on_pattern_field.rs` | a `#[cfg]` on a pattern field, and a variant pattern naming the whole path (BUST-227's #1176) |
+| `field_read_twice.rs` | a field printed and then asked about again, and the same after a `Some(ref v)` match — the read that a move refuses second |
 
 ## 5. This is not a gate
 
