@@ -31,20 +31,29 @@ SOURCE_SUFFIXES = (".rs", ".c", ".h")
 SOURCE_NAMES = ("Cargo.toml",)
 
 
-def source_mtimes(root):
-    """Every `.rs`, `.c`, `.h` file and manifest under the compiler, with its mtime."""
-    stamps = []
+def source_paths(root):
+    """Every file `source_mtimes` reads, as a path.
+
+    The paths, not only the stamps, because a gate runner has to *freeze* the same set the
+    check reads: a runner that spells its own pattern by hand (`-name '*.rs'`) freezes a
+    narrower tree than the check it is protecting, which is how a runtime `.c` edit went
+    unseen until it was widened here. `scripts/freeze_sources.py` walks this function.
+    """
     for rel in SOURCE_ROOTS:
         full = os.path.join(root, rel)
         if os.path.isfile(full):
-            stamps.append(os.path.getmtime(full))
+            yield full
             continue
         for base, dirs, files in os.walk(full):
             dirs[:] = [d for d in dirs if d != "target"]
             for name in files:
                 if name.endswith(SOURCE_SUFFIXES) or name in SOURCE_NAMES:
-                    stamps.append(os.path.getmtime(os.path.join(base, name)))
-    return stamps
+                    yield os.path.join(base, name)
+
+
+def source_mtimes(root):
+    """Every `.rs`, `.c`, `.h` file and manifest under the compiler, with its mtime."""
+    return [os.path.getmtime(path) for path in source_paths(root)]
 
 
 def binary_identity(path, root):
