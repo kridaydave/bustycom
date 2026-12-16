@@ -819,7 +819,7 @@ pub fn build(store: &Store, res: &Resolution, checked: &CheckedBody, body: BodyI
         flags: vec![None; checked.locals.len()],
         temp_releases: Vec::new(),
         release_cursors: Vec::new(),
-        drops: checked
+            drops: checked
             .locals
             .iter()
             .enumerate()
@@ -1098,13 +1098,13 @@ fn pattern_moves_owned(store: &Store, locals: &[Ty], pattern: &TPat) -> bool {
     };
     match pattern {
         TPat::Bind(local) => owns(local),
-        TPat::OptionSome { local, by_ref } => !*by_ref && owns(local),
+        TPat::OptionSome { local, by_ref, binds } => *binds && !*by_ref && owns(local),
         TPat::Variant { bindings, .. } => bindings.iter().any(|(_, local, by_ref)| !*by_ref && owns(local)),
         TPat::Slice { bindings, .. } => bindings.iter().any(|(_, _, local)| owns(local)),
         // A binding filled with the payload's address holds a borrow: the option
         // behind the reference keeps the owner, exactly as a written `ref` does.
-        TPat::OptionTuple { payload, elements, payload_by_ref } => {
-            (!*payload_by_ref && owns(payload)) || elements.iter().any(|(local, by_ref)| !*by_ref && owns(local))
+        TPat::OptionTuple { payload, elements, payload_by_ref, binds } => {
+            *binds && ((!*payload_by_ref && owns(payload)) || elements.iter().any(|(local, by_ref)| !*by_ref && owns(local)))
         }
         TPat::OptionNested { payload, inner, .. } => owns(payload) || pattern_moves_owned(store, locals, inner),
         // The pointee a reference pattern binds into a local is `Copy` — the
@@ -2224,6 +2224,9 @@ impl Builder<'_> {
                             }
                         },
                     };
+                    // The same rule `lower_match` states: a `Read` place's temp is
+                    // a copy, and the place keeps the owner.
+                    let own_temp = own_temp && !matches!(init.kind, TExprKind::Read { .. });
                     let through = scrutinee_derefs(self.store, init.ty);
                     let place = match &read_place {
                         Some(at) => {
@@ -6775,6 +6778,12 @@ impl Builder<'_> {
                 }
             },
         };
+        // A `Read` place lowers to a temp holding a copy of the value's words, and
+        // the place still owns what those words name: releasing the copy would free
+        // a buffer the place's own scope frees again. `match h.s { _ => … }` then
+        // `println!("{}", h.s)` freed the field's buffer here and printed a freed
+        // one — the arm took nothing, so nothing but the field was ever the owner.
+        let own_temp = own_temp && !matches!(scrutinee.kind, TExprKind::Read { .. });
         // A call-shaped scrutinee is a temporary of the enclosing statement, and an
         // arm that only reads leaves the whole of it in that temporary — `bytes: _`
         // frees nothing at all. rustc releases it at the end of the statement, after
@@ -7347,9 +7356,11 @@ impl Builder<'_> {
         };
         match pattern {
             TPat::Bind(local) => takes(local),
-            TPat::OptionSome { local, by_ref } => !*by_ref && takes(local),
-            TPat::OptionTuple { payload, elements, payload_by_ref } => {
-                (!*payload_by_ref && takes(payload)) || elements.iter().any(|(local, by_ref)| !*by_ref && takes(local))
+            TPat::OptionSome { local, by_ref, binds } => *binds && !*by_ref && takes(local),
+            TPat::OptionTuple { payload, elements, payload_by_ref, binds } => {
+                *binds
+                    && ((!*payload_by_ref && takes(payload))
+                        || elements.iter().any(|(local, by_ref)| !*by_ref && takes(local)))
             }
             // The payload is moved into its own local whatever the nested pattern
             // then binds out of it, so the payload's own type is the question.
@@ -7554,7 +7565,13 @@ impl Builder<'_> {
                     }
                 }
             }
-            TPat::OptionSome { local, by_ref } => {
+            TPat::OptionSome { local, by_ref, binds } => {
+                if !*binds {
+                    return Ok(());
+                }
+                // `Some(_)`: nothing is bound, so nothing is read out of the
+                // payload — a copy of its words in a local the arm then drops
+                // would free the buffer the option still owns.
                 // A binding by reference holds the payload's address rather than a
                 // copy of its words: the option behind the reference keeps the
                 // owner, and copying the header here would free one buffer twice.
@@ -7564,7 +7581,14 @@ impl Builder<'_> {
                 };
                 bind(self, Local(*local), value);
             }
-            TPat::OptionTuple { payload, elements, payload_by_ref } => {
+            TPat::OptionTuple { payload, elements, payload_by_ref, binds } => {
+                // `Some((_, _))`: every element is a wildcard, so the pattern is
+                // a tag test and nothing more. There is no element to read the
+                // payload for, and binding one anyway would free the tuple the
+                // option still owns.
+                if !*binds {
+                    return Ok(());
+                }
                 // The payload local holds the tuple read out of the option — the
                 // tuple's address when the option was read through a reference —
                 // and each element local reads or borrows its field out of it.

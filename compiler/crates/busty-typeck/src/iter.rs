@@ -2400,7 +2400,7 @@ match name.as_str() {
                 };
                 let recv = TExpr { ty: param, span, kind: TExprKind::Borrow { place: place(it), mutable: true } };
                 let step = TStmt::LetPat {
-                    pattern: TPat::OptionSome { local: var, by_ref: false },
+                    pattern: TPat::OptionSome { local: var, by_ref: false, binds: true },
                     init: TExpr { ty: sig.ret, span, kind: TExprKind::Call { callee: method.def, inst, args: vec![recv] } },
                     otherwise: Some(diverging(TExprKind::Break { label: None }, span)),
                 };

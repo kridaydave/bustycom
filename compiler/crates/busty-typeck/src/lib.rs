@@ -1509,14 +1509,19 @@ pub enum TPat {
     /// out of a borrowed option that owns something binds by reference, so the
     /// option behind the reference keeps the owner and releases it once. Copied
     /// through the binding, the same three words would be freed twice.
-    OptionSome { local: LocalId, by_ref: bool },
+    /// `binds` is false for `Some(_)`, whose payload nothing names: the pattern
+    /// tests the tag and takes nothing out of the option, which is why rustc lets
+    /// the place be read after it.
+    OptionSome { local: LocalId, by_ref: bool, binds: bool },
     /// `Some((a, b))`: the payload local holds the tuple, and each element
     /// local is read out of it by the binding walk — the nested tuple the
     /// iterator patterns (`while let Some((i, c)) = it.next()`) write. A payload
     /// read through a reference is held by reference (`payload_by_ref`), and then
     /// each element is a field of the borrow: an element that owns something binds
     /// by reference too, one this build copies binds by value.
-    OptionTuple { payload: LocalId, elements: Vec<(LocalId, bool)>, payload_by_ref: bool },
+    /// `binds` is false for `Some((_, _))`, whose elements all name nothing: the
+    /// payload local is then a carrier for no one and the option keeps its value.
+    OptionTuple { payload: LocalId, elements: Vec<(LocalId, bool)>, payload_by_ref: bool, binds: bool },
     /// `None`.
     OptionNone,
     /// `A | B`: the value matches when any alternative does. Every alternative
@@ -3600,6 +3605,11 @@ struct Checker<'a> {
     /// indexed element that owns a buffer is borrowed where it sits instead of
     /// being copied out of a sequence that still owns it.
     borrow_element: bool,
+    /// Set around a formatting argument that names a place: `{:?}` borrows the
+    /// place for the call, so the read takes nothing out of it and leaves no move
+    /// mark behind. A value built inside the argument is not a place and moves
+    /// what it takes.
+    borrow_place: bool,
     owner_name: String,
     ret: Ty,
     /// `?` uses whose enclosing return type was still an open variable when the
@@ -4526,6 +4536,7 @@ impl<'a> Checker<'a> {
             next_frame: 1,
             stmt_borrows: Vec::new(),
             in_format_arg: false,
+            borrow_place: false,
             receiver_borrow: 0,
             place_base: 0,
             closure: None,
@@ -16773,7 +16784,17 @@ self.is_place(base)
                 }
             }
         }
-        self.check_borrowed(expr, None)
+        // The argument *is* a place: `{:?}` of a field borrows it for the call, so
+        // the field stays the binding's and a second read of it is a program rustc
+        // compiles. A value *built* inside the argument — a tuple, a `Some(..)`, a
+        // struct literal — takes what it names and keeps the move, because rustc
+        // moves it there; only a place-shaped argument borrows, and every level of
+        // a place path is place-shaped.
+        let place_arg = self.is_place(expr);
+        let outer = std::mem::replace(&mut self.borrow_place, place_arg);
+        let checked = self.check_borrowed(expr, None);
+        self.borrow_place = outer;
+        checked
     }
 
     /// `T::default()` as a value, for the payload types this build can write one
@@ -27361,6 +27382,7 @@ self.is_place(base)
             next_frame: 1,
             stmt_borrows: Vec::new(),
             in_format_arg: false,
+            borrow_place: false,
             receiver_borrow: 0,
             place_base: 0,
             suppressed: false,
@@ -30054,9 +30076,9 @@ self.is_place(base)
             TPat::Slice { .. } => false,
             // A binding filled with the payload's address holds a borrow and
             // leaves the payload where it is, the same as a written `ref` below.
-            TPat::OptionSome { local, by_ref } => !*by_ref && !self.local_copies(*local),
-            TPat::OptionTuple { elements, .. } => {
-                elements.iter().any(|(local, by_ref)| !*by_ref && !self.local_copies(*local))
+            TPat::OptionSome { local, by_ref, binds } => *binds && !*by_ref && !self.local_copies(*local),
+            TPat::OptionTuple { elements, binds, .. } => {
+                *binds && elements.iter().any(|(local, by_ref)| !*by_ref && !self.local_copies(*local))
             }
             TPat::OptionNone => false,
             // Whichever alternative matched, the same locals were assigned out of
@@ -30947,7 +30969,7 @@ self.is_place(base)
                             Ty::OptRef { mutable, raw, .. } => Ty::optref_payload(elem, mutable, raw),
                             _ => elem.ty(self.store),
                         };
-                        let (local, by_ref) = match &args[0] {
+                        let (local, by_ref, binds) = match &args[0] {
                             PatTree::Wild => {
                                 // `Some(_)` binds nothing, and rustc has no local
                                 // for a `_`: a nameless one holds the payload so the
@@ -30969,7 +30991,7 @@ self.is_place(base)
                                     assigned: true,
                                     untyped: false,
                                 });
-                                ((self.locals.len() - 1) as LocalId, held != BindMode::Value)
+                                ((self.locals.len() - 1) as LocalId, held != BindMode::Value, false)
                             }
                             PatTree::Binding { name, mutable, by_ref: written, span } => {
                                 // `Some(None)` one level in: a bare `None` against
@@ -30998,7 +31020,7 @@ self.is_place(base)
                                     assigned: true,
                                     untyped: false,
                                 });
-                                ((self.locals.len() - 1) as LocalId, held != BindMode::Value)
+                                ((self.locals.len() - 1) as LocalId, held != BindMode::Value, true)
                             }
                             // A payload tuple whose elements are a literal and a name is refused
                             // below by name: a nested pattern has to be *tested* before it binds,
@@ -31051,6 +31073,7 @@ self.is_place(base)
                                     (self.locals.len() - 1) as LocalId
                                 };
                                 let mut elements: Vec<(LocalId, bool)> = Vec::with_capacity(elems.len());
+                                let mut elements_written = false;
                                 // An element is bound the way the payload it lives
                                 // in is: through a reference when the payload is a
                                 // borrow, and by the same rule a tuple's own element
@@ -31078,7 +31101,10 @@ self.is_place(base)
                                         }
                                     };
                                     let name = match elem_pat {
-                                        PatTree::Binding { name, .. } => name.clone(),
+                                        PatTree::Binding { name, .. } => {
+                                            elements_written = true;
+                                            name.clone()
+                                        }
                                         _ => String::new(),
                                     };
                                     let mutable = matches!(elem_pat, PatTree::Binding { mutable: true, .. });
@@ -31101,7 +31127,13 @@ self.is_place(base)
                                     });
                                     elements.push(((self.locals.len() - 1) as LocalId, held != BindMode::Value));
                                 }
-                                return Ok(TPat::OptionTuple { payload: payload_local, elements, payload_by_ref: payload_mode != BindMode::Value });
+                                let binds = elements_written;
+                                return Ok(TPat::OptionTuple {
+                                    payload: payload_local,
+                                    elements,
+                                    payload_by_ref: payload_mode != BindMode::Value,
+                                    binds,
+                                });
                             }
                             // `Some(A | B)`: an or-pattern in the payload's own
                             // position. The payload is read into a local and the
@@ -31187,7 +31219,7 @@ self.is_place(base)
                                 return Ok(nested);
                             }
                         };
-                        return Ok(TPat::OptionSome { local, by_ref });
+                        return Ok(TPat::OptionSome { local, by_ref, binds });
                     }
                     return Ok(TPat::OptionNone);
                 }
@@ -35504,8 +35536,11 @@ self.function_item_of(segments)
                     }
                     // A borrowed place stays a copy: the formatter reads a field
                     // through `&self` to print it and never takes it, and that is
-                    // the only read behind a reference left.
-                    let cut = owns && self.place_behind_ref(&place).is_none();
+                    // the only read behind a reference left. A formatting argument
+                    // that names a place is the same read without the reference —
+                    // `println!("{:?}", h.opt)` borrows the field for the call — so
+                    // it takes nothing out of the place either.
+                    let cut = owns && self.place_behind_ref(&place).is_none() && !self.borrow_place;
                     if cut {
                         let written = field_text(base, field);
                         if let Some(parent) = self.parent_with_drop(&place) {
