@@ -18,6 +18,7 @@ The arms are fictions — a `build_arm` that returns canned cargo messages — s
 compiler runs and nothing is written outside a temporary directory.
 """
 
+import json
 import os
 import shutil
 import sys
@@ -76,7 +77,7 @@ class RatioScope(unittest.TestCase):
         self.addCleanup(work.cleanup)
         self.saved = {name: getattr(tree_distance, name) for name in
                       ("WORK", "stage_tree", "metadata", "cargo_version", "rustc_version",
-                       "git_rev", "flag_surface", "build_arm")}
+                       "git_rev", "flag_surface", "build_arm", "argument_refusals")}
         self.addCleanup(self._restore)
         tree_distance.WORK = work.name
         tree_distance.stage_tree = lambda: os.path.join(work.name, "tree")
@@ -87,6 +88,9 @@ class RatioScope(unittest.TestCase):
         # The flag probe shells out to the compiler under test; the ratio is not what
         # these cases are about, so it is answered rather than measured.
         tree_distance.flag_surface = lambda reference, bustc, tree: []
+        # The argument probe also runs the compiler; its own cases are below, and here
+        # every refusal is the crate's own code.
+        tree_distance.argument_refusals = lambda arm, rows, names, bustc: set()
 
     def _restore(self):
         for name, value in self.saved.items():
@@ -134,6 +138,138 @@ class RatioScope(unittest.TestCase):
         self.assertEqual(result["ratio"]["scope"], "the whole tree")
         self.assertEqual(result["ratio"]["crates"], 2)
         self.assertEqual(result["ratio"]["ratio"], 21.43)
+
+    def measured_with(self, reference, attempt):
+        arms = {"rustc": reference, "bustc": attempt}
+        tree_distance.build_arm = lambda tag, *a, **k: arms["rustc" if str(tag).startswith("rustc")
+                                                            else "bustc"]
+        result, code = tree_distance.run(Arguments())
+        self.assertEqual(code, 0)
+        return result
+
+    def test_the_refusal_split_tells_a_compilers_wall_from_a_blocked_crate(self):
+        """`refused` is this crate's own code; `blocked` is a dependency's refusal.
+
+        One number cannot say which, and a field that loses a crate to a dependency's
+        wall looks identical to one that loses it to its own.
+        """
+        reference = arm("rustc", [artifact("id:bar", "bar"), artifact("id:foo", "foo")],
+                        [invocation("bar 1.0.0", 62_000), invocation("foo 1.0.0", 150_000)])
+        refusal = {"reason": "compiler-message", "package_id": "id:bar",
+                   "message": {"level": "error", "code": {"code": "E0308"},
+                               "message": "mismatched types",
+                               "spans": [{"file_name": "src/lib.rs", "line_start": 3,
+                                          "column_start": 1, "is_primary": True}]}}
+        attempt = arm("bustc", [refusal], [invocation("bar 1.0.0", 6_100)])
+        result = self.measured_with(reference, attempt)
+        self.assertEqual(result["refusals"]["own_code"], ["bar 1.0.0"])
+        self.assertEqual(result["refusals"]["blocked_behind"],
+                         [{"crate": "foo 1.0.0", "by": "bar 1.0.0"}])
+        rows = {row["package"]: row for row in result["rows"]}
+        self.assertEqual(rows["bar 1.0.0"]["refusal"], "own_code")
+        self.assertEqual(rows["foo 1.0.0"]["refusal"], "blocked_behind")
+        self.assertEqual(result["summary"]["refused_own_code"], 1)
+        self.assertEqual(result["summary"]["blocked_behind_refusal"], 1)
+        self.assertEqual(result["summary"]["compiled"], 0)
+        self.assertEqual(result["summary"]["crates"], 2)
+
+
+class SummaryLine(unittest.TestCase):
+    """The one line two runs are compared by, and the pins behind every token.
+
+    A count without a pin is not comparable: tonight's field moved by one crate
+    between two shas with nothing in the artifact naming the commit, the lock, the
+    flags or the binary. These cases hold the line to its shape and hold an absent
+    pin to `unpinned` rather than to the checkout's HEAD.
+    """
+
+    def target(self, holder):
+        """A fake <target>/release/bustc, plus whatever manifest the case wants."""
+        target = tempfile.mkdtemp(prefix="tree-provenance-test-")
+        self.addCleanup(shutil.rmtree, target, True)
+        os.makedirs(os.path.join(target, "release"))
+        binary = os.path.join(target, "release", "bustc")
+        with open(binary, "wb") as f:
+            f.write(b"\x7fELF not really\n")
+        holder["target"] = target
+        holder["binary"] = binary
+        return binary
+
+    def manifest(self, holder, head_sha, sha256=None):
+        import hashlib
+
+        with open(holder["binary"], "rb") as f:
+            live = hashlib.sha256(f.read()).hexdigest()
+        manifest = {
+            "head_sha": head_sha,
+            "sources": {"sha256": "d" * 64, "files": 3},
+            "binaries": [{"path": "release/bustc", "sha256": sha256 or live, "bytes": 16,
+                          "mtime": 0}],
+        }
+        with open(os.path.join(holder["target"], "build-manifest.json"), "w") as f:
+            json.dump(manifest, f)
+        return live
+
+    def summarised(self, md5="b1c8cff8bcc9ff33b9ba6abd2c33be98"):
+        counted = {"crates": 22, "compiled": 6, "refused": 6, "blocked": 10, "attempted": 12}
+        split = {"own_code": ["anyhow 1.0.105"], "arguments": [],
+                 "blocked_behind": [{"crate": "clap 4.6.10", "by": "clap_builder 4.6.10"}],
+                 "unattributed": []}
+        flags = {"cfg": [{"spec": '--cfg feature="alloc"', "crates": 2, "names": []},
+                         {"spec": '--cfg feature="std"', "crates": 20, "names": []}]}
+        commit = {"sha": "495cbcab7" + "0" * 31, "short": "495cbcab7",
+                  "source": "the build manifest beside the binary", "sources_sha256": "d" * 64}
+        return tree_distance.summarise(counted, split, commit, flags, "release", 1, md5)
+
+    def test_the_line_names_the_sha_the_flags_and_the_binary(self):
+        self.assertEqual(
+            self.summarised()["line"],
+            '6 of 22 compiled at 495cbcab7 with --cfg feature="alloc" --cfg feature="std" '
+            "--profile release --jobs 1 and bustc b1c8cff8",
+        )
+
+    def test_the_refusal_split_is_in_the_summary(self):
+        summary = self.summarised()
+        self.assertEqual(summary["refused_own_code"], 1)
+        self.assertEqual(summary["blocked_behind_refusal"], 1)
+        self.assertEqual(summary["refused_arguments"], 0)
+
+    def test_a_pinned_binary_names_the_commit_it_was_built_from(self):
+        holder = {}
+        binary = self.target(holder)
+        self.manifest(holder, "a" * 40)
+        provenance = tree_distance.provenance(binary)
+        self.assertEqual(provenance["commit"]["sha"], "a" * 40)
+        self.assertEqual(provenance["commit"]["short"], "a" * 9)
+        self.assertEqual(provenance["commit"]["sources_sha256"], "d" * 64)
+
+    def test_a_binary_with_no_manifest_is_unpinned_and_says_why(self):
+        holder = {}
+        provenance = tree_distance.provenance(self.target(holder))
+        self.assertIsNone(provenance["commit"]["sha"])
+        self.assertIn("no build manifest", provenance["commit"]["source"])
+
+    def test_a_manifest_for_another_build_is_not_a_pin(self):
+        """The file in hand must be the file the manifest packaged, or the sha is not its own."""
+        holder = {}
+        binary = self.target(holder)
+        self.manifest(holder, "a" * 40, sha256="e" * 64)
+        provenance = tree_distance.provenance(binary)
+        self.assertIsNone(provenance["commit"]["sha"])
+        self.assertIn("describes another build", provenance["commit"]["source"])
+
+    def test_the_cfg_flags_are_read_from_the_argv_cargo_passed(self):
+        reference = {"invocations": [
+            {"crate": "serde_core", "argv": ["rustc", "--crate-name", "serde_core", "--cfg",
+                                             'feature="std"', "--cfg", 'feature="alloc"', "src/lib.rs"]},
+            {"crate": "itoa", "argv": ["rustc", "--crate-name", "itoa", "--cfg",
+                                       'feature="std"', "src/lib.rs"]},
+            {"crate": "___", "argv": ["rustc", "-", "--print=cfg"]},
+        ]}
+        flags = tree_distance.cargo_flags(reference)
+        self.assertEqual([row["spec"] for row in flags["cfg"]],
+                         ['--cfg feature="alloc"', '--cfg feature="std"'])
+        self.assertEqual([row["crates"] for row in flags["cfg"]], [1, 2])
 
 
 class FlagProbe(unittest.TestCase):
@@ -218,11 +354,11 @@ class SpanlessRefusal(unittest.TestCase):
         return rows["foo 1.0.0"]["first_wall"]
 
     @staticmethod
-    def never(package, target):
+    def never(package, target, refusal=None):
         return False
 
     @staticmethod
-    def always(package, target):
+    def always(package, target, refusal=None):
         return True
 
     def test_a_spanless_codegen_wall_is_the_crates(self):
@@ -260,7 +396,7 @@ class ArgumentProbe(unittest.TestCase):
                   "argv": ["/nowhere/bustc", "--crate-name", "foo", "--error-format=json",
                            "--out-dir", "/tree/target/x", "src/lib.rs"]}
 
-    def refuses(self, body):
+    def refuses(self, body, refusal=None):
         work = tempfile.mkdtemp(prefix="argument-probe-test-")
         self.addCleanup(shutil.rmtree, work, True)
         tree = os.path.join(work, "tree")
@@ -270,7 +406,7 @@ class ArgumentProbe(unittest.TestCase):
             f.write("#!/bin/sh\n" + body)
         os.chmod(stub, 0o755)
         invocation = dict(self.INVOCATION, source=os.path.join(tree, "src", "lib.rs"))
-        return tree_distance.refuses_arguments(stub, invocation, tree, work)
+        return tree_distance.refuses_arguments(stub, invocation, tree, work, refusal)
 
     def test_a_command_line_the_compiler_takes_is_not_refused(self):
         self.assertFalse(self.refuses("exit 0\n"))
@@ -284,6 +420,17 @@ class ArgumentProbe(unittest.TestCase):
         self.assertFalse(self.refuses(
             "echo '{\"message\":{\"level\":\"error\",\"message\":\"bad token\","
             "\"spans\":[{\"file_name\":\"probe.rs\",\"line_start\":1}]}}'\nexit 1\n"))
+
+    def test_a_different_wall_over_the_same_command_line_is_not_the_arguments(self):
+        """`clap_builder`'s argv refuses a one-line source over an `--extern` it cannot
+        read. Without the sentence, that refusal is filed as the command line's."""
+        body = ("echo '{\"message\":{\"level\":\"error\",\"message\":\"the metadata of "
+                "`anstyle` gives `Color::cmp` a signature this build cannot represent\","
+                "\"spans\":[{\"line_start\":0}]}}'\nexit 1\n")
+        heck = "code generation for def 1447 is not possible in this build"
+        self.assertFalse(self.refuses(body, heck))
+        self.assertTrue(self.refuses(body, "the metadata of `anstyle` gives `Color::cmp` "
+                                            "a signature this build cannot represent"))
 
     def test_the_question_is_put_to_the_unit_that_reported(self):
         """A build script and its library are separate command lines, and the wall names one."""
