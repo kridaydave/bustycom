@@ -11324,7 +11324,11 @@ pub fn register(
                 false => (None, None),
                 true => {
                     let mut seen = vec![*def];
-                    match const_data::fold(store, &mut res, *module, ty, &value, &mut seen) {
+                    // The constant's own scope, read before the fold borrows the
+                    // resolver mutably: a `static` a body declares names what the
+                    // block around it declared or imported.
+                    let (owner, block) = (res.nested.get(def).copied(), res.block_scoped.get(def).copied());
+                    match const_data::fold(store, &mut res, *module, ty, &value, &mut seen, owner, block) {
                         Ok(data) => (Some(data), None),
                         Err(LenMiss::Refused(reason)) => (None, Some(reason)),
                         Err(LenMiss::Waiting) => (None, Some("an initialiser this pass could not settle".to_owned())),
