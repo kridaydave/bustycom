@@ -5839,34 +5839,86 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
             let Some(mine) = params.get(index as usize) else { return false };
             return self.param_covers(store, mine, other);
         }
+        let Some(binds) = self.subject_binds(store, template, params, other) else { return false };
+        let args: Vec<Ty> = binds.iter().map(|slot| slot.unwrap_or(Ty::Unit)).collect();
+        self.bounds_hold(store, params, &args)
+    }
+
+    /// What matching a template's self type against another impl's subject binds the
+    /// template's parameters to, or `None` when the two cannot be one type. The
+    /// bounds are the caller's to hold: coherence also reads the impl's *arguments*
+    /// at this substitution, and a pair its bounds refuse is refused there anyway.
+    fn subject_binds(&self, store: &Store, template: Ty, params: &[GenericParam], other: Ty) -> Option<Vec<Option<Ty>>> {
         // The other way round the bounded side is the one that decides; leaving it
         // here would refuse a pair only the blanket impl can tell apart.
         if matches!(other, Ty::Param(_)) {
-            return false;
+            return None;
         }
         let Some((def, _)) = self.shape(template) else {
             // A primitive has no arguments to bind: two impls for it overlap when
             // they are the same type. A container with an open element is the
             // exception — `[T; 2]`, `Vec<T>`, `Option<T>` — because the element
             // binds its parameter the way an ADT's argument does, so the pair is
-            // judged by the same match the call site uses and then by the
-            // parameter's bounds.
+            // judged by the same match the call site uses.
             if !matches!(template, Ty::Array { elem, .. } | Ty::Vec { elem } | Ty::Option { elem } if elem.is_open()) {
-                return template == other;
+                return (template == other).then(|| vec![None; params.len()]);
             }
             let mut binds: Vec<Option<Ty>> = vec![None; params.len()];
-            if !self.match_template(&store.pointees, template, other, &mut binds) {
-                return false;
-            }
-            let args: Vec<Ty> = binds.iter().map(|slot| slot.unwrap_or(Ty::Unit)).collect();
-            return self.bounds_hold(store, params, &args);
+            return self.match_template(&store.pointees, template, other, &mut binds).then_some(binds);
         };
         let mut binds: Vec<Option<Ty>> = vec![None; self.params(def).len().max(params.len())];
-        if !self.match_template(&store.pointees, template, other, &mut binds) {
-            return false;
-        }
-        let args: Vec<Ty> = binds.iter().map(|slot| slot.unwrap_or(Ty::Unit)).collect();
-        self.bounds_hold(store, params, &args)
+        self.match_template(&store.pointees, template, other, &mut binds).then_some(binds)
+    }
+
+    /// Whether two impls' trait arguments can still be one type once each side's
+    /// self type has settled its parameters.
+    ///
+    /// The positions of an impl are one question, not several: `impl<T> Borrow<T>
+    /// for W<T>` and `impl Borrow<[u8]> for W<u8>` meet position by position — `T`
+    /// meets `[u8]`, `W<T>` meets `W<u8>` — and never at once, because the self type
+    /// has already said `T = u8` and at that instantiation the arguments are `u8`
+    /// and `[u8]`. rustc accepts the pair; asking the arguments on their own made
+    /// it E0119.
+    ///
+    /// Only a parameter the self type *closed* can contradict an argument here. One
+    /// settled at a type that is still open is a parameter of the other impl, and
+    /// what those two can be together is `self_type_arguments_meet`'s question.
+    pub fn subject_pins_arguments(&self, store: &Store, one: &ImplHeader, other: &ImplHeader) -> bool {
+        self.arguments_hold_at_subject(store, one, other) && self.arguments_hold_at_subject(store, other, one)
+    }
+
+    fn arguments_hold_at_subject(&self, store: &Store, template: &ImplHeader, other: &ImplHeader) -> bool {
+        let binds = match template.self_ty {
+            // A subject that is the parameter itself fixes it to whatever the other
+            // impl named, which is what its bounds admit.
+            Ty::Param(index) => {
+                let mut binds: Vec<Option<Ty>> = vec![None; template.params().len()];
+                match binds.get_mut(index as usize) {
+                    Some(slot) => *slot = Some(other.self_ty),
+                    None => return true,
+                }
+                binds
+            }
+            subject => match self.subject_binds(store, subject, &template.params(), other.self_ty) {
+                Some(binds) => binds,
+                None => return true,
+            },
+        };
+        template.trait_args().iter().zip(other.trait_args().iter()).all(|(left, right)| {
+            let Ty::Param(index) = *left else { return true };
+            let Some(fixed) = binds.get(index as usize).copied().flatten().filter(|fixed| self.is_closed(*fixed)) else {
+                return true;
+            };
+            match *right {
+                // The other impl's argument is a parameter of its own, and meets the
+                // settled type exactly where its bounds hold for it.
+                Ty::Param(index) => match other.params().get(index as usize) {
+                    Some(param) => self.param_covers(store, param, fixed),
+                    None => true,
+                },
+                right => right == fixed,
+            }
+        })
     }
 
     /// The bounds an instantiation breaks: `(argument, trait)` for every parameter
@@ -20392,6 +20444,13 @@ fn check_coherence(store: &Store, res: &Resolution, diags: &mut Diags) {
             // *arguments* can be one type too: `impl Extend<u8> for S` and
             // `impl Extend<i64> for S` are two legal impls in rustc.
             if !res.trait_args_meet(store, &one.trait_args(), &one.params(), &other.trait_args(), &other.params()) {
+                continue;
+            }
+            // ... and the arguments are read at the instantiation the two self
+            // types force, because those are one substitution and not several:
+            // `impl<T> Borrow<T> for W<T>` beside `impl Borrow<[u8]> for W<u8>`
+            // agree position by position and never at once.
+            if !res.subject_pins_arguments(store, one, other) {
                 continue;
             }
             // A trait argument that *is* the impl's own self type is not a second
