@@ -1594,6 +1594,12 @@ impl ElemTy {
             // releases nothing per element: the object it points at is the
             // borrower's.
             Ty::Dyn { def, mutable, owned: false, markers } => Some(ElemTy::Dyn { def, mutable, owned: false, markers }),
+            // The object *type* — `dyn Trait` with no value behind it, as
+            // `Ref<'a, dyn StdError>` carries one — is the element a pointer to it
+            // names, and that pointer is the same two-word pair: nothing holds one
+            // inline, and a container whose element is this row is refused where it
+            // is written (`Vec<dyn Trait>` is `E0277` at the argument).
+            Ty::DynPointee { def, markers } => Some(ElemTy::Dyn { def, mutable: false, owned: false, markers }),
             // An *owning* object (`Box<dyn Trait>`) is still not an element: giving
             // one up releases the allocation behind it through the vtable, and a
             // container's element walk has no release to run. `Vec<Box<dyn E>>`
@@ -2446,14 +2452,23 @@ pub fn size_of(ty: Ty, layouts: &[(DefId, AdtLayout)], tuples: &[Box<[Ty]>], poi
             true => 16,
             false => 8,
         },
-        // The same rule for a raw pointer: rustc's `*const CStr` is wide.
+        // The same rule for a raw pointer: rustc's `*const CStr` is wide, and so is
+        // `*const dyn Trait` — an object as the pointee has no size either, so the
+        // pointer is the fat pair its own type is.
         Ty::RawPtr { elem, .. } => match elem.inline() {
+            Some(Ty::Dyn { .. }) => 16,
             Some(pointee) if no_size(pointee, layouts) => 16,
+            _ => 8,
+        },
+        // A smart pointer's own row: the pointee table says whether the thing it
+        // holds has a size, and one that does not is the pair of words a reference
+        // to it is.
+        Ty::Ptr(pointee) => match pointees.get(pointee as usize).copied() {
+            Some(Ty::DynPointee { .. } | Ty::StrPointee) => 16,
             _ => 8,
         },
         Ty::PrimRef { .. }
         | Ty::RefTo { .. }
-        | Ty::Ptr(_)
         | Ty::Box(_)
         | Ty::FnPtr(_)
         | Ty::FnItem(_)

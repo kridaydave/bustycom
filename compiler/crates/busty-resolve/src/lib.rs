@@ -13900,6 +13900,30 @@ fn arg_of(
                 None
             }
         }
+        // `dyn Trait` is a type without a size, for the same reason `str` is, so it
+        // is a legal argument exactly at a slot that relaxed the bound to `?Sized`
+        // — `Ref<'a, dyn StdError>` is the object type inside a transparent struct
+        // — and rustc's `E0277` at every other. `ty_of` refuses a bare `dyn`
+        // wherever a *value* would have to sit; a `?Sized` slot is the one place no
+        // sized value sits, and the row it carries is `Ty::DynPointee`, the type
+        // `type Target = dyn Trait;` already names.
+        TySrc::Dyn { path, bounds } => {
+            if slot.markers.iter().any(|marker| marker == "?Sized") {
+                let (def, markers) = dyn_object(store, res, module, path, bounds, what, span, diags)?;
+                Some(Ty::DynPointee { def, markers })
+            } else {
+                diags.error(
+                    Code::TRAIT_NOT_IMPLEMENTED,
+                    span,
+                    format!(
+                        "the size for values of type `{}` cannot be known at compilation time: `{}` is `Sized` unless it is written `?Sized`, and an object type is not",
+                        dyn_spelling(path, bounds),
+                        slot.name
+                    ),
+                );
+                None
+            }
+        }
         other => ty_of(store, res, module, other, scope, what, span, diags),
     }
 }
@@ -15522,6 +15546,14 @@ fn ty_of(
             },
             None => None,
         },
+        // `*const dyn Trait` / `*mut dyn Trait`: a pointer to an unsized object is
+        // the object's own two words, exactly as `&dyn Trait` is, and for the same
+        // reason — the pointee has no size for a thin word to address.
+        TySrc::Ptr { mutable, of } if matches!(of.as_ref(), TySrc::Dyn { .. }) => {
+            let TySrc::Dyn { path, bounds } = of.as_ref() else { unreachable!("guarded above") };
+            let (def, markers) = dyn_object(store, res, module, path, bounds, what, span, diags)?;
+            Some(Ty::Dyn { def, mutable: *mutable, owned: false, markers })
+        }
         TySrc::Ptr { mutable, of } => match ty_of(store, res, module, of, scope, what, span, diags) {
             // A fat pointer: `*const [T]` is the slice's own pair of words and
             // `*const str` the string's — the pointee's type is the pointer's.
@@ -17000,6 +17032,39 @@ fn ty_of_in_signature(
     built
 }
 
+/// Whether a by-value parameter's type carries an address this frame does not own:
+/// a raw pointer, or a struct the crate wrote over one (`NonNull<T>`, and the
+/// `Ref<'a, T>`/`Own<T>` wrappers `anyhow` and `once_cell` put around it).
+///
+/// A `&T` is *not* one: that is the source `borrow_source` already names, and it
+/// answers a narrower question (the borrow points at the returned pointee). This
+/// one only says the parameter holds an address at all, which is what an `unsafe
+/// fn`'s elided output lifetime needs. The walk stops at a reference (its storage
+/// is the caller's already) and at a depth that bounds a recursive type.
+fn carries_address(store: &Store, res: &Resolution, ty: Ty, depth: u32) -> bool {
+    if depth > 4 {
+        return false;
+    }
+    match ty {
+        Ty::RawPtr { .. } | Ty::Ptr(_) => true,
+        Ty::Option { elem } => carries_address(store, res, elem.ty(store), depth + 1),
+        Ty::Array { elem, .. } => carries_address(store, res, elem.ty(store), depth + 1),
+        Ty::Tuple(row) => match store.tuple_of(row) {
+            Some(elements) => elements.iter().any(|element| carries_address(store, res, *element, depth + 1)),
+            None => false,
+        },
+        Ty::Adt(def) => match res.adt(def) {
+            Some(adt) => adt
+                .variants
+                .iter()
+                .flat_map(|variant| variant.fields.iter())
+                .any(|field| carries_address(store, res, field.ty, depth + 1)),
+            None => false,
+        },
+        _ => false,
+    }
+}
+
 fn signature_of(
     store: &mut Store,
     res: &mut Resolution,
@@ -17135,10 +17200,22 @@ fn signature_of(
         ret,
         Ty::Ref { mutable: true, .. } | Ty::ParamRef { mutable: true, .. } | Ty::Slice { mutable: true, .. }
     );
+    // A third source belongs beside those two on an `unsafe fn` only: a parameter
+    // or a by-value receiver that *carries an address* — a raw pointer, or a struct
+    // the crate wrote over one (`anyhow`'s `Ref<'a, T>`, a `NonNull<T>` with a
+    // lifetime). rustc ties the returned borrow's lifetime to that parameter's own,
+    // and the unsafe contract already puts the storage's liveness on the caller, so
+    // the body's raw dereference is the assertion rustc accepts. A safe function
+    // keeps refusing it: there the dereference is the build's to prove and it has no
+    // lifetimes to prove it with. The body check below still holds the returned
+    // value to a place the dereference reached, so `&local` stays refused.
     let sourced = match receiver {
         Some(Ty::Ref { mutable: false, .. }) => !mutable_return,
         Some(Ty::Ref { .. }) => true,
-        _ => params.iter().any(|param| res.borrow_source(store, *param, ret)),
+        _ => {
+            params.iter().any(|param| res.borrow_source(store, *param, ret))
+                || (f.unsafety && params.iter().any(|param| carries_address(store, res, *param, 0)))
+        }
     };
     if ref_return && !sourced {
         // The sentence keeps the prefix the refusal table already names, and says

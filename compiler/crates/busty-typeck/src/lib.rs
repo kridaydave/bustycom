@@ -2910,6 +2910,11 @@ fn castable(from: Ty, to: Ty) -> bool {
         // A reference is an address, but rustc still asks for the pointer to be
         // named first: `&v as usize` is E0606 and `&v as *const T` is not.
         (Ty::PrimRef { .. }, Ty::RawPtr { .. }) => true,
+        // The same rule for a reference to a struct or an enum: `NonNull::from(&v)`
+        // is written `reference as *const T` in the wrapper every crate carries,
+        // and the pointee's own type decides only what a later read through it
+        // yields. `&T` at a type parameter is the same cast one substitution up.
+        (Ty::Ref { .. } | Ty::ParamRef { .. } | Ty::AppRef { .. }, Ty::RawPtr { .. }) => true,
         // A fat pointer cast to another fat pointer (`&[MaybeUninit<u8>] as
         // *const [u8]`): the pair of words does not change, only the element
         // a later dereference would read through it.
@@ -8553,12 +8558,35 @@ self.is_place(base)
             TySrc::Tuple(items) => items.iter().find_map(|item| self.unsized_written_type(item, span)),
             TySrc::Array { elem, .. } => self.unsized_written_type(elem, span),
             // `Box<T>` declares its parameter `?Sized` in rustc for exactly the
-            // reason it is exempt here; every other application keeps its
-            // arguments' rule.
-            TySrc::App { name, args } => match name.rsplit("::").next().unwrap_or(name) {
-                "Box" => None,
-                _ => args.iter().find_map(|arg| self.unsized_written_type(arg, span)),
-            },
+            // reason it is exempt here, and a crate's own `Wrap<T: ?Sized>` is the
+            // same rule one declaration down: `size_of::<Wrap<dyn Trait>>()` is a
+            // number wherever `Wrap`'s declaration relaxed the bound, and refusing
+            // it by the argument's shape alone over-refuses a sized type. Every
+            // application whose parameter kept `Sized` keeps the args' rule, and
+            // the application itself is still asked below whether its own fields
+            // have no size at this instantiation.
+            TySrc::App { name, args } => {
+                let params = self.lookup_type(name).map(|def| self.res.params(def).to_vec()).unwrap_or_default();
+                let relaxed = |index: usize| {
+                    params.get(index).is_some_and(|param| param.markers.iter().any(|marker| marker == "?Sized"))
+                };
+                if let Some(found) = args.iter().enumerate().find_map(|(index, arg)| {
+                    if relaxed(index) || (index == 0 && name.rsplit("::").next().unwrap_or(name) == "Box") {
+                        None
+                    } else {
+                        self.unsized_written_type(arg, span)
+                    }
+                }) {
+                    return Some(found);
+                }
+                if busty_resolve::written_type_holds_unsized(self.store, self.res, self.module, ty, span).is_some() {
+                    return Some(ty.spelling());
+                }
+                if self.lookup_type(name).is_some_and(|def| self.app_field_is_unsized(def, args, span)) {
+                    return Some(ty.spelling());
+                }
+                None
+            }
             _ => {
                 if busty_resolve::written_type_holds_unsized(self.store, self.res, self.module, ty, span).is_some() {
                     return Some(ty.spelling());
@@ -8581,6 +8609,26 @@ self.is_place(base)
                 }
             }
         }
+    }
+
+    /// Whether an application has no size because one of its own fields *is* the
+    /// `?Sized` parameter — `struct R<T: ?Sized> { r: T }` is unsized at
+    /// `dyn Trait` even though the declaration relaxed the bound, and rustc's
+    /// `E0277` is how that is written. A field that puts the parameter behind an
+    /// indirection or inside another type (`NonNull<T>`, `PhantomData<&T>`) is a
+    /// sized field, which is what keeps `size_of::<Wrap<dyn Trait>>()` a number.
+    fn app_field_is_unsized(&self, def: DefId, args: &[TySrc], span: Span) -> bool {
+        let params = self.res.params(def);
+        let Some(adt) = self.res.adt(def) else {
+            return false;
+        };
+        adt.variants.iter().flat_map(|variant| variant.fields.iter()).any(|field| match field.ty {
+            Ty::Param(index) => {
+                let relaxed = params.get(index as usize).is_some_and(|param| param.markers.iter().any(|marker| marker == "?Sized"));
+                relaxed && args.get(index as usize).is_some_and(|arg| self.unsized_written_type(arg, span).is_some())
+            }
+            _ => false,
+        })
     }
 
     fn ty_head_is_unsized(&self, ty: Ty) -> bool {
@@ -29297,6 +29345,27 @@ self.is_place(base)
             // rustc reads it that way.
             Some(false) => return self.borrowed_payload_ty(ty, span, BindMode::Shared),
             None => {}
+        }
+        // A written `mut` names a *by-value* binding, and the spelling overrides the
+        // ergonomic mode a reference scrutinee gives: `E::A { mut next }` over a
+        // `&mut E` binds a copy of the field and not a `&mut` to it. rustc writes
+        // the assignment into the binding, which `E::A { mut next } => { next =
+        // Some(9); next }` shows — the function answers `Some(9)` while the matched
+        // value still reads `Some(1)` — and a field that is not `Copy` cannot be
+        // taken out of the borrow at all (E0507).
+        if mutable && mode != BindMode::Value {
+            return match self.res.is_copy(self.store, self.representative(ty)) {
+                true => Some((ty, BindMode::Value)),
+                false => {
+                    let shown = self.shown(ty);
+                    self.diags.error(
+                        Code::MOVE_OUT_OF_REF,
+                        span,
+                        format!("cannot move out of `{shown}` which is behind a shared reference: a `mut` binding is a by-value binding, so the payload would have to be copied out of the borrow"),
+                    );
+                    None
+                }
+            };
         }
         match mode {
             BindMode::Value => Some((ty, BindMode::Value)),
