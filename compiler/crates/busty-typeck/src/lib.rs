@@ -434,6 +434,11 @@ pub enum TExprKind {
     /// `make().x`. The base is materialised into a temporary and the field read
     /// out of it.
     ReadField { base: Box<TExpr>, deref: bool, index: u32 },
+    /// The **address** of a field of a value rather than a read of it: `&w.f`
+    /// where `w` reaches `f` through a user `Deref`, so the base is the `deref`
+    /// call's reference and no projection chain names the field. It is the
+    /// [`Self::ReadField`] walk with a `Borrow` where the read would be.
+    FieldRef { base: Box<TExpr>, deref: bool, index: u32, mutable: bool },
     /// `*expr` where the expression is a value rather than a place:
     /// `*m.lock().unwrap()`. The base is materialised into a temporary and the
     /// read steps through the address it holds.
@@ -1648,10 +1653,6 @@ enum PatternScrutinee {
     /// `&mut` into it would name the copy and a write through the binding would
     /// never reach the field.
     Copied,
-    /// A place reached through a field or a dereference (`match s.field`), which
-    /// this build reads into a local before the pattern sees it. Same failure as
-    /// `Copied`, one level up: the borrow would name the copy.
-    Projected,
 }
 
 /// What a slice pattern tests before it binds: rustc's length check.
@@ -2174,7 +2175,7 @@ fn shift_expr(expr: &mut TExpr) {
             shift_place(place);
             shift_expr(value);
         }
-        TExprKind::ReadField { base, .. } | TExprKind::DerefRead { base, .. } => shift_expr(base),
+        TExprKind::ReadField { base, .. } | TExprKind::FieldRef { base, .. } | TExprKind::DerefRead { base, .. } => shift_expr(base),
         TExprKind::IndexTemporary { base, index, .. } => {
             shift_expr(base);
             shift_expr(index);
@@ -14680,10 +14681,7 @@ self.is_place(base)
             },
             // `&String` where a `&str` is wanted (`push_str(&s)`, `s == &t`,
             // `println!("{}", &s)`): the reference is one word over the string, so
-            // the view is the same two words read through it. `None` for a
-            // reference with no place of its own (`id(&s)`), which the caller
-            // reports as the refusal it is rather than viewing a value it cannot
-            // name.
+            // the view is the same two words read through it.
             Ty::RefTo { pointee, .. } => {
                 let pointee = self.representative(self.store.pointee_of(pointee)?);
                 let mut place = match &found.kind {
@@ -14694,7 +14692,16 @@ self.is_place(base)
                         place.projections.push(TProjection::Deref);
                         place
                     }
-                    _ => return None,
+                    // A reference with no place of its own — `&w.f` reached through
+                    // a user `Deref` is the `deref` call's answer, an address and
+                    // nothing else — is the pointer the view steps through: its
+                    // words are the pointee's, so the header is read where the
+                    // binding still owns it. Reading the `String` out of the
+                    // reference by value is a second owner of the buffer, which is
+                    // a double free at the statement's end.
+                    _ => {
+                        return Some(TExpr { ty: Ty::Str, span, kind: TExprKind::StrViewOf { value: Box::new(found), field: None } });
+                    }
                 };
                 match pointee {
                     Ty::String => Some(TExpr { ty: Ty::Str, span, kind: TExprKind::StringView { base: place, bytes: false } }),
@@ -15592,6 +15599,31 @@ self.is_place(base)
                     });
                 }
             }
+        }
+        // `char::from(byte)`: core's one `From` for `char`, `From<u8>`. Every byte
+        // is a scalar, so the value is the cast `char::from_u32` makes on its
+        // valid side, and no check is needed. An argument of any other integer
+        // width is rustc's E0277 — the trait bound, not a missing name.
+        if item == "from" && args.len() == 1 && self.representative(self_ty) == Ty::Char {
+            let value = self.check_expr(&args[0], None)?;
+            // An unsuffixed literal is the `u8` the impl asks for — rustc's
+            // `char::from(65)` infers the argument's width from the impl.
+            if let Ty::IntVar(_) = self.representative(value.ty) {
+                self.unify(value.ty, Ty::Int(IntTy::U8));
+            }
+            let source = self.representative(value.ty);
+            if source != Ty::Int(IntTy::U8) {
+                let ty = self.shown(source);
+                self.diags.error(
+                    Code::TRAIT_NOT_IMPLEMENTED,
+                    span,
+                    format!("the trait bound `char: From<{ty}>` is not satisfied"),
+                );
+                return Err(());
+            }
+            let value = self.coerce(span, Ty::Int(IntTy::U8), value)?;
+            let ty = self.expect(span, Ty::Char, hint)?;
+            return Ok(TExpr { ty, span, kind: TExprKind::Cast { value: Box::new(value), to: Ty::Char } });
         }
         // An associated function is a candidate with no receiver; a method reached
         // through `::` is rustc's "it is a method and needs a receiver".
@@ -16930,10 +16962,10 @@ self.is_place(base)
         // A range written at the receiver is a chain source of its own:
         // `(0..n).find(..)` and its adapter/consumer kin walk the same
         // counter a `for` over the range would.
-        if let Some(call) = self.range_chain_call(receiver, name, args, span, expected)? {
+        if let Some(call) = self.range_chain_call(receiver, name, type_args, args, span, expected)? {
             return Ok(call);
         }
-        if let Some(call) = self.iter_chain_call(receiver, name, args, span, expected)? {
+        if let Some(call) = self.iter_chain_call(receiver, name, type_args, args, span, expected)? {
             return Ok(call);
         }
         // `v.join(", ")` over text elements: `[T]::join` in rustc, whose bound is
@@ -17206,16 +17238,25 @@ self.is_place(base)
         // this the chain at the receiver settles its open literal on the fallback
         // first, and a program rustc runs is refused with types it never had.
         // A shipped text iterator's item is already fixed — `bytes()` yields `u8`,
-        // `chars()` a `char`, `char_indices()` the pair — so `collect`'s element has
-        // nothing to settle down there. Pushing the collection's own type into the
-        // constructor is the mismatch `expected Vec<u8>, found Bytes`.
+        // `chars()` a `char`, `char_indices()` the pair, `escape_debug()` a `char` —
+        // so `collect`'s element has nothing to settle down there. Pushing the
+        // collection's own type into the constructor is the mismatch
+        // `expected Vec<u8>, found Bytes`.
         let text_iterator_receiver = matches!(&receiver.kind, ExprKind::MethodCall(payload)
-            if matches!(payload.name.as_str(), "bytes" | "chars" | "char_indices"));
-        let receiver_expected = match (name, expected.map(|ty| self.representative(ty))) {
-            ("collect", Some(Ty::Vec { .. }))
+            if matches!(payload.name.as_str(), "bytes" | "chars" | "char_indices" | "escape_debug"));
+        // `collect::<T>()`'s written target is the same demand as the position's,
+        // read before the receiver for the same reason: the chain at the receiver
+        // materialises into the collection this call named.
+        let written_target = match name {
+            "collect" if matches!(receiver.kind, ExprKind::MethodCall(_)) => self.written_collect_target(type_args, span)?,
+            _ => None,
+        };
+        let collected = written_target.or(expected);
+        let receiver_expected = match (name, collected.map(|ty| self.representative(ty))) {
+            ("collect", Some(Ty::Vec { .. } | Ty::String))
                 if matches!(receiver.kind, ExprKind::MethodCall(_)) && !text_iterator_receiver =>
             {
-                expected
+                collected
             }
             _ => None,
         };
@@ -17265,7 +17306,7 @@ self.is_place(base)
         // `iter`/`into_iter` over a sequence value, and the adapters and consumers
         // over a value this build's iterator is: a vector, or a chain bound to a
         // name. A receiver that is none of those is left to the surface below.
-        if let Some(call) = self.iter_value_call(receiver_expr.clone(), name, args, span, expected)? {
+        if let Some(call) = self.iter_value_call(receiver_expr.clone(), name, type_args, args, span, expected)? {
             return Ok(call);
         }
         // `it.rev()` on a type with its own `impl DoubleEndedIterator`: the `Rev<I>`
@@ -21031,6 +21072,71 @@ self.is_place(base)
         chain
     }
 
+    /// The **autoderef** a field access makes: rustc walks a user `Deref` chain
+    /// until it meets a type that declares the field, and this answers the
+    /// reference the last `deref` call hands back with the field's index and
+    /// type under it. `None` when no level declares the field, where the
+    /// ordinary walk's `E0609` — or its own refusal — is the answer instead.
+    ///
+    /// The walk is reference to reference. Each `deref` call hands back
+    /// `&Target`, and the level under it is read through the *place that
+    /// reference names* rather than out of a copy of the target, so a wrapper
+    /// whose target owns a buffer is never copied — a value-sized step here is
+    /// the second owner of one buffer that the crew's double frees have all
+    /// been.
+    fn field_through_deref(
+        &mut self,
+        place: TPlace,
+        base_ty: Ty,
+        span: Span,
+        field: &FieldName,
+        field_span: Span,
+    ) -> Option<Result<(TExpr, u32, Ty, Ty), ()>> {
+        let mut receiver = TExpr { ty: base_ty, span, kind: TExprKind::Read { place } };
+        let mut wrapper = self.representative(base_ty);
+        let mut passed = Vec::new();
+        loop {
+            if !self.has_user_deref(wrapper, false) || passed.contains(&wrapper) {
+                return None;
+            }
+            let Some((call, target)) = self.user_deref_place(receiver, wrapper, span, false) else {
+                refusal(self.diags, span, "a field read through a user `Deref`");
+                return Some(Err(()));
+            };
+            let Some(target) = target else {
+                refusal(self.diags, span, "a field read through a user `Deref` whose target is unsized");
+                return Some(Err(()));
+            };
+            if self.field_reaches(target, field) {
+                return Some(
+                    self.field_of(self.representative(target), field, field_span)
+                        .map(|(index, ty)| (call, index, ty, wrapper)),
+                );
+            }
+            passed.push(wrapper);
+            receiver = TExpr { ty: target, span, kind: TExprKind::DerefRead { base: Box::new(call) } };
+            wrapper = self.representative(target);
+        }
+    }
+
+    /// [`Self::field_through_deref`] for a base the ordinary walk has already
+    /// refused: the base is typed here — speculatively, so a base that does not
+    /// type leaves the refusal the walk made standing — and then the chain is
+    /// asked whether any level declares the field.
+    fn deref_field_reference(
+        &mut self,
+        base: &ExprTree,
+        field: &FieldName,
+        span: Span,
+        field_span: Span,
+    ) -> Option<Result<(TExpr, u32, Ty, Ty), ()>> {
+        let mark = self.diags.checkpoint();
+        let probed = self.check_place(base);
+        self.diags.rewind(mark);
+        let (place, base_ty) = probed.ok()?;
+        self.field_through_deref(place, base_ty, span, field, field_span)
+    }
+
     fn deref_call(&mut self, receiver: TExpr, base_ty: Ty, span: Span, mutable: bool) -> Option<(TExpr, Ty)> {
         let row = self.res.deref_impl(base_ty, mutable)?.clone();
         let name = match row.mutable {
@@ -22732,28 +22838,44 @@ self.is_place(base)
         span: Span,
     ) -> Option<(busty_resolve::Method, Vec<Ty>)> {
         let headers: Vec<busty_resolve::ImplHeader> = self.res.implementers_of(self_ty, trait_def).cloned().collect();
-        for header in &headers {
-            if header.trait_args().len() != trait_args.len() {
-                continue;
+        // An impl that names the argument is the one that applies, and an impl
+        // generic over it (`impl<T: Into<String>> From<T>`) is the fallback: a
+        // parameter matches every type, so reading it in declaration order would
+        // hand `From<M>`'s conversion to the generic impl whenever the generic
+        // one was written first, and its own bound then refuses a program rustc
+        // compiles.
+        for exact in [true, false] {
+            for header in &headers {
+                if header.trait_args().len() != trait_args.len() {
+                    continue;
+                }
+                let mut named = true;
+                let fits = header.trait_args().iter().zip(trait_args).all(|(wrote, asked)| match wrote {
+                    Ty::Param(_) | Ty::ParamRef { .. } => {
+                        named = false;
+                        true
+                    }
+                    other => self.representative(*other) == self.representative(*asked),
+                });
+                if !fits || (exact && !named) {
+                    continue;
+                }
+                // The block is what tells two impls' methods apart, so the method
+                // found is the one this header declares — `impl From<A>` and
+                // `impl From<B>` on one enum both write `from` on the same self
+                // type, and the first one found for that type is the wrong call.
+                let Some(method) = self
+                    .res
+                    .methods
+                    .iter()
+                    .find(|method| method.trait_def == Some(trait_def) && method.name == name && method.impl_def == header.def)
+                    .cloned()
+                else {
+                    continue;
+                };
+                let inst = self.instance_of(&method, self_ty, span);
+                return Some((method, inst));
             }
-            let fits = header.trait_args().iter().zip(trait_args).all(|(wrote, asked)| match wrote {
-                Ty::Param(_) | Ty::ParamRef { .. } => true,
-                other => self.representative(*other) == self.representative(*asked),
-            });
-            if !fits {
-                continue;
-            }
-            let Some(method) = self
-                .res
-                .methods
-                .iter()
-                .find(|method| method.trait_def == Some(trait_def) && method.name == name && method.self_ty == header.self_ty)
-                .cloned()
-            else {
-                continue;
-            };
-            let inst = self.instance_of(&method, self_ty, span);
-            return Some((method, inst));
         }
         None
     }
@@ -29852,6 +29974,21 @@ self.is_place(base)
                 scrutinee.kind = TExprKind::Read { place: place.clone() };
             }
         }
+        // A pattern that binds nothing movable only reads or borrows its
+        // scrutinee, and a place read that way still belongs to its binding:
+        // `match w.p { Pair { s: ref v } => … }` moves nothing out of `w`, so the
+        // path the field read marked moved is not moved and the arm's `ref` takes
+        // the field's own address. Reading it as a move is what made a later
+        // `w.p.s` refuse with E0382 in a program rustc compiles.
+        if !moved_by_an_arm {
+            if let TExprKind::Move { place } = &scrutinee.kind {
+                let place = place.clone();
+                self.locals[place.local as usize]
+                    .moved_paths
+                    .retain(|(path, at)| !(*path == place.projections && *at == scrutinee.span));
+                scrutinee.kind = TExprKind::Read { place };
+            }
+        }
         self.check_exhaustive(&covered, scrutinee_ty, span)?;
         // A `match` whose arms all diverge is `!`, like an `if` whose arms do.
         let ty = match arm_moves.first() {
@@ -29992,10 +30129,16 @@ self.is_place(base)
             // else — a call, a field, a dereference — is read into a local before
             // the pattern sees it, and a borrow of the copy is not a borrow of the
             // place.
+            // A value the checker read out of the place as a whole (`TExprKind::
+            // Move`) is the one shape left here: the pattern takes an owning
+            // field out by value *and* asks for a `ref mut` beside it, which is a
+            // borrow of a place a move already took. rustc tracks the two moves
+            // apart, field by field; this build reads the place as one value, so
+            // it declines rather than borrowing a copy of it.
             BindMode::Value => match (&expr.kind, option_ref_place(expr)) {
-                // Only a bare local is matched where it is; every other place is
-                // read into a local first, and a borrow of that names the copy.
-                (TExprKind::Read { .. }, _) => PatternScrutinee::Projected,
+                // A place named by a field or a dereference is matched where it
+                // is, the same as a bare local: MIR gives a pattern that holds a
+                // borrow the place itself, so the answer is the place's own.
                 (_, Some(place)) => {
                     let (writable, through_shared) = self.place_write_state(&place);
                     let name = self.locals[place.local as usize].name.clone();
@@ -30062,14 +30205,6 @@ self.is_place(base)
                             self.diags,
                             span,
                             "a `ref mut` binding of a temporary (this build releases the temporary where the statement that made it ends, so the borrow would not outlive it)",
-                        );
-                        return None;
-                    }
-                    PatternScrutinee::Projected => {
-                        refusal(
-                            self.diags,
-                            span,
-                            "a `ref mut` binding of a place reached through a field or a dereference (this build reads such a place into a local before the pattern sees it, so the borrow would name that local rather than the place)",
                         );
                         return None;
                     }
@@ -30236,9 +30371,15 @@ self.is_place(base)
     /// applies to a binding — and the nested pattern then binds through the borrow.
     fn nested_field(&mut self, arg: &PatTree, ty: Ty, mode: BindMode, slot: u32, span: Span) -> Result<VariantField, ()> {
         let (held_ty, held_mode) = self.pattern_binding_ty(ty, mode, None, false, span).ok_or(())?;
-        // The inner pattern sees the field through the local just declared, so an
-        // explicit `ref mut` in it may borrow exactly what that local holds.
-        let before_scrutinee = std::mem::replace(&mut self.pattern_scrutinee, held_mode.scrutinee());
+        // A field's own pattern sees the field where the field is: an explicit
+        // `ref mut` in it may borrow exactly what the scrutinee itself may, one
+        // projection in. A field read through a reference keeps the reference's
+        // own answer, which is what the local just declared holds.
+        let state = match held_mode {
+            BindMode::Value => self.pattern_scrutinee.clone(),
+            mode => mode.scrutinee(),
+        };
+        let before_scrutinee = std::mem::replace(&mut self.pattern_scrutinee, state);
         self.locals.push(LocalDecl {
             name: String::new(),
             ty: held_ty,
@@ -35211,7 +35352,42 @@ self.function_item_of(segments)
                     }
                 }
                 if self.is_place(expr) {
-                    let (place, ty) = self.check_place(expr)?;
+                    // A field rustc reaches by **autoderef**: the base is a place,
+                    // its own type does not declare the field, and a type its user
+                    // `Deref` chain reaches does. The ordinary walk goes first — a
+                    // wrapper's own field shadows everything behind it — and its
+                    // refusal is taken back here rather than shown twice: when a
+                    // level does reach the field the read is the `deref` call's,
+                    // and when none does the same words go back at the same span.
+                    let mark = self.diags.checkpoint();
+                    let (place, ty) = match self.check_place(expr) {
+                        Ok(found) => found,
+                        Err(()) => {
+                            let refused = self.diags.take_since(mark);
+                            let found = self.deref_field_reference(base, field, span, *field_span);
+                            let Some(found) = found else {
+                                self.diags.replay(refused);
+                                return Err(());
+                            };
+                            let (call, index, ty, wrapper) = found?;
+                            if self.owns_a_read_value(ty) {
+                                // rustc's E0507: the `deref` call lends its target,
+                                // so the field cannot leave it by value — the
+                                // borrower still holds what it points at.
+                                let wrapper = self.shown(wrapper);
+                                self.diags.error(
+                                    Code::MOVE_OUT_OF_REF,
+                                    span,
+                                    format!(
+                                        "cannot move out of dereference of `{wrapper}`: a value of type `{}` is not `Copy`",
+                                        self.shown(ty)
+                                    ),
+                                );
+                                return Err(());
+                            }
+                            return Ok(TExpr { ty, span, kind: TExprKind::ReadField { base: Box::new(call), deref: true, index } });
+                        }
+                    };
                     // Reading a field whose type owns something is a *partial
                     // move* in rustc: the parent's glue must not release it a
                     // second time. The read takes the value, and the slot it came
@@ -35824,7 +36000,38 @@ self.function_item_of(segments)
                     refusal(self.diags, span, what);
                     return Err(());
                 }
-                let (place, ty) = self.check_place(inner)?;
+                // `&w.f` where the field is reached through a user `Deref`: rustc
+                // autoderefs the base, and the borrow is of the field inside the
+                // target — the place a written `&(*w).f` names, which no
+                // projection chain can hold because the `deref` call is a value.
+                // The ordinary walk goes first and its refusal is taken back here,
+                // exactly as the field read's is.
+                let mark = self.diags.checkpoint();
+                let (place, ty) = match self.check_place(inner) {
+                    Ok(found) => found,
+                    Err(()) => {
+                        let refused = self.diags.take_since(mark);
+                        let found = match (&inner.kind, *mutable) {
+                            (ExprKind::Field(payload), false) => {
+                                let FieldExpr { base, field, field_span } = &**payload;
+                                self.deref_field_reference(base, field, span, *field_span)
+                            }
+                            _ => None,
+                        };
+                        let Some(found) = found else {
+                            self.diags.replay(refused);
+                            return Err(());
+                        };
+                        let (call, index, ty, _wrapper) = found?;
+                        let borrowed = self.reference_of(ty, *mutable);
+                        let ty = self.expect(span, borrowed, expected)?;
+                        return Ok(TExpr {
+                            ty,
+                            span,
+                            kind: TExprKind::FieldRef { base: Box::new(call), deref: true, index, mutable: *mutable },
+                        });
+                    }
+                };
                 let referent = self.representative(ty);
                 // A borrow where a raw pointer to the referent is wanted
                 // (`read_at(&x)` for `p: *const u8`, `&buf[0]` for `*mut T`):
@@ -39268,7 +39475,9 @@ impl Finalize<'_> {
                 self.expr(list, false);
                 self.block(body);
             }
-            TExprKind::ReadField { base, .. } | TExprKind::DerefRead { base, .. } => self.expr(base, false),
+            TExprKind::ReadField { base, .. } | TExprKind::FieldRef { base, .. } | TExprKind::DerefRead { base, .. } => {
+                self.expr(base, false)
+            }
             TExprKind::Struct { def, inst, fields, .. } => {
                 if !inst.is_empty() {
                     let args: Vec<Ty> = inst.iter().map(|arg| self.resolve(*arg)).collect();

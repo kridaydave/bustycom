@@ -47,7 +47,7 @@
 use busty_diag::Code;
 use busty_span::Span;
 use busty_store::{DefId, ElemTy, FloatTy, FnSig, IntTy, Store, Ty};
-use busty_syntax::{BinOp, ClosureExpr, ExprKind, ExprTree, MethodCallExpr};
+use busty_syntax::{BinOp, ClosureExpr, ExprKind, ExprTree, MethodCallExpr, TySrc};
 
 use crate::{refusal, Checker, LocalDecl, LocalId, Lookup, TBlock, TExpr, TExprKind, TPat, TPlace, TProjection, TStmt};
 
@@ -245,6 +245,9 @@ enum Prepared {
 /// The consumer, once its result has a local.
 enum Terminal {
     Collect { out: LocalId },
+    /// `collect::<String>()`: the same loop, appending each `char` to a `String`
+    /// rather than pushing it into a vector.
+    CollectString { out: LocalId },
     Count { n: LocalId },
     Sum { acc: LocalId },
     ForEach { f: LocalId, f_ty: Ty },
@@ -284,6 +287,7 @@ impl<'a> Checker<'a> {
         &mut self,
         receiver: &ExprTree,
         name: &str,
+        written: &[TySrc],
         args: &[ExprTree],
         span: Span,
         expected: Option<Ty>,
@@ -331,13 +335,14 @@ impl<'a> Checker<'a> {
             prelude: Vec::new(),
             bound: None,
         };
-        self.apply_iter(name, chain, args, span, expected).map(Some)
+        self.apply_iter(name, chain, written, args, span, expected).map(Some)
     }
 
     pub(crate) fn iter_chain_call(
         &mut self,
         receiver: &ExprTree,
         name: &str,
+        written: &[TySrc],
         args: &[ExprTree],
         span: Span,
         expected: Option<Ty>,
@@ -351,7 +356,7 @@ impl<'a> Checker<'a> {
         let mut prelude = Vec::new();
         let Some(mut chain) = self.chain_of(&mut prelude, receiver, expected)? else { return Ok(None) };
         chain.prelude = prelude;
-        self.apply_iter(name, chain, args, span, expected).map(Some)
+        self.apply_iter(name, chain, written, args, span, expected).map(Some)
     }
 
     /// `s.iter()` where `s` is a sequence in a place and the position names
@@ -453,6 +458,7 @@ impl<'a> Checker<'a> {
         &mut self,
         receiver: TExpr,
         name: &str,
+        written: &[TySrc],
         args: &[ExprTree],
         span: Span,
         expected: Option<Ty>,
@@ -507,6 +513,19 @@ impl<'a> Checker<'a> {
                 // `last` is a copy of the element, which is `v.iter().last()`'s
                 // answer and stays that path's — a chain carried to a vector.
                 Ty::Vec { .. } if name == "last" => return Ok(None),
+                // `.collect()` on a materialised `String` is that text handed on,
+                // by the same rule the vector case below uses: the chain under it
+                // built the text because this position asked for it, so gathering
+                // it again would be a second owner of the buffer. A `String` bound
+                // to a name is not this shape, and `s.collect()` stays the
+                // missing method rustc reports.
+                Ty::String if name == "collect" => {
+                    self.iter_no_args(args, span)?;
+                    if !matches!(receiver.kind, TExprKind::Block(_)) {
+                        return Ok(None);
+                    }
+                    return Ok(Some(TExpr { ty: Ty::String, span, kind: receiver.kind }));
+                }
                 // `.collect()` on a vector value is that vector handed on, moved.
                 // The sequence was materialised by the adapter below it — an
                 // iterator bound to a name is materialised where it is bound — so
@@ -621,7 +640,7 @@ impl<'a> Checker<'a> {
             },
             _ => return Ok(None),
         };
-        self.apply_iter(name, chain, args, span, expected).map(Some)
+        self.apply_iter(name, chain, written, args, span, expected).map(Some)
     }
 
     /// `v.into_iter()` on a vector: `alloc::vec::IntoIter<T>`, the shipped type
@@ -1374,6 +1393,34 @@ match name.as_str() {
         item.pointee(self.store).unwrap_or(item)
     }
 
+    /// The collection a `collect::<T>()` names, as the type the chain must
+    /// build. One written argument, as rustc's `collect` declares (`B:
+    /// FromIterator<Self::Item>`); a written `_` or a name with one inside
+    /// (`Vec<_>`) demands nothing and leaves the position to settle the item.
+    ///
+    /// A name this build cannot write down is left to `ty_of`, which refuses it
+    /// by its own spelling — the same answer a written argument gets anywhere.
+    pub(crate) fn written_collect_target(&mut self, written: &[TySrc], span: Span) -> Result<Option<Ty>, ()> {
+        let [one] = written else {
+            if written.len() > 1 {
+                self.diags.error(
+                    Code::GENERIC_ARGS,
+                    span,
+                    format!("method takes 1 generic argument but {} generic arguments were supplied", written.len()),
+                );
+                return Err(());
+            }
+            return Ok(None);
+        };
+        if names_a_hole(one) {
+            return Ok(None);
+        }
+        match self.ty_of(one, span) {
+            Some(ty) => Ok(Some(ty)),
+            None => Err(()),
+        }
+    }
+
     /// The element type a consumer asks the chain for, when it names a collection:
     /// `collect::<Vec<T>>()` written or inferred as `Vec<T>`. Nothing else is read
     /// as a demand — a `sum` into an integer is `chain_block`'s own case.
@@ -1415,6 +1462,7 @@ match name.as_str() {
         &mut self,
         name: &str,
         mut chain: Chain,
+        written: &[TySrc],
         args: &[ExprTree],
         span: Span,
         expected: Option<Ty>,
@@ -1437,7 +1485,14 @@ match name.as_str() {
         match name {
             "collect" => {
                 self.iter_no_args(args, span)?;
-                self.chain_block(chain, Ask::Collect, span, expected)
+                // `collect::<T>()` writes the collection, and rustc reads that
+                // before the position: a written target the slot disagrees with
+                // is E0308 at the slot, and one nothing else names at all is
+                // still the collection. Dropping it left the chain answering a
+                // `Vec` of the item wherever the position did not happen to say
+                // otherwise — `collect::<String>()` was a `Vec<char>`.
+                let target = self.written_collect_target(written, span)?;
+                self.chain_block(chain, Ask::Collect, span, target.or(expected))
             }
             "count" => {
                 self.iter_no_args(args, span)?;
@@ -1747,6 +1802,38 @@ match name.as_str() {
                         return Err(());
                     }
                 }
+                // `String: FromIterator<char>` — the one collection here whose item
+                // is a scalar rather than a copy of a slot. rustc refuses every
+                // other item with the same E0277 it uses for a vector, so a
+                // `String` from `&char` items is refused rather than quietly
+                // formatting them.
+                if let Some(Ty::String) = expected.map(|ty| self.representative(ty)) {
+                    let item_now = self.representative(item.ty(self.store));
+                    // alloc has both `FromIterator<char>` and
+                    // `FromIterator<&char> for String`; the reference is copied
+                    // through, exactly as `copied()` would.
+                    let scalar = item_now == Ty::Char
+                        || item.pointee(self.store).is_some_and(|behind| self.representative(behind.ty(self.store)) == Ty::Char);
+                    if !scalar {
+                        self.diags.error(
+                            Code::TRAIT_NOT_IMPLEMENTED,
+                            span,
+                            format!(
+                                "a value of type `String` cannot be built from an iterator over elements of type `{}`",
+                                self.shown(item_now)
+                            ),
+                        );
+                        return Err(());
+                    }
+                    let out = self.mint(Ty::String, true, span);
+                    block.push(TStmt::Let { local: out, init: Some(TExpr { ty: Ty::String, span, kind: TExprKind::StringNew }) });
+                    // The text's buffer leaves the block with the value, as a
+                    // vector's does.
+                    self.locals[out as usize].moved = true;
+                    let terminal = Terminal::CollectString { out };
+                    self.run(Input::Source(chain.source), &prepared, &elems, item, &terminal, span, &mut block)?;
+                    return self.finish_chain(block, &terminal, Ty::String, span);
+                }
                 let out = self.mint(Ty::Vec { elem: item }, true, span);
                 block.push(TStmt::Let { local: out, init: Some(vec_new(item, span)) });
                 // The block's tail is this local, so its buffer leaves the block with
@@ -1824,11 +1911,18 @@ match name.as_str() {
             }
         };
         self.run(Input::Source(chain.source), &prepared, &elems, item, &terminal, span, &mut block)?;
+        self.finish_chain(block, &terminal, ty, span)
+    }
+
+    /// The block a chain became, with the consumer's answer read out of the loop's
+    /// last statement: the local the terminal filled, of the type the chain
+    /// answered. A `for_each` fills none, and the block is the unit it is.
+    fn finish_chain(&self, block: Vec<TStmt>, terminal: &Terminal, ty: Ty, span: Span) -> Result<TExpr, ()> {
         let tail = match ty {
             Ty::Unit => None,
             _ => {
-                let result = match &terminal {
-                    Terminal::Collect { out } => *out,
+                let result = match terminal {
+                    Terminal::Collect { out } | Terminal::CollectString { out } => *out,
                     Terminal::Count { n } => *n,
                     Terminal::Sum { acc } => *acc,
                     Terminal::Fold { acc, .. } => *acc,
@@ -2153,6 +2247,20 @@ match name.as_str() {
                     kind: TExprKind::VecPush { base: place(*target), value: Box::new(value) },
                 }));
             }
+            // `collect::<String>()` appends the scalar: the same buffer growth a
+            // `s.push(c)` makes, one character at a time. A `&char` item is read
+            // through, which is the copy alloc's `FromIterator<&char>` makes.
+            Terminal::CollectString { out: target } => {
+                let scalar = match cur_ty.is_reference() {
+                    true => TExpr { ty: Ty::Char, span, kind: TExprKind::Deref(Box::new(value)) },
+                    false => value,
+                };
+                body.push(TStmt::Expr(TExpr {
+                    ty: Ty::Unit,
+                    span,
+                    kind: TExprKind::StringPushChar { base: place(*target), value: Box::new(scalar) },
+                }));
+            }
             Terminal::Count { n } => {
                 body.push(assign(*n, add(read(*n, usize_ty(), span), int(1, usize_ty(), span), span), span));
             }
@@ -2425,6 +2533,24 @@ fn is_iter_name(name: &str) -> bool {
         || CONSUMERS.contains(&name)
         || name == "iter_mut"
         || name == "enumerate"
+}
+
+/// Whether a written type leaves a hole: `_`, or a name with one inside
+/// (`Vec<_>`, `(&str, _)`). A hole is not a demand — rustc infers it from the
+/// position or the body — so a `collect::<Vec<_>>()` settles nothing here and
+/// the chain answers what the position asked for, exactly as before the
+/// turbofish was read at all.
+fn names_a_hole(src: &TySrc) -> bool {
+    match src {
+        TySrc::Named(name) => name == "_",
+        TySrc::Path(segments) => segments.iter().any(|segment| segment == "_"),
+        TySrc::App { args, .. } | TySrc::Tuple(args) => args.iter().any(names_a_hole),
+        TySrc::Ref { of, .. } | TySrc::Slice { of, .. } | TySrc::Ptr { of, .. } => names_a_hole(of),
+        TySrc::Array { elem, .. } => names_a_hole(elem),
+        TySrc::Fn { params, ret, .. } => params.iter().any(names_a_hole) || names_a_hole(ret),
+        TySrc::Qualified { self_ty, trait_args, .. } => names_a_hole(self_ty) || trait_args.iter().any(names_a_hole),
+        _ => false,
+    }
 }
 
 /// The one adapter a sequence refuses by name, and why: an item is a copy here, so
