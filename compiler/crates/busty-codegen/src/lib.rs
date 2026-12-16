@@ -419,8 +419,7 @@ impl<'a> CodegenItem<'a> {
                     Rvalue::ArrayRepeat { value, .. } => vec![value],
                     Rvalue::VecWithCapacity { cap, .. } => vec![cap],
                     Rvalue::StringWithCapacity(cap) => vec![cap],
-                    Rvalue::OptionTag { value, .. } => vec![value],
-                    Rvalue::OptionPayload(value) => vec![value],
+                    Rvalue::OptionTag { .. } | Rvalue::OptionPayload(_) => Vec::new(),
                     Rvalue::Deref(operand) => vec![operand],
                     Rvalue::Cast { value, .. } => vec![value],
                     Rvalue::ElementGet { index, .. } | Rvalue::Remove { index, .. } => vec![index],
@@ -3869,7 +3868,7 @@ impl LlvmBackend {
                         ir.push_str(&format!("  store i64 %{shorter}, ptr {}\n", header.len_slot));
                     }
                     Rvalue::OptionTag { value, negated } => {
-                        let (value, ty) = value_of(item, value, &mut temps, &mut ir)?;
+                        let (value, ty) = value_at(item, value, &mut temps, &mut ir)?;
                         // A pattern's scrutinee may be a reference — `match r { Some(v) => … }`
                         // with `r: &Option<T>`, which rustc's default binding mode reads
                         // through. The reference is one word and holds no tag to extract,
@@ -4426,7 +4425,7 @@ impl LlvmBackend {
                     // The payload of an `{ i1, T }`: the caller has branched on
                     // the tag, so the member is the one the option wrote.
                     Rvalue::OptionPayload(value) => {
-                        let (value, ty) = value_of(item, value, &mut temps, &mut ir)?;
+                        let (value, ty) = value_at(item, value, &mut temps, &mut ir)?;
                         // The tag was read through the reference the scrutinee is, so
                         // the payload is too: a `&Option<T>`'s member is the field of
                         // the option it points at, not of the pointer.
@@ -5428,7 +5427,7 @@ fn scan_rvalue_uses(rvalue: &Rvalue, site: u32, uses: &mut Vec<Vec<u32>>) -> boo
     match rvalue {
         Rvalue::Use(o) | Rvalue::Unary(_, o) | Rvalue::Deref(o) | Rvalue::ClosureFnPtr(o) | Rvalue::Heap(o)
         | Rvalue::MakeDyn { value: o, .. } | Rvalue::Cast { value: o, .. } | Rvalue::SliceDataPtr(o)
-        | Rvalue::StringFrom(o) | Rvalue::OptionSome(o) | Rvalue::OptionPayload(o) | Rvalue::FloatMethod { value: o, .. }
+        | Rvalue::StringFrom(o) | Rvalue::OptionSome(o) | Rvalue::FloatMethod { value: o, .. }
         | Rvalue::FloatFromBits { value: o, .. } | Rvalue::StrTrim { base: o, .. } | Rvalue::CowIntoOwned(o) | Rvalue::StrToString(o)
         | Rvalue::CowView(o) => note(o, site, uses),
         Rvalue::Binary(_, a, b) | Rvalue::UnwrapOr { value: a, default: b } | Rvalue::PtrOffset { value: a, count: b }
@@ -5507,7 +5506,7 @@ fn scan_rvalue_uses(rvalue: &Rvalue, site: u32, uses: &mut Vec<Vec<u32>>) -> boo
             note(value, site, uses);
         }
         Rvalue::VecWithCapacity { cap, .. } => note(cap, site, uses),
-        Rvalue::OptionTag { value, .. } => note(value, site, uses),
+        Rvalue::OptionTag { value, .. } | Rvalue::OptionPayload(value) => note_place(value, site, uses),
         Rvalue::StrReplace { base, from, to } => {
             note(base, site, uses);
             note(from, site, uses);
@@ -11656,6 +11655,41 @@ pub(crate) fn value_of(
             Ok((irwrite::ssa(&temp), ty))
         }
     }
+}
+
+/// One place as an SSA value: what a reader that took a whole local wants, read
+/// out of wherever the place actually lives.
+///
+/// A whole local is the place with no projections, so the address is the local's
+/// own and the load is the one `value_of` made — the same instructions for every
+/// consumer that named a local. A place with projections is the difference this
+/// exists for: a pattern matches the place its scrutinee names, so the tag of an
+/// `Option` inside a field is read at the field, not from a copy of the struct.
+fn value_at(
+    item: &CodegenItem<'_>,
+    place: &Place,
+    temps: &mut TempCounter,
+    ir: &mut String,
+) -> Result<(String, Ty), String> {
+    let own = item.mir.locals.get(place.local.0 as usize).copied().unwrap_or(Ty::Unit);
+    // `()`, `!` and a zero-sized struct have no LLVM type: there is nothing to
+    // read, and a load of one is not an instruction.
+    if irwrite::is_void(item, own) {
+        return Ok(("0".to_owned(), Ty::Unit));
+    }
+    let (address, ty) = place_address(item, place, temps, ir)?;
+    if irwrite::is_void(item, ty) {
+        return Ok(("0".to_owned(), Ty::Unit));
+    }
+    let temp = temps.next();
+    ir.push_str("  %");
+    ir.push_str(&temp);
+    ir.push_str(" = load ");
+    irwrite::ty(ir, item, ty);
+    ir.push_str(", ptr ");
+    ir.push_str(&address);
+    ir.push('\n');
+    Ok((irwrite::ssa(&temp), ty))
 }
 
 fn cast_value(

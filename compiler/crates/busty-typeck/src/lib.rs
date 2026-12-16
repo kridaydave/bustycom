@@ -1648,10 +1648,6 @@ enum PatternScrutinee {
     /// `&mut` into it would name the copy and a write through the binding would
     /// never reach the field.
     Copied,
-    /// A place reached through a field or a dereference (`match s.field`), which
-    /// this build reads into a local before the pattern sees it. Same failure as
-    /// `Copied`, one level up: the borrow would name the copy.
-    Projected,
 }
 
 /// What a slice pattern tests before it binds: rustc's length check.
@@ -29852,6 +29848,21 @@ self.is_place(base)
                 scrutinee.kind = TExprKind::Read { place: place.clone() };
             }
         }
+        // A pattern that binds nothing movable only reads or borrows its
+        // scrutinee, and a place read that way still belongs to its binding:
+        // `match w.p { Pair { s: ref v } => … }` moves nothing out of `w`, so the
+        // path the field read marked moved is not moved and the arm's `ref` takes
+        // the field's own address. Reading it as a move is what made a later
+        // `w.p.s` refuse with E0382 in a program rustc compiles.
+        if !moved_by_an_arm {
+            if let TExprKind::Move { place } = &scrutinee.kind {
+                let place = place.clone();
+                self.locals[place.local as usize]
+                    .moved_paths
+                    .retain(|(path, at)| !(*path == place.projections && *at == scrutinee.span));
+                scrutinee.kind = TExprKind::Read { place };
+            }
+        }
         self.check_exhaustive(&covered, scrutinee_ty, span)?;
         // A `match` whose arms all diverge is `!`, like an `if` whose arms do.
         let ty = match arm_moves.first() {
@@ -29992,10 +30003,16 @@ self.is_place(base)
             // else — a call, a field, a dereference — is read into a local before
             // the pattern sees it, and a borrow of the copy is not a borrow of the
             // place.
+            // A value the checker read out of the place as a whole (`TExprKind::
+            // Move`) is the one shape left here: the pattern takes an owning
+            // field out by value *and* asks for a `ref mut` beside it, which is a
+            // borrow of a place a move already took. rustc tracks the two moves
+            // apart, field by field; this build reads the place as one value, so
+            // it declines rather than borrowing a copy of it.
             BindMode::Value => match (&expr.kind, option_ref_place(expr)) {
-                // Only a bare local is matched where it is; every other place is
-                // read into a local first, and a borrow of that names the copy.
-                (TExprKind::Read { .. }, _) => PatternScrutinee::Projected,
+                // A place named by a field or a dereference is matched where it
+                // is, the same as a bare local: MIR gives a pattern that holds a
+                // borrow the place itself, so the answer is the place's own.
                 (_, Some(place)) => {
                     let (writable, through_shared) = self.place_write_state(&place);
                     let name = self.locals[place.local as usize].name.clone();
@@ -30062,14 +30079,6 @@ self.is_place(base)
                             self.diags,
                             span,
                             "a `ref mut` binding of a temporary (this build releases the temporary where the statement that made it ends, so the borrow would not outlive it)",
-                        );
-                        return None;
-                    }
-                    PatternScrutinee::Projected => {
-                        refusal(
-                            self.diags,
-                            span,
-                            "a `ref mut` binding of a place reached through a field or a dereference (this build reads such a place into a local before the pattern sees it, so the borrow would name that local rather than the place)",
                         );
                         return None;
                     }
@@ -30236,9 +30245,15 @@ self.is_place(base)
     /// applies to a binding — and the nested pattern then binds through the borrow.
     fn nested_field(&mut self, arg: &PatTree, ty: Ty, mode: BindMode, slot: u32, span: Span) -> Result<VariantField, ()> {
         let (held_ty, held_mode) = self.pattern_binding_ty(ty, mode, None, false, span).ok_or(())?;
-        // The inner pattern sees the field through the local just declared, so an
-        // explicit `ref mut` in it may borrow exactly what that local holds.
-        let before_scrutinee = std::mem::replace(&mut self.pattern_scrutinee, held_mode.scrutinee());
+        // A field's own pattern sees the field where the field is: an explicit
+        // `ref mut` in it may borrow exactly what the scrutinee itself may, one
+        // projection in. A field read through a reference keeps the reference's
+        // own answer, which is what the local just declared holds.
+        let state = match held_mode {
+            BindMode::Value => self.pattern_scrutinee.clone(),
+            mode => mode.scrutinee(),
+        };
+        let before_scrutinee = std::mem::replace(&mut self.pattern_scrutinee, state);
         self.locals.push(LocalDecl {
             name: String::new(),
             ty: held_ty,

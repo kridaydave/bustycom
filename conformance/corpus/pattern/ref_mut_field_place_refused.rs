@@ -1,22 +1,20 @@
-// kind = "refuse"
-// code = "BUSTY002"
-// phrase = "a `ref mut` binding of a place reached through a field or a dereference"
+// kind = "pass"
 // stdout = "6\n"
 // exit = 0
+//
+// TLDR: a `ref mut` over a place reached through a field is a borrow of the
+// field, so `*v += 2` leaves `w.p.n` at 6.
+//
+// This file keeps the name from the build that refused it: `BUSTY002`, "a `ref
+// mut` binding of a place reached through a field or a dereference", because a
+// place that was not a bare local was read into a local of its own before the
+// pattern saw it and a `&mut` would have named that copy. The pattern lowering
+// matches a place a pattern borrows where it is, so the refusal is gone rather
+// than moved.
+//
+// `w.p.n` after the match is the whole point: the arm wrote the field, not a
+// copy of it. The shapes over a bare local are in `pattern/ref_mut_binding.rs`.
 // ---
-// A `ref mut` over a place reached through a field: `w.p` is a `Pair` inside a
-// struct, and the binding is a `&mut` to its `n`. rustc matches the place where it
-// is, so `*v += 2` leaves 6.
-//
-// This build reads a place that is not a bare local into a local of its own before
-// the pattern sees it, so a `&mut` into it would name that copy: the arm would
-// write the copy and `w.p.n` would still read 4. Refusing by name is what keeps a
-// copy's answer from being printed as the place's; matching such a place in place
-// is a change to the pattern lowering that this unit does not carry.
-//
-// The three shapes it does carry are in `pattern/ref_mut_binding.rs`, and they are
-// all over a bare local: `let S { a: ref mut x, .. } = s;` over a `mut` binding,
-// a match arm over one, and `Some(ref mut v)` over an option the scrutinee owns.
 struct Pair {
     n: i32,
 }
