@@ -4,30 +4,30 @@
   "subject": {
     "corpus": "conformance/corpus",
     "cases": 1943,
-    "sha256": "39da211f97801048b152992c4f14252c02581f07b66bc8f11f993403826fb5e0"
+    "sha256": "264b3c13076b40f3e0b1138d6cd1c79986757e57861f08d2495949049f3d56e4"
   },
   "compilers": {
     "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
     "cargo": "cargo 1.100.1 (3acc79c0c 2026-11-05)",
     "bustc": "rustc 1.99.0 (busty compiler 0.1.0)",
-    "bustc_sha256": "d8bdbb60db43116b"
+    "bustc_sha256": "ae77b5fcd506480f"
   },
-  "host": "ip-10-0-140-123",
+  "host": "runnervmdxvd2",
   "binary": {
     "path": "compiler/target/debug/bustc",
-    "md5": "2f8b87b263914f36f6d13b40019eeadf",
-    "written": "2026-12-16T08:02:19Z",
-    "newest_source": "2026-12-16T08:01:36Z",
+    "md5": "5951e9ee895e32be5bceedbd41964a60",
+    "written": "2026-12-16T08:50:33Z",
+    "newest_source": "2026-12-16T08:50:22Z",
     "stale": false
   },
-  "measured_at": "2026-12-16T08:12:07Z",
-  "run_s": 583.8,
+  "measured_at": "2026-12-16T09:02:08Z",
+  "run_s": 680.1,
   "totals": {
     "cases": 1943,
-    "passed": 1836,
-    "refused": 107,
+    "passed": 1837,
+    "refused": 106,
     "failed": 0,
-    "passed_behaviour": 1427,
+    "passed_behaviour": 1428,
     "passed_diagnostic": 409,
     "passed_promoted": 0
   },
@@ -63,8 +63,8 @@
     {
       "category": "crate",
       "cases": 221,
-      "passed": 206,
-      "refused": 15,
+      "passed": 207,
+      "refused": 14,
       "failed": 0
     },
     {
@@ -1466,8 +1466,8 @@
     {
       "case": "conformance/corpus/crate/alloc_path_name_in_refusal.rs",
       "category": "crate",
-      "kind": "refuse",
-      "verdict": "refused",
+      "kind": "pass",
+      "verdict": "passed",
       "rustc": {
         "status": "ran",
         "code": null,
@@ -1476,14 +1476,12 @@
         "exit": 0
       },
       "busty": {
-        "status": "refused",
-        "code": "BUSTY002",
-        "stdout": null,
-        "stdout_sha256": null,
-        "exit": null
-      },
-      "refusal": "BUSTY002",
-      "refusal_message": "an import of `alloc::string::FromUtf8Error` is not implemented in this build: `alloc::string` ships as a module and `FromUtf8Error` is not built in it yet"
+        "status": "ran",
+        "code": null,
+        "stdout": "",
+        "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "exit": 0
+      }
     },
     {
       "case": "conformance/corpus/crate/alloc_sync_arc.rs",
@@ -39273,7 +39271,7 @@
   "notes": "stdout is compared byte for byte and rendered here with backslash escapes; `exit` is the status the program's binary reports \u2014 an exit code, or the negative number a run reports for a signal, `-6` for `SIGABRT`. `refused` means busty stopped with `BUSTY002` (the surface is not implemented) and emitted nothing, so nothing was claimed about its behaviour; for a `pass` case a refusal under any other code is `failed`, while an `error` case's whole demand is that the program be refused. `failed` is a bug in one of the two compilers or a stale case \u2014 `reason` says which, and `corpus-invalid` is a defect in this corpus rather than in busty.",
   "gate": {
     "min_cases": 1943,
-    "min_passed": 1836,
+    "min_passed": 1837,
     "slack": {
       "cases": 0,
       "passed": 0

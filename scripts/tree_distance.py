@@ -431,8 +431,17 @@ def build_arm(tag, compiler, tree, profile, jobs, timeout):
 # ---------------------------------------------------------------- classifying
 
 
-def classify(arm, names):
-    """Per-package outcome from cargo's JSON messages, never from rendered text."""
+def classify(arm, names, arguments_refused=None):
+    """Per-package outcome from cargo's JSON messages, never from rendered text.
+
+    A refusal with no span is not evidence about the command line. A wall inside a
+    crate carries no location whenever the stage it stops in has none to point at —
+    codegen refusing an item it cannot lower, `heck`'s 12-byte store into an 8-byte
+    destination — and it is the crate's wall all the same. Whether the compiler
+    refused the *arguments* is a question only the compiler answers, so
+    `arguments_refused(package, target)` is asked, and a spanless refusal it does
+    not call an argument refusal is the crate's.
+    """
     built = {}
     errors = {}
     for message in arm["messages"]:
@@ -449,9 +458,8 @@ def classify(arm, names):
             spans = inner.get("spans") or [{}]
             primary = next((s for s in spans if s.get("is_primary")), spans[0] if spans else {})
             code = (inner.get("code") or {}).get("code")
-            # A diagnostic on the dummy span is the compiler refusing its own
-            # arguments, not the crate's source: the two are different walls.
-            dummy = not primary.get("file_name")
+            spanless = not primary.get("file_name")
+            target = (message.get("target") or {}).get("name")
             errors.setdefault(package, []).append(
                 {
                     "code": code,
@@ -459,7 +467,9 @@ def classify(arm, names):
                     "line": primary.get("line_start"),
                     "column": primary.get("column_start"),
                     "message": inner.get("message") or "",
-                    "usage": dummy,
+                    "usage": spanless
+                    and bool(arguments_refused
+                             and arguments_refused(package, target, inner.get("message") or "")),
                 }
             )
 
@@ -516,29 +526,114 @@ def refusal_kind(status, blocked_by, arguments=False):
     return "blocked_behind" if blocked_by else "unattributed"
 
 
-def package_stems(names):
-    """`<name>-<version>` directory -> package, and crate name -> package."""
+PROBE_SOURCE = "fn main() {}\npub fn probe() -> u8 { 1 }\n"
+
+
+def refuses_arguments(bustc, invocation, tree, scratch, refusal=None):
+    """Whether the compiler refuses this command line, asked of the compiler.
+
+    bustc codes a refused argument `BUSTY002`, and a codegen wall with no source
+    location to point at carries that same code when the backend named the
+    construct and `BUSTY001` when it could not — so code and span together identify
+    neither. The compiler does answer the question: a refusal of its own arguments
+    never depends on the source it was handed, so the same argv over a trivial
+    source compiles, and a wall inside the crate does not follow it there.
+
+    `refusal` is the sentence this crate's own build reported, and when it is given
+    the probe has to say **the same thing** to count: a command line can refuse a
+    one-line source for a reason that is neither the arguments nor this crate's code
+    -- `clap_builder`'s `--extern` rlibs carry an `anstyle` metadata this build
+    cannot represent, so its argv refuses the probe with a different sentence --
+    and reading "the probe exited non-zero" alone files that crate's dependencies
+    under the compiler's command line.
+    """
+    source = invocation.get("source")
+    if not source:
+        return False
+    args = list(invocation["argv"])
+    args[0] = bustc
+    out_dir = os.path.join(scratch, "out")
+    os.makedirs(out_dir, exist_ok=True)
+    probe = os.path.join(scratch, "probe.rs")
+    with open(probe, "w") as f:
+        f.write(PROBE_SOURCE)
+    swapped = False
+    for i, arg in enumerate(args):
+        if arg.startswith("-"):
+            if arg == "--out-dir" and i + 1 < len(args):
+                # The probe writes its artifact where it likes: an unwritable
+                # `--out-dir` is the build's business, not the argument list's.
+                args[i + 1] = out_dir
+            elif arg.startswith("--out-dir="):
+                args[i] = "--out-dir=" + out_dir
+            continue
+        if i and os.path.abspath(os.path.join(tree, arg)) == source:
+            args[i] = probe
+            swapped = True
+    if not swapped:
+        return False
+    out = sh(args, cwd=tree)
+    if out.returncode == 0:
+        return False
+    for line in (out.stderr + out.stdout).splitlines():
+        try:
+            message = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        inner = message.get("message") or {}
+        # The compiler's own JSON carries `message` as a sentence; cargo wraps that
+        # same diagnostic one level down in its `compiler-message`.
+        if isinstance(inner, str):
+            if message.get("level") == "error" and inner:
+                if refusal is not None:
+                    return inner == refusal
+                spans = message.get("spans") or []
+                return bool(spans) and not spans[0].get("file_name")
+            continue
+        spans = inner.get("spans") or []
+        if inner.get("level") != "error":
+            continue
+        if refusal is not None:
+            return inner.get("message") == refusal
+        if spans and not spans[0].get("file_name"):
+            return True
+    return False
+
+
+def argument_refusals(arm, names, bustc, tree):
+    """`arguments_refused(package, target)` for an arm: the compiler's answer, asked once.
+
+    A package's build script and its library are separate units with separate
+    command lines, so the question is put to the unit that reported the refusal.
+    """
     stems = {}
     by_name = {}
     for package in names.values():
         name, version = package.split()
-        stems[f"{name}-{version}"] = package
+        stems[f"/{name}-{version}/"] = package
         by_name.setdefault(name, package)
-    return stems, by_name
+    scratch = os.path.join(WORK, "arg-probe")
+    answers = {}
 
+    def unit_of(invocation, target=None):
+        source = invocation.get("source") or ""
+        for stem, package in stems.items():
+            if stem in source:
+                return package
+        return by_name.get(invocation.get("crate") or "")
 
-def package_of(invocation, stems, by_name):
-    """Which package one compiler invocation belongs to, from its source path.
+    def arguments_refused(package, target=None, refusal=None):
+        key = (package, target, refusal)
+        if key not in answers:
+            units = [inv for inv in arm["invocations"] if unit_of(inv) == package]
+            invocation = next((inv for inv in units if inv.get("crate") == target), None)
+            invocation = invocation or (units[0] if units else None)
+            answers[key] = bool(invocation) and refuses_arguments(
+                bustc, invocation, tree, scratch, refusal
+            )
+        return answers[key]
 
-    A crate's sources may sit in `<pkg>/src/lib.rs` or in `<pkg>/build.rs`, so the
-    package is the nearest ancestor directory named `<name>-<version>`. A crate's own
-    name is spelled with underscores where its package is spelled with hyphens
-    (`--crate-name csv_core` for `csv-core`), which is the fallback.
-    """
-    for part in reversed((invocation.get("source") or "").split(os.sep)[:-1]):
-        if part in stems:
-            return stems[part]
-    return by_name.get((invocation.get("crate") or "").replace("_", "-"))
+    return arguments_refused
 
 
 def peaks(arm, names, field="peak_kb"):
@@ -548,117 +643,37 @@ def peaks(arm, names, field="peak_kb"):
     is the exact `wait4` reading and includes the `llc` and `cc` it spawned.
 
     A build-script unit is compiled with `--crate-name build_script_build`, so
-    the name alone would merge every crate's build script into one reading; the
-    source path names the package instead.
+    the name alone would merge every crate's build script into one reading. The
+    source path names the package (its directory is `<name>-<version>`); the
+    root crate falls back to matching its own crate name.
     """
-    stems, by_name = package_stems(names)
+    stems = {}
+    by_name = {}
+    for package in names.values():
+        name, version = package.split()
+        stems[f"{name}-{version}"] = package
+        by_name.setdefault(name, package)
     by_package = {}
     for invocation in arm["invocations"]:
-        package = package_of(invocation, stems, by_name)
+        peak = invocation.get(field) or 0
+        source = invocation.get("source") or ""
+        package = None
+        # A crate's sources may sit in `<pkg>/src/lib.rs` or in `<pkg>/build.rs`,
+        # so the package is the nearest ancestor directory named `<name>-<version>`.
+        for part in reversed(source.split(os.sep)[:-1]):
+            if part in stems:
+                package = stems[part]
+                break
+        # A crate's own name is spelled with underscores where its package is spelled
+        # with hyphens (`--crate-name csv_core` for `csv-core`).
+        package = package or by_name.get((invocation.get("crate") or "").replace("_", "-"))
         if package is None:
             continue
-        peak = invocation.get(field) or 0
         if peak > by_package.get(package, 0):
             by_package[package] = peak
     return by_package
 
 
-def unit_invocations(arm, names):
-    """One package's compiler invocation that built its own source, not its build.rs.
-
-    A package can be compiled twice -- a build script, then the library -- and the
-    arguments a refusal is about are the ones for the source that refused.
-    """
-    stems, by_name = package_stems(names)
-    chosen = {}
-    for invocation in arm["invocations"]:
-        package = package_of(invocation, stems, by_name)
-        if package is None:
-            continue
-        # A build script is the same package; the crate's own source is preferred
-        # and a build script only stands in when nothing else was compiled.
-        build_script = (invocation.get("source") or "").endswith("build.rs")
-        if package not in chosen or chosen[package][0] and not build_script:
-            chosen[package] = (build_script, invocation)
-    return {package: invocation for package, (_, invocation) in chosen.items()}
-
-
-def argument_refusals(arm, rows, names, bustc):
-    """Which refusals came from cargo's argv rather than from the crate's own source.
-
-    A diagnostic with no source span is not proof of a usage error: this compiler
-    reports a codegen fault on the same dummy span (`heck`'s store-width refusal is
-    a `BUSTY001` with no `file_name`), so reading the span alone files a crate's own
-    code under the compiler's arguments. The honest test is the experiment the flag
-    probe already runs -- hand the same argv a source that cannot fail -- and the
-    reading is the *sentence*, not the exit: a crate whose arguments are refused
-    says the same thing twice, while a crate refused for its own code compiles the
-    probe, and one refused over an `--extern` metadata it cannot read
-    (`clap_builder`'s `anstyle` and `clap_lex` rows) refuses something else.
-    """
-    units = unit_invocations(arm, names)
-    probe_dir = os.path.join(WORK, "argument-probe")
-    os.makedirs(probe_dir, exist_ok=True)
-    source = os.path.join(probe_dir, "probe.rs")
-    with open(source, "w") as f:
-        f.write("pub fn probe() -> u8 { 1 }\n")
-    refused = set()
-    for package, row in rows.items():
-        if row["status"] != "refused":
-            continue
-        invocation = units.get(package)
-        wall = row.get("first_wall") or {}
-        if invocation is None or not wall.get("message"):
-            continue
-        argv = list(invocation["argv"])
-        if not argv:
-            continue
-        argv[0] = os.path.abspath(bustc)
-        out_dir = os.path.join(probe_dir, "out")
-        os.makedirs(out_dir, exist_ok=True)
-        rewritten = []
-        swapped = False
-        i = 0
-        while i < len(argv):
-            arg = argv[i]
-            if arg == "--out-dir" and i + 1 < len(argv):
-                rewritten.extend([arg, out_dir])
-                i += 2
-                continue
-            if arg.startswith("--out-dir="):
-                rewritten.append("--out-dir=" + out_dir)
-            elif invocation.get("source") and os.path.abspath(arg) == invocation["source"]:
-                rewritten.append(source)
-                swapped = True
-            else:
-                rewritten.append(arg)
-            i += 1
-        if not swapped:
-            # The probe would be the crate's own source again, and its refusal would
-            # be read as the arguments refusing. Silence is not evidence.
-            continue
-        out = sh(rewritten)
-        first = None
-        for line in (out.stdout + out.stderr).splitlines():
-            if not line.startswith("{"):
-                continue
-            try:
-                message = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            # The compiler's own JSON carries `message` as a sentence; cargo wraps
-            # that same diagnostic one level down in its `compiler-message`.
-            inner = message.get("message")
-            if isinstance(inner, str):
-                if message.get("level") == "error" and inner:
-                    first = inner
-                    break
-            elif isinstance(inner, dict) and inner.get("level") == "error" and inner.get("message"):
-                first = inner["message"]
-                break
-        if first == wall["message"]:
-            refused.add(package)
-    return refused
 
 
 def refused_under(package, rows, nodes, seen=None):
@@ -883,9 +898,10 @@ def run(args):
     reference_peaks = peaks(reference, names)
 
     attempt = build_arm("bustc", os.path.abspath(bustc), tree, args.profile, args.jobs, args.timeout)
-    attempt_rows = classify(attempt, names)
+    attempt_rows = classify(
+        attempt, names, argument_refusals(attempt, names, os.path.abspath(bustc), tree)
+    )
     attempt_peaks = peaks(attempt, names)
-    from_arguments = argument_refusals(attempt, attempt_rows, names, bustc)
 
     packages = set(reference_rows) | set(attempt_rows)
     rows = {}
@@ -896,7 +912,12 @@ def run(args):
         rows[package] = {
             "package": package,
             "status": got["status"],
-            "refusal": refusal_kind(got["status"], blocked_by, package in from_arguments),
+            # The compiler answered whether this crate's refusals were its own
+            # arguments, so the class follows from what `classify` recorded.
+            "refusal": refusal_kind(
+                got["status"], blocked_by,
+                bool(got.get("usage_errors")) and not got.get("source_errors"),
+            ),
             "rustc_status": ref["status"],
             "first_wall": got.get("first_wall"),
             "build_script": got.get("build_script"),

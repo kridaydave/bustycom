@@ -61,8 +61,9 @@ The count itself is split, because a total cannot say whose wall stopped a crate
 `summary.refused_own_code` is the compiler reading that crate's source and
 stopping; `blocked_behind_refusal` is cargo never handing the crate over, so no
 build of it exists and its blocker's wall is the one that matters;
-`refused_arguments` is the compiler refusing the argv cargo handed it (a dummy-span
-diagnostic), which is neither. `refusals` lists the crates in each class, and every
+`refused_arguments` is the compiler refusing the argv cargo handed it — the class the
+same argv answers when it is replayed over a source that cannot fail and refuses it in
+the same words (§ below) — which is neither. `refusals` lists the crates in each class, and every
 row carries the same `refusal` field. Counts survive a busy host — this harness
 measures no timing and no memory in that line — while a peak or a ratio taken at
 load above 2.0 does not, which the row's `noise` field says separately.
@@ -98,7 +99,8 @@ cargo asks a compiler three things before it builds a crate (`distance-run.json`
 The flag surface is not asserted from reading the compiler's parser. The script
 collects every spec cargo actually passed, then runs each one back through bustc
 with a trivial source and classifies the answer from bustc's JSON (a refusal is
-an error whose span is the dummy file). 101 distinct specs over this tree and
+an error whose span is the dummy file, which over a trivial source can only be
+about the flag). 101 distinct specs over this tree and
 **every one is accepted**; the seven marked `not probed` are structural
 (`--crate-name`, `--crate-type`, `--out-dir`, `--extern`, `-C metadata`,
 `-C extra-filename`, `-L dependency=`), whose values are per-crate paths and
@@ -150,6 +152,18 @@ a closure written inside it, on a 2 vCPU / 8 GiB cloud host at load 1.65–1.71,
 rustc 1.99.0, `bustc` md5 `08405ab3…`, two reps reading the same row. The per-crate rows come from
 cargo's own `--message-format=json`: a status is whether an artifact was reported, a wall is the
 diagnostic's code and span.
+
+**A refusal with no span is not a usage error.** The stage a crate stops in has no location to
+point at whenever the item it refuses has none: codegen says `BUSTY001` on the dummy span for an
+item it cannot lower, and `heck` 0.5.0's first wall is exactly that — a store of 12 bytes into an
+8-byte destination, def 1447. A refused *argument* is `BUSTY002` on that same dummy span, and a
+codegen wall that named its construct is `BUSTY002` too, so neither the code nor the span says
+which of the two a refusal is. The harness asks the compiler: the crate's own argv is replayed
+with every option intact and only the source swapped for a trivial one — `fn main() {}` and a
+plain function, accepted as a lib, a bin and a proc-macro — so an argv the parser refuses is
+refused again while a wall inside the crate does not follow it there. `usage` in a row therefore
+means the compiler refused the command line it was handed, and a spanless wall it does not call
+an argument refusal is filed as `unit: "crate"`.
 
 Re-measured at `9d861badd` — release `bustc` md5 `8ac4ad50…` (mtime 2026-12-15 09:11), on
 `poopmachine` at load 19, one rep, `--jobs 1`, cargo 1.100.1 / rustc 1.100.1 — the compiled set
