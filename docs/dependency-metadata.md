@@ -32,7 +32,7 @@ struct	Slot	busty_dep_<hash>_65	Slot{-bytes=opaque:24/1}
 link	libleaf-1a2b3c4d.rlib
 struct	Point	busty_dep_<hash>_66	Point{+x=i64|+y=i64}
 mod	geo
-trait	Named	name|title
+trait	Named	name|title	title	Item	whole
 reexport	Token	geo::Token
 macro	twice
 withheld	pair	unspellable
@@ -126,8 +126,15 @@ that path for every impl that is not the floor's own.)
 A `mod` record is a public module path a dependent's `use` may pass *through* — it
 carries no items of its own, and without it `use dep::geo;` is a name that does not
 exist however public the module is. A `trait` record is a public trait's path and
-the names of the methods it declares: enough to import the trait and name it in a
-bound. A `reexport` record is a path a `pub use` created, with the path the crate
+the **shape** of its declaration: the methods it writes, which of those it provides
+a body for, the associated types it names, and whether the defining crate read the
+declaration whole. The shape is what an `impl` of the trait **in a dependent** is
+judged against — a method the declaration never wrote is `E0407`, one it requires
+and the block leaves out is `E0046` (a provided one may be left out), and a binding
+for an associated type is a member (`E0437`) rather than a name the declaration does
+not have. Signatures stay out, so a call through a binding the dependent *writes* is
+still the local impl's, and a call into the dependency's own impl through a generic
+method stays refused by name. A `reexport` record is a path a `pub use` created, with the path the crate
 itself knows the item by — a dependent may spell either, and the writer emits one
 only when the thing it names is carried. A `macro` record is a `#[macro_export]`
 name and nothing else, because a macro's tokens are not a type or an item.

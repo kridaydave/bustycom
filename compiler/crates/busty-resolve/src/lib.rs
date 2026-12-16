@@ -632,6 +632,27 @@ pub struct TraitDef {
     /// declaration this build could not read whole cannot judge its impls'
     /// members, and it has already reported the member that stopped it.
     pub methods_read: bool,
+    /// The members a *dependency's* declaration writes, names only, when this row
+    /// came from that dependency's metadata image.
+    ///
+    /// `methods` stays empty for a foreign trait — a call through it runs an impl
+    /// in the crate that wrote the trait, whose symbol is not in the image — so
+    /// the two membership questions an `impl` in *this* crate asks about the
+    /// declaration are answered here instead: a name the declaration never wrote
+    /// (`E0407`), and a name it requires that the block left out (`E0046`).
+    /// `None` for a trait this crate declares, whose `methods` say both.
+    pub foreign_members: Option<Box<ForeignMembers>>,
+}
+
+/// The shape of a dependency's `trait` declaration, as its metadata image carried
+/// it: which methods it writes, which of those it provides a body for, and which
+/// associated types it names. Signatures are absent by design (see [`TraitDef`]),
+/// so nothing here can type a call; [`TraitDef::assoc_types`] carries the same
+/// names, which is what makes a projection nameable and a binding a member.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ForeignMembers {
+    pub methods: Vec<String>,
+    pub provided: Vec<String>,
 }
 
 /// The four lists an `impl` header carries, together.
@@ -3433,7 +3454,20 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
             // `str` and its two references are concrete: a `&mut str` holds no
             // parameter, so an obligation on one is decided now rather than left for
             // an argument to settle — `need::<str>` under a `Copy` bound included.
-            Ty::String | Ty::Str | Ty::StrMut | Ty::StrPointee | Ty::Slice { .. } | Ty::Vec { .. } | Ty::Option { .. } | Ty::Array { .. } => true,
+            Ty::String | Ty::Str | Ty::StrMut | Ty::StrPointee => true,
+            // A container is settled when its element is: `Vec<u8>` holds no
+            // parameter, and `Option<<T as Seed>::Value>` holds a projection that
+            // only an instantiation supplies. Answering `true` for the container
+            // regardless of its element made an *open* projection read as a settled
+            // argument, and the instantiation a signature mentions was laid out
+            // from it: `fn f<T: Seed>() -> Result<Option<T::Value>, i32>` was
+            // refused by the layout guard as "an associated type nothing binds",
+            // for a program rustc builds. Every serde trait method's signature is
+            // this shape — `Result<Option<T>, E>`, whose payload is the visitor's
+            // or the seed's associated type.
+            Ty::Slice { elem, .. } | Ty::Vec { elem } | Ty::Option { elem } | Ty::Array { elem, .. } => {
+                !matches!(elem, ElemTy::Assoc(_) | ElemTy::Param(_) | ElemTy::GenVar(_))
+            }
             Ty::Tuple(_) | Ty::RawPtr { .. } | Ty::OptRef { .. } => true,
             // The pointee's row lives in the store, which this method cannot read;
             // a reference to a container is settled as far as a bound is concerned,
@@ -7472,6 +7506,7 @@ fn register_items<'a>(
                         on_unimplemented: on_unimplemented_of(&t.attrs),
                         foreign: None,
                         methods_read: false,
+                        foreign_members: None,
                     });
                     pending.push((def, PendingItem::Trait(t), module));
                 }
@@ -8140,7 +8175,9 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
         // write in a bound. Its methods are carried as names, so a call to one is
         // refused as the cross-crate call it is rather than as a method that does
         // not exist. The declaration's signatures are not carried, so an `impl` of
-        // this trait is registered on the member names its own block writes.
+        // this trait cannot be typed against them — what `foreign_members` and
+        // `assoc_types` answer is only which names the declaration writes, which
+        // is what `E0407`, `E0046` and `E0437` are asked about.
         for trait_item in &krate.traits {
             let Some((module_path, name)) = split_item_path(&trait_item.path) else {
                 diags.error(
@@ -8161,12 +8198,26 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
                 imported: false,
                 owner: None,
             });
+            // An associated type is a name in the type namespace, so a dependent
+            // writes `Self::Ok` and a block binds `type Ok = …` against it. The
+            // bounds written after the name are not in the image: a binding is
+            // nameable and not held to a promise the image never carried.
+            let assoc_types = trait_item
+                .assoc_types
+                .iter()
+                .map(|assoc| AssocTyDecl {
+                    name: assoc.clone(),
+                    bounds: Vec::new(),
+                    static_bound: false,
+                    span: Span::DUMMY,
+                })
+                .collect();
             res.traits.push(TraitDef {
                 def,
                 name: name.to_owned(),
                 methods: Vec::new(),
                 consts: Vec::new(),
-                assoc_types: Vec::new(),
+                assoc_types,
                 supertraits: Vec::new(),
                 markers: Vec::new(),
                 prelude: false,
@@ -8174,7 +8225,14 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
                 auto: false,
                 on_unimplemented: None,
                 foreign: Some(krate.name.clone()),
-                methods_read: true,
+                // A declaration the image says was read part way is one no `impl`
+                // here may be judged against: the names it carries stop where the
+                // defining crate's read stopped.
+                methods_read: trait_item.whole,
+                foreign_members: Some(Box::new(ForeignMembers {
+                    methods: trait_item.methods.clone(),
+                    provided: trait_item.provided.clone(),
+                })),
             });
             for method in &trait_item.methods {
                 res.foreign_methods.push((def, method.clone(), krate.name.clone()));
@@ -9303,6 +9361,7 @@ fn ensure_builtin_trait(store: &mut Store, res: &mut Resolution, name: &str) -> 
         on_unimplemented: None,
         foreign: None,
         methods_read: true,
+        foreign_members: None,
     });
     // The trait's own parameters, `Self` first — then the one type argument
     // `From`/`Into`/`AsRef`… carry, so an applied bound (`T: Into<U>`) counts
@@ -17711,6 +17770,7 @@ fn operator_trait(store: &mut Store, res: &mut Resolution, name: &str) -> Option
         on_unimplemented: None,
         foreign: None,
         methods_read: true,
+        foreign_members: None,
     });
     let param = |pname: &str, default: Option<Ty>| GenericParam {
         name: pname.to_owned(),
@@ -17833,6 +17893,7 @@ fn prelude_trait(store: &mut Store, res: &mut Resolution, path: &str) -> Option<
         on_unimplemented: None,
         foreign: None,
         methods_read: true,
+        foreign_members: None,
     });
     res.push_params(def, Vec::new());
     Some(def)
@@ -18030,6 +18091,7 @@ fn register_trait(
             on_unimplemented: on_unimplemented_of(&tree.attrs),
             foreign: None,
             methods_read: false,
+            foreign_members: None,
         }),
     }
 
@@ -18209,6 +18271,7 @@ fn register_trait(
             on_unimplemented: on_unimplemented_of(&tree.attrs),
             foreign: None,
             methods_read: true,
+            foreign_members: None,
         }),
     }
 }
@@ -18888,7 +18951,14 @@ fn register_impl(
                 let member = trait_decl.methods.iter().any(|declared| declared.name == method.name)
                     || trait_decl.consts.iter().any(|declared| &declared.name == method.name.as_str())
                     || trait_decl.assoc_types.iter().any(|assoc| assoc.name == method.name)
-                    || trait_provided_members(&trait_decl.name).iter().any(|provided| *provided == method.name);
+                    || trait_provided_members(&trait_decl.name).iter().any(|provided| *provided == method.name)
+                    // A dependency's declaration carries its members as names
+                    // only, so `methods` is empty for it and this is the list the
+                    // block is judged against.
+                    || trait_decl
+                        .foreign_members
+                        .as_ref()
+                        .is_some_and(|members| members.methods.iter().any(|declared| declared == &method.name));
                 if !member {
                     diags.error(
                         Code::METHOD_NOT_MEMBER,
@@ -19559,6 +19629,27 @@ fn register_impl(
                             required.name, trait_decl.name
                         ),
                     );
+                }
+            }
+            // The same rule for a dependency's declaration, whose `methods` are
+            // empty by design: the image carries the names it writes and the ones
+            // it provides a body for, so a required name is one in the first list
+            // and not the second.
+            if let Some(members) = &trait_decl.foreign_members {
+                for required in &members.methods {
+                    if members.provided.iter().any(|provided| provided == required) {
+                        continue;
+                    }
+                    if !declared.iter().any(|name| name == required) {
+                        diags.error(
+                            Code::MISSING_TRAIT_ITEM,
+                            tree.self_ty_span,
+                            format!(
+                                "not all trait items implemented, missing: `{}` of trait `{}`",
+                                required, trait_decl.name
+                            ),
+                        );
+                    }
                 }
             }
         }
@@ -21011,6 +21102,7 @@ mod tests {
             on_unimplemented: None,
             foreign: None,
             methods_read: false,
+            foreign_members: None,
         }
     }
 
