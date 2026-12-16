@@ -6734,29 +6734,34 @@ impl Builder<'_> {
                     false => Rvalue::OptionPayload(Operand::Copy(place.local)),
                 };
                 self.assign(Local(*payload), value);
-                // The payload was read out of the option by copy, so the buffers
-                // inside it have a second owner unless the option's own slot is
-                // emptied here: `Some((a, b))` over `Option<(String, String)>`
-                // printed its line and then freed both buffers twice. It is emptied
-                // before the inner pattern runs, because that call leaves the block
-                // it was given.
-                if !*by_ref {
-                    let payload_ty = self.mir.locals.get(*payload as usize).copied().unwrap_or(Ty::Unit);
-                    self.empty_buffers_at(&option_payload_place(place), payload_ty);
-                }
-                if !*by_ref
-                    && !pattern_moves_owned(self.store, &self.mir.locals, inner)
-                    && (owns_something(self.store, self.mir.locals.get(*payload as usize).copied().unwrap_or(Ty::Unit))
-                        || owns_buffer(self.mir.locals.get(*payload as usize).copied().unwrap_or(Ty::Unit)))
-                {
-                    self.set_flag(Local(*payload), true);
-                }
                 let through = match by_ref {
                     true => vec![Projection::Deref],
                     false => Vec::new(),
                 };
                 let payload_place = Place { local: Local(*payload), projections: through };
-                self.lower_pattern(inner, &payload_place, on_match, on_fail)?;
+                // A payload read by copy has the same buffers as the option it came
+                // out of, so the option's own slot has to give them up or the arm
+                // frees both copies: `Some((a, b))` over `Option<(String, String)>`
+                // printed its line and then freed both buffers twice. That happens on
+                // the arm's **success** edge and never before the inner pattern has
+                // matched: an inner test that fails hands the value on to the next
+                // arm, and emptying the option here would hand that arm an empty
+                // buffer instead of the value it names.
+                if *by_ref {
+                    self.lower_pattern(inner, &payload_place, on_match, on_fail)?;
+                    return Ok(());
+                }
+                let taken = self.new_block();
+                self.lower_pattern(inner, &payload_place, taken, on_fail)?;
+                self.switch_to(taken);
+                let payload_ty = self.mir.locals.get(*payload as usize).copied().unwrap_or(Ty::Unit);
+                self.empty_buffers_at(&option_payload_place(place), payload_ty);
+                if !pattern_moves_owned(self.store, &self.mir.locals, inner)
+                    && (owns_something(self.store, payload_ty) || owns_buffer(payload_ty))
+                {
+                    self.set_flag(Local(*payload), true);
+                }
+                self.terminate(Terminator::Goto(on_match));
                 Ok(())
             }
             _ => {
