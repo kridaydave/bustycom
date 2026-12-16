@@ -552,6 +552,11 @@ pub enum TExprKind {
     /// buffer first when it is full. The same three words a `Vec` is.
     StringPushStr { base: TPlace, value: Box<TExpr> },
     StringPushChar { base: TPlace, value: Box<TExpr> },
+    /// `s.insert(at, c)`: the bytes from `at` moved right by the scalar's width
+    /// and the scalar encoded into the hole. `at` is a byte offset that must be
+    /// a character boundary; the check is the code generator's, because it is a
+    /// run-time one — rustc's `assert!(self.is_char_boundary(idx))`.
+    StringInsert { base: TPlace, at: Box<TExpr>, value: Box<TExpr> },
     /// `s.as_str()` / `s.as_bytes()`: the buffer and its length, as the fat
     /// pointer a `&str` or a `&[u8]` is. Nothing is copied.
     StringView { base: TPlace, bytes: bool },
@@ -2407,6 +2412,11 @@ fn shift_expr(expr: &mut TExpr) {
         TExprKind::StringFrom(inner) | TExprKind::StringWithCapacity(inner) | TExprKind::OsStrFromBytes { bytes: inner, .. } => shift_expr(inner),
         TExprKind::StringPushStr { base, value } | TExprKind::StringPushChar { base, value } => {
             shift_place(base);
+            shift_expr(value);
+        }
+        TExprKind::StringInsert { base, at, value } => {
+            shift_place(base);
+            shift_expr(at);
             shift_expr(value);
         }
         TExprKind::StringView { base, .. } => shift_place(base),
@@ -19700,6 +19710,32 @@ self.is_place(base)
                         };
                         return Ok(TExpr { ty: Ty::Unit, span, kind: pushed });
                     }
+                    ("insert", 2) => {
+                        // Same three words written through, then a hole opened at
+                        // a byte offset: rustc's `String::insert`, which takes the
+                        // hole's offset and one scalar.
+                        let place = match view_of(&receiver_expr) {
+                            Some(place) => place,
+                            None => self.check_place(receiver)?.0,
+                        };
+                        self.check_place_can_write(&place, span, false)?;
+                        let at = self.check_expr(&args[0], Some(Ty::Int(IntTy::Usize)))?;
+                        let at = self.coerce(span, Ty::Int(IntTy::Usize), at)?;
+                        let value = self.check_expr(&args[1], Some(Ty::Char))?;
+                        if self.representative(value.ty) != Ty::Char {
+                            self.diags.error(
+                                Code::TYPE_MISMATCH,
+                                span,
+                                format!("mismatched types: expected `char`, found `{}`", self.shown(value.ty)),
+                            );
+                            return Err(());
+                        }
+                        return Ok(TExpr {
+                            ty: Ty::Unit,
+                            span,
+                            kind: TExprKind::StringInsert { base: place, at: Box::new(at), value: Box::new(value) },
+                        });
+                    }
                     _ => {}
                 }
             }
@@ -20866,47 +20902,20 @@ self.is_place(base)
                             // there: `w.bump()` on a `Deref<Target = dyn Poke>`
                             // wrapper must take the `DerefMut` level, and a lookup
                             // of the object type alone finds no row to ask.
-                            let (found, needs_mutable) = match self.representative(search) {
-                                Ty::DynPointee { def: object, .. } => {
-                                    match self
-                                        .res
-                                        .trait_of(object)
-                                        .and_then(|decl| decl.methods.iter().find(|method| method.name == name).map(|method| method.receiver))
-                                    {
-                                        Some(receiver) => (true, matches!(receiver, Some(busty_syntax::ReceiverKind::MutRef))),
-                                        None => (false, false),
-                                    }
-                                }
-                                _ => match self.applicable_method(search, name, span, true) {
-                                    Lookup::Found(found, _) => (true, matches!(found.receiver, Some(busty_syntax::ReceiverKind::MutRef))),
-                                    _ => (false, false),
-                                },
+                            let needs_mutable = match self.representative(search) {
+                                Ty::DynPointee { def: object, .. } => self
+                                    .res
+                                    .trait_of(object)
+                                    .and_then(|decl| decl.methods.iter().find(|method| method.name == name).map(|method| method.receiver))
+                                    .is_some_and(|receiver| matches!(receiver, Some(busty_syntax::ReceiverKind::MutRef))),
+                                _ => matches!(
+                                    self.applicable_method(search, name, span, true),
+                                    Lookup::Found(found, _) if matches!(found.receiver, Some(busty_syntax::ReceiverKind::MutRef))
+                                ),
                             };
                             if needs_mutable && !mutable {
                                 object_needs_mut |= matches!(self.representative(search), Ty::DynPointee { .. });
                                 continue;
-                            }
-                            // A receiver that reached the wrapper by stepping
-                            // through a `&`/`&mut`, with the method found on the
-                            // target: the level runs the wrapper's own `deref`, but
-                            // the expression is still typed as the reference, and
-                            // the call that level builds takes the address of the
-                            // *reference* — `t.method()` on `t: &Wrapper` reads the
-                            // pointer itself as the wrapper's first field. Refused
-                            // by name where the method is found; a lookup that finds
-                            // nothing keeps the diagnostic it had.
-                            if found
-                                && matches!(
-                                    self.representative(receiver_expr.ty),
-                                    Ty::Ref { .. } | Ty::AppRef { .. } | Ty::RefTo { .. }
-                                )
-                            {
-                                refusal(
-                                    self.diags,
-                                    name_span,
-                                    "a method through a user `Deref` on a `&`/`&mut` reference to the wrapper",
-                                );
-                                return Err(());
                             }
                             // `len` and `is_empty` on the target are answered by
                             // the compiler rather than by a declared method, and
@@ -40085,6 +40094,10 @@ impl Finalize<'_> {
             TExprKind::StringWithCapacity(inner) => self.expr(inner, false),
             TExprKind::OsStrFromBytes { bytes, .. } => self.expr(bytes, false),
             TExprKind::StringPushStr { value, .. } | TExprKind::StringPushChar { value, .. } => {
+                self.expr(value, false)
+            }
+            TExprKind::StringInsert { at, value, .. } => {
+                self.expr(at, false);
                 self.expr(value, false)
             }
             TExprKind::StringAdd { value, bytes } => {
