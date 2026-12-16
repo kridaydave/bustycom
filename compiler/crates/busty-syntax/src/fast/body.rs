@@ -1048,6 +1048,31 @@ impl<'a> Parser<'a> {
                 })),
             });
         }
+        // `t.0.0` lexes as `t`, `.`, `0.0`: one float token covers every index in
+        // the chain, and rustc's parser splits it part by part rather than
+        // refusing a tuple index that is followed by another. `syn` reads
+        // `(a).0.1` into one `Field` node per part, each spanning its own digits,
+        // so this does the same — otherwise a body is refused here and the
+        // argument list of a macro is a hard `BUSTY002` rather than a fallback.
+        if self.cur().kind == Kind::Float {
+            let float_tok = self.bump();
+            let text = self.text(float_tok);
+            let mut part_lo = float_tok.lo;
+            let mut e = receiver;
+            for part in text.split('.') {
+                let part_hi = part_lo + part.len() as u32;
+                let Ok(index) = part.replace('_', "").parse::<u32>() else {
+                    return Err(Refusal { span: self.span_between(part_lo, part_hi), message: "expected unsuffixed integer".to_owned() });
+                };
+                let field_span = self.span_between(part_lo, part_hi);
+                e = ExprTree {
+                    span: self.span_between(recv_lo, part_hi),
+                    kind: ExprKind::Field(Box::new(FieldExpr { base: Box::new(e), field: FieldName::Index(index), field_span })),
+                };
+                part_lo = part_hi + 1;
+            }
+            return Ok(e);
+        }
         let name_tok = self.cur();
         let name = self.expect_ident()?.to_owned();
         let name_span = self.tok_span(name_tok);
