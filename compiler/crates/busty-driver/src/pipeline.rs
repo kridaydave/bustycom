@@ -579,6 +579,15 @@ f.write_str(self.text.as_str());
 Result::Ok(())
 }
 }
+/// `impl Debug for Arguments`: rustc's, which forwards to `Display` so a
+/// program that hands `format_args!`'s value to a `Debug` field prints the
+/// text it already formatted. proc-macro2's `Ident` does exactly that
+/// (`debug.field(&format_args!("{}", self))`).
+impl<'a> Debug for Arguments<'a> {
+fn fmt(&self, f: &mut Formatter) -> Result {
+Display::fmt(self, f)
+}
+}
 pub trait Display {
 fn fmt(&self, f: &mut Formatter) -> Result;
 }
