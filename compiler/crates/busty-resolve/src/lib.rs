@@ -100,6 +100,19 @@ pub struct Name {
     pub owner: Option<DefId>,
 }
 
+/// One name a block's `use` brings into scope: the item whose body holds the block,
+/// the block itself, the name bound, what it names, and the namespace it names it in.
+#[derive(Clone, Debug)]
+struct BlockImport {
+    owner: DefId,
+    /// The block the `use` is written in: `None` is the body's own top level, which
+    /// is an ancestor of every block inside it.
+    block: Option<(FileId, u32)>,
+    name: StrId,
+    target: DefId,
+    ns: Namespace,
+}
+
 /// A submodule, by the name its parent holds it under.
 pub struct Child {
     pub name: StrId,
@@ -1350,6 +1363,12 @@ pub struct Resolution {
     /// [`Resolution::nested_name`] keeps the name to, beside the owner that keeps
     /// it out of the module.
     block_scoped: HashMap<DefId, (FileId, u32)>,
+    /// The names a block's `use` declarations bring into scope, by the item whose
+    /// body holds the block: rustc gives a block's imports the block's scope, so an
+    /// item the block declares sees them in its signature and in its body, and no
+    /// name outside the block does. They are statements rather than items, so this
+    /// is the only table they reach.
+    block_imports: Vec<BlockImport>,
     /// Every function's signature, keyed by def — templates included, and every
     /// instantiation appended as its own row. A call is checked against this
     /// table, which is what makes forward and recursive references ordinary.
@@ -2117,6 +2136,21 @@ impl Resolution {
             }) {
                 return Some(entry.def);
             }
+            // A `use` the block declares is a name of that block, so an item the
+            // block wrote resolves it in its own signature and in its body. The
+            // block's own declarations are asked first, above; a body's top-level
+            // `use` is an ancestor of every block inside it, so `None` matches.
+            if let Some(entry) = self.block_imports.iter().find(|entry| {
+                entry.owner == current
+                    && entry.ns == ns
+                    && store.get_str(entry.name) == Some(name)
+                    && match entry.block {
+                        Some(block) => blocks.contains(&block),
+                        None => true,
+                    }
+            }) {
+                return Some(entry.target);
+            }
             at = self.nested.get(&current).copied();
         }
         None
@@ -2859,6 +2893,50 @@ impl Resolution {
         }
     }
 
+    /// The element one of the build's **sequence containers** yields when it is
+    /// iterated by value: `BTreeSet<T>` and `HashSet<T, _>` yield `T`, and so do
+    /// `LinkedList`, `VecDeque` and `BinaryHeap`. rustc's `impl IntoIterator` for
+    /// each of them names that type, and this build has no `impl` block to read it
+    /// from — the prelude's containers are opaque blocks whose methods the checker
+    /// answers — so the item is a fact about the container rather than about a row,
+    /// the same way [`Resolution::range_iter_item`] answers it for the floor's
+    /// ranges.
+    ///
+    /// A **map** is left out on purpose: its by-value item is the pair `(K, V)`,
+    /// and naming a tuple needs the store's table, which this `&self` answer does
+    /// not have. Answering the key instead would accept `M: IntoIterator<Item = K>`
+    /// for a `BTreeMap<K, V>`, which rustc refuses. [`Resolution::shipped_collection`]
+    /// still says a map *is* `IntoIterator`, which is all the declaration of its
+    /// item needs.
+    ///
+    /// Recognised by the module that declares the type and not by its name alone: a
+    /// crate's own `struct BTreeSet<T>` is a type of its own, and its item is
+    /// whatever its `impl IntoIterator` binds. A reference is left out — `&Set`
+    /// yields `&T`, which is not the by-value item — as `builtin_iter_item` leaves
+    /// out `&[T]`.
+    fn container_iter_item(&self, ty: Ty) -> Option<Ty> {
+        let (def, args) = self.decompose(ty)?;
+        if !self.is_floor(self.module_of(def)) {
+            return None;
+        }
+        match self.adt_name(def)? {
+            "BTreeSet" | "HashSet" | "LinkedList" | "VecDeque" | "BinaryHeap" => args.first().copied(),
+            _ => None,
+        }
+    }
+
+    /// Whether a value of `ty` is a container the build ships that rustc iterates by
+    /// value — the maps included, whose item is a pair this answer cannot name.
+    fn shipped_collection(&self, ty: Ty) -> bool {
+        let Some((def, _)) = self.decompose(ty) else { return false };
+        if !self.is_floor(self.module_of(def)) {
+            return false;
+        }
+        matches!(
+            self.adt_name(def),
+            Some("BTreeSet" | "HashSet" | "BTreeMap" | "HashMap" | "LinkedList" | "VecDeque" | "BinaryHeap")
+        )
+    }
 /// The element a sequence carries, read out of the store's pointee table: the
 /// shapes [`Resolution::builtin_iter_item`] cannot answer without a `Store` —
 /// a reference an element row names (`Vec<&i64>`), a container of containers.
@@ -4360,6 +4438,15 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
                 if let Some(item) = self.builtin_iter_item(self_ty) {
                     return vec![item];
                 }
+                // A container the build ships is the same answer one step later:
+                // `BTreeSet<T>`'s item is `T` in rustc's own impl, and asking
+                // `IntoIterator`'s item of it must not fall through to the crate's
+                // rows, where no such impl was written.
+                if is_into_iter {
+                    if let Some(item) = self.container_iter_item(self_ty) {
+                        return vec![item];
+                    }
+                }
                 // An element row carried out of line — a reference landed by a
                 // chain (`Vec<&i64>`), a container of containers — is named by the
                 // store's pointee table, which `builtin_iter_item` has no `Store`
@@ -4681,7 +4768,10 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
         // other trait. Refusing here closed the bound to every implementation a
         // reference carries.
         if self.traits.iter().any(|decl| decl.def == trait_def && decl.name == "IntoIterator")
-            && (self.builtin_iter_item(ty).is_some() || matches!(ty, Ty::Vec { .. } | Ty::Array { .. }) || self.range_iter_item(ty).is_some())
+            && (self.builtin_iter_item(ty).is_some()
+                || matches!(ty, Ty::Vec { .. } | Ty::Array { .. })
+                || self.range_iter_item(ty).is_some()
+                || self.shipped_collection(ty))
         {
             return true;
         }
@@ -4938,7 +5028,9 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
             other if self.pin_is_the_iterated_item(trait_def, name) => other,
             _ => return None,
         };
-        self.builtin_iter_item(carrier).or_else(|| self.range_iter_item(carrier))
+        self.builtin_iter_item(carrier)
+            .or_else(|| self.container_iter_item(carrier))
+            .or_else(|| self.range_iter_item(carrier))
     }
 
     /// Whether a pin is `Item` of the floor's `Iterator` or `IntoIterator` — the two
@@ -8445,6 +8537,41 @@ fn resolve_elem_ty(
     ElemTy::of(store, ty)
 }
 
+fn bind_block_imports(
+    store: &mut Store,
+    res: &mut Resolution,
+    leaves: &[(busty_syntax::UseLeaf, (FileId, u32), Option<(FileId, u32)>)],
+) {
+    for (leaf, (owner_file, owner_lo), block) in leaves {
+        if leaf.glob {
+            continue;
+        }
+        let Some(owner) = store
+            .defs
+            .iter()
+            .position(|row| row.file == *owner_file && row.span_lo == *owner_lo)
+            .map(|def| def as DefId)
+        else {
+            continue;
+        };
+        let module = res.module_of(owner);
+        let Ok((target, name)) = resolve_leaf(res, store, module, &Vis::Private, leaf) else { continue };
+        let name = store.intern_str(&name);
+        if let Some(child) = target.module {
+            res.block_imports.push(BlockImport { owner, block: *block, name, target: child as DefId, ns: Namespace::Type });
+            // A module is a type-namespace name; its def is not an item, so the row
+            // keeps the module id and `nested_name` never answers it as a type.
+            res.block_imports.pop();
+            let _ = child;
+        }
+        for def in target.defs {
+            for ns in import_namespaces(res, store, def) {
+                res.block_imports.push(BlockImport { owner, block: *block, name, target: def, ns });
+            }
+        }
+    }
+}
+
 fn resolve_imports(store: &mut Store, res: &mut Resolution, diags: &mut Diags) {
     let written: Vec<(ModuleId, Vis, UseLeaf)> = res
         .modules
@@ -9833,6 +9960,31 @@ fn widening_error(store: &Store, def: DefId, name: &str) -> PathError {
     }
 }
 
+/// The namespaces a `use` binds an item in: a struct is a type, a unit struct is a
+/// type and a value, and a function, a method and a module-level `const` are values.
+///
+/// A type alias is a type-namespace name; an import binds it and a use of the bound
+/// name expands through the alias like a path does. A `pub type First<T> = <T as
+/// Pair>::First;` imported and used with a concrete argument is `serde_core`'s
+/// `First`. A `trait` is a type-namespace name like a struct, and a row this pass
+/// synthesised has no `TRAIT` kind, so the trait table decides for it.
+fn import_namespaces(res: &Resolution, store: &Store, def: DefId) -> Vec<Namespace> {
+    let mut namespaces: Vec<Namespace> = Vec::new();
+    match kind_of(store, def) {
+        def_kind::STRUCT | def_kind::UNION | def_kind::ENUM | def_kind::TRAIT => namespaces.push(Namespace::Type),
+        def_kind::FN | def_kind::METHOD | def_kind::CONST => namespaces.push(Namespace::Value),
+        def_kind::ALIAS => namespaces.push(Namespace::Type),
+        _ => {}
+    }
+    if !namespaces.contains(&Namespace::Type) && res.traits.iter().any(|decl| decl.def == def) {
+        namespaces.push(Namespace::Type);
+    }
+    if res.unit_structs.contains(&def) && !namespaces.contains(&Namespace::Value) {
+        namespaces.push(Namespace::Value);
+    }
+    namespaces
+}
+
 fn bind_item(
     store: &mut Store,
     res: &mut Resolution,
@@ -9851,30 +10003,7 @@ fn bind_item(
             // every one of them, as rustc does. A module-level `const` and a
             // `static` are values like a function: a crate that keeps its tables in
             // one module reads them through a `use` as often as through a path.
-            let mut namespaces: Vec<Namespace> = Vec::new();
-            match kind_of(store, def) {
-                def_kind::STRUCT | def_kind::UNION | def_kind::ENUM | def_kind::TRAIT => namespaces.push(Namespace::Type),
-                def_kind::FN | def_kind::METHOD | def_kind::CONST => namespaces.push(Namespace::Value),
-                // A type alias is a type-namespace name; an import binds it and a
-                // use of the bound name expands through the alias like a path does.
-                // A `pub type First<T> = <T as Pair>::First;` imported and used with
-                // a concrete argument is `serde_core`'s `First`, and the projection
-                // normalise reads it once the self type is settled.
-                def_kind::ALIAS => namespaces.push(Namespace::Type),
-                _ => {}
-            }
-            // A `trait` is a type-namespace name like a struct: `use core::fmt::Display;`
-            // binds it, and rustc lets a trait be imported and re-exported. A row
-            // this pass synthesised has no `TRAIT` kind, so the trait table is what
-            // decides for it; a declared one is already in the namespace above, and
-            // pushing it twice would bind the name twice and turn the next import of
-            // it into a duplicate.
-            if !namespaces.contains(&Namespace::Type) && res.traits.iter().any(|decl| decl.def == def) {
-                namespaces.push(Namespace::Type);
-            }
-            if res.unit_structs.contains(&def) {
-                namespaces.push(Namespace::Value);
-            }
+            let namespaces = import_namespaces(res, store, def);
             if namespaces.is_empty() {
                 // Every def a `use` can name has a namespace: a module binds
                 // through `target.module` above, and a function, a type, a trait
@@ -10189,9 +10318,23 @@ fn classify(attr: &busty_syntax::Attr, shape: Shape<'_>) -> Verdict {
         // program is built and linked, not what it means: this build names and
         // places its own symbols and has one allocator.
         "no_mangle" | "export_name" | "link_section" | "link_name" | "global_allocator" | "panic_handler"
-        | "used" | "start" | "thread_local" | "target_feature" | "instruction_set" | "naked" => {
-            Verdict::Refused("a symbol, section, allocator or target feature: this build names its own symbols")
+        | "used" | "start" | "thread_local" | "instruction_set" | "naked" => {
+            Verdict::Refused("a symbol, section, allocator: this build names and places its own symbols")
         }
+        // `#[target_feature(enable = "avx2")]` says which instruction set a function's
+        // body may use. This build's backend emits baseline instructions and lowers
+        // the vector intrinsics those features gate to lane arithmetic over the
+        // value's halves, so the attribute enables nothing here — and it is said out
+        // loud rather than dropped silently, because the silence would let a reader
+        // read "the vector path ran" into the result.
+        "target_feature" => match shape {
+            Shape::Fn => Verdict::Ignored(
+                "this build's backend emits baseline instructions, so a function's `#[target_feature]` enables nothing: the vector intrinsics it gates are lowered to lane arithmetic on those instructions",
+            ),
+            _ => Verdict::Refused(
+                "a `#[target_feature]` on an item that is not a function, and only a function has instructions to enable",
+            ),
+        },
         // Internal plumbing a compiler reads about itself.
         "lang" | "fundamental" | "marker" | "may_dangle" | "rustc_layout_scalar_valid_range_start"
         | "rustc_layout_scalar_valid_range_end" | "prelude_import" | "automatically_derived_" => {
@@ -10638,6 +10781,7 @@ pub fn register(
     const_fns: ConstFns,
     externs: &Externs,
     hoisted: &[(Span, (FileId, u32), Option<(FileId, u32)>)],
+    block_uses: &[(busty_syntax::UseLeaf, (FileId, u32), Option<(FileId, u32)>)],
     diags: &mut Diags,
 ) -> Resolution {
     // The items a body declared — their span, and the def of the item that
@@ -10665,6 +10809,7 @@ pub fn register(
         builtins: Builtins::default(),
         nested: HashMap::new(),
         block_scoped: HashMap::new(),
+        block_imports: Vec::new(),
         modules: ModuleTree { modules: vec![Module {
             def: None,
             parent: None,
@@ -10804,6 +10949,14 @@ pub fn register(
     // 2. The imports, now that every module and item exists. A `use` is resolved
     //    against the tree and written into the importing module's own namespaces.
     resolve_imports(store, &mut res, diags);
+    // 2a. The imports a *block* declares, which are names the block's own items
+    //     see: rustc gives a block's `use` the block's scope, and an item written
+    //     beside it — its signature and its body both — resolves against them. They
+    //     are statements, so nothing above this line has met them. Resolved with the
+    //     same `resolve_leaf` the module's imports use, and bound nowhere the module
+    //     can see: a leaf that does not resolve is the checker's to report per body,
+    //     so nothing is said about it here.
+    bind_block_imports(store, &mut res, block_uses);
     if diags.has_errors() {
         sort_places(&mut res);
         return res;
@@ -11313,18 +11466,33 @@ pub fn register(
         }
         let Some(value) = c.value.clone() else { continue };
         let span = store.defs.get(*def as usize).map(|row| Span::new(row.file, row.span_lo, 0)).unwrap_or(Span::DUMMY);
-        let scope = Scope::plain(&[], None);
+        // The constant's own scope, block included: a `static` a body declares names
+        // the types that body's `use` declarations brought into it, exactly as a
+        // nested `fn`'s signature does.
+        let scope = Scope::plain(&[], None)
+            .owned(res.nested.get(def).copied())
+            .within(res.block_scoped.get(def).copied());
         let what = format!("the type of `{}`", c.name);
         if let Some(ty) = ty_of(store, &mut res, *module, &c.ty, &scope, &what, span, diags) {
             // A `static`'s initialiser is evaluated here, at the item: the value
             // it starts with is data in the object, and every body that names the
             // static reads that one place. A `const` is the value itself and needs
             // no storage.
-            let (folded, fold_refusal) = match c.is_static {
+            // A `const` whose type is a reference and whose initialiser names a
+            // value — `&["a", "b"]`, `&7` — has no storage of its own, and rustc
+            // promotes the value into read-only data at every use. Folding it here
+            // is what lets the checker hand its reads that value instead of a
+            // temporary a body would build on its stack.
+            let placeable = c.is_static || (is_reference_ty(ty) && !matches!(ty, Ty::Str));
+            let (folded, fold_refusal) = match placeable {
                 false => (None, None),
                 true => {
                     let mut seen = vec![*def];
-                    match const_data::fold(store, &mut res, *module, ty, &value, &mut seen) {
+                    // The constant's own scope, read before the fold borrows the
+                    // resolver mutably: a `static` a body declares names what the
+                    // block around it declared or imported.
+                    let (owner, block) = (res.nested.get(def).copied(), res.block_scoped.get(def).copied());
+                    match const_data::fold(store, &mut res, *module, ty, &value, &mut seen, owner, block) {
                         Ok(data) => (Some(data), None),
                         Err(LenMiss::Refused(reason)) => (None, Some(reason)),
                         Err(LenMiss::Waiting) => (None, Some("an initialiser this pass could not settle".to_owned())),
@@ -15222,7 +15390,15 @@ fn ty_of(
                     }
                 }
             } else {
-                res.lookup_type(store, module, name)
+                // The same rule the unapplied path follows: a name the enclosing
+                // body declares answers first. Without it `AtomicPtr<()>` written
+                // beside the block that imported it read only the module's names,
+                // which is why a `use` in a block reached a bare `NonZeroU32` and
+                // never a generic type at all.
+                scope
+                    .owner
+                    .and_then(|owner| res.nested_name(store, module, name, Namespace::Type, owner, &scope.blocks))
+                    .or_else(|| res.lookup_type(store, module, name))
             };
             let Some(def) = resolved else {
                 diags.error(Code::TYPE_NOT_FOUND, span, format!("cannot find type `{name}` in this scope: {what}"));
@@ -15369,7 +15545,7 @@ fn ty_of(
                     refusal(
                         diags,
                         span,
-                        &format!("a raw pointer to `{}` (a raw pointer here is to a number, a bool, a struct or an enum)", res.ty_name(other)),
+                        &format!("a raw pointer to `{}` (a raw pointer here is to a number, a bool, a struct, an enum or `()`)", res.ty_name(other)),
                     );
                     None
                 }
@@ -16225,14 +16401,14 @@ pub const BOX_OF_UNSIZED: &str = "a `Box` of a type with no size (`Box<core::ffi
 /// `Vec` are elements, and `Option<String>` is a payload, so a list naming four
 /// kinds told a reader their working program was impossible.
 pub const ELEMENT_ROWS: &str =
-    "a number, a `bool`, a `char`, a `&str`, a `String`, a `&[u8]`, a tuple, a reference to a struct or an enum, a raw pointer, a struct, an enum, a `Vec` or an `Option`";
+    "a number, a `bool`, a `char`, a `&str`, a `String`, a `&[u8]`, a tuple, a reference to a struct or an enum, a raw pointer, a struct, an enum, a `Vec`, an `Option` or `()`";
 
 /// What an `Option`'s payload may be: the element rows above, plus the one-word
 /// shapes an option carries beside its tag — a reference to a *sized* value (so
 /// not to a slice or a `str`, which the payload holds whole), a raw pointer, and
 /// a `Box<dyn Trait>`.
 pub const PAYLOAD_ROWS: &str =
-    "a number, a `bool`, a `char`, a `&str`, a `String`, a `&[u8]`, a tuple, a reference to a sized value, a raw pointer, a struct, an enum, a `Vec`, an `Option` or a `Box<dyn Trait>`";
+    "a number, a `bool`, a `char`, a `&str`, a `String`, a `&[u8]`, a tuple, a reference to a sized value, a raw pointer, a struct, an enum, a `Vec`, an `Option`, a `Box<dyn Trait>` or `()`";
 
 /// Whether this ADT is the unsized type a `Box` of it cannot be laid out at one
 /// word: the `core::ffi::CStr` this compiler ships, or any type the driver has
@@ -20066,6 +20242,12 @@ fn const_value(
     let value = constant.value.as_ref().and_then(|expr| const_expr(module, store, res, expr, self_ty, seen));
     seen.pop();
     value
+}
+
+/// Whether a type's value is an address rather than the value itself: the shapes a
+/// `static` or a `const` may hold as a reference to read-only data.
+fn is_reference_ty(ty: Ty) -> bool {
+    matches!(ty, Ty::Ref { .. } | Ty::RefTo { .. } | Ty::PrimRef { .. } | Ty::Slice { .. })
 }
 
 /// The type a constant path's qualifier names, when registration can name it

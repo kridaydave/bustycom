@@ -210,6 +210,9 @@ include_str_missing.rs	BUSTY002	couldn't read
 type_alias_value_slot.rs	E0423	cannot find value `P` in this scope
 const_in_type_position.rs	E0573	cannot find type `C` in this scope
 returned_borrow_of_local.rs	BUSTY002	a returned borrow of a place this function owns
+returned_constructor_temporary.rs	E0515	cannot return reference to temporary value
+returned_drop_temporary.rs	E0515	cannot return reference to temporary value
+mut_ref_of_const_pointer.rs	E0596	cannot borrow the pointee of a `*const` pointer as mutable
 slice_mutable_return_from_shared.rs	BUSTY002	a function that returns a reference
 slice_return_without_source.rs	BUSTY002	a function that returns a reference
 slice_view_of_local.rs	BUSTY002	a returned borrow of a place this function owns
@@ -224,7 +227,6 @@ duration_checked_add_refused.rs	BUSTY002	a call to `Duration::checked_add`
 for_mut_ref_container.rs	BUSTY002	a `for` loop over a `&mut [T]`
 int128_spec.rs	BUSTY002	a placeholder's flags on a 128-bit integer
 float_f32_out_of_range.rs	BUSTY003	literal out of range for `f32`
-static_reference_to_number.rs	BUSTY002	only a byte literal's bytes can be placed in read-only data
 path_file_name_temporary.rs	BUSTY002	a temporary path
 static_lock_refused.rs	BUSTY002	constant expression required
 sync_condvar_refused.rs	BUSTY002	an import of `std::sync::Condvar` is not implemented in this build
@@ -245,6 +247,7 @@ static_overflow_4.rs	BUSTY003	this arithmetic operation will overflow `u8`
 static_overflow_5.rs	BUSTY003	this arithmetic operation will overflow `i8`
 static_overflow_6.rs	BUSTY003	this arithmetic operation will overflow `u8`: a shift by 9
 static_overflow_7.rs	BUSTY003	this arithmetic operation will overflow `u8`: a shift by 9
+static_reference_to_number.rs	BUSTY002	a reference to a static this build cannot place in read-only data
 labelled_break_undeclared.rs	E0426	use of undeclared label
 labelled_break_from_expansion.rs	E0426	use of undeclared label
 compound_assignment_to_a_call.rs	BUSTY002	reading that place twice would evaluate it twice

@@ -1502,10 +1502,11 @@ pub enum ElemTy {
     RawPtr { pointee: u32, mutable: bool },
     /// `()`: an element of no bytes. It is here for the one shape a function's
     /// address needs — a raw pointer to it, memchr's `type Fn = *mut ();` — so
-    /// `*const ()` is one word whose pointee has no byte to read. A sequence of
-    /// `()` stays refused by name (`Vec<()>` is not an element), and the width a
-    /// slot of this gives is zero, which is the same answer a struct with no field
-    /// already has.
+    /// `*const ()` is one word whose pointee has no byte to read. The width a slot
+    /// of this gives is zero, the same answer a struct with no field has, so a
+    /// sequence of it is the sequence a zero-sized struct's is: `Vec<()>` is 24
+    /// bytes and pushes, indexes and walks like any other, and `[(); N]` is no
+    /// bytes at all.
     Unit,
     /// A function pointer as an element: `[fn(i32) -> i32; 2]`, `Vec<fn(..)>`,
     /// `Option<fn(..)>`, by the row in [`Store::fn_ptrs`] that holds its
@@ -2328,6 +2329,15 @@ pub fn elem_size(elem: ElemTy, layouts: &[(DefId, AdtLayout)], tuples: &[Box<[Ty
                 Some(ty) => size_of(*ty, layouts, tuples, pointees),
                 None => 8,
             },
+            // A reference element is its row's own type — one word, or the pair a
+            // `&CStr` is — and never a container: answering 24 here made
+            // `Option<&T>` over a sequence element 32 bytes while both backends
+            // spelled it `{ i1, ptr }`, so a copy of one read and wrote 16 bytes
+            // past its own slot.
+            ElemTy::RefTo(pointee) => match pointees.get(pointee as usize) {
+                Some(ty) => size_of(*ty, layouts, tuples, pointees),
+                None => 8,
+            },
             // A vector is three words whatever it holds.
             _ => 24,
         },
@@ -2344,6 +2354,11 @@ pub fn elem_align(elem: ElemTy, layouts: &[(DefId, AdtLayout)], tuples: &[Box<[T
                 None => 1,
             },
             ElemTy::RawPtr { pointee, .. } => match pointees.get(pointee as usize) {
+                Some(ty) => align_of(*ty, layouts, tuples, pointees),
+                None => 8,
+            },
+            // A reference element is aligned as its row is, on `elem_size`'s rule.
+            ElemTy::RefTo(pointee) => match pointees.get(pointee as usize) {
                 Some(ty) => align_of(*ty, layouts, tuples, pointees),
                 None => 8,
             },
@@ -2364,6 +2379,58 @@ pub fn no_size(ty: Ty, layouts: &[(DefId, AdtLayout)]) -> bool {
     match ty {
         Ty::Adt(def) => layouts.iter().find(|(id, _)| *id == def).is_some_and(|(_, layout)| layout.no_size),
         _ => false,
+    }
+}
+
+/// A bit pattern a type's values never have, which is where `None` goes.
+///
+/// `at` is the byte offset of the word inside the value, `size` its width, and
+/// `value` the pattern. A reference, a `Box`, a function pointer and the data
+/// word of a fat pointer all leave zero — nothing points at address zero — and
+/// `char` leaves every encoding at or above `0x11_0000`, of which this picks the
+/// first.
+///
+/// The niche is the whole of the null-pointer optimisation: `Option<T>` with one
+/// is `T`, `Some(v)` is `v`, `None` is that pattern, and every phase that builds,
+/// tests or takes apart an option asks this one function rather than deciding for
+/// itself that an option has a tag beside its payload.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Niche {
+    pub at: u64,
+    pub size: u64,
+    pub value: u64,
+}
+
+impl Niche {
+    /// The null data word: a thin reference, a `Box`, a function pointer, and the
+    /// first word of any fat pointer or slice.
+    const NULL_WORD: Niche = Niche { at: 0, size: 8, value: 0 };
+}
+
+/// The niche an element's value leaves, the question [`size_of`] asks of an
+/// `Option`'s payload and codegen asks of the same value.
+pub fn elem_niche(elem: ElemTy) -> Option<Niche> {
+    match elem {
+        // `&str`, `&[u8]` and `&dyn Trait` are a data word beside a length or a
+        // table; the data word is the one that may not be null.
+        ElemTy::Str | ElemTy::Bytes | ElemTy::Dyn { .. } => Some(Niche::NULL_WORD),
+        ElemTy::FnPtr(_) => Some(Niche::NULL_WORD),
+        // A reference *element* is an address as well — a `Vec<&T>`'s slot holds
+        // one — so the option of one is that address and its `None` is the null
+        // word, exactly as the `&str` and `&dyn Trait` rows above already answer.
+        ElemTy::Ref { .. } | ElemTy::RefTo(_) => Some(Niche::NULL_WORD),
+        ElemTy::Char => Some(Niche { at: 0, size: 4, value: 0x11_0000 }),
+        _ => None,
+    }
+}
+
+/// The niche an *option* leaves: the pattern its `None` is written as, or `None`
+/// when the option is the tagged `{ i1, T }` pair.
+pub fn option_niche(ty: Ty) -> Option<Niche> {
+    match ty {
+        Ty::Option { elem } => elem_niche(elem),
+        Ty::OptRef { raw: false, .. } => Some(Niche::NULL_WORD),
+        _ => None,
     }
 }
 
@@ -2408,8 +2475,15 @@ pub fn size_of(ty: Ty, layouts: &[(DefId, AdtLayout)], tuples: &[Box<[Ty]>], poi
         // `&CStr` already measures, which is what lets a dereference of one be the
         // reference of the other.
         Ty::BoxUnsized(_) => 16,
-        // `Option<&T>` as a slice's `get` answers it: a tag beside an address.
-        Ty::OptRef { .. } => 16,
+        // `Option<&T>` *is* the reference its payload is: `None` is that payload's
+        // unused word, so nothing is added beside it and the width is the payload's
+        // own — one word for a sized pointee, the data word beside a length for one
+        // with no size. A raw pointer is the one exception (`*const T::null()` is a
+        // value), and it keeps its tag.
+        Ty::OptRef { raw: true, .. } => 16,
+        Ty::OptRef { elem, mutable, .. } => {
+            size_of(Ty::optref_payload(elem, mutable, false), layouts, tuples, pointees)
+        }
         // A trait object is the pair `{data, vtable}`, the two words a slice is
         // with a table where the length sits. A boxed slice is the same pair with
         // the allocation's address where the vtable sits: rustc's `Box<[T]>` is
@@ -2426,13 +2500,18 @@ pub fn size_of(ty: Ty, layouts: &[(DefId, AdtLayout)], tuples: &[Box<[Ty]>], poi
         Ty::StrPointee | Ty::DynPointee { .. } => 0,
         Ty::Vec { .. } | Ty::String => 24,
         Ty::Array { elem, len } => elem_size(elem, layouts, tuples, pointees).saturating_mul(len),
-        // The builtin `Option<T>` is `{ i1, T }`: a one-byte tag at the payload's
-        // alignment, which is 2 bytes for an `Option<u8>`.
-        Ty::Option { elem } => {
-            let align = elem_align(elem, layouts, tuples, pointees).max(1);
-            let at = 1u64.next_multiple_of(align);
-            (at + elem_size(elem, layouts, tuples, pointees)).next_multiple_of(align)
-        }
+        // The builtin `Option<T>` is `T` when `T` leaves a bit pattern unused — a
+        // reference, a `Box`, a function pointer, a `char` — because `None` can be
+        // that pattern; otherwise it is `{ i1, T }`, a one-byte tag at the
+        // payload's alignment, which is 2 bytes for an `Option<u8>`.
+        Ty::Option { elem } => match elem_niche(elem) {
+            Some(_) => elem_size(elem, layouts, tuples, pointees),
+            None => {
+                let align = elem_align(elem, layouts, tuples, pointees).max(1);
+                let at = 1u64.next_multiple_of(align);
+                (at + elem_size(elem, layouts, tuples, pointees)).next_multiple_of(align)
+            }
+        },
         Ty::Adt(def) => match layouts.iter().find(|(id, _)| *id == def).map(|(_, layout)| layout) {
             // `members()` carries an enum's tag as its first member, so the layout
             // is walked exactly as it is declared and the tag is counted once.
@@ -2807,13 +2886,20 @@ pub enum ConstData {
     FnAddr(DefId),
 }
 
-/// One module-level `static` with real storage: its declared type and the value
-/// it is initialised with.
+/// One `static` with real storage: its declared type and the value it is
+/// initialised with.
 #[derive(Clone, Debug)]
 pub struct Global {
+    /// The item behind the storage. For a promoted temporary this is `0` and
+    /// names nothing: there is no source item, only a `&` on a constant value.
     pub def: DefId,
     pub ty: Ty,
     pub value: ConstData,
+    /// A **promoted** temporary: a constant value a `&` borrow put in read-only
+    /// data rather than a frame, which is what makes that reference `'static`.
+    /// It is the row's own index plus one, so two promotions of the same value
+    /// are two places, and `0` is a `static` the source declared.
+    pub promoted: u32,
 }
 
 #[derive(Clone, Debug)]
@@ -3237,14 +3323,28 @@ impl Store {
 
     /// Give a `static` storage, or answer the row it already has. A static is
     /// evaluated once, where it is declared; a second reader names the same row.
+    /// A promoted temporary has no item to be counted by, so every promotion is
+    /// its own row.
     pub fn add_global(&mut self, global: Global) -> u32 {
-        match self.global_of(global.def) {
-            Some(index) => index,
-            None => {
+        match global.promoted {
+            0 => match self.global_of(global.def) {
+                Some(index) => index,
+                None => {
+                    self.globals.push(global);
+                    (self.globals.len() - 1) as u32
+                }
+            },
+            _ => {
                 self.globals.push(global);
                 (self.globals.len() - 1) as u32
             }
         }
+    }
+
+    /// The number the next promoted temporary takes, so its row is the only one
+    /// with that number.
+    pub fn next_promoted(&self) -> u32 {
+        self.globals.len() as u32 + 1
     }
 
     pub fn push_hir(&mut self, node: HirNode) -> HirId {

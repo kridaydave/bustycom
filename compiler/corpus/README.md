@@ -221,9 +221,13 @@ comparison. Neither is a discovery.
 | `p_chars_consumer_methods` | `count`, `last`, `nth` and `size_hint` on the text iterators, the consumers rustc provides on `Iterator` |
 | `p_char_indices_backward_walk` | `str::CharIndices` from the back: the index `next_back` reports is the byte offset a front walk gives |
 | `p_text_iterator_chain` | `bytes()`/`chars()`/`char_indices()` as iterator chain heads — `count`, `collect`, `map`, and the byte offset in the pair |
+| `p_static_reference_constant` | `static` holding `&7`, `&[&str]` and `&[i64]` — a reference to a constant placed in read-only data |
 | `p_unary_operand_expectation` | `!a` and `-a` under a typed binding, with a shift literal under the operator |
 | `labelled_loop_outer_exit` | `break 'a` / `continue 'a` leave the loop the label names, from a `while` inside a `for` and a `for` inside a `while`, with the unlabelled jumps still innermost |
 | `p_compound_assign_call_index` | `a[f()] op= b` reads the place once, `+=` and `|=` through a call index |
+| `p57_promoted_static` | const promotion: a constructor, a unit struct and a struct literal handed back as `&'static dyn Trait`, and a `'static` binding in a body read twice |
+| `p58_raw_pointer_reborrow` | `&*p` through a thin raw pointer: a `static` table's element handed out as a `'static` reference and read back after the call returned |
+| `macro_label_hygiene` | a label a `macro_rules!` transcriber writes is the expansion's own name: its `continue 'outer` reaches the loop it wrote, and a call-site `'outer` of the same spelling is a different loop |
 | `p_unit_struct_path_args` | a generic unit struct's arguments from the field it fills, under a qualified path and a shortened one |
 | `p_cfg_tail_survives` | a `#[cfg]` block dropped after a kept one leaves the kept block as the body's value; a kept one in the middle stays a statement |
 
