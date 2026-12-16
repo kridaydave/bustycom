@@ -1502,10 +1502,11 @@ pub enum ElemTy {
     RawPtr { pointee: u32, mutable: bool },
     /// `()`: an element of no bytes. It is here for the one shape a function's
     /// address needs — a raw pointer to it, memchr's `type Fn = *mut ();` — so
-    /// `*const ()` is one word whose pointee has no byte to read. A sequence of
-    /// `()` stays refused by name (`Vec<()>` is not an element), and the width a
-    /// slot of this gives is zero, which is the same answer a struct with no field
-    /// already has.
+    /// `*const ()` is one word whose pointee has no byte to read. The width a slot
+    /// of this gives is zero, the same answer a struct with no field has, so a
+    /// sequence of it is the sequence a zero-sized struct's is: `Vec<()>` is 24
+    /// bytes and pushes, indexes and walks like any other, and `[(); N]` is no
+    /// bytes at all.
     Unit,
     /// A function pointer as an element: `[fn(i32) -> i32; 2]`, `Vec<fn(..)>`,
     /// `Option<fn(..)>`, by the row in [`Store::fn_ptrs`] that holds its
