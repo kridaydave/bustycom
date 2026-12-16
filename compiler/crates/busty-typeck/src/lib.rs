@@ -8951,7 +8951,7 @@ self.is_place(base)
                         refusal(
                             self.diags,
                             span,
-                            &format!("a raw pointer to `{}` (a raw pointer here is to a number, a bool, a struct or an enum)", self.shown(other)),
+                            &format!("a raw pointer to `{}` (a raw pointer here is to a number, a bool, a struct, an enum or `()`)", self.shown(other)),
                         );
                         None
                     }
@@ -16260,6 +16260,18 @@ self.is_place(base)
         span: Span,
         expected: Option<Ty>,
     ) -> Result<TExpr, ()> {
+        // `s[..n].trim()`, `s[..n].to_string()`: a range index is a subslice and
+        // not a value — it has no size — and rustc takes a method's receiver by
+        // reference, so the call is `str::trim(&s[..n])`. Written down as that
+        // borrow, so every shape here reads the tree `&s[..n]` already writes
+        // instead of each of them learning the range for itself.
+        if self.is_bare_slice_range(receiver) {
+            let borrowed = ExprTree {
+                span: receiver.span,
+                kind: ExprKind::Ref { mutable: false, inner: Box::new(receiver.clone()) },
+            };
+            return self.check_method_call(&borrowed, name, name_span, type_args, args, span, expected);
+        }
         // An iterator chain written at this expression is checked from the syntax
         // down, so its closures run where the chain says rather than where they
         // were written. A receiver that is not a chain rooted at a sequence is left
@@ -20992,6 +21004,29 @@ self.is_place(base)
         matches!(&expr.kind, ExprKind::Index { index, .. } if matches!(index.kind, ExprKind::Range { .. }))
     }
 
+    /// The text a `str` method or loop reads off its receiver: a place read where
+    /// it is — a `String` through its own view, so a program that uses the string
+    /// afterwards is ordinary Rust — a bare range index as the subslice it makes,
+    /// and any other expression as the value it is. The range is the same borrow
+    /// `&s[..n]` writes, which is what rustc's receiver takes.
+    fn text_method_receiver(&mut self, receiver: &ExprTree) -> Result<TExpr, ()> {
+        match self.is_place(receiver) {
+            true => {
+                let (place, ty) = self.check_place(receiver)?;
+                match self.representative(ty) {
+                    Ty::String => Ok(TExpr {
+                        ty: Ty::Str,
+                        span: receiver.span,
+                        kind: TExprKind::StringView { base: place, bytes: false },
+                    }),
+                    _ => Ok(TExpr { ty, span: receiver.span, kind: TExprKind::Read { place } }),
+                }
+            }
+            false if self.is_bare_slice_range(receiver) => self.bare_slice_range(receiver, receiver.span),
+            false => self.check_expr(receiver, None),
+        }
+    }
+
     /// A bare range index read as a method receiver: the subslice value
     /// `check_slice_range` already builds for `&a[1..3]`, shared (`mutable:
     /// false`) — a `&mut` slice method on a bare range is not read off this.
@@ -23069,7 +23104,7 @@ self.is_place(base)
                     refusal(
                         self.diags,
                         span,
-                        &format!("a raw pointer cast to `{}` (a raw pointer here is to a number, a bool, a struct or an enum)", self.shown(other)),
+                        &format!("a raw pointer cast to `{}` (a raw pointer here is to a number, a bool, a struct, an enum or `()`)", self.shown(other)),
                     );
                     return Err(());
                 }
@@ -24580,20 +24615,7 @@ self.is_place(base)
         if name != "char_indices" || !args.is_empty() {
             return Ok(None);
         }
-        let string = match self.is_place(receiver) {
-            true => {
-                let (place, ty) = self.check_place(receiver)?;
-                match self.representative(ty) {
-                    Ty::String => TExpr {
-                        ty: Ty::Str,
-                        span: receiver.span,
-                        kind: TExprKind::StringView { base: place, bytes: false },
-                    },
-                    _ => TExpr { ty, span: receiver.span, kind: TExprKind::Read { place } },
-                }
-            }
-            false => self.check_expr(receiver, None)?,
-        };
+        let string = self.text_method_receiver(receiver)?;
         if !matches!(self.representative(string.ty), Ty::Str) {
             refusal(
                 self.diags,
@@ -24946,20 +24968,7 @@ self.is_place(base)
                 // `Deref`, and this build reads the same two words off the string.
                 // A `String` is read, never moved: the loop looks at its buffer, so
                 // a program that uses the string after the loop is ordinary Rust.
-                let string = match self.is_place(receiver) {
-                    true => {
-                        let (place, ty) = self.check_place(receiver)?;
-                        match self.representative(ty) {
-                            Ty::String => TExpr {
-                                ty: Ty::Str,
-                                span: receiver.span,
-                                kind: TExprKind::StringView { base: place, bytes: false },
-                            },
-                            _ => TExpr { ty, span: receiver.span, kind: TExprKind::Read { place } },
-                        }
-                    }
-                    false => self.check_expr(receiver, None)?,
-                };
+                let string = self.text_method_receiver(receiver)?;
                 if !matches!(self.representative(string.ty), Ty::Str | Ty::StrMut) {
                     refusal(
                         self.diags,
@@ -27493,6 +27502,104 @@ self.is_place(base)
         self.preset.push(TStmt::Let { local, init: Some(checked) });
     }
 
+    /// Put a borrowed constant value in read-only data and answer the local that
+    /// names that storage, or `None` when rustc would not promote the value.
+    ///
+    /// This is const promotion, and it is narrower than rustc's on purpose: the
+    /// value must be one this build can *place* — literals and aggregates of
+    /// literals — and its type must release nothing, because storage nothing ever
+    /// drops cannot hold a value whose glue has work to do. Anything else keeps
+    /// the slot it had, and a reference to that slot may not leave the statement.
+    /// A type with **interior mutability** is excluded by the same rule that
+    /// excludes a call: a constructor or a `Cell::new` is not a literal, so a
+    /// value that can be written through is never promoted.
+    fn promote(&mut self, value: &TExpr, referent: Ty) -> Option<LocalId> {
+        // A `str`'s temporary is the literal's own view, and a slice's is a
+        // pointer the statement made: both keep the slot the arm below gives
+        // them, so promotion is the values a layout can place whole.
+        if matches!(referent, Ty::Slice { .. } | Ty::Str) {
+            return None;
+        }
+        // Only a settled, uninstantiated type has a layout the object can hold.
+        // An instantiation (`Opt<Src>` in an argument position) is an application
+        // at this point, and a promoted storage of one has no `const_data` row to
+        // be written from — the writer answers "cannot place" and the item falls
+        // off the backend. Refusing promotion leaves the value in its slot, which
+        // is what a borrow used inside the statement needs and nothing more.
+        if matches!(referent, Ty::App(_)) || mentions_open(referent, self.store, 0) {
+            return None;
+        }
+        let data = self.promoted_data(value)?;
+        // The **settled** type: an array literal's element is an open integer
+        // until the slice the borrow answers names its width, and a storage whose
+        // type is still open has no layout to place.
+        let ty = referent;
+        let promoted = self.store.next_promoted();
+        let row = self.store.add_global(busty_store::Global { def: 0, ty, value: data, promoted });
+        let local = self.locals.len() as LocalId;
+        self.locals.push(LocalDecl {
+            name: String::new(),
+            ty,
+            mutable: false,
+            param: false,
+            span: value.span,
+            scope: 0,
+            moved: false,
+            moved_paths: Vec::new(),
+            init: true,
+            assigned: true,
+            untyped: false,
+        });
+        self.statics.push((local, row));
+        Some(local)
+    }
+
+    /// The constant data a value is, when every part of it is a literal. `None`
+    /// for anything that runs code, reads a place, or would have to be released.
+    fn promoted_data(&self, expr: &TExpr) -> Option<busty_store::ConstData> {
+        use busty_store::ConstData;
+        let ty = self.representative(expr.ty);
+        if self.res.drop_method(ty).is_some() || self.holds_buffer(ty) {
+            return None;
+        }
+        match &expr.kind {
+            TExprKind::Int(value) => match self.representative(expr.ty) {
+                Ty::Int(int) => Some(ConstData::Int(*value, int)),
+                _ => None,
+            },
+            TExprKind::Bool(value) => Some(ConstData::Bool(*value)),
+            TExprKind::Char(value) => Some(ConstData::Char(*value)),
+            // `-1`: a literal's sign, folded where the value is placed.
+            TExprKind::Unary(UnOp::Neg, inner) => match (&inner.kind, self.representative(expr.ty)) {
+                (TExprKind::Int(value), Ty::Int(int)) => value.checked_neg().map(|negated| ConstData::Int(negated, int)),
+                _ => None,
+            },
+            TExprKind::Unit => Some(ConstData::Unit),
+            TExprKind::Tuple(elements) | TExprKind::Array(elements) => {
+                elements.iter().map(|element| self.promoted_data(element)).collect::<Option<Vec<_>>>().map(ConstData::Agg)
+            }
+            TExprKind::Repeat { value, len } => Some(ConstData::Repeat(Box::new(self.promoted_data(value)?), *len)),
+            TExprKind::Some(inner) => Some(ConstData::Option(Some(Box::new(self.promoted_data(inner)?)))),
+            TExprKind::None { .. } => Some(ConstData::Option(None)),
+            TExprKind::Struct { def, variant, fields, .. } => {
+                if self.res.drop_method(Ty::Adt(*def)).is_some() {
+                    return None;
+                }
+                let fields = fields.iter().map(|field| self.promoted_data(field)).collect::<Option<Vec<_>>>()?;
+                // A struct's value is its fields and an enum's is its tag beside
+                // them, and which one the *layout* says — a tuple struct carries
+                // its one variant on the expression, and reading that as a tag
+                // would name an enum the type is not.
+                let is_enum = self.res.adt(*def).is_some_and(|adt| adt.kind == busty_store::AdtKind::Enum);
+                Some(match (is_enum, variant) {
+                    (true, Some(tag)) => ConstData::Variant(*tag, fields),
+                    _ => ConstData::Agg(fields),
+                })
+            }
+            _ => None,
+        }
+    }
+
     /// Give one `static` storage and name that storage in this body.
     ///
     /// The value is the item's own, folded when it was declared: a `static`'s
@@ -27542,7 +27649,7 @@ self.is_place(base)
         // `i8` is a literal out of range — never sees it. Run those two checks over
         // the value here, or a static silently wraps what a `const` refuses.
         self.check_static_literals(&checked);
-        let global = self.store.add_global(busty_store::Global { def, ty, value: data });
+        let global = self.store.add_global(busty_store::Global { def, ty, value: data, promoted: 0 });
         let local = self.locals.len() as LocalId;
         self.locals.push(LocalDecl {
             name: name.to_owned(),
@@ -33895,6 +34002,36 @@ self.function_item_of(segments)
                                 let ty = self.expect(span, Ty::Str, expected)?;
                                 return Ok(TExpr { ty, span, kind: TExprKind::Cast { value: Box::new(value), to: Ty::Str } });
                             }
+                            // `&*p` through a **thin** raw pointer: `p` is a value
+                            // rather than a place, and the reference is that value
+                            // read as a reference to its pointee. Naming it a borrow
+                            // of a temporary refused zmij's `digits2`, which is
+                            // `&*DIGITS2.0.as_ptr().cast::<u16>().add(value)` — a
+                            // `'static` reference to a `static` table's element, and
+                            // one rustc compiles.
+                            Ty::RawPtr { elem, mutable: pointer_mutable } => {
+                                // A write is only behind a pointer that may write one:
+                                // `&mut *p` for `p: *const T` is rustc's `E0596`.
+                                if *mutable && !pointer_mutable {
+                                    self.diags.error(
+                                        Code::BORROW_AS_MUTABLE,
+                                        span,
+                                        "cannot borrow the pointee of a `*const` pointer as mutable: it is behind a shared pointer",
+                                    );
+                                    return Err(());
+                                }
+                                let pointee = self.representative(elem.ty(self.store));
+                                let Some(borrowed) = busty_resolve::referenced(self.store, pointee, *mutable) else {
+                                    refusal(
+                                        self.diags,
+                                        span,
+                                        &format!("a reference to `{}` through a raw pointer", self.shown(pointee)),
+                                    );
+                                    return Err(());
+                                };
+                                let ty = self.expect(span, borrowed, expected)?;
+                                return Ok(TExpr { ty, span, kind: TExprKind::Cast { value: Box::new(value), to: borrowed } });
+                            }
                             _ => {}
                         }
                     }
@@ -34116,6 +34253,14 @@ self.function_item_of(segments)
                             );
                             return Err(());
                         };
+                        // A value built only from literals, whose type releases
+                        // nothing, is a **promoted** temporary in rustc: it needs
+                        // no frame to die with, so read-only data holds it and the
+                        // reference to it is `'static`. That is the whole
+                        // difference between `-> &'static dyn Show { &C(1) }`,
+                        // which runs, and `{ &C(x) }`, which is E0515 — and a
+                        // reference to a promoted value is a reference to storage,
+                        // not to a slot, which is what lets a body hand it back.
                         // A raw pointer expected (`f(&x)` for `p: *const u8`)
                         // takes the borrow's own word: the slot's address is the
                         // pointer, so the type renames without a conversion.
@@ -34126,6 +34271,37 @@ self.function_item_of(segments)
                             _ => self.expect(span, borrowed, expected)?,
                         };
 
+                        // A value built only from literals, whose type releases
+                        // nothing, is a **promoted** temporary in rustc: it needs
+                        // no frame to die with, so read-only data holds it and the
+                        // reference to it is `'static`. That is the whole
+                        // difference between `-> &'static dyn Show { &C(1) }`,
+                        // which runs, and `{ &C(x) }`, which is E0515 — and a
+                        // reference to the storage a promoted value is, rather
+                        // than to a slot, is what lets a body hand it back. The
+                        // expected type has settled the value's own by now: an
+                        // array literal's element is an open integer until the
+                        // slice it is borrowed as names its width.
+                        if !*mutable {
+                            // An array literal's element is an open integer until
+                            // the slice it answers names its width, so the storage
+                            // type is settled here rather than read off the value.
+                            let settled = match self.representative(referent) {
+                                Ty::Array { elem, len } => Ty::Array { elem: self.settle_elem(elem), len },
+                                other => other,
+                            };
+                            if let Some(local) = self.promote(&value, settled) {
+                                let place = TPlace { local, projections: Vec::new() };
+                                // `&[1, 2]` where a slice is wanted: the promoted
+                                // storage is the slice's data word, as a borrow of a
+                                // place makes one.
+                                let kind = match (self.representative(ty), settled) {
+                                    (Ty::Slice { elem, mutable, .. }, Ty::Array { len, .. }) => TExprKind::MakeSlice { place, elem, len, mutable },
+                                    _ => TExprKind::Borrow { place, mutable: false },
+                                };
+                                return Ok(TExpr { ty, span, kind });
+                            }
+                        }
                         return Ok(TExpr {
                             ty,
                             span,
@@ -35809,6 +35985,12 @@ fn finalize_body(
     let bools = vec![None; body.locals.len()];
     let mutable: Vec<bool> = body.locals.iter().map(|local| local.mutable).collect();
     let sourced = vec![false; body.locals.len()];
+    let mut static_locals = vec![false; body.locals.len()];
+    for (local, _) in &body.statics {
+        if let Some(slot) = static_locals.get_mut(*local as usize) {
+            *slot = true;
+        }
+    }
     let mut ctx = Finalize {
         vars,
         generic,
@@ -35824,6 +36006,8 @@ fn finalize_body(
         param_refs: Vec::new(),
         local_refs: Vec::new(),
         sourced,
+        static_locals,
+        temporary: vec![false; body.locals.len()],
         gated_return: false,
         reachable: true,
         lints,
@@ -35929,6 +36113,16 @@ struct Finalize<'a> {
     /// Which immutable bindings hold a borrow from such a source, by `LocalId`,
     /// filled in source order as the walk meets their `let`.
     sourced: Vec<bool>,
+    /// Which locals are `static` storage or a promoted temporary rather than a
+    /// frame slot, by `LocalId`. A static is one place for the whole program and a
+    /// promoted value is read-only data, so a borrow rooted in either outlives the
+    /// call: `fn f() -> &i64 { static N: i64 = 7; &N }` is rustc's, and so is
+    /// `-> &'static dyn Show { &Concrete(1) }`.
+    static_locals: Vec<bool>,
+    /// Which immutable bindings hold a reference to a temporary this frame built,
+    /// by `LocalId` — `let r = &Concrete(x);` where the value is not promotable.
+    /// It is what tells rustc's E0515 apart from a borrow of a place the body owns.
+    temporary: Vec<bool>,
     /// Whether this body's return type is one registration accepted on the
     /// strength of its source, so the walk has to prove the source of what it
     /// hands back.
@@ -36745,6 +36939,7 @@ impl Finalize<'_> {
                     // reference cannot be one, whatever its shape.
                     if self.gated_return && !self.mutable[*local as usize] && is_reference(init.ty) {
                         self.sourced[*local as usize] = self.value_sourced(init, 0);
+                        self.temporary[*local as usize] = self.temporary_reference(init).is_some();
                     }
                     let known = match self.mutable[*local as usize] {
                         true => None,
@@ -36820,12 +37015,51 @@ impl Finalize<'_> {
         if !self.gated_return || self.value_sourced(value, 0) {
             return;
         }
-        refusal(
-            self.diags,
-            value.span,
-            "a returned borrow of a place this function owns (a returned reference may only borrow from a `&` parameter or the receiver, and this build checks no lifetimes)",
-        );
+        // A reference to a **temporary** is rustc's E0515, and it is a different
+        // sentence from a borrow of a local the body owns: the first points at
+        // storage the statement releases, the second at a frame that ends with the
+        // call. Both leave the caller reading words nothing holds, which is why
+        // this build refuses both rather than emitting a reference it cannot keep
+        // alive. `&C(1)` is *not* this — a value built only from constants is
+        // promoted into read-only data and the borrow is `'static`, which is
+        // where it was placed rather than here.
+        match self.temporary_reference(value) {
+            Some((span, direct)) => self.diags.error(
+                Code::RETURNED_TEMPORARY,
+                span,
+                match direct {
+                    true => "cannot return reference to temporary value",
+                    false => "cannot return value referencing temporary value",
+                },
+            ),
+            None => refusal(
+                self.diags,
+                value.span,
+                "a returned borrow of a place this function owns (a returned reference may only borrow from a `&` parameter or the receiver, and this build checks no lifetimes)",
+            ),
+        }
         self.ok = false;
+    }
+
+    /// The temporary a returned value borrows, and whether the value *is* that
+    /// borrow or merely carries it through a branch or a binding.
+    fn temporary_reference(&self, expr: &TExpr) -> Option<(Span, bool)> {
+        match &expr.kind {
+            TExprKind::TempRef { .. } => Some((expr.span, true)),
+            TExprKind::Local(local) => match self.temporary.get(*local as usize).copied() {
+                Some(true) => Some((expr.span, false)),
+                _ => None,
+            },
+            TExprKind::Block(block) => block.tail.as_ref().and_then(|tail| self.temporary_reference(tail)),
+            TExprKind::If { then, otherwise, .. } => then
+                .tail
+                .as_ref()
+                .and_then(|tail| self.temporary_reference(tail))
+                .or_else(|| otherwise.as_ref().and_then(|other| self.temporary_reference(other))),
+            TExprKind::Match { arms, .. } => arms.iter().find_map(|arm| self.temporary_reference(&arm.body)),
+            TExprKind::MakeDyn { value, .. } => self.temporary_reference(value),
+            _ => None,
+        }
     }
 
     /// Whether every borrow a reference value is made of comes from something the
@@ -36851,6 +37085,11 @@ impl Finalize<'_> {
                     && otherwise.as_ref().is_none_or(|other| self.value_sourced(other, depth + 1))
             }
             TExprKind::Match { arms, .. } => arms.iter().all(|arm| self.value_sourced(&arm.body, depth + 1)),
+            // A coercion to a trait object carries the value it was made from,
+            // and the reference the caller reads is that value's: asking the
+            // wrapper and not the value is how `-> &'static dyn Show
+            // { &Concrete(x) }` answered "sourced" while pointing at a frame.
+            TExprKind::MakeDyn { value, .. } => self.value_sourced(value, depth + 1),
             // A lowering that hands back a view of its receiver *is* that borrow:
             // `s.trim()` on a `String` local is a `StrTrim` over the string's own
             // view, and a strip or a split is a view, an `Option` of one or a pair of
@@ -36880,6 +37119,13 @@ impl Finalize<'_> {
             // taken from: a place this frame may hand out, or a slot the frame built
             // and frees. Only the first is sourced, so the place the value was read
             // from answers here rather than the value itself.
+            // A borrow of a temporary is the borrow of a slot the statement
+            // built: the slot is released where the statement ends (or, for a
+            // shape nothing releases, is a frame that goes with the call), so the
+            // reference may not leave. A value rustc *promotes* never reaches
+            // here — it is placed in read-only data and its borrow is a `Borrow`
+            // rooted at that storage, which is a source below.
+            TExprKind::TempRef { .. } => false,
             TExprKind::StrViewOf { value, .. } | TExprKind::StringViewTemporary { value, .. } => match &value.kind {
                 TExprKind::Read { place } => self.place_sourced(place),
                 TExprKind::Local(local) => self.local_sourced(*local),
@@ -36909,7 +37155,9 @@ impl Finalize<'_> {
 
     fn local_sourced(&self, local: LocalId) -> bool {
         let index = local as usize;
-        self.param_refs.get(index).copied().unwrap_or(false) || self.sourced.get(index).copied().unwrap_or(false)
+        self.param_refs.get(index).copied().unwrap_or(false)
+            || self.sourced.get(index).copied().unwrap_or(false)
+            || self.static_locals.get(index).copied().unwrap_or(false)
     }
 
     fn expr(&mut self, expr: &mut TExpr, negated_literal: bool) {

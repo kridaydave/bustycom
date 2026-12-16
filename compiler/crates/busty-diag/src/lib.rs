@@ -413,6 +413,13 @@ impl Code {
     /// `&mut self` receiver. rustc's E0596 is "cannot borrow as mutable"; a write
     /// through a `&` reference is the assignment code above.
     pub const BORROW_AS_MUTABLE: Code = Code("E0596");
+    /// A reference to a temporary that outlives the statement that built it:
+    /// rustc's E0515, "cannot return reference to temporary value". A temporary
+    /// lives to the end of the enclosing statement unless it is *promoted*, and
+    /// a value that cannot be promoted — one built from a runtime operand, or a
+    /// type with a destructor or with interior mutability — leaves the reference
+    /// pointing at a frame that is gone.
+    pub const RETURNED_TEMPORARY: Code = Code("E0515");
     /// A write to a value a live borrow is reading: rustc's E0502, "cannot borrow
     /// as mutable because it is also borrowed as immutable". This build has no
     /// borrow checker, so the one shape it knows is the one it emits code for that
