@@ -6153,6 +6153,10 @@ impl<'a> Checker<'a> {
                         // the box's two words are the view's, so the borrow keeps its
                         // own type here and `coerce` reads the text out of it.
                         (Ty::Str | Ty::StrMut, Some(Ty::BoxStr)) => true,
+                        // `&&str` where a `&str` is wanted: rustc's deref
+                        // coercion, which `coerce` builds by reading through the
+                        // outer pointer, so the borrow keeps its own type here.
+                        (Ty::Str, Some(Ty::Str)) => true,
                         // The slice's element is the callee's own open parameter in
                         // `fn first<T>(s: &[T])` called as `first(&v)`, so the two
                         // elements *unify* rather than comparing equal — and the
@@ -13689,13 +13693,14 @@ self.is_place(base)
         Ok(Some(TExpr { ty: Ty::Vec { elem }, span, kind: TExprKind::VecOnce { value: Box::new(value) } }))
     }
 
-    /// A zero-sized argument this build cannot pass. A parameter is passed by
-    /// value, and a zero-sized ADT has no register for one — the LLVM arm renders
-    /// the parameter as `void` and LLVM rejects the module. Resolve already refuses
-    /// a *declared* zero-sized parameter by name (`anstyle`'s `Reset`); this is the
-    /// same rule at the call an instantiation brings it in at, which the declared
-    /// signature cannot see: `fn show<R>(range: R)` is honest for every `R` except
-    /// the one a range literal `..` supplies.
+    /// A zero-sized argument this build cannot pass: one whose value has a shape
+    /// with no room for a marker. Both arms drop a parameter of no bytes from their
+    /// signatures, so a marker — a struct of no fields, `RangeFull`, `Span` — crosses
+    /// a call and the callee reads nothing. What does not cross is a *tagged* enum
+    /// (the tag is bytes a zero-sized parameter has no slot to carry) and the shipped
+    /// `CStr`, and this is the call an instantiation brings one in at, which the
+    /// declared signature cannot see: `fn show<R>(range: R)` is honest for every `R`
+    /// except the one that fills it with one of those.
     fn refuse_zero_sized_argument(&mut self, shape: &FnSig, span: Span) -> bool {
         // The *value* parameters, after substitution: a type argument is not a
         // parameter, and `size_of::<Empty>()` names a zero-sized type it never
@@ -13703,6 +13708,14 @@ self.is_place(base)
         for param in &shape.params {
             let Ty::Adt(def) = self.representative(*param) else { continue };
             if self.res.layout(def).is_none_or(|layout| !layout.is_zst()) {
+                continue;
+            }
+            // A marker — a struct of no fields — is placeable: both arms drop a
+            // parameter of no bytes from the signature, so the argument moves
+            // nothing and the callee reads nothing. What is not placeable is a
+            // *tagged* enum (the tag is bytes this model has no slot for) or the
+            // shipped `CStr`, which has no size at all.
+            if self.res.adt(def).is_some_and(|adt| adt.variants.len() <= 1) {
                 continue;
             }
             let name = self.res.adt_name(def).unwrap_or("this type").to_owned();
@@ -14443,6 +14456,35 @@ self.is_place(base)
         if self.representative(expected) == Ty::Str {
             if let Some(view) = self.text_view(span, found.clone()) {
                 return Ok(view);
+            }
+            // `&&str` where a `&str` is wanted: rustc's deref coercion, `&V` to
+            // `&U` where `V`'s own dereference chain reaches `U`, which for a
+            // built-in reference is one read through the outer pointer. Without
+            // it `["r\"", "r#\""].iter().any(|prefix| s.starts_with(prefix))` is
+            // refused: an iterator over an array of `&str` hands the closure a
+            // `&&str`, and a `&str` position is what `starts_with` takes.
+            if let Ty::RefTo { pointee, mutable: false } = self.representative(found.ty) {
+                if let Some(inner) = self.store.pointee_of(pointee) {
+                    let place = match &found.kind {
+                        // The borrow's place is the storage of the inner value:
+                        // `&s` for `s: &str` is the address of `s`, so the read
+                        // is `s` itself.
+                        TExprKind::Borrow { place, .. } => Some(place.clone()),
+                        TExprKind::Local(local) => Some(TPlace { local: *local, projections: vec![TProjection::Deref] }),
+                        TExprKind::Read { place } => {
+                            let mut place = place.clone();
+                            place.projections.push(TProjection::Deref);
+                            Some(place)
+                        }
+                        _ => None,
+                    };
+                    if let Some(place) = place {
+                        let read = TExpr { ty: inner, span, kind: TExprKind::Read { place } };
+                        if let Some(view) = self.text_view(span, read) {
+                            return Ok(view);
+                        }
+                    }
+                }
             }
             // A type whose own `impl Deref` binds `Target = str` answers a `&str`
             // position with its `deref` call — the coercion is the resolved row's,
@@ -28374,10 +28416,20 @@ self.is_place(base)
             return false;
         }
         let Some(layout) = self.res.layout(def) else { return false };
-        layout
-            .variants
-            .iter()
-            .all(|variant| variant.fields.iter().all(|field| self.cut_from_place(*field)))
+        // A tagged value's zeroes name the variant whose tag is `0`, so that is
+        // the only variant whose fields the glue walks afterwards: the others are
+        // never read, and what they would have released was handed to whoever took
+        // the field. Checking them anyway refused `move` out of every enum that has
+        // one owning variant — `TokenTree::Group(group) => group.inner` over the
+        // `Compiler(_) | Fallback(_)` enum proc-macro2 builds.
+        let walked: Vec<&busty_store::VariantLayout> = match layout.has_tag {
+            true => layout.variants.iter().filter(|variant| variant.tag == 0).collect(),
+            false => layout.variants.iter().collect(),
+        };
+        !walked.is_empty()
+            && walked
+                .iter()
+                .all(|variant| variant.fields.iter().all(|field| self.cut_from_place(*field)))
     }
 
     /// The reference a place is reached *through*, if any: a `Deref` step whose

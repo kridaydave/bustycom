@@ -15,9 +15,9 @@
 //   ..end             Unbounded   / Excluded(4)      1000*10 + 204   -> 10204
 //   ..inclusive       Unbounded   / Included(4)      1000*10 + 6     -> 10006
 //
-// The sixth form, `..`, is `RangeFull` — a zero-sized type — and passing one to a
-// function is refused by name on both backends (`range_full_value_refused`), so it
-// is not a program this case can pin.
+// The sixth form, `..`, is `RangeFull` — a zero-sized type — and the call site used
+// to refuse every zero-sized argument. `range_full_by_value` pins the answer now
+// that a parameter of no bytes crosses a call.
 //
 // The elements are unsuffixed (`1..4`, not `1usize..4usize`): the bound is what
 // settles them at `usize`, which is the inference rustc performs and the one the

@@ -2546,10 +2546,13 @@ impl Resolution {
             return Err(PathError { code: Code::AMBIGUOUS_GLOB, message: format!("`{}` is ambiguous", segments[0]) });
         }
         if consumed == 0 && self.child(store, module, &segments[0]).is_none() {
-            // A first segment that names no module here may name a crate this
-            // compiler ships: `core` and `std` are resolved from the floor rather
-            // than from metadata this build does not read.
-            if let Some(root) = self.floor_root(&segments[0]) {
+            // A first segment that names no module here may name a crate in the
+            // extern prelude, which rustc puts in scope in every module: a crate
+            // this compiler ships (`core`, `std`) and an `--extern` dependency
+            // whose image this build read. `unicode_ident::is_xid_start(c)` in
+            // proc-macro2's `fallback` is the second spelling; without it the head
+            // is `E0433` in any module but the root.
+            if let Some(root) = self.crate_root_named(store, &segments[0]) {
                 module = root;
                 consumed = 1;
             }
