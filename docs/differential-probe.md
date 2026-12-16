@@ -104,11 +104,30 @@ one that exits non-zero, one that panics after printing, and one that leaks a bl
 A failure in any arm exits 2 and says which: the instrument is broken, and its clean
 run does not mean anything until it is fixed.
 
-## 4. The seed corpus
+## 4. The corpus: root seeds and groups
 
-Eighteen small programs in `compiler/probe/`, one file each, each one a shape somebody
-writes. Adding a case is adding a file; there is nothing to register and no count to
-edit.
+Seventy-seven small programs in `compiler/probe/`, one file each, each one a shape
+somebody writes. Adding a case is adding a file; there is nothing to register and no
+count to edit. [§8](#8-adding-a-program-and-adding-a-group) has the rules and
+[§9](#9-the-sweep-of-16-dec-77-programs-what-they-found) what the first sweep found.
+
+The twenty-one at the root were written one at a time when something needed proving. The
+rest live one directory per area a user is in when they hit the shape, and a program in
+a group is named `<group>/<file>` in every report row:
+
+| group | programs | the surface it sweeps |
+| --- | --- | --- |
+| `collections/` | 6 | `Vec`, `String`, `BTreeMap`, `HashMap`, `collect` targets, `retain`, `drain`, `get_mut`, a `Vec<String>` |
+| `iteration/` | 8 | adaptor chains, an iterator reused and one dropped mid-way, `enumerate`, `zip`, `flat_map`, `sum`/`product` |
+| `patterns/` | 8 | `@`, `ref`, `ref mut`, or-patterns, ranges, guards, tuple/struct/slice patterns, unused bindings, arm order |
+| `derives/` | 6 | `Clone`/`Debug`/`PartialEq`/`Ord`/`Hash`/`Default` over scalars, containers, generics, tuples, enum payloads |
+| `ownership/` | 7 | partial moves, reborrows, `mem::{swap, replace, take}`, destructor and field drop order |
+| `text/` | 6 | escapes, `char_indices`, `split`, `lines`, format widths and precision, `Display` vs `Debug`, char-boundary slicing |
+| `numbers/` | 5 | integer bounds, wrapping/checked/saturating, float formatting and comparison, casts, shifts |
+| `errors/` | 4 | `?` in an `Option` function and a `Result` function, `map_err`, `From`, a custom error enum |
+| `pointers/` | 6 | reference-to-pointer coercion, `slice::from_raw_parts`, `ptr::read`/`write`, a struct two references deep |
+
+The root seeds, in the order they were written:
 
 | file | the shape |
 | --- | --- |
@@ -127,8 +146,10 @@ edit.
 | `enum_payloads.rs` | unit, struct and payload variants, handled by `match` |
 | `struct_methods.rs` | a constructor, a chain, a field borrow, a summed field |
 | `closures.rs` | a closure as a parameter, one that captures, one that mutates its capture |
-| `filter_reference_param.rs` | `filter`'s closure parameter dereferenced — **diverges on master today**, see [§6](#6-what-the-corpus-found-on-master) |
-| `borrow_pattern.rs` | matching a reference: `if let Some(v) = &opt` and `match` over `shapes.iter()` — **the same divergence from the pattern side** |
+| `filter_reference_param.rs` | `filter`'s closure parameter dereferenced — **still refuses**, one reference level short when the item is already a reference; see [§9](#9-the-sweep-of-16-dec-77-programs-what-they-found) |
+| `borrow_pattern.rs` | matching a reference: `if let Some(v) = &opt` and `match` over `shapes.iter()` — agrees since #1160 |
+| `debug_read_after_ref_binding.rs` | a field bound by `ref`, then read twice through `{:?}` — refused until #1159, green now |
+| `cfg_on_pattern_field.rs` | a `#[cfg]` on a pattern field, and a variant pattern naming the whole path (BUST-227's #1176) |
 | `field_read_twice.rs` | a field printed and then asked about again, and the same after a `Some(ref v)` match — the read that a move refuses second |
 
 ## 5. This is not a gate
@@ -231,3 +252,158 @@ one directory per program per arm. Without it the scratch tree is removed. The J
 carries `programs`, `compared` (both arms compiled and ran), `diverged`, `kinds`, the
 `arbiter` block naming both binaries by path and md5, and one `observations` row per
 program (`"agreed"`, or the kinds that fired).
+
+## 8. Adding a program, and adding a group
+
+A program is a `.rs` file. Put it at the root when it stands alone, or in the group for
+the area a user is in when they hit the shape. Nothing registers it; the walker reads
+the root and one level of directories, and a program in a group is named
+`<group>/<file>` in the report.
+
+What a program has to be, each rule paid for by a run that measured nothing:
+
+- **Accepted by rustc, and it must print.** A program rustc refuses arrives as
+  `kind: corpus` and compares nothing; a program that prints nothing agrees trivially
+  with anything. Run `rustc -C overflow-checks=off prog.rs -o /tmp/prog && /tmp/prog`
+  before you commit, and make every printed line carry a value a reader could call
+  wrong.
+- **Deterministic.** No addresses, no `HashMap` iteration order, no time, no
+  `capacity()` after a `push`. A program whose two arms print the same thing because
+  the thing is random is not a control.
+- **Self-contained.** No dependencies and no modules; `bustc` compiles one file. A
+  multi-file case is a directory with `main.rs`, which is also how the walker reads it.
+- **One surface per program, or one family with a header naming each member.** A
+  fifteen-line program that refuses at line five leaves ten lines unmeasured — the
+  sweep of §9 had eleven such files and needed a second program without the refused
+  construct to see them. When a program cannot avoid a construct this build refuses,
+  write its control beside it (`adaptor_chain.rs` beside `adaptor_parts.rs`,
+  `at_and_range.rs` beside `at_and_range_vec.rs`).
+- **A one-line header saying which user-visible behaviour it pins**, in the shape the
+  report quotes back. `// A field moved out of a struct, the rest of the struct still
+  read afterwards.`
+- **A crash goes through `drop`.** A raw-pointer or destructor program should free what
+  it allocates and then let the valgrind rule compare the arms; a leak written on
+  purpose leaks under both compilers and stays out of the report.
+- **No `#![allow]`, no `#[cfg(test)]`, no `fn main` that calls nothing.** The point is
+  ordinary code, in the spelling somebody types when they are not thinking about the
+  compiler.
+
+Adding a group is `mkdir compiler/probe/<area>` and putting the files in it. Pick the
+directory by the question the user was asking, not by the compiler pass — `text/`
+holds `format!` widths because a person formatting output looks there, even though the
+checker is the same one that reads `numbers/`. One level only: the walker does not
+recurse, so a group cannot silently hold a second corpus.
+
+A group that agrees is a finding and goes in the report as one. The value of a group is
+the ratio it measures, and "twelve programs of `numbers/` agree" is a statement about
+that surface that nothing else in this repository makes.
+
+## 9. The sweep of 16 Dec: 77 programs, what they found
+
+The probe pack was eighteen programs written one at a time. This is what it looks like
+as a sweep: 77 programs in nine groups plus the root seeds, each run under both
+compilers with the memory rule on.
+
+```
+77 programs, 47 ran under both, 31 diverged (30 build, 1 exit, 1 memory)
+bustc  compiler/target/release/bustc  md5 441e27e1a6191eddc987ab9d8671c28a  native
+rustc  1.99.0 (b940084d7 2026-09-28)
+master 8877270
+```
+
+**One wrong answer in 31, and the worst of them is not a refusal.** Thirty of the 31
+divergences are `build`: a program rustc compiles and this build refuses, which is a
+missing surface or a misjudged rule and never a value a user would read. The thirty-first
+is a bug of the other kind, in `zero_sized_boxed_object.rs` — a root seed another unit
+landed, not one of the group programs — where the arm dies on `SIGSEGV` and valgrind
+counts an invalid free against a clean run on the rustc side. Its repair is #1183, and
+the lesson is the one that made the instrument: a crash is invisible to a byte
+comparison of anything that was printed before it.
+
+| group | programs | agreed | refused |
+| --- | --- | --- | --- |
+| `collections/` | 6 | 4 | 2 |
+| `iteration/` | 8 | 2 | 6 |
+| `patterns/` | 8 | 4 | 4 |
+| `derives/` | 6 | 3 | 3 |
+| `ownership/` | 7 | 4 | 3 |
+| `text/` | 6 | 3 | 3 |
+| `numbers/` | 5 | 4 | 1 |
+| `errors/` | 4 | 1 | 3 |
+| `pointers/` | 6 | 2 | 4 |
+| root seeds | 21 | 18 | 3 |
+
+The 30 refusals fall into three classes, and only the third is a candidate for a defect:
+13 missing names, 7 acknowledged limits, and 10 valid programs judged by the wrong rule.
+
+### (a) A name or method this build does not carry — 13
+
+Not a wrong answer, a missing surface. Each is one program in the pack, and each
+becomes its own unit. (`BTreeMap` keyed by a derived-`Ord` struct belongs here too, but
+its program arrives through the wrong door — `E0282` rather than the named refusal — so
+it is listed under (c).)
+
+| construct | the build's answer |
+| --- | --- |
+| `Vec::drain` | `BUSTY002`, names the method |
+| `Vec::sort` on a derived-`Ord` enum | `BUSTY002`, names `Ord` as the missing bound |
+| `HashMap` keyed by a struct with a derived `Hash` and `Eq` | `BUSTY002`, names the bound |
+| `Option::take` | `BUSTY002`, names the method |
+| `Result::unwrap_err` | `E0599 no method named \`unwrap_err\`` |
+| `str::lines` | `E0599 no method named \`lines\`` |
+| `Vec::as_ptr`, then `slice::from_raw_parts` behind it | `E0599 no method named \`as_ptr\``; the path itself answers `BUSTY002` |
+| `f64::floor` / `ceil` | `BUSTY002`, names the method |
+| `Iterator::product` | `E0599 no method named \`product\`` |
+| `zip` over `chars()` | `BUSTY002` "a `zip` of something that is not a sequence" |
+| `drop` | `E0425 cannot find function \`drop\` in this scope` |
+| `std::num::ParseIntError` | `BUSTY002`, names the item and `std::num` |
+| slicing a `String` | `BUSTY002`, names what can be sliced |
+
+### (b) A construct refused by an acknowledged limit, with the repair in the message — 7
+
+`for n in [1, 5, 9, 12]` (an array by value), `match v.first() { Some(ref n) => … }`
+(a `ref` binding of a temporary's payload), `vec![vec![..]].iter().flat_map(..)` (a
+chain over a temporary sequence), `[[1, 2], [3, 4]]` (an array whose element is an
+array), `&[]` (an empty array literal), `iter_mut()` (the chain hands `&T`).
+Each `BUSTY002` says what to write instead. These are the pack's most useful programs:
+they are how a user finds out, in one line, that the ordinary spelling does not work
+yet.
+
+### (c) A valid program judged by the wrong rule — 10
+
+These read like defects rather than gaps, because the feature is there and the rule
+around it is off. Each has a reduction under `~/.capy/work/tmp/red/` verified on both
+compilers at the binary above.
+
+| reduction | rustc | bustc |
+| --- | --- | --- |
+| `let words = vec![String::from("a")]; let c = words[0].to_string();` | `a` | `E0507 cannot move out of index of \`Vec<String>\`` — `to_string` takes `&self` |
+| `nums.iter().filter(\|n\| **n % 3 == 0)` | `3` | `E0614 type \`i32\` cannot be dereferenced` — the parameter is handed `&i32` where rustc hands `&&i32`; the `chars()` half of the same defect now agrees |
+| `words.iter().enumerate().collect::<Vec<(usize, &&str)>>()` | `[(0, "a")]` | `E0277 … elements of type \`(usize, &str)\`` — one reference level short in `enumerate`'s item |
+| `match &items[..] { [a, .., b] => …, [only] => …, [] => … }` | exhaustive | `E0004 non-exhaustive patterns: \`_\` not covered` |
+| `let b: Box<String> = …; b.len()` | `5` | `E0599 no method named \`len\` for String` — auto-deref through `Box` stops short |
+| `second.retries` where `second: &&Settings` | `3` | `E0609 no field \`retries\` on type \`&Settings\`` — one auto-deref of two |
+| `println!("{}", unsafe { *p } + 1)` | `42` | `BUSTY002` "arguments are not expressions … expected the end of the macro arguments at `+`" |
+| `"x,y,z".split(',').collect::<Vec<&str>>()` | `["x", "y", "z"]` | `E0308 expected \`Vec<&str>\`, found \`Split\`` |
+| `let mut m = BTreeMap::new(); m.insert(key.clone(), "one")` | `1` | `E0282 type annotations needed` — and the same map keyed by `Key::default()` answers `BUSTY002`, so one gap has two answers and one of them misnames the cause |
+
+One root seed is in this class: `filter_reference_param.rs` (the `**x` row above).
+`debug_read_after_ref_binding.rs` was the second until #1159 — a formatting argument is
+a read of the field rather than a move of it — and its own header says so now.
+
+### What the sweep closed since §6
+
+Two shapes §6 recorded as refusals now agree on the same binary, and their programs are
+the control that says so:
+
+- `let p: *const i32 = &n;` compiles and reads `5` — #1160's coercion at every position.
+- `"abc".chars().filter(|c| *c != 'b').collect::<String>()` prints `ac`. The filter
+  defect that remains is narrower than §6's table: it needs an item that is *already* a
+  reference (`v.iter()`), which the table's `map(|x| x + 0)` rows did not reach.
+- `debug_read_after_ref_binding.rs` prints `xy`, `Some("xy")`, `true` since #1159; it was
+  the sweep's `E0382` row on the binary before that landing.
+
+Still open, unchanged: `split_whitespace`, `to_uppercase`, `is_alphabetic`, `sort_by`,
+`reverse`, `contains`, `iter().max()`, `*m.entry(k).or_insert(0) += 1`, `grid[1][2]`,
+`loop { break n * 2; }`, `"2.5".parse::<f64>()` (`E0308 expected f64, found i32`),
+`97u8 as char` (`E0605`). `trim_start` and `push_str` now work.

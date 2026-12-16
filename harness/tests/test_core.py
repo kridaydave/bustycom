@@ -54,31 +54,6 @@ def stub(path: str, body: str) -> str:
     return path
 
 
-def unmeasurable(reading: str, noise: dict = None) -> str:
-    """The refusal sentence for a host reading that came back empty, or "".
-
-    A reading this harness takes from the kernel -- the resident pages of an image, a
-    child's high-water mark -- comes back empty for two reasons and the reading does
-    not say which: the tree stopped producing it, or the host never allowed it. A test
-    that reports the second as its own failure is a red that names the tree for what
-    the machine was doing, which is what a required `selftest` lane did at load 12 on
-    the self-hosted box -- one red test out of 1021, green alone and green as its
-    whole file minutes later (BUST-664).
-
-    So the caller refuses **by name** when the host has a reason, and keeps its
-    assertion when it has none: a quiet host has no excuse for an empty reading, and
-    the test must still fail on it. That is the whole difference from a skip -- the
-    refusal is a property of the reading *and* the box, never of the reading alone.
-    """
-    noise = host.noise() if noise is None else noise
-    if noise["claimable"]:
-        return ""
-    load = noise["load"]
-    return (f"an unmeasurable host: {reading}; load {load['load1']} on {load['threads']} "
-            f"threads ({load['normalized']}x, over the {noise['threshold']}x this harness "
-            f"stops claiming a number at), so the host is the candidate and the tree is not")
-
-
 class ToolPathTest(unittest.TestCase):
     """Which `rustc` a child process resolves when several toolchains exist.
 
@@ -203,6 +178,13 @@ class PeaksTest(unittest.TestCase):
     def test_tree_pss_is_shared_page_weighted(self):
         pid = os.getpid()
         rss, pss = ex.tree_rss_kb(pid), ex.tree_pss_kb(pid)
+        if not pss:
+            # A host that refuses `smaps_rollup` reads zero for every Pss, and a busy
+            # one can lose the reading too; only the box can say which of the two it
+            # was, and on a quiet box neither is an excuse.
+            why = host.empty_reading("this process's own tree read no Pss")
+            if why:
+                self.skipTest(why)
         self.assertGreater(pss, 0)
         # Shared pages are split under PSS but counted whole under RSS.
         self.assertLessEqual(pss, rss * 1.01)
@@ -212,7 +194,7 @@ class PeaksTest(unittest.TestCase):
         rec = ex.run(["/bin/sh", "-c", "sleep 0.2"], monitor_tree=True)
         self.assertEqual(rec["exit"], 0)
         if not rec["pss_samples"]:
-            why = unmeasurable("the tree sampler read no Pss of a child that lived 200 ms")
+            why = host.empty_reading("the tree sampler read no Pss of a child that lived 200 ms")
             if why:
                 self.skipTest(why)
         self.assertGreater(rec["maxrss_kb"], 0)
@@ -247,7 +229,7 @@ class PeaksTest(unittest.TestCase):
             # A box that never scheduled this process while the child lived is the
             # candidate for a reading of nothing, and three polls of the 150 a 300 ms
             # child allows is not a measurement either.
-            why = unmeasurable(f"the child's VmHWM was read {rec['hwm_samples']} time(s) of the "
+            why = host.empty_reading(f"the child's VmHWM was read {rec['hwm_samples']} time(s) of the "
                                "150 a 300 ms child allows at the 2 ms cadence")
             if why:
                 self.skipTest(why)
@@ -293,7 +275,7 @@ class PeaksTest(unittest.TestCase):
         if not all(row["pss_samples"] for row in rows):
             # 50 ms is five chances at the 10 ms cadence, and a box that granted this
             # process none of them is the candidate for the empty rows.
-            why = unmeasurable("the tree sampler read no Pss of a child that lived 50 ms")
+            why = host.empty_reading("the tree sampler read no Pss of a child that lived 50 ms")
             if why:
                 self.skipTest(why)
         for row in rows:
@@ -375,7 +357,7 @@ class PeaksTest(unittest.TestCase):
                          {"process_hwm_kb", "maxrss_kb", "tree_rss_kb", "tree_pss_kb"})
         entry = result.summary["g"]["sleep"]
         if not all(row["pss_samples"] for row in rows):
-            why = unmeasurable("the tree sampler read no Pss of a child that lived 20 ms")
+            why = host.empty_reading("the tree sampler read no Pss of a child that lived 20 ms")
             if why:
                 self.skipTest(why)
         self.assertGreater(entry["tree_pss_mb"]["median"], 0)
@@ -1988,7 +1970,7 @@ class TheBlocksEntered(unittest.TestCase):
             # reclaimed this process's text while it waited for a core. Nothing in the
             # count separates the two, so the host is asked whether it has an excuse:
             # on a quiet one it has none, and the assertions below fail for real.
-            why = unmeasurable("the page tables of this process hold no resident page of its "
+            why = host.empty_reading("the page tables of this process hold no resident page of its "
                                "own image")
             if why:
                 self.skipTest(why)
@@ -2084,11 +2066,11 @@ class AnUnmeasurableHost(unittest.TestCase):
             "flags": ["load 12.4 on 4 threads (3.1x); other work is running"]}
 
     def test_a_quiet_host_has_no_excuse_for_an_empty_reading(self):
-        self.assertEqual(unmeasurable("no resident text", noise=self.QUIET), "",
+        self.assertEqual(host.empty_reading("no resident text", noise_now=self.QUIET), "",
                          "a quiet box still fails the assertion, which is what keeps it a test")
 
     def test_a_busy_host_names_the_load_it_would_not_measure_under(self):
-        why = unmeasurable("no resident text", noise=self.BUSY)
+        why = host.empty_reading("no resident text", noise_now=self.BUSY)
         self.assertIn("an unmeasurable host", why)
         self.assertIn("no resident text", why, "the reading that came back empty is named")
         self.assertIn("load 12.4 on 4 threads", why, "the load is named")
@@ -2100,7 +2082,7 @@ class AnUnmeasurableHost(unittest.TestCase):
         # refusal that fired on a quiet host would pass the two tests above and turn
         # every conversion into a skip.
         noise = host.noise()
-        why = unmeasurable("no resident text", noise=noise)
+        why = host.empty_reading("no resident text", noise_now=noise)
         self.assertEqual(bool(why), not noise["claimable"], noise)
 
 

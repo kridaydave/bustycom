@@ -9,9 +9,10 @@ failing one. Two of 16 Dec's worst defects lived through `ok: true, failed: 0`
 answers was found the same way: a person wrote five lines, compiled them with
 both compilers, and diffed.
 
-This is that loop, standing. It walks a directory of small programs, compiles
-each with a release `bustc` and with `rustc`, runs both, and reports only the
-differences. **It has no golden files and no expected output: `rustc` is the
+This is that loop, standing. It walks a directory of small programs -- or one
+level of group directories inside it, one group per area a user works in --
+compiles each with a release `bustc` and with `rustc`, runs both, and reports
+only the differences. **It has no golden files and no expected output: `rustc` is the
 oracle, and that is the point.** Its product is a list of divergences to look
 at, never a pass/fail gate -- it is not wired into `selftest`, `gate_lanes.sh`
 or any workflow, and it must not be. A probe that can be answered by deleting a
@@ -267,7 +268,15 @@ def valgrind_arm(binary, log, timeout):
 
 
 def programs(corpus):
-    """Every program in the corpus, by name: a `.rs` file, or a directory with `main.rs`."""
+    """Every program in the corpus, by name.
+
+    Three shapes, one level of either kind: a `.rs` file at the root, a directory
+    with `main.rs` (one program of several files), or a directory of `.rs` files --
+    a *group*, named for the area a user is in when they hit the shape
+    (`collections`, `patterns`, ...). A group's programs are named
+    `<group>/<file>` so a `--filter` and a report row both say which surface the
+    program covers.
+    """
     if not os.path.isdir(corpus):
         fail("%s is not a directory" % corpus)
     found = []
@@ -277,17 +286,35 @@ def programs(corpus):
             found.append((name[:-3], path, None))
         elif os.path.isdir(path) and os.path.isfile(os.path.join(path, "main.rs")):
             found.append((name, os.path.join(path, "main.rs"), path))
+        elif os.path.isdir(path):
+            for inner in sorted(os.listdir(path)):
+                if inner.endswith(".rs") and os.path.isfile(os.path.join(path, inner)):
+                    found.append((os.path.join(name, inner[:-3]),
+                                  os.path.join(path, inner), None))
     if not found:
-        fail("%s holds no programs (`*.rs`, or a directory with `main.rs`)" % corpus)
+        fail("%s holds no programs (`*.rs`, a directory with `main.rs`, or a "
+             "directory of `*.rs` files)" % corpus)
     return found
 
 
+ARTIFACT = re.compile(r"busty_out\.obj|\.o$")
+
+
 def stray_artifacts(corpus):
-    """What a compile beside a corpus case leaves, which is what must not appear."""
-    return sorted(
-        name for name in os.listdir(corpus)
-        if name.startswith("busty_out.obj") or name.endswith(".o")
-    )
+    """What a compile beside a corpus case leaves, which is what must not appear.
+
+    Checked two levels down, because a group is a directory the compiler is one
+    `cd` away from.
+    """
+    found = []
+    for name in sorted(os.listdir(corpus)):
+        path = os.path.join(corpus, name)
+        if ARTIFACT.search(name):
+            found.append(name)
+        elif os.path.isdir(path):
+            found.extend(os.path.join(name, inner) for inner in sorted(os.listdir(path))
+                         if ARTIFACT.search(inner))
+    return found
 
 
 # --- the comparison ----------------------------------------------------------

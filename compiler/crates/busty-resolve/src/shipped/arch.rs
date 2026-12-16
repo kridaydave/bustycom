@@ -21,18 +21,12 @@ use crate::{GlobSource, ModuleId, Resolution};
 /// case whose `phrase` is that clause, so a name that is modelled later fails its
 /// own case until the row is deleted with it.
 ///
-/// One row: `slice::from_raw_parts`, whose absence is a decision rather than a
-/// pending name.
-const NOT_BUILT_REASONS: &[(&str, &str)] = &[
-    (
-        "core::slice::from_raw_parts",
-        "it builds a slice from an address and a length, and every reference here carries the place it borrows, so a slice made from a bare address would have no provenance for the returned-reference rules to check",
-    ),
-    (
-        "std::slice::from_raw_parts",
-        "it builds a slice from an address and a length, and every reference here carries the place it borrows, so a slice made from a bare address would have no provenance for the returned-reference rules to check",
-    ),
-];
+/// Empty, and kept rather than deleted: it held `slice::from_raw_parts` until the
+/// name was built — a slice made from a bare address now carries that address as
+/// its provenance, which is what the row said was missing — and the next name this
+/// build decides not to carry owes its clause here rather than a bare "not built
+/// in it yet".
+const NOT_BUILT_REASONS: &[(&str, &str)] = &[];
 
 /// The clause that says why a name in [`NOT_BUILT_REASONS`] is not built, or
 /// nothing at all for every other name.

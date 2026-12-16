@@ -699,6 +699,13 @@ pub enum Intrinsic {
     /// it sits and `2` only as a text's first scalar. Appended after `CpuFeature`
     /// so no existing id moves.
     EscapeKind,
+    /// `core::slice::from_raw_parts(data, len) -> &[T]`: the value the two words
+    /// already are — the address the pointer holds, beside the length — with no
+    /// allocation, no copy and nothing to check. It is a primitive rather than a
+    /// body because MIR cannot write one: a slice is built from a place here, and
+    /// this is the one function whose answer has no place behind it. Appended
+    /// after `EscapeKind` so no existing id moves.
+    SliceFromRawParts,
 }
 
 impl Intrinsic {
@@ -898,6 +905,7 @@ impl Intrinsic {
             135 => Intrinsic::ReadDirClose,
             136 => Intrinsic::CpuFeature,
             137 => Intrinsic::EscapeKind,
+            138 => Intrinsic::SliceFromRawParts,
             // `101` and `102` are `CellGet` and `CellSet`'s enum positions, and no
             // code maps them: `from_code` answers `None` there, as it did before
             // the spec leaves were appended, because a `Cell` call is lowered from

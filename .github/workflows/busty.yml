@@ -1269,21 +1269,14 @@ jobs:
     needs: build
     timeout-minutes: 60
     env:
-      # `harness/tests/test_denominator.py` holds two tests that measure a live
-      # process tree against absolute thresholds: they allocate 120-200 MiB and
-      # assert an absolute tree PSS, which on a shared four-core box is a coin
-      # flip — #107 went red on the sampler test with a diff that touches no
-      # measurement code, because the box was building another tree that minute.
-      # They run on every landing (master push, schedule, dispatch) and are
-      # skipped on a pull request, so the merge bar keeps only verdicts that do
-      # not depend on the load. The page gates that re-derive the published
-      # numbers from the artifact run in both cases.
-      #
-      # A merge-queue entry is a merge bar too, and the same coin flip would there
-      # eject the whole batch rather than redden one run — so it is held to the
-      # pull request's shape: the load-sensitive tests run on the landing that
-      # follows, where they already ran before the queue existed.
-      BUSTY_SAMPLER_TESTS: ${{ (github.event_name != 'pull_request' && github.event_name != 'merge_group') && '1' || '' }}
+      # `harness/tests/test_denominator.py`'s two sampler tests measure a live
+      # process tree against absolute thresholds — 120-200 MiB held and an absolute
+      # tree PSS, which on a shared four-core box is a coin flip (#107 went red on
+      # one with a diff that touches no measurement code). They used to be skipped on
+      # every pull request by `BUSTY_SAMPLER_TESTS`, which meant the merge bar never
+      # ran them; they now run on every event and refuse by name when the box is busy
+      # and the reading came back short (`host.empty_reading`), so no lane anchor has
+      # to be re-shaped around them.
       # The corpus is measured by this many processes at once and decided once, on
       # their union. Three, because the corpus is 306 s of the lane step at 882
       # cases and this job's runner has four cores idling behind one sequential
