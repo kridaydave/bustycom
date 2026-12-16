@@ -3165,6 +3165,18 @@ impl AdtLayout {
         None
     }
 
+    /// The type a **declared** field index names: the field's position in the
+    /// declaration, which is what a place's `Field` projection carries out of
+    /// `field_index`. Distinct from [`Self::field_ty`], which reads an index into
+    /// the struct's members — the two answer the same field only when repr(Rust)
+    /// left the declaration in order, and `struct S { a: u8, b: u64 }` is where
+    /// they part.
+    pub fn declared_field_ty(&self, field: u32) -> Option<Ty> {
+        let payload = self.variants.first()?;
+        let ty = *payload.fields.get(field as usize)?;
+        Self::has_slot(ty).then_some(ty)
+    }
+
     /// Every LLVM struct member's type, the tag included, in the order the members
     /// occupy the struct: a declaration-ordered payload for `#[repr(C)]` and a
     /// union, and rustc's repr(Rust) order for the rest.
