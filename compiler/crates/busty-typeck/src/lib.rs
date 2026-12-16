@@ -856,6 +856,14 @@ pub enum TExprKind {
     /// `o.unwrap()` on this build's `Option`: the payload, or the panic a `None`
     /// ends the process with.
     OptionUnwrap { value: Box<TExpr> },
+    /// `o.unwrap_unchecked()`: the payload read out of the option's slot with no
+    /// test of the tag, which is the promise the name makes. rustc makes a `None`
+    /// here undefined behaviour rather than a panic, so there is no arm for it to
+    /// take and nothing to report: the read is the whole of the shape.
+    OptionUnwrapUnchecked { value: Box<TExpr> },
+    /// `r.unwrap_unchecked()` on this build's `Result`: the `Ok` payload read out
+    /// of the variant's slot with no discriminant test, for the same reason.
+    ResultUnwrapUnchecked { value: Box<TExpr> },
     /// `o?` where `o` is an `Option`: its payload, or the `None` this body
     /// returns. rustc reaches this through `FromResidual`; here it is the one
     /// shape, and the residual never carries a payload in either.
@@ -2389,7 +2397,9 @@ fn shift_expr(expr: &mut TExpr) {
         TExprKind::StrParse { value, .. }
         | TExprKind::TryOption { operand: value }
         | TExprKind::Ok { value }
-        | TExprKind::OptionUnwrap { value } => shift_expr(value),
+        | TExprKind::OptionUnwrap { value }
+        | TExprKind::OptionUnwrapUnchecked { value }
+        | TExprKind::ResultUnwrapUnchecked { value } => shift_expr(value),
         TExprKind::OptionEq { left, right, .. } | TExprKind::OptionOrd { left, right, .. } => {
             shift_expr(left);
             shift_expr(right);
@@ -17729,6 +17739,24 @@ self.is_place(base)
                     });
                 }
             }
+            // `Result::unwrap_unchecked`: the `Ok` payload read out of the
+            // variant's slot with no test of the discriminant, which is the
+            // promise the name makes. An `Err` here is undefined behaviour under
+            // rustc, so this build reads the slot and says nothing about it — and
+            // the `unsafe` the caller writes is asked for here, as it is for
+            // `get_unchecked`.
+            _ if name == "unwrap_unchecked"
+                && args.is_empty()
+                && self.store.prelude.is_some_and(|prelude| {
+                    self.res.decompose(base_ty).is_some_and(|(template, params)| template == prelude.result && params.len() == 2)
+                }) =>
+            {
+                let Some((_, params)) = self.res.decompose(base_ty) else { return Err(()) };
+                let ok_ty = params[0];
+                self.require_unsafe(span, "a call to `Result::unwrap_unchecked`")?;
+                self.consume_result_receiver(&receiver_expr, base_ty, receiver_local, span)?;
+                return Ok(TExpr { ty: ok_ty, span, kind: TExprKind::ResultUnwrapUnchecked { value: Box::new(receiver_expr) } });
+            }
             // `Result::unwrap_or(default)`: the `Ok` payload, or `default` when
             // the `Result` is `Err`. The default is a value, and rustc evaluates
             // it at the call — its side effects happen on the `Ok` path too — so
@@ -18559,6 +18587,19 @@ self.is_place(base)
                         ty: elem.ty(self.store),
                         span,
                         kind: TExprKind::OptionUnwrap { value: Box::new(receiver_expr) },
+                    });
+                }
+                // `o.unwrap_unchecked()`: the same payload, read without asking
+                // whether the tag says `Some`. A `None` here is the caller's
+                // undefined behaviour under rustc, so the read is the whole of the
+                // shape and there is no arm to panic from.
+                if let ("unwrap_unchecked", 0) = (name, args.len()) {
+                    self.require_unsafe(span, "a call to `Option::unwrap_unchecked`")?;
+                    self.consume_option_receiver(&mut receiver_expr, receiver, receiver_local, Ty::Option { elem }, span)?;
+                    return Ok(TExpr {
+                        ty: elem.ty(self.store),
+                        span,
+                        kind: TExprKind::OptionUnwrapUnchecked { value: Box::new(receiver_expr) },
                     });
                 }
                 if let ("unwrap_or", 1) = (name, args.len()) {
@@ -22105,6 +22146,36 @@ self.is_place(base)
         }
         let Some(local) = local else {
             return self.take_option_field(receiver_expr, syntax, span);
+        };
+        let decl = &mut self.locals[local as usize];
+        if decl.moved {
+            let name = decl.name.clone();
+            self.diags.error(Code::USE_OF_MOVED, span, format!("use of moved value: `{name}`"));
+            return Err(());
+        }
+        decl.moved = true;
+        Ok(())
+    }
+
+    /// The receiver of a `Result` method that takes `self` by value. A payload
+    /// that owns nothing is read where it lies; a binding whose payload owns a
+    /// buffer is gone after the call, as a move leaves it; a *field* of a struct
+    /// is refused by name rather than moved, because the payload slot would have
+    /// to be cut and this build cuts `Option`'s slots, not a `Result`'s.
+    fn consume_result_receiver(&mut self, receiver_expr: &TExpr, ty: Ty, local: Option<LocalId>, span: Span) -> Result<(), ()> {
+        if self.copy_on_read(ty) {
+            return Ok(());
+        }
+        let Some(local) = local else {
+            if matches!(receiver_expr.kind, TExprKind::Read { .. }) {
+                refusal(
+                    self.diags,
+                    span,
+                    "an `unwrap_unchecked` on a `Result` that is a field of a struct (the payload slot would have to be cut out of the struct)",
+                );
+                return Err(());
+            }
+            return Ok(());
         };
         let decl = &mut self.locals[local as usize];
         if decl.moved {
@@ -37673,7 +37744,9 @@ impl Finalize<'_> {
             }
             TExprKind::TryOption { operand: value }
             | TExprKind::Ok { value }
-            | TExprKind::OptionUnwrap { value } => self.expr(value, false),
+            | TExprKind::OptionUnwrap { value }
+            | TExprKind::OptionUnwrapUnchecked { value }
+            | TExprKind::ResultUnwrapUnchecked { value } => self.expr(value, false),
             TExprKind::OptionEq { left, right, .. } | TExprKind::OptionOrd { left, right, .. } => {
                 self.expr(left, false);
                 self.expr(right, false);

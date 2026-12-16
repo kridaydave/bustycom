@@ -4203,6 +4203,8 @@ impl Builder<'_> {
             TExprKind::TryOption { operand } => self.lower_try_option(expr, operand),
             TExprKind::Ok { value } => self.lower_result_ok(expr, value),
             TExprKind::OptionUnwrap { value } => self.lower_option_unwrap(expr, value),
+            TExprKind::OptionUnwrapUnchecked { value } => self.lower_option_unwrap_unchecked(expr, value),
+            TExprKind::ResultUnwrapUnchecked { value } => self.lower_result_unwrap_unchecked(expr, value),
             TExprKind::OptionEq { left, right, negated } => self.lower_option_eq(expr, left, right, *negated),
             TExprKind::OptionOrd { left, right, op } => self.lower_option_ord(expr, left, right, *op),
             TExprKind::FnItem(def) => Ok(Operand::FnAddr(*def)),
@@ -4846,6 +4848,29 @@ impl Builder<'_> {
         self.terminate(Terminator::Unreachable);
 
         self.switch_to(join);
+        Ok(Operand::Copy(dest))
+    }
+
+    /// `o.unwrap_unchecked()`: the payload slot, read with no test of the tag.
+    /// rustc's contract makes a `None` here undefined behaviour, so the branch
+    /// `unwrap` needs is not written — the read is the whole of the shape.
+    fn lower_option_unwrap_unchecked(&mut self, expr: &TExpr, value: &TExpr) -> Result<Operand, ()> {
+        let held = self.lower_expr(value)?;
+        let local = self.materialise(held, value.ty);
+        let dest = self.temp(expr.ty);
+        self.assign(dest, Rvalue::OptionPayload(Operand::Copy(local)));
+        Ok(Operand::Copy(dest))
+    }
+
+    /// `r.unwrap_unchecked()`: the `Ok` variant's payload slot, read with no
+    /// discriminant test, for the same reason.
+    fn lower_result_unwrap_unchecked(&mut self, expr: &TExpr, value: &TExpr) -> Result<Operand, ()> {
+        let Some(prelude) = self.store.prelude else { return Err(()) };
+        let held = self.lower_expr(value)?;
+        let local = self.materialise(held, value.ty);
+        let slot = self.payload_slot(value.ty, prelude.ok)?;
+        let dest = self.temp(expr.ty);
+        self.assign(dest, Rvalue::Read(Place { local, projections: vec![Projection::Field(slot)] }));
         Ok(Operand::Copy(dest))
     }
 
