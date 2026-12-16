@@ -35504,8 +35504,11 @@ self.function_item_of(segments)
                     }
                     // A borrowed place stays a copy: the formatter reads a field
                     // through `&self` to print it and never takes it, and that is
-                    // the only read behind a reference left.
-                    let cut = owns && self.place_behind_ref(&place).is_none();
+                    // the only read behind a reference left. A formatting argument
+                    // is the same read for the same reason — `println!("{}", h.s)`
+                    // borrows the field for the call — so a field that is not
+                    // `Copy` can be printed twice, which is what rustc does.
+                    let cut = owns && !self.in_format_arg && self.place_behind_ref(&place).is_none();
                     if cut {
                         let written = field_text(base, field);
                         if let Some(parent) = self.parent_with_drop(&place) {
