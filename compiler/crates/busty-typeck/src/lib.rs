@@ -20818,6 +20818,12 @@ self.is_place(base)
                     // `DerefMut` is the one that applies when the method needs a
                     // mutable receiver.
                     if !through_user_deref {
+                        // A `&mut self` method of an object target with no
+                        // `DerefMut` beside the `Deref`: the method is there and
+                        // rustc refuses the *borrow* (E0596), so the level is not
+                        // taken and the walk's E0599 would name a method the
+                        // program's trait declares.
+                        let mut object_needs_mut = false;
                         for mutable in [false, true] {
                             let Some((call, referent)) = self.deref_call(receiver_expr.clone(), base_ty, span, mutable) else {
                                 continue;
@@ -20835,6 +20841,12 @@ self.is_place(base)
                             // rustc finds (memchr's `Prefilter::is_empty`).
                             let search = match self.representative(referent) {
                                 Ty::Adt(_) | Ty::App(_) | Ty::Vec { .. } | Ty::String => referent,
+                                // An object's target is a `dyn Trait` the wrapper
+                                // derefs to, and its methods are the trait's: the
+                                // level is searched as the object the `deref` call
+                                // hands back, where `&dyn Poke` already answers a
+                                // lookup made directly on it.
+                                Ty::DynPointee { .. } => referent,
                                 Ty::Str => Ty::Str,
                                 Ty::Slice { .. } if matches!(name, "len" | "is_empty") => referent,
                                 _ => continue,
@@ -20848,11 +20860,53 @@ self.is_place(base)
                             // mutable level and no earlier one: `Deref` is tried
                             // before `DerefMut`, and a wrapper that implements
                             // only the second must use it.
-                            if let Lookup::Found(found, _) = self.applicable_method(search, name, span, true) {
-                                let needs_mutable = matches!(found.receiver, Some(busty_syntax::ReceiverKind::MutRef));
-                                if needs_mutable && !mutable {
-                                    continue;
+                            // An object's method set is its trait's declaration
+                            // rather than impl rows, so the receiver kind the
+                            // choice between the two levels turns on is read from
+                            // there: `w.bump()` on a `Deref<Target = dyn Poke>`
+                            // wrapper must take the `DerefMut` level, and a lookup
+                            // of the object type alone finds no row to ask.
+                            let (found, needs_mutable) = match self.representative(search) {
+                                Ty::DynPointee { def: object, .. } => {
+                                    match self
+                                        .res
+                                        .trait_of(object)
+                                        .and_then(|decl| decl.methods.iter().find(|method| method.name == name).map(|method| method.receiver))
+                                    {
+                                        Some(receiver) => (true, matches!(receiver, Some(busty_syntax::ReceiverKind::MutRef))),
+                                        None => (false, false),
+                                    }
                                 }
+                                _ => match self.applicable_method(search, name, span, true) {
+                                    Lookup::Found(found, _) => (true, matches!(found.receiver, Some(busty_syntax::ReceiverKind::MutRef))),
+                                    _ => (false, false),
+                                },
+                            };
+                            if needs_mutable && !mutable {
+                                object_needs_mut |= matches!(self.representative(search), Ty::DynPointee { .. });
+                                continue;
+                            }
+                            // A receiver that reached the wrapper by stepping
+                            // through a `&`/`&mut`, with the method found on the
+                            // target: the level runs the wrapper's own `deref`, but
+                            // the expression is still typed as the reference, and
+                            // the call that level builds takes the address of the
+                            // *reference* — `t.method()` on `t: &Wrapper` reads the
+                            // pointer itself as the wrapper's first field. Refused
+                            // by name where the method is found; a lookup that finds
+                            // nothing keeps the diagnostic it had.
+                            if found
+                                && matches!(
+                                    self.representative(receiver_expr.ty),
+                                    Ty::Ref { .. } | Ty::AppRef { .. } | Ty::RefTo { .. }
+                                )
+                            {
+                                refusal(
+                                    self.diags,
+                                    name_span,
+                                    "a method through a user `Deref` on a `&`/`&mut` reference to the wrapper",
+                                );
+                                return Err(());
                             }
                             // `len` and `is_empty` on the target are answered by
                             // the compiler rather than by a declared method, and
@@ -20873,6 +20927,16 @@ self.is_place(base)
                             receiver_local = None;
                             through_user_deref = true;
                             continue 'lookup;
+                        }
+                        if object_needs_mut {
+                            self.diags.error(
+                                Code::BORROW_AS_MUTABLE,
+                                name_span,
+                                format!(
+                                    "cannot borrow the receiver as mutable, as it is behind a `&` reference: `{name}` takes `&mut self`"
+                                ),
+                            );
+                            return Err(());
                         }
                     }
                     // A second wrapper: rustc walks as many `Deref` levels as it
