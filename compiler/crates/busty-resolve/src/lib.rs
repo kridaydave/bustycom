@@ -100,6 +100,19 @@ pub struct Name {
     pub owner: Option<DefId>,
 }
 
+/// One name a block's `use` brings into scope: the item whose body holds the block,
+/// the block itself, the name bound, what it names, and the namespace it names it in.
+#[derive(Clone, Debug)]
+struct BlockImport {
+    owner: DefId,
+    /// The block the `use` is written in: `None` is the body's own top level, which
+    /// is an ancestor of every block inside it.
+    block: Option<(FileId, u32)>,
+    name: StrId,
+    target: DefId,
+    ns: Namespace,
+}
+
 /// A submodule, by the name its parent holds it under.
 pub struct Child {
     pub name: StrId,
@@ -1350,6 +1363,12 @@ pub struct Resolution {
     /// [`Resolution::nested_name`] keeps the name to, beside the owner that keeps
     /// it out of the module.
     block_scoped: HashMap<DefId, (FileId, u32)>,
+    /// The names a block's `use` declarations bring into scope, by the item whose
+    /// body holds the block: rustc gives a block's imports the block's scope, so an
+    /// item the block declares sees them in its signature and in its body, and no
+    /// name outside the block does. They are statements rather than items, so this
+    /// is the only table they reach.
+    block_imports: Vec<BlockImport>,
     /// Every function's signature, keyed by def — templates included, and every
     /// instantiation appended as its own row. A call is checked against this
     /// table, which is what makes forward and recursive references ordinary.
@@ -2116,6 +2135,21 @@ impl Resolution {
                     }
             }) {
                 return Some(entry.def);
+            }
+            // A `use` the block declares is a name of that block, so an item the
+            // block wrote resolves it in its own signature and in its body. The
+            // block's own declarations are asked first, above; a body's top-level
+            // `use` is an ancestor of every block inside it, so `None` matches.
+            if let Some(entry) = self.block_imports.iter().find(|entry| {
+                entry.owner == current
+                    && entry.ns == ns
+                    && store.get_str(entry.name) == Some(name)
+                    && match entry.block {
+                        Some(block) => blocks.contains(&block),
+                        None => true,
+                    }
+            }) {
+                return Some(entry.target);
             }
             at = self.nested.get(&current).copied();
         }
@@ -8514,6 +8548,41 @@ fn resolve_elem_ty(
     ElemTy::of(store, ty)
 }
 
+fn bind_block_imports(
+    store: &mut Store,
+    res: &mut Resolution,
+    leaves: &[(busty_syntax::UseLeaf, (FileId, u32), Option<(FileId, u32)>)],
+) {
+    for (leaf, (owner_file, owner_lo), block) in leaves {
+        if leaf.glob {
+            continue;
+        }
+        let Some(owner) = store
+            .defs
+            .iter()
+            .position(|row| row.file == *owner_file && row.span_lo == *owner_lo)
+            .map(|def| def as DefId)
+        else {
+            continue;
+        };
+        let module = res.module_of(owner);
+        let Ok((target, name)) = resolve_leaf(res, store, module, &Vis::Private, leaf) else { continue };
+        let name = store.intern_str(&name);
+        if let Some(child) = target.module {
+            res.block_imports.push(BlockImport { owner, block: *block, name, target: child as DefId, ns: Namespace::Type });
+            // A module is a type-namespace name; its def is not an item, so the row
+            // keeps the module id and `nested_name` never answers it as a type.
+            res.block_imports.pop();
+            let _ = child;
+        }
+        for def in target.defs {
+            for ns in import_namespaces(res, store, def) {
+                res.block_imports.push(BlockImport { owner, block: *block, name, target: def, ns });
+            }
+        }
+    }
+}
+
 fn resolve_imports(store: &mut Store, res: &mut Resolution, diags: &mut Diags) {
     let written: Vec<(ModuleId, Vis, UseLeaf)> = res
         .modules
@@ -9902,6 +9971,31 @@ fn widening_error(store: &Store, def: DefId, name: &str) -> PathError {
     }
 }
 
+/// The namespaces a `use` binds an item in: a struct is a type, a unit struct is a
+/// type and a value, and a function, a method and a module-level `const` are values.
+///
+/// A type alias is a type-namespace name; an import binds it and a use of the bound
+/// name expands through the alias like a path does. A `pub type First<T> = <T as
+/// Pair>::First;` imported and used with a concrete argument is `serde_core`'s
+/// `First`. A `trait` is a type-namespace name like a struct, and a row this pass
+/// synthesised has no `TRAIT` kind, so the trait table decides for it.
+fn import_namespaces(res: &Resolution, store: &Store, def: DefId) -> Vec<Namespace> {
+    let mut namespaces: Vec<Namespace> = Vec::new();
+    match kind_of(store, def) {
+        def_kind::STRUCT | def_kind::UNION | def_kind::ENUM | def_kind::TRAIT => namespaces.push(Namespace::Type),
+        def_kind::FN | def_kind::METHOD | def_kind::CONST => namespaces.push(Namespace::Value),
+        def_kind::ALIAS => namespaces.push(Namespace::Type),
+        _ => {}
+    }
+    if !namespaces.contains(&Namespace::Type) && res.traits.iter().any(|decl| decl.def == def) {
+        namespaces.push(Namespace::Type);
+    }
+    if res.unit_structs.contains(&def) && !namespaces.contains(&Namespace::Value) {
+        namespaces.push(Namespace::Value);
+    }
+    namespaces
+}
+
 fn bind_item(
     store: &mut Store,
     res: &mut Resolution,
@@ -9920,30 +10014,7 @@ fn bind_item(
             // every one of them, as rustc does. A module-level `const` and a
             // `static` are values like a function: a crate that keeps its tables in
             // one module reads them through a `use` as often as through a path.
-            let mut namespaces: Vec<Namespace> = Vec::new();
-            match kind_of(store, def) {
-                def_kind::STRUCT | def_kind::UNION | def_kind::ENUM | def_kind::TRAIT => namespaces.push(Namespace::Type),
-                def_kind::FN | def_kind::METHOD | def_kind::CONST => namespaces.push(Namespace::Value),
-                // A type alias is a type-namespace name; an import binds it and a
-                // use of the bound name expands through the alias like a path does.
-                // A `pub type First<T> = <T as Pair>::First;` imported and used with
-                // a concrete argument is `serde_core`'s `First`, and the projection
-                // normalise reads it once the self type is settled.
-                def_kind::ALIAS => namespaces.push(Namespace::Type),
-                _ => {}
-            }
-            // A `trait` is a type-namespace name like a struct: `use core::fmt::Display;`
-            // binds it, and rustc lets a trait be imported and re-exported. A row
-            // this pass synthesised has no `TRAIT` kind, so the trait table is what
-            // decides for it; a declared one is already in the namespace above, and
-            // pushing it twice would bind the name twice and turn the next import of
-            // it into a duplicate.
-            if !namespaces.contains(&Namespace::Type) && res.traits.iter().any(|decl| decl.def == def) {
-                namespaces.push(Namespace::Type);
-            }
-            if res.unit_structs.contains(&def) {
-                namespaces.push(Namespace::Value);
-            }
+            let namespaces = import_namespaces(res, store, def);
             if namespaces.is_empty() {
                 // Every def a `use` can name has a namespace: a module binds
                 // through `target.module` above, and a function, a type, a trait
@@ -10721,6 +10792,7 @@ pub fn register(
     const_fns: ConstFns,
     externs: &Externs,
     hoisted: &[(Span, (FileId, u32), Option<(FileId, u32)>)],
+    block_uses: &[(busty_syntax::UseLeaf, (FileId, u32), Option<(FileId, u32)>)],
     diags: &mut Diags,
 ) -> Resolution {
     // The items a body declared — their span, and the def of the item that
@@ -10748,6 +10820,7 @@ pub fn register(
         builtins: Builtins::default(),
         nested: HashMap::new(),
         block_scoped: HashMap::new(),
+        block_imports: Vec::new(),
         modules: ModuleTree { modules: vec![Module {
             def: None,
             parent: None,
@@ -10887,6 +10960,14 @@ pub fn register(
     // 2. The imports, now that every module and item exists. A `use` is resolved
     //    against the tree and written into the importing module's own namespaces.
     resolve_imports(store, &mut res, diags);
+    // 2a. The imports a *block* declares, which are names the block's own items
+    //     see: rustc gives a block's `use` the block's scope, and an item written
+    //     beside it — its signature and its body both — resolves against them. They
+    //     are statements, so nothing above this line has met them. Resolved with the
+    //     same `resolve_leaf` the module's imports use, and bound nowhere the module
+    //     can see: a leaf that does not resolve is the checker's to report per body,
+    //     so nothing is said about it here.
+    bind_block_imports(store, &mut res, block_uses);
     if diags.has_errors() {
         sort_places(&mut res);
         return res;
@@ -11396,7 +11477,12 @@ pub fn register(
         }
         let Some(value) = c.value.clone() else { continue };
         let span = store.defs.get(*def as usize).map(|row| Span::new(row.file, row.span_lo, 0)).unwrap_or(Span::DUMMY);
-        let scope = Scope::plain(&[], None);
+        // The constant's own scope, block included: a `static` a body declares names
+        // the types that body's `use` declarations brought into it, exactly as a
+        // nested `fn`'s signature does.
+        let scope = Scope::plain(&[], None)
+            .owned(res.nested.get(def).copied())
+            .within(res.block_scoped.get(def).copied());
         let what = format!("the type of `{}`", c.name);
         if let Some(ty) = ty_of(store, &mut res, *module, &c.ty, &scope, &what, span, diags) {
             // A `static`'s initialiser is evaluated here, at the item: the value
@@ -11407,7 +11493,11 @@ pub fn register(
                 false => (None, None),
                 true => {
                     let mut seen = vec![*def];
-                    match const_data::fold(store, &mut res, *module, ty, &value, &mut seen) {
+                    // The constant's own scope, read before the fold borrows the
+                    // resolver mutably: a `static` a body declares names what the
+                    // block around it declared or imported.
+                    let (owner, block) = (res.nested.get(def).copied(), res.block_scoped.get(def).copied());
+                    match const_data::fold(store, &mut res, *module, ty, &value, &mut seen, owner, block) {
                         Ok(data) => (Some(data), None),
                         Err(LenMiss::Refused(reason)) => (None, Some(reason)),
                         Err(LenMiss::Waiting) => (None, Some("an initialiser this pass could not settle".to_owned())),
@@ -15281,7 +15371,15 @@ fn ty_of(
                     }
                 }
             } else {
-                res.lookup_type(store, module, name)
+                // The same rule the unapplied path follows: a name the enclosing
+                // body declares answers first. Without it `AtomicPtr<()>` written
+                // beside the block that imported it read only the module's names,
+                // which is why a `use` in a block reached a bare `NonZeroU32` and
+                // never a generic type at all.
+                scope
+                    .owner
+                    .and_then(|owner| res.nested_name(store, module, name, Namespace::Type, owner, &scope.blocks))
+                    .or_else(|| res.lookup_type(store, module, name))
             };
             let Some(def) = resolved else {
                 diags.error(Code::TYPE_NOT_FOUND, span, format!("cannot find type `{name}` in this scope: {what}"));
