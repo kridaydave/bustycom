@@ -12,7 +12,7 @@
 //! accepts must be one rustc evaluates the same way.
 
 use busty_store::{AdtKind, ConstData, DefId, ElemTy, FieldName, IntTy, Store, Ty};
-use busty_syntax::{BodyTree, ExprKind, ExprTree, StmtForm, TySrc, UnOp};
+use busty_syntax::{BodyTree, ExprKind, ExprTree, StmtForm, UnOp};
 
 use crate::{LenMiss, LenVal, ModuleId, Namespace, Resolution};
 
@@ -456,11 +456,15 @@ fn expr(
                 // link time. `memchr` writes `detect as *mut ()` in a `static`'s
                 // initialiser, which is this arm; the module-level spelling of the
                 // same thing has been a value since a function's address became one.
+                // The checker already judged this cast — `castable` plus the
+                // signature comparison — and the emitter is what places an address.
+                // A `fn` pointer or a raw pointer slot gets a `ptr` relocation to the
+                // function's own symbol; an integer slot is refused there by name. The
+                // target type is not read here because a cast through an alias
+                // (`memchr`'s `type Fn = *mut ()`) is a `TySrc::Named` and this
+                // folder has no scope to expand it in.
                 if matches!(value, ConstData::FnAddr(_)) {
-                    return match cast.ty {
-                        TySrc::Ptr { .. } | TySrc::Int(_) => Ok(value),
-                        _ => Err(LenMiss::Refused("a function's address cast to that type".to_owned())),
-                    };
+                    return Ok(value);
                 }
                 let value = len_of(&value).ok_or_else(|| LenMiss::Refused("an operand that is not a number".to_owned()))?;
                 let target = cast_int(&cast.ty).unwrap_or(ctx.hint);
@@ -1083,7 +1087,10 @@ fn associated_fn(
         }
         return None;
     }
-    let ty_def = res.item_path(store, ctx.module, qualifier, false, Namespace::Type, span).ok()?;
+    // The type a name is qualified by is looked up exactly as a bare name is: the
+    // block's own declarations and imports first. `memchr` writes
+    // `AtomicPtr::new(detect as Fn)` where `AtomicPtr` is the arm's import.
+    let ty_def = name_in(store, res, ctx, qualifier, Namespace::Type, span)?;
     let method = res.method(ty_def, name)?;
     if method.receiver.is_some() {
         return None;
