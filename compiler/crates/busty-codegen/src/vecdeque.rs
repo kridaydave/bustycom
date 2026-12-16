@@ -12,6 +12,7 @@
 //! `0, 1, … len - 1`, which is the same walk a linear one gets.
 
 use busty_mir::{Local, Operand};
+use crate::irwrite;
 use busty_store::{BuiltinKind, Intrinsic, Ty};
 
 use crate::{align_of, size_of, value_of, CodegenItem, TempCounter};
@@ -149,6 +150,24 @@ pub fn emit(
             let option_ty = item.llvm(dest_ty);
             let present = temps.next();
             ir.push_str(&format!("  %{present} = icmp ne i32 %{answer}, 0\n"));
+            // An option whose payload leaves a bit pattern unused *is* that payload:
+            // `None` is the pattern, and the empty answer is the only place it is
+            // written. The slot starts zeroed so no path reads a value the runtime
+            // did not write.
+            if let Some(niche) = busty_store::option_niche(dest_ty) {
+                if elem_ty != "void" {
+                    ir.push_str(&format!("  store {elem_ty} zeroinitializer, ptr %{out}\n"));
+                }
+                let value = temps.next();
+                ir.push_str(&format!("  %{value} = load {elem_ty}, ptr %{out}\n"));
+                let none = crate::niche_none_text(item, option_ty.as_str(), niche);
+                let chosen = temps.next();
+                ir.push_str(&format!(
+                    "  %{chosen} = select i1 %{present}, {elem_ty} %{value}, {elem_ty} {none}\n"
+                ));
+                store_result(ir, &option_ty, &irwrite::ssa(&chosen));
+                return Ok(());
+            }
             let (some_bb, none_bb, join_bb) = (temps.next(), temps.next(), temps.next());
             ir.push_str(&format!("  br i1 %{present}, label %{some_bb}, label %{none_bb}\n"));
             ir.push_str(&format!("{none_bb}:\n"));
