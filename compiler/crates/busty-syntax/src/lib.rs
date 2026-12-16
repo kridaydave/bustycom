@@ -468,9 +468,9 @@ pub enum Cfg {
 /// the GNU C library, a 64-bit little-endian pointer, and `panic = "unwind"` (a
 /// panic here runs the frames' drop glue and ends the process with `exit(101)`;
 /// there is no `catch_unwind` to resume into). `debug_assertions`
-/// is set because it is true of this build in the way it matters: the assert macros
-/// are always expanded, so a crate gated on `#[cfg(debug_assertions)]` and this
-/// build agree about which checks happen.
+/// follows `-C debug-assertions`, as the three `debug_assert*` macros do, so a
+/// crate gated on `#[cfg(debug_assertions)]` and a check written with
+/// `debug_assert!` cannot disagree about which of them runs in one build.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CfgSet {
     names: Vec<String>,
@@ -494,7 +494,7 @@ impl Default for CfgSet {
 /// one to, so it is not the standard library's unwind either, but a crate gated on
 /// `#[cfg(panic = "abort")]` — which asks whether destructors run — gets the
 /// truthful answer. `debug_assertions` is set for the same kind of reason — the
-/// assert macros here are always expanded, so a crate gated on
+/// `debug_assert*` macros here follow the same flag, so a crate gated on
 /// `#[cfg(debug_assertions)]` and this build agree about which checks happen.
 pub fn host_cfg_lines() -> Vec<String> {
     const ARCH: &str = if cfg!(target_arch = "x86_64") {
@@ -10844,7 +10844,10 @@ impl BuiltinExpansion {
                 // static falls through to the formatter below, whose arguments are
                 // the expanded ones.
                 if !*leading_colon && path.len() == 1 && PRELUDE_MACROS.contains(&path[0].as_str()) {
-                    if let Some(kind) = builtin_prelude_macro(&path[0], tokens, expr.span, diags) {
+                    let debug_assertions = self.cfg.holds(&Cfg::Name("debug_assertions".to_owned()));
+                    if let Some(kind) =
+                        builtin_prelude_macro(&path[0], tokens, expr.span, *from_expansion, debug_assertions, diags)
+                    {
                         return match self.expand_fragment(&path[0], keep(kind), diags, failed, depth) {
                             Some(tree) => tree,
                             None => {
@@ -13029,8 +13032,10 @@ const PRELUDE_MACROS: &[&str] = &[
 ///
 /// rustc reads a panic's or an assert's message as a *format string*: a `{}` there
 /// is a placeholder whose argument is missing (`E0308`) and a lone brace is an
-/// invalid format string. A static message has no escapes and no arguments, so the
-/// two cases are refused by name rather than printed as the braces themselves.
+/// invalid format string. A message with neither brace is a static string and needs
+/// no arguments, which is the cheap path; one that holds a brace goes through the
+/// format reader, which is where a lone `{` is refused as the invalid format string
+/// it is and a `{}` with no argument is refused for the argument it never had.
 fn brace_in_static_message(text: &str) -> bool {
     text.contains('{') || text.contains('}')
 }
@@ -13238,7 +13243,14 @@ fn builtin_asm_macro(tokens: &proc_macro2::TokenStream, span: Span, diags: &mut 
     }
 }
 
-fn builtin_prelude_macro(name: &str, tokens: &proc_macro2::TokenStream, span: Span, diags: &mut Diags) -> Option<ExprKind> {
+fn builtin_prelude_macro(
+    name: &str,
+    tokens: &proc_macro2::TokenStream,
+    span: Span,
+    from_expansion: bool,
+    debug_assertions: bool,
+    diags: &mut Diags,
+) -> Option<ExprKind> {
     use syn::parse::Parser;
     let refuse = |diags: &mut Diags, message: String| {
         diags.error(busty_diag::Code::UNSUPPORTED, span, message);
@@ -13404,23 +13416,28 @@ fn builtin_prelude_macro(name: &str, tokens: &proc_macro2::TokenStream, span: Sp
                     (condition, failed_as)
                 }
             };
-            // An optional message: a literal, or `"{:?}"`-style formatting this
-            // build cannot honour — refused by name rather than dropped.
-            let message = match written.next() {
-                None => failed_as.to_owned(),
-                Some(syn::Expr::Lit(syn::ExprLit { lit: syn::Lit::Str(text), .. }))
-                    if written.next().is_none() && !brace_in_static_message(&text.value()) =>
+            // The optional message is a *format string*, as it is in rustc: a
+            // message with no placeholder carries its text and one that names
+            // placeholders carries their values, which the panic sink formats the
+            // way `panic!("…{}…", x)` does. `debug_assert!(V::BYTES <= 32, "vector
+            // is {} bytes", n)` is the shape this exists for.
+            let arguments: Vec<&syn::Expr> = written.collect();
+            let failed = match arguments.as_slice() {
+                [] => ExprTree { span, kind: ExprKind::Panic { message: failed_as.to_owned() } },
+                [syn::Expr::Lit(syn::ExprLit { lit: syn::Lit::Str(text), .. })]
+                    if !brace_in_static_message(&text.value()) =>
                 {
-                    text.value()
+                    ExprTree { span, kind: ExprKind::Panic { message: text.value() } }
                 }
-                Some(syn::Expr::Lit(syn::ExprLit { lit: syn::Lit::Str(text), .. })) => {
-                    refuse(
-                        diags,
-                        format!("`{name}!` with a message that carries a brace: rustc reads the message as a format string, and this build's static message has no escapes ({})", text.value()),
-                    );
-                    return None;
+                [syn::Expr::Lit(syn::ExprLit { lit: syn::Lit::Str(text), .. }), values @ ..] => {
+                    let format = text.value();
+                    let values: Vec<ExprTree> = values.iter().map(|value| tree(value)).collect();
+                    let Some((pieces, specs)) = format_pieces(&format, &values, name, from_expansion, span, diags) else {
+                        return None;
+                    };
+                    ExprTree { span, kind: ExprKind::Fmt(Box::new(FmtExpr { target: FmtTarget::Panic, pieces, specs })) }
                 }
-                Some(_) => {
+                _ => {
                     refuse(
                         diags,
                         format!("a `{name}!` with a message that is not a single string literal: formatting is done by `println!`, not by a panic in this build"),
@@ -13428,15 +13445,29 @@ fn builtin_prelude_macro(name: &str, tokens: &proc_macro2::TokenStream, span: Sp
                     return None;
                 }
             };
-            let panic = ExprTree { span, kind: ExprKind::Panic { message } };
-            Some(ExprKind::If(Box::new(IfExpr {
+            let assert = ExprKind::If(Box::new(IfExpr {
                 cond: Box::new(failing),
                 then: BodyTree {
-                    stmts: vec![StmtTree { span, form: StmtForm::Expr(panic) }],
+                    stmts: vec![StmtTree { span, form: StmtForm::Expr(failed) }],
                     tail: None,
                 },
                 otherwise: None,
-            })))
+            }));
+            // `debug_assert!` and its two siblings are compiled out under
+            // `-C debug-assertions=off`, as rustc's are: the check stays written
+            // out (so its condition and its message are still checked, which rustc
+            // does too) under a condition this build knows is false.
+            if name.starts_with("debug_assert") && !debug_assertions {
+                return Some(ExprKind::If(Box::new(IfExpr {
+                    cond: Box::new(ExprTree { span, kind: ExprKind::Bool(false) }),
+                    then: BodyTree {
+                        stmts: vec![StmtTree { span, form: StmtForm::Expr(ExprTree { span, kind: assert }) }],
+                        tail: None,
+                    },
+                    otherwise: None,
+                })));
+            }
+            Some(assert)
         }
     }
 }
