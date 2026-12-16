@@ -6073,7 +6073,25 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
     //    macro produces items, and everything after this phase sees the items that
     //    exist rather than the invocations that made them.
     s.trace.push(Phase::Expand);
+    // A `mod name;` a macro writes names a real file, and the walk reads it. The
+    // items in it are positioned at that file's own offsets, which is what pairs a
+    // body's items with the body that declared them — one span per item, not one
+    // span per file — so the walk mints the file's id against the source map's
+    // length and the text is registered under it here, before anything reads a
+    // span into it.
+    s.expansion.set_file_base(Some(s.sources.len().min(usize::from(u16::MAX)) as u16));
     s.expansion.expand_file(&mut parsed.items, &mut s.diags);
+    s.expansion.set_file_base(None);
+    for (name, text, header) in s.expansion.read_files() {
+        let Some(file) = s.sources.add(name, text) else {
+            s.diags.error(Code::UNSUPPORTED, Span::DUMMY, "more than 65,535 source files");
+            break;
+        };
+        s.crate_files.push(file);
+        if !apply_inner_attrs(s, file, &header, " in a module file a macro named") {
+            break;
+        }
+    }
     // A call the expander could not honour is the end of the phase: the items it
     // would have written do not exist, so lowering what is there would report the
     // consequences (a missing function, a missing type) under a second code and
@@ -10671,6 +10689,7 @@ fn hoist_nested_items(s: &mut Session, items: &mut Vec<ItemTree>) {
     /// The items one item's bodies declare, and the ones those declare in turn: a
     /// nested item's own body is a body like any other, one owner deeper.
     fn hoist_item(s: &mut Session, item: &mut ItemTree) -> Vec<ItemTree> {
+        let scope = item.scope.clone();
         let mut found = Vec::new();
         match &mut item.data {
             ItemData::Fn(f) => body_of(s, f, key(item.span), &mut found),
@@ -10689,6 +10708,13 @@ fn hoist_nested_items(s: &mut Session, items: &mut Vec<ItemTree>) {
         }
         let mut out = Vec::new();
         for (mut nested, _block) in found {
+            // An item a body declares is written where the body's own item was
+            // written, so a macro call inside *its* body is in that item's scope:
+            // serde_core declares `struct VecVisitor` in one method and `tri!` in the
+            // `impl` beside it, and the macro is defined in another file.
+            if nested.scope.is_none() {
+                nested.scope = scope.clone();
+            }
             let deeper = hoist_item(s, &mut nested);
             out.push(nested);
             out.extend(deeper);
@@ -10812,7 +10838,13 @@ fn hoist_expanded_items(s: &mut Session, items: &mut Vec<ItemTree>) {
     ) -> Vec<(ItemTree, (FileId, u32), Option<(FileId, u32)>)> {
         let mut out = Vec::new();
         let mut take = |body: &busty_syntax::FnTree, owner: Span, out: &mut Vec<(ItemTree, (FileId, u32), Option<(FileId, u32)>)>| {
-            for (nested, block) in of_body(s, item, body, seen) {
+            for (mut nested, block) in of_body(s, item, body, seen) {
+                // The declaring item's scope is the scope the declared one is in,
+                // for the same reason as in `hoist_item`: a macro call in its body
+                // resolves from that scope, not from the file it happens to be in.
+                if nested.scope.is_none() {
+                    nested.scope = item.scope.clone();
+                }
                 out.push((nested, (owner.file, owner.lo), block));
             }
         };
