@@ -3391,7 +3391,7 @@ pub use crate::std::os::unix::ffi::OsStrExt;
     ("text", r#"pub mod str {
 // The trait `str::FromStr` is the floor's; `String` implements it, and a
 // crate that imports the trait by name is how it reaches `parse`.
-pub use crate::core::str::{Bytes, CharIndices, Chars, FromStr, ParseError, PeekableCharIndices, PeekableChars};
+pub use crate::core::str::{Bytes, CharIndices, Chars, EscapeDebug, FromStr, ParseError, PeekableCharIndices, PeekableChars};
 pub use crate::std::io::Utf8Error;
 use crate::std::result::Result;
 pub fn from_utf8(bytes: &[u8]) -> Result<&str, Utf8Error> {
@@ -3436,7 +3436,9 @@ loop {}
 }
 /// What an integer `parse` answers when the digits are not one, or not one
 /// of that width. rustc names the reason in a private field; this build
-/// carries a kind byte and the corpus reads only `is_err`.
+/// carries a kind byte: 0 empty, 1 a byte that is not a digit of the radix,
+/// 2 past the positive limit, 3 past the negative one — rustc's own four
+/// reachable `IntErrorKind`s, in the order its messages read.
 pub struct ParseIntError {
 kind: u8,
 }
@@ -3450,7 +3452,43 @@ impl ParseIntError {
 pub fn radix_error() -> ParseIntError {
 ParseIntError { kind: 1 }
 }
+/// The same constructor with the kind the parse found, so a `Display` of the
+/// error says the sentence rustc says: a magnitude past the width is "number
+/// too large" (or "too small" through a `-`), never "invalid digit".
+pub fn kind_error(kind: u8) -> ParseIntError {
+ParseIntError { kind }
 }
+}
+/// The sentence rustc's `Display` writes for each kind. The bytes are its
+/// own, because a program that prints a failed parse compares them.
+impl crate::core::fmt::Display for ParseIntError {
+fn fmt(&self, f: &mut crate::core::fmt::Formatter) -> crate::core::fmt::Result {
+f.write_str(match self.kind {
+0 => "cannot parse integer from empty string",
+2 => "number too large to fit in target type",
+3 => "number too small to fit in target type",
+_ => "invalid digit found in string",
+});
+crate::core::fmt::Result::Ok(())
+}
+}
+/// rustc prints the private `IntErrorKind` by name — `ParseIntError { kind:
+/// InvalidDigit }` — and so does this.
+impl crate::core::fmt::Debug for ParseIntError {
+fn fmt(&self, f: &mut crate::core::fmt::Formatter) -> crate::core::fmt::Result {
+f.write_str(match self.kind {
+0 => "ParseIntError { kind: Empty }",
+2 => "ParseIntError { kind: PosOverflow }",
+3 => "ParseIntError { kind: NegOverflow }",
+_ => "ParseIntError { kind: InvalidDigit }",
+});
+crate::core::fmt::Result::Ok(())
+}
+}
+/// `ParseIntError` is an error type in rustc, and a conversion into
+/// `Box<dyn Error>` needs it to be one here too: `?` on a failed `parse` in a
+/// body returning `Box<dyn Error>` is exactly this impl.
+impl crate::core::error::Error for ParseIntError {}
 }
 "#),
     // process
@@ -4110,18 +4148,20 @@ saturating_signed!(i32);
 saturating_signed!(i64);
 saturating_signed!(i128);
 saturating_signed!(isize);
-/// The magnitude a radix parse reads from `bytes[from..]`, or `None` for a
-/// byte that is not a digit of `radix`, an empty digit string, or a value
-/// past `limit`.
+/// The magnitude a radix parse reads from `bytes[from..]`, or the error kind
+/// that stopped it: 0 for an empty digit string, 1 for a byte that is not a
+/// digit of `radix`, 2 for a value past `limit`.
 ///
 /// One digit loop for all twelve widths: a digit is `0-9`, `a-z` or `A-Z`
 /// below the radix, the accumulator is a `u128` because the widest value a
 /// parse can read is one, and the width's own limits are the caller's
 /// `limit`. rustc panics on a radix outside `2..=36`; this answers the
-/// error, which is what a caller that wrote one meant.
-fn radix_magnitude(bytes: &[u8], from: usize, radix: u32, limit: u128) -> Option<u128> {
+/// error, which is what a caller that wrote one meant. The kind is returned
+/// rather than folded into one "did not parse" so the error a program prints
+/// says rustc's sentence for the reason it actually failed.
+fn radix_magnitude(bytes: &[u8], from: usize, radix: u32, limit: u128) -> Result<u128, u8> {
 if radix < 2 || radix > 36 {
-return None;
+return Err(1);
 }
 let mut acc: u128 = 0;
 let mut i: usize = from;
@@ -4134,27 +4174,30 @@ let d: u32 = if b >= 48 && b <= 57 {
 } else if b >= 97 && b <= 122 {
 (b - 97) as u32 + 10
 } else {
-return None;
+return Err(1);
 };
 if d >= radix {
-return None;
+return Err(1);
 }
 let Some(scaled) = acc.checked_mul(radix as u128) else {
-return None;
+return Err(2);
 };
 let Some(summed) = scaled.checked_add(d as u128) else {
-return None;
+return Err(2);
 };
 if summed > limit {
-return None;
+return Err(2);
 }
 acc = summed;
 i += 1;
 }
 if i == from {
-return None;
+// No digit was read. An empty text is rustc's empty-string kind; a lone
+// `-` or `+` is its invalid digit, which is why the sign's offset matters
+// rather than only the count.
+return Err(if from == 0 { 0 } else { 1 });
 }
-Some(acc)
+Ok(acc)
 }
 /// The twelve `from_str_radix` bodies: one per width, because the limit a
 /// magnitude is judged against is the width's own, and a negative value's
@@ -4180,8 +4223,14 @@ if negative && !$signed {
 return Err(ParseIntError::radix_error());
 }
 let limit: u128 = if negative { $max_neg } else { $max_pos };
-let Some(mag) = radix_magnitude(bytes, from, radix, limit) else {
-return Err(ParseIntError::radix_error());
+let mag = match radix_magnitude(bytes, from, radix, limit) {
+Ok(mag) => mag,
+Err(kind) => {
+// A magnitude past the limit reads "too small" through a `-`, as
+// rustc's negative kinds do; every other kind is the parse's own.
+let kind = if kind == 2 && negative { 3 } else { kind };
+return Err(ParseIntError::kind_error(kind));
+}
 };
 if negative {
 Ok((mag as $int).wrapping_neg())
@@ -6389,6 +6438,7 @@ pub const TEXT_NAMES: &[&str] = &[
     "Utf8Error",
     "Chars",
     "CharIndices",
+    "EscapeDebug",
     "PeekableChars",
     "PeekableCharIndices",
     "Bytes",
@@ -6401,6 +6451,7 @@ pub const TEXT_NAMES: &[&str] = &[
     "chars",
     "char_indices",
     "bytes",
+    "escape_debug",
     "parse",
     "split",
     "is_char_boundary",
@@ -8350,6 +8401,13 @@ pub fn classify(
     if core_str_module.is_some() && core_from_utf8_unchecked.is_none() {
         missing.push("from_utf8_unchecked in `core::str`".to_owned());
     }
+    // `EscapeDebug`'s one escape question, beside `from_utf8_unchecked` and for the
+    // same reason: a crate that never reaches `core::str` has no module to look in,
+    // and a module that is there without this function is this compiler's fault.
+    let str_escape_kind = core_str_module.and_then(|core_str| res.lookup_value(store, core_str, "__busty_escape_kind"));
+    if core_str_module.is_some() && str_escape_kind.is_none() {
+        missing.push("__busty_escape_kind in `core::str`".to_owned());
+    }
     if !missing.is_empty() {
         for name in missing {
             diags.not_built(span, &format!("the prelude item `{name}`, which did not register"));
@@ -8423,6 +8481,7 @@ pub fn classify(
         (command_free, Intrinsic::CommandDrop.code()),
         (termination_exit, Intrinsic::ProcessExit.code()),
         (path_exists, Intrinsic::PathExists.code()),
+        (str_escape_kind.unwrap_or(0), Intrinsic::EscapeKind.code()),
         (path_is_dir, Intrinsic::PathIsDir.code()),
         (path_is_file, Intrinsic::PathIsFile.code()),
     ]

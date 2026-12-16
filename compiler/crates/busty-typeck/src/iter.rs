@@ -963,7 +963,7 @@ match name.as_str() {
         let builtins = &self.res.builtins;
         if builtins.bytes == Some(def) {
             Some(ElemTy::Int(IntTy::U8))
-        } else if builtins.chars == Some(def) {
+        } else if builtins.chars == Some(def) || builtins.str_escape_debug == Some(def) {
             Some(ElemTy::Char)
         } else if builtins.char_indices == Some(def) {
             Some(ElemTy::Tuple(self.store.intern_tuple(&[Ty::Int(IntTy::Usize), Ty::Char])))

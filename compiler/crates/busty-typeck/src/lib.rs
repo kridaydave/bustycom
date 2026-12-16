@@ -582,9 +582,13 @@ pub enum TExprKind {
     /// `()`, the unit value.
     Unit,
     /// `operand?`: the operand's `Ok` payload, or its `Err` returned from the
-    /// enclosing body. The error type is the body's own — this build has no
-    /// `From` conversion — and the checker is where that is enforced.
-    Try { operand: Box<TExpr>, ok: u32, err: u32 },
+    /// enclosing body. `convert` is the `From::from` that turns the operand's
+    /// error into the body's own when the two types differ — rustc's `?` is
+    /// `Err(From::from(e))`, so `"42".parse::<i64>()?` in a body returning
+    /// `Box<dyn Error>` is the floor's `impl From<E> for Box<dyn Error>`, built
+    /// from the concrete error by the unsizing coercion. `None` is the body's own
+    /// error type, which needs no call.
+    Try { operand: Box<TExpr>, ok: u32, err: u32, convert: Option<(DefId, Vec<Ty>)> },
     /// `for var in start..end { body }`: the counter is a local, incremented at
     /// the head so a `continue` still steps it. `reversed` is `(start..end).rev()`:
     /// the counter starts at the last value and steps down to `start`.
@@ -978,6 +982,12 @@ pub enum TExprKind {
     /// always the borrowed slice: a `Vec`'s buffer and an array by value are the
     /// next unit.
     BoxSliceFrom(Box<TExpr>),
+    /// A `Box<[T; N]>` where a `Box<[T]>` is wanted: rustc's unsizing of an owning
+    /// pointer. The box already owns one block of `N` elements, so the conversion
+    /// is the address it holds beside the length its *type* fixes — nothing is
+    /// allocated, copied or freed, and the pair is the block's one owner where the
+    /// box was.
+    BoxUnsize { value: Box<TExpr>, len: u64 },
     /// `Box::from(text)`: the boxed string, built from a `&str` view — one block
     /// holding a copy of the text's bytes, and the pair of words that owns it. The
     /// same allocation the boxed slice makes, over text rather than a slice.
@@ -2177,6 +2187,7 @@ fn shift_expr(expr: &mut TExpr) {
         | TExprKind::BoxSliceFrom(inner)
         | TExprKind::BoxStrFrom(inner)
         | TExprKind::VecFromSlice(inner) => shift_expr(inner),
+        TExprKind::BoxUnsize { value, .. } => shift_expr(value),
         TExprKind::BoxTake { place } => shift_place(place),
         TExprKind::Call { args, .. } => args.iter_mut().for_each(shift_expr),
         TExprKind::CallValue { callee, args } => {
@@ -6014,6 +6025,21 @@ impl<'a> Checker<'a> {
                         Some(Ty::Array { elem: got, .. }) if got == want
                     ) {
                         return Ok(self.representative(ty));
+                    }
+                }
+                // A `Box<[T; N]>` where a `Box<[T]>` is wanted: the value keeps its
+                // own type here so `coerce` can unsize it, for the same reason the
+                // array reference above keeps `&[T; N]`. The two are one rule over
+                // two pointers — a reference and an owning box — and the length
+                // that differs is the array's in both.
+                if let (Ty::BoxSlice { elem: want }, Ty::Box(row)) =
+                    (self.representative(expected), self.representative(ty))
+                {
+                    let pointee = self.store.pointee_of(row).map(|inner| self.representative(inner));
+                    if let Some(Ty::Array { elem: got, .. }) = pointee {
+                        if self.unify_elem(got, want).is_some() {
+                            return Ok(self.representative(ty));
+                        }
                     }
                 }
                 // A shared borrow of what the value holds where a mutable one was
@@ -10974,6 +11000,35 @@ self.is_place(base)
         Ty::Array { elem: ElemTy::Int(IntTy::U8), .. } if debug => {
             TFmtPart::SliceDbg { expr: Box::new(arg), elem: ElemTy::Int(IntTy::U8) }
         }
+        // A `Box<[u8]>` is that same pair once more, owning the block: rustc reaches
+        // it through `impl<T: Debug> Debug for Box<T>` and `[T]`'s own impl, so the
+        // element list is the pointee's and not a rendering of the box. This build
+        // formats `[u8]` and not every slice, so a boxed slice answers exactly where
+        // its pointee would and refuses where the pointee does.
+        Ty::BoxSlice { elem } => {
+            if !debug {
+                let name = format!("[{}]", self.ty_text(elem.ty(self.store)));
+                self.diags.error(
+                    Code::TRAIT_NOT_IMPLEMENTED,
+                    arg.span,
+                    format!("`{name}` doesn't implement `std::fmt::Display`: a slice is formatted with `{{:?}}`"),
+                );
+                return Err(());
+            }
+            match elem {
+                ElemTy::Int(IntTy::U8) => TFmtPart::SliceDbg { expr: Box::new(arg), elem },
+                other => {
+                    let name = self.ty_text(ty);
+                    let _ = other;
+                    refusal(
+                        self.diags,
+                        arg.span,
+                        &format!("formatting a `{name}` with `Debug` (this build formats `Box<[u8]>` and `&[u8]`, not every boxed slice)"),
+                    );
+                    return Err(());
+                }
+            }
+        }
         // A `&str` is the same two words a `&[u8]` slice is —
         // a pointer and a length — so a formatter writes it
         // through the same leaves rather than a second one. A `&mut str` is
@@ -14082,10 +14137,25 @@ self.is_place(base)
         let view = matches!(self.representative(want), Ty::Str)
             || (matches!(self.representative(value.ty), Ty::RefTo { .. })
                 && matches!(self.representative(want), Ty::Slice { .. }));
-        match view {
+        // A body answering `Box<[T]>` from a `Box<[T; N]>` is the same unsizing
+        // the annotation and the call argument make. It has to happen here rather
+        // than be left to the caller's coercion: the one-word box returned where
+        // the signature promises the two-word pair hands back a length read out of
+        // whatever followed the address — a program that prints, and prints a
+        // number that means nothing.
+        match view || self.unsizes_a_box(want, value.ty) {
             true => self.coerce(span, want, value),
             false => Ok(value),
         }
+    }
+
+    /// Whether a value of `have` is a `Box<[T; N]>` that the position's `Box<[T]>`
+    /// unsizes: the one coercion an owning pointer makes. The sites that have to
+    /// keep the value's own type so `coerce` can convert it (`expect`) and the ones
+    /// that convert it where no `coerce` runs (a body's tail, an assignment) ask
+    /// this one question, so the shape has one name rather than three.
+    fn unsizes_a_box(&self, want: Ty, have: Ty) -> bool {
+        matches!(self.representative(want), Ty::BoxSlice { .. }) && matches!(self.representative(have), Ty::Box(_))
     }
 
     fn coerce(&mut self, span: Span, expected: Ty, found: TExpr) -> Result<TExpr, ()> {
@@ -14273,6 +14343,28 @@ self.is_place(base)
                     ty: expected,
                     span,
                     kind: TExprKind::MakeSlice { place, mutable: want_mut, elem: want, len },
+                })
+            }
+            // A `Box<[T; N]>` where a `Box<[T]>` is wanted: rustc's unsizing of an
+            // owning pointer, and the arm above one pointer over. The box already
+            // owns one block of `N` elements, so the conversion writes the length
+            // its type fixes beside the address it holds — nothing moves, nothing
+            // is copied, and the block's one owner is the pair. The elements are
+            // the same question as the reference's (`Box<[u8; 3]>` into a
+            // `Box<[u16]>` is E0308), and a box already holding a slice is its own
+            // two words and has nothing to unsize.
+            (Ty::BoxSlice { elem: want }, Ty::Box(row)) => {
+                let pointee = self.store.pointee_of(row).map(|inner| self.representative(inner));
+                let Some(Ty::Array { elem: got, len }) = pointee else {
+                    return self.mismatch(span, expected, self.representative(found.ty));
+                };
+                let Some(elem) = self.unify_elem(got, want) else {
+                    return self.mismatch(span, expected, self.representative(found.ty));
+                };
+                Ok(TExpr {
+                    ty: Ty::BoxSlice { elem },
+                    span,
+                    kind: TExprKind::BoxUnsize { value: Box::new(found), len },
                 })
             }
             // `&mut String` where a `&mut str` is wanted: rustc's `DerefMut`, the
@@ -15242,7 +15334,11 @@ self.is_place(base)
         // bridge below re-takes when it re-checks the receiver, so the bridge
         // starts from the borrows the call found rather than the ones it made.
         let borrows_before = self.borrows.len();
-        let receiver_expr = self.check_expr(receiver_arg, None)?;
+        // The receiver is an argument position, so a borrow of a temporary widens
+        // here as it does in any other argument: `Display::fmt(&s.escape_debug(),
+        // f)` borrows a value the call itself made, and the borrow lives exactly as
+        // long as the call does.
+        let receiver_expr = self.check_expr_temp_ok(receiver_arg, None)?;
         let receiver_ty = self.representative(receiver_expr.ty);
         // The reference written here is the call's receiver and not a binding: it
         // lives for the call, exactly as the one a method call's autoref builds
@@ -16963,7 +17059,7 @@ self.is_place(base)
                 return Ok(call);
             }
         }
-        if matches!(name, "char_indices" | "chars" | "bytes") && args.is_empty() {
+        if matches!(name, "char_indices" | "chars" | "bytes" | "escape_debug") && args.is_empty() {
             if let Some(call) = self.probe_borrowing(|c| c.str_iter_call(receiver, name, span))? {
                 return Ok(call);
             }
@@ -17724,6 +17820,49 @@ self.is_place(base)
                     ),
                 );
                 return Err(());
+            }
+        }
+        // `x.clone()` on a `Box<[T]>`: rustc's `impl<T: Clone> Clone for Box<[T]>`
+        // copies the elements into a **fresh** block, so the clone owns its own
+        // bytes and the original keeps its. The copy is read from the pair the box
+        // holds, where it lies: reading the elements out as a value would copy a
+        // header out of storage the original still frees. A boxed slice has no
+        // per-element clone to call here, so the copy is the bytes of elements that
+        // copy by reading them — an element that owns storage would be two owners
+        // of it, and is refused rather than copied.
+        if name == "clone" && args.is_empty() {
+            if let Ty::BoxSlice { elem } = base_ty {
+                let element = elem.ty(self.store);
+                if self.owns_a_read_value(element) {
+                    refusal(
+                        self.diags,
+                        span,
+                        &format!(
+                            "a `clone` of a box of a slice of `{}` (the copy is a block of the elements' bytes, and an element that owns storage would be two owners of it)",
+                            self.shown(element)
+                        ),
+                    );
+                    return Err(());
+                }
+                let place = match &receiver_expr.kind {
+                    TExprKind::Local(local) => Some(TPlace { local: *local, projections: Vec::new() }),
+                    TExprKind::Read { place } => Some(place.clone()),
+                    _ => None,
+                };
+                let Some(place) = place else {
+                    refusal(
+                        self.diags,
+                        span,
+                        "a `clone` of a box of a slice that is not a place (bind the box to a `let` first, because its elements are copied where they lie)",
+                    );
+                    return Err(());
+                };
+                let view = TExpr {
+                    ty: Ty::Slice { elem, mutable: false },
+                    span,
+                    kind: TExprKind::MakeSlice { place, mutable: false, elem, len: 0 },
+                };
+                return Ok(TExpr { ty: base_ty, span, kind: TExprKind::BoxSliceFrom(Box::new(view)) });
             }
         }
         // `clone` on a tuple is rustc's builtin `Clone`: element by element, which
@@ -22259,16 +22398,14 @@ self.is_place(base)
         Ok(TExpr { ty, span, kind: TExprKind::Move { place } })
     }
 
-    /// `for x in … { … }`, over a range or over a slice. Both are lowered with the
-    /// loop machinery `while` already uses; what is new is the step at the head
-    /// `operand?`: the operand must be a `Result<T, E>` whose `E` is the enclosing
-    /// body's own error type, and the expression's type is `T`.
-    ///
-    /// rustc reaches this through the `Try` trait and converts the error with
-    /// `From`; this build has no trait impls for a std type, so the two error types
-    /// have to be the same one and a program that would have converted is refused
-    /// with the code rustc gives a `?` whose error does not convert.
-    fn check_try(&mut self, inner: &ExprTree, span: Span) -> Result<TExpr, ()> {
+    /// `operand?`: the operand must be a `Result<T, E>`, and the expression's type
+    /// is `T`. The error `E` is converted into the enclosing body's own with
+    /// `From::from` — rustc's desugaring is `Err(From::from(e))` — when the two
+    /// differ, and the conversion is looked up in the impl rows: a pair no impl
+    /// covers is refused with the code rustc gives a `?` whose error does not
+    /// convert. `expected` is the type the position wants, which settles an open
+    /// payload (`let n: i64 = "42".parse()?`) and nothing else.
+    fn check_try(&mut self, inner: &ExprTree, span: Span, expected: Option<Ty>) -> Result<TExpr, ()> {
         let operand = self.check_expr(inner, None)?;
         let ty = self.representative(operand.ty);
         let name = self.ty_text(ty);
@@ -22342,7 +22479,7 @@ self.is_place(base)
                     .variant_field_tys(def, &[], ok)
                     .and_then(|fields| fields.into_iter().next())
                     .unwrap_or(Ty::Unit);
-                let kind = TExprKind::Try { operand: Box::new(operand), ok, err };
+                let kind = TExprKind::Try { operand: Box::new(operand), ok, err, convert: None };
                 return Ok(TExpr { ty: payload, span, kind });
             }
         }
@@ -22382,25 +22519,69 @@ self.is_place(base)
             return Err(());
         }
         // The error types are compared as types, not unified: an open variable on
-        // either side is a program whose error type the source has not written,
-        // which is the `From` conversion this build does not have.
-        if self.representative(error_ty) != self.representative(ret_args[1]) {
-            self.diags.error(
-                Code::TRAIT_NOT_IMPLEMENTED,
-                span,
-                format!(
-                    "the `?` operator could not convert the error: this build has no `From` impl, so the `Err` type must be the body's own (found `{}`, the body returns `{}`)",
-                    self.shown(error_ty),
-                    self.shown(ret_args[1])
-                ),
-            );
-            return Err(());
-        }
+        // either side is a program whose error type the source has not written.
+        // When they differ, the conversion rustc inserts is `From::from`, proved
+        // the way `x.into()` at a position of the return's error type is proved —
+        // from the impl rows, so the floor's blanket `impl From<E> for
+        // Box<dyn Error>` is what makes a concrete error convertible and nothing
+        // else is. No impl for the pair is the refusal, in rustc's own words.
+        let found_err = self.representative(error_ty);
+        let ret_err = self.representative(ret_args[1]);
+        let convert = if found_err == ret_err {
+            None
+        } else {
+            match self.try_from_callee(found_err, ret_err, span) {
+                Some(callee) => Some(callee),
+                None => {
+                    self.diags.error(
+                        Code::TRAIT_NOT_IMPLEMENTED,
+                        span,
+                        format!(
+                            "the `?` operator could not convert the error: the standard library has no `From` impl for this pair (found `{}`, the body returns `{}`)",
+                            self.shown(error_ty),
+                            self.shown(ret_args[1])
+                        ),
+                    );
+                    return Err(());
+                }
+            }
+        };
         let ok = self.variant_index(prelude.result, "Ok").unwrap_or(0);
         let err = self.variant_index(prelude.result, "Err").unwrap_or(1);
-        let kind = TExprKind::Try { operand: Box::new(operand), ok, err };
-        let ty = self.expect(span, value_ty, None)?;
+        let kind = TExprKind::Try { operand: Box::new(operand), ok, err, convert };
+        // A `?` whose payload type nothing has named is the one place the
+        // position's type is evidence: `let n: i64 = "42".parse()?;` is rustc's
+        // `i64` parse, and the operand was checked before this position was read.
+        // Only an *open* payload takes the position's type — a payload that
+        // settled on its own is not the position's to rewrite.
+        let mut ty = self.expect(span, value_ty, None)?;
+        if matches!(ty, Ty::GenVar(_) | Ty::IntVar(_) | Ty::FloatVar(_)) {
+            if let Some(want) = expected {
+                ty = self.expect(span, ty, Some(want))?;
+            }
+        }
         Ok(TExpr { ty, span, kind })
+    }
+
+    /// The `From::from` a `?` operand's error needs to become the body's own: the
+    /// impl row that covers the pair, or `None` when nothing does — the direction
+    /// that must still refuse, `fn f() -> Result<(), String>` reached by a
+    /// `ParseIntError`.
+    fn try_from_callee(&mut self, found: Ty, ret: Ty, span: Span) -> Option<(DefId, Vec<Ty>)> {
+        let from_def = self.res.builtin_trait_def("From")?;
+        if !self.res.implements_args(self.store, ret, from_def, &[found], &[], &[]) {
+            return None;
+        }
+        let (method, inst) = self.conversion_method(ret, from_def, &[found], "from", span)?;
+        // The impl's own parameter is still open here — `from` takes the impl's
+        // `E`, and the impl was chosen by the return type alone. The error being
+        // converted is what settles it, the same unification `x.into()` gets from
+        // coercing its receiver, and the instance is read after this settles.
+        let sig = self.shape_of_sig(&method.sig, &inst);
+        let param = *sig.params.first()?;
+        self.expect(span, found, Some(param)).ok()?;
+        self.check_own_bounds(&method, &inst, span).ok()?;
+        Some((method.def, inst))
     }
 
     /// What a `for` loop over `ty` binds, when `ty` is a `ReadDir`: the
@@ -23336,6 +23517,7 @@ self.is_place(base)
         let def = match name {
             "char_indices" => self.res.builtins.char_indices,
             "bytes" => self.res.builtins.bytes,
+            "escape_debug" => self.res.builtins.str_escape_debug,
             _ => self.res.builtins.chars,
         };
         let Some(def) = def else { return Ok(None) };
@@ -25594,6 +25776,67 @@ self.is_place(base)
         }))
     }
 
+    /// `for b in s.bytes()` and `for c in s.chars()`: the two iterators a `&str`
+    /// has here, read as loop shapes rather than as values because the walk is the
+    /// buffer's own. `Ok(None)` for a receiver that is not text, so a **user**
+    /// method of the same name answers instead: proc-macro2's `Cursor::bytes`
+    /// returns a `core::str::Bytes` value, and the loop over that value is the
+    /// `for` head's own fallback rather than a text walk. Refusing here read the
+    /// method's name as the surface and would have refused every `bytes` a crate
+    /// writes for itself.
+    fn for_over_text_method(
+        &mut self,
+        binding: &Option<(String, Span, bool)>,
+        iter: &ExprTree,
+        span: Span,
+    ) -> Result<Option<TExprKind>, ()> {
+        let ExprKind::MethodCall(payload) = &iter.kind else { return Ok(None) };
+        let MethodCallExpr { receiver, name, args, .. } = &**payload;
+        if !args.is_empty() || !(name == "chars" || name == "bytes") {
+            return Ok(None);
+        }
+        // `a_string.chars()`: rustc reaches the `str` methods through `Deref`, and
+        // this build reads the same two words off the string. A `String` is read,
+        // never moved: the loop looks at its buffer, so a program that uses the
+        // string after the loop is ordinary Rust.
+        //
+        // Asking the receiver's type means checking it, and a receiver that is not
+        // text is checked again by the `for` head's own fallback — where the second
+        // check is the one that counts. So the first one's findings are rewound
+        // when it does not answer text: a diagnostic about the receiver would
+        // otherwise be reported twice, and a move it recorded would refuse a
+        // program whose only move is the one the fallback's walk makes.
+        let mark = self.diags.checkpoint();
+        let before = self.locals.clone();
+        let string = match self.text_method_receiver(receiver) {
+            Ok(string) if matches!(self.representative(string.ty), Ty::Str | Ty::StrMut) => string,
+            _ => {
+                self.diags.rewind(mark);
+                self.locals = before;
+                return Ok(None);
+            }
+        };
+        // A `&mut str` walks as the `str` it views: the loop only reads the
+        // bytes, and the write permission is the type's word.
+        let string = match self.representative(string.ty) {
+            Ty::StrMut => TExpr { ty: Ty::Str, ..string },
+            _ => string,
+        };
+        let body = TBlock { stmts: Vec::new(), tail: None, ty: Ty::Unit, diverges: false };
+        Ok(Some(if name == "chars" {
+            let var = self.open_loop_binding(binding, Ty::Char, span, false);
+            TExprKind::ForChars { label: None, var, string: Box::new(string), body }
+        } else {
+            let bytes = TExpr {
+                ty: Ty::Slice { elem: ElemTy::Int(IntTy::U8), mutable: false },
+                span: string.span,
+                kind: TExprKind::StrAsBytes(Box::new(string)),
+            };
+            let var = self.open_loop_binding(binding, Ty::Int(IntTy::U8), span, false);
+            TExprKind::ForSlice { label: None, var, slice: Box::new(bytes), by_ref: false, body }
+        }))
+    }
+
     /// `for (i, c) in s.char_indices()`: rustc's item is the pair `(usize, char)`,
     /// and this build binds the two halves as the byte offset and the scalar rather
     /// than building a tuple the body would then take apart — the loop is the pair
@@ -25905,6 +26148,8 @@ self.is_place(base)
                 // the pair apart where the walk hands it over.
                 return self.for_head_pattern(label, head, iter, body, span);
             }
+        } else if let Some(kind) = self.for_over_text_method(binding, iter, span)? {
+            kind
         } else if let Some((kind, prefix, before)) = self.for_over_slice_windows(binding, iter, span)? {
             // `for w in s.chunks(k)`: the binding is the subslice at the walk's
             // own index, read out inside the body before the crate's statements.
@@ -25953,49 +26198,6 @@ self.is_place(base)
                 let end = self.coerce(span, start_ty, end)?;
                 let var = self.open_loop_binding(binding, var_ty, span, true);
                 TExprKind::ForRange { label: None, var, start: Box::new(start), end: Box::new(end), inclusive: *inclusive, reversed: true, body: TBlock { stmts: Vec::new(), tail: None, ty: Ty::Unit, diverges: false } }
-            }
-            // `s.chars()` and `s.bytes()`: the two iterators a `&str` has here,
-            // read as loop shapes rather than as values because this build has no
-            // `Iterator` trait to carry one.
-            ExprKind::MethodCall(payload)
-                if payload.args.is_empty() && (payload.name == "chars" || payload.name == "bytes") =>
-            {
-                let MethodCallExpr { receiver, name, .. } = &**payload;
-                // `a_string.chars()`: rustc reaches the `str` methods through
-                // `Deref`, and this build reads the same two words off the string.
-                // A `String` is read, never moved: the loop looks at its buffer, so
-                // a program that uses the string after the loop is ordinary Rust.
-                let string = self.text_method_receiver(receiver)?;
-                if !matches!(self.representative(string.ty), Ty::Str | Ty::StrMut) {
-                    refusal(
-                        self.diags,
-                        span,
-                        &format!(
-                            "`{name}` on a `{}` (this build has it on `&str` and on a `String` that is a place)",
-                            self.shown(string.ty)
-                        ),
-                    );
-                    return Err(());
-                }
-                // A `&mut str` walks as the `str` it views: the loop only reads
-                // the bytes, and the write permission is the type's word.
-                let string = match self.representative(string.ty) {
-                    Ty::StrMut => TExpr { ty: Ty::Str, ..string },
-                    _ => string,
-                };
-                let body = TBlock { stmts: Vec::new(), tail: None, ty: Ty::Unit, diverges: false };
-                if name == "chars" {
-                    let var = self.open_loop_binding(binding, Ty::Char, span, false);
-                    TExprKind::ForChars { label: None, var, string: Box::new(string), body }
-                } else {
-                    let bytes = TExpr {
-                        ty: Ty::Slice { elem: ElemTy::Int(IntTy::U8), mutable: false },
-                        span: string.span,
-                        kind: TExprKind::StrAsBytes(Box::new(string)),
-                    };
-                    let var = self.open_loop_binding(binding, Ty::Int(IntTy::U8), span, false);
-                    TExprKind::ForSlice { label: None, var, slice: Box::new(bytes), by_ref: false, body }
-                }
             }
             // `for x in v.iter()`: rustc's item is `&T`, the same borrow `for x in
             // &v` binds, so the loop reads the elements where they are instead of
@@ -34535,6 +34737,13 @@ self.function_item_of(segments)
                 for (at, element) in elements.iter().enumerate() {
                     let hint = wanted_members.as_ref().and_then(|list| list.get(at)).copied();
                     let one = self.check_expr(element, hint)?;
+                    // A boxed array where the element's place wants a boxed slice
+                    // coerces in place, as it does in a `let`: the tuple holds the
+                    // pair, not the one-word box.
+                    let one = match hint {
+                        Some(want) if self.unsizes_a_box(want, one.ty) => self.coerce(span, want, one)?,
+                        _ => one,
+                    };
                     members.push(self.representative(one.ty));
                     checked.push(one);
                 }
@@ -36646,6 +36855,16 @@ self.function_item_of(segments)
                             }
                         }
                         let value = self.check_expr(value, Some(place_ty))?;
+                        // An assignment is a coercion site, and the one conversion
+                        // this build makes here is the box's: `a = Box::new([1u8, 2])`
+                        // on a `Box<[u8]>` binding writes the two-word pair. Without
+                        // it the one-word box is stored where the pair is expected,
+                        // and every later read of the length reads whatever followed
+                        // the address.
+                        let value = match self.unsizes_a_box(place_ty, value.ty) {
+                            true => self.coerce(span, place_ty, value)?,
+                            false => value,
+                        };
                         // `s.name = s.other` (and `s.name = s.name`): the write
                         // copies a value out of the very holder it writes into, so
                         // the old slot's release would free a buffer the new value
@@ -36849,7 +37068,7 @@ self.function_item_of(segments)
                 let block = self.check_block(body, expected, span)?;
                 (block.ty, TExprKind::Block(block))
             }
-            ExprKind::Try(inner) => return self.check_try(inner, span),
+            ExprKind::Try(inner) => return self.check_try(inner, span, expected),
             ExprKind::Return(value) => {
                 let mut ret = self.representative(self.ret);
                 // A closure that declared no return type holds an open slot, and a
@@ -38465,7 +38684,15 @@ impl Finalize<'_> {
             }
             TExprKind::StringViewTemporary { value, .. } => self.expr(value, false),
             TExprKind::Discriminant { value } => self.expr(value, false),
-            TExprKind::Try { operand, .. } => self.expr(operand, false),
+            TExprKind::Try { operand, convert, .. } => {
+                // The conversion is a call like any other: its arguments settle the
+                // impl's own parameter, so the body that answers it is an
+                // instantiation of the row rather than the row itself.
+                if let Some((callee, inst)) = convert {
+                    self.instantiate_callee(callee, inst, expr.span);
+                }
+                self.expr(operand, false);
+            }
             TExprKind::Int(value) => {
                 if negated_literal {
                     // `-128i8` is a negation of the literal 128: the range that
@@ -38526,6 +38753,7 @@ impl Finalize<'_> {
             // became; the value they name needs no further checking.
             TExprKind::FnItem(_) => {}
             TExprKind::BoxNew(inner) | TExprKind::BoxRetype(inner) | TExprKind::BoxSliceFrom(inner) | TExprKind::BoxStrFrom(inner) | TExprKind::VecFromSlice(inner) => self.expr(inner, false),
+            TExprKind::BoxUnsize { value, .. } => self.expr(value, false),
             TExprKind::BoxTake { .. } => {}
             TExprKind::CoerceFnPtr(inner) => self.expr(inner, false),
             TExprKind::CallValue { callee, args } => {
