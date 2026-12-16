@@ -31410,10 +31410,6 @@ self.is_place(base)
                     }
                     return Err(());
                 };
-                if path.len() > 2 {
-                    refusal(self.diags, *path_span, "a qualified variant path");
-                    return Err(());
-                }
                 let Some(field_tys) = self.variant_field_tys(def, &inst, variant) else { return Err(()) };
                 let declared = self.adt(def).and_then(|adt| adt.variants.get(variant as usize).cloned());
                 let tuple = declared.as_ref().is_some_and(|variant| variant.tuple);
