@@ -17594,7 +17594,8 @@ self.is_place(base)
                     "pop" => {
                         writer(self)?;
                         let value = through(&place, receiver_expr.ty);
-                        return Ok(TExpr { ty: Ty::Option { elem }, span, kind: TExprKind::VecPop(Box::new(value)) });
+                        let option = self.option_of_element(elem);
+                        return Ok(TExpr { ty: option, span, kind: TExprKind::VecPop(Box::new(value)) });
                     }
                     // `next_back` on the materialised iterator: the floor's
                     // `alloc::vec::IntoIter<T>` is the `Vec<T>` a chain materialised
@@ -17605,7 +17606,8 @@ self.is_place(base)
                     "next_back" => {
                         writer(self)?;
                         let value = through(&place, receiver_expr.ty);
-                        return Ok(TExpr { ty: Ty::Option { elem }, span, kind: TExprKind::VecPop(Box::new(value)) });
+                        let option = self.option_of_element(elem);
+                        return Ok(TExpr { ty: option, span, kind: TExprKind::VecPop(Box::new(value)) });
                     }
                     "clear" => {
                         writer(self)?;
@@ -27161,6 +27163,28 @@ self.is_place(base)
             Ty::PrimRef { elem, mutable } => Some(Ty::OptRef { elem, mutable, raw: false }),
             other => ElemTy::inline_of(other).map(|elem| Ty::Option { elem }),
         }
+    }
+
+    /// The option an element read out of a sequence answers: the element's own
+    /// `Option<T>`, and `Option<&T>` — the [`Ty::OptRef`] shape the program writes
+    /// — when the element is a reference. `Vec::<&u8>::pop` answering
+    /// `Option<{ref}>`, a payload type no source spells, is what made the
+    /// annotated program an `E0308` and the unannotated one a 32-byte copy of a
+    /// 16-byte value.
+    fn option_of_element(&mut self, elem: ElemTy) -> Ty {
+        let settled = self.representative(elem.ty(self.store));
+        let option = match settled {
+            // `&String` and `&Vec<T>` are the `RefTo` spelling — a reference whose
+            // pointee is a container — so its option's payload is that pointee's
+            // own element.
+            Ty::RefTo { pointee, mutable } => self
+                .store
+                .pointee_of(pointee)
+                .and_then(|inner| ElemTy::of(self.store, self.representative(inner)))
+                .map(|elem| Ty::OptRef { elem, mutable, raw: false }),
+            other => Self::option_of_payload(other).filter(|option| matches!(option, Ty::OptRef { .. })),
+        };
+        option.unwrap_or(Ty::Option { elem })
     }
 
     fn check_some(&mut self, args: &[ExprTree], expected: Option<Ty>, span: Span) -> Result<TExpr, ()> {
