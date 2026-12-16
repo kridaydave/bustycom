@@ -111,6 +111,21 @@ TypeId { t: __busty_type_id::<T>() }
 fn __busty_type_id<T>() -> u64 {
 loop {}
 }
+/// `core::any::type_name`: how rustc spells the type it was built with.
+///
+/// The argument is the whole of the answer and the answer differs per
+/// instantiation — `type_name::<u8>()` is `u8` and `type_name::<u64>()` is
+/// `u64` — so the text is the one the instantiation names, computed where the
+/// substituted type is known rather than where the declaration is read. It is
+/// what `PhantomData<T>`'s `Debug` writes, and rustc's spelling is exact: a
+/// named type carries its crate and module path (`core::option::Option`), a
+/// lifetime is elided, and a tuple is `(u8, u16)` rather than `(u8,u16)`.
+pub fn type_name<T: ?Sized>() -> &'static str {
+__busty_type_name::<T>()
+}
+fn __busty_type_name<T: ?Sized>() -> &'static str {
+loop {}
+}
 }
 "#;
 
@@ -5672,6 +5687,90 @@ fn line_column(text: &str, offset: usize) -> (u32, u32) {
 }
 
 /// Compile one invocation. Returns rustc's status for it.
+/// Every struct, enum, union and trait def's crate-qualified path, as rustc's
+/// `type_name` spells one: `core::option::Option`, `alloc::rc::Rc`,
+/// `clap_builder::builder::value_parser::PossibleValue`, `probe::inner::Deep`.
+///
+/// Three facts go into a path and resolution holds all three: the chain of module
+/// names above the def, the crate that chain starts in, and the def's own name. A
+/// chain starts in the crate being compiled, in one of the spliced floor roots
+/// (`core`, `std`, `alloc`, `proc_macro`) or in a dependency's image, and in the
+/// two later cases the module's own name is not always the crate's: an
+/// `--extern other=libdep.rlib` names a crate `other` in this one's scope while
+/// rustc's `type_name` writes the crate's own name. So the head of a path is the
+/// *crate*, and the module chain below the head is the rest.
+fn type_name_paths(
+    store: &busty_store::Store,
+    res: &busty_resolve::Resolution,
+    inv: &Invocation,
+) -> busty_codegen::ByDef<String> {
+    use busty_resolve::{ModuleId, CRATE_ROOT};
+    let modules = &res.modules.modules;
+    // Each module's chain of names below its crate's head: empty for the crate
+    // root, `["inner"]` for `mod inner` beside it.
+    let mut names: Vec<Option<Vec<String>>> = vec![None; modules.len()];
+    names[0] = Some(Vec::new());
+    // The module a chain hangs under that names its crate: the crate root's child
+    // for a module of this crate, an image's root, a floor root.
+    let mut head: Vec<ModuleId> = vec![CRATE_ROOT; modules.len()];
+    for (id, module) in modules.iter().enumerate() {
+        if id == 0 {
+            continue;
+        }
+        let Some(parent) = module.parent else { continue };
+        head[id] = match parent == CRATE_ROOT {
+            true => id as ModuleId,
+            false => head[parent as usize],
+        };
+        let mut chain = names.get(parent as usize).cloned().flatten();
+        if let Some(chain) = chain.as_mut() {
+            chain.push(module.name.clone());
+        }
+        names[id] = chain;
+    }
+    // Each module's crate, and whether the head module *is* that crate: a floor
+    // root or a dependency's image is the crate (`core`, `clap_builder`), while a
+    // `mod inner` beside the crate root is a name the path still carries.
+    let mut crate_of: Vec<&str> = vec![inv.crate_name.as_str(); modules.len()];
+    let mut head_is_the_crate: Vec<bool> = vec![false; modules.len()];
+    for (id, spelling) in crate_of.iter_mut().enumerate() {
+        let at = head[id];
+        if let Some((name, _)) = res.floor_roots.iter().find(|(_, root)| *root == at) {
+            *spelling = name.as_str();
+            head_is_the_crate[id] = true;
+            continue;
+        }
+        if let Some(image) = res.extern_images.iter().find(|image| image.root == at) {
+            *spelling = image.krate.as_str();
+            head_is_the_crate[id] = true;
+        }
+    }
+    let mut out = busty_codegen::ByDef::new();
+    for (def, row) in store.defs.iter().enumerate() {
+        if !matches!(
+            row.kind,
+            busty_store::def_kind::STRUCT | busty_store::def_kind::ENUM | busty_store::def_kind::UNION | busty_store::def_kind::TRAIT
+        ) {
+            continue;
+        }
+        let Some(name) = store.get_str(row.name) else { continue };
+        let module = res.module_of(def as busty_store::DefId);
+        let mut path = String::from(crate_of.get(module as usize).copied().unwrap_or_default());
+        // The chain's first segment is the head module itself — a spliced crate's
+        // root or a dependency's — whose spelling `crate_of` already answers; for a
+        // module of this crate the segment is a name the path keeps.
+        let skip = usize::from(head_is_the_crate.get(module as usize).copied().unwrap_or(false));
+        for segment in names.get(module as usize).cloned().flatten().unwrap_or_default().iter().skip(skip) {
+            path.push_str("::");
+            path.push_str(segment);
+        }
+        path.push_str("::");
+        path.push_str(name);
+        out.push(def as busty_store::DefId, path);
+    }
+    out
+}
+
 pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
     s.error_format_hint = inv.error_format;
     // A run asked for the memory rows or the phase stamps is asked for the heap
@@ -6545,6 +6644,12 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
     // crate does not define, which is the one fact the module text carries as
     // `declare ccc`.
     let mut c_abi_index: busty_codegen::ByDef<()> = resolution.c_abi.iter().cloned().collect();
+    // Every named type's crate-qualified path, for the one reader that needs one:
+    // `type_name` (and through it `PhantomData<T>`'s derived `{:?}`) writes
+    // `alloc::rc::Rc<u8>` where a def row holds only `Rc`. Resolution is the only
+    // phase that knows the chain of modules above a def, so the paths are built
+    // here once and read by every item's body.
+    let type_names = type_name_paths(&s.store, &resolution, inv);
     let mut position = 0usize;
     // The object stem every item's file/member name carries, built once
     // rather than formatted per item.
@@ -6912,6 +7017,7 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
             externs: &externs_index,
             c_abi: &c_abi_index,
             instance_args: &instance_args,
+            type_names: &type_names,
         };
         let owner = job.instance;
         match busty_codegen::codegen_item(s.backend.as_mut(), codegen_item, Span::DUMMY, &mut s.diags) {
@@ -6951,6 +7057,7 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
                 externs: &externs_index,
                 c_abi: &c_abi_index,
                 instance_args: &instance_args,
+                type_names: &type_names,
             };
             match busty_codegen::codegen_item(s.backend.as_mut(), codegen_item, Span::DUMMY, &mut s.diags) {
                 Some(object) => {
