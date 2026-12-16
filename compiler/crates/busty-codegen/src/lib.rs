@@ -380,6 +380,7 @@ impl<'a> CodegenItem<'a> {
                     }
                     Statement::Clear { .. }
                     | Statement::DropVec { .. }
+                    | Statement::DropArray { .. }
                     | Statement::ReleaseVec { .. }
                     | Statement::MoveVec { .. }
                     | Statement::Drop(_)
@@ -1885,6 +1886,7 @@ impl LlvmBackend {
                     | Statement::Clear { .. }
                     | Statement::DropVec { .. }
                     | Statement::ReleaseVec { .. }
+                    | Statement::DropArray { .. }
                     // `insert` grows the buffer, so the allocator family is
                     // declared for it exactly as it is for `push`.
                     | Statement::Insert { .. } => {
@@ -3026,6 +3028,19 @@ impl LlvmBackend {
                     }
                     Statement::ReleaseVec { base } => {
                         emit_free(item, base, &mut temps, &mut ir)?;
+                        continue;
+                    }
+                    // The end of an array's life from the release's cursor on: the
+                    // elements a by-value `for` already took are its binding's. The
+                    // storage is the array's own, so this runs element glue and
+                    // nothing goes back to the allocator.
+                    Statement::DropArray { base, from } => {
+                        let (pointer, ty) = place_address(item, base, &mut temps, &mut ir)?;
+                        let Ty::Array { elem, len } = ty else {
+                            return Err(format!("an array release of a `{}`, which is not an array", ty.name()));
+                        };
+                        let cursor = format!("%l{}", from.0);
+                        emit_array_element_drops(item, elem_ty(item, elem), len, &pointer, Some(&cursor), &mut temps, &mut ir, &mut glues)?;
                         continue;
                     }
                     // A move: the three words, then the place they came from left
@@ -5303,7 +5318,9 @@ fn const_dead_locals(item: &CodegenItem<'_>, assigns: &[Option<&Rvalue>]) -> Vec
                 | Statement::ReleaseVec { base: place } => {
                     note_place(place, site, &mut uses);
                 }
-                Statement::Clear { base: place, from } | Statement::DropVec { base: place, from } => {
+                Statement::Clear { base: place, from }
+                | Statement::DropVec { base: place, from }
+                | Statement::DropArray { base: place, from } => {
                     note_place(place, site, &mut uses);
                     note_operand(&Operand::Copy(*from), site, &mut uses);
                 }
