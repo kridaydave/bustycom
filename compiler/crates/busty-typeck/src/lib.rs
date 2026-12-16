@@ -3889,6 +3889,16 @@ struct PendingClosure {
     vars: Vec<VarCell>,
 }
 
+/// How one closure parameter's bindings reach the body: a parameter written as one
+/// plain binding *is* the body's local, and any other pattern is a `let` in front
+/// of the body that takes a hidden parameter local apart.
+enum ParamBinding {
+    Itself { name: String, mutable: bool },
+    /// `deref` is set for a `&P` pattern over a reference parameter, which binds
+    /// the pointee rather than the reference: the prelude reads `*param`.
+    Pattern { pattern: PatTree, deref: bool },
+}
+
 /// Where one capture lives in the environment.
 #[derive(Clone, Copy)]
 struct CaptureAccess {
@@ -7346,27 +7356,40 @@ impl<'a> Checker<'a> {
             }
         }
         let mut sources: Vec<Ty> = Vec::new();
-        // Keyed by the bound *and its arguments*: `From<u8>` and `From<bool>` are
-        // two promises of one trait, and visiting the second must not read as
-        // having visited the first.
-        let mut seen: Vec<(DefId, Vec<Ty>)> = Vec::new();
-        while let Some((trait_def, args)) = frontier.pop() {
-            let visit = (trait_def, args.clone());
-            if seen.contains(&visit) || seen.len() > 64 {
+        for (trait_def, args) in self.bound_trait_closure(frontier) {
+            if trait_def != from {
                 continue;
             }
-            seen.push(visit);
-            if trait_def == from {
-                // The source is the bound's own argument, with the carrier where
-                // the declaration wrote `Self`.
-                if let Some(written) = args.first().copied() {
-                    let source = self.res.subst_shape(self.store, written, &[carrier]);
-                    if !sources.contains(&source) {
-                        sources.push(source);
-                    }
+            // The source is the bound's own argument, with the carrier where the
+            // declaration wrote `Self`.
+            if let Some(written) = args.first().copied() {
+                let source = self.res.subst_shape(self.store, written, &[carrier]);
+                if !sources.contains(&source) {
+                    sources.push(source);
                 }
+            }
+        }
+        sources
+    }
+
+    /// The traits a **declaration** promises, closed over their supertraits:
+    /// `T: traits::UInt` with `trait UInt: From<u8> + Into<u64>` answers
+    /// `(UInt, [])`, `(From, [u8])` and `(Into, [u64])`.
+    ///
+    /// Two levels is what a crate's own trait needs — `zmij`'s `to_decimal<UInt:
+    /// traits::UInt>` reaches `From<u8>` only through `UInt`'s nineteen
+    /// supertraits — and the count bounds a cycle of supertraits rather than a
+    /// budget, the rule `assoc_bound_from_sources` walks under. A supertrait's
+    /// arguments are the ones its declaration wrote, unsubstituted, which is the
+    /// scope a non-generic declaring trait has.
+    fn bound_trait_closure(&self, frontier: Vec<(DefId, Vec<Ty>)>) -> Vec<(DefId, Vec<Ty>)> {
+        let mut seen: Vec<(DefId, Vec<Ty>)> = Vec::new();
+        let mut frontier = frontier;
+        while let Some((trait_def, args)) = frontier.pop() {
+            if seen.len() >= 64 || seen.iter().any(|(def, seen_args)| *def == trait_def && *seen_args == args) {
                 continue;
             }
+            seen.push((trait_def, args));
             let supers: Vec<(DefId, Vec<Ty>)> = self
                 .res
                 .trait_of(trait_def)
@@ -7374,7 +7397,59 @@ impl<'a> Checker<'a> {
                 .unwrap_or_default();
             frontier.extend(supers);
         }
-        sources
+        seen
+    }
+
+    /// The bounds a **parameter of the item being checked** was declared with:
+    /// `fn to_decimal<UInt: traits::UInt>` answers `traits::UInt` and its
+    /// `From<u8>`. `None` for a name that is not one of this item's parameters —
+    /// a primitive's own name, which carries no declaration — so a bound is never
+    /// read off a parameter the call did not write.
+    fn declared_param_bound_traits(&self, name: &str) -> Option<Vec<(DefId, Vec<Ty>)>> {
+        let index = self.res.param_index(self.param_owner, name)?;
+        let params = self.res.params(self.param_owner);
+        let param = params.get(index as usize)?;
+        let mut frontier: Vec<(DefId, Vec<Ty>)> = param.bounds.iter().map(|def| (*def, Vec::new())).collect();
+        frontier.extend(param.applied.iter().cloned());
+        Some(self.bound_trait_closure(frontier))
+    }
+
+    /// The bounds an associated type was **declared** with, closed over
+    /// supertraits: `Self::Sig` with `type Sig: A` and `A: Into<u64>` answers
+    /// `(A, [])` and `(Into, [u64])`. The impl's binding answers what the
+    /// projection resolves to, and says nothing about what it may be built from.
+    fn declared_assoc_bound_traits(&mut self, base: &str, assoc: &str) -> Vec<(DefId, Vec<Ty>)> {
+        let mut declaring: Vec<DefId> = Vec::new();
+        if base == "Self" {
+            if let Some(owner) = self.owner_trait {
+                if let Some(def) = self.res.assoc_declaring(owner, assoc) {
+                    declaring.push(def);
+                }
+            }
+        } else if let Some(index) = self.res.param_index(self.param_owner, base) {
+            let bounds: Vec<DefId> =
+                self.res.params(self.param_owner).get(index as usize).map(|param| param.bounds.clone()).unwrap_or_default();
+            for bound in bounds {
+                if let Some(def) = self.res.assoc_declaring(bound, assoc) {
+                    if !declaring.contains(&def) {
+                        declaring.push(def);
+                    }
+                }
+            }
+        }
+        let name = self.store.intern_str(assoc);
+        let mut frontier: Vec<(DefId, Vec<Ty>)> = Vec::new();
+        for def in declaring {
+            let Some((_, bounds)) =
+                self.res.assoc_decl_bounds.iter().find(|((owner, id), _)| *owner == def && *id == name)
+            else {
+                continue;
+            };
+            for bound in bounds {
+                frontier.push((bound.def, bound.args.clone().unwrap_or_default()));
+            }
+        }
+        self.bound_trait_closure(frontier)
     }
 
     /// `T::Assoc::from(x)` where the conversion comes from the **bound** rather
@@ -7503,6 +7578,124 @@ impl<'a> Checker<'a> {
                 None
             }
         }
+    }
+
+    /// `UInt::from(1)`, `Self::Sig::into(bits)`: a conversion named through a
+    /// **declared** type — a parameter or a projection — answered from the bounds
+    /// the declaration wrote. The body holds the settled type (`u32`) and the
+    /// declaration holds the promise (`UInt: traits::UInt`, `UInt: From<u8>`); a
+    /// call whose argument is not yet typed has no other authority, and rustc
+    /// resolves it from the same list.
+    ///
+    /// One bound answers it. Two that both take the argument are `E0282 type
+    /// annotations needed`, never a pick — the value would otherwise be built by
+    /// whichever bound the walk met first. Zero answers nothing, and the ordinary
+    /// lookup reports the call exactly as it always has.
+    fn bound_assoc_fn(
+        &mut self,
+        traits: Vec<(DefId, Vec<Ty>)>,
+        carrier: Ty,
+        item: &str,
+        args: &[ExprTree],
+        hint: Option<Ty>,
+        span: Span,
+        callee_span: Span,
+    ) -> Result<Option<TExpr>, ()> {
+        if args.len() != 1 {
+            return Ok(None);
+        }
+        if item == "from" {
+            // The answer is the carrier the declaration names, and this build's
+            // `from` over numbers *is* the widening table `u32::from` reads — a
+            // cast. A carrier outside it is a shape whose lowering lives in an
+            // impl row the ordinary lookup already answers.
+            let Ty::Int(dst) = self.representative(carrier) else { return Ok(None) };
+            let Some(from) = self.res.prelude_trait_def(self.store, "From") else { return Ok(None) };
+            let sources: Vec<Ty> = traits
+                .iter()
+                .filter(|(def, _)| *def == from)
+                .filter_map(|(_, args)| args.first().copied())
+                .map(|written| self.res.subst_shape(self.store, written, &[carrier]))
+                .collect();
+            if sources.is_empty() {
+                return Ok(None);
+            }
+            // What the argument is, before any expected type can move it: a
+            // written `true` is a flag and only a `From<bool>` bound promises it,
+            // and an integer literal is a number a `From<u8>` bound matters to.
+            let Ok(written) = self.probe_rolled_back(|c| c.check_expr(&args[0], None).map(|value| c.representative(value.ty)))
+            else {
+                return Ok(None);
+            };
+            let flag = written == Ty::Bool;
+            let numeric = matches!(written, Ty::Int(_) | Ty::IntVar(_) | Ty::FloatVar(_));
+            if !flag && !numeric {
+                return Ok(None);
+            }
+            let mut fits: Vec<Ty> = Vec::new();
+            for source in sources.iter().copied() {
+                let settled = self.representative(source);
+                // A bound takes the argument at its own type and nothing else: an
+                // untyped literal is the one value that has no type yet, so it is
+                // the only argument a bound may settle. A `u16` argument fitting a
+                // `From<u8>` bound by narrowing would be a conversion rustc
+                // refuses, built here out of a coercion that only looks like one.
+                let takes = match written {
+                    Ty::IntVar(_) => {
+                        matches!(settled, Ty::Int(_))
+                            && self.probe_rolled_back(|c| c.check_expr(&args[0], Some(source)).is_ok())
+                    }
+                    Ty::Int(width) => matches!(settled, Ty::Int(src) if src == width),
+                    Ty::Bool => settled == Ty::Bool,
+                    _ => false,
+                };
+                if takes && !fits.iter().any(|seen| self.representative(*seen) == settled) {
+                    fits.push(source);
+                }
+            }
+            let [source] = fits.as_slice() else {
+                if fits.len() > 1 {
+                    self.diags.error(Code::TYPE_ANNOTATIONS_NEEDED, callee_span, "type annotations needed");
+                    return Err(());
+                }
+                return Ok(None);
+            };
+            let source = *source;
+            let settled = self.representative(source);
+            let widens = matches!(settled, Ty::Int(src) if primitive_from(src, dst)) || settled == Ty::Bool;
+            if !widens {
+                return Ok(None);
+            }
+            let value = self.check_expr(&args[0], Some(source))?;
+            let value = self.coerce(callee_span, source, value)?;
+            let ty = self.expect(span, Ty::Int(dst), hint)?;
+            return Ok(Some(TExpr { ty, span, kind: TExprKind::Cast { value: Box::new(value), to: Ty::Int(dst) } }));
+        }
+        if item == "into" {
+            let Some(into) = self.res.prelude_trait_def(self.store, "Into") else { return Ok(None) };
+            let targets: Vec<Ty> = traits
+                .iter()
+                .filter(|(def, _)| *def == into)
+                .filter_map(|(_, args)| args.first().copied())
+                .collect();
+            if targets.is_empty() {
+                return Ok(None);
+            }
+            // The position names the target when it names one of the bound's own
+            // answers; that is the same rule `into_call` reads an expected type by.
+            let target = match hint.map(|ty| self.representative(ty)) {
+                Some(named) if targets.iter().any(|target| self.representative(*target) == named) => named,
+                _ => match targets.as_slice() {
+                    [one] => self.representative(*one),
+                    _ => {
+                        self.diags.error(Code::TYPE_ANNOTATIONS_NEEDED, callee_span, "type annotations needed");
+                        return Err(());
+                    }
+                },
+            };
+            return self.into_call(&args[0], span, Some(target));
+        }
+        Ok(None)
     }
 
     fn param_ty(&self, name: &str) -> Option<Ty> {
@@ -12611,6 +12804,15 @@ self.is_place(base)
                 {
                     return Ok(call);
                 }
+                // `Self::Sig::into(bits)`: a *method* reached through its own
+                // path, whose target the declaration names — one `Into<U>` bound
+                // answers it and two are rustc's `E0282`.
+                if matches!(item.as_str(), "from" | "into") {
+                    let traits = self.declared_assoc_bound_traits(&qualifier[0], &qualifier[1]);
+                    if let Some(call) = self.bound_assoc_fn(traits, base, item, args, hint, span, callee_span)? {
+                        return Ok(call);
+                    }
+                }
                 return self.check_assoc_on(base, &qualifier.join("::"), item, callee_span, args, hint, span, type_args);
             }
             // `Vec::len(&v)`: the qualifier names a container this build models
@@ -12754,6 +12956,16 @@ self.is_place(base)
                                     args: vec![digits, radix],
                                 },
                             });
+                        }
+                    }
+                    // `UInt::from(1)` where `UInt` is this item's own parameter:
+                    // the body holds the settled `u32`, and the declaration is
+                    // what promises `From<u8>` — the one authority that settles a
+                    // conversion whose argument is an untyped literal.
+                    if matches!(item.as_str(), "from" | "into") {
+                        let traits = self.declared_param_bound_traits(&qualifier[0]).unwrap_or_default();
+                        if let Some(call) = self.bound_assoc_fn(traits, ty, item, args, hint, span, callee_span)? {
+                            return Ok(call);
                         }
                     }
                     return self.check_assoc_on(ty, &qualifier[0], item, callee_span, args, hint, span, &[]);
@@ -26541,13 +26753,27 @@ self.is_place(base)
         self.res.sigs.push(shim, FnSig { unsafety: sig.unsafety, params: sig.params.clone(), ret: sig.ret });
         let outer_generic = self.generic.clone();
         let outer_vars = self.vars.clone();
-        // Computed before `sub` borrows the store: whether each parameter's
-        // binding is a copy read through a reference parameter (below).
-        let deref_copies: Vec<bool> = params
+        // Computed before `sub` borrows the store: how each parameter's bindings
+        // relate to the parameter place (below). A parameter written as one plain
+        // binding is that local itself — the body reads it directly, which is the
+        // shape every closure in the corpus already has. Any other pattern is
+        // taken apart by a `let` in front of the body against a hidden parameter
+        // local, and a `&P` pattern over a reference parameter reads the pointee
+        // (`let P = *param;`), since this build's `let` reads a reference
+        // initialiser through itself for every pattern that binds something.
+        let param_bindings: Vec<ParamBinding> = params
             .iter()
             .zip(sig.params.iter().copied())
-            .map(|(param, ty)| {
-                param.deref && matches!(self.representative(ty), Ty::Ref { .. } | Ty::PrimRef { .. } | Ty::AppRef { .. })
+            .map(|(param, ty)| match &param.pattern {
+                PatTree::Binding { name, mutable, by_ref: None, .. } => {
+                    ParamBinding::Itself { name: name.clone(), mutable: *mutable }
+                }
+                PatTree::Reference { pattern, .. }
+                    if matches!(self.representative(ty), Ty::Ref { .. } | Ty::PrimRef { .. } | Ty::AppRef { .. }) =>
+                {
+                    ParamBinding::Pattern { pattern: pattern.as_ref().clone(), deref: true }
+                }
+                other => ParamBinding::Pattern { pattern: other.clone(), deref: false },
             })
             .collect();
         let mut sub = Checker {
@@ -26671,16 +26897,14 @@ self.is_place(base)
         let mut prelude_stmts: Vec<StmtTree> = Vec::new();
         for (index, (param, ty)) in params.iter().zip(sig.params.iter().copied()).enumerate() {
             let scope = 0;
-            let deref_copy = deref_copies[index];
-            let local_name = if deref_copy {
-                format!("{{param{index}}}")
-            } else {
-                param.name.clone()
+            let (local_name, mutable) = match &param_bindings[index] {
+                ParamBinding::Itself { name, mutable } => (name.clone(), *mutable),
+                ParamBinding::Pattern { .. } => (format!("{{param{index}}}"), false),
             };
             sub.locals.push(LocalDecl {
                 name: local_name.clone(),
                 ty,
-                mutable: param.mutable,
+                mutable,
                 param: true,
                 span: param.span,
                 scope,
@@ -26691,26 +26915,32 @@ self.is_place(base)
                 untyped: false,
             });
             param_ids.push((sub.locals.len() - 1) as LocalId);
-            if deref_copy {
-                let hidden = ExprTree {
-                    span: param.span,
-                    kind: ExprKind::Path(Box::new(PathExpr { segments: vec![local_name], span: param.span })),
-                };
-                let init = ExprTree {
-                    span: param.span,
-                    kind: ExprKind::Unary(UnOp::Deref, Box::new(hidden)),
-                };
-                prelude_stmts.push(StmtTree {
-                    span: param.span,
-                    form: StmtForm::Let(Box::new(LetStmt {
-                        name: param.name.clone(),
-                        name_span: param.span,
-                        mutable: param.mutable,
-                        ty: None,
-                        init: Some(init),
-                    })),
-                });
+            let ParamBinding::Pattern { pattern, deref } = &param_bindings[index] else { continue };
+            // A pattern cannot be checked against a type nothing has named, and
+            // rustc's answer for `|(a, b)| a + b` that nothing calls is E0284 —
+            // the type must be known before the pattern can be read — rather than
+            // the pattern's own bindings reported as names that do not exist.
+            if matches!(sub.representative(ty), Ty::GenVar(_)) {
+                sub.diags.error(
+                    Code::TYPE_MUST_BE_KNOWN,
+                    param.span,
+                    "type annotations needed: this closure's parameter is a pattern, and neither an annotation nor an expected function signature names its type"
+                        .to_owned(),
+                );
+                return Err(());
             }
+            let hidden = ExprTree {
+                span: param.span,
+                kind: ExprKind::Path(Box::new(PathExpr { segments: vec![local_name], span: param.span })),
+            };
+            let init = match deref {
+                true => ExprTree { span: param.span, kind: ExprKind::Unary(UnOp::Deref, Box::new(hidden)) },
+                false => hidden,
+            };
+            prelude_stmts.push(StmtTree {
+                span: param.span,
+                form: StmtForm::LetPat(Box::new(LetPatStmt { pattern: pattern.clone(), ty: None, init, otherwise: None })),
+            });
         }
         self.created_closures.push(id);
         let body_tree = BodyTree { stmts: prelude_stmts, tail: Some(Box::new(body.clone())) };
@@ -26759,24 +26989,32 @@ self.is_place(base)
         // body (`refresh_captures`), not here. A parameter the body never touched at
         // all is a different answer: nothing can settle it, and rustc reports the
         // missing annotation the source wrote.
-        let mut unsettled: Option<(Span, String)> = None;
+        let mut unsettled: Option<(Span, Option<String>)> = None;
         for &index in &open_params {
             let settled = sub.representative(sig.params[index]);
             match settled {
                 Ty::GenVar(_) => {
                     if unsettled.is_none() {
-                        unsettled = Some((params[index].span, params[index].name.clone()));
+                        // A pattern parameter has no name to quote: `|(a, b)| a * b`
+                        // that nothing calls settles nothing, and the sentence names
+                        // the parameter itself rather than a binding that would be
+                        // one of several.
+                        let name = match &params[index].pattern {
+                            PatTree::Binding { name, .. } => Some(name.clone()),
+                            _ => None,
+                        };
+                        unsettled = Some((params[index].span, name));
                     }
                 }
                 other => sig.params[index] = other,
             }
         }
         if let Some((span, name)) = unsettled {
-            sub.diags.error(
-                Code::TYPE_ANNOTATION_NEEDED,
-                span,
-                format!("type annotations needed: the parameter `{name}` of this closure has no type"),
-            );
+            let what = match name {
+                Some(name) => format!("the parameter `{name}` of this closure"),
+                None => "a parameter of this closure".to_owned(),
+            };
+            sub.diags.error(Code::TYPE_ANNOTATION_NEEDED, span, format!("type annotations needed: {what} has no type"));
             return Err(());
         }
         // The `?` uses that could not see the return type when they were checked:
