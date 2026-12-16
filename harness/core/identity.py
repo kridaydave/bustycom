@@ -22,9 +22,17 @@ import time
 # bump changes what the binary is without touching a `.rs` file.
 SOURCE_ROOTS = ("compiler/crates", "compiler/Cargo.toml", "compiler/Cargo.lock")
 
+# What counts as a source under those roots. `.c` and `.h` are here because two of them
+# are compiled into the binary -- `compiler/crates/busty-driver/src/hashmap_runtime.c` and
+# `std_runtime.c` -- so a frozen binary built before a runtime edit matched every `.rs`
+# stamp and still answered `stale: false`, which is exactly the false green this module
+# exists to prevent. `build.rs` needs no entry: it ends in `.rs`.
+SOURCE_SUFFIXES = (".rs", ".c", ".h")
+SOURCE_NAMES = ("Cargo.toml",)
+
 
 def source_mtimes(root):
-    """Every `.rs` file and manifest under the compiler, with its mtime."""
+    """Every `.rs`, `.c`, `.h` file and manifest under the compiler, with its mtime."""
     stamps = []
     for rel in SOURCE_ROOTS:
         full = os.path.join(root, rel)
@@ -34,7 +42,7 @@ def source_mtimes(root):
         for base, dirs, files in os.walk(full):
             dirs[:] = [d for d in dirs if d != "target"]
             for name in files:
-                if name.endswith(".rs") or name == "Cargo.toml":
+                if name.endswith(SOURCE_SUFFIXES) or name in SOURCE_NAMES:
                     stamps.append(os.path.getmtime(os.path.join(base, name)))
     return stamps
 
