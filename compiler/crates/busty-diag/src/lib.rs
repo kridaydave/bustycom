@@ -242,6 +242,12 @@ impl Code {
     /// `#[derive(Copy)]` on a type one of whose fields is not `Copy`: rustc's own
     /// code for the marker's only obligation.
     pub const COPY_NOT_IMPLEMENTED: Code = Code("E0204");
+    /// `impl Copy for T` where `T` has no size — a bare `[T]`, `str` or a written
+    /// `dyn Trait`: rustc's code for a type the marker cannot be implemented for.
+    /// Distinct from E0204, which names a *field* that is not `Copy`, and from
+    /// E0117, which rustc also reports here because the type is foreign — this
+    /// build does not model coherence, and the size is the reason it can answer.
+    pub const COPY_UNSUPPORTED_TYPE: Code = Code("E0206");
     /// `#[derive(Default)]` on an enum with no `#[default]` variant: rustc's own
     /// code for a derive that needs to be told which variant is the empty one.
     pub const NO_DEFAULT_VARIANT: Code = Code("E0665");
@@ -401,6 +407,13 @@ impl Code {
     /// An associated-type binding a bound asks for that the instantiation does not
     /// have: rustc's E0271, "type mismatch resolving `<X as Trait>::Item == T`".
     pub const ASSOC_TYPE_MISMATCH: Code = Code("E0271");
+    /// A `?` whose error type must equal the body's and does not, where no `From`
+    /// impl is written for the body's error type at all: rustc's E0271, "type
+    /// mismatch resolving `<E as FromStr>::Err == Box<dyn Debug>`". A conversion
+    /// that has an impl written for it but whose own bound fails — `Box<dyn
+    /// Error>` reached by a type that is not an `Error` — is `TRAIT_NOT_IMPLEMENTED`
+    /// instead, which is rustc's code and sentence for the missing conversion.
+    pub const RESIDUAL_EQUALITY_MISMATCH: Code = Code("E0271");
     /// A trait that cannot become a trait object: rustc's E0038, "the trait
     /// `X` cannot be made into an object". This build's table holds methods and
     /// nothing else, so every rule it enforces is rustc's own or narrower.

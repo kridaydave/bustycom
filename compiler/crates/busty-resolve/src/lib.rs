@@ -677,6 +677,16 @@ pub struct ImplHeader {
     pub trait_lifetime_specific: Option<String>,
     pub self_ty: Ty,
     pub span: Span,
+    /// The spelling of `self_ty` when the header wrote it without a size — a bare
+    /// `[T]` or `str`, a written `dyn Trait`, or a tuple or array holding one.
+    ///
+    /// `Ty` keeps the size for two of those (`StrPointee`, `DynPointee`) and not
+    /// for the third: a bare `[T]` reads as [`Ty::Slice`], which is the pair
+    /// `&[T]` is, so the written type is the only record that the `&` was left
+    /// off. `Copy` is the obligation whose answer turns on it — an unsized type
+    /// has no values to copy — which is why the question is asked here rather
+    /// than by a second list of types that have no size.
+    pub unsized_self: Option<String>,
     /// The parameters, trait arguments, associated-type bindings and substituted
     /// supertraits, present only when one of them is non-empty.
     lists: Option<Box<ImplLists>>,
@@ -11900,6 +11910,21 @@ pub fn register(
             let Some(args) = &supertrait.args else { continue };
             let shown = &args[..supertrait.written.min(args.len())];
             let bound = res.bound_name(supertrait.def, shown, &header.params());
+            // A subject written with no size can never be `Copy`, whatever the
+            // read type answers: `impl Num for [u8]` under `trait Num: Copy` was
+            // accepted because a bare `[T]` is the pair `&[T]` in `Ty` and the
+            // pair is `Copy`. rustc's sentence names the type the header wrote.
+            let unsized_copy = header.unsized_self.as_deref().filter(|_| {
+                res.trait_of(supertrait.def).is_some_and(|super_decl| super_decl.builtin && super_decl.name == "Copy")
+            });
+            if let Some(spelling) = unsized_copy {
+                diags.error(
+                    Code::TRAIT_NOT_IMPLEMENTED,
+                    header.span,
+                    format!("the trait bound `{spelling}: Copy` is not satisfied: `{}` requires it", decl.name),
+                );
+                continue;
+            }
             if !obligation_holds_args(store, &res, header.self_ty, supertrait.def, args, &header.params()) {
                 // A missing `PartialEq` under `Eq` or `PartialOrd` is rustc's
                 // "can't compare `X` with `X`", in its words and at its code: the
@@ -12103,6 +12128,19 @@ fn copy_impls_are_plain(store: &Store, res: &mut Resolution, diags: &mut Diags) 
         let Some(trait_def) = header.trait_def else { continue };
         let Some(decl) = res.trait_of(trait_def) else { continue };
         if !decl.builtin || decl.name != "Copy" {
+            continue;
+        }
+        // A type with no size has no values to copy: rustc's E0206, and this is
+        // the whole answer for `impl Copy for [u8]`, `for str` and `for dyn
+        // Trait`, which had no row to walk and were accepted. Read before the
+        // head below, because a bare `[T]`'s head is the slice pair, which is
+        // `Copy`.
+        if let Some(spelling) = &header.unsized_self {
+            diags.error(
+                Code::COPY_UNSUPPORTED_TYPE,
+                header.span,
+                format!("the trait `Copy` cannot be implemented for `{spelling}`: it has no size, so it has no values to copy"),
+            );
             continue;
         }
         let Ty::Adt(def) = res.head(header.self_ty) else { continue };
@@ -16913,6 +16951,33 @@ pub fn written_type_holds_unsized(
     }
 }
 
+/// The spelling of a written type that has no size, head case included: `[T]`
+/// with the `&` left off, `str`, `dyn Trait`, or a tuple or array holding one.
+///
+/// [`written_type_holds_unsized`] answers the nested half; the head half is the
+/// caller's to answer, and an `impl` header is a caller whose subject is written
+/// bare — `impl Copy for [u8]`, `impl Num for str` — because `impl` is one of the
+/// two positions rustc lets an unsized type be named by itself, `type Target =
+/// str` being the other.
+///
+/// The walk is over the written shapes rather than over a list of types that
+/// have no size: a name's size is `written_type_holds_unsized`'s question (it
+/// knows `CStr` through a `use` or an alias), and a shape's is this one's. The
+/// spelling returned is the innermost written type with no size, which is the
+/// one rustc's sentence names — `[u8]` for `impl Num for ([u8], u8)`, which it
+/// reports "is not satisfied in `([u8], u8)`".
+fn written_self_unsized(store: &Store, res: &Resolution, module: ModuleId, ty: &TySrc, span: Span) -> Option<String> {
+    match ty {
+        TySrc::Str => Some("str".to_owned()),
+        TySrc::Slice { bare: true, of, .. } => Some(format!("[{}]", of.spelling())),
+        TySrc::Dyn { .. } => Some(ty.spelling()),
+        TySrc::Tuple(items) => items.iter().find_map(|item| written_self_unsized(store, res, module, item, span)),
+        TySrc::Array { elem, .. } => written_self_unsized(store, res, module, elem, span),
+        TySrc::Slice { .. } | TySrc::Ref { .. } | TySrc::Ptr { .. } => None,
+        _ => written_type_holds_unsized(store, res, module, ty, span),
+    }
+}
+
 /// The def a written type names, when it names one this crate can resolve.
 fn written_type_def(store: &Store, res: &Resolution, module: ModuleId, ty: &TySrc, span: Span) -> Option<DefId> {
     match ty {
@@ -18185,12 +18250,20 @@ fn orphan_rule_holds(
     self_ty: Ty,
     trait_args: &[Ty],
     params: &[GenericParam],
+    unsized_self: Option<&str>,
     span: Span,
     diags: &mut Diags,
 ) -> bool {
     // The floor is the shipped `std`, written in this crate's own source: its
     // `impl`s stand for another crate's and the rule does not judge them.
     if shipped_module(res, module) {
+        return true;
+    }
+    // `impl Copy for [u8]` has two things wrong with it and rustc reports both,
+    // E0117 and E0206. This build's refusal table allows one diagnostic per case, so
+    // the sharper rule owns the case: a subject with no size has no values to copy,
+    // and that sentence names the construct while this one names the crate boundary.
+    if unsized_self.is_some() && res.trait_of(trait_def).is_some_and(|declared| declared.builtin && declared.name == "Copy") {
         return true;
     }
     // A trait this crate declares may be implemented for anything.
@@ -18469,6 +18542,13 @@ fn register_impl(
     // It is read before the trait's arguments because a trait's parameter
     // default (`trait Add<Rhs = Self>`) is written in the trait's own scope with
     // `Self` standing for this type: `impl Add for N` is `impl Add<N> for N`.
+    // Whether the header named a type with no size, which is the one fact a
+    // `Copy` impl is asked about that `Ty` cannot carry: a bare `[T]` is read as
+    // the slice pair below, and the pair is `Copy`.
+    let unsized_self = match trait_def {
+        Some(_) => written_self_unsized(store, res, module, &tree.self_ty, tree.self_ty_span),
+        None => None,
+    };
     let header_ty = match (&tree.self_ty, trait_def.is_some()) {
         // `impl Trait for str`: the impl is for `str` itself, and its methods'
         // receivers are the two references to it — `&self` is `Ty::Str` and
@@ -18662,7 +18742,7 @@ fn register_impl(
     // Coherence: a foreign trait may be implemented only where the header names a
     // type this crate declares, and only after any type parameter it wrote.
     if let Some(def) = trait_def {
-        if !orphan_rule_holds(store, res, module, def, impl_def, self_ty, &trait_args, &params, tree.self_ty_span, diags) {
+        if !orphan_rule_holds(store, res, module, def, impl_def, self_ty, &trait_args, &params, unsized_self.as_deref(), tree.self_ty_span, diags) {
             return;
         }
     }
@@ -19524,6 +19604,7 @@ fn register_impl(
         trait_lifetime_specific: tree.trait_lifetime_specific.clone(),
         self_ty,
         span,
+        unsized_self,
         lists: impl_lists(params, trait_args, bindings, super_bounds),
         derived,
     });
