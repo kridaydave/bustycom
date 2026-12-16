@@ -3618,6 +3618,14 @@ impl Builder<'_> {
                 let place = self.place(place);
                 let temp = self.temp(expr.ty);
                 self.assign(temp, Rvalue::Read(place.clone()));
+                // The place gives the whole value up, so whatever `Drop` its type has
+                // belongs to the copy now: without this the binding's own release runs
+                // its glue over emptied storage, which a destructor observes (a
+                // `Drop` that prints runs twice). A move out of a field leaves the
+                // fields around it the parent's, so only a whole place clears.
+                if place.projections.is_empty() {
+                    self.set_flag(place.local, false);
+                }
                 self.emit(Statement::Inert(place));
                 Ok(Operand::Copy(temp))
             }
