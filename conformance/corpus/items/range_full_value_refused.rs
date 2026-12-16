@@ -2,8 +2,12 @@
 // stdout = "12000\n"
 // exit = 0
 // ---
-// The one range form that is a zero-sized type: `..` is `RangeFull`, and rustc
-// passes it by value. This build now does too — a parameter of no bytes is dropped
+// The name is older than the answer: this case recorded the refusal of the one
+// range form that is a zero-sized type, and the compiler outgrew it — a refusal
+// that starts passing is promoted in place rather than deleted, because a case is
+// removed by a decision recorded on master and never by a branch.
+//
+// `..` is `RangeFull`, and rustc passes it by value. This build now does too — a parameter of no bytes is dropped
 // from both arms' signatures, so the argument moves nothing and the callee reads
 // nothing. The case was written the other way round because the call site refused
 // every zero-sized argument, one rule wider than the machine it guarded; what is
