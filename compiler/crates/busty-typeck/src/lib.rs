@@ -9423,6 +9423,67 @@ self.is_place(base)
         self.res.decompose(stripped)
     }
 
+    /// The byte walk two text operands compare by: `memcmp`'s answer under a
+    /// length check for equality, and its sign for the orders — rustc's
+    /// `PartialEq`/`PartialOrd` on `str`, which compare bytes.
+    fn text_comparison(&self, op: BinOp, left: TExpr, right: TExpr, span: Span) -> (Ty, TExprKind) {
+        match op {
+            BinOp::Eq | BinOp::Ne => {
+                let equal = TExpr {
+                    ty: Ty::Bool,
+                    span,
+                    kind: TExprKind::Intrinsic {
+                        id: busty_resolve::Intrinsic::StrEq,
+                        receiver: None,
+                        args: vec![left, right],
+                    },
+                };
+                let kind = match op {
+                    BinOp::Ne => TExprKind::Binary(
+                        BinOp::Eq,
+                        Box::new(equal),
+                        Box::new(TExpr { ty: Ty::Bool, span, kind: TExprKind::Bool(false) }),
+                    ),
+                    _ => equal.kind,
+                };
+                (Ty::Bool, kind)
+            }
+            // An ordering is the order two strings stand in, decided by `memcmp`
+            // over the shorter of them and then by length. The intrinsic answers
+            // `-1`, `0` or `1`, so the operator is the same integer comparison the
+            // machine would make, against zero.
+            _ => {
+                let order = TExpr {
+                    ty: Ty::Int(IntTy::I64),
+                    span,
+                    kind: TExprKind::Intrinsic {
+                        id: busty_resolve::Intrinsic::StrCmp,
+                        receiver: None,
+                        args: vec![left, right],
+                    },
+                };
+                let zero = TExpr { ty: Ty::Int(IntTy::I64), span, kind: TExprKind::Int(0) };
+                (Ty::Bool, TExprKind::Binary(op, Box::new(order), Box::new(zero)))
+            }
+        }
+    }
+
+    /// The type a box-shaped operand points at, for every spelling of a box.
+    ///
+    /// `Box<T>` and `Box<unsized T>` name their pointee by a store row, while the
+    /// shapes whose pointee is built in — `Box<str>`, `Box<[T]>`, `Box<dyn T>` —
+    /// carry it inline. A comparison is the pointee's own, so the question is one
+    /// question for all five and only the place the answer is written differs;
+    /// asking it of `Ty::Box` alone left `Box<str>` and `Box<[T]>` without an arm.
+    fn box_compare_pointee(&self, ty: Ty) -> Option<Ty> {
+        match self.representative(ty) {
+            Ty::Box(row) | Ty::BoxUnsized(row) => self.store.pointee_of(row).map(|inner| self.representative(inner)),
+            Ty::BoxStr => Some(Ty::Str),
+            Ty::BoxSlice { elem } => Some(Ty::Slice { elem, mutable: false }),
+            _ => None,
+        }
+    }
+
     /// A comparison whose answer is a trait impl rather than an instruction:
     /// rustc's `a == b` on a struct is `PartialEq::eq(&a, &b)`, and `a < b` is
     /// `PartialOrd::lt(&a, &b)` — the methods a `#[derive]` writes, borrowed
@@ -9516,16 +9577,58 @@ self.is_place(base)
         // its number, a boxed struct by its own impl. A pointee that owns a buffer
         // is compared through the boxes' own storage, never through a copy of it:
         // a copy of a `String` header is a second owner the comparison would free.
-        if let (Ty::Box(left_row), Ty::Box(right_row)) = (left_ty, right_ty) {
-            let pointee = match (self.store.pointee_of(left_row), self.store.pointee_of(right_row)) {
-                (Some(left), Some(right)) => {
-                    let left = self.representative(left);
-                    let right = self.representative(right);
-                    (left == right).then_some(left)
-                }
-                _ => None,
-            };
+        //
+        // The question is the pointee's for every spelling of a box, not only for
+        // the rows: `Box<str>`, `Box<[T]>` and `Box<dyn T>` carry their pointee
+        // inline, and reading the pointee from a store row alone left them with no
+        // arm at all — `&a != &b` on a `Box<str>` was `E0277`, on a program rustc
+        // runs, because a derived `PartialEq` over a field whose type is the box
+        // behind an alias compares `&field` and the reference pair landed here.
+        if let (Some(left_pointee), Some(right_pointee)) =
+            (self.box_compare_pointee(left_ty), self.box_compare_pointee(right_ty))
+        {
+            let pointee = (left_pointee == right_pointee).then_some(left_pointee);
             if let Some(pointee) = pointee {
+                // A text pointee is the byte walk, read through the view the box's
+                // own two words are: a `str` is never a value, so there is nothing
+                // for the copy or the place arm below to read.
+                if matches!(pointee, Ty::Str) {
+                    let shown_left = self.shown(left_ty);
+                    let shown_right = self.shown(right_ty);
+                    match (
+                        self.text_view(span, left.value(left_ty, span)),
+                        self.text_view(span, right.value(right_ty, span)),
+                    ) {
+                        (Some(left), Some(right)) => return Some(Ok(self.text_comparison(op, left, right, span))),
+                        _ => {
+                            refusal(
+                                self.diags,
+                                span,
+                                &format!(
+                                    "a comparison between `{shown_left}` and `{shown_right}` (one of them has no text this build can read)"
+                                ),
+                            );
+                            return Some(Err(()));
+                        }
+                    }
+                }
+                // A boxed slice is the one pointee of the inline shapes this build
+                // cannot read: the box's deref names the elements, not the
+                // two-word slice a comparison reads, so a pair of them compared
+                // the first bytes of the data — `&p == &p2` over two boxes of the
+                // same bytes answered false where rustc says true. Refusing it by
+                // name is the honest answer until a read of the boxed slice exists.
+                if matches!(pointee, Ty::Slice { .. }) {
+                    refusal(
+                        self.diags,
+                        span,
+                        &format!(
+                            "a comparison of two boxes of a slice (`{}`: a boxed slice's deref names its elements, not the two-word view a slice comparison reads)",
+                            self.shown(pointee)
+                        ),
+                    );
+                    return Some(Err(()));
+                }
                 let copies = self.copy_on_read(pointee);
                 if copies {
                     let left = left.pointee(pointee, span);
@@ -9568,46 +9671,7 @@ self.is_place(base)
             (left_ty, right_ty),
             (Ty::Str, Ty::Str) | (Ty::Str, Ty::String) | (Ty::String, Ty::Str) | (Ty::String, Ty::String)
         ) {
-            return match op {
-                BinOp::Eq | BinOp::Ne => {
-                    let equal = TExpr {
-                        ty: Ty::Bool,
-                        span,
-                        kind: TExprKind::Intrinsic {
-                            id: busty_resolve::Intrinsic::StrEq,
-                            receiver: None,
-                            args: vec![left.text(span), right.text(span)],
-                        },
-                    };
-                    let kind = match op {
-                        BinOp::Ne => TExprKind::Binary(
-                            BinOp::Eq,
-                            Box::new(equal),
-                            Box::new(TExpr { ty: Ty::Bool, span, kind: TExprKind::Bool(false) }),
-                        ),
-                        _ => equal.kind,
-                    };
-                    Some(Ok((Ty::Bool, kind)))
-                }
-                // An ordering is the order two strings stand in, decided by
-                // `memcmp` over the shorter of them and then by length — rustc's
-                // `str`, which compares bytes. The intrinsic answers `-1`, `0` or
-                // `1`, so the operator is the same integer comparison the machine
-                // would make, against zero.
-                _ => {
-                    let order = TExpr {
-                        ty: Ty::Int(IntTy::I64),
-                        span,
-                        kind: TExprKind::Intrinsic {
-                            id: busty_resolve::Intrinsic::StrCmp,
-                            receiver: None,
-                            args: vec![left.text(span), right.text(span)],
-                        },
-                    };
-                    let zero = TExpr { ty: Ty::Int(IntTy::I64), span, kind: TExprKind::Int(0) };
-                    Some(Ok((Ty::Bool, TExprKind::Binary(op, Box::new(order), Box::new(zero)))))
-                }
-            };
+            return Some(Ok(self.text_comparison(op, left.text(span), right.text(span), span)));
         }
         // A slice pair is the same byte walk: `&[u8] == &[u8]` is what a byte
         // view is read against, and equality of the integers, `bool` and `char`
