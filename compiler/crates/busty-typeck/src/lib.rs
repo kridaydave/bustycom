@@ -14963,7 +14963,11 @@ self.is_place(base)
         // bridge below re-takes when it re-checks the receiver, so the bridge
         // starts from the borrows the call found rather than the ones it made.
         let borrows_before = self.borrows.len();
-        let receiver_expr = self.check_expr(receiver_arg, None)?;
+        // The receiver is an argument position, so a borrow of a temporary widens
+        // here as it does in any other argument: `Display::fmt(&s.escape_debug(),
+        // f)` borrows a value the call itself made, and the borrow lives exactly as
+        // long as the call does.
+        let receiver_expr = self.check_expr_temp_ok(receiver_arg, None)?;
         let receiver_ty = self.representative(receiver_expr.ty);
         // The reference written here is the call's receiver and not a binding: it
         // lives for the call, exactly as the one a method call's autoref builds
@@ -16684,7 +16688,7 @@ self.is_place(base)
                 return Ok(call);
             }
         }
-        if matches!(name, "char_indices" | "chars" | "bytes") && args.is_empty() {
+        if matches!(name, "char_indices" | "chars" | "bytes" | "escape_debug") && args.is_empty() {
             if let Some(call) = self.probe_borrowing(|c| c.str_iter_call(receiver, name, span))? {
                 return Ok(call);
             }
@@ -22980,6 +22984,7 @@ self.is_place(base)
         let def = match name {
             "char_indices" => self.res.builtins.char_indices,
             "bytes" => self.res.builtins.bytes,
+            "escape_debug" => self.res.builtins.str_escape_debug,
             _ => self.res.builtins.chars,
         };
         let Some(def) = def else { return Ok(None) };

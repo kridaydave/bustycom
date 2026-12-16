@@ -692,6 +692,13 @@ pub enum Intrinsic {
     /// literal, and the answer is `1` or `0`, which the caller reads as a `bool`.
     /// Appended last so no existing id moves.
     CpuFeature,
+    /// `core::str::__busty_escape_kind(code)`: rustc's escape decision for one
+    /// scalar under `str::escape_debug`, which is `Debug for str`'s set with the
+    /// single quote escaped and the grapheme-extended runs escaped only in the
+    /// first position. `0` is printed as its own bytes, `1` is escaped wherever
+    /// it sits and `2` only as a text's first scalar. Appended after `CpuFeature`
+    /// so no existing id moves.
+    EscapeKind,
 }
 
 impl Intrinsic {
@@ -890,6 +897,7 @@ impl Intrinsic {
             134 => Intrinsic::CommandDrop,
             135 => Intrinsic::ReadDirClose,
             136 => Intrinsic::CpuFeature,
+            137 => Intrinsic::EscapeKind,
             // `101` and `102` are `CellGet` and `CellSet`'s enum positions, and no
             // code maps them: `from_code` answers `None` there, as it did before
             // the spec leaves were appended, because a `Cell` call is lowered from
