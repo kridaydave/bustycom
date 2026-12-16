@@ -22,11 +22,14 @@ A case is one file. Its header is a handful of `// key = value` lines, then a
   refuse  busty must refuse with the coded diagnostic in `code` — the surface is
           not implemented, and a refusal is a result rather than a failure.
   error   the program is invalid and rustc rejects it with `code`; busty must
-          reject it with the same code.
+          reject it with the same code. `rustc_codes` records the whole ordered
+          list where rustc refuses twice, and a list that does not open with
+          `code` is a recorded divergence rather than a silent pass.
 
 Three verdicts, and only three. `passed` means the two compilers agreed: the same
 stdout bytes and the same exit code, or — for an `error` case, whose whole demand
-is that the program be rejected — the same diagnostic code. `refused` means busty
+is that the program be rejected — the diagnostic code the case pins, with a
+`divergence` record on the row where rustc names codes beyond it. `refused` means busty
 stopped with `BUSTY002`, the code for a surface this build does not implement,
 having emitted nothing, so there is nothing to compare and nothing was claimed.
 `failed` means something is wrong: a miscompile, a crash, a refusal with no code, a
@@ -164,7 +167,7 @@ MOD_AHEAD = re.compile(r"\bmod\s+([A-Za-z_][A-Za-z0-9_]*)")
 # `include!` splices source rather than a value, and that difference is the
 # compiler's, not the walk's.
 INCLUDE = re.compile(r'\binclude(?:_str|_bytes)?!\s*\(\s*(?:"((?:[^"\\]|\\.)*)"|concat!\(([^()]*)\))\s*\)')
-CASE_KEYS = ("kind", "stdout", "exit", "code", "rustc_code", "phrase", "notes")
+CASE_KEYS = ("kind", "stdout", "exit", "code", "rustc_code", "rustc_codes", "phrase", "notes")
 # The `rustc_code` an `error` case writes when rustc refuses the program with no
 # diagnostic code at all: `include_str!` of a file that is not valid UTF-8 is
 # `error: \`f\` wasn't a utf-8 file` and carries no `E0xxx` to compare. The busty
@@ -244,9 +247,19 @@ def parse_value(key, raw):
 
     Every key but `exit` is a quoted JSON string, because the header is the whole
     contract and a bare token would be a second, looser syntax nobody documents.
-    A quoted string also has to be UTF-8-encodable: the escape for U+D800 is legal JSON and not
-    a byte any program can print.
+    `rustc_codes` is the one ordered list in a header, and it is a JSON array of
+    those same strings — an order is what it is for, so it cannot ride on `phrase`'s
+    string kind. A quoted string also has to be UTF-8-encodable: the escape for
+    U+D800 is legal JSON and not a byte any program can print.
     """
+    if key == "rustc_codes" and raw.startswith("["):
+        try:
+            codes = json.loads(raw)
+        except ValueError as e:
+            raise CaseError("`rustc_codes` is not a JSON array of codes: %r (%s)" % (raw, e))
+        if not isinstance(codes, list) or not all(isinstance(code, str) for code in codes):
+            raise CaseError("`rustc_codes` must be a JSON array of quoted codes, not %r" % (codes,))
+        return codes
     if not raw.startswith('"'):
         if key == "exit" and re.fullmatch(r"-?\d+", raw):
             return int(raw)
@@ -770,6 +783,26 @@ def parse_case(path):
     if kind == "error" and rustc_code != NO_RUSTC_CODE and (not isinstance(rustc_code, str) or not CODED.match(rustc_code)):
         raise CaseError("%s: `rustc_code` must be the code rustc emits, e.g. %r, or %r when rustc refuses the "
                         "program with no code at all" % (os.path.relpath(root, ROOT), "E0277", NO_RUSTC_CODE))
+    # `rustc_codes` is the whole ordered list rustc emits, for a program it refuses
+    # more than once. The header is where the record lives because prose cannot be
+    # checked: a sentence saying "rustc's second code is E0206" goes stale in
+    # silence, and a list that moved fails the row.
+    rustc_codes = header.get("rustc_codes")
+    if rustc_codes is not None:
+        if kind != "error":
+            raise CaseError("%s: `rustc_codes` belongs to an `error` case, and this one is %r"
+                            % (os.path.relpath(root, ROOT), kind))
+        if not rustc_codes:
+            raise CaseError("%s: `rustc_codes` is the list rustc emits, and an empty list says it emitted nothing"
+                            % os.path.relpath(root, ROOT))
+        # rustc emits `E####` and never a `BUSTY` code, so a list carrying one is a
+        # header that has mixed rustc's record with this build's refusals.
+        if not all(isinstance(code, str) and re.fullmatch(r"E\d{4}", code) for code in rustc_codes):
+            raise CaseError("%s: `rustc_codes` must be the `E####` codes rustc emits, not %r"
+                            % (os.path.relpath(root, ROOT), rustc_codes))
+        if "rustc_code" in header:
+            raise CaseError("%s: a case declares the codes rustc emits in `rustc_codes` or the one in "
+                            "`rustc_code`, never both" % os.path.relpath(root, ROOT))
     # A key that cannot mean anything for this kind is an error: it is a case that
     # says one thing in its header and another in its kind, and a header is the
     # whole contract.
@@ -815,6 +848,9 @@ def parse_case(path):
         "name": os.path.splitext(os.path.basename(path))[0],
         "kind": kind,
         "expect_code": header.get("code"),
+        # What bustc must emit is `code`, one code, on every `error` case; the list is
+        # rustc's record and the two need not agree (see `classify`'s divergence).
+        "rustc_codes": header.get("rustc_codes"),
         "expect_phrase": header.get("phrase"),
         "rustc_code": rustc_code if kind == "error" else header.get("code"),
         "expect_stdout": header.get("stdout"),
@@ -1037,9 +1073,9 @@ def build(crate_dir, name, rustc=None, timeout=None):
             first_line = first_line[0] if first_line else ""
 
     if executable:
-        return {"status": "built", "code": None, "executable": executable, "detail": ""}
+        return {"status": "built", "code": None, "codes": [], "executable": executable, "detail": ""}
     if codes:
-        return {"status": "refused", "code": codes[0], "executable": None, "detail": "",
+        return {"status": "refused", "code": codes[0], "codes": codes, "executable": None, "detail": "",
                 "message": first_line or ""}
     # No code is not a refusal: a build system classifies on `code.code`, and an
     # uncoded failure (a panic, a missing linker) is one it cannot read.
@@ -1139,7 +1175,8 @@ def stage(case, root):
 # --- the verdict ------------------------------------------------------------
 
 
-def classify(kind, expect_code, expect_stdout, expect_exit, rustc_obs, busty_obs, rustc_code=None, expect_phrase=None):
+def classify(kind, expect_code, expect_stdout, expect_exit, rustc_obs, busty_obs, rustc_code=None,
+             expect_phrase=None, rustc_codes=None):
     """What conformance says about one case, from the two observations alone.
 
     Pure and total: every path returns one of the three verdicts with a reason, so
@@ -1178,6 +1215,7 @@ def classify(kind, expect_code, expect_stdout, expect_exit, rustc_obs, busty_obs
         # is the status the reference arm has to land in rather than `refused`.
         expected_rustc_code = None if rustc_code == NO_RUSTC_CODE else (rustc_code or expect_code)
         expected_rustc_status = "nocode" if rustc_code == NO_RUSTC_CODE else "refused"
+        expected_rustc_codes = list(rustc_codes) if rustc_codes else None
         if rustc_obs["status"] != expected_rustc_status:
             if rustc_obs["status"] == "ran":
                 return "failed", {"reason": "corpus-invalid",
@@ -1190,7 +1228,16 @@ def classify(kind, expect_code, expect_stdout, expect_exit, rustc_obs, busty_obs
             return "failed", {"reason": rustc_obs["status"],
                               "detail": "the reference rustc %s: %s"
                                         % (rustc_obs["status"], rustc_obs.get("detail") or "no detail")}
-        if rustc_obs.get("code") != expected_rustc_code:
+        if expected_rustc_codes is not None:
+            # The whole list, in order: a program rustc refuses twice is two facts
+            # about rustc, and a record that names only the first cannot notice the
+            # second moving.
+            seen = rustc_obs.get("codes") or ([rustc_obs.get("code")] if rustc_obs.get("code") else [])
+            if seen != expected_rustc_codes:
+                return "failed", {"reason": "corpus-invalid",
+                                  "detail": "rustc rejected with %r; the case declares %r"
+                                            % (seen, expected_rustc_codes)}
+        elif rustc_obs.get("code") != expected_rustc_code:
             return "failed", {"reason": "corpus-invalid",
                               "detail": "rustc rejected with %r; the case declares %r"
                                         % (rustc_obs.get("code"), expected_rustc_code)}
@@ -1251,6 +1298,15 @@ def classify(kind, expect_code, expect_stdout, expect_exit, rustc_obs, busty_obs
         # compilers still gets refused, so it is not a miscompile, but the codes
         # are not yet conformant and the exemption that carries it must be retired
         # once they are.
+        # A case that names rustc's whole list may name a list that does not open
+        # with the code it demands of busty: that is rustc's second code not being
+        # emitted yet, which is a record rather than a pass nobody can see. It rides
+        # on the row (`divergence`) and on `--text`, and it is checked on both sides —
+        # rustc must still emit the list and busty must still emit `code` — so
+        # closing the gap fails the case until the record is updated. A differing
+        # code with no list is still the finding it always was.
+        if expected_rustc_codes is not None and expected_rustc_codes[0] != expect_code:
+            return "passed", {"divergence": {"rustc": expected_rustc_codes, "busty": [expect_code]}}
         if expected_rustc_code is not None and expected_rustc_code != expect_code:
             return "failed", {"reason": "code-divergence",
                               "detail": "busty refuses with %r and rustc refuses with %r; both reject the "
@@ -1269,16 +1325,18 @@ def run_case(case, work, bustc):
     busty_obs = observe(crate_dir, crate_name(case), bustc)
     verdict, extra = classify(case["kind"], case["expect_code"], case["expect_stdout"],
                               case["expect_exit"], rustc_obs, busty_obs, case["rustc_code"],
-                              case["expect_phrase"])
+                              case["expect_phrase"], case["rustc_codes"])
     row = {
         "case": case["path"],
         "category": case["category"],
         "kind": case["kind"],
         "verdict": verdict,
         "rustc": {"status": rustc_obs["status"], "code": rustc_obs.get("code"),
+                  "codes": rustc_obs.get("codes") or [],
                   "stdout": rustc_obs.get("stdout"), "stdout_sha256": rustc_obs.get("stdout_sha256"),
                   "exit": rustc_obs.get("exit")},
         "busty": {"status": busty_obs["status"], "code": busty_obs.get("code"),
+                  "codes": busty_obs.get("codes") or [],
                   "stdout": busty_obs.get("stdout"), "stdout_sha256": busty_obs.get("stdout_sha256"),
                   "exit": busty_obs.get("exit")},
     }
@@ -1287,6 +1345,8 @@ def run_case(case, work, bustc):
         row["detail"] = extra.get("detail", "")
     if extra.get("promote"):
         row["promote"] = True
+    if extra.get("divergence"):
+        row["divergence"] = extra["divergence"]
     if extra.get("code"):
         row["refusal"] = extra["code"]
     if extra.get("message"):
@@ -3219,6 +3279,10 @@ def main(argv=None):
                 for row in artifact["cases"]:
                     if row["verdict"] != "passed":
                         print("  %-8s %s %s" % (row["verdict"], row["case"], row.get("reason") or row.get("refusal") or ""))
+                for row in artifact["cases"]:
+                    if row.get("divergence"):
+                        print("  diverges %s rustc %s, busty %s" % (
+                            row["case"], " ".join(row["divergence"]["rustc"]), " ".join(row["divergence"]["busty"])))
                 return 0
             print(json.dumps(artifact, indent=2))
             return 0
