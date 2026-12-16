@@ -552,6 +552,11 @@ pub enum TExprKind {
     /// buffer first when it is full. The same three words a `Vec` is.
     StringPushStr { base: TPlace, value: Box<TExpr> },
     StringPushChar { base: TPlace, value: Box<TExpr> },
+    /// `s.insert(at, c)`: the bytes from `at` moved right by the scalar's width
+    /// and the scalar encoded into the hole. `at` is a byte offset that must be
+    /// a character boundary; the check is the code generator's, because it is a
+    /// run-time one — rustc's `assert!(self.is_char_boundary(idx))`.
+    StringInsert { base: TPlace, at: Box<TExpr>, value: Box<TExpr> },
     /// `s.as_str()` / `s.as_bytes()`: the buffer and its length, as the fat
     /// pointer a `&str` or a `&[u8]` is. Nothing is copied.
     StringView { base: TPlace, bytes: bool },
@@ -2407,6 +2412,11 @@ fn shift_expr(expr: &mut TExpr) {
         TExprKind::StringFrom(inner) | TExprKind::StringWithCapacity(inner) | TExprKind::OsStrFromBytes { bytes: inner, .. } => shift_expr(inner),
         TExprKind::StringPushStr { base, value } | TExprKind::StringPushChar { base, value } => {
             shift_place(base);
+            shift_expr(value);
+        }
+        TExprKind::StringInsert { base, at, value } => {
+            shift_place(base);
+            shift_expr(at);
             shift_expr(value);
         }
         TExprKind::StringView { base, .. } => shift_place(base),
@@ -19699,6 +19709,32 @@ self.is_place(base)
                             }
                         };
                         return Ok(TExpr { ty: Ty::Unit, span, kind: pushed });
+                    }
+                    ("insert", 2) => {
+                        // Same three words written through, then a hole opened at
+                        // a byte offset: rustc's `String::insert`, which takes the
+                        // hole's offset and one scalar.
+                        let place = match view_of(&receiver_expr) {
+                            Some(place) => place,
+                            None => self.check_place(receiver)?.0,
+                        };
+                        self.check_place_can_write(&place, span, false)?;
+                        let at = self.check_expr(&args[0], Some(Ty::Int(IntTy::Usize)))?;
+                        let at = self.coerce(span, Ty::Int(IntTy::Usize), at)?;
+                        let value = self.check_expr(&args[1], Some(Ty::Char))?;
+                        if self.representative(value.ty) != Ty::Char {
+                            self.diags.error(
+                                Code::TYPE_MISMATCH,
+                                span,
+                                format!("mismatched types: expected `char`, found `{}`", self.shown(value.ty)),
+                            );
+                            return Err(());
+                        }
+                        return Ok(TExpr {
+                            ty: Ty::Unit,
+                            span,
+                            kind: TExprKind::StringInsert { base: place, at: Box::new(at), value: Box::new(value) },
+                        });
                     }
                     _ => {}
                 }
@@ -40021,6 +40057,10 @@ impl Finalize<'_> {
             TExprKind::StringWithCapacity(inner) => self.expr(inner, false),
             TExprKind::OsStrFromBytes { bytes, .. } => self.expr(bytes, false),
             TExprKind::StringPushStr { value, .. } | TExprKind::StringPushChar { value, .. } => {
+                self.expr(value, false)
+            }
+            TExprKind::StringInsert { at, value, .. } => {
+                self.expr(at, false);
                 self.expr(value, false)
             }
             TExprKind::StringAdd { value, bytes } => {
