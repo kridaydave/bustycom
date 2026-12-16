@@ -17594,7 +17594,8 @@ self.is_place(base)
                     "pop" => {
                         writer(self)?;
                         let value = through(&place, receiver_expr.ty);
-                        return Ok(TExpr { ty: Ty::Option { elem }, span, kind: TExprKind::VecPop(Box::new(value)) });
+                        let option = self.option_of_element(elem);
+                        return Ok(TExpr { ty: option, span, kind: TExprKind::VecPop(Box::new(value)) });
                     }
                     // `next_back` on the materialised iterator: the floor's
                     // `alloc::vec::IntoIter<T>` is the `Vec<T>` a chain materialised
@@ -17605,7 +17606,8 @@ self.is_place(base)
                     "next_back" => {
                         writer(self)?;
                         let value = through(&place, receiver_expr.ty);
-                        return Ok(TExpr { ty: Ty::Option { elem }, span, kind: TExprKind::VecPop(Box::new(value)) });
+                        let option = self.option_of_element(elem);
+                        return Ok(TExpr { ty: option, span, kind: TExprKind::VecPop(Box::new(value)) });
                     }
                     "clear" => {
                         writer(self)?;
@@ -26449,6 +26451,21 @@ self.is_place(base)
     /// so the value is the variant's own discriminant — and one with several reads
     /// the tag it stores. `None` for anything that is not a fieldless enum, which
     /// is rustc's E0605.
+    /// Whether a function item's own signature is the function pointer's: rustc
+    /// casts between the two spellings of one address when the parameters and the
+    /// return type agree, and refuses it as `E0605` when they do not. Unsafety may
+    /// differ in one direction only — a safe function coerces into an `unsafe fn`
+    /// pointer and not back — which is the coercion a `#[target_feature]` body and
+    /// `memchr`'s `unsafe_ifunc!` both rely on.
+    fn fn_item_is_the_pointer(&self, def: DefId, id: u32) -> bool {
+        let (Some(item), Some(ptr)) = (self.res.sig(def), self.store.fn_ptrs.get(id as usize)) else { return false };
+        if item.params != ptr.params || item.ret != ptr.ret {
+            return false;
+        }
+        let item_unsafe = self.store.defs.get(def as usize).is_some_and(|row| row.sig & busty_store::def_sig::UNSAFE != 0);
+        ptr.unsafety || !item_unsafe
+    }
+
     fn enum_tag(&mut self, value: TExpr, span: Span) -> Option<TExpr> {
         let Ty::Adt(def) = self.representative(value.ty) else { return None };
         let adt = self.res.adt(def)?;
@@ -27161,6 +27178,28 @@ self.is_place(base)
             Ty::PrimRef { elem, mutable } => Some(Ty::OptRef { elem, mutable, raw: false }),
             other => ElemTy::inline_of(other).map(|elem| Ty::Option { elem }),
         }
+    }
+
+    /// The option an element read out of a sequence answers: the element's own
+    /// `Option<T>`, and `Option<&T>` — the [`Ty::OptRef`] shape the program writes
+    /// — when the element is a reference. `Vec::<&u8>::pop` answering
+    /// `Option<{ref}>`, a payload type no source spells, is what made the
+    /// annotated program an `E0308` and the unannotated one a 32-byte copy of a
+    /// 16-byte value.
+    fn option_of_element(&mut self, elem: ElemTy) -> Ty {
+        let settled = self.representative(elem.ty(self.store));
+        let option = match settled {
+            // `&String` and `&Vec<T>` are the `RefTo` spelling — a reference whose
+            // pointee is a container — so its option's payload is that pointee's
+            // own element.
+            Ty::RefTo { pointee, mutable } => self
+                .store
+                .pointee_of(pointee)
+                .and_then(|inner| ElemTy::of(self.store, self.representative(inner)))
+                .map(|elem| Ty::OptRef { elem, mutable, raw: false }),
+            other => Self::option_of_payload(other).filter(|option| matches!(option, Ty::OptRef { .. })),
+        };
+        option.unwrap_or(Ty::Option { elem })
     }
 
     fn check_some(&mut self, args: &[ExprTree], expected: Option<Ty>, span: Span) -> Result<TExpr, ()> {
@@ -32935,7 +32974,17 @@ self.function_item_of(segments)
                         return Ok(TExpr { ty, span, kind: TExprKind::Cast { value: Box::new(tag), to } });
                     }
                 }
-                if !castable(from, to) {
+                // A function item cast to a function pointer of the same shape is
+                // the same address spelled twice, and rustc accepts it; a pointer of
+                // a different shape stays the refusal below. The item's signature is
+                // the registration's, and the pointer's is the one the target type
+                // wrote, so this compares the two rather than the types' bytes.
+                let casts = castable(from, to)
+                    || match (from, to) {
+                        (Ty::FnItem(def), Ty::FnPtr(id)) => self.fn_item_is_the_pointer(def, id),
+                        _ => false,
+                    };
+                if !casts {
                     // rustc names these two with E0606 rather than E0605: a cast
                     // that has no primitive target at all is E0605.
                     let (code, message) = match (from, to) {
