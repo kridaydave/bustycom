@@ -8255,17 +8255,33 @@ pub(crate) fn emit_drop(
         Ty::Option { elem } => {
             let element = elem_ty(item, elem);
             if sequence_element_glue(item, element) {
-                let shape = item.llvm(ty);
-                let tag_at = temps.next();
-                ir.push_str(&format!("  %{tag_at} = getelementptr inbounds {shape}, ptr {pointer}, i64 0, i32 0\n"));
-                let tag = temps.next();
-                irwrite::load_ty(ir, &tag, "i1", &irwrite::ssa(&tag_at));
                 let some = temps.next();
                 let done = temps.next();
-                ir.push_str(&format!("  br i1 %{tag}, label %{some}, label %{done}\n{some}:\n"));
-                let payload = temps.next();
-                ir.push_str(&format!("  %{payload} = getelementptr inbounds {shape}, ptr {pointer}, i64 0, i32 1\n"));
-                emit_drop(item, element, irwrite::ssa(&payload), temps, ir, glues)?;
+                // A niche'd option has no tag field at all: `None` is the pattern in
+                // the payload's own first word, and a `Some` payload sits where the
+                // option does. Reading a tag member out of it takes the data
+                // pointer's low byte as the flag and the word beside it as the
+                // payload, which for `Option<Box<dyn Trait>>` is the table called as
+                // the dropper — the pair read one member to the right.
+                let payload = match busty_store::option_niche(ty) {
+                    Some(niche) => {
+                        let tag = option_niche_tag(item, ir, temps, &pointer, ty, true, niche);
+                        ir.push_str(&format!("  br i1 %{tag}, label %{some}, label %{done}\n{some}:\n"));
+                        pointer.clone()
+                    }
+                    None => {
+                        let shape = item.llvm(ty);
+                        let tag_at = temps.next();
+                        ir.push_str(&format!("  %{tag_at} = getelementptr inbounds {shape}, ptr {pointer}, i64 0, i32 0\n"));
+                        let tag = temps.next();
+                        irwrite::load_ty(ir, &tag, "i1", &irwrite::ssa(&tag_at));
+                        ir.push_str(&format!("  br i1 %{tag}, label %{some}, label %{done}\n{some}:\n"));
+                        let payload = temps.next();
+                        ir.push_str(&format!("  %{payload} = getelementptr inbounds {shape}, ptr {pointer}, i64 0, i32 1\n"));
+                        irwrite::ssa(&payload)
+                    }
+                };
+                emit_drop(item, element, payload, temps, ir, glues)?;
                 ir.push_str(&format!("  br label %{done}\n{done}:\n"));
             }
         }

@@ -1067,11 +1067,36 @@ fn option_payload_place(place: &Place) -> Place {
     Place { local: place.local, projections }
 }
 
+/// Whether a pattern's own leading shape names a reference: a written `&`, or an
+/// `@` name in front of one. Such a pattern reads its layer of the scrutinee
+/// itself, one dereference from the type the scrutinee has, so the binding mode's
+/// read-through does not apply to it — rustc peels by default-binding-mode only
+/// for a pattern that cannot match the reference as written, which is what
+/// `match r { &&v => … }` over a `&&usize` is not.
+fn leads_with_reference(pattern: &TPat) -> bool {
+    match pattern {
+        TPat::RefDeref { .. } => true,
+        TPat::At { inner, .. } => leads_with_reference(inner),
+        TPat::Or(alternatives) => alternatives.iter().all(leads_with_reference),
+        _ => false,
+    }
+}
+
+/// The dereferences a scrutinee is read through before `pattern` sees it: a
+/// reference pattern reads none of them itself — it names the first layer — and
+/// every other pattern is matched in the type the binding mode peels to.
+fn scrutinee_derefs(store: &Store, ty: Ty, pattern: &TPat) -> Vec<Projection> {
+    match leads_with_reference(pattern) {
+        true => return Vec::new(),
+        false => binding_mode_derefs(store, ty),
+    }
+}
+
 /// The dereferences a reference scrutinee is read through before the patterns see
 /// it: rustc's default binding mode peels every reference layer, so a pattern over
 /// `&&Option<T>` matches the option itself and a payload borrowed out of it is the
 /// payload's own address rather than the address of a pointer to it.
-fn scrutinee_derefs(store: &Store, ty: Ty) -> Vec<Projection> {
+fn binding_mode_derefs(store: &Store, ty: Ty) -> Vec<Projection> {
     // The layer map is the checker's own — one walk in `busty-store`, so the
     // projection the patterns are matched in is the type the checker typed them
     // against and the backend's reads are at the same depth.
@@ -2224,7 +2249,7 @@ impl Builder<'_> {
                             }
                         },
                     };
-                    let through = scrutinee_derefs(self.store, init.ty);
+                    let through = scrutinee_derefs(self.store, init.ty, pattern);
                     let place = match &read_place {
                         Some(at) => {
                             let mut at = at.clone();
@@ -6791,16 +6816,9 @@ impl Builder<'_> {
         // its payload is where a `Some` binding by reference takes its address, so
         // that row is walked too — the option rvalues read through the operand's
         // own type and ignore this projection, which is why it was not needed until
-        // a payload was borrowed rather than copied.
-        let through = scrutinee_derefs(self.store, scrutinee.ty);
-        let scrutinee_place = match &read_place {
-            Some(place) => {
-                let mut at = place.clone();
-                at.projections.extend(through.iter().cloned());
-                at
-            }
-            None => Place { local: scrutinee_local, projections: through.clone() },
-        };
+        // a payload was borrowed rather than copied. Each arm asks its own pattern
+        // for that depth, because a written `&` names its layer itself and reading
+        // the scrutinee through every layer first would match one layer too deep.
         // A payload taken out of a place is a move: the place no longer holds it,
         // so the scope that owns the place does not release it a second time.
         // rustc's `match s.inner { Some(x) => .. }` leaves `s.inner` empty — for
@@ -6833,7 +6851,16 @@ impl Builder<'_> {
                 self.switch_to(entry);
                 let next = self.new_block();
                 arm_entries.push(next);
-                self.lower_pattern(&arm.pattern, &scrutinee_place, block, next)?;
+                let through = scrutinee_derefs(self.store, scrutinee.ty, &arm.pattern);
+                let place = match &read_place {
+                    Some(at) => {
+                        let mut at = at.clone();
+                        at.projections.extend(through);
+                        at
+                    }
+                    None => Place { local: scrutinee_local, projections: through },
+                };
+                self.lower_pattern(&arm.pattern, &place, block, next)?;
                 entry = next;
             }
             self.switch_to(entry);
@@ -6933,28 +6960,13 @@ impl Builder<'_> {
             // makes one. The read is a copy, which the checker's `Copy` requirement
             // makes a copy rather than a second owner.
             TPat::RefDeref { local, inner, .. } => {
-                // A reference scrutinee is already read through before the
-                // patterns see it (the match and let lowerings push the `Deref`
-                // themselves), so a written `&` there consumes that reference
-                // rather than naming a second one: the place is already the value
-                // the pattern matches. A reference *inside* a value — a `Some(&b)`
-                // payload, a tuple element — has no such projection, and that is
-                // where this arm reads the pointee out.
-                let already_read_through = matches!(place.projections.last(), Some(Projection::Deref))
-                    && matches!(
-                        self.mir.locals.get(place.local.0 as usize).copied(),
-                        Some(
-                            Ty::Ref { .. }
-                                | Ty::PrimRef { .. }
-                                | Ty::AppRef { .. }
-                                | Ty::RefTo { .. }
-                                | Ty::GenRef { .. }
-                        )
-                    );
+                // The place is the value the pattern matches, and a written `&`
+                // names one layer of it: the read is one dereference, whether the
+                // scrutinee arrived unpeeled (a written `&` is never read through
+                // by the binding mode, see `scrutinee_derefs`) or is a reference
+                // inside a value — a `Some(&b)` payload, a tuple element.
                 let mut projections = place.projections.clone();
-                if !already_read_through {
-                    projections.push(Projection::Deref);
-                }
+                projections.push(Projection::Deref);
                 let pointee_place = Place { local: place.local, projections };
                 self.assign(Local(*local), Rvalue::Read(pointee_place));
                 let held = Place { local: Local(*local), projections: Vec::new() };
