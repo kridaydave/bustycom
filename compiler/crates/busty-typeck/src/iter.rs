@@ -1485,7 +1485,14 @@ match name.as_str() {
                     );
                     return Err(());
                 }
-                let want = FnSig { unsafety: false, params: vec![elem], ret: Ty::Bool };
+                // `find` is the one consumer whose predicate sees the item through a
+                // borrow — rustc's `find<P: FnMut(&Self::Item) -> bool>` — so `|&x|`
+                // over `usize` items binds `x: usize`, and `|x|` binds `x: &usize`.
+                let want = FnSig {
+                    unsafety: false,
+                    params: vec![reference_to(self.store, chain.elem(), false)],
+                    ret: Ty::Bool,
+                };
                 let (f, _) = self.iter_closure(&args[0], &want, None, span)?;
                 self.chain_block(chain, Ask::Find(f), span, expected)
             }
