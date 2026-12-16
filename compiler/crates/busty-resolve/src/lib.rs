@@ -18864,9 +18864,15 @@ fn register_impl(
         // A method is declared by its `impl` block, so the block's own block is the
         // scope its signature and its body read: a body's `impl Point` names that
         // body's `Point`, and so do the methods the block declares — including the
-        // ones a derive wrote, which the body never spelled.
+        // ones a derive wrote, which the body never spelled. The block an expansion
+        // declared the impl in is the method's block too: a `use` written beside
+        // the `impl` is a name its signatures and its bodies read, exactly as the
+        // one the block declares for itself.
         if let Some(owner) = res.nested.get(&impl_def).copied() {
             res.nested.insert(def, owner);
+        }
+        if let Some(block) = res.block_scoped.get(&impl_def).copied() {
+            res.block_scoped.insert(def, block);
         }
         let method_scope = Scope {
             params: &method_params,

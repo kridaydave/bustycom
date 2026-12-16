@@ -92,6 +92,35 @@ fn main() {
     assert_eq!(stdout, "9\n", "a block's import reaches an item's body:\n{stderr}");
 }
 
+/// An `impl` block's methods are items the block declares, so the same import
+/// reaches a method's signature and its body — and the `impl` may be one a macro
+/// arm hoisted into the block, which is the shape the wall was found in.
+#[test]
+fn an_impl_method_sees_the_block_that_declared_its_impl() {
+    let (stdout, stderr) = run(
+        "method",
+        r#"
+mod lib {
+    pub mod mynet { pub struct Addrish(pub u8); }
+    pub fn bump(n: u8) -> u8 { n + 1 }
+}
+trait Visitor { type Value; fn value() -> Self::Value; }
+macro_rules! decl { () => {
+    struct EnumVisitor;
+    impl Visitor for EnumVisitor {
+        type Value = Addrish;
+        fn value() -> Addrish { Addrish(bump(2)) }
+    }
+}; }
+fn run() -> u8 {
+    { use crate::lib::mynet::Addrish; use crate::lib::bump; decl!(); EnumVisitor::value().0 }
+}
+fn main() { println!("{}", run()); }
+"#,
+    );
+    assert_eq!(stdout, "3\n", "a block's import reaches an impl's method:\n{stderr}");
+}
+
 /// The direction that stops this becoming "every block's import is everywhere": a
 /// `use` written in one function's block is not a name the next function has, and
 /// rustc refuses the program.
