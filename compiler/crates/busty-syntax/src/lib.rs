@@ -1570,17 +1570,18 @@ pub struct FnTree {
 }
 
 /// A block: its statements, and the tail expression that is its value.
-/// One closure parameter: its name, and the type it was annotated with. rustc
-/// infers a closure's parameter types from its call sites; this build takes them
-/// from the annotation or from the expected `Fn(..)` signature, and refuses a
-/// parameter neither supplies (E0282) instead of guessing one.
+/// One closure parameter: the pattern it binds, and the type it was annotated
+/// with. rustc infers a closure's parameter types from its call sites; this build
+/// takes them from the annotation or from the expected `Fn(..)` signature, and
+/// refuses a parameter neither supplies (E0282) instead of guessing one.
+///
+/// The parameter is a pattern like any other — `(a, b)`, `S { x, .. }`, `mut x`,
+/// `ref x`, `&x` — and is read here by the same pattern parser every `match` arm
+/// and `let` goes through, so a shape that parser learns is a shape a closure
+/// parameter takes.
 #[derive(Clone, Debug)]
 pub struct ClosureParamTree {
-    pub name: String,
-    pub mutable: bool,
-    /// A `&ident` pattern (`|&x| …`): the binding is the copied pointee,
-    /// not the parameter itself.
-    pub deref: bool,
+    pub pattern: PatTree,
     pub ty: Option<TySrc>,
     pub span: Span,
 }
@@ -8335,36 +8336,11 @@ fn expr_tree_at<S: SpanSource>(expr: &syn::Expr, lines: &S, file: FileId) -> Exp
                     syn::Pat::Type(annotated) => (annotated.pat.as_ref(), Some(ty_src(&annotated.ty, cfg))),
                     other => (other, None),
                 };
-                // `|&x|` / `|&mut x|`: a reference pattern over one binding
-                // is the copied pointee under that name; any other pattern
-                // (a tuple, a struct, a reference to a pattern) is refused.
-                let (deref, ref_mutable) = match pat {
-                    syn::Pat::Reference(reference) => (true, reference.mutability.is_some()),
-                    _ => (false, false),
-                };
-                let inner = match pat {
-                    syn::Pat::Reference(reference) => reference.pat.as_ref(),
-                    other => other,
-                };
-                let syn::Pat::Ident(binding) = inner else {
-                    return ExprTree {
-                        span,
-                        kind: ExprKind::Unsupported(format!("the closure parameter `{}`", quote::quote!(#pat))),
-                    };
-                };
-                if binding.subpat.is_some() {
-                    return ExprTree {
-                        span,
-                        kind: ExprKind::Unsupported(format!("the closure parameter `{}`", quote::quote!(#pat))),
-                    };
-                }
-                params.push(ClosureParamTree {
-                    name: binding.ident.to_string(),
-                    mutable: binding.mutability.is_some() || ref_mutable,
-                    deref,
-                    ty,
-                    span: lines.span_of(binding.ident.span(), file),
-                });
+                // A closure parameter is a pattern, read here by the same
+                // function every `match` arm goes through: `|(a, b)|`, `|S { x }|`,
+                // `|&x|`, `|mut x|` and `|ref x|` are the shapes it builds.
+                let pattern = pat_tree(pat, lines, file);
+                params.push(ClosureParamTree { pattern, ty, span: lines.span_of(input.span(), file) });
             }
             let ret = match &closure.output {
                 syn::ReturnType::Default => None,
