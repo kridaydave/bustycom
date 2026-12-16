@@ -893,6 +893,10 @@ pub enum TExprKind {
     /// `for var in vec { body }`, by value: each element moves into the binding and
     /// the buffer goes back to the allocator when the loop ends.
     ForVec { var: LocalId, vec: Box<TExpr>, label: Option<String>, body: TBlock },
+    /// `for var in array { body }`, by value — rustc's `IntoIterator for [T; N]`:
+    /// elements are taken in declaration order, each one moves into the binding, and
+    /// the ones the loop did not reach are still the array's when it ends.
+    ForArray { var: LocalId, array: Box<TExpr>, label: Option<String>, body: TBlock },
     /// `HashMap::new()`. Neither the key's nor the value's type is written on the
     /// constructor, so both come from the annotation — rustc's E0282 otherwise.
     MapNew { key: Ty, value: Ty },
@@ -2498,6 +2502,11 @@ fn shift_expr(expr: &mut TExpr) {
         TExprKind::ForVec { label: _, var, vec, body } => {
             shift_local(var);
             shift_expr(vec);
+            shift_block(body);
+        }
+        TExprKind::ForArray { label: _, var, array, body } => {
+            shift_local(var);
+            shift_expr(array);
             shift_block(body);
         }
         TExprKind::MapNew { .. } => {}
@@ -26454,53 +26463,31 @@ self.is_place(base)
         }))
     }
 
-
-    /// `for x in arr` over an array by value. rustc moves the array and hands the
-    /// loop its elements, so a `Copy` element is the same value either way and the
-    /// loop binds it by value. An element that is not `Copy` would have to be *moved*
-    /// out of the array one at a time, which this build does not do: copying it would
-    /// print the right answer while leaving the array holding the same bytes, which is
-    /// the aliasing a small case cannot see. That shape refuses by name.
+    /// `for x in arr` over an array by value: rustc's `IntoIterator for [T; N]`, which
+    /// hands the loop one element at a time in declaration order. The binding owns the
+    /// element it was handed, so an array of a type that owns a buffer is emptied one
+    /// element per turn rather than copied — a copy would leave the array holding the
+    /// same bytes, which is the aliasing a small case cannot see.
     fn for_over_array_value(
         &mut self,
         binding: &Option<(String, Span, bool)>,
         value: &TExpr,
         span: Span,
     ) -> Result<Option<TExpr>, ()> {
-        let Ty::Array { elem, len } = self.representative(value.ty) else { return Ok(None) };
-        let copy = matches!(
-            elem,
-            ElemTy::Bool | ElemTy::Char | ElemTy::Int(_) | ElemTy::Float(_) | ElemTy::IntVar(_) | ElemTy::FloatVar(_)
-        );
-        if !copy {
-            refusal(
-                self.diags,
-                span,
-                &format!(
-                    "a `for` loop over an array by value whose element (`{}`) is not `Copy`: this build moves a vector's elements out, not an array's",
-                    self.shown(elem.ty(self.store))
-                ),
-            );
-            return Err(());
-        }
-        let place = match &value.kind {
-            TExprKind::Local(local) => crate::iter::place(*local),
-            TExprKind::Read { place } => place.clone(),
-            _ => return Ok(None),
-        };
-        let slice = TExpr {
-            ty: Ty::Slice { elem, mutable: false },
-            span,
-            kind: TExprKind::MakeSlice { place, mutable: false, elem, len },
-        };
+        let Ty::Array { elem, .. } = self.representative(value.ty) else { return Ok(None) };
+        // Every element type is taken by value, `Copy` or not: a `Copy` one is read
+        // out of the array and the array keeps it, and an owned one moves into the
+        // binding — which is what rustc's `IntoIterator for [T; N]` does with either.
+        // The test for "is this element `Copy`" is not made here at all, because a
+        // `Copy` an enum derives is not a scalar shape and the answer belongs to the
+        // move rules rather than to a list of element kinds.
         let var = self.open_loop_binding(binding, elem.ty(self.store), span, false);
         Ok(Some(TExpr {
             ty: Ty::Unit,
             span,
-            kind: TExprKind::ForSlice {label: None, 
+            kind: TExprKind::ForArray {label: None, 
                 var,
-                slice: Box::new(slice),
-                by_ref: false,
+                array: Box::new(value.clone()),
                 body: TBlock { stmts: Vec::new(), tail: None, ty: Ty::Unit, diverges: false },
             },
         }))
@@ -27564,6 +27551,7 @@ self.is_place(base)
             TExprKind::ForRange { body, var, .. }
             | TExprKind::ForSlice { body, var, .. }
             | TExprKind::ForVec { body, var, .. }
+            | TExprKind::ForArray { body, var, .. }
             | TExprKind::ForChars { body, var, .. }
             | TExprKind::ForDeque { body, var, .. }
             | TExprKind::ForReadDir { body, var, .. } => {
@@ -27600,6 +27588,7 @@ self.is_place(base)
             TExprKind::ForRange { label: slot, .. }
             | TExprKind::ForSlice { label: slot, .. }
             | TExprKind::ForVec { label: slot, .. }
+            | TExprKind::ForArray { label: slot, .. }
             | TExprKind::ForChars { label: slot, .. }
             | TExprKind::ForDeque { label: slot, .. }
             | TExprKind::ForReadDir { label: slot, .. }
@@ -40565,6 +40554,10 @@ impl Finalize<'_> {
             TExprKind::VecNext(value) => self.expr(value, false),
             TExprKind::ForVec { vec, body, .. } => {
                 self.expr(vec, false);
+                self.block(body);
+            }
+            TExprKind::ForArray { array, body, .. } => {
+                self.expr(array, false);
                 self.block(body);
             }
             TExprKind::MapNew { .. } => {}
