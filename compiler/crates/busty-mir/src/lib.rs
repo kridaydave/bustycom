@@ -3641,6 +3641,32 @@ impl Builder<'_> {
                 self.assign(dest, Rvalue::Read(Place { local: temp, projections }));
                 Ok(Operand::Copy(dest))
             }
+            // The **address** of a field rather than a read of it: `&w.f` where
+            // the field is reached through a user `Deref`. The walk is the field
+            // read's — the base is materialised only when it is not already a
+            // place — and the borrow is taken of the field inside it, so the
+            // reference points into the value rather than at a copy of the field.
+            TExprKind::FieldRef { base, deref, index, mutable: _ } => {
+                let mut place = match self.place_of_expr(base) {
+                    Some(place) => place,
+                    None => {
+                        let value = self.lower_expr(base)?;
+                        let temp = self.temp(base.ty);
+                        self.assign(temp, Rvalue::Use(value));
+                        if owns_something(self.store, base.ty) {
+                            self.defer_temp_drop(temp);
+                        }
+                        Place { local: temp, projections: Vec::new() }
+                    }
+                };
+                if *deref {
+                    place.projections.push(Projection::Deref);
+                }
+                place.projections.push(Projection::Field(*index));
+                let dest = self.temp(expr.ty);
+                self.assign(dest, Rvalue::Borrow(place));
+                Ok(Operand::Copy(dest))
+            }
             TExprKind::ReadField { base, deref, index } => {
                 // **A payload printer borrows; it never copies.** `{:?}` of a
                 // tuple is lowered as one field read per member, and reading a
