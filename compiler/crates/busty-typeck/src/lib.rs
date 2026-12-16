@@ -5919,6 +5919,17 @@ impl<'a> Checker<'a> {
                 }
                 None => "{tuple}".to_owned(),
             },
+            // A container names its element here rather than in the resolution's
+            // own table, because the element's row lives in this store and the
+            // table can only spell one it carries inline: `Vec<(usize, &str)>` read
+            // `Vec<{tuple}>` and a `Vec<&&str>` read `Vec<{ref}>`, which is a
+            // placeholder in the one sentence that names the program's own type.
+            Ty::Vec { elem } => format!("Vec<{}>", self.ty_text(elem.ty(self.store))),
+            Ty::Option { elem } => format!("Option<{}>", self.ty_text(elem.ty(self.store))),
+            Ty::Array { elem, len } => format!("[{}; {len}]", self.ty_text(elem.ty(self.store))),
+            Ty::Slice { elem, mutable: false } => format!("&[{}]", self.ty_text(elem.ty(self.store))),
+            Ty::Slice { elem, mutable: true } => format!("&mut [{}]", self.ty_text(elem.ty(self.store))),
+            Ty::BoxSlice { elem } => format!("Box<[{}]>", self.ty_text(elem.ty(self.store))),
             other => self.res.ty_name(other),
         }
     }
