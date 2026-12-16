@@ -4334,6 +4334,22 @@ fn end_bound(&self) -> Bound<&T> {
 Bound::Unbounded
 }
 }
+// `core::ops::Index`: the trait `x[i]` is lowered through. It is declared
+// rather than materialised as a row because its method is written with a
+// projection (`&Self::Output`), which is the shape a spliced declaration
+// answers and a row built from concrete types cannot: the operator rows have
+// no `Index`, and until this text landed an `impl core::ops::Index` was
+// refused by name.
+//
+// The bound is rustc's, minus `?Sized` on `Output` (this build has no
+// sizedness relaxation to write): `clap_builder` declares
+// `type Output = Arg` and takes `&self`, which is the shape a container
+// writes. `x[i]` is lowered to `Index::index(&x, i)` by the checker, and
+// `&x[i]` is that call's own reference rather than a borrow of a value.
+pub trait Index<Idx> {
+type Output;
+fn index(&self, index: Idx) -> &Self::Output;
+}
 }
 "#;
 

@@ -1,16 +1,16 @@
-// kind = "refuse"
-// code = "BUSTY002"
-// stdout = "7\n"
+// kind = "pass"
+// stdout = "7\n8\n"
 // exit = 0
 //
-// The guard on the alias path: `use core::ops;` then `impl ops::Index<usize> for
-// S` writes the same module alias the accepted cases use, and `Index` is not a
-// row this build has. The alias must not become a way to invent a trait, so the
-// refusal stays a surface sentence and names the item (`Index`) rather than
-// claiming no such trait exists — rustc compiles this program.
+// The alias path: `use core::ops;` then `impl ops::Index<usize> for S`, the same
+// module `core_ops_index_impl_refused` writes by its full path. The qualifier is
+// the imported alias, so both spellings name the one trait — the module decides,
+// not the spelling — and both were a `refuse` while `Index` was not built.
 //
-// The direct spelling is pinned beside this one by
-// `items/core_ops_index_impl_refused`; the two rows differ only in the qualifier.
+// The trait is reached by the index expression alone: neither `ops` nor `Index`
+// is in scope where `s[0]` is read, which is rustc's rule for an operator and the
+// reason the lookup behind `x[i]` admits the trait where a written `x.index(i)`
+// still needs the `use` (`items/core_ops_index_method_import_refused`).
 // ---
 use core::ops;
 
@@ -25,4 +25,6 @@ impl ops::Index<usize> for S {
 
 fn main() {
     println!("{}", S(7)[0]);
+    let s = S(8);
+    println!("{}", s[0]);
 }

@@ -8637,6 +8637,17 @@ fn shipped_paths_in(ty: &busty_meta::MetaTy) -> Vec<String> {
     match ty {
         busty_meta::MetaTy::Adt(path) => vec![path.clone()],
         busty_meta::MetaTy::Ref { path, .. } => vec![path.clone()],
+        // A shipped type inside a container is the same shipped type and crosses
+        // by the same path: `Vec<OsString>` in a private field is written as
+        // `vec(adt("std::ffi::OsString"))`, and a reader that only looked at the
+        // outermost record left that path unresolved and refused the whole
+        // struct — `clap_lex`'s `RawArgs { items: Vec<OsString> }` was the
+        // dependent's first wall for exactly this reason.
+        busty_meta::MetaTy::Slice { elem, .. }
+        | busty_meta::MetaTy::Array { elem, .. }
+        | busty_meta::MetaTy::Vec { elem }
+        | busty_meta::MetaTy::Option { elem } => shipped_paths_in(elem),
+        busty_meta::MetaTy::Ptr { pointee, .. } => shipped_paths_in(pointee),
         _ => Vec::new(),
     }
 }
@@ -21107,6 +21118,30 @@ mod tests {
             methods_read: false,
             foreign_members: None,
         }
+    }
+
+    /// A shipped type inside a container is a path the reader has to resolve
+    /// before any record is read: `clap_lex`'s `RawArgs { items: Vec<OsString> }`
+    /// is written as `vec(adt("std::ffi::OsString"))`, and a walk that looked only
+    /// at the outermost record left the inner path in the table's miss and
+    /// refused the whole struct — which was `clap_builder`'s first wall.
+    #[test]
+    fn a_shipped_path_inside_a_container_is_collected() {
+        use busty_meta::MetaTy;
+        let os = || MetaTy::Adt("std::ffi::OsString".to_owned());
+        let one = vec!["std::ffi::OsString".to_owned()];
+        assert_eq!(shipped_paths_in(&MetaTy::Vec { elem: Box::new(os()) }), one);
+        assert_eq!(shipped_paths_in(&MetaTy::Option { elem: Box::new(os()) }), one);
+        assert_eq!(shipped_paths_in(&MetaTy::Array { elem: Box::new(os()), len: 2 }), one);
+        assert_eq!(shipped_paths_in(&MetaTy::Slice { elem: Box::new(os()), mutable: false }), one);
+        assert_eq!(
+            shipped_paths_in(&MetaTy::Ptr { pointee: Box::new(os()), mutable: true }),
+            one
+        );
+        // A path spelled directly, and nothing for a type with no path at all.
+        assert_eq!(shipped_paths_in(&os()), one);
+        assert!(shipped_paths_in(&MetaTy::String).is_empty());
+        assert!(shipped_paths_in(&MetaTy::Opaque { size: 8, align: 8 }).is_empty());
     }
 
     /// A diagnostic names a trait object by the trait it carries, and the object
