@@ -106,6 +106,12 @@ struct AttrGate {
     gated_out: bool,
     foreign: bool,
     refused: Option<String>,
+    /// The attribute `refused` names and its own span. A position with a rule of
+    /// its own words the sentence for itself — a pattern field is not a statement
+    /// — and a refusal about one attribute underlines that attribute rather than
+    /// the node it stands on, which is also the range the `syn` front end hands
+    /// over.
+    refused_attr: Option<(crate::Attr, Span)>,
 }
 
 struct Parser<'a> {
@@ -1818,6 +1824,7 @@ impl<'a> Parser<'a> {
     fn gated_attributes(&mut self) -> Result<AttrGate, Refusal> {
         let mut gate = AttrGate::default();
         while self.at_punct("#") {
+            let hash = self.cur();
             self.bump();
             let open = self.expect_open(Delim::Bracket)?;
             let mut close = open;
@@ -1841,6 +1848,11 @@ impl<'a> Parser<'a> {
                     for attr in &run.carried {
                         if gate.refused.is_none() && !crate::lint_level_attr(&attr.path) {
                             gate.refused = Some(crate::stmt_attr_refusal(attr));
+                            // The attribute's own range, `#` through `]`: the
+                            // `syn` front end hands over the same one, so a
+                            // refusal about an attribute is one node in both trees.
+                            let span = self.span_between(self.tok_span(hash).lo, close.hi);
+                            gate.refused_attr = Some((attr.clone(), span));
                         }
                     }
                 }
@@ -2127,6 +2139,24 @@ impl<'a> Parser<'a> {
         // not the binding's (`&mut b` binds a value through a mutable reference),
         // so it is eaten before the inner pattern is read — otherwise `&mut b`
         // would parse as a reference over a mutable binding.
+        //
+        // `&&` is one token — the lexer reads the joint pair as it stands in the
+        // source — so it opens two layers, and the `mut` that may follow it is the
+        // inner reference's, exactly as it is when the two are written apart.
+        if self.at_punct("&&") {
+            let joint = self.bump();
+            let mutable = self.eat_kw("mut");
+            let pattern = self.pattern_single()?;
+            // The inner layer starts at the second `&` — the joint token's last
+            // byte — which is the span `syn` gives it.
+            let hi = self.tokens[self.pos.saturating_sub(1)].hi;
+            let inner = PatTree::Reference {
+                pattern: Box::new(pattern),
+                mutable,
+                span: self.span_between(joint.lo.saturating_add(1), hi),
+            };
+            return Ok(PatTree::Reference { pattern: Box::new(inner), mutable: false, span: self.span_from(start) });
+        }
         if self.at_punct("&") {
             self.bump();
             let mutable = self.eat_kw("mut");
@@ -2287,16 +2317,30 @@ impl<'a> Parser<'a> {
                     self.eat_punct(",");
                     break;
                 }
+                // `#[cfg]` in front of a field decides whether the field is written
+                // at all, and rustc reads the dropped one as absent rather than as
+                // a wildcard: `proc-macro2`'s `fallback.rs` writes both arms of one
+                // `Literal` field gated on `wrap_proc_macro`, and a build that kept
+                // both bound the field twice. A `cfg_attr` this parser cannot read
+                // still hands the body back; an attribute that survives the run is
+                // refused by name, because rustc has no use for one there either.
+                let field_start = self.pos;
+                let gate = self.gated_attributes()?;
+                if gate.foreign {
+                    return Err(Refusal {
+                        span: self.span_from(field_start),
+                        message: "an attribute on a struct pattern field".to_owned(),
+                    });
+                }
                 // The binding mode belongs to the shorthand and is written in
                 // front of the field's own name, exactly as it is written in
                 // front of the name the long form binds: `S { mut a }` binds
                 // `a` mutably and `S { ref mut a }` binds a mutable reference
                 // to it.
-                let field_start = self.pos;
                 let (mutable, by_ref) = self.binding_mode();
                 let fname_tok = self.cur();
                 let fname = self.expect_ident()?.to_owned();
-                let p = if self.eat_punct(":") {
+                let mut p = if self.eat_punct(":") {
                     // A field that is renamed reads its pattern after the
                     // colon, and the modifier is the *pattern's*, not the
                     // field's: rustc refuses `S { ref mut a: b }` and asks for
@@ -2312,7 +2356,12 @@ impl<'a> Parser<'a> {
                 } else {
                     PatTree::Binding { name: fname.clone(), mutable, by_ref, span: self.tok_span(fname_tok) }
                 };
-                fields.push((fname, p));
+                if let Some((attr, span)) = &gate.refused_attr {
+                    p = PatTree::Unsupported { what: crate::pattern_attr_refusal(attr), span: *span };
+                }
+                if !gate.gated_out {
+                    fields.push((fname, p));
+                }
                 if !self.eat_punct(",") {
                     break;
                 }

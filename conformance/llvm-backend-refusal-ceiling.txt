@@ -45,7 +45,10 @@
 #
 # An empty list is the state this file is meant to reach, and the bar above is why
 # it can be trusted: a case the arm declines to compile and this file does not name
-# fails the job, so a ceiling has to be written down to exist. The two pass-cases
-# the arm also refuses (`conformance/corpus/crate/enum_variant_payload.rs`,
-# `conformance/corpus/slice/empty_println.rs`) are not here: master's floor already
-# allows them, and they are not the LLVM backend's business to re-declare.
+# fails the job, so a ceiling has to be written down to exist. The one pass-case
+# the arm also refuses (`conformance/corpus/slice/empty_println.rs`) is not here:
+# master's floor exempts it, and it is not the LLVM backend's business to re-declare.
+# `conformance/corpus/crate/enum_variant_payload.rs` stood beside it until #1165 let a
+# variant pattern take its whole path: the arm compiles it now and prints what `rustc`
+# prints, so the writer retired the floor's exemption for it rather than this file
+# naming a case the backend no longer declines.

@@ -2319,6 +2319,37 @@ impl Ty {
     pub fn is_text(self) -> bool {
         matches!(self, Ty::Str | Ty::StrPointee)
     }
+
+    /// Whether this type is an *exclusive* borrow: `&mut T` in every spelling this
+    /// build has one — `&mut S`, `&mut u8`, `&mut [T]`, `&mut str`, `&mut dyn
+    /// Trait`, and the open references a template holds.
+    ///
+    /// The answer is the pointer's own mutability word, never its pointee's: a
+    /// `&mut String` and a `&mut u8` are the same kind of thing, so this asks one
+    /// question rather than naming the types that have one. The two spellings that
+    /// carry the word elsewhere are read as well — [`Ty::StrMut`] is `&mut str`,
+    /// whose mutability is its variant, and [`Ty::Dyn`] carries `owned` beside it,
+    /// where only the borrowed spelling is a reference at all.
+    ///
+    /// What it is asked by: `Copy`, which no exclusive borrow has (a copy of one is
+    /// two live `&mut` naming one place), and the checker's "does this read move",
+    /// where an exclusive borrow is read as a copy because this build reborrows
+    /// nothing and a moved `&mut` would end a borrow rustc keeps alive.
+    pub fn is_exclusive_borrow(self) -> bool {
+        match self {
+            Ty::Ref { mutable, .. }
+            | Ty::PrimRef { mutable, .. }
+            | Ty::AppRef { mutable, .. }
+            | Ty::RefTo { mutable, .. }
+            | Ty::ParamRef { mutable, .. }
+            | Ty::GenRef { mutable, .. }
+            | Ty::AssocRef { mutable, .. }
+            | Ty::Slice { mutable, .. }
+            | Ty::Dyn { owned: false, mutable, .. } => mutable,
+            Ty::StrMut => true,
+            _ => false,
+        }
+    }
 }
 
 /// How many bytes a value of `ty` occupies, laid out as LLVM lays out an unpacked

@@ -1853,6 +1853,7 @@ pub use crate::core::num::{FpCategory, NonZeroI128, NonZeroI16, NonZeroI32, NonZ
 /// allocator that allocates with it, so the three paths are one type.
 pub use crate::__busty_alloc_crate::alloc::Layout;
 pub mod borrow {
+use crate::std::result::Result;
 /// `alloc::borrow::Cow`: rustc's enum, two variants wide —
 /// `Borrowed(&'a B)` and `Owned(<B as ToOwned>::Owned)`. `B` is `str`
 /// in every use this build lays out, and the owned half is the
@@ -1899,6 +1900,51 @@ fn deref(&self) -> &str {
 match self {
 Cow::Borrowed(text) => *text,
 Cow::Owned(text) => text.as_str(),
+}
+}
+}
+/// `String::from_utf8_lossy`: the text of a byte string, with each byte
+/// sequence that is not UTF-8 replaced by `U+FFFD`. rustc answers
+/// `Cow::Borrowed` when the whole input is text and owns a copy only when
+/// it is not, and this body is that shape: the borrowed half is the
+/// validator's own view, so a valid input costs no copy.
+///
+/// The substitution is `Utf8Error`'s two numbers, which is the whole rule:
+/// `error_len = Some(n)` means the sequence that cannot be text claims `n`
+/// bytes and becomes one replacement, and `error_len = None` means the input
+/// ended inside a sequence that was well-formed so far, so the rest of it
+/// becomes one replacement. Answering the borrowed half for every input
+/// would be right on text and silently wrong on the only input this
+/// function exists for.
+pub fn from_utf8_lossy<'a>(bytes: &'a [u8]) -> Cow<'a, str> {
+match crate::std::str::from_utf8(bytes) {
+Ok(text) => Cow::Borrowed(text),
+Err(_) => {
+let mut out = String::with_capacity(bytes.len());
+let mut at = 0;
+while at < bytes.len() {
+match crate::std::str::from_utf8(&bytes[at..]) {
+Ok(text) => {
+out.push_str(text);
+at = bytes.len();
+}
+Err(error) => {
+let valid = error.valid_up_to();
+match crate::std::str::from_utf8(&bytes[at..at + valid]) {
+Ok(text) => out.push_str(text),
+Err(_) => {}
+}
+at = at + valid;
+let claimed = match error.error_len() {
+Some(n) => n,
+None => bytes.len() - at,
+};
+out.push('\u{fffd}');
+at = at + claimed;
+}
+}
+}
+Cow::Owned(out)
 }
 }
 }
@@ -5765,6 +5811,7 @@ pub const ALLOC_CRATE_WORDS: &[&str] = &[
     "to_owned",
     "to_string",
     "to_string_lossy",
+    "from_utf8_lossy",
     "borrow",
     "from_size_align_unchecked",
     "handle_alloc_error",
@@ -6460,6 +6507,7 @@ pub const TEXT_NAMES: &[&str] = &[
     "from_str",
     "from_utf8",
     "from_utf8_unchecked",
+    "from_utf8_lossy",
     "chars",
     "char_indices",
     "bytes",
