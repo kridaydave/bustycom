@@ -16260,6 +16260,18 @@ self.is_place(base)
         span: Span,
         expected: Option<Ty>,
     ) -> Result<TExpr, ()> {
+        // `s[..n].trim()`, `s[..n].to_string()`: a range index is a subslice and
+        // not a value — it has no size — and rustc takes a method's receiver by
+        // reference, so the call is `str::trim(&s[..n])`. Written down as that
+        // borrow, so every shape here reads the tree `&s[..n]` already writes
+        // instead of each of them learning the range for itself.
+        if self.is_bare_slice_range(receiver) {
+            let borrowed = ExprTree {
+                span: receiver.span,
+                kind: ExprKind::Ref { mutable: false, inner: Box::new(receiver.clone()) },
+            };
+            return self.check_method_call(&borrowed, name, name_span, type_args, args, span, expected);
+        }
         // An iterator chain written at this expression is checked from the syntax
         // down, so its closures run where the chain says rather than where they
         // were written. A receiver that is not a chain rooted at a sequence is left
@@ -20990,6 +21002,29 @@ self.is_place(base)
         matches!(&expr.kind, ExprKind::Index { index, .. } if matches!(index.kind, ExprKind::Range { .. }))
     }
 
+    /// The text a `str` method or loop reads off its receiver: a place read where
+    /// it is — a `String` through its own view, so a program that uses the string
+    /// afterwards is ordinary Rust — a bare range index as the subslice it makes,
+    /// and any other expression as the value it is. The range is the same borrow
+    /// `&s[..n]` writes, which is what rustc's receiver takes.
+    fn text_method_receiver(&mut self, receiver: &ExprTree) -> Result<TExpr, ()> {
+        match self.is_place(receiver) {
+            true => {
+                let (place, ty) = self.check_place(receiver)?;
+                match self.representative(ty) {
+                    Ty::String => Ok(TExpr {
+                        ty: Ty::Str,
+                        span: receiver.span,
+                        kind: TExprKind::StringView { base: place, bytes: false },
+                    }),
+                    _ => Ok(TExpr { ty, span: receiver.span, kind: TExprKind::Read { place } }),
+                }
+            }
+            false if self.is_bare_slice_range(receiver) => self.bare_slice_range(receiver, receiver.span),
+            false => self.check_expr(receiver, None),
+        }
+    }
+
     /// A bare range index read as a method receiver: the subslice value
     /// `check_slice_range` already builds for `&a[1..3]`, shared (`mutable:
     /// false`) — a `&mut` slice method on a bare range is not read off this.
@@ -24578,20 +24613,7 @@ self.is_place(base)
         if name != "char_indices" || !args.is_empty() {
             return Ok(None);
         }
-        let string = match self.is_place(receiver) {
-            true => {
-                let (place, ty) = self.check_place(receiver)?;
-                match self.representative(ty) {
-                    Ty::String => TExpr {
-                        ty: Ty::Str,
-                        span: receiver.span,
-                        kind: TExprKind::StringView { base: place, bytes: false },
-                    },
-                    _ => TExpr { ty, span: receiver.span, kind: TExprKind::Read { place } },
-                }
-            }
-            false => self.check_expr(receiver, None)?,
-        };
+        let string = self.text_method_receiver(receiver)?;
         if !matches!(self.representative(string.ty), Ty::Str) {
             refusal(
                 self.diags,
@@ -24944,20 +24966,7 @@ self.is_place(base)
                 // `Deref`, and this build reads the same two words off the string.
                 // A `String` is read, never moved: the loop looks at its buffer, so
                 // a program that uses the string after the loop is ordinary Rust.
-                let string = match self.is_place(receiver) {
-                    true => {
-                        let (place, ty) = self.check_place(receiver)?;
-                        match self.representative(ty) {
-                            Ty::String => TExpr {
-                                ty: Ty::Str,
-                                span: receiver.span,
-                                kind: TExprKind::StringView { base: place, bytes: false },
-                            },
-                            _ => TExpr { ty, span: receiver.span, kind: TExprKind::Read { place } },
-                        }
-                    }
-                    false => self.check_expr(receiver, None)?,
-                };
+                let string = self.text_method_receiver(receiver)?;
                 if !matches!(self.representative(string.ty), Ty::Str | Ty::StrMut) {
                     refusal(
                         self.diags,
