@@ -236,6 +236,12 @@ impl Code {
     /// `#[derive(Copy)]` on a type one of whose fields is not `Copy`: rustc's own
     /// code for the marker's only obligation.
     pub const COPY_NOT_IMPLEMENTED: Code = Code("E0204");
+    /// `impl Copy for T` where `T` has no size — a bare `[T]`, `str` or a written
+    /// `dyn Trait`: rustc's code for a type the marker cannot be implemented for.
+    /// Distinct from E0204, which names a *field* that is not `Copy`, and from
+    /// E0117, which rustc also reports here because the type is foreign — this
+    /// build does not model coherence, and the size is the reason it can answer.
+    pub const COPY_UNSUPPORTED_TYPE: Code = Code("E0206");
     /// `#[derive(Default)]` on an enum with no `#[default]` variant: rustc's own
     /// code for a derive that needs to be told which variant is the empty one.
     pub const NO_DEFAULT_VARIANT: Code = Code("E0665");

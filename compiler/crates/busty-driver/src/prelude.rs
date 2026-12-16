@@ -3391,7 +3391,7 @@ pub use crate::std::os::unix::ffi::OsStrExt;
     ("text", r#"pub mod str {
 // The trait `str::FromStr` is the floor's; `String` implements it, and a
 // crate that imports the trait by name is how it reaches `parse`.
-pub use crate::core::str::{Bytes, CharIndices, Chars, FromStr, ParseError, PeekableCharIndices, PeekableChars};
+pub use crate::core::str::{Bytes, CharIndices, Chars, EscapeDebug, FromStr, ParseError, PeekableCharIndices, PeekableChars};
 pub use crate::std::io::Utf8Error;
 use crate::std::result::Result;
 pub fn from_utf8(bytes: &[u8]) -> Result<&str, Utf8Error> {
@@ -6438,6 +6438,7 @@ pub const TEXT_NAMES: &[&str] = &[
     "Utf8Error",
     "Chars",
     "CharIndices",
+    "EscapeDebug",
     "PeekableChars",
     "PeekableCharIndices",
     "Bytes",
@@ -6450,6 +6451,7 @@ pub const TEXT_NAMES: &[&str] = &[
     "chars",
     "char_indices",
     "bytes",
+    "escape_debug",
     "parse",
     "split",
     "is_char_boundary",
@@ -8399,6 +8401,13 @@ pub fn classify(
     if core_str_module.is_some() && core_from_utf8_unchecked.is_none() {
         missing.push("from_utf8_unchecked in `core::str`".to_owned());
     }
+    // `EscapeDebug`'s one escape question, beside `from_utf8_unchecked` and for the
+    // same reason: a crate that never reaches `core::str` has no module to look in,
+    // and a module that is there without this function is this compiler's fault.
+    let str_escape_kind = core_str_module.and_then(|core_str| res.lookup_value(store, core_str, "__busty_escape_kind"));
+    if core_str_module.is_some() && str_escape_kind.is_none() {
+        missing.push("__busty_escape_kind in `core::str`".to_owned());
+    }
     if !missing.is_empty() {
         for name in missing {
             diags.not_built(span, &format!("the prelude item `{name}`, which did not register"));
@@ -8472,6 +8481,7 @@ pub fn classify(
         (command_free, Intrinsic::CommandDrop.code()),
         (termination_exit, Intrinsic::ProcessExit.code()),
         (path_exists, Intrinsic::PathExists.code()),
+        (str_escape_kind.unwrap_or(0), Intrinsic::EscapeKind.code()),
         (path_is_dir, Intrinsic::PathIsDir.code()),
         (path_is_file, Intrinsic::PathIsFile.code()),
     ]
