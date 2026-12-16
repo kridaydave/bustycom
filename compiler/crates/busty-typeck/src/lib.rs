@@ -8958,7 +8958,7 @@ self.is_place(base)
                         refusal(
                             self.diags,
                             span,
-                            &format!("a raw pointer to `{}` (a raw pointer here is to a number, a bool, a struct or an enum)", self.shown(other)),
+                            &format!("a raw pointer to `{}` (a raw pointer here is to a number, a bool, a struct, an enum or `()`)", self.shown(other)),
                         );
                         None
                     }
@@ -23109,7 +23109,7 @@ self.is_place(base)
                     refusal(
                         self.diags,
                         span,
-                        &format!("a raw pointer cast to `{}` (a raw pointer here is to a number, a bool, a struct or an enum)", self.shown(other)),
+                        &format!("a raw pointer cast to `{}` (a raw pointer here is to a number, a bool, a struct, an enum or `()`)", self.shown(other)),
                     );
                     return Err(());
                 }
