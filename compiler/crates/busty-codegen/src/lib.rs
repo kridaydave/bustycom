@@ -1472,6 +1472,15 @@ fn const_data_ir(
         (Ty::FnPtr(_) | Ty::RawPtr { .. }, ConstData::FnAddr(def)) => {
             Ok(("ptr".to_owned(), format!("@{}", item.symbol_at(*def))))
         }
+        // A raw pointer whose initialiser folds to an integer: `static mut T:
+        // *mut u8 = 0 as *mut u8;`. `inttoptr` is the one spelling that turns a
+        // constant number into a `ptr`, and a pointer whose value is a *symbol*
+        // never arrives here — that is `Ty::FnPtr`/`ConstData::FnAddr`, which
+        // writes the symbol itself rather than an address that would be wrong at
+        // link time.
+        (Ty::RawPtr { .. } | Ty::Ptr(_), ConstData::Int(value, _)) => {
+            Ok(("ptr".to_owned(), format!("inttoptr (i64 {value} to ptr)")))
+        }
         (Ty::Int(_), ConstData::FnAddr(_)) => Err(
             "a `static` of an integer whose initialiser is a function's address (rustc places the address; this build places an address only in a `fn` pointer)"
                 .to_owned(),
@@ -10367,6 +10376,28 @@ fn emit_float_method(
             let float_ty = if is_f32 { "float" } else { "double" };
             ir.push_str(&format!("  %{unordered} = fcmp uno {float_ty} {v}, {v}\n"));
             ir.push_str(&format!("  store i1 %{unordered}, ptr %l{}\n", dest.0));
+        }
+        busty_mir::FloatMethod::IsFinite => {
+            // `is_finite` is the exponent's every-bit-set, complemented: a full
+            // exponent is `Inf` or `NaN` and nothing else. Read in the integer
+            // domain rather than as `fabs(x) < inf`, because an ordered comparison
+            // against an infinity needs a float constant and is false for a `NaN`
+            // on both sides, and because the shift-and-mask is the read
+            // `classify` one arm below already makes.
+            let (bits_ty, float_ty, exp_shift, exp_mask) = if is_f32 {
+                ("i32", "float", 23u32, 255u64)
+            } else {
+                ("i64", "double", 52u32, 2047u64)
+            };
+            let bits = temps.next();
+            ir.push_str(&format!("  %{bits} = bitcast {float_ty} {v} to {bits_ty}\n"));
+            let shifted = temps.next();
+            ir.push_str(&format!("  %{shifted} = lshr {bits_ty} %{bits}, {exp_shift}\n"));
+            let exp = temps.next();
+            ir.push_str(&format!("  %{exp} = and {bits_ty} %{shifted}, {exp_mask}\n"));
+            let finite = temps.next();
+            ir.push_str(&format!("  %{finite} = icmp ne {bits_ty} %{exp}, {exp_mask}\n"));
+            ir.push_str(&format!("  store i1 %{finite}, ptr %l{}\n", dest.0));
         }
         busty_mir::FloatMethod::Classify => {
             // `FpCategory::{Nan, Infinite, Zero, Subnormal, Normal}` are tags
