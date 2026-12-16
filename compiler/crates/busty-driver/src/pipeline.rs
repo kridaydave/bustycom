@@ -3578,6 +3578,22 @@ fn next_back(&mut self) -> Option<T> {
 self.inner.pop()
 }
 }
+/// `impl Clone for IntoIter<T>`: rustc's row, a buffer of its own holding a clone
+/// of every element the walk still had. Since the value *is* the vector it
+/// materialised, the clone is that vector's clone — `Vec`'s own rule, which
+/// copies the block when an element's bytes are its whole value and refuses one
+/// that owns storage, exactly as `v.clone()` does at a call.
+///
+/// The row has to exist beside `next` rather than at a call: `anyhow` derives
+/// `Clone` on `ChainState`, whose `Buffered` field is one of these, and the
+/// derive's field clone is a method call the lookup has to resolve. The bound
+/// carries the element's own obligation with it, so `IntoIter<&dyn Error>` asks
+/// `&dyn Error: Clone` as well as this row.
+impl<T: Clone> Clone for IntoIter<T> {
+fn clone(&self) -> IntoIter<T> {
+IntoIter { inner: self.inner.clone() }
+}
+}
 }
 "#;
 
