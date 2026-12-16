@@ -22804,28 +22804,44 @@ self.is_place(base)
         span: Span,
     ) -> Option<(busty_resolve::Method, Vec<Ty>)> {
         let headers: Vec<busty_resolve::ImplHeader> = self.res.implementers_of(self_ty, trait_def).cloned().collect();
-        for header in &headers {
-            if header.trait_args().len() != trait_args.len() {
-                continue;
+        // An impl that names the argument is the one that applies, and an impl
+        // generic over it (`impl<T: Into<String>> From<T>`) is the fallback: a
+        // parameter matches every type, so reading it in declaration order would
+        // hand `From<M>`'s conversion to the generic impl whenever the generic
+        // one was written first, and its own bound then refuses a program rustc
+        // compiles.
+        for exact in [true, false] {
+            for header in &headers {
+                if header.trait_args().len() != trait_args.len() {
+                    continue;
+                }
+                let mut named = true;
+                let fits = header.trait_args().iter().zip(trait_args).all(|(wrote, asked)| match wrote {
+                    Ty::Param(_) | Ty::ParamRef { .. } => {
+                        named = false;
+                        true
+                    }
+                    other => self.representative(*other) == self.representative(*asked),
+                });
+                if !fits || (exact && !named) {
+                    continue;
+                }
+                // The block is what tells two impls' methods apart, so the method
+                // found is the one this header declares — `impl From<A>` and
+                // `impl From<B>` on one enum both write `from` on the same self
+                // type, and the first one found for that type is the wrong call.
+                let Some(method) = self
+                    .res
+                    .methods
+                    .iter()
+                    .find(|method| method.trait_def == Some(trait_def) && method.name == name && method.impl_def == header.def)
+                    .cloned()
+                else {
+                    continue;
+                };
+                let inst = self.instance_of(&method, self_ty, span);
+                return Some((method, inst));
             }
-            let fits = header.trait_args().iter().zip(trait_args).all(|(wrote, asked)| match wrote {
-                Ty::Param(_) | Ty::ParamRef { .. } => true,
-                other => self.representative(*other) == self.representative(*asked),
-            });
-            if !fits {
-                continue;
-            }
-            let Some(method) = self
-                .res
-                .methods
-                .iter()
-                .find(|method| method.trait_def == Some(trait_def) && method.name == name && method.self_ty == header.self_ty)
-                .cloned()
-            else {
-                continue;
-            };
-            let inst = self.instance_of(&method, self_ty, span);
-            return Some((method, inst));
         }
         None
     }
