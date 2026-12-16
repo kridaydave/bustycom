@@ -19187,6 +19187,18 @@ self.is_place(base)
                             kind: TExprKind::OptionUnwrap { value: Box::new(receiver_expr) },
                         });
                     }
+                    // `o.unwrap_unchecked()` on `Option<&T>`: the address, read
+                    // without asking the tag — a reference is no bytes the slot
+                    // could free, so nothing is consumed here.
+                    ("unwrap_unchecked", 0) => {
+                        self.require_unsafe(span, "a call to `Option::unwrap_unchecked`")?;
+                        let payload_ty = Ty::optref_payload(elem, mutable, raw);
+                        return Ok(TExpr {
+                            ty: payload_ty,
+                            span,
+                            kind: TExprKind::OptionUnwrapUnchecked { value: Box::new(receiver_expr) },
+                        });
+                    }
                     // `o.or_else(|| ..)` on `Option<&T>`: the clap shape —
                     // `self.cmd.get_version().or_else(|| self.cmd.get_long_version())`.
                     // The answer is whichever `Option<&T>` holds a payload, so the
