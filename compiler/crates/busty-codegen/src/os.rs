@@ -106,6 +106,10 @@ pub fn declarations(intrinsic: Intrinsic) -> &'static [&'static str] {
         // Never called through here: MIR turns it into its slice's own pair of
         // words, the way it builds the checked sibling's payload.
         Intrinsic::StrFromUtf8Unchecked => &[],
+        // `is_x86_feature_detected!`'s leaf: the C runtime's `cpuid` query, which
+        // is a symbol of this build's own runtime rather than a libc one and takes
+        // the feature's id.
+        Intrinsic::CpuFeature => &["busty_cpu_feature"],
         Intrinsic::EnvVar => &["getenv", "strlen"],
         Intrinsic::EnvVarOs => &["getenv", "strlen", "malloc", "llvm.memcpy"],
         Intrinsic::ArgsOs => &["malloc", "strlen", "llvm.memcpy"],
@@ -615,6 +619,19 @@ pub fn emit(
                 _ => format!("i1 %{result}"),
             };
             ir.push_str(&format!("  store {written}, ptr %l{}\n", dest.0));
+            Ok(())
+        }
+        // `is_x86_feature_detected!("avx2")`: one `cpuid` of the machine the
+        // program runs on, answered as the `bool` the macro is. The runtime takes
+        // the feature's id and answers 1 or 0, and the comparison is here rather
+        // than in C because a `bool` in this build is an `i1` at the store.
+        Intrinsic::CpuFeature => {
+            let (feature, _) = value_of(item, &args.first().cloned().unwrap_or(Operand::Unit), temps, ir)?;
+            let answer = temps.next();
+            ir.push_str(&format!("  %{answer} = call i32 @busty_cpu_feature(i32 {feature})\n"));
+            let truth = temps.next();
+            ir.push_str(&format!("  %{truth} = icmp ne i32 %{answer}, 0\n"));
+            ir.push_str(&format!("  store i1 %{truth}, ptr %l{}\n", dest.0));
             Ok(())
         }
         Intrinsic::DirEntryFileName => {
