@@ -196,6 +196,34 @@ def git(*args, cwd=None, check=True):
     return result
 
 
+def judged_base(asked=None, cwd=None):
+    """The revision a pull request's change set is measured from.
+
+    `asked` is a caller's `--base`, and it wins.
+
+    Otherwise a pull request is measured from the base its merge ref was built on.
+    GitHub checks out `refs/pull/N/merge`, whose first parent is that base tip
+    exactly, while `origin/master` is whatever master the fetch found: in a checkout
+    whose fetch is older than the merge ref, `merge-base(origin/master, HEAD)` is that
+    older commit, and the diff from it then carries master's own landings as if this
+    branch had made them — a branch that adds one corpus case is told it rewrote
+    `conformance/scoreboard.json` and `conformance/floor.json`, which master's writer
+    landed and this branch has never seen. That is the same mistake as reading a
+    master *ahead* of the merge ref, one direction over, and the repair is the same:
+    the base fixed in the checkout is the base, so read that.
+
+    A push to master is a single-parent checkout and falls through to `base_of`, where
+    its parent — or master itself — is the change it is.
+    """
+    if asked:
+        return asked
+    root = cwd or ROOT
+    if git("rev-parse", "--verify", "--quiet", "HEAD^2", cwd=root, check=False).returncode != 0:
+        return base_of(None, cwd=root)
+    first = git("rev-parse", "--verify", "--quiet", "HEAD^1", cwd=root, check=False)
+    return first.stdout.strip() if first.returncode == 0 else base_of(None, cwd=root)
+
+
 def base_of(asked=None, cwd=None):
     """The revision a branch is judged against: its merge base with master.
 
@@ -1007,11 +1035,12 @@ def check(base=None, cwd=None, writer=False, master_push=False):
     by `published_problems` before the landing is allowed.
     """
     root = cwd or ROOT
-    resolved = base_of(base, cwd=root)
+    resolved = judged_base(base, cwd=root)
     # Judged from where this branch diverged, not from where the base has got to: a
     # branch that is behind master holds none of master's newer lines, and a plain
     # two-dot diff from master's tip would read every one of them as this branch
-    # deleting them — including the ones a generated file gained.
+    # deleting them — including the ones a generated file gained. The narrowing is the
+    # non-merge case's protection; a merge ref already reads its own `HEAD^1`.
     resolved = git("merge-base", resolved, "HEAD", cwd=root, check=False).stdout.strip() or resolved
     changes = change_set(resolved, cwd=root)
     problems = judged(changes, publisher=writer, master_push=master_push)
@@ -1670,7 +1699,7 @@ def main(argv=None):
             problems = ["%s:%d carries a merge marker: %s" % (row["path"], row["line"], row["text"])
                         for row in findings]
             return report(not problems, problems, args.text, {"markers": findings})
-        base = base_of(args.base)
+        base = judged_base(args.base)
         problems = check(args.base, writer=args.writer, master_push=args.master_push)
         return report(not problems, problems, args.text, {"base": base})
     except NoBase as e:

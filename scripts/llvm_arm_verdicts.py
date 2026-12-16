@@ -58,11 +58,26 @@ def floor_revision(explicit=None, master="origin/master", root=ROOT):
     fewer than a newer master is simply behind, and calling that "not a verdict on the
     corpus" asks its author to rebase and re-run for a change that touches neither.
 
+    A pull request's merge ref fixes that tree as its first parent, so `HEAD^1` is read
+    first: `merge-base(origin/master, HEAD)` is the fork point only while the fetch that
+    produced this checkout is at least as new as the merge ref, and a fetch *older* than
+    it names a revision behind the base — the weaker bar the conformance gate refuses as
+    `stale_base_problems`, wearing the same name. The merge-base below remains the answer
+    for a checkout that is not a merge ref.
+
     The protection is unchanged where it matters: the landing is judged on the merge ref,
     where the assembled corpus is the merged tree's, and the writer still owns the numbers.
     """
     if explicit:
         return explicit
+
+    def rev(name):
+        done = subprocess.run(["git", "rev-parse", "--verify", "--quiet", name],
+                              cwd=root, capture_output=True, text=True)
+        return done.stdout.strip() if done.returncode == 0 else None
+
+    if rev("HEAD^2") is not None and rev("HEAD^1"):
+        return rev("HEAD^1")
     result = subprocess.run(["git", "merge-base", master, "HEAD"], cwd=root, capture_output=True, text=True)
     base = (result.stdout or "").strip()
     return base or master

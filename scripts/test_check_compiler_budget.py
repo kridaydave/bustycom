@@ -138,6 +138,12 @@ class BudgetCheck(unittest.TestCase):
              # merge ref (passes) and as a push on master (fails), which is the only
              # place that distinction is checked.
              "python3 scripts/test_conformance_base.py -v",
+             # Three scripts ask "which rev am I judging this head against": the
+             # conformance gate reads the merge ref's base for its floor and record,
+             # `check_derived` from the same base for its change set, and the arm's
+             # floor from it too. One fixture, one origin/master that is behind, equal
+             # and ahead, and each script held to the revision its checkout tests.
+             "python3 scripts/test_gate_base.py -v",
              "python3 scripts/stub_body_audit.py --check",
              "python3 scripts/test_stub_body_audit.py -v",
              "python3 scripts/test_head_to_head.py -v",

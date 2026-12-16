@@ -32,6 +32,7 @@ harness() {
     python3 scripts/test_floor_math.py -v &&
     python3 scripts/test_conformance_promote.py -v &&
     python3 scripts/test_conformance_base.py -v &&
+    python3 scripts/test_gate_base.py -v &&
     python3 scripts/stub_body_audit.py --check &&
     python3 scripts/test_stub_body_audit.py -v &&
     python3 scripts/test_head_to_head.py -v &&
