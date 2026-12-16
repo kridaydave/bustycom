@@ -112,3 +112,29 @@ fn main() {
         "a block's `fn` is not a name the module has:\n{stderr}"
     );
 }
+
+/// A function's address cast to a raw pointer inside a folded initialiser is the
+/// symbol it already is, and the emitter places it in a raw pointer slot exactly as
+/// it places one in a `fn` pointer slot. This is `memchr`'s dispatch verbatim:
+/// `static FN: AtomicPtr<()> = AtomicPtr::new(detect as Fn)`, where `Fn = *mut ()`,
+/// and both the fold and the placement refused it before this unit.
+#[test]
+fn a_function_address_survives_a_cast_in_a_folded_initialiser() {
+    let (stdout, stderr) = run(
+        "atomic-fn-addr",
+        r#"
+use std::sync::atomic::{AtomicPtr, Ordering};
+
+type Fn = *mut ();
+
+fn detect(_x: u8) -> u8 { 0 }
+
+static FN: AtomicPtr<()> = AtomicPtr::new(detect as Fn);
+
+fn main() {
+    println!("{}", FN.load(Ordering::Relaxed).is_null());
+}
+"#,
+    );
+    assert_eq!(stdout, "false\n", "the address is placed and read back non-null:\n{stderr}");
+}
