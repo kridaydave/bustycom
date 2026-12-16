@@ -190,5 +190,129 @@ class FlagProbe(unittest.TestCase):
             "\nexit 1\n"), "unproven")
 
 
+def refusal(package, message, code=None, file_name=None, target="foo"):
+    span = {"is_primary": True, "line_start": 0, "column_start": 0}
+    if file_name:
+        span["file_name"] = file_name
+    return {"reason": "compiler-message", "package_id": package, "target": {"name": target},
+            "message": {"level": "error", "message": message, "spans": [span],
+                        "code": {"code": code} if code else None}}
+
+
+class SpanlessRefusal(unittest.TestCase):
+    """A refusal with no span is not evidence about the command line.
+
+    bustc writes `BUSTY001` on the dummy span when codegen cannot lower an item and
+    has no source location to point at — `heck`'s 12-byte store into an 8-byte
+    destination is the case that filed a crate's wall as a usage error — and a
+    refused argument is `BUSTY002` on that same dummy span, so the diagnostic alone
+    says which of the two it is for neither. `classify` asks the compiler instead,
+    and these three cases pin what that answer is allowed to decide.
+    """
+
+    HECK = ("code generation for def 1447 is not possible in this build (backend: native): "
+            "a store of 12 bytes into a 8-byte destination (%l43)")
+
+    def refused(self, messages, arguments_refused):
+        rows = tree_distance.classify(arm("bustc", messages, []), NAMES, arguments_refused)
+        return rows["foo 1.0.0"]["first_wall"]
+
+    @staticmethod
+    def never(package, target):
+        return False
+
+    @staticmethod
+    def always(package, target):
+        return True
+
+    def test_a_spanless_codegen_wall_is_the_crates(self):
+        wall = self.refused([refusal("id:foo", self.HECK, code="BUSTY001")], self.never)
+        self.assertFalse(wall["usage"], "a spanless codegen wall was filed as an argument refusal")
+        self.assertEqual(wall["unit"], "crate")
+        self.assertEqual(wall["code"], "BUSTY001")
+
+    def test_a_refused_command_line_is_still_the_arguments(self):
+        wall = self.refused(
+            [refusal("id:foo", "unrecognized option: `--bogus`", code="BUSTY002")],
+            self.always,
+        )
+        self.assertTrue(wall["usage"])
+        self.assertEqual(wall["unit"], "arguments")
+
+    def test_a_wall_that_names_its_line_is_never_the_arguments(self):
+        """The compiler's answer about the argv decides nothing about a spanned wall."""
+        wall = self.refused(
+            [refusal("id:foo", "no method named `map_or`", code="E0599", file_name="src/lib.rs")],
+            self.always,
+        )
+        self.assertFalse(wall["usage"])
+        self.assertEqual(wall["unit"], "crate")
+
+
+class ArgumentProbe(unittest.TestCase):
+    """The question put to the compiler: does it refuse this command line?
+
+    The replay keeps every option and swaps only the source, so an argv the parser
+    refuses is refused again while a wall inside the crate is not.
+    """
+
+    INVOCATION = {"crate": "foo", "source": "/tree/src/lib.rs",
+                  "argv": ["/nowhere/bustc", "--crate-name", "foo", "--error-format=json",
+                           "--out-dir", "/tree/target/x", "src/lib.rs"]}
+
+    def refuses(self, body):
+        work = tempfile.mkdtemp(prefix="argument-probe-test-")
+        self.addCleanup(shutil.rmtree, work, True)
+        tree = os.path.join(work, "tree")
+        os.makedirs(os.path.join(tree, "src"))
+        stub = os.path.join(work, "bustc")
+        with open(stub, "w") as f:
+            f.write("#!/bin/sh\n" + body)
+        os.chmod(stub, 0o755)
+        invocation = dict(self.INVOCATION, source=os.path.join(tree, "src", "lib.rs"))
+        return tree_distance.refuses_arguments(stub, invocation, tree, work)
+
+    def test_a_command_line_the_compiler_takes_is_not_refused(self):
+        self.assertFalse(self.refuses("exit 0\n"))
+
+    def test_an_option_the_compiler_refuses_is_a_refused_command_line(self):
+        self.assertTrue(self.refuses(
+            "echo '{\"message\":{\"level\":\"error\",\"message\":\"unrecognized option\","
+            "\"code\":{\"code\":\"BUSTY002\"},\"spans\":[{\"line_start\":0}]}}'\nexit 1\n"))
+
+    def test_a_refusal_about_the_source_is_not_a_refused_command_line(self):
+        self.assertFalse(self.refuses(
+            "echo '{\"message\":{\"level\":\"error\",\"message\":\"bad token\","
+            "\"spans\":[{\"file_name\":\"probe.rs\",\"line_start\":1}]}}'\nexit 1\n"))
+
+    def test_the_question_is_put_to_the_unit_that_reported(self):
+        """A build script and its library are separate command lines, and the wall names one."""
+        work = tempfile.mkdtemp(prefix="argument-probe-test-")
+        self.addCleanup(shutil.rmtree, work, True)
+        saved = tree_distance.WORK
+        tree_distance.WORK = work
+        self.addCleanup(setattr, tree_distance, "WORK", saved)
+        tree = os.path.join(work, "tree")
+        lib = os.path.join(tree, "foo-1.0.0", "src", "lib.rs")
+        script = os.path.join(tree, "foo-1.0.0", "build.rs")
+        os.makedirs(os.path.dirname(lib))
+        log = os.path.join(work, "asked.txt")
+        stub = os.path.join(work, "bustc")
+        with open(stub, "w") as f:
+            f.write('#!/bin/sh\nfor a in "$@"; do echo "$a" >> %s; done\nexit 0\n' % log)
+        os.chmod(stub, 0o755)
+        arms = arm("bustc", [], [
+            {"crate": "foo", "source": lib, "argv": [stub, "--crate-name", "foo", "foo-1.0.0/src/lib.rs"]},
+            {"crate": "build_script_build", "source": script,
+             "argv": [stub, "--crate-name", "build_script_build", "foo-1.0.0/build.rs"]},
+        ])
+        asked = tree_distance.argument_refusals(arms, {"id:foo": "foo 1.0.0"}, stub, tree)
+        self.assertFalse(asked("foo 1.0.0", "build_script_build"))
+        with open(log) as f:
+            self.assertEqual(f.read().split(),
+                             ["--crate-name", "build_script_build",
+                              os.path.join(work, "arg-probe", "probe.rs")])
+
+
 if __name__ == "__main__":
     unittest.main()
