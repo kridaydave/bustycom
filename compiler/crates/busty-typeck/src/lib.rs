@@ -27827,7 +27827,16 @@ self.is_place(base)
         let ty = self.settled(self.representative(ty));
         match ty {
             Ty::Param(index) => self.param_copies(index),
-            Ty::StrMut => true,
+            // A read of an exclusive borrow leaves the binding live. rustc does
+            // that by *reborrowing* — `fn f(x: &mut u8)` called with a `&mut u8`
+            // binding borrows through it, so the binding is still there after the
+            // call — and this build has no reborrow model, so the read is answered
+            // as a copy of the two words instead. The `Copy` marker itself is a
+            // different question and answers false for every one of these shapes
+            // ([`Resolution::is_copy`], [`Ty::is_exclusive_borrow`]); answering it
+            // here would move a reference rustc borrows, which is a refusal of
+            // correct code and not a narrower hole.
+            other if other.is_exclusive_borrow() => true,
             Ty::Array { elem, .. } | Ty::ArrayParam { elem, .. } | Ty::Option { elem } => {
                 self.copy_on_read(elem.ty(self.store))
             }
