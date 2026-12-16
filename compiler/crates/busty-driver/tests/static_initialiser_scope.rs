@@ -139,4 +139,3 @@ fn main() {
     );
     assert_eq!(stdout, "false\n", "the address is placed and read back non-null:\n{stderr}");
 }
-=======
