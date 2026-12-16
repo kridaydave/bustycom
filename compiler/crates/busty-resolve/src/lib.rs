@@ -584,6 +584,13 @@ pub struct TraitDef {
     /// associated type), and a trait object's vtable flattens them, so this is what
     /// says which methods a `dyn` value has beyond its own.
     pub supertraits: Vec<SuperTrait>,
+    /// The *marker* bounds the supertrait list wrote, by name — `trait Num: Copy`
+    /// records `Copy`. A marker is not a trait this build implements, so it is kept
+    /// by name beside `supertraits` rather than resolved into one: a parameter bound
+    /// that reaches this trait promises the marker (`Resolution::implies_marker`),
+    /// and whether a `Copy` row happened to exist when the declaration was read must
+    /// not decide that.
+    pub markers: Vec<String>,
     /// Whether this is one of the language's own traits (`Drop`, `Deref`,
     /// `DerefMut`) rather than one the crate declares. A user `trait Drop` shadows
     /// the prelude's name and is not the lang item, exactly as rustc reads it, so
@@ -4681,6 +4688,32 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
         false
     }
 
+    /// Whether naming `declared` as a bound promises the marker `marker`: the trait
+    /// writes it as a supertrait (`trait Num: Copy`), or one of its supertraits
+    /// does. `T: Num` is `T: Copy` in rustc for that reason, and this is the walk
+    /// that says so; `T: Copy` itself is not a question here — a parameter that
+    /// writes the marker declares it outright, and asks in `markers`.
+    ///
+    /// [`Resolution::implies`] answers the same question about an ordinary trait and
+    /// cannot answer this one: a marker has no impl row to reach, so it is kept by
+    /// name on the trait rather than resolved into `supertraits`.
+    pub fn implies_marker(&self, declared: DefId, marker: &str) -> bool {
+        let mut stack = vec![declared];
+        let mut seen: Vec<DefId> = Vec::new();
+        while let Some(def) = stack.pop() {
+            if seen.contains(&def) || seen.len() > 32 {
+                continue;
+            }
+            seen.push(def);
+            let Some(decl) = self.trait_of(def) else { continue };
+            if decl.markers.iter().any(|name| name == marker) {
+                return true;
+            }
+            stack.extend(decl.supertraits.iter().map(|bound| bound.def));
+        }
+        false
+    }
+
     /// Whether `ty` implements `trait_def`, through some impl in this crate. The
     /// query is *matched* against each impl's self type, not compared by head: an
     /// impl for `Wrap<i64>` does not answer for `Wrap<bool>`. An impl's own
@@ -7366,6 +7399,7 @@ fn register_items<'a>(
                         consts: Vec::new(),
                         assoc_types,
                         supertraits: Vec::new(),
+                        markers: Vec::new(),
                         prelude: false,
                         builtin: false,
                         auto: false,
@@ -8042,6 +8076,7 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
                 consts: Vec::new(),
                 assoc_types: Vec::new(),
                 supertraits: Vec::new(),
+                markers: Vec::new(),
                 prelude: false,
                 builtin: false,
                 auto: false,
@@ -9168,6 +9203,7 @@ fn ensure_builtin_trait(store: &mut Store, res: &mut Resolution, name: &str) -> 
         methods,
         consts: Vec::new(),
         supertraits,
+        markers: Vec::new(),
         assoc_types,
         prelude: false,
         builtin: true,
@@ -11098,6 +11134,13 @@ pub fn register(
         let params = res.params(*def).to_vec();
         let scope = Scope { params: &params, self_ty: Some(Ty::Param(0)), self_trait: Some(*def), bindings: &[], owner: res.nested.get(def).copied(), blocks: res.block_scoped.get(def).copied().into_iter().collect() };
         let mut supertraits = Vec::new();
+        // The marker bounds the list wrote, by name. A marker is a promise no
+        // `impl` answers here, so it is recorded rather than resolved into
+        // `supertraits` — and recorded whether or not a row for it exists yet,
+        // because `fn f<T: Copy>` somewhere else in the crate decides that, and a
+        // parameter bound reaching this trait has to promise the same thing either
+        // way (`Resolution::implies_marker`).
+        let mut markers: Vec<String> = Vec::new();
         for bound in &t.supertraits {
             let (name, written, bound_bindings): (&String, &[TySrc], &[(String, TySrc)]) = match bound {
                 BoundTree::Trait(name) => (name, &[], &[]),
@@ -11125,8 +11168,16 @@ pub fn register(
             // has to reach the row an impl header materialises exactly as
             // `T: core::ops::Add` does.
             let found = match bound_trait(store, &mut res, *module, name) {
-                Some(def) => def,
-                None if marker_bound(name) => continue,
+                Some(def) => {
+                    if let Some(marker) = resolved_marker_name(&res, def) {
+                        markers.push(marker.to_owned());
+                    }
+                    def
+                }
+                None if marker_bound(name) => {
+                    markers.push(marker_name(name).to_owned());
+                    continue;
+                }
                 // A prelude trait that no `impl` or import has materialised yet gets
                 // its row here, exactly as it does in a parameter's bound: the
                 // supertraits are resolved before any body is, and `zmij`'s
@@ -11222,6 +11273,7 @@ pub fn register(
         }
         if let Some(declared) = res.traits.iter_mut().find(|declared| declared.def == *def) {
             declared.supertraits = supertraits;
+            declared.markers = markers;
         }
     }
 
@@ -17441,6 +17493,7 @@ fn operator_trait(store: &mut Store, res: &mut Resolution, name: &str) -> Option
         consts: Vec::new(),
         assoc_types: outputs,
         supertraits: Vec::new(),
+        markers: Vec::new(),
         // Not `prelude`: that flag means the language's own glue traits (`Drop`,
         // `Deref`), whose bindings are read into the glue rather than checked
         // against the declaration. An operator trait's `Output` *is* checked.
@@ -17565,6 +17618,7 @@ fn prelude_trait(store: &mut Store, res: &mut Resolution, path: &str) -> Option<
         // [`DerefImpl`] rather than into this list, so no projection selects it.
         assoc_types: Vec::new(),
         supertraits: Vec::new(),
+        markers: Vec::new(),
         prelude: true,
         builtin: false,
         auto: false,
@@ -17761,6 +17815,7 @@ fn register_trait(
             consts: Vec::new(),
             assoc_types,
             supertraits: Vec::new(),
+            markers: Vec::new(),
             prelude: false,
             builtin: false,
             auto,
@@ -17939,6 +17994,7 @@ fn register_trait(
             consts: Vec::new(),
             assoc_types: Vec::new(),
             supertraits: Vec::new(),
+            markers: Vec::new(),
             prelude: false,
             builtin: false,
             auto: false,
@@ -20515,6 +20571,7 @@ mod tests {
             consts: Vec::new(),
             assoc_types: Vec::new(),
             supertraits: Vec::new(),
+            markers: Vec::new(),
             prelude: false,
             builtin: false,
             auto: false,
