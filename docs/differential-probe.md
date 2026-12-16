@@ -106,7 +106,7 @@ run does not mean anything until it is fixed.
 
 ## 4. The corpus: root seeds and groups
 
-Eighty-one small programs in `compiler/probe/`, one file each, each one a shape
+Eighty-three small programs in `compiler/probe/`, one file each, each one a shape
 somebody writes. Adding a case is adding a file; there is nothing to register and no
 count to edit. [§8](#8-adding-a-program-and-adding-a-group) has the rules and
 [§9](#9-the-sweep-of-16-dec-77-programs-what-they-found) what the first sweep found.
@@ -118,7 +118,7 @@ a group is named `<group>/<file>` in every report row:
 | group | programs | the surface it sweeps |
 | --- | --- | --- |
 | `collections/` | 6 | `Vec`, `String`, `BTreeMap`, `HashMap`, `collect` targets, `retain`, `drain`, `get_mut`, a `Vec<String>` |
-| `iteration/` | 8 | adaptor chains, an iterator reused and one dropped mid-way, `enumerate`, `zip`, `flat_map`, `sum`/`product` |
+| `iteration/` | 10 | adaptor chains, an iterator reused and one dropped mid-way, `enumerate`, `zip`, `flat_map`, `sum`/`product`, an array by value in a `for` loop, and that array of a `Copy` enum |
 | `patterns/` | 8 | `@`, `ref`, `ref mut`, or-patterns, ranges, guards, tuple/struct/slice patterns, unused bindings, arm order |
 | `derives/` | 6 | `Clone`/`Debug`/`PartialEq`/`Ord`/`Hash`/`Default` over scalars, containers, generics, tuples, enum payloads |
 | `ownership/` | 7 | partial moves, reborrows, `mem::{swap, replace, take}`, destructor and field drop order |
