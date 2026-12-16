@@ -6136,6 +6136,16 @@ impl<'a> Checker<'a> {
                 {
                     return Ok(self.representative(ty));
                 }
+                // A reference where a raw pointer is expected. It is the same
+                // word, so the position's own type is the answer here rather than
+                // the value's — and every position that hands a value an expected
+                // type comes through this one seam, which is why the coercion is
+                // answered here and not at each call site: `f(r)` for
+                // `fn f(p: *const T)` on a binding `r` is the shape that used to
+                // refuse while `f(&x)` compiled.
+                if let Some(raw) = self.raw_pointer_from_reference(expected, ty) {
+                    return Ok(raw);
+                }
                 let diverges = matches!(self.representative(ty), Ty::Never);
                 let open = matches!(
                     self.representative(expected),
@@ -6237,6 +6247,87 @@ impl<'a> Checker<'a> {
             Ty::Slice { elem, mutable: true } => Some(Ty::Slice { elem, mutable: false }),
             Ty::StrMut => Some(Ty::StrPointee),
             _ => None,
+        }
+    }
+
+    /// rustc's reference-to-raw-pointer coercion: `&T` where a `*const T` is
+    /// wanted and `&mut T` where a `*mut T` is, plus `&mut T` into `*const T`.
+    /// A reference is one word and so is a raw pointer, so the conversion is a
+    /// retype with nothing to build.
+    ///
+    /// **The other direction is not a coercion and never becomes one.** A `&T`
+    /// handed a `*mut T` position would give the callee write access to a shared
+    /// borrow, so rustc refuses it with `E0308` and this answers `None` — the
+    /// same `E0308`, from the same position.
+    ///
+    /// The pointee is *unified* with the pointer's element rather than compared
+    /// to it, because an open callee has not settled what it points at yet:
+    /// `ptr::read(&m.inner)` inside `fn read<T>(src: *const T)` is `&RcVec<u8>`
+    /// against `*const {generic}`, which is where proc-macro2's `fallback.rs`
+    /// stops. Unifying is also what joins the two spellings of one instantiation
+    /// (`&Wrap<u8>` as an application against a `*const Wrap<u8>` written at the
+    /// specialised def), the way `unify`'s own `Adt`/`App` arm does.
+    ///
+    /// Guessing here would make a coercion part of candidate resolution — the
+    /// reason [`Self::reborrows_shared`] refuses while a call is being probed —
+    /// so this answers nothing then.
+    fn raw_pointer_from_reference(&mut self, want: Ty, have: Ty) -> Option<Ty> {
+        if self.probing_candidates {
+            return None;
+        }
+        let Ty::RawPtr { elem: want_elem, mutable: want_mut } = self.representative(want) else {
+            return None;
+        };
+        let (pointee, got_mut) = self.reference_pointee_and_mutability(have)?;
+        if want_mut && !got_mut {
+            return None;
+        }
+        let joined = self.unify(pointee, want_elem.ty(&self.store))?;
+        let joined = self.representative(joined);
+        let elem = ElemTy::of(&mut self.store, joined)?;
+        Some(Ty::RawPtr { elem, mutable: want_mut })
+    }
+
+    /// What a reference names, and whether it may be written through: the pointee
+    /// of `&T` in every spelling this build has for one. An open generic argument
+    /// is read through the variable it settled on, or left as the variable itself
+    /// so the position this is asked from can bind it.
+    fn reference_pointee_and_mutability(&mut self, ty: Ty) -> Option<(Ty, bool)> {
+        Some(match self.representative(ty) {
+            Ty::PrimRef { elem, mutable } => (elem.ty(self.store), mutable),
+            Ty::Ref { def, mutable } => (Ty::Adt(def), mutable),
+            Ty::AppRef { app, mutable } => (Ty::App(app), mutable),
+            Ty::RefTo { pointee, mutable } => (self.store.pointee_of(pointee)?, mutable),
+            Ty::ParamRef { index, mutable } => (Ty::Param(index), mutable),
+            Ty::GenRef { var, mutable } => (
+                self.generic.get(var as usize).and_then(|cell| cell.0).unwrap_or(Ty::GenVar(var)),
+                mutable,
+            ),
+            _ => return None,
+        })
+    }
+
+    /// The raw pointer a `ptr::` intrinsic's argument is when the program wrote a
+    /// reference there. `ptr::read(&x)` infers the pointee from the reference, so
+    /// the argument *is* the pointer — and no signature settles it first, which is
+    /// why this is not `expect`'s answer: the intrinsic checks its argument with
+    /// no expected type at all. `mutable` is the pointer the intrinsic needs, and
+    /// a shared borrow where it wants `*mut` is left as it came so the caller's
+    /// own mutability refusal is the one the program sees.
+    fn raw_pointer_argument(&mut self, value: TExpr, mutable: bool) -> TExpr {
+        if matches!(self.representative(value.ty), Ty::RawPtr { .. }) {
+            return value;
+        }
+        let Some((pointee, got_mut)) = self.reference_pointee_and_mutability(value.ty) else {
+            return value;
+        };
+        if mutable && !got_mut {
+            return value;
+        }
+        let pointee = self.representative(pointee);
+        match ElemTy::of(&mut self.store, pointee) {
+            Some(elem) => TExpr { ty: Ty::RawPtr { elem, mutable }, ..value },
+            None => value,
         }
     }
 
@@ -12763,7 +12854,8 @@ self.is_place(base)
                     return Err(());
                 }
                 self.require_unsafe(span, "a call to `ptr::write`")?;
-                let ptr = self.check_expr(&args[0], None)?;
+                let written = self.check_expr(&args[0], None)?;
+                let ptr = self.raw_pointer_argument(written, true);
                 let (elem_ty, mutable) = match self.representative(ptr.ty) {
                     Ty::RawPtr { elem, mutable } => (elem.ty(self.store), mutable),
                     other => {
@@ -12795,7 +12887,8 @@ self.is_place(base)
                     return Err(());
                 }
                 self.require_unsafe(span, "a call to `ptr::read`")?;
-                let ptr = self.check_expr(&args[0], None)?;
+                let read = self.check_expr(&args[0], None)?;
+                let ptr = self.raw_pointer_argument(read, false);
                 let elem_ty = match self.representative(ptr.ty) {
                     Ty::RawPtr { elem, .. } => elem.ty(self.store),
                     other => {
@@ -12815,8 +12908,10 @@ self.is_place(base)
                 }
                 let overlapping = item == "copy";
                 self.require_unsafe(span, if overlapping { "a call to `ptr::copy`" } else { "a call to `ptr::copy_nonoverlapping`" })?;
-                let src = self.check_expr(&args[0], None)?;
-                let dst = self.check_expr(&args[1], None)?;
+                let from = self.check_expr(&args[0], None)?;
+                let src = self.raw_pointer_argument(from, false);
+                let into = self.check_expr(&args[1], None)?;
+                let dst = self.raw_pointer_argument(into, true);
                 let count = self.check_expr(&args[2], Some(Ty::Int(IntTy::Usize)))?;
                 let count = self.coerce(span, Ty::Int(IntTy::Usize), count)?;
                 let elem_of = |ty: Ty| match self.representative(ty) {
@@ -12860,7 +12955,8 @@ self.is_place(base)
                     return Err(());
                 }
                 self.require_unsafe(span, "a call to `ptr::write_bytes`")?;
-                let dst = self.check_expr(&args[0], None)?;
+                let into = self.check_expr(&args[0], None)?;
+                let dst = self.raw_pointer_argument(into, true);
                 let (elem, mutable) = match self.representative(dst.ty) {
                     Ty::RawPtr { elem, mutable } => (elem.ty(self.store), mutable),
                     other => {
@@ -14148,7 +14244,13 @@ self.is_place(base)
         // the signature promises the two-word pair hands back a length read out of
         // whatever followed the address — a program that prints, and prints a
         // number that means nothing.
-        match view || self.unsizes_a_box(want, value.ty) {
+        // A body answering a raw pointer with a reference — `fn as_ptr(&self) ->
+        // *const T { &self.field }` — is the argument position's coercion one
+        // seam over. Answering the value unchanged would hand back a `&T` where
+        // the signature promises a `*const T`: the same address, and a type the
+        // caller then writes through.
+        let retyped = self.raw_pointer_from_reference(want, value.ty).is_some();
+        match view || self.unsizes_a_box(want, value.ty) || retyped {
             true => self.coerce(span, want, value),
             false => Ok(value),
         }
@@ -14388,20 +14490,19 @@ self.is_place(base)
             (Ty::Slice { elem: ElemTy::Int(IntTy::U8), mutable: false }, Ty::Str) => {
                 Ok(TExpr { ty: expected, ..found })
             }
-            // A reference passes where a raw pointer to its pointee is wanted
+            // A reference where a raw pointer to its pointee is wanted
             // (`read_at(&x)` for `p: *const u8`): one word either way, and the
-            // element is the pointee's own.
-            (Ty::RawPtr { elem: want, .. }, Ty::PrimRef { elem: got, .. }) if want == got => {
-                Ok(TExpr { ty: expected, ..found })
-            }
-            (Ty::RawPtr { elem: want, .. }, Ty::RefTo { pointee, .. }) => {
-                match self.store.pointee_of(pointee).map(|ty| ElemTy::of(self.store, self.representative(ty))) {
-                    Some(Some(got)) if got == want => Ok(TExpr { ty: expected, ..found }),
-                    _ => self.mismatch(span, expected, self.representative(found.ty)),
+            // element is the pointee's own. Every reference spelling is the same
+            // question, and the pair that is not a coercion — a shared borrow
+            // where a `*mut` is wanted — is refused here rather than retyped.
+            (
+                Ty::RawPtr { .. },
+                Ty::PrimRef { .. } | Ty::Ref { .. } | Ty::AppRef { .. } | Ty::RefTo { .. } | Ty::ParamRef { .. } | Ty::GenRef { .. },
+            ) => {
+                match self.raw_pointer_from_reference(expected, found.ty) {
+                    Some(raw) => Ok(TExpr { ty: raw, ..found }),
+                    None => self.mismatch(span, expected, self.representative(found.ty)),
                 }
-            }
-            (Ty::RawPtr { elem: want, .. }, Ty::Ref { def, .. }) if ElemTy::of(self.store, Ty::Adt(def)) == Some(want) => {
-                Ok(TExpr { ty: expected, ..found })
             }
             (Ty::Ptr(want), Ty::RefTo { pointee: got, .. }) if want == got => {
                 Ok(TExpr { ty: expected, ..found })
