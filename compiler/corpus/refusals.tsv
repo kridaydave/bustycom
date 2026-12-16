@@ -213,6 +213,7 @@ returned_borrow_of_local.rs	BUSTY002	a returned borrow of a place this function 
 returned_constructor_temporary.rs	E0515	cannot return reference to temporary value
 returned_drop_temporary.rs	E0515	cannot return reference to temporary value
 mut_ref_of_const_pointer.rs	E0596	cannot borrow the pointee of a `*const` pointer as mutable
+narrowing_into_bound.rs	E0277	`u64: Into<u32>` is not satisfied
 slice_mutable_return_from_shared.rs	BUSTY002	a function that returns a reference
 slice_return_without_source.rs	BUSTY002	a function that returns a reference
 slice_view_of_local.rs	BUSTY002	a returned borrow of a place this function owns

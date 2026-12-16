@@ -4829,8 +4829,19 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
                         return true;
                     }
                     if let Some(from_def) = self.builtin_trait_def("From") {
-                        return self.implements_args(store, settled(args[0]), from_def, &[ty], own, subst);
+                        if self.implements_args(store, settled(args[0]), from_def, &[ty], own, subst) {
+                            return true;
+                        }
                     }
+                    // `u32: Into<u64>` is `u64: From<u32>` read backwards, and the
+                    // primitive half of that matrix is the lossless rule the `From`
+                    // arm below answers — the one fact no crate writes and the floor
+                    // does not spell. `implements_args` looks for an impl *row*, and a
+                    // widening has none, so asking only it refused a bound a crate
+                    // writes at a type the same conversion runs on: zmij's
+                    // `trait UInt: … + Into<u64>` was unsatisfied at `u32` while
+                    // `u32.into()` in a body answered `u64`.
+                    return numeric_from(ty, settled(args[0]));
                 }
                 "From" if args.len() == 1 && settled(args[0]) == ty => return true,
                 // `u8: From<u8>` is reflexive above; the rest of rustc's `From`
