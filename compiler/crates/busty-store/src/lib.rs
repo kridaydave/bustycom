@@ -2238,12 +2238,15 @@ impl Ty {
             // `ty_text`.
             Ty::RefTo { mutable: false, .. } => "&{struct}".to_owned(),
             Ty::RefTo { mutable: true, .. } => "&mut {struct}".to_owned(),
-            // The object type itself has no name this method can spell — the
-            // trait's name is a `Store` row, as for `Ty::Dyn`.
-            Ty::DynPointee { .. } => "{trait}".to_owned(),
             Ty::Dyn { mutable: false, owned: false, .. } => "&dyn {trait}".to_owned(),
             Ty::Dyn { mutable: true, owned: false, .. } => "&mut dyn {trait}".to_owned(),
             Ty::Dyn { owned: true, .. } => "Box<dyn {trait}>".to_owned(),
+            // The object type itself has no *name* this method can spell — the
+            // trait's name is a `Store` row, as for `Ty::Dyn` — but `dyn` is part
+            // of the type's spelling and the placeholder is only the trait. A
+            // `{trait}` arm above this one answered first, so a bare `dyn Trait`
+            // in a mismatch read `expected `{trait}``, a type no program writes,
+            // where rustc writes `expected `dyn T``.
             Ty::DynPointee { .. } => "dyn {trait}".to_owned(),
             Ty::Opaque(_) => "impl Trait".to_owned(),
         }
@@ -3752,6 +3755,21 @@ mod tests {
         let header = Ty::PrimRef { elem: ElemTy::String, mutable: false };
         assert_eq!(store.reference_layers(header).len(), 1);
         assert!(store.pattern_layers(header).is_empty());
+    }
+
+    /// A trait object's spelling, whole. The reference and the box keep the `dyn`
+    /// keyword, and so does the object type itself: `let d: dyn T = s;` is
+    /// rustc's `E0308` with `expected `dyn T`, found `S``, and a store-free
+    /// `{trait}` there names no type any program can write — a `{trait}` arm sat
+    /// above the one written for this shape and answered it.
+    #[test]
+    fn a_trait_object_is_named_with_its_dyn_keyword() {
+        let markers = AutoTraits::default();
+        let def: DefId = 0;
+        assert_eq!(Ty::DynPointee { def, markers }.name(), "dyn {trait}");
+        assert_eq!(Ty::Dyn { def, mutable: false, owned: false, markers }.name(), "&dyn {trait}");
+        assert_eq!(Ty::Dyn { def, mutable: true, owned: false, markers }.name(), "&mut dyn {trait}");
+        assert_eq!(Ty::Dyn { def, mutable: false, owned: true, markers }.name(), "Box<dyn {trait}>");
     }
 
     #[test]

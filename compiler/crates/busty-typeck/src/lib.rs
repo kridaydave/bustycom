@@ -1518,6 +1518,13 @@ pub enum TPat {
     /// its owner and nothing here releases it twice. A reference pattern always
     /// matches, so `covers_all` is the inner pattern's own answer.
     RefDeref { local: LocalId, inner: Box<TPat>, covers_all: bool },
+    /// `name @ P`: `local` is the whole matched value bound to `name`, and
+    /// `inner` is `P` matched against that same value. The binding covers
+    /// everything, so the pattern's own coverage is `inner`'s — `ch @ ('\n' |
+    /// '\r')` covers the two characters and nothing else. A `P` that takes an
+    /// owned part out of the value the binding now holds would leave one value
+    /// two owners, so the checker refuses that shape by name.
+    At { local: LocalId, inner: Box<TPat> },
 }
 
 /// One field of a variant matched by a pattern rather than by a binding: the
@@ -1789,6 +1796,9 @@ fn note_cover(covered: &mut Vec<Cover>, pattern: &TPat) {
         // A reference pattern always matches, so it covers exactly what `P`
         // covers of the value the reference names.
         TPat::RefDeref { inner, .. } => note_cover(covered, inner),
+        // `x @ P` binds the whole value and matches `P` against it, so it covers
+        // exactly what `P` covers — the binding itself adds nothing.
+        TPat::At { inner, .. } => note_cover(covered, inner),
         // A slice pattern covers everything only when its type fixes the
         // length and the pattern names every element possible — an array with
         // a rest — or when it asks for no particular length (`[..]`, which is
@@ -2596,6 +2606,10 @@ fn shift_pat(pattern: &mut TPat) {
             shift_local(local);
             shift_pat(inner);
         }
+        TPat::At { local, inner } => {
+            shift_local(local);
+            shift_pat(inner);
+        }
         TPat::Or(alternatives) => {
             for alternative in alternatives.iter_mut() {
                 shift_pat(alternative);
@@ -2730,6 +2744,10 @@ fn retarget_locals(pattern: &mut TPat, map: &[(LocalId, LocalId)]) {
             retarget(local);
             retarget_locals(inner, map);
         }
+        TPat::At { local, inner } => {
+            retarget(local);
+            retarget_locals(inner, map);
+        }
         TPat::Or(alternatives) => {
             for alternative in alternatives.iter_mut() {
                 retarget_locals(alternative, map);
@@ -2749,6 +2767,9 @@ fn pattern_literals(pattern: &TPat) -> Vec<(i128, Span)> {
         // are range-checked where the type is finally known.
         TPat::IntRange { lo, hi, span, .. } => vec![(*lo, *span), (*hi, *span)],
         TPat::Or(alternatives) => alternatives.iter().flat_map(pattern_literals).collect(),
+        // A `@` binding's sub-pattern tests the same value, so its literals are
+        // range-checked against the settled type like any other.
+        TPat::At { inner, .. } => pattern_literals(inner),
         _ => Vec::new(),
     }
 }
@@ -2804,6 +2825,10 @@ pub fn pattern_locals(pattern: &TPat) -> Vec<LocalId> {
             out.extend(pattern_locals(inner));
         }
         TPat::RefDeref { local, inner, .. } => {
+            out.push(*local);
+            out.extend(pattern_locals(inner));
+        }
+        TPat::At { local, inner } => {
             out.push(*local);
             out.extend(pattern_locals(inner));
         }
@@ -28973,6 +28998,10 @@ self.is_place(base)
             // admits only a `Copy` pointee, so nothing is moved out of the
             // reference the arm matched.
             TPat::RefDeref { inner, .. } => self.pattern_moves(inner),
+            // The name holds the whole value; a sub-pattern that moves an owning
+            // part out of it is what the checker refuses, so the binding's own
+            // type is the question here.
+            TPat::At { local, inner, .. } => !self.local_copies(*local) || self.pattern_moves(inner),
         }
     }
 
@@ -29324,6 +29353,42 @@ self.is_place(base)
                 let inner = self.check_pattern(pattern, pointee, pointee, local, BindMode::Value, None)?;
                 let covers_all = covers_every_value(self.res, self.store, &inner, pointee);
                 Ok(TPat::RefDeref { local, inner: Box::new(inner), covers_all })
+            }
+            // `name @ P`: the name binds the whole value and `P` matches that same
+            // value, so the name is bound by the path a bare binding takes — the
+            // variant, unit-struct and `None` questions included — and then `P` is
+            // checked against the place that binding now holds.
+            PatTree::At { name, mutable, by_ref: written, pattern: inner_tree, span } => {
+                if written.is_some() {
+                    refusal(self.diags, *span, "a `ref` binding of part of a pattern (`ref y @ P`)");
+                    return Err(());
+                }
+                let binding = PatTree::Binding { name: name.clone(), mutable: *mutable, by_ref: None, span: *span };
+                let Ok(TPat::Bind(local)) =
+                    self.check_pattern(&binding, whole_ty, whole_ty, scrutinee_local, mode, None)
+                else {
+                    refusal(
+                        self.diags,
+                        *span,
+                        &format!("a `@` binding whose name `{name}` is a variant or a unit struct"),
+                    );
+                    return Err(());
+                };
+                let inner = self.check_pattern(inner_tree, scrutinee_ty, whole_ty, scrutinee_local, mode, known_len)?;
+                // The value is now the binding's, and a sub-pattern that moves an
+                // owning part out of it would leave that part in two hands. rustc
+                // reads it as a partial move of the binding; this build has no
+                // partial move to read, so the shape is refused by name rather
+                // than copied into a second owner.
+                if self.pattern_moves(&inner) {
+                    refusal(
+                        self.diags,
+                        *span,
+                        &format!("a `@` binding of `{name}` beside a sub-pattern that takes an owning part of the value"),
+                    );
+                    return Err(());
+                }
+                Ok(TPat::At { local, inner: Box::new(inner) })
             }
             PatTree::Binding { name, mutable, by_ref: written, span } => {
                 // `ref y` over the whole scrutinee is a borrow of the matched value
@@ -29683,7 +29748,14 @@ self.is_place(base)
                                 });
                                 ((self.locals.len() - 1) as LocalId, held != BindMode::Value)
                             }
-                            PatTree::Tuple { elems, span: tuple_span } => {
+                            // A payload tuple whose elements are a literal and a name is refused
+                            // below by name: a nested pattern has to be *tested* before it binds,
+                            // and this build's lowering binds as it walks, so a rejected `(s, 7)`
+                            // leaves `s` holding a value the arm after it needs. The shapes it can
+                            // answer are the ones that bind nothing to lose.
+                            PatTree::Tuple { elems, span: tuple_span }
+                                if elems.iter().all(|elem| matches!(elem, PatTree::Wild | PatTree::Binding { .. })) =>
+                            {
                                 // `Some((a, b))`: the payload local holds the
                                 // tuple itself (nameless, like `Some(_)`), and
                                 // each element binds its own local, read out
@@ -30249,7 +30321,7 @@ self.is_place(base)
                 let Some(field_tys) = self.variant_field_tys(def, &inst, variant) else { return Err(()) };
                 let layout = self.res.layout(self.slot_def(scrutinee_ty, def)).ok_or(())?.clone();
                 let mut bindings = Vec::with_capacity(fields.len());
-                let nested: Vec<VariantField> = Vec::new();
+                let mut nested: Vec<VariantField> = Vec::new();
                 let mut seen = vec![false; declared.fields.len()];
                 for (written, subpattern) in fields {
                     let found =
@@ -30301,13 +30373,18 @@ self.is_place(base)
                             let local = (self.locals.len() - 1) as LocalId;
                             bindings.push((slot, local, held != BindMode::Value));
                         }
-                        other => {
-                            let (what, span) = match other {
-                                PatTree::Unsupported { what, span } => (what.clone(), *span),
-                                _ => ("a nested pattern".to_owned(), *path_span),
-                            };
-                            refusal(self.diags, span, &what);
+                        // A field whose own pattern is structure — `S { a: 1, b }`,
+                        // `P { inner: Some(x) }` — is read into a local and the
+                        // pattern matched against it, exactly as a tuple element and
+                        // an enum variant's field already are. The field is tested
+                        // where it sits, so the arm matches only the value it names.
+                        PatTree::Unsupported { what, span } => {
+                            refusal(self.diags, *span, what);
                             return Err(());
+                        }
+                        other => {
+                            let field = self.nested_field(other, ty, mode, slot, *path_span)?;
+                            nested.push(field);
                         }
                     }
                 }
