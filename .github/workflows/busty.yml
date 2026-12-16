@@ -3304,6 +3304,20 @@ jobs:
             python3 scripts/test_refuse_freshness.py -v
             exit 0
           fi
+          # The same rule for the worktree this lane builds master's compiler in. The
+          # property that broke it is *idempotency* — the directory outlives the job on
+          # the self-hosted runners — and one call proves nothing, because the first
+          # call always starts from a clean tree. So the probe calls it twice in one
+          # job: the second call meets the tree the first one left, which is exactly
+          # the shape that failed (#1189).
+          if git diff --name-only --diff-filter=d "$base"...HEAD \
+               | grep -qE '^(\.github/workflows/busty\.yml|scripts/master_worktree\.sh)$'; then
+            echo "::warning::refuse freshness: this head changes the worktree this lane builds master's compiler in, so the idempotency probe runs instead of the row path -- that is what this tick means."
+            ./scripts/master_worktree.sh
+            ./scripts/master_worktree.sh
+            git -C ../master-tree rev-parse --short HEAD
+            exit 0
+          fi
           echo "::notice::refuse freshness: this head adds or changes no \`refuse\` row, so there is no claim about master's build to check."
 
       - name: Build master's own compiler
@@ -3311,8 +3325,14 @@ jobs:
         # Built from a worktree of `origin/master` into this checkout's target
         # directory, so the answer is about the tree that is on master and not about
         # the branch that is asking.
+        #
+        # The worktree is created by `scripts/master_worktree.sh` rather than here
+        # because this step must survive its own previous run: on the self-hosted
+        # runners the sibling directory outlives the job, and `git worktree add`
+        # against a leftover is exit 128 in 0.3 s — a red lane that checked nothing
+        # (#1189). The script and the probe below it are one implementation.
         run: |
-          git worktree add ../master-tree origin/master
+          ./scripts/master_worktree.sh
           (
             cd ../master-tree/compiler
             CARGO_TARGET_DIR="$GITHUB_WORKSPACE/compiler/target" \
