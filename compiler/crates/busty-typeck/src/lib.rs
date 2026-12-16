@@ -450,6 +450,12 @@ pub enum TExprKind {
     Cast { value: Box<TExpr>, to: Ty },
     /// `&literal`: the value in a slot of its own, whose address is the borrow.
     TempRef { value: Box<TExpr>, mutable: bool },
+    /// A constant read whose value is placed in read-only data rather than built
+    /// in a slot: `const NAMES: &[&str] = &["a", "b"]` read in a body. A `const`
+    /// has no storage — rustc promotes a copy of its value at every use — and this
+    /// is that promotion as a value, so the address a body takes is the same
+    /// read-only address the static holding the same shape would point at.
+    ConstData(busty_store::ConstData),
     /// `s.get(i)` / `s.get_unchecked(i)`: the address of `s[i]` without the panic
     /// a plain index makes. `checked` is whether an absent element is a `None`
     /// (`get`) or the caller has promised the index is in bounds
@@ -2076,6 +2082,7 @@ fn shift_block(block: &mut TBlock) {
 
 fn shift_expr(expr: &mut TExpr) {
     match &mut expr.kind {
+        TExprKind::ConstData(_) => {}
         TExprKind::Local(local) => shift_local(local),
         TExprKind::Read { place }
         | TExprKind::Move { place }
@@ -9487,6 +9494,67 @@ self.is_place(base)
         self.res.decompose(stripped)
     }
 
+    /// The byte walk two text operands compare by: `memcmp`'s answer under a
+    /// length check for equality, and its sign for the orders — rustc's
+    /// `PartialEq`/`PartialOrd` on `str`, which compare bytes.
+    fn text_comparison(&self, op: BinOp, left: TExpr, right: TExpr, span: Span) -> (Ty, TExprKind) {
+        match op {
+            BinOp::Eq | BinOp::Ne => {
+                let equal = TExpr {
+                    ty: Ty::Bool,
+                    span,
+                    kind: TExprKind::Intrinsic {
+                        id: busty_resolve::Intrinsic::StrEq,
+                        receiver: None,
+                        args: vec![left, right],
+                    },
+                };
+                let kind = match op {
+                    BinOp::Ne => TExprKind::Binary(
+                        BinOp::Eq,
+                        Box::new(equal),
+                        Box::new(TExpr { ty: Ty::Bool, span, kind: TExprKind::Bool(false) }),
+                    ),
+                    _ => equal.kind,
+                };
+                (Ty::Bool, kind)
+            }
+            // An ordering is the order two strings stand in, decided by `memcmp`
+            // over the shorter of them and then by length. The intrinsic answers
+            // `-1`, `0` or `1`, so the operator is the same integer comparison the
+            // machine would make, against zero.
+            _ => {
+                let order = TExpr {
+                    ty: Ty::Int(IntTy::I64),
+                    span,
+                    kind: TExprKind::Intrinsic {
+                        id: busty_resolve::Intrinsic::StrCmp,
+                        receiver: None,
+                        args: vec![left, right],
+                    },
+                };
+                let zero = TExpr { ty: Ty::Int(IntTy::I64), span, kind: TExprKind::Int(0) };
+                (Ty::Bool, TExprKind::Binary(op, Box::new(order), Box::new(zero)))
+            }
+        }
+    }
+
+    /// The type a box-shaped operand points at, for every spelling of a box.
+    ///
+    /// `Box<T>` and `Box<unsized T>` name their pointee by a store row, while the
+    /// shapes whose pointee is built in — `Box<str>`, `Box<[T]>`, `Box<dyn T>` —
+    /// carry it inline. A comparison is the pointee's own, so the question is one
+    /// question for all five and only the place the answer is written differs;
+    /// asking it of `Ty::Box` alone left `Box<str>` and `Box<[T]>` without an arm.
+    fn box_compare_pointee(&self, ty: Ty) -> Option<Ty> {
+        match self.representative(ty) {
+            Ty::Box(row) | Ty::BoxUnsized(row) => self.store.pointee_of(row).map(|inner| self.representative(inner)),
+            Ty::BoxStr => Some(Ty::Str),
+            Ty::BoxSlice { elem } => Some(Ty::Slice { elem, mutable: false }),
+            _ => None,
+        }
+    }
+
     /// A comparison whose answer is a trait impl rather than an instruction:
     /// rustc's `a == b` on a struct is `PartialEq::eq(&a, &b)`, and `a < b` is
     /// `PartialOrd::lt(&a, &b)` — the methods a `#[derive]` writes, borrowed
@@ -9580,16 +9648,58 @@ self.is_place(base)
         // its number, a boxed struct by its own impl. A pointee that owns a buffer
         // is compared through the boxes' own storage, never through a copy of it:
         // a copy of a `String` header is a second owner the comparison would free.
-        if let (Ty::Box(left_row), Ty::Box(right_row)) = (left_ty, right_ty) {
-            let pointee = match (self.store.pointee_of(left_row), self.store.pointee_of(right_row)) {
-                (Some(left), Some(right)) => {
-                    let left = self.representative(left);
-                    let right = self.representative(right);
-                    (left == right).then_some(left)
-                }
-                _ => None,
-            };
+        //
+        // The question is the pointee's for every spelling of a box, not only for
+        // the rows: `Box<str>`, `Box<[T]>` and `Box<dyn T>` carry their pointee
+        // inline, and reading the pointee from a store row alone left them with no
+        // arm at all — `&a != &b` on a `Box<str>` was `E0277`, on a program rustc
+        // runs, because a derived `PartialEq` over a field whose type is the box
+        // behind an alias compares `&field` and the reference pair landed here.
+        if let (Some(left_pointee), Some(right_pointee)) =
+            (self.box_compare_pointee(left_ty), self.box_compare_pointee(right_ty))
+        {
+            let pointee = (left_pointee == right_pointee).then_some(left_pointee);
             if let Some(pointee) = pointee {
+                // A text pointee is the byte walk, read through the view the box's
+                // own two words are: a `str` is never a value, so there is nothing
+                // for the copy or the place arm below to read.
+                if matches!(pointee, Ty::Str) {
+                    let shown_left = self.shown(left_ty);
+                    let shown_right = self.shown(right_ty);
+                    match (
+                        self.text_view(span, left.value(left_ty, span)),
+                        self.text_view(span, right.value(right_ty, span)),
+                    ) {
+                        (Some(left), Some(right)) => return Some(Ok(self.text_comparison(op, left, right, span))),
+                        _ => {
+                            refusal(
+                                self.diags,
+                                span,
+                                &format!(
+                                    "a comparison between `{shown_left}` and `{shown_right}` (one of them has no text this build can read)"
+                                ),
+                            );
+                            return Some(Err(()));
+                        }
+                    }
+                }
+                // A boxed slice is the one pointee of the inline shapes this build
+                // cannot read: the box's deref names the elements, not the
+                // two-word slice a comparison reads, so a pair of them compared
+                // the first bytes of the data — `&p == &p2` over two boxes of the
+                // same bytes answered false where rustc says true. Refusing it by
+                // name is the honest answer until a read of the boxed slice exists.
+                if matches!(pointee, Ty::Slice { .. }) {
+                    refusal(
+                        self.diags,
+                        span,
+                        &format!(
+                            "a comparison of two boxes of a slice (`{}`: a boxed slice's deref names its elements, not the two-word view a slice comparison reads)",
+                            self.shown(pointee)
+                        ),
+                    );
+                    return Some(Err(()));
+                }
                 let copies = self.copy_on_read(pointee);
                 if copies {
                     let left = left.pointee(pointee, span);
@@ -9632,46 +9742,7 @@ self.is_place(base)
             (left_ty, right_ty),
             (Ty::Str, Ty::Str) | (Ty::Str, Ty::String) | (Ty::String, Ty::Str) | (Ty::String, Ty::String)
         ) {
-            return match op {
-                BinOp::Eq | BinOp::Ne => {
-                    let equal = TExpr {
-                        ty: Ty::Bool,
-                        span,
-                        kind: TExprKind::Intrinsic {
-                            id: busty_resolve::Intrinsic::StrEq,
-                            receiver: None,
-                            args: vec![left.text(span), right.text(span)],
-                        },
-                    };
-                    let kind = match op {
-                        BinOp::Ne => TExprKind::Binary(
-                            BinOp::Eq,
-                            Box::new(equal),
-                            Box::new(TExpr { ty: Ty::Bool, span, kind: TExprKind::Bool(false) }),
-                        ),
-                        _ => equal.kind,
-                    };
-                    Some(Ok((Ty::Bool, kind)))
-                }
-                // An ordering is the order two strings stand in, decided by
-                // `memcmp` over the shorter of them and then by length — rustc's
-                // `str`, which compares bytes. The intrinsic answers `-1`, `0` or
-                // `1`, so the operator is the same integer comparison the machine
-                // would make, against zero.
-                _ => {
-                    let order = TExpr {
-                        ty: Ty::Int(IntTy::I64),
-                        span,
-                        kind: TExprKind::Intrinsic {
-                            id: busty_resolve::Intrinsic::StrCmp,
-                            receiver: None,
-                            args: vec![left.text(span), right.text(span)],
-                        },
-                    };
-                    let zero = TExpr { ty: Ty::Int(IntTy::I64), span, kind: TExprKind::Int(0) };
-                    Some(Ok((Ty::Bool, TExprKind::Binary(op, Box::new(order), Box::new(zero)))))
-                }
-            };
+            return Some(Ok(self.text_comparison(op, left.text(span), right.text(span), span)));
         }
         // A slice pair is the same byte walk: `&[u8] == &[u8]` is what a byte
         // view is read against, and equality of the integers, `bool` and `char`
@@ -17676,7 +17747,8 @@ self.is_place(base)
                     "pop" => {
                         writer(self)?;
                         let value = through(&place, receiver_expr.ty);
-                        return Ok(TExpr { ty: Ty::Option { elem }, span, kind: TExprKind::VecPop(Box::new(value)) });
+                        let option = self.option_of_element(elem);
+                        return Ok(TExpr { ty: option, span, kind: TExprKind::VecPop(Box::new(value)) });
                     }
                     // `next_back` on the materialised iterator: the floor's
                     // `alloc::vec::IntoIter<T>` is the `Vec<T>` a chain materialised
@@ -17687,7 +17759,8 @@ self.is_place(base)
                     "next_back" => {
                         writer(self)?;
                         let value = through(&place, receiver_expr.ty);
-                        return Ok(TExpr { ty: Ty::Option { elem }, span, kind: TExprKind::VecPop(Box::new(value)) });
+                        let option = self.option_of_element(elem);
+                        return Ok(TExpr { ty: option, span, kind: TExprKind::VecPop(Box::new(value)) });
                     }
                     "clear" => {
                         writer(self)?;
@@ -26531,6 +26604,21 @@ self.is_place(base)
     /// so the value is the variant's own discriminant — and one with several reads
     /// the tag it stores. `None` for anything that is not a fieldless enum, which
     /// is rustc's E0605.
+    /// Whether a function item's own signature is the function pointer's: rustc
+    /// casts between the two spellings of one address when the parameters and the
+    /// return type agree, and refuses it as `E0605` when they do not. Unsafety may
+    /// differ in one direction only — a safe function coerces into an `unsafe fn`
+    /// pointer and not back — which is the coercion a `#[target_feature]` body and
+    /// `memchr`'s `unsafe_ifunc!` both rely on.
+    fn fn_item_is_the_pointer(&self, def: DefId, id: u32) -> bool {
+        let (Some(item), Some(ptr)) = (self.res.sig(def), self.store.fn_ptrs.get(id as usize)) else { return false };
+        if item.params != ptr.params || item.ret != ptr.ret {
+            return false;
+        }
+        let item_unsafe = self.store.defs.get(def as usize).is_some_and(|row| row.sig & busty_store::def_sig::UNSAFE != 0);
+        ptr.unsafety || !item_unsafe
+    }
+
     fn enum_tag(&mut self, value: TExpr, span: Span) -> Option<TExpr> {
         let Ty::Adt(def) = self.representative(value.ty) else { return None };
         let adt = self.res.adt(def)?;
@@ -27245,6 +27333,28 @@ self.is_place(base)
         }
     }
 
+    /// The option an element read out of a sequence answers: the element's own
+    /// `Option<T>`, and `Option<&T>` — the [`Ty::OptRef`] shape the program writes
+    /// — when the element is a reference. `Vec::<&u8>::pop` answering
+    /// `Option<{ref}>`, a payload type no source spells, is what made the
+    /// annotated program an `E0308` and the unannotated one a 32-byte copy of a
+    /// 16-byte value.
+    fn option_of_element(&mut self, elem: ElemTy) -> Ty {
+        let settled = self.representative(elem.ty(self.store));
+        let option = match settled {
+            // `&String` and `&Vec<T>` are the `RefTo` spelling — a reference whose
+            // pointee is a container — so its option's payload is that pointee's
+            // own element.
+            Ty::RefTo { pointee, mutable } => self
+                .store
+                .pointee_of(pointee)
+                .and_then(|inner| ElemTy::of(self.store, self.representative(inner)))
+                .map(|elem| Ty::OptRef { elem, mutable, raw: false }),
+            other => Self::option_of_payload(other).filter(|option| matches!(option, Ty::OptRef { .. })),
+        };
+        option.unwrap_or(Ty::Option { elem })
+    }
+
     fn check_some(&mut self, args: &[ExprTree], expected: Option<Ty>, span: Span) -> Result<TExpr, ()> {
         // An open generic expectation (`Option::and_then`'s hint, a closure's
         // fresh return slot) is settled by the constructor itself: bind it to
@@ -27470,7 +27580,8 @@ self.is_place(base)
     /// the diagnostic calls it, and what the local is called.
     fn materialize_const(&mut self, def: DefId, name: &str, scope: usize) {
         let Some(item) = self.res.value_item(def) else { return };
-        let (module, ty, value, item_span, is_static) = (item.module, item.ty, item.value.clone(), item.span, item.is_static);
+        let (module, ty, value, item_span, is_static, placed) =
+            (item.module, item.ty, item.value.clone(), item.span, item.is_static, item.folded.clone());
         if self.const_locals.iter().any(|(seen, _)| *seen == def) {
             return;
         }
@@ -27517,10 +27628,17 @@ self.is_place(base)
         // `const TAIL: usize = 8 * (size_of::<u64>() < 8) as usize;` readable.
         // A `static` is a place with an address, so its initialiser stays the
         // initialiser; a `const` is the value it declares.
-        let folded = if is_static { None } else { self.folded_const(ty, &value, module, item_span) };
-        let checked = match folded {
-            Some(checked) => Ok(checked),
-            None => self.check_expr(&value, Some(ty)),
+        // A reference-typed `const` whose value was placed at registration is that
+        // value: the read is an address into read-only data, and building the
+        // initialiser in a slot would make a borrow of a temporary where rustc
+        // promotes a constant.
+        let placed = if is_static { None } else { placed };
+        let checked = match placed {
+            Some(data) => Ok(TExpr { ty, span: item_span, kind: TExprKind::ConstData(data) }),
+            None => match self.folded_const(ty, &value, module, item_span) {
+                Some(checked) => Ok(checked),
+                None => self.check_expr(&value, Some(ty)),
+            },
         };
         self.in_const = outer_in_const;
         self.self_ty = outer_self;
@@ -33014,7 +33132,17 @@ self.function_item_of(segments)
                         return Ok(TExpr { ty, span, kind: TExprKind::Cast { value: Box::new(tag), to } });
                     }
                 }
-                if !castable(from, to) {
+                // A function item cast to a function pointer of the same shape is
+                // the same address spelled twice, and rustc accepts it; a pointer of
+                // a different shape stays the refusal below. The item's signature is
+                // the registration's, and the pointer's is the one the target type
+                // wrote, so this compares the two rather than the types' bytes.
+                let casts = castable(from, to)
+                    || match (from, to) {
+                        (Ty::FnItem(def), Ty::FnPtr(id)) => self.fn_item_is_the_pointer(def, id),
+                        _ => false,
+                    };
+                if !casts {
                     // rustc names these two with E0606 rather than E0605: a cast
                     // that has no primitive target at all is E0605.
                     let (code, message) = match (from, to) {
@@ -37236,7 +37364,8 @@ impl Finalize<'_> {
             }
         }
         match &mut expr.kind {
-            TExprKind::Str(_)
+            TExprKind::ConstData(_)
+            | TExprKind::Str(_)
             | TExprKind::Unit
             | TExprKind::VecClear(_)
             | TExprKind::Char(_)
@@ -38084,7 +38213,10 @@ pub fn byte_blob(expr: &TExpr) -> Option<Vec<u8>> {
 
 fn not_constant(store: &busty_store::Store, expr: &TExpr) -> Option<&'static str> {
     match &expr.kind {
-        TExprKind::Int(_)
+        // A constant read whose value is already placed in read-only data: the
+        // reference is that address, which outlives the body by construction.
+        TExprKind::ConstData(_)
+        | TExprKind::Int(_)
         | TExprKind::Float(_)
         | TExprKind::Bool(_)
         | TExprKind::Char(_)

@@ -442,6 +442,7 @@ impl<'a> CodegenItem<'a> {
                     | Rvalue::MakeStr(_)
                     | Rvalue::StrLit { .. }
                     | Rvalue::BytesLit { .. }
+                    | Rvalue::ConstLit { .. }
                     | Rvalue::VecNew { .. }
                     | Rvalue::Capacity(_)
                     | Rvalue::Pop(_)
@@ -1632,6 +1633,12 @@ impl LlvmBackend {
                 continue;
             }
             storage.push_str(&format!("@{symbol} = linkonce_odr global {ty} {value}\n"));
+        }
+        // The promoted constants this body reads — a `const` of reference type has
+        // no storage, so its value is placed here and the body holds the address.
+        let mut consts_text: Vec<(String, String)> = Vec::with_capacity(item.mir.consts.len());
+        for (ty, data) in &item.mir.consts {
+            consts_text.push(const_data_ir(item, *ty, data, &mut arrays, &mut promoted, &mut written)?);
         }
         for line in &promoted {
             ir.push_str(line);
@@ -3571,11 +3578,10 @@ impl LlvmBackend {
                     Rvalue::PopFront(place) => {
                         let (_, len_slot, _, ptr_slot) = vec_words(item, place, &mut temps, &mut ir)?;
                         let option_ty = item.llvm(dest_ty);
-                        let Ty::Option { elem } = dest_ty else {
+                        let Some(payload_ty) = option_payload(item, dest_ty) else {
                             return Err("a first element read into a value that is not an option".to_owned());
                         };
-                        let element_ty = elem_ty(item, elem);
-                        let elem_ty = item.value_llvm(element_ty);
+                        let elem_ty = item.value_llvm(payload_ty);
                         let len = temps.next();
                         irwrite::load_ty(ir, &len, "i64", &len_slot);
                         let empty = temps.next();
@@ -3592,7 +3598,7 @@ impl LlvmBackend {
                         ir.push_str(&format!("  %{value} = load {elem_ty}, ptr %{data}\n"));
                         let rest = temps.next();
                         ir.push_str(&format!("  %{rest} = sub i64 %{len}, 1\n"));
-                        let size = elem_bytes(item, elem).max(1);
+                        let size = ty_shape(item, payload_ty).0.max(1);
                         let from = temps.next();
                         ir.push_str(&format!("  %{from} = getelementptr inbounds {elem_ty}, ptr %{data}, i64 1\n"));
                         let bytes = temps.next();
@@ -3635,10 +3641,13 @@ impl LlvmBackend {
                         ir.push_str(&format!("  %{last} = sub i64 %{len}, 1\n"));
                         let data = temps.next();
                         irwrite::load_ty(ir, &data, "ptr", &ptr_slot);
+                        let Some(payload_ty) = option_payload(item, dest_ty) else {
+                            return Err("a pop into a value that is not an option".to_owned());
+                        };
                         // An element with no bytes has nothing to load: the option's
                         // payload is zero bytes, so the tagged value is the whole
                         // answer and the length is the only thing that changes.
-                        if matches!(dest_ty, Ty::Option { elem } if elem_bytes(item, elem) == 0) {
+                        if ty_shape(item, payload_ty).0 == 0 {
                             let tagged = temps.next();
                             ir.push_str(&format!("  %{tagged} = insertvalue {option_ty} undef, i1 true, 0\n"));
                             ir.push_str(&format!("  store {option_ty} %{tagged}, ptr %l{}\n", dest.0));
@@ -3647,10 +3656,7 @@ impl LlvmBackend {
                             ir.push_str(&format!("{join_bb}:\n"));
                             continue;
                         }
-                        let elem_ty = match dest_ty {
-                            Ty::Option { elem } => item.value_llvm(elem_ty(item, elem)),
-                            _ => return Err("a pop into a value that is not an option".to_owned()),
-                        };
+                        let elem_ty = item.value_llvm(payload_ty);
                         let at = temps.next();
                         ir.push_str(&format!("  %{at} = getelementptr inbounds {elem_ty}, ptr %{data}, i64 %{last}\n"));
                         let value = temps.next();
@@ -3967,6 +3973,15 @@ impl LlvmBackend {
                         } else {
                             ir.push_str(&format!("  store {{ ptr, i64 }} {{ ptr {label}, i64 {len} }}, ptr %l{}\n", dest.0));
                         }
+                    }
+                    // A promoted constant: its value is read-only data this module
+                    // placed before the body, and what the slot holds is where it is
+                    // — the pair a `&[T]` is, or the address alone for `&T`.
+                    Rvalue::ConstLit { index } => {
+                        let (ty_text, value_text) = consts_text
+                            .get(*index as usize)
+                            .ok_or_else(|| format!("a promoted constant {index}, which this module did not place"))?;
+                        ir.push_str(&format!("  store {ty_text} {value_text}, ptr %l{}\n", dest.0));
                     }
                     Rvalue::SliceDataPtr(value) => {
                         let (data, _, _) = sequence_parts_of_value(item, value, &mut temps, &mut ir)?;
@@ -5990,6 +6005,17 @@ fn option_niche_tag(
     tag
 }
 
+
+/// The value type an option carries, whichever spelling the option came in: the
+/// element itself for an `Option<T>`, and the address `Some` holds for the
+/// niche'd `Option<&T>`.
+fn option_payload(item: &CodegenItem<'_>, option: Ty) -> Option<Ty> {
+    match option {
+        Ty::Option { elem } => Some(elem_ty(item, elem)),
+        Ty::OptRef { elem, mutable, raw } => Some(Ty::optref_payload(elem, mutable, raw)),
+        _ => None,
+    }
+}
 
 /// `None` of an option whose type may have a niche, stored into `dest`: the
 /// pattern no payload value has, or the tagged `{ i1 false, ... }` pair.
@@ -11384,6 +11410,11 @@ fn cast_value(
         // instructions a data pointer's is: nothing at all to a raw pointer, and
         // `ptrtoint` to an integer.
         (Ty::FnItem(_) | Ty::FnPtr(_), Ty::RawPtr { .. }) => return Ok(text.to_owned()),
+        // A function item cast to a function pointer of its own shape is the
+        // address it already is — the operand is `@symbol`, a pointer's value is one
+        // opaque word, and the checker compared the two signatures before admitting
+        // it — so the cast moves nothing.
+        (Ty::FnItem(_), Ty::FnPtr(_)) => return Ok(text.to_owned()),
         (Ty::FnItem(_) | Ty::FnPtr(_), Ty::Int(_)) => {
             irwrite::cast(ir, &temp, "ptrtoint", "ptr", text, &to_llvm)
         }
@@ -14451,6 +14482,7 @@ mod tests {
             params: 0,
             blocks: Vec::new(),
             literals: Vec::new(),
+            consts: Vec::new(),
             globals: Vec::new(),
             unwind: Vec::new(),
         };
@@ -14559,6 +14591,7 @@ mod tests {
             params: 0,
             blocks: Vec::new(),
             literals: Vec::new(),
+            consts: Vec::new(),
             globals: Vec::new(),
             unwind: Vec::new(),
         };
@@ -14631,6 +14664,7 @@ mod tests {
             params: 0,
             blocks: Vec::new(),
             literals: vec![busty_mir::Literal::text("hello\n")],
+            consts: Vec::new(),
             globals: Vec::new(),
             unwind: Vec::new(),
         };

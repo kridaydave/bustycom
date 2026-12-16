@@ -5295,6 +5295,11 @@ pub struct Session {
     /// third field is the block an expansion declared the item in, when one did:
     /// that block's span, which is the only place the item's name means anything.
     pub hoisted: Vec<(Span, (FileId, u32), Option<(FileId, u32)>)>,
+    /// The `use` declarations a body wrote or an arm expanded to, with the item and
+    /// the block each belongs to: a block's imports are names the block's items see,
+    /// and they are statements rather than items, so this is how they reach
+    /// registration.
+    pub block_uses: Vec<(busty_syntax::UseLeaf, (FileId, u32), Option<(FileId, u32)>)>,
     /// The boundary `BUSTY_STOP_AFTER` asked this run to stop at, as written.
     /// Resolved against [`StopBoundary`] before any phase runs, so an unknown
     /// name is refused rather than silently ignored.
@@ -5486,6 +5491,7 @@ impl Session {
             single_object_dir: None,
             bodies: Vec::new(),
             hoisted: Vec::new(),
+            block_uses: Vec::new(),
             stop_request: std::env::var("BUSTY_STOP_AFTER").ok(),
             stop_after: None,
             stopped: false,
@@ -6171,7 +6177,7 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
         return stop_at(s, inv, Phase::Resolve, input_path.as_deref());
     }
     let mut resolution =
-        busty_resolve::register(&mut s.store, std::slice::from_ref(&parsed), const_fns, &externs, &s.hoisted, &mut s.diags);
+        busty_resolve::register(&mut s.store, std::slice::from_ref(&parsed), const_fns, &externs, &s.hoisted, &s.block_uses, &mut s.diags);
     // The modules the splice left out, recorded against the resolver before any
     // phase asks about one: a demand-only module the crate does not need has a node
     // in the surface table and no text in the crate, and a path through it must not
@@ -10581,14 +10587,17 @@ fn hoist_nested_items(s: &mut Session, items: &mut Vec<ItemTree>) {
     }
     /// One body's own items, re-read from its span when the front end stripped
     /// it. `None` when the body does not re-read here: the item pass reports it.
-    fn nested_of(s: &mut Session, f: &mut busty_syntax::FnTree) -> Option<Vec<(ItemTree, Option<Span>)>> {
+    fn nested_of(
+        s: &mut Session,
+        f: &mut busty_syntax::FnTree,
+    ) -> Option<(Vec<(ItemTree, Option<Span>)>, Vec<(busty_syntax::UseLeaf, Option<Span>)>)> {
         let Some(span) = f.body_span else {
-            return Some(busty_syntax::nested_items_scoped(&f.body));
+            return Some((busty_syntax::nested_items_scoped(&f.body), busty_syntax::nested_uses_scoped(&f.body)));
         };
         let src = s.sources.get(span.file).map(|file| file.src.as_str())?;
         let slice = &src[span.lo as usize..span.hi as usize];
         if !mentions_item(slice) {
-            return Some(Vec::new());
+            return Some((Vec::new(), Vec::new()));
         }
         // Only a body that mentions an item is copied out: the re-read below needs
         // the text while the parser writes diagnostics, and the slice is the body,
@@ -10596,7 +10605,7 @@ fn hoist_nested_items(s: &mut Session, items: &mut Vec<ItemTree>) {
         let slice = slice.to_owned();
         let mut scratch = Diags::new();
         let body = parse_deferred_body(span.file, &slice, span.lo, &s.cfgs, &mut scratch)?;
-        Some(busty_syntax::nested_items_scoped(&body))
+        Some((busty_syntax::nested_items_scoped(&body), busty_syntax::nested_uses_scoped(&body)))
     }
     /// The def key lowering will write for an item: its own span, and for a method
     /// its name's, because a method shares the `impl` block's span.
@@ -10615,7 +10624,13 @@ fn hoist_nested_items(s: &mut Session, items: &mut Vec<ItemTree>) {
         owner: (FileId, u32),
         out: &mut Vec<(ItemTree, Option<(FileId, u32)>)>,
     ) {
-        let Some(nested) = nested_of(s, f) else { return };
+        let Some((nested, uses)) = nested_of(s, f) else { return };
+        // The body's own `use` declarations travel with its items: a block's imports
+        // are names the block's *items* see too, and they are statements rather than
+        // items, so registration never meets them any other way.
+        for (leaf, block) in uses {
+            s.block_uses.push((leaf, owner, block_key(block)));
+        }
         for (item, block) in nested {
             let block = block_key(block);
             s.hoisted.push((item.span, owner, block));
@@ -10747,6 +10762,9 @@ fn hoist_expanded_items(s: &mut Session, items: &mut Vec<ItemTree>) {
                 owned.as_ref().expect("the body was re-read and expanded")
             }
         };
+        for (leaf, block) in busty_syntax::nested_uses_scoped(body) {
+            s.block_uses.push((leaf, (item.span.file, item.span.lo), block.map(|span| (span.file, span.lo))));
+        }
         busty_syntax::nested_items_scoped(body)
             .into_iter()
             .filter(|(nested, _)| !seen.is_some_and(|seen| seen.contains(&(nested.span.file, nested.span.lo))))
@@ -10787,43 +10805,61 @@ fn hoist_expanded_items(s: &mut Session, items: &mut Vec<ItemTree>) {
     // expanded by any pass — the item pass never sees them as stripped — so each
     // round expands what the last one hoisted and looks again, until nothing new
     // is written.
-    let mut seen: Option<HashSet<(FileId, u32)>> = None;
-    // Only the items the last round hoisted can hold a body no earlier round
-    // expanded, so each round reads the list past the last one's end: the first
-    // round is the whole crate, and every round after it is what it just added.
-    let mut scanned = 0usize;
-    for _ in 0..EXPANSION_HOIST_ROUNDS {
-        let mut found: Vec<(ItemTree, (FileId, u32), Option<(FileId, u32)>)> = Vec::new();
-        for item in items[scanned..].iter() {
-            found.extend(of_item(s, item, seen.as_ref()));
+    //
+    // One list at a time, and a module's own list where it lives: an item an
+    // expansion declared in a body a module wrote is an item of *that* module, so
+    // it has to be written into the list registration will walk with that module —
+    // hoisting it to the crate root put `static FN` in the root's namespaces, and
+    // the body that declared it, in `mod inner`, then could not name it.
+    fn hoist_list(s: &mut Session, items: &mut Vec<ItemTree>) {
+        // A module first, because a body in it declares items beside the module's
+        // own and the module's list is where both belong.
+        for item in items.iter_mut() {
+            if let ItemData::Mod(tree) = &mut item.data {
+                if let Some(nested) = &mut tree.items {
+                    hoist_list(s, nested);
+                }
+            }
         }
-        scanned = items.len();
-        if found.is_empty() {
-            return;
+        let mut seen: Option<HashSet<(FileId, u32)>> = None;
+        // Only the items the last round hoisted can hold a body no earlier round
+        // expanded, so each round reads the list past the last one's end: the first
+        // round is the whole list, and every round after it is what it just added.
+        let mut scanned = 0usize;
+        for _ in 0..EXPANSION_HOIST_ROUNDS {
+            let mut found: Vec<(ItemTree, (FileId, u32), Option<(FileId, u32)>)> = Vec::new();
+            for item in items[scanned..].iter() {
+                found.extend(of_item(s, item, seen.as_ref()));
+            }
+            scanned = items.len();
+            if found.is_empty() {
+                return;
+            }
+            // The first item found is what makes the list worth reading: everything
+            // already in it was hoisted by the pass above, and the statement it was
+            // written in is still in the body this walk just read.
+            // Read against the list, never against itself: two items one body declares
+            // are two items, and only one already in the list is a second hoist.
+            let seen = seen.get_or_insert_with(|| known(items));
+            found.retain(|(item, _, _)| !seen.contains(&(item.span.file, item.span.lo)));
+            for (item, _, _) in &found {
+                seen.insert((item.span.file, item.span.lo));
+            }
+            if found.is_empty() {
+                return;
+            }
+            let mut fresh = Vec::with_capacity(found.len());
+            for (item, owner, block) in found {
+                s.hoisted.push((item.span, owner, block));
+                fresh.push(item);
+            }
+            if !expand_bodies(&mut fresh, &mut *s.expansion, &mut s.diags) {
+                return;
+            }
+            items.extend(fresh);
         }
-        // The first item found is what makes the list worth reading: everything
-        // already in it was hoisted by the pass above, and the statement it was
-        // written in is still in the body this walk just read.
-        // Read against the list, never against itself: two items one body declares
-        // are two items, and only one already in the list is a second hoist.
-        let seen = seen.get_or_insert_with(|| known(items));
-        found.retain(|(item, _, _)| !seen.contains(&(item.span.file, item.span.lo)));
-        for (item, _, _) in &found {
-            seen.insert((item.span.file, item.span.lo));
-        }
-        if found.is_empty() {
-            return;
-        }
-        let mut fresh = Vec::with_capacity(found.len());
-        for (item, owner, block) in found {
-            s.hoisted.push((item.span, owner, block));
-            fresh.push(item);
-        }
-        if !expand_bodies(&mut fresh, &mut *s.expansion, &mut s.diags) {
-            return;
-        }
-        items.extend(fresh);
     }
+    hoist_list(s, items);
 }
 
 /// Re-read every stripped `const fn` body in the tree, in place, and expand it.
@@ -12248,10 +12284,15 @@ mod tests {
             ("#![no_main]\nfn main() { println!(\"x\"); }", "crate-level `#![no_main]`"),
             // A `#[cfg]` on a statement is a decision of its own and no longer
             // lands here: see [`a_cfg_on_a_kept_statement_is_dropped_with_the_attribute`].
-            // An attribute whose only effect this build does not have — a lint on
-            // one statement — is still refused by name, and the name is the
-            // attribute's own.
-            ("fn main() { #[allow(unused)] println!(\"x\"); }", "the attribute `allow(unused)` on a statement"),
+            // A lint level on one is inert and lands in
+            // [`a_lint_level_on_a_statement_is_dropped_and_an_effectful_one_refuses`].
+            // An attribute that can change what runs is still refused by name, and
+            // the name is the attribute's own.
+            ("fn main() { #[repr(C)] let y = 1; println!(\"{}\", y); }", "the attribute `repr(C)` on a statement"),
+            ("fn main() { #[inline] let y = 1; println!(\"{}\", y); }", "the attribute `inline` on a statement"),
+            // An attribute nobody classified refuses too: accepting the lint levels
+            // is not a licence for a name this build has never read.
+            ("fn main() { #[mystery] let y = 1; println!(\"{}\", y); }", "the attribute `mystery` on a statement"),
         ] {
             let path = write_crate(source);
             let inv = inv_for(&path, "--emit=metadata");
@@ -12288,21 +12329,76 @@ mod tests {
         assert_eq!(compile(&inv, &mut s), Status::Success, "{:?}", s.diags.items());
     }
 
+    /// A lint level on a statement is inert: `allow`, `warn`, `deny`, `forbid` and
+    /// `expect` say how loudly a diagnostic is reported and nothing about what the
+    /// statement does, so rustc builds a program with any of them written on a `let`
+    /// and prints what it would print without the attribute. The table that decides
+    /// this is `busty_syntax::lint_level_attr`, which both front ends ask, so the
+    /// two trees cannot disagree about which names a statement may drop.
+    ///
+    /// The other direction is what stops that table becoming a licence for every
+    /// attribute: a name it does not carry still refuses by name, whether it is
+    /// effectful (`repr`, `inline`, `track_caller` — rustc refuses all three on a
+    /// statement) or unknown (`mystery` — rustc refuses that one too, with `cannot
+    /// find attribute`). Dropping one of those would compile a program rustc
+    /// rejects, which is the silent-acceptance class; the refusal is this build
+    /// declining a surface, by the attribute's own name.
+    #[test]
+    fn a_lint_level_on_a_statement_is_dropped_and_an_effectful_one_refuses() {
+        let accepted = concat!(
+            "fn main() {\n",
+            "    #[allow(unused_mut)]\n",
+            "    let mut p = 1u32;\n",
+            "    #[warn(unused)]\n",
+            "    let w = 2u32;\n",
+            "    #[deny(unused)]\n",
+            "    let d = 3u32;\n",
+            "    #[forbid(unused)]\n",
+            "    let f = 4u32;\n",
+            "    #[expect(unused)]\n",
+            "    let e = 5u32;\n",
+            "    #[cfg_attr(all(), allow(unused_variables))]\n",
+            "    let g = 6u32;\n",
+            "    println!(\"{} {} {} {} {} {}\", p, w, d, f, e, g);\n",
+            "}\n",
+        );
+        let path = write_crate(accepted);
+        let inv = inv_for(&path, "--emit=metadata");
+        let mut s = session_with(&inv);
+        assert_eq!(compile(&inv, &mut s), Status::Success, "{:?}", s.diags.items());
+        for (source, named) in [
+            ("fn main() { #[repr(C)] let y = 1; println!(\"{}\", y); }", "`repr(C)`"),
+            ("fn main() { #[inline] let y = 1; println!(\"{}\", y); }", "`inline`"),
+            ("fn main() { #[track_caller] let y = 1; println!(\"{}\", y); }", "`track_caller`"),
+            ("fn main() { #[mystery] let y = 1; println!(\"{}\", y); }", "`mystery`"),
+        ] {
+            let path = write_crate(source);
+            let inv = inv_for(&path, "--emit=metadata");
+            let mut s = session_with(&inv);
+            assert_eq!(compile(&inv, &mut s), Status::Failure, "{source}");
+            let first = first_error(&s);
+            assert_eq!(first.code, Some(Code::UNSUPPORTED), "{source}");
+            assert!(first.message.contains(named), "{source}: {}", first.message);
+        }
+    }
+
     /// `cfg_attr` is a meta-attribute: its job is to write another attribute or
     /// nothing, so it has to be resolved before a statement decides anything, and
     /// whatever it wrote is what the statement answers for. `all()` holds on every
     /// target, so each of these really writes the attribute named — and this build
-    /// has no rule for it on a `let` or a macro statement, so the refusal names
-    /// what the predicate produced rather than the `cfg_attr` that produced it.
-    /// A `cfg_attr` written inside a `cfg_attr` resolves the same way, and a list
-    /// of two names the first.
+    /// has no rule for a `repr` on a `let` or a macro statement, so the refusal
+    /// names what the predicate produced rather than the `cfg_attr` that produced
+    /// it. A `cfg_attr` written inside a `cfg_attr` resolves the same way, and a
+    /// list of two names the first that a statement has no rule for: the `allow`
+    /// beside `inline` is a lint level and drops (see
+    /// [`a_lint_level_on_a_statement_is_dropped_and_an_effectful_one_refuses`]), so
+    /// the refusal that names `inline` is the one that survived that judgement.
     #[test]
     fn a_cfg_attr_on_a_statement_names_the_attribute_it_produced() {
         for (source, named) in [
             ("fn main() { #[cfg_attr(all(), repr(C))] let y = 1; println!(\"{}\", y); }", "`repr(C)`"),
-            ("fn main() { #[cfg_attr(all(), allow(unused))] println!(\"x\"); }", "`allow(unused)`"),
             ("fn main() { #[cfg_attr(all(), cfg_attr(all(), repr(C)))] let y = 1; println!(\"{}\", y); }", "`repr(C)`"),
-            ("fn main() { #[cfg_attr(all(), allow(unused), inline)] let y = 1; println!(\"{}\", y); }", "`allow(unused)`"),
+            ("fn main() { #[cfg_attr(all(), allow(unused), inline)] let y = 1; println!(\"{}\", y); }", "`inline`"),
         ] {
             let path = write_crate(source);
             let inv = inv_for(&path, "--emit=metadata");
@@ -12858,6 +12954,7 @@ mod tests {
             std::slice::from_ref(&parsed),
             Default::default(),
             &Default::default(),
+            &[],
             &[],
             &mut s.diags,
         );

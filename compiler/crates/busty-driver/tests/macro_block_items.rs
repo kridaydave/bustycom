@@ -136,3 +136,72 @@ fn main() {
     );
     assert_eq!(stdout, "5\n", "the block's items are the block's, body included:\n{stderr}");
 }
+
+/// The module a body was written in is the module its expansion's items belong to:
+/// hoisting them to the crate root left the body that declared them unable to name
+/// them, because a body resolves in its own module's namespaces.
+#[test]
+fn an_arms_items_belong_to_the_module_the_body_was_written_in() {
+    let (stdout, stderr) = run(
+        "module",
+        r#"
+macro_rules! plain {
+    () => {{ static FN: u8 = 3; println!("{}", FN); }};
+}
+
+mod inner {
+    pub fn plain_here() {
+        plain!();
+    }
+}
+
+mod outer {
+    pub mod deeper {
+        pub fn plain_here() {
+            plain!();
+        }
+    }
+}
+
+fn main() {
+    inner::plain_here();
+    outer::deeper::plain_here();
+}
+"#,
+    );
+    assert_eq!(stdout, "3\n3\n", "an arm's items are the module's, at any depth:\n{stderr}");
+}
+
+/// And they are that module's alone: a name a module's arm declared is not one the
+/// crate root's body can see, which is the direction that stops the fix from
+/// becoming "every module's expansion is visible everywhere".
+#[test]
+fn a_name_a_modules_arm_declared_is_not_the_crate_roots() {
+    let (_stdout, stderr) = run(
+        "module-scoped",
+        r#"
+macro_rules! declares {
+    () => {{ static hidden: u8 = 3; }};
+}
+
+macro_rules! reads {
+    () => {{ println!("{}", hidden); }};
+}
+
+mod inner {
+    pub fn declare_here() {
+        declares!();
+    }
+}
+
+fn main() {
+    inner::declare_here();
+    reads!();
+}
+"#,
+    );
+    assert!(
+        stderr.contains("E0425") && stderr.contains("cannot find value `hidden` in this scope"),
+        "a module's arm declares the module's name, not the crate's:\n{stderr}"
+    );
+}
