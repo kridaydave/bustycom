@@ -16920,7 +16920,7 @@ self.is_place(base)
                         refusal(
                             self.diags,
                             span,
-                            &format!("a `{name}` with a range argument: `Option<&mut [T]>` is a payload this build has no element type for"),
+                            &format!("a `{name}` with a range argument over a mutable reference: this build answers the checked range for a shared slice"),
                         );
                         return Err(());
                     }
