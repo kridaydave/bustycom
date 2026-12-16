@@ -788,23 +788,24 @@ because they are runtime behaviour this layer deliberately does not implement:
   compare.
 - **A failed assert carries no operand values.** A failed `assert_eq!` here writes
   `assertion \`left == right\` failed` to stderr, where rustc writes the same line
-  and then the two operands under it (`left: 2`, `right: 3`). `assert!(cond,
-  "message")` takes a literal message, and a format with arguments is refused by
-  name at expansion. `panic!` is the one that does format: `panic!("bad {}", code)`
-  writes the formatted text through the same sink `println!` uses and then exits
-  101, so `conformance/corpus/fmt/panic_value.rs` passes. Two forms are refused by
-  name because the static message has no escapes and no arguments: a `panic!` or an
-  assert message carrying a brace (`panic!("{}")` is rustc's `E0308`, a lone `{` an
-  invalid format string, and `{{`/`}}` is a literal brace there that a static message
-  would print as two characters). `p33_assert` compares what the rig can compare —
-  stdout and the exit status 101.
-- **`debug_assert!` is always live.** `#[cfg(debug_assertions)]` holds in every
-  build here, because the assert macros are expanded whether or not the invocation
-  passed `-C debug-assertions=off`: the flag is parsed and does not change what is
-  compiled. rustc's release profile compiles those checks out, so a `debug_assert!`
-  that would fire in a debug build fires here in a release one as well. The panic
-  status is the same (101) and the message is the same; what differs is that a
-  release build of this compiler can fail where rustc's cannot.
+  and then the two operands under it (`left: 2`, `right: 3`). An assert's message is
+  a *format string with arguments*, as rustc's is: `assert!(cond, "bad {}", code)`
+  and `debug_assert!(len >= n, "length {}, at least {}", len, n)` write the formatted
+  text through the same sink `println!` uses and then exit 101, so
+  `conformance/corpus/macros/debug_assert_formatted_message{,_panic}.rs` and
+  `conformance/corpus/fmt/panic_value.rs` pass. A message a placeholder cannot be
+  read from is still refused: `"{}"` with no argument, a lone `{`, `{0}`, `{a.b}`.
+  `panic!`, `unreachable!`, `todo!` and `unimplemented!` refuse a message that
+  carries a brace by name, except `panic!` with arguments after it, whose message
+  goes to the same formatter as the asserts'.
+  `p33_assert` compares what the rig can compare — stdout and the exit status 101.
+- **`debug_assert!` honours the off switch.** `-C debug-assertions=off` compiles the
+  three `debug_assert*` checks out of the program, as rustc's release profile does:
+  the check and its message are still written out and still checked (a format string
+  with a missing argument is refused in either arm, because rustc type-checks the
+  dead branch too), but the condition is never evaluated and the panic is never
+  reached. `#[cfg(debug_assertions)]` follows the same flag, so an item gated on it
+  and a `debug_assert!` cannot disagree about one build.
 - **`core::fmt`: what a formatter is, and what a `&str` is.** `Display`, `Debug`,
   `Formatter`, `Error` and a nominal `Result` ship as a `core::fmt` module the
   compiler parses beside the crate root (`CORE_PRELUDE` in `busty-driver`), so
