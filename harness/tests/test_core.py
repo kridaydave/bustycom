@@ -15,6 +15,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -24,6 +25,7 @@ from harness.core import artifacts as art         # noqa: E402
 from harness.core import exec as ex               # noqa: E402
 from harness.core import fixture                  # noqa: E402
 from harness.core import gate                     # noqa: E402
+from harness.core import host                     # noqa: E402
 from harness.core import plan as plan_mod         # noqa: E402
 from harness.core import probes, runner, stats    # noqa: E402
 from harness.core import util                     # noqa: E402
@@ -50,6 +52,31 @@ def stub(path: str, body: str) -> str:
         f.write("#!/bin/sh\n" + body)
     os.chmod(path, os.stat(path).st_mode | stat.S_IEXEC)
     return path
+
+
+def unmeasurable(reading: str, noise: dict = None) -> str:
+    """The refusal sentence for a host reading that came back empty, or "".
+
+    A reading this harness takes from the kernel -- the resident pages of an image, a
+    child's high-water mark -- comes back empty for two reasons and the reading does
+    not say which: the tree stopped producing it, or the host never allowed it. A test
+    that reports the second as its own failure is a red that names the tree for what
+    the machine was doing, which is what a required `selftest` lane did at load 12 on
+    the self-hosted box -- one red test out of 1021, green alone and green as its
+    whole file minutes later (BUST-664).
+
+    So the caller refuses **by name** when the host has a reason, and keeps its
+    assertion when it has none: a quiet host has no excuse for an empty reading, and
+    the test must still fail on it. That is the whole difference from a skip -- the
+    refusal is a property of the reading *and* the box, never of the reading alone.
+    """
+    noise = host.noise() if noise is None else noise
+    if noise["claimable"]:
+        return ""
+    load = noise["load"]
+    return (f"an unmeasurable host: {reading}; load {load['load1']} on {load['threads']} "
+            f"threads ({load['normalized']}x, over the {noise['threshold']}x this harness "
+            f"stops claiming a number at), so the host is the candidate and the tree is not")
 
 
 class ToolPathTest(unittest.TestCase):
@@ -184,6 +211,10 @@ class PeaksTest(unittest.TestCase):
         # Long enough for the 20 ms sampler to see the process alive.
         rec = ex.run(["/bin/sh", "-c", "sleep 0.2"], monitor_tree=True)
         self.assertEqual(rec["exit"], 0)
+        if not rec["pss_samples"]:
+            why = unmeasurable("the tree sampler read no Pss of a child that lived 200 ms")
+            if why:
+                self.skipTest(why)
         self.assertGreater(rec["maxrss_kb"], 0)
         self.assertGreater(rec["tree_rss_kb"], 0)
         self.assertGreater(rec["tree_pss_kb"], 0)
@@ -212,6 +243,14 @@ class PeaksTest(unittest.TestCase):
         rec = ex.run(["/bin/sh", "-c", "sleep 0.3"])
         self.assertEqual(rec["exit"], 0)
         hwm, maxrss = rec["process_hwm_kb"], rec["maxrss_kb"]
+        if hwm is None or rec["hwm_samples"] <= 3:
+            # A box that never scheduled this process while the child lived is the
+            # candidate for a reading of nothing, and three polls of the 150 a 300 ms
+            # child allows is not a measurement either.
+            why = unmeasurable(f"the child's VmHWM was read {rec['hwm_samples']} time(s) of the "
+                               "150 a 300 ms child allows at the 2 ms cadence")
+            if why:
+                self.skipTest(why)
         self.assertIsNotNone(hwm, "the child was alive for hundreds of ms; it must be sampled")
         self.assertGreater(rec["hwm_samples"], 3)
         # The parent-inclusive figure carries this process's own size, which the
@@ -251,6 +290,12 @@ class PeaksTest(unittest.TestCase):
         result, meta, rows = run_plan({"name": "p", "defaults": {"reps": 3}, "cases": [
             {"group": "short", "variant": "sleep", "run": ["/bin/sh", "-c", "sleep 0.05"]}]}, tmp)
         self.assertEqual(meta["counts"]["failed"], 0)
+        if not all(row["pss_samples"] for row in rows):
+            # 50 ms is five chances at the 10 ms cadence, and a box that granted this
+            # process none of them is the candidate for the empty rows.
+            why = unmeasurable("the tree sampler read no Pss of a child that lived 50 ms")
+            if why:
+                self.skipTest(why)
         for row in rows:
             self.assertGreater(row["pss_samples"], 0)
             self.assertGreater(row["tree_pss_kb"], 0)
@@ -329,6 +374,10 @@ class PeaksTest(unittest.TestCase):
         self.assertEqual(set(meta["peaks"]),
                          {"process_hwm_kb", "maxrss_kb", "tree_rss_kb", "tree_pss_kb"})
         entry = result.summary["g"]["sleep"]
+        if not all(row["pss_samples"] for row in rows):
+            why = unmeasurable("the tree sampler read no Pss of a child that lived 20 ms")
+            if why:
+                self.skipTest(why)
         self.assertGreater(entry["tree_pss_mb"]["median"], 0)
         # `rss_mb` is the process's own peak; the parent-inclusive `ru_maxrss` is
         # a separate column, so the two can never be read as one number.
@@ -1931,6 +1980,18 @@ class TheBlocksEntered(unittest.TestCase):
     def test_the_image_is_counted_in_pages_and_windows(self):
         from harness.core import sampler as smp
         img = smp.image_pages(os.getpid())
+        if not img:
+            self.skipTest("an unmeasurable host: the kernel refused /proc/self/pagemap for this "
+                          "process, so the image count was never taken (null, never zero)")
+        if not img["own_image_pages"] or not img["own_text_pages"]:
+            # The reading is empty, which is either a regression or a kernel that
+            # reclaimed this process's text while it waited for a core. Nothing in the
+            # count separates the two, so the host is asked whether it has an excuse:
+            # on a quiet one it has none, and the assertions below fail for real.
+            why = unmeasurable("the page tables of this process hold no resident page of its "
+                               "own image")
+            if why:
+                self.skipTest(why)
         self.assertEqual(img["block_kb"], smp.BLOCK_KB)
         self.assertGreater(img["own_image_pages"], 0, "this process has its image mapped")
         self.assertGreater(img["own_text_pages"], 0, "and some of it is executable")
@@ -1941,6 +2002,46 @@ class TheBlocksEntered(unittest.TestCase):
         self.assertGreaterEqual(img["own_image_blocks"],
                                -(-img["own_image_pages"] // per_block) // 2,
                                "pages cannot be in half as many windows as a packed run")
+
+    def test_an_image_replaced_on_disk_is_still_the_image_the_walk_counts(self):
+        """A test runner upgrades an interpreter under a live process, and one did.
+
+        `maps` names a replaced image `/path/to/exe (deleted)` while `/proc/<pid>/exe`
+        still reads `/path/to/exe`, so comparing the two literally found no mapping and
+        returned a page count of zero for a process whose text was entirely resident --
+        a measurement that reads as "this process has no image", which is exactly the
+        red `test_the_image_is_counted_in_pages_and_windows` reports. The copy is what
+        makes this a host fact a test can produce: replace and unlink it under the
+        child and the count must be the same as the live one.
+        """
+        from harness.core import sampler as smp
+        source = smp.exe_link(os.getpid()).split(smp.DELETED)[0]
+        if not os.path.exists(source):
+            self.skipTest(f"this process is running {source}, which is not on disk to copy")
+        root = tempfile.mkdtemp(prefix="busty-replaced-")
+        self.addCleanup(shutil.rmtree, root, True)
+        copy = os.path.join(root, "interpreter")
+        shutil.copy(source, copy)
+        child = subprocess.Popen([copy, "-c", "import time; time.sleep(60)"])
+        self.addCleanup(child.wait)
+        self.addCleanup(child.kill)
+        for _ in range(100):
+            if smp.exe_link(child.pid):
+                break
+            time.sleep(0.02)
+        # The child's own start-up faults are not the property under test, so it is
+        # given a moment to reach a steady resident set before the live reading.
+        time.sleep(0.5)
+        live = smp.image_pages(child.pid)
+        self.assertGreater(live["own_text_pages"], 0, "the live image is counted")
+        os.unlink(copy)
+        time.sleep(0.1)
+        self.assertTrue(smp.exe_link(child.pid).endswith(smp.DELETED),
+                        "the child is not running an image its own maps can no longer name")
+        replaced = smp.image_pages(child.pid)
+        self.assertGreaterEqual(replaced["own_image_pages"], live["own_image_pages"],
+                                "a replaced image is the same image, and its pages are its own")
+        self.assertGreater(replaced["own_text_pages"], 0, "the text is resident, not deleted")
 
     def test_blocks_are_read_at_each_new_resident_peak(self):
         from harness.core import sampler as smp
@@ -1964,6 +2065,43 @@ class TheBlocksEntered(unittest.TestCase):
         self.assertEqual(len(reads), 3, "one window count per new resident maximum")
         self.assertEqual(sampler.blocks["own_text_blocks"], 3)
         self.assertEqual(sampler.faults["minflt"], 30, "the last freeze carries the count")
+
+
+class AnUnmeasurableHost(unittest.TestCase):
+    """A reading the machine did not produce is refused by name, never asserted on.
+
+    The two directions are the whole point: a refusal that fires on a quiet host is a
+    test that asserts nothing, and an assertion on a busy host is a red that names the
+    tree for the box's load. `host.noise()` is the instrument both sides read, so this
+    hands it the two shapes it returns rather than waiting for a load to happen.
+    """
+
+    QUIET = {"level": "quiet", "claimable": True, "threshold": 0.5,
+             "load": {"load1": 0.2, "load5": 0.2, "load15": 0.2, "threads": 4, "normalized": 0.05},
+             "flags": []}
+    BUSY = {"level": "busy", "claimable": False, "threshold": 0.5,
+            "load": {"load1": 12.4, "load5": 9.0, "load15": 4.1, "threads": 4, "normalized": 3.1},
+            "flags": ["load 12.4 on 4 threads (3.1x); other work is running"]}
+
+    def test_a_quiet_host_has_no_excuse_for_an_empty_reading(self):
+        self.assertEqual(unmeasurable("no resident text", noise=self.QUIET), "",
+                         "a quiet box still fails the assertion, which is what keeps it a test")
+
+    def test_a_busy_host_names_the_load_it_would_not_measure_under(self):
+        why = unmeasurable("no resident text", noise=self.BUSY)
+        self.assertIn("an unmeasurable host", why)
+        self.assertIn("no resident text", why, "the reading that came back empty is named")
+        self.assertIn("load 12.4 on 4 threads", why, "the load is named")
+        self.assertIn("3.1x", why)
+        self.assertIn("over the 0.5x", why, "the bar it is over is named, not implied")
+
+    def test_the_verdict_reads_the_host_it_is_running_on(self):
+        # Not a stub: on whatever box this runs, the sentence and the box agree. A
+        # refusal that fired on a quiet host would pass the two tests above and turn
+        # every conversion into a skip.
+        noise = host.noise()
+        why = unmeasurable("no resident text", noise=noise)
+        self.assertEqual(bool(why), not noise["claimable"], noise)
 
 
 class ThePageTablePeak(unittest.TestCase):
