@@ -1,14 +1,17 @@
-// kind = "refuse"
-// code = "BUSTY002"
+// kind = "pass"
 // stdout = "Named { data: PhantomData<core::option::Option<u8>>, tag: 1 }\n"
 // exit = 0
 //
-// The one shape the `PhantomData` leaf cannot write: rustc's `type_name` spells a
-// named type's whole path (`core::option::Option<u8>`, `my_crate::Foo`), and only
-// resolution knows that path, so a build that printed `PhantomData<Option<u8>>`
-// would emit output rustc never writes. The refusal names the reason; the
-// scalar, reference, slice, tuple and pointer shapes are the ones the source
-// spells itself, and `derive_phantomdata_debug` holds them.
+// A `PhantomData` argument that is a *named* type: rustc's `type_name` spells the
+// whole path (`core::option::Option<u8>`), so a build that wrote
+// `PhantomData<Option<u8>>` would emit output rustc never writes. The derive now
+// asks `core::any::type_name` for the argument instead of spelling it from the
+// source, and the path is the one resolution gave the def — the same fact that
+// used to make this file a refusal.
+//
+// The file keeps its old name: a rename would read as a deletion of a case the
+// record still counts. `derive_phantomdata_debug` holds the shapes the source
+// spells itself, and `derive_phantomdata_param` the argument that is a parameter.
 // ---
 use core::marker::PhantomData;
 
