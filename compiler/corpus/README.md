@@ -731,13 +731,19 @@ because they are runtime behaviour this layer deliberately does not implement:
     header is the spelling that both compilers accept.
   - **A user `Deref`/`DerefMut` impl is reached by method calls, one level deep.**
     `w.method()` on a wrapper whose `Target` has `method` runs the wrapper's own
-    `deref` first. What rustc reaches through the same impl and this build does
-    not is refused by name rather than reported as a diagnostic on a program
-    rustc accepts: field access through a user `Deref` (`w.field`, which rustc
-    autoderefs), a *place* use of `*w` (`&*w`, `&mut *w`) — which the write
-    `*w = v` shares — and a method more than one wrapper deep. A name that
-    exists on no level keeps its `E0609`/`E0599`. `Box`'s own dereference is the language's and is
-    not a `Deref` impl.
+    `deref` first. A *field* is reached the way rustc reaches it: `w.field` on a
+    wrapper that does not declare the name **autoderefs** the chain, one `deref`
+    call per level of any depth, and reads — or borrows — the field inside the
+    target the last call points at (`field_through_user_deref`). The wrapper's
+    own field wins over anything behind it, a field that owns a buffer cannot
+    leave the target by value (rustc's `E0507`), and a name that exists on no
+    level keeps its `E0609` on the wrapper. What this build does not reach
+    through the same impl, and refuses by name rather than reporting a
+    diagnostic on a program rustc accepts: a *write* through the chain (`w.field
+    = v`, `&mut w.field`), a mixed chain where a user `Deref` hands back a
+    `Box` whose pointee holds the field, a *place* use of `*w` (`&*w`, `&mut
+    *w`) — which the write `*w = v` shares — and a method more than one wrapper
+    deep. `Box`'s own dereference is the language's and is not a `Deref` impl.
   - **A box held in a struct field is reached, not moved out of.** Read and copy
     (`h.b.v`, `*h.b` where the pointee is `Copy`) lower; moving the pointee out
     (`let x = *h.b;`) is refused by name with `BUSTY002`, because it is the same

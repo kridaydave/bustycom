@@ -1,20 +1,19 @@
-// kind = "refuse"
-// code = "BUSTY002"
-// phrase = "a `ref mut` binding inside a field's own pattern"
+// kind = "pass"
 // stdout = "12\n"
 // exit = 0
-// ---
-// A `ref mut` inside a field's own pattern: `W { p: Pair { n: ref mut v } }` matches
-// the inner pattern against the field `p`, and this build reads such a field out
-// of the scrutinee into a local of its own before matching it. The local is a
-// copy, so a `&mut` into it would name the copy: `*v *= 3` would leave `w.p.n`
-// at 4 and rustc prints 12.
 //
-// Refusing it by name is what keeps the difference between a program that changes
-// the field and one that changes a copy from being an answer this build prints.
-// Holding the field by reference for the inner pattern — `W { p: ref mut f }` on
-// its own is the same field, one level up — is the widening this arm does not
-// carry.
+// TLDR: a `ref mut` inside a field's own pattern writes the field: `W { p: Pair
+// { n: ref mut v } }` borrows `w.p.n`, so `*v *= 3` leaves 12.
+//
+// This file keeps the name from the build that refused it: `BUSTY002`, "a `ref
+// mut` binding inside a field's own pattern", because a field with structure
+// inside it was read out of the scrutinee into a local and the `&mut` would have
+// pointed at that copy. A nested field whose own pattern borrows is now matched
+// where the field is, so the refusal has nothing left to refuse.
+//
+// The read after the match is what separates the two answers: the field prints
+// 12, and a build matching through a copy prints 4.
+// ---
 struct Pair {
     n: i32,
 }
