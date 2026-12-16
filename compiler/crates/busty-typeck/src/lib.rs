@@ -2864,6 +2864,25 @@ fn simple_for_head(
     }
 }
 
+/// Whether any binding in this pattern is written as a borrow — `ref` or
+/// `ref mut`. Both ask the same question of the scrutinee, which is whether it
+/// has a place a borrow may name; only a `ref mut` also asks whether that place
+/// may be written.
+fn pattern_takes_a_borrow(pattern: &PatTree) -> bool {
+    match pattern {
+        PatTree::Binding { by_ref, .. } => by_ref.is_some(),
+        PatTree::At { by_ref, pattern, .. } => by_ref.is_some() || pattern_takes_a_borrow(pattern),
+        PatTree::Reference { pattern, .. } => pattern_takes_a_borrow(pattern),
+        PatTree::Range { lo, hi, .. } => pattern_takes_a_borrow(lo) || pattern_takes_a_borrow(hi),
+        PatTree::Variant { args, .. } | PatTree::Tuple { elems: args, .. } | PatTree::Slice { elems: args, .. } => {
+            args.iter().any(pattern_takes_a_borrow)
+        }
+        PatTree::Struct { fields, .. } => fields.iter().any(|(_, field)| pattern_takes_a_borrow(field)),
+        PatTree::Or { alternatives, .. } => alternatives.iter().any(pattern_takes_a_borrow),
+        PatTree::Wild | PatTree::Literal(_) | PatTree::Unsupported { .. } => false,
+    }
+}
+
 /// Whether a written pattern asks for a mutable borrow of the place it matches:
 /// `ref mut x` anywhere in the tree, including inside `@` and an or-pattern.
 ///
@@ -8662,9 +8681,10 @@ self.is_place(base)
                     assigned: true,
                     untyped: false,
                 });
-                let scrutinee_state = match pattern_borrows_mutably(pattern) {
-                    true => self.ref_mut_scrutinee(&init, mode),
-                    false => PatternScrutinee::Write,
+                let scrutinee_state = match (pattern_borrows_mutably(pattern), pattern_takes_a_borrow(pattern)) {
+                    (true, _) => self.ref_mut_scrutinee(&init, mode),
+                    (false, true) => self.borrow_scrutinee(&init, mode),
+                    (false, false) => PatternScrutinee::Write,
                 };
                 let before_scrutinee = std::mem::replace(&mut self.pattern_scrutinee, scrutinee_state);
                 let checked = self.check_pattern(pattern, pattern_ty, whole_ty, scrutinee, mode, known_len);
@@ -29663,7 +29683,10 @@ self.is_place(base)
         // whole value still moves the scrutinee.
         let scrutinee_place = match &scrutinee.kind {
             TExprKind::Local(local) => Some(*local),
-            TExprKind::Read { place } => Some(place.local),
+            // A place read as a whole — a field whose type owns something — is the
+            // same place a `Read` names, and an arm that moves nothing leaves it
+            // where it is.
+            TExprKind::Read { place } | TExprKind::Move { place } => Some(place.local),
             // `match *b`: the box is the place an arm that binds only a `Copy`
             // payload leaves usable.
             TExprKind::BoxTake { place } => Some(place.local),
@@ -29704,9 +29727,10 @@ self.is_place(base)
             // Every arm's pattern is matched against this one scrutinee, so what an
             // explicit `ref mut` in an arm may borrow is one answer, asked once per
             // arm only when that arm asks it.
-            let scrutinee_state = match pattern_borrows_mutably(&arm.pattern) {
-                true => self.ref_mut_scrutinee(&scrutinee, mode),
-                false => PatternScrutinee::Write,
+            let scrutinee_state = match (pattern_borrows_mutably(&arm.pattern), pattern_takes_a_borrow(&arm.pattern)) {
+                (true, _) => self.ref_mut_scrutinee(&scrutinee, mode),
+                (false, true) => self.borrow_scrutinee(&scrutinee, mode),
+                (false, false) => PatternScrutinee::Write,
             };
             let before_scrutinee = std::mem::replace(&mut self.pattern_scrutinee, scrutinee_state);
             let checked = self.check_pattern(&arm.pattern, scrutinee_ty, whole_ty, scrutinee_local, mode, known_len);
@@ -29752,7 +29776,14 @@ self.is_place(base)
             // something out of it.
             if !self.pattern_moves(&pattern) {
                 if let Some(local) = scrutinee_place {
-                    self.locals[local as usize].moved = false;
+                    let decl = &mut self.locals[local as usize];
+                    decl.moved = false;
+                    // The *path* the read marked moved too: `match h.opt { Some(ref
+                    // v) => … }` moves nothing out of `h`, and an arm whose body
+                    // reads `h.opt` — `v.len() + h.opt.len()` — is a program rustc
+                    // compiles. One read records one path, at the scrutinee's own
+                    // span, so a field an earlier statement moved keeps its mark.
+                    decl.moved_paths.retain(|(_, at)| *at != scrutinee.span);
                 }
             }
             let body = match self.check_expr(&arm.body, expected.or(result_ty)) {
@@ -30029,6 +30060,31 @@ self.is_place(base)
         }
     }
 
+    /// What a written `ref` in a pattern over `expr` may borrow. A shared borrow
+    /// asks less than a mutable one: it needs a place the borrow may name and no
+    /// write, so a place an immutable binding holds, a place behind a `&`, and a
+    /// place a move was read out of all answer `Write` — the field is still
+    /// there for the pattern's own bindings to borrow, and MIR matches such a
+    /// place in place. Only a value with no place behind it is refused, because
+    /// the borrow would outlive the storage this build releases where the
+    /// statement that made it ends.
+    fn borrow_scrutinee(&mut self, expr: &TExpr, mode: BindMode) -> PatternScrutinee {
+        // Through a reference the binding is a reborrow of the one the expression
+        // checker admitted: a `&T` may be borrowed again however it was named.
+        if mode != BindMode::Value {
+            return PatternScrutinee::Write;
+        }
+        match &expr.kind {
+            // A place read as a whole is still a place: the pattern's bindings
+            // decide what leaves it, and this one leaves it alone.
+            TExprKind::Move { .. } => PatternScrutinee::Write,
+            _ => match option_ref_place(expr) {
+                Some(_) => PatternScrutinee::Write,
+                None => PatternScrutinee::Temporary,
+            },
+        }
+    }
+
     /// The type a pattern binding for one payload gets, and the mode the local it
     /// fills holds — `Value` for a copy of the payload, and the reference the
     /// scrutinee is when MIR fills the local with the payload's address.
@@ -30183,12 +30239,37 @@ self.is_place(base)
     /// variant's field and a tuple's element already take: a value that owns
     /// something binds by reference, so the option behind the reference keeps the
     /// single owner. Off a reference the payload is moved into the binding, and a
-    /// written `ref` there is the borrow of a tagged value's slot this build does
-    /// not have.
+    /// written `ref` there borrows the payload's slot — the scrutinee's own place,
+    /// which is why the refusal below asks what the scrutinee has.
     fn some_payload_binding(&mut self, ty: Ty, mode: BindMode, written: Option<bool>, mutable: bool, span: Span) -> Option<(Ty, BindMode)> {
+        // `Some(ref v)` over an option the scrutinee owns is a borrow of the
+        // payload's own slot, which is a place like any other: the question is
+        // whether the scrutinee has one. Only a value with no place behind it
+        // keeps a refusal, because the borrow would outlive the storage this
+        // build releases where the statement that made it ends.
         if mode == BindMode::Value && written == Some(false) {
-            refusal(self.diags, span, "a `ref` binding of a `Some` payload (an owned option moves its payload into the binding, and only a payload read through a reference is bound by reference)");
-            return None;
+            match self.pattern_scrutinee {
+                PatternScrutinee::Write
+                | PatternScrutinee::NotMutable(_)
+                | PatternScrutinee::BehindShared
+                | PatternScrutinee::Frozen(_) => {}
+                PatternScrutinee::Temporary => {
+                    refusal(
+                        self.diags,
+                        span,
+                        "a `ref` binding of a `Some` payload of a temporary (this build releases the temporary where the statement that made it ends, so the borrow would not outlive it)",
+                    );
+                    return None;
+                }
+                PatternScrutinee::Copied => {
+                    refusal(
+                        self.diags,
+                        span,
+                        "a `ref` binding of a `Some` payload inside a value this build matches through a copy of it",
+                    );
+                    return None;
+                }
+            }
         }
         self.pattern_binding_ty(ty, mode, written, mutable, span)
     }
