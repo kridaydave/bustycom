@@ -258,3 +258,4 @@ compound_assignment_to_a_call.rs	BUSTY002	reading that place twice would evaluat
 projection_bound_ambiguous.rs	E0282	type annotations needed
 path_call_bound_ambiguous.rs	E0282	type annotations needed
 is_x86_feature_detected_unknown.rs	BUSTY002	has no `cpuid` bit for
+option_is_some_and_moves.rs	E0382	use of moved value: `o`
