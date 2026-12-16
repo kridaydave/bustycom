@@ -29531,6 +29531,9 @@ self.is_place(base)
 
     /// Whether a generic parameter of the body being checked declares `Copy`.
     /// Read off the bound list, not off an instantiation: the body is one body.
+    /// A bound on a trait that promises `Copy` is the same promise — `trait Num:
+    /// Copy` makes `T: Num` a `T: Copy`, at whatever depth of supertraits the
+    /// declaration wrote it — so the bounds are asked as well as the markers.
     fn param_copies(&self, index: u32) -> bool {
         // Keyed on the synthesised row: a crate's own `trait Copy` is a different
         // trait and copies nothing. The bounds are the *template's*: a body checked
@@ -29543,6 +29546,10 @@ self.is_place(base)
             // a call, which is exactly why the body's own bookkeeping has to read it
             // here rather than asking the impls.
             param.markers.iter().any(|marker| marker == "Copy")
+                || self
+                    .bound_trait_closure(param.bounds.iter().map(|bound| (*bound, Vec::new())).collect())
+                    .iter()
+                    .any(|(def, _)| self.res.trait_of(*def).is_some_and(|decl| decl.markers.iter().any(|name| name == "Copy")))
         })
     }
 
