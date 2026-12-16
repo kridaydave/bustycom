@@ -149,32 +149,40 @@ env:
   # `memory` is one of the two required checks and it cannot be served anywhere else. So the
   # expression gives the queue to the box and keeps the merge path on the image.
   #
-  # Nothing these three lanes need is a property of that host: the toolchain is the pin
-  # `rust-env` installs on either machine, valgrind is on the box (`valgrind-3.28.1`) and
+  # Nothing either of these two lanes needs is a property of that host: the toolchain is the
+  # pin `rust-env` installs on either machine, valgrind is on the box (`valgrind-3.28.1`) and
   # installed from apt by `scripts/gate_lanes.sh::ensure_valgrind` where sudo exists, the
   # corpus is CPU and the page gates are python. `preflight` derives the lanes it watches
-  # from the labels a run actually asked for, so these three are watched the moment they
-  # ask for the box, and a box that answers everybody but this run is named as starvation
-  # instead of being excused as saturation.
+  # from the labels a run actually asked for, so both are watched the moment they ask for
+  # the box, and a box that answers everybody but this run is named as starvation instead of
+  # being excused as saturation.
+  #
+  # It is `build` and `refuse-freshness`, and **not `selftest`**, which is the lane that
+  # looks movable by subject and is not: one of its 1021 harness tests reads the running
+  # process's own resident image pages and windows and asserts on the answer, so under the
+  # box's contention that lane's verdict stops being about the tree. Its own comment has the
+  # run and the test. The rule that comes out of it is worth keeping beside the split: a lane
+  # belongs on the box only when *every* instrument it runs is a function of the tree.
   #
   # The trade is stated rather than avoided: `poopmachine` is also a thread host — four
   # cores and 7 GB shared with crew work — so a lane here competes with a build somebody is
   # measuring, and its own load is part of the cost. Measured on the box on 15 Dec: `build`
-  # 0.7 min (worst of five, 1.8), `refuse-freshness` 0.2 min, `selftest` 6.5-8.7 min with
-  # the box to itself and 26.2 min under three-way contention, inside its own 60-minute cap.
-  # The contention costs wall on the lanes that wait behind each other and buys every one of
-  # them a runner, where the image was buying none.
+  # 0.7 min (worst of five, 1.8) and `refuse-freshness` 0.2 min; on 16 Dec on this PR's own
+  # run, 92 s and 34 s, both picked up within six seconds of dispatch while the image was
+  # serving no pull request at all. The contention costs wall on the lanes that wait behind
+  # each other and buys every one of them a runner, where the image was buying none.
   # A single label string rather than `fromJSON('["self-hosted","poopmachine"]')`: GitHub's
   # workflow reader rejects a bracketed sequence in an anchored value, and every job copying
   # it dies at *Set up job* while still reporting a runner name. A string selector needs no
   # JSON, and `poopmachine` is carried by all three of our runners and by no hosted image.
   PR_LANE_RUNNER: &pr-lane-runner ${{ github.event_name == 'pull_request' && 'poopmachine' || 'ubuntu-24.04' }}
 
-  # The lanes whose subject is the machine rather than the tree. They are on their own anchor
-  # rather than an inline `ubuntu-24.04` so that this file has exactly two places a host is
-  # decided, and this one is the host a measurement is taken on — the half of the split above
-  # that does not move with capacity. A lane belongs here when its verdict is a reading of the
-  # host, and neither of these two is a candidate for `poopmachine` however idle it is.
+  # The lanes whose verdicts are readings of the machine rather than of the tree. They are on
+  # their own anchor rather than an inline `ubuntu-24.04` so that this file has exactly two
+  # places a host is decided, and this one is the host a measurement is taken on — the half
+  # of the split above that does not move with capacity. A lane belongs here when its verdict
+  # is a reading of the host, and none of these is a candidate for `poopmachine` however idle
+  # it is.
   #
   #   `in-process`  links LLVM 23's **development headers**. The box has the 23 runtime and
   #                 not the headers, and a `--features llvm` build on it is not viable
@@ -186,6 +194,9 @@ env:
   #                 to the graded class, so moving this lane here does not make the gate
   #                 cheaper, it makes it wrong. Its own comment carries the second reason:
   #                 the box's cargo registry is not the tree `real_source.py` globs.
+  #   `selftest`    is here for its one host-reading test and not for its size — the run and
+  #                 the assertion are in its own comment. It reads the running process's own
+  #                 image pages and windows, so the box's load is part of its answer.
   GRADED_RUNNER: &graded-runner ubuntu-24.04
 
 jobs:
@@ -343,10 +354,10 @@ jobs:
     #
     # Which lanes it watches is read from the run, not kept in a string: every job carries
     # the labels it was dispatched with, so the watched set is the lanes of this run that
-    # asked for something other than a hosted image. Since 16 Dec that set is `build`,
-    # `selftest` and `refuse-freshness`, and a run whose lanes all landed on the box is a
-    # run this job has something to say about; the derivation is what keeps the next lane
-    # that takes the box watched without anybody remembering to add it.
+    # asked for something other than a hosted image. Since 16 Dec that set is `build` and
+    # `refuse-freshness`, and it was three lanes for one run before `selftest` went back to
+    # the image on its own host-reading test; the derivation is what keeps whatever takes the
+    # box next watched without anybody remembering to add it.
     #
     # It is a diagnostic and not a gate, and it is **hosted on purpose**: it runs on hosted
     # so it can speak while the worker is mute. A preflight on `poopmachine` would not be
@@ -1201,15 +1212,23 @@ jobs:
     # A pull request runs on `poopmachine` and a landing, a merge-queue entry and the nightly
     # run on the hosted image (see `PR_LANE_RUNNER`), and the two verdicts are still the same
     # instrument because a case verdict is bytes, an exit code and a row count — never a
-    # reading of the host. The one host reading this lane takes is `compiler_slice.py
-    # --measure`, which is uploaded as an artifact and compared to nothing: the committed
-    # phase stamps the README renders are `poopmachine` readings by their own note, so a host
-    # that disagreed with them would not be a red here. It ran on the box for a day (#965)
-    # because the box had valgrind, and valgrind was never the reason to choose a host:
-    # `scripts/gate_lanes.sh` probes for it and installs it from apt where sudo is available,
-    # on either machine. What sent it back then is the other direction of the same question —
-    # ten jobs, nine never started, no verdict in three hours on a required check — and the
-    # anchor's comment says why the image is no longer the host that can answer.
+    # reading of the host. It ran on the box for a day (#965) because the box had valgrind,
+    # and valgrind was never the reason to choose a host: `scripts/gate_lanes.sh` probes for
+    # it and installs it from apt where sudo is available, on either machine.
+    #
+    # `selftest` is the one tree-subject lane that is NOT on `PR_LANE_RUNNER`, and the reason
+    # is a measurement rather than a preference. Run 49833200241 put it on `poopmachine-1` on
+    # 16 Dec: the compiler lane and the conformance lane came back green (2003 cases, 1902
+    # passed, 101 refused, **0 failed**), and the harness lane failed one test of 1021 —
+    # `test_core.TheBlocksEntered.test_the_image_is_counted_in_pages_and_windows`, which reads
+    # the **running process's own** image from `/proc/self/pagemap` and asserts that its
+    # executable text is still resident and spread over at least half as many `BLOCK_KB`
+    # windows as a packed run. That is a reading of the host: under 14 threads of contention
+    # on four cores, with ~2.4 GB free, the answer is not about this tree. The same test
+    # passed on that box when run alone and as the whole `test_core` file (139 tests), so the
+    # red was the box's state and not the branch's. A lane whose verdict is a host reading
+    # belongs on the host a measurement is taken on, so this one takes `GRADED_RUNNER`, and
+    # the box keeps the two lanes that only compile and grep.
     # Runs on `labeled`/`unlabeled` too, and that is a repair rather than a widening of the
     # bar: the verdict job turns a skipped required lane into a red run, so with this guard
     # in place *any* label toggle on a pull request started a run in which this lane skipped
@@ -1246,7 +1265,7 @@ jobs:
     # 1.8) and `refuse-freshness` 0.2 min, so a raise there would buy a longer hang on a
     # wedged lane, not a lane back.
     if: always() && needs.build.result == 'success'
-    runs-on: *pr-lane-runner
+    runs-on: *graded-runner
     needs: build
     timeout-minutes: 60
     env:

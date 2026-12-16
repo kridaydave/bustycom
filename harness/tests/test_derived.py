@@ -1806,11 +1806,13 @@ class SelfHostedLaneTest(unittest.TestCase):
     open past `SLOW_S` when the label answers everybody but it.
     """
 
-    GRADED = ("in-process", "memory")
+    GRADED = ("in-process", "memory", "selftest")
     ANCHOR = "pr-lane-runner"
     GRADED_ANCHOR = "graded-runner"
-    # Everything a pull-request run starts once `settle` says the landing still owns the tip.
-    LANES = ("build", "selftest", "refuse-freshness")
+    # The lanes whose every instrument is a function of the tree. `selftest` is deliberately
+    # not one of them: one of its harness tests reads the running process's own image pages,
+    # so its verdict is a host reading and it takes the graded anchor.
+    LANES = ("build", "refuse-freshness")
 
     def read(self, path):
         with open(os.path.join(ROOT, path), encoding="utf-8") as f:
@@ -1887,16 +1889,20 @@ class SelfHostedLaneTest(unittest.TestCase):
                           "ratio belongs on `%s`" % (name, ", ".join(sorted(lanes)),
                                                      self.GRADED_ANCHOR))
 
-    def test_the_two_lanes_the_machine_is_the_subject_of_keep_their_own_anchor(self):
-        """`in-process` needs LLVM 23's headers; `memory` grades a number, not a tree.
+    def test_the_lanes_the_machine_is_the_subject_of_keep_their_own_anchor(self):
+        """`in-process` needs LLVM 23's headers; `memory` grades a number; `selftest` reads pages.
 
-        Both reasons are in the workflow, not in a run's history. The `llvm` feature links
+        Every reason is in the workflow, not in a run's history. The `llvm` feature links
         LLVM 23's development headers, which the box does not have — no `--features llvm`
         build there has been green. `memory` ran there — 503-614 s — and the row it produced
         is the problem: the 10x block is a claim about a host class, and the same binary read
         9.82x on a busy box and 10.46x on a quiet one. Those minutes bought a weaker number,
-        which is worse than no number. `selftest` keeps saying what it needs from a host, so
-        the next box without valgrind fails by naming the tool.
+        which is worse than no number. `selftest` is here for its narrowest instrument: one
+        harness test reads the running process's own image pages and windows and asserts on
+        them, so on a contended box its verdict stops being about the tree — run 49833200241
+        failed that one test of 1021 with the compiler lane and the corpus (2003 cases, 0
+        failed) green. `selftest` also keeps saying what it needs from a host, so the next box
+        without valgrind fails by naming the tool.
         """
         jobs = self.jobs()
         for name in self.GRADED:
