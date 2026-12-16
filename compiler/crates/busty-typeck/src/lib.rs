@@ -22542,8 +22542,30 @@ self.is_place(base)
             match self.try_from_callee(found_err, ret_err, span) {
                 Some(callee) => Some(callee),
                 None => {
+                    // rustc asks two questions about a `?` and its code is the
+                    // first one's when the second has nothing to answer: whether
+                    // the residual's error type equals the body's, and then
+                    // whether `From` converts one into the other. It names the
+                    // equality (`<F as FromStr>::Err == Box<dyn Debug>`) only
+                    // while `F` — the operand's payload — is still an inference
+                    // variable; with the payload written the projection resolves
+                    // and rustc reports the missing conversion instead. This
+                    // build carries `parse`'s error type concretely, so an open
+                    // payload is the evidence that rustc never resolved that
+                    // projection, and the equality is the question that fails
+                    // where the body returns a trait object no `From` impl in
+                    // the surface is written for.
+                    let unresolved = matches!(
+                        self.representative(value_ty),
+                        Ty::GenVar(_) | Ty::IntVar(_) | Ty::FloatVar(_)
+                    );
+                    let code = if unresolved && self.no_from_impl_for_object(ret_err) {
+                        Code::RESIDUAL_EQUALITY_MISMATCH
+                    } else {
+                        Code::TRAIT_NOT_IMPLEMENTED
+                    };
                     self.diags.error(
-                        Code::TRAIT_NOT_IMPLEMENTED,
+                        code,
                         span,
                         format!(
                             "the `?` operator could not convert the error: the standard library has no `From` impl for this pair (found `{}`, the body returns `{}`)",
@@ -22570,6 +22592,26 @@ self.is_place(base)
             }
         }
         Ok(TExpr { ty, span, kind })
+    }
+
+    /// Whether no `From` impl in the surface is written for `ret`, a boxed trait
+    /// object: the half of rustc's E0271 shape that is about the target rather
+    /// than about the operand's unresolved payload.
+    ///
+    /// A body returning an object no impl converts into has no candidate to name
+    /// a failed bound on, and the floor writes exactly two — `From<E> for
+    /// Box<dyn Error>` and its `+ Send + Sync` sibling. `Box<dyn Error>` itself
+    /// has them, so a `Boom` that is no `Error` meets the blanket's own bound
+    /// instead and stays E0277. A target that is not an object is never this
+    /// shape: rustc answers `couldn't convert the error to …` for those whatever
+    /// `From` impls exist.
+    fn no_from_impl_for_object(&self, ret: Ty) -> bool {
+        let ret = self.representative(ret);
+        let Ty::Dyn { def, owned: true, .. } = ret else { return false };
+        let Some(from_def) = self.res.builtin_trait_def("From") else { return true };
+        !self.res.implementers_of(ret, from_def).any(|header| {
+            matches!(self.representative(header.self_ty), Ty::Dyn { def: row, owned: true, .. } if row == def)
+        })
     }
 
     /// The `From::from` a `?` operand's error needs to become the body's own: the
