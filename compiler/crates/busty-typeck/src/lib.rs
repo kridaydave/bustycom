@@ -2641,6 +2641,18 @@ fn borrowed_object(ty: Ty) -> Ty {
     }
 }
 
+/// Whether two places name overlapping storage: one lies inside the other, or
+/// they are the same place. A sibling field is disjoint, which is what keeps
+/// `&self.finder` and `&mut self.prestate` two borrows of one struct.
+fn places_overlap(a: &TPlace, b: &TPlace) -> bool {
+    if a.local != b.local {
+        return false;
+    }
+    let inside = a.projections.len() <= b.projections.len() && b.projections[..a.projections.len()] == a.projections[..];
+    let holds = b.projections.len() <= a.projections.len() && a.projections[..b.projections.len()] == b.projections[..];
+    inside || holds
+}
+
 fn option_ref_place(expr: &TExpr) -> Option<TPlace> {
     match &expr.kind {
         TExprKind::Local(local) => Some(TPlace { local: *local, projections: Vec::new() }),
@@ -3568,6 +3580,22 @@ struct Checker<'a> {
     /// Liveness is the block rather than the last use: a borrow that ends earlier
     /// costs a refusal someone reports, and the other error writes memory.
     borrows: Vec<(TPlace, usize)>,
+    /// The call whose arguments are being checked. Two borrows written as
+    /// arguments of **one** call are held at the same moment, so a shared and a
+    /// mutable one that overlap are rustc's E0502; two borrows under **different**
+    /// calls in one statement are not, because the earlier call has returned
+    /// before the later borrow is taken — `count(&v)` beside `wipe(&mut v)` is
+    /// `vec/deref_ref_place.rs`, and rustc runs it.
+    frame: usize,
+    next_frame: usize,
+    /// The borrows this statement has taken so far, with whether each is mutable.
+    /// Two borrows inside one statement are both alive at the same moment
+    /// whatever a later statement does with them, so an overlap here is the one
+    /// conflict this build can decide without asking where a borrow's last use
+    /// is: `f(&s.a, &mut s.a)` is rustc's E0502 in every reading of the program,
+    /// while `let r = &s.a; use(r); w(&mut s.a);` is legal under NLL and is
+    /// decided by nothing here. Cleared at every statement boundary.
+    stmt_borrows: Vec<(TPlace, bool, usize)>,
     /// Set while a format argument is being checked. The formatter reads a place
     /// and prints it without taking it — its copy is never dropped — so a field
     /// printed through `&self` stays a read there, and every other read behind a
@@ -4306,6 +4334,9 @@ impl<'a> Checker<'a> {
             frozen: Vec::new(),
             frozen_roots: Vec::new(),
             borrows: Vec::new(),
+            frame: 0,
+            next_frame: 1,
+            stmt_borrows: Vec::new(),
             in_format_arg: false,
             receiver_borrow: 0,
             place_base: 0,
@@ -6523,19 +6554,45 @@ impl<'a> Checker<'a> {
     /// Remember that this expression's place was borrowed, with the scope that
     /// keeps the borrow alive. A place that is not one (`&compute()`) owns
     /// nothing any move could empty.
-    fn note_borrow_of(&mut self, inner: &ExprTree) {
+    ///
+    /// A shared and a mutable borrow of overlapping places held at the same
+    /// moment are rustc's E0502, and no reading of the program makes them safe.
+    /// This is the only borrow conflict decided here, and it is decided only where
+    /// "the same moment" needs no last use: two borrows among one call's
+    /// arguments, or two borrows in one statement outside any call. What it does
+    /// not decide is `let r = &s.a; w(&mut s.a); use(r)`, which rustc refuses and
+    /// which needs a last use to tell from the legal order of the same statements.
+    fn note_borrow_of(&mut self, inner: &ExprTree, mutable: bool, span: Span) -> Result<(), ()> {
         // `ptr::addr_of!` reads a place's address and forms no reference, so the
         // place is not left borrowed: the arm that lowers it sets this while the
         // borrow walk runs, and a raw pointer never blocks a later write.
         if self.suppress_borrow_note {
-            return;
+            return Ok(());
         }
-        if self.is_place(inner) {
-            if let Ok((place, _)) = self.check_place_quietly(inner) {
-                let scope = *self.scopes.last().unwrap_or(&0);
-                self.borrows.push((place, scope));
-            }
+        if !self.is_place(inner) {
+            return Ok(());
         }
+        let Ok((place, _)) = self.check_place_quietly(inner) else { return Ok(()) };
+        if self
+            .stmt_borrows
+            .iter()
+            .any(|(prior, prior_mutable, frame)| *frame == self.frame && *prior_mutable != mutable && places_overlap(prior, &place))
+        {
+            let name = self.locals[place.local as usize].name.clone();
+            // rustc's two sentences for the two orders: the borrow written second
+            // is the one it names, so `f(&x, &mut x)` and `f(&mut x, &x)` differ in
+            // a word.
+            let message = match mutable {
+                true => format!("cannot borrow `{name}` as mutable because it is also borrowed as immutable"),
+                false => format!("cannot borrow `{name}` as immutable because it is also borrowed as mutable"),
+            };
+            self.diags.error(Code::BORROW_CONFLICT, span, message);
+            return Err(());
+        }
+        self.stmt_borrows.push((place.clone(), mutable, self.frame));
+        let scope = *self.scopes.last().unwrap_or(&0);
+        self.borrows.push((place, scope));
+        Ok(())
     }
 
     /// `check_place` without the diagnostics: the borrow question is asked about a
@@ -6553,16 +6610,9 @@ impl<'a> Checker<'a> {
     /// borrow is live while the block that took it is still open, which is the
     /// one lifetime question this build can answer without a borrow checker.
     fn live_borrow_of(&self, place: &TPlace) -> Option<&TPlace> {
-        self.borrows.iter().find_map(|(borrowed, scope)| {
-            if borrowed.local != place.local || !self.scopes.contains(scope) {
-                return None;
-            }
-            let inside = borrowed.projections.len() <= place.projections.len()
-                && place.projections[..borrowed.projections.len()] == borrowed.projections[..];
-            let holds = place.projections.len() <= borrowed.projections.len()
-                && borrowed.projections[..place.projections.len()] == place.projections[..];
-            (inside || holds).then_some(borrowed)
-        })
+        self.borrows
+            .iter()
+            .find_map(|(borrowed, scope)| (self.scopes.contains(scope) && places_overlap(borrowed, place)).then_some(borrowed))
     }
 
     /// Record that a field left its binding: the parent keeps everything the move
@@ -7761,6 +7811,16 @@ self.is_place(base)
     }
 
     fn check_block(&mut self, block: &BodyTree, expected: Option<Ty>, span: Span) -> Result<TBlock, ()> {
+        // A block is an expression of its own inside whatever holds it: the borrows
+        // its statements take end with it, so they are not alive beside a borrow the
+        // enclosing expression writes next.
+        let enclosing = std::mem::take(&mut self.stmt_borrows);
+        let checked = self.check_block_inner(block, expected, span);
+        self.stmt_borrows = enclosing;
+        checked
+    }
+
+    fn check_block_inner(&mut self, block: &BodyTree, expected: Option<Ty>, span: Span) -> Result<TBlock, ()> {
         // What a block that cannot complete does to a value does not reach the code
         // after it: `if c { return take(p); } p.x` uses `p` on the one path that
         // runs. The flags are restored at the end when the block diverges.
@@ -7796,6 +7856,9 @@ self.is_place(base)
             }
             stmts.push(checked);
         }
+        // A block's tail is its own statement: the borrows the last statement took
+        // are not alive in it.
+        self.stmt_borrows.clear();
         let tail = match &block.tail {
             None => None,
             Some(tail) => {
@@ -7923,6 +7986,7 @@ self.is_place(base)
     }
 
     fn check_stmt(&mut self, stmt: &StmtTree) -> Result<TStmt, ()> {
+        self.stmt_borrows.clear();
         match &stmt.form {
             // A block's `use` is resolved when the block opens, so this is only
             // reachable from a body position this build does not read as a block.
@@ -13317,6 +13381,24 @@ self.is_place(base)
     /// A call's arguments against a signature: arity first (rustc's E0061), then
     /// each argument against its parameter's type.
     fn check_args(
+        &mut self,
+        sig: &FnSig,
+        args: &[ExprTree],
+        span: Span,
+        hints: &[Option<FnSig>],
+        callee: Option<DefId>,
+    ) -> Result<Vec<TExpr>, ()> {
+        // This call's arguments are one borrow frame: two overlapping borrows
+        // written among them are both alive when the callee is entered.
+        let saved = self.frame;
+        self.frame = self.next_frame;
+        self.next_frame += 1;
+        let answer = self.check_args_in_frame(sig, args, span, hints, callee);
+        self.frame = saved;
+        answer
+    }
+
+    fn check_args_in_frame(
         &mut self,
         sig: &FnSig,
         args: &[ExprTree],
@@ -25292,10 +25374,7 @@ self.is_place(base)
                     for projection in &place.projections {
                         let TProjection::Field(index) = projection else { break };
                         let next = match self.representative(ty) {
-                            Ty::Adt(def) => self
-                                .res
-                                .layout(def)
-                                .and_then(|layout| layout.field_ty(*index, &self.res.layouts, &self.store.tuples, &self.store.pointees)),
+                            Ty::Adt(def) => self.res.layout(def).and_then(|layout| layout.declared_field_ty(*index)),
                             _ => None,
                         };
                         let Some(next) = next else { break };
@@ -25955,6 +26034,9 @@ self.is_place(base)
             frozen: Vec::new(),
             frozen_roots: Vec::new(),
             borrows: Vec::new(),
+            frame: 0,
+            next_frame: 1,
+            stmt_borrows: Vec::new(),
             in_format_arg: false,
             receiver_borrow: 0,
             place_base: 0,
@@ -28212,10 +28294,7 @@ self.is_place(base)
                         }
                     }
                     let next = match self.representative(ty) {
-                        Ty::Adt(def) => self
-                            .res
-                            .layout(def)
-                            .and_then(|layout| layout.field_ty(*index, &self.res.layouts, &self.store.tuples, &self.store.pointees)),
+                        Ty::Adt(def) => self.res.layout(def).and_then(|layout| layout.declared_field_ty(*index)),
                         _ => None,
                     };
                     if let Some(next) = next {
@@ -33875,7 +33954,7 @@ self.function_item_of(segments)
                 // A borrow a cut could empty under: `let r = &s; let x = s.v;` is
                 // rustc's E0505, and the scope that holds the borrow is what says
                 // whether it is still live when the move happens.
-                self.note_borrow_of(inner);
+                self.note_borrow_of(inner, *mutable, span)?;
                 // `&v` where `v`'s own type is a literal still waiting for its
                 // fallback (`let v = 7; f(&v)`, and `(1..=3).contains(&2)`): the
                 // reference's expected type settles it here, which is the same
