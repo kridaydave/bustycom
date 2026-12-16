@@ -318,6 +318,7 @@ impl Asm {
     }
     pub fn xor_eax_eax(&mut self) { self.raw(&[0x31, 0xC0]); }
     pub fn xor_r64_r64(&mut self, d: u32, s: u32) { self.alu_rr(0x31, true, d, s); }
+    pub fn or_r64_r64(&mut self, d: u32, s: u32) { self.alu_rr(0x09, true, d, s); }
     pub fn add_r64_imm32(&mut self, d: u32, v: i32) { self.rex(true, false, false, (d>>3)&1==1); if (-128..=127).contains(&v) { self.b(0x83); self.reg_reg(0, d); self.b(v as u8); } else { self.b(0x81); self.reg_reg(0, d); self.code.extend_from_slice(&v.to_le_bytes()); } }
     pub fn sub_r64_imm32(&mut self, d: u32, v: i32) { self.rex(true, false, false, (d>>3)&1==1); if (-128..=127).contains(&v) { self.b(0x83); self.reg_reg(5, d); self.b(v as u8); } else { self.b(0x81); self.reg_reg(5, d); self.code.extend_from_slice(&v.to_le_bytes()); } }
     pub fn cmp_r64_imm32(&mut self, d: u32, v: i32) { self.rex(true, false, false, (d>>3)&1==1); if (-128..=127).contains(&v) { self.b(0x83); self.reg_reg(7, d); self.b(v as u8); } else { self.b(0x81); self.reg_reg(7, d); self.code.extend_from_slice(&v.to_le_bytes()); } }
