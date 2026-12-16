@@ -162,3 +162,39 @@ fn a_unit_element_is_laid_out_as_rustc_lays_it_out() {
     assert_eq!(status, Some(0), "the program compiles and runs: {stderr}");
     assert_eq!(stdout, "2 1 3 2 Some(()) None\n", "every count is the length rustc answers: {stdout:?}");
 }
+
+/// A function **item** cast to a function **pointer** of its own shape is the same
+/// address spelled twice, and rustc takes it: `memchr` writes `find_fallback as
+/// RealFn` in its `unsafe_ifunc!` arm, where `RealFn` is an `unsafe fn` pointer and
+/// the item is the `unsafe fn` beside it. The result must be callable through its
+/// own type, so the value is run and its answer printed.
+#[test]
+fn a_function_item_casts_to_its_own_pointer() {
+    const CAST: &str = r#"
+unsafe fn plus(x: u8) -> u8 { x.wrapping_add(1) }
+fn safe(x: u8) -> u8 { x.wrapping_mul(3) }
+
+fn main() {
+    let a = plus as unsafe fn(u8) -> u8;
+    let b = safe as fn(u8) -> u8;
+    let c = safe as unsafe fn(u8) -> u8;
+    println!("{} {} {}", unsafe { a(1) }, b(2), unsafe { c(3) });
+}
+"#;
+    let (status, stderr, stdout) = compile(CAST, "fn-item-cast");
+    assert_eq!(status, Some(0), "the cast compiles: {stderr}");
+    assert_eq!(stdout, "2 6 9\n", "and its result is callable through its own type: {stdout:?}");
+
+    // A pointer of a *different* shape is rustc's E0605, and stays a refusal: the
+    // row this unit adds compares the signatures rather than admitting any pointer.
+    const MISMATCH: &str = r#"
+fn wide(x: u16) -> u8 { 0 }
+fn main() {
+    let p = wide as fn(u8) -> u8;
+    println!("{}", p(1));
+}
+"#;
+    let (status, stderr, _) = compile(MISMATCH, "fn-item-cast-mismatch");
+    assert_ne!(status, Some(0), "a different shape keeps refusing: {stderr}");
+    assert!(stderr.contains("E0605"), "with rustc's own code: {stderr}");
+}

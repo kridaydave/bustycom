@@ -155,6 +155,7 @@ fn block_of(item: &CodegenItem<'_>, value: &str, ty: Ty, temps: &mut TempCounter
 pub(crate) fn store_option_value(
     item: &CodegenItem<'_>,
     dest: Local,
+    option_ty: Ty,
     value_ty: Ty,
     status: &str,
     payload: &str,
@@ -162,9 +163,21 @@ pub(crate) fn store_option_value(
     ir: &mut String,
 ) {
     let tag = temps.next();
+    ir.push_str(&format!("  %{tag} = icmp ne i32 {status}, 0\n"));
+    // An option whose payload leaves a bit pattern unused *is* that payload: the
+    // runtime's `None` is written as the pattern, not as a tag beside it.
+    if let Some(niche) = busty_store::option_niche(option_ty) {
+        let none = crate::niche_none_text(item, item.llvm(option_ty).as_str(), niche);
+        let value_ty_text = item.llvm(value_ty);
+        let chosen = temps.next();
+        ir.push_str(&format!(
+            "  %{chosen} = select i1 %{tag}, {value_ty_text} {payload}, {value_ty_text} {none}\n"
+        ));
+        ir.push_str(&format!("  store {value_ty_text} %{chosen}, ptr %l{}\n", dest.0));
+        return;
+    }
     let first = temps.next();
     let second = temps.next();
-    ir.push_str(&format!("  %{tag} = icmp ne i32 {status}, 0\n"));
     ir.push_str(&format!("  %{first} = insertvalue {{ i1, {} }} undef, i1 %{tag}, 0\n", item.llvm(value_ty)));
     ir.push_str(&format!(
         "  %{second} = insertvalue {{ i1, {} }} %{first}, {} {payload}, 1\n",
@@ -234,7 +247,7 @@ pub fn emit(
             ));
             let loaded = temps.next();
             ir.push_str(&format!("  %{loaded} = load {}, ptr %{old}\n", item.llvm(value)));
-            store_option_value(item, dest, value, &format!("%{replaced}"), &format!("%{loaded}"), temps, ir);
+            store_option_value(item, dest, dest_ty, value, &format!("%{replaced}"), &format!("%{loaded}"), temps, ir);
         }
         Intrinsic::MapRemove => {
             arity(2)?;
@@ -252,24 +265,21 @@ pub fn emit(
             ));
             let loaded = temps.next();
             ir.push_str(&format!("  %{loaded} = load {}, ptr %{payload}\n", item.llvm(value)));
-            store_option_value(item, dest, value, &format!("%{replaced}"), &format!("%{loaded}"), temps, ir);
+            store_option_value(item, dest, dest_ty, value, &format!("%{replaced}"), &format!("%{loaded}"), temps, ir);
         }
         Intrinsic::MapGet | Intrinsic::MapGetMut => {
             arity(2)?;
             let (map, map_ty) = argument(0, temps, ir)?;
             let block = block_of(item, &map, map_ty, temps, ir);
             let key_ptr = key_address(item, &args[1], temps, ir)?;
+            // `Option<&V>` is the reference: the runtime's null answer *is* `None`,
+            // and a hit is the address it wrote.
             let found = temps.next();
-            let tag = temps.next();
-            let first = temps.next();
-            let second = temps.next();
             ir.push_str(&format!(
                 "  %{found} = call ptr @busty_map_get(ptr noundef %{block}, ptr noundef {key_ptr})\n"
             ));
-            ir.push_str(&format!("  %{tag} = icmp ne ptr %{found}, null\n"));
-            ir.push_str(&format!("  %{first} = insertvalue {{ i1, ptr }} undef, i1 %{tag}, 0\n"));
-            ir.push_str(&format!("  %{second} = insertvalue {{ i1, ptr }} %{first}, ptr %{found}, 1\n"));
-            ir.push_str(&format!("  store {{ i1, ptr }} %{second}, ptr %l{}\n", dest.0));
+            let option_ty_text = item.llvm(dest_ty);
+            ir.push_str(&format!("  store {option_ty_text} %{found}, ptr %l{}\n", dest.0));
         }
         Intrinsic::MapContains => {
             arity(2)?;

@@ -65,8 +65,29 @@ ensure_valgrind() {
         echo "::error::valgrind is not on this runner and it has no passwordless sudo to install it. This lane needs it: vec_string_release reads valgrind's own accounting rather than a program's stdout, and a check that cannot be required is not a gate. Install valgrind on the box, or give the runner sudo, and re-run."
         return 2
     fi
-    sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends valgrind || return 2
-    command -v valgrind
+    # Install from the package lists the image already has, before refreshing anything.
+    #
+    # A global `apt-get update` fails whenever *any* configured source is unhealthy, and the
+    # hosted image carries third-party repositories this lane never needs. On 15 Dec the
+    # Microsoft repository answered `403 Forbidden` / "no longer signed", so an update ahead
+    # of the install went non-zero and this lane died **before compiling a single crate** —
+    # `selftest` red on every pull request, for a reason no tree could fix. `valgrind` is in
+    # Ubuntu's own archive, so the refresh was never what this needed.
+    if sudo apt-get install -y --no-install-recommends valgrind; then
+        command -v valgrind && return 0
+    fi
+    echo "valgrind was not in this image's package lists; refreshing Ubuntu's sources only"
+    # `ubuntu.sources` is the deb822 list the 24.04 image ships. `Dir::Etc::sourceparts=-`
+    # is the point of the fallback: it keeps every third-party repository out of this
+    # refresh, so a 403 from one of them cannot fail a lane that only wants a Ubuntu package.
+    sudo apt-get update -qq \
+        -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources \
+        -o Dir::Etc::sourceparts=- || true
+    if sudo apt-get install -y --no-install-recommends valgrind; then
+        command -v valgrind && return 0
+    fi
+    echo "::error::valgrind could not be installed on this runner: it was not in the image's package lists and a refresh restricted to Ubuntu's own sources did not produce it. This lane needs it: vec_string_release reads valgrind's own accounting rather than a program's stdout, and a check that cannot be required is not a gate. The valgrind-dependent rows were not checked on this run; install valgrind on the image and re-run."
+    return 2
 }
 
 compiler() {

@@ -23,6 +23,11 @@ use busty_store::{DefId, Ty};
 use super::lower::{Block, Declare, Define, Global, Init, Instr, Module, Operand, Ty as IrTy};
 use crate::{elem_ty, irwrite, moves_bytes, symbol_of_with, CodegenItem};
 
+/// How many elements a repeated value may be written out as when a `static`
+/// holds the address of it. A repeat is materialised in read-only data, so this
+/// is a size bound on the object rather than on an evaluation.
+const MAX_PROMOTED_REPEAT: u64 = 1 << 20;
+
 /// The module text a body's run-time checks are emitted as — the panic helpers and
 /// the unwind walker — parsed once and cloned into every module that carries them.
 ///
@@ -285,7 +290,7 @@ impl Builder<'_, '_> {
         let rows: Vec<u32> = item.mir.globals.iter().map(|(_, row)| *row).collect();
         for row in rows {
             let global = item.globals.get(row as usize)?;
-            let symbol = crate::global_symbol(item, global.def);
+            let symbol = crate::global_symbol(item, global);
             if self.module.globals.iter().any(|row| row.name == symbol) {
                 continue;
             }
@@ -326,6 +331,21 @@ impl Builder<'_, '_> {
             (Ty::Int(_), ConstData::Int(value, _)) => Some((ir_ty.clone(), Init::Int(*value as u128, ir_ty))),
             (Ty::Option { elem }, ConstData::Option(inner)) => {
                 let element = elem_ty(self.item, elem);
+                // A niche'd option is the payload's own constant, and its `None` the
+                // pattern no value of that type has.
+                if let Some(niche) = busty_store::elem_niche(elem) {
+                    let ty = self.ty(element);
+                    return match inner {
+                        Some(value) => Some((ty, self.const_data(element, value)?.1)),
+                        None => {
+                            let init = match niche.value {
+                                0 => Init::Zero,
+                                value => Init::Int(u128::from(value), ty.clone()),
+                            };
+                            Some((ty, init))
+                        }
+                    };
+                }
                 let payload = match inner {
                     Some(value) => self.const_data(element, value)?.1,
                     None => Init::Zero,
@@ -434,6 +454,67 @@ impl Builder<'_, '_> {
                 let symbol = symbol_of_with(self.item.prefix, self.item.externs, *def);
                 Some((IrTy::Ptr, Init::Ptr(symbol)))
             }
+            // `&[a, b]` and `&value` in a `static`: the referent is a constant of
+            // its own, so it becomes a read-only global and the static carries its
+            // address. `Bytes` was answered above — a literal's bytes are placed by
+            // the arm that knows they are bytes — and every other constant is placed
+            // by the type of the *pointee*, exactly as a `static` of that type would
+            // be: `&[&str]` is a `{ptr, i64}` into an array of `{ptr, i64}` rows,
+            // each of which points at its own text.
+            (Ty::Slice { elem, .. }, data) => {
+                let element = elem_ty(self.item, elem);
+                let (len, members) = self.array_members(element, data)?;
+                let label = promoted(self, IrTy::Array(len, Box::new(self.ty(element))), Init::Arr(self.ty(element), members));
+                Some((
+                    IrTy::Struct(vec![IrTy::Ptr, IrTy::I64]),
+                    Init::Agg(vec![(IrTy::Ptr, Init::Ptr(label)), (IrTy::I64, Init::Int(len as u128, IrTy::I64))]),
+                ))
+            }
+            (Ty::RefTo { pointee, .. }, data) => {
+                let target = *self.item.pointees.get(pointee as usize)?;
+                let (ty, init) = self.const_data(target, data)?;
+                let label = promoted(self, ty, init);
+                Some((IrTy::Ptr, Init::Ptr(label)))
+            }
+            // `&S` for a struct or an enum: `Ty::Ref` names its pointee by def.
+            (Ty::Ref { def, mutable: false }, data) => {
+                let (ty, init) = self.const_data(Ty::Adt(def), data)?;
+                let label = promoted(self, ty, init);
+                Some((IrTy::Ptr, Init::Ptr(label)))
+            }
+            // `&7` is a `PrimRef`: the same placement one word wide.
+            (Ty::PrimRef { elem, .. }, data) => {
+                let target = elem_ty(self.item, elem);
+                let (ty, init) = self.const_data(target, data)?;
+                let label = promoted(self, ty, init);
+                Some((IrTy::Ptr, Init::Ptr(label)))
+            }
+            _ => None,
+        }
+    }
+
+    /// The members of an array-shaped constant, as the initialisers a read-only
+    /// array of `element` holds. A repeated value is written out element by element
+    /// — read-only data has no `llvm.memset` — up to a bound, because a repeat of
+    /// a million values is a megabyte of object and nothing in this build asks for
+    /// one.
+    fn array_members(&mut self, element: Ty, data: &busty_store::ConstData) -> Option<(u64, Vec<Init>)> {
+        use busty_store::ConstData;
+        match data {
+            ConstData::Agg(elements) => {
+                let inits = elements
+                    .iter()
+                    .map(|value| self.const_data(element, value).map(|(_, init)| init))
+                    .collect::<Option<Vec<Init>>>()?;
+                Some((elements.len() as u64, inits))
+            }
+            ConstData::Repeat(value, count) => {
+                if *count > MAX_PROMOTED_REPEAT {
+                    return None;
+                }
+                let one = self.const_data(element, value)?.1;
+                Some((*count, vec![one; *count as usize]))
+            }
             _ => None,
         }
     }
@@ -501,7 +582,7 @@ impl Builder<'_, '_> {
             // A `static`'s local is not a frame slot: it is the address of the
             // one global the whole program shares.
             if let Some(row) = item.mir.globals.iter().find(|(slot, _)| slot.0 == index as u32).map(|(_, row)| *row) {
-                let symbol = crate::global_symbol(item, item.globals[row as usize].def);
+                let symbol = crate::global_symbol(item, &item.globals[row as usize]);
                 entry.push(Instr::Gep { dest, ty: IrTy::I8, base: Operand::Global(symbol), indices: vec![(IrTy::I64, Operand::Int(0))] });
                 continue;
             }
@@ -1255,8 +1336,16 @@ impl Builder<'_, '_> {
                 IrTy::Struct(vec![IrTy::Ptr, IrTy::I64])
             }
             Ty::Vec { .. } | Ty::String => IrTy::Struct(vec![IrTy::Ptr, IrTy::I64, IrTy::I64]),
-            Ty::Option { elem } => IrTy::Struct(vec![IrTy::I1, self.value_ty(elem_ty(self.item, elem))]),
-            Ty::OptRef { .. } => IrTy::Struct(vec![IrTy::I1, IrTy::Ptr]),
+            // An option whose payload leaves a bit pattern unused is that payload:
+            // `None` is the pattern, so no tag sits beside it.
+            Ty::Option { elem } => match busty_store::elem_niche(elem) {
+                Some(_) => self.value_ty(elem_ty(self.item, elem)),
+                None => IrTy::Struct(vec![IrTy::I1, self.value_ty(elem_ty(self.item, elem))]),
+            },
+            Ty::OptRef { elem, mutable, raw } => match raw {
+                true => IrTy::Struct(vec![IrTy::I1, IrTy::Ptr]),
+                false => self.value_ty(Ty::optref_payload(elem, mutable, false)),
+            },
             Ty::Closure(_) | Ty::Dyn { .. } => IrTy::Struct(vec![IrTy::Ptr, IrTy::Ptr]),
             Ty::Adt(def) => match self.item.layout(def) {
                 Some(layout) if layout.is_zst() => IrTy::Void,
@@ -1288,3 +1377,14 @@ impl Builder<'_, '_> {
         }
     }
 }
+
+/// Place a constant of its own in read-only data and answer the label a `static`
+/// points at. A promoted value is nobody's declared global — the module has no
+/// symbol for it and no name a program can write — so the label is local to the
+/// object, and the same bytes a body's literal has stay separate data.
+fn promoted(this: &mut Builder<'_, '_>, ty: IrTy, init: Init) -> String {
+    let label = format!("__busty_promoted.{}", this.module.globals.len());
+    this.module.globals.push(Global { name: label.clone(), linkage: "private".to_owned(), kind: "constant".to_owned(), ty, init });
+    label
+}
+

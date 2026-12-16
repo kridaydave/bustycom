@@ -1798,9 +1798,11 @@ impl<'a> Parser<'a> {
     /// cannot read keeps the position, and the judgement refuses it by name
     /// downstream rather than dropping something quietly. `carried` holds whatever
     /// survives that is not itself a decision — a `#[cfg_attr]` expands to the
-    /// attributes it wrote — and the `syn` front end refuses those on a statement by
-    /// name, so this parser hands the body back rather than swallowing what it
-    /// cannot read.
+    /// attributes it wrote — and only a lint level among those is inert
+    /// ([`crate::lint_level_attr`]); any other one keeps the position foreign, so the
+    /// `syn` front end refuses it by name, and this parser hands the body back rather
+    /// than swallowing what it cannot judge. Both trees ask the same predicate, so
+    /// they cannot disagree about which names a statement may drop.
     fn gated_attributes(&mut self) -> Result<AttrGate, Refusal> {
         let mut gate = AttrGate::default();
         while self.at_punct("#") {
@@ -1824,7 +1826,7 @@ impl<'a> Parser<'a> {
                 Ok(meta) => {
                     let run = crate::attr_run([&meta], Some(&self.cfg));
                     gate.gated_out |= run.gated_out;
-                    gate.foreign |= !run.carried.is_empty();
+                    gate.foreign |= run.carried.iter().any(|attr| !crate::lint_level_attr(&attr.path));
                 }
                 // Nothing this parser can read: the `syn` front end refuses it by
                 // name, and this one must not read past it.

@@ -42,6 +42,27 @@ struct Ctx {
     /// The integer type an unsuffixed literal takes here: the declared type of the
     /// item, of the field or of the parameter it is being coerced into.
     hint: IntTy,
+    /// The item whose body holds the initialiser, and the block it is written in,
+    /// when one did: rustc gives a block's items the block's scope, so a `static` a
+    /// body declares names the types and functions that body's `use` brought into
+    /// it. `memchr` is the shape this exists for — `static FN: AtomicPtr<()> =
+    /// AtomicPtr::new(detect as Fn)` inside a macro arm, where `AtomicPtr` is the
+    /// arm's import and `detect` is the arm's own `fn`.
+    owner: Option<DefId>,
+    block: Option<(busty_span::FileId, u32)>,
+}
+
+/// The def a path in an initialiser names: the block's own declarations first, as
+/// the type resolver asks, and the module's after. A name a block's `use` bound and a
+/// name a block's `fn` or `static` declares are both of that block.
+fn name_in(store: &Store, res: &Resolution, ctx: Ctx, segments: &[String], ns: Namespace, span: busty_span::Span) -> Option<DefId> {
+    if let ([only], Some(owner)) = (segments, ctx.owner) {
+        let blocks: Vec<(busty_span::FileId, u32)> = ctx.block.into_iter().collect();
+        if let Some(def) = res.nested_name(store, ctx.module, only, ns, owner, &blocks) {
+            return Some(def);
+        }
+    }
+    res.item_path(store, ctx.module, segments, false, ns, span).ok()
 }
 
 /// Fold a `static`'s initialiser, declared in `module`.
@@ -52,9 +73,11 @@ pub(crate) fn fold(
     ty: Ty,
     value: &ExprTree,
     seen: &mut Vec<busty_store::DefId>,
+    owner: Option<DefId>,
+    block: Option<(busty_span::FileId, u32)>,
 ) -> Result<ConstData, LenMiss> {
     let mut env: Env = Vec::new();
-    let ctx = Ctx { module, self_def: None, hint: int_of(ty) };
+    let ctx = Ctx { module, self_def: None, hint: int_of(ty), owner, block };
     expr(store, res, ctx, value, &mut env, seen, 0)
 }
 
@@ -354,24 +377,39 @@ fn expr(
                 _ => Err(LenMiss::Refused("a dereference of a value that is not a literal's bytes".to_owned())),
             }
         }
-        // A reference to anything but a literal's bytes has nowhere to point: this
-        // build places byte literals in read-only data and nothing else. A
-        // reference to a named constant or static is rustc's own E0013 and says so.
-        ExprKind::Ref { inner, .. } => {
-            let names_a_place = match &inner.kind {
+        // `&value` in a `static`: the value is folded here and the *type* is what
+        // says the address — a `&[&str]` is a pointer and a length, a `&[i64]` the
+        // same, a `&i64` one word — so the fold carries the value and the emitter
+        // places it in read-only data (as it already does for a literal's bytes).
+        // rustc promotes such a reference out of the temporary it was written in;
+        // here the promoted value *is* the initialiser, so nothing is built at run
+        // time and nothing can dangle.
+        //
+        // A reference to a *name* stays refused: `&SOME_CONST` asks for the address
+        // of a constant this evaluation only has the value of, and `&SOME_STATIC`
+        // asks for another global's address, which is a relocation this build does
+        // not emit. A `&mut` promises a place to write, and read-only data is not
+        // one.
+        ExprKind::Ref { inner, mutable: false } => {
+            let names_a_static = match &inner.kind {
                 ExprKind::Path(payload) => payload
                     .segments
                     .last()
                     .and_then(|name| res.lookup_value(store, ctx.module, name))
                     .and_then(|def| res.value_item(def))
-                    .is_some(),
+                    .is_some_and(|item| item.is_static),
                 _ => false,
             };
-            Err(LenMiss::Refused(match names_a_place {
-                true => "a reference to a constant or static this build cannot place in read-only data".to_owned(),
-                false => "a reference to a temporary (only a byte literal's bytes can be placed in read-only data)".to_owned(),
-            }))
+            // `&SOME_STATIC` asks for another global's address, which is a
+            // relocation this build does not emit; rustc's own `&CONST` is not that
+            // question — a constant has no storage, so each use is a promoted copy
+            // of its value, which is what folding it here places.
+            if names_a_static {
+                return Err(LenMiss::Refused("a reference to a static this build cannot place in read-only data".to_owned()));
+            }
+            expr(store, res, ctx, inner, env, seen, depth)
         }
+        ExprKind::Ref { mutable: true, .. } => Err(LenMiss::Refused("a mutable reference".to_owned())),
         // A parameter or a `let` binding of this evaluation, and — when the name
         // is not one — a module-level constant or a unit variant such as `None`.
         ExprKind::Path(payload) if payload.segments.len() == 1 => {
@@ -951,9 +989,9 @@ fn call_value(
     // The callee is a function item, or an associated function named through its
     // type (`AtomicUsize::new`, `Path::new`): the value namespace holds the first
     // and the type's own method table holds the second.
-    let def = match res.item_path(store, ctx.module, &call.callee, false, Namespace::Value, call.callee_span) {
-        Ok(def) => def,
-        Err(_) => match associated_fn(store, res, ctx, &call.callee, call.callee_span) {
+    let def = match name_in(store, res, ctx, &call.callee, Namespace::Value, call.callee_span) {
+        Some(def) => def,
+        None => match associated_fn(store, res, ctx, &call.callee, call.callee_span) {
             Some(def) => def,
             None => {
                 return Err(LenMiss::Refused(format!(
@@ -1017,6 +1055,10 @@ fn call_value(
         module: module_of(res, def),
         self_def: self_def_of(res, def),
         hint: res.sig(def).map(|sig| int_of(sig.ret)).unwrap_or(ctx.hint),
+        // A callee's body is its own scope: the caller's block declares nothing for
+        // the names written inside another item.
+        owner: None,
+        block: None,
     };
     let folded = body(store, res, inner_ctx, &function.body, &mut inner, seen, depth + 1);
     seen.pop();
@@ -1189,7 +1231,7 @@ fn path_value(
                 crate::ConstInit::Scalar(crate::ConstVal::Float(_)) => {
                     Err(LenMiss::Refused(format!("the float constant `{}`", segments.join("::"))))
                 }
-                crate::ConstInit::Inlined(expr) => fold(store, res, module, primitive_ty(&segments[0]), &expr, seen)
+                crate::ConstInit::Inlined(expr) => fold(store, res, module, primitive_ty(&segments[0]), &expr, seen, ctx.owner, ctx.block)
                     .map_err(|miss| match miss {
                         LenMiss::Waiting => LenMiss::Waiting,
                         LenMiss::Refused(reason) => LenMiss::Refused(format!("`{}` is initialised with {reason}", segments.join("::"))),
@@ -1197,7 +1239,7 @@ fn path_value(
             };
         }
     }
-    let Ok(def) = res.item_path(store, ctx.module, segments, false, Namespace::Value, span) else {
+    let Some(def) = name_in(store, res, ctx, segments, Namespace::Value, span) else {
         return Err(LenMiss::Refused(format!(
             "the name `{}`, which this evaluation cannot resolve",
             segments.join("::")
@@ -1230,7 +1272,7 @@ fn path_value(
         return Err(LenMiss::Refused(format!("`{}` depends on itself", segments.join("::"))));
     }
     seen.push(def);
-    let folded = fold(store, res, item.module, item.ty, &item.value, seen);
+    let folded = fold(store, res, item.module, item.ty, &item.value, seen, ctx.owner, ctx.block);
     seen.pop();
     folded.map_err(|miss| match miss {
         LenMiss::Waiting => LenMiss::Waiting,
@@ -1273,6 +1315,7 @@ fn associated_const(
                     _ => ctx.self_def,
                 },
                 hint: int_of(constant.ty),
+                ..ctx
             };
             let mut env: Env = Vec::new();
             expr(store, res, inner, &init, &mut env, seen, depth + 1).map_err(|miss| match miss {
