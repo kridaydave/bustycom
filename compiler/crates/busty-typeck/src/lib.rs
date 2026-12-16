@@ -18938,6 +18938,27 @@ self.is_place(base)
                         kind: TExprKind::OptionTag { value: Box::new(receiver_expr), negated: name == "is_none" },
                     });
                 }
+                // `o.is_some_and(f)`: the predicate's answer where there is a
+                // payload and `false` where there is none. rustc takes the option
+                // *by value*, so the payload is the closure's — one that owns a
+                // buffer moves into it and the binding is gone afterwards, which
+                // `consume_option_receiver` is what makes true here. The lowering
+                // is `map_or(false, f)`'s: `false` is a constant, so evaluating
+                // it before the tag asks the same question `map_or` asks.
+                if let ("is_some_and", 1) = (name, args.len()) {
+                    self.consume_option_receiver(&mut receiver_expr, receiver, receiver_local, Ty::Option { elem }, span)?;
+                    let elem_ty = elem.ty(self.store);
+                    let predicate = self.check_option_bool_predicate(args[0].span, &args[0], elem_ty)?;
+                    return Ok(TExpr {
+                        ty: Ty::Bool,
+                        span,
+                        kind: TExprKind::OptionMapOr {
+                            option: Box::new(receiver_expr),
+                            default: Box::new(TExpr { ty: Ty::Bool, span, kind: TExprKind::Bool(false) }),
+                            f: Box::new(predicate),
+                        },
+                    });
+                }
                 // `o.as_ref()`: the tag beside the payload's own address — the
                 // `Option<&T>` shape a `get` already answers, borrowed where the
                 // payload lives rather than moved out of it. The address is the
@@ -19373,6 +19394,24 @@ self.is_place(base)
                             ty: Ty::Bool,
                             span,
                             kind: TExprKind::OptionTag { value: Box::new(receiver_expr), negated: name == "is_none" },
+                        });
+                    }
+                    // `o.is_some_and(f)` on `Option<&T>`: the shape `chars.peek()`
+                    // hands back, where the closure sees the reference the option
+                    // holds. The tag and the address are the whole value — a
+                    // reference owns no bytes to release — so nothing is consumed
+                    // here, exactly as `map_or` below reads it.
+                    ("is_some_and", 1) => {
+                        let seen = Ty::optref_payload(elem, mutable, raw);
+                        let predicate = self.check_option_bool_predicate(args[0].span, &args[0], seen)?;
+                        return Ok(TExpr {
+                            ty: Ty::Bool,
+                            span,
+                            kind: TExprKind::OptionMapOr {
+                                option: Box::new(receiver_expr),
+                                default: Box::new(TExpr { ty: Ty::Bool, span, kind: TExprKind::Bool(false) }),
+                                f: Box::new(predicate),
+                            },
                         });
                     }
                     // `o.map_or(d, f)` on `Option<&T>`: `f(&payload)` where the option
@@ -22856,6 +22895,44 @@ self.is_place(base)
         }
         decl.moved = true;
         Ok(())
+    }
+
+    /// The predicate of `Option::is_some_and`: rustc's `FnOnce(T) -> bool`, where
+    /// `T` is the payload the receiver hands over. A closure written in place is
+    /// checked against exactly that signature; a named function keeps its own and
+    /// is measured against it here, so a predicate reading the wrong type or
+    /// answering something other than `bool` is that mismatch rather than a body
+    /// the backend would have to guess at.
+    fn check_option_bool_predicate(&mut self, span: Span, arg: &ExprTree, seen: Ty) -> Result<TExpr, ()> {
+        let hint = FnSig { unsafety: false, params: vec![seen], ret: Ty::Bool };
+        let predicate = match &arg.kind {
+            ExprKind::Closure(payload) => {
+                let ClosureExpr { params, body, by_move, ret } = &**payload;
+                self.check_closure(arg.span, params, body, *by_move, ret, Some(&hint))?
+            }
+            _ => self.check_expr(arg, None)?,
+        };
+        let Some(sig) = self.callable_sig(predicate.ty) else {
+            self.diags.error(Code::NOT_CALLABLE, span, format!("expected a closure, found `{}`", self.shown(predicate.ty)));
+            return Err(());
+        };
+        if sig.params.len() != 1 {
+            self.diags.error(
+                Code::CLOSURE_WRONG_ARG_COUNT,
+                span,
+                format!(
+                    "this function takes {} argument{} but 0 were supplied",
+                    sig.params.len(),
+                    if sig.params.len() == 1 { "" } else { "s" }
+                ),
+            );
+            return Err(());
+        }
+        if !self.expr_diverges(&predicate) {
+            self.expect(span, seen, Some(sig.params[0]))?;
+            self.expect(span, Ty::Bool, Some(sig.ret))?;
+        }
+        Ok(predicate)
     }
 
     /// The receiver of a `Result` method that takes `self` by value. A payload
