@@ -5484,6 +5484,38 @@ fn attr_run<'a>(metas: impl IntoIterator<Item = &'a syn::Meta>, cfg: Option<&Cfg
     run
 }
 
+/// Whether this attribute is a *lint level*, and so is inert where it stands: its
+/// whole job is to say how loudly a diagnostic is reported, and a diagnostic is not
+/// part of what a program runs.
+///
+/// The names, with what each one is able to move:
+///
+/// - `allow` — lowers a lint to silence, so the diagnostic it suppresses is all it
+///   can change;
+/// - `warn` — raises a lint to a warning, which fails no build;
+/// - `deny` — raises a lint to an error, and this build has no lint that can fail a
+///   compile, so there is nothing here to turn into one (the same reading
+///   `classify_inner_attr` and the resolver's attribute table take);
+/// - `forbid` — `deny` that no narrower scope may lower, which constrains other
+///   lint attributes and still no code;
+/// - `expect` — `allow` plus the assertion that the lint fires, a claim about
+///   diagnostics and nothing else.
+///
+/// A statement is a position rustc accepts exactly this family on and no other:
+/// under rustc 1.100.1 `#[allow(unused_mut)] let mut p = 1;`, `#[warn(unused)] let
+/// x = 1;`, and the `deny`, `forbid` and `expect` spellings all build and print
+/// what they print without the attribute, while `#[repr(C)]`, `#[inline]` and
+/// `#[track_caller]` on a statement are errors — `the `repr(C)` attribute cannot be
+/// used on statements`. So the line is drawn per name rather than by shape: a name
+/// that is not in this list still refuses by name
+/// (`a_lint_level_on_a_statement_is_dropped_and_an_effectful_one_refuses` holds that
+/// direction), and adding one is the assertion that it changes nothing at run time — a decision
+/// to take deliberately, since `#[track_caller]` decides what a panic prints and is
+/// inert nowhere.
+fn lint_level_attr(path: &str) -> bool {
+    matches!(path, "allow" | "warn" | "deny" | "forbid" | "expect")
+}
+
 /// Whether the attributes written on this node keep it in the build: no
 /// `#[cfg]` is `false` — however many `cfg_attr`s it was written inside — and a
 /// `#[test]`/`#[bench]` item in a block is `#[cfg(test)]` too, so it is dropped
@@ -5764,12 +5796,29 @@ impl SpanSource for LineIndex<'_> {
 }
 
 #[cfg(feature = "syn-frontend")]
-struct SpanMap(Span);
+struct SpanMap<'a>(Span, Option<&'a CfgSet>);
 
 #[cfg(feature = "syn-frontend")]
-impl SpanSource for SpanMap {
+impl SpanMap<'_> {
+    /// Output no statement of which is filtered: a tree walked for its
+    /// expressions, where a `#[…]` run is carried rather than decided.
+    fn plain(span: Span) -> SpanMap<'static> {
+        SpanMap(span, None)
+    }
+}
+
+#[cfg(feature = "syn-frontend")]
+impl SpanSource for SpanMap<'_> {
     fn span_of(&self, _span: proc_macro2::Span, _file: FileId) -> Span {
         self.0
+    }
+
+    /// rustc judges a `#[cfg]` in a macro's output against the crate's own set: a
+    /// transcriber's `#[cfg(feature = "logging")] { … }` is dead when the feature is
+    /// off, exactly as the same block written in source is. `None` here kept every
+    /// gated statement an arm wrote.
+    fn cfg_set(&self) -> Option<&CfgSet> {
+        self.1
     }
 }
 
@@ -5785,7 +5834,7 @@ fn item_tree<S: SpanSource>(item: &syn::Item, lines: &S, file: FileId, cfg: &Cfg
 /// One parsed item that a macro produced: every span is the invocation's.
 #[cfg(feature = "syn-frontend")]
 fn item_tree_at(item: &syn::Item, at: Span, cfg: &CfgSet) -> Option<ItemTree> {
-    let mut tree = item_tree_spans(item, &SpanMap(at), at.file, cfg)?;
+    let mut tree = item_tree_spans(item, &SpanMap::plain(at), at.file, cfg)?;
     tree.origin = None;
     Some(tree)
 }
@@ -5833,7 +5882,7 @@ pub fn parse_items(tokens: &str, at: Span, cfg: &CfgSet) -> Result<Vec<ItemTree>
     Ok(file.items.iter().flat_map(|item| match item {
         // An `extern` block a macro wrote is positioned at the invocation, like
         // every other item the expansion carries.
-        syn::Item::ForeignMod(block) => foreign_trees(block, &SpanMap(at), at.file, cfg),
+        syn::Item::ForeignMod(block) => foreign_trees(block, &SpanMap::plain(at), at.file, cfg),
         _ => item_tree_at(item, at, cfg).into_iter().collect(),
     }).collect())
 }
@@ -5862,7 +5911,7 @@ impl syn::parse::Parse for ImplItemsReader {
 #[cfg(feature = "syn-frontend")]
 fn parse_impl_items(tokens: &str, at: Span, cfg: &CfgSet) -> Result<ImplItems, String> {
     let read = syn::parse_str::<ImplItemsReader>(tokens).map_err(|err| err.to_string())?;
-    Ok(impl_items(&read.0, &SpanMap(at), at.file, cfg))
+    Ok(impl_items(&read.0, &SpanMap::plain(at), at.file, cfg))
 }
 
 /// One item written in real source text, at real spans: the text is an item's
@@ -5900,7 +5949,7 @@ pub fn parse_item_spanned(text: &str, at: Span, cfg: &CfgSet) -> Result<ItemTree
 /// inside it can be dropped whole.
 pub fn nested_items_here(body: &BodyTree) -> Vec<ItemTree> {
     let mut out = Vec::new();
-    walk_nested_items(body, &mut |item, _| out.push(item.clone()));
+    walk_nested_items(body, &mut |item, _| out.push(item.clone()), &mut |_, _| {});
     out
 }
 
@@ -5915,165 +5964,183 @@ pub fn nested_items_here(body: &BodyTree) -> Vec<ItemTree> {
 /// and the block were expanded at, not the item's own.
 pub fn nested_items_scoped(body: &BodyTree) -> Vec<(ItemTree, Option<Span>)> {
     let mut out = Vec::new();
-    walk_nested_items(body, &mut |item, block| out.push((item.clone(), block)));
+    walk_nested_items(body, &mut |item, block| out.push((item.clone(), block)), &mut |_, _| {});
     out
 }
 
-fn walk_nested_items(body: &BodyTree, each: &mut impl FnMut(&ItemTree, Option<Span>)) {
-    fn from_item(item: &ItemTree, block: Option<Span>, each: &mut impl FnMut(&ItemTree, Option<Span>)) {
+/// The `use` declarations a body writes, with the block each one is written in.
+///
+/// rustc gives a block's imports the block's scope, so an item the same block
+/// declares sees them — in its signature and in its body — and no name outside the
+/// block does. Those imports are **statements**, not items, so they never reach the
+/// item registration that every other block-scoped name goes through, and a caller
+/// that needs them has to be handed them here.
+pub fn nested_uses_scoped(body: &BodyTree) -> Vec<(UseLeaf, Option<Span>)> {
+    let mut out = Vec::new();
+    walk_nested_items(body, &mut |_, _| {}, &mut |leaf, block| out.push((leaf.clone(), block)));
+    out
+}
+
+fn walk_nested_items(body: &BodyTree, each: &mut impl FnMut(&ItemTree, Option<Span>), each_use: &mut impl FnMut(&UseLeaf, Option<Span>)) {
+    fn from_item(item: &ItemTree, block: Option<Span>, each: &mut impl FnMut(&ItemTree, Option<Span>), _each_use: &mut impl FnMut(&UseLeaf, Option<Span>)) {
         // The walk stops at the declaration: what is inside the item is the item's
         // own body — or its own module's list — and the driver walks that one when
         // it reaches the item, one scope deeper.
         each(item, block);
     }
-    fn from_body(b: &BodyTree, at: Option<Span>, each: &mut impl FnMut(&ItemTree, Option<Span>)) {
+    fn from_body(b: &BodyTree, at: Option<Span>, each: &mut impl FnMut(&ItemTree, Option<Span>), each_use: &mut impl FnMut(&UseLeaf, Option<Span>)) {
         for stmt in &b.stmts {
             match &stmt.form {
-                StmtForm::Item(item) => from_item(item, at, each),
+                StmtForm::Item(item) => from_item(item, at, each, each_use),
+                StmtForm::Use(leaves) => {
+                    for leaf in leaves {
+                        each_use(leaf, at);
+                    }
+                }
                 StmtForm::Let(l) => {
                     if let Some(init) = &l.init {
-                        from_expr(init, at, each);
+                        from_expr(init, at, each, each_use);
                     }
                 }
                 StmtForm::LetPat(l) => {
-                    from_expr(&l.init, at, each);
+                    from_expr(&l.init, at, each, each_use);
                     if let Some(otherwise) = &l.otherwise {
-                        from_expr(otherwise, at, each);
+                        from_expr(otherwise, at, each, each_use);
                     }
                 }
-                StmtForm::Expr(e) => from_expr(e, at, each),
+                StmtForm::Expr(e) => from_expr(e, at, each, each_use),
                 _ => {}
             }
         }
         if let Some(tail) = &b.tail {
-            from_expr(tail, at, each);
+            from_expr(tail, at, each, each_use);
         }
     }
-    fn from_expr(e: &ExprTree, at: Option<Span>, each: &mut impl FnMut(&ItemTree, Option<Span>)) {
+    fn from_expr(e: &ExprTree, at: Option<Span>, each: &mut impl FnMut(&ItemTree, Option<Span>), each_use: &mut impl FnMut(&UseLeaf, Option<Span>)) {
         match &e.kind {
             ExprKind::Call(c) => {
                 for a in &c.args {
-                    from_expr(a, at, each);
+                    from_expr(a, at, each, each_use);
                 }
             }
-            ExprKind::Field(f) => from_expr(&f.base, at, each),
+            ExprKind::Field(f) => from_expr(&f.base, at, each, each_use),
             ExprKind::StructLit(s) => {
                 for (_, value, _) in &s.fields {
-                    from_expr(value, at, each);
+                    from_expr(value, at, each, each_use);
                 }
                 if let Some(value) = &s.rest {
-                    from_expr(value, at, each);
+                    from_expr(value, at, each, each_use);
                 }
             }
-            ExprKind::Unary(_, inner) => from_expr(inner, at, each),
+            ExprKind::Unary(_, inner) => from_expr(inner, at, each, each_use),
             ExprKind::Binary(_, l, r) => {
-                from_expr(l, at, each);
-                from_expr(r, at, each);
+                from_expr(l, at, each, each_use);
+                from_expr(r, at, each, each_use);
             }
-            ExprKind::Ref { inner, .. } | ExprKind::AddrOfRaw { inner, .. } => from_expr(inner, at, each),
+            ExprKind::Ref { inner, .. } | ExprKind::AddrOfRaw { inner, .. } => from_expr(inner, at, each, each_use),
             ExprKind::Array { elements } => {
                 for a in elements {
-                    from_expr(a, at, each);
+                    from_expr(a, at, each, each_use);
                 }
             }
             ExprKind::Tuple(items) => {
                 for a in items {
-                    from_expr(a, at, each);
+                    from_expr(a, at, each, each_use);
                 }
             }
             ExprKind::Repeat { value, len, .. } => {
-                from_expr(value, at, each);
-                from_expr(len, at, each);
+                from_expr(value, at, each, each_use);
+                from_expr(len, at, each, each_use);
             }
             ExprKind::VecLit { elements, repeat } => {
                 for a in elements {
-                    from_expr(a, at, each);
+                    from_expr(a, at, each, each_use);
                 }
                 if let Some(repeat) = repeat {
-                    from_expr(repeat, at, each);
+                    from_expr(repeat, at, each, each_use);
                 }
             }
             ExprKind::Index { base, index } => {
-                from_expr(base, at, each);
-                from_expr(index, at, each);
+                from_expr(base, at, each, each_use);
+                from_expr(index, at, each, each_use);
             }
             ExprKind::IndexAssign { base, index, value } => {
-                from_expr(base, at, each);
-                from_expr(index, at, each);
-                from_expr(value, at, each);
+                from_expr(base, at, each, each_use);
+                from_expr(index, at, each, each_use);
+                from_expr(value, at, each, each_use);
             }
             ExprKind::DerefAssign { place, value } => {
-                from_expr(place, at, each);
-                from_expr(value, at, each);
+                from_expr(place, at, each, each_use);
+                from_expr(value, at, each, each_use);
             }
-            ExprKind::Unsafe(inner) => from_expr(inner, at, each),
-            ExprKind::Cast(c) => from_expr(&c.value, at, each),
+            ExprKind::Unsafe(inner) => from_expr(inner, at, each, each_use),
+            ExprKind::Cast(c) => from_expr(&c.value, at, each, each_use),
             ExprKind::Range { start, end, .. } => {
                 if let Some(x) = start {
-                    from_expr(x, at, each);
+                    from_expr(x, at, each, each_use);
                 }
                 if let Some(x) = end {
-                    from_expr(x, at, each);
+                    from_expr(x, at, each, each_use);
                 }
             }
             ExprKind::For(f) => {
-                from_expr(&f.iter, at, each);
-                from_body(&f.body, at, each);
+                from_expr(&f.iter, at, each, each_use);
+                from_body(&f.body, at, each, each_use);
             }
             ExprKind::MethodCall(m) => {
-                from_expr(&m.receiver, at, each);
+                from_expr(&m.receiver, at, each, each_use);
                 for a in &m.args {
-                    from_expr(a, at, each);
+                    from_expr(a, at, each, each_use);
                 }
             }
-            ExprKind::Closure(c) => from_expr(&c.body, at, each),
+            ExprKind::Closure(c) => from_expr(&c.body, at, each, each_use),
             ExprKind::Match(m) => {
-                from_expr(&m.scrutinee, at, each);
+                from_expr(&m.scrutinee, at, each, each_use);
                 for arm in &m.arms {
                     if let Some(guard) = &arm.guard {
-                        from_expr(guard, at, each);
+                        from_expr(guard, at, each, each_use);
                     }
-                    from_expr(&arm.body, at, each);
+                    from_expr(&arm.body, at, each, each_use);
                 }
             }
             ExprKind::If(i) => {
-                from_expr(&i.cond, at, each);
-                from_body(&i.then, at, each);
+                from_expr(&i.cond, at, each, each_use);
+                from_body(&i.then, at, each, each_use);
                 if let Some(otherwise) = &i.otherwise {
-                    from_expr(otherwise, at, each);
+                    from_expr(otherwise, at, each, each_use);
                 }
             }
             ExprKind::While(w) => {
-                from_expr(&w.cond, at, each);
-                from_body(&w.body, at, each);
+                from_expr(&w.cond, at, each, each_use);
+                from_body(&w.body, at, each, each_use);
             }
-            ExprKind::Loop(l) => from_body(&l.body, at, each),
-            ExprKind::Block(b) => from_body(b, Some(e.span), each),
-            ExprKind::Return(Some(inner)) => from_expr(inner, at, each),
-            ExprKind::Try(inner) => from_expr(inner, at, each),
-            ExprKind::Assign(a) => from_expr(&a.value, at, each),
+            ExprKind::Loop(l) => from_body(&l.body, at, each, each_use),
+            ExprKind::Block(b) => from_body(b, Some(e.span), each, each_use),
+            ExprKind::Return(Some(inner)) => from_expr(inner, at, each, each_use),
+            ExprKind::Try(inner) => from_expr(inner, at, each, each_use),
+            ExprKind::Assign(a) => from_expr(&a.value, at, each, each_use),
             ExprKind::Macro(m) => {
                 if let Some(first) = &m.first {
-                    from_expr(first, at, each);
+                    from_expr(first, at, each, each_use);
                 }
                 for a in &m.args {
-                    from_expr(a, at, each);
+                    from_expr(a, at, each, each_use);
                 }
             }
             ExprKind::Fmt(f) => {
                 if let FmtTarget::Writer(inner) = &f.target {
-                    from_expr(inner, at, each);
+                    from_expr(inner, at, each, each_use);
                 }
                 for piece in &f.pieces {
                     if let FmtPiece::Arg { expr: inner, .. } = piece {
-                        from_expr(inner, at, each);
+                        from_expr(inner, at, each, each_use);
                     }
                 }
             }
             _ => {}
         }
     }
-    from_body(body, None, each);
+    from_body(body, None, each, each_use);
 }
 
 #[cfg(feature = "syn-frontend")]
@@ -7659,14 +7726,18 @@ fn stmt_tree_inner<S: SpanSource>(s: &syn::Stmt, lines: &S, file: FileId) -> Stm
     // hold), so a statement that reaches here has lost its attribute to that
     // judgement and lowers as itself — `proc-macro2` writes
     // `#[cfg(not(span_locations))] let _ = cursor;` on every target. What a
-    // `#[cfg_attr]` *wrote* is a different matter: a statement has no rule for an
-    // attribute of its own, so a produced one is refused, and the refusal names
-    // what the predicate produced rather than the meta-attribute that produced it.
-    let produced = match s {
-        syn::Stmt::Macro(m) => attr_run(m.attrs.iter().map(|attr| &attr.meta), cfg).carried.into_iter().next(),
-        syn::Stmt::Local(l) => attr_run(l.attrs.iter().map(|attr| &attr.meta), cfg).carried.into_iter().next(),
-        _ => None,
+    // `#[cfg_attr]` *wrote* is a different matter: the attributes a statement
+    // answers for are the ones that survived, and a lint level among them is inert
+    // — it decides how loudly a diagnostic is reported and nothing about what runs
+    // ([`lint_level_attr`]). A produced attribute that is not a lint level is
+    // refused, and the refusal names what the predicate produced rather than the
+    // meta-attribute that produced it.
+    let carried = match s {
+        syn::Stmt::Macro(m) => attr_run(m.attrs.iter().map(|attr| &attr.meta), cfg).carried,
+        syn::Stmt::Local(l) => attr_run(l.attrs.iter().map(|attr| &attr.meta), cfg).carried,
+        _ => Vec::new(),
     };
+    let produced = carried.into_iter().find(|attr| !lint_level_attr(&attr.path));
     if let Some(attr) = produced {
         return StmtTree {
             span: lines.span_of(s.span(), file),
@@ -10954,7 +11025,7 @@ impl BuiltinExpansion {
         let walked = match syn::parse_str::<syn::Expr>(&expanded.to_string()) {
             Ok(parsed) => {
                 let literals = std::mem::take(&mut self.expansion_literals);
-                let tree = as_expansion(literals.clone(), || expr_tree(&parsed, &SpanMap(at), at.file));
+                let tree = as_expansion(literals.clone(), || expr_tree(&parsed, &SpanMap::plain(at), at.file));
                 let mut failed = false;
                 // The walk is inside the frame too: a macro this expansion calls
                 // parses its own output on top of it, and a literal the outer
@@ -11149,7 +11220,7 @@ impl BuiltinExpansion {
                 return None;
             }
         };
-        let tree = expr_tree(&parsed, &SpanMap(at), at.file);
+        let tree = expr_tree(&parsed, &SpanMap::plain(at), at.file);
         let mut failed = false;
         // Everything written in the fragment is resolved in the fragment: the file
         // this splice read was found beside the invoking file, and a relative path
@@ -11183,7 +11254,7 @@ impl BuiltinExpansion {
                 return None;
             }
         };
-        let tree = expr_tree(&parsed, &SpanMap(at), at.file);
+        let tree = expr_tree(&parsed, &SpanMap::plain(at), at.file);
         let mut failed = false;
         let expanded = self.with_splice_dir(included_dir(&resolved), |engine| engine.expr(&tree, diags, &mut failed, depth + 1));
         match failed {
@@ -11207,7 +11278,10 @@ impl BuiltinExpansion {
         let made = match syn::parse_str::<syn::Block>(&wrapped) {
             Ok(block) => {
                 let literals = std::mem::take(&mut self.expansion_literals);
-                let tree = as_expansion(literals.clone(), || block_tree(&block, &SpanMap(at), at.file));
+                let tree = as_expansion(literals.clone(), || {
+                    let lines = SpanMap(at, Some(&self.cfg));
+                    block_tree(&block, &lines, at.file)
+                });
                 let mut failed = false;
                 let mut body = as_expansion(literals, || self.block(&tree, diags, &mut failed, depth + 1));
                 if failed {
@@ -11292,7 +11366,34 @@ impl BuiltinExpansion {
                 }
             }
         }
-        BodyTree { stmts, tail: body.tail.as_ref().map(|tail| Box::new(self.expr(tail, diags, failed, depth))) }
+        // A macro call in the tail is a macro call in the *statement* slot it was
+        // written in, and rustc splices it there: the arm may write several
+        // statements and the block's value is the last of them. Expanding it as one
+        // expression instead read `memchr`'s `debug!` as `log!(log::debug!(…))`,
+        // whose `#[cfg(feature = "logging")]` block is a statement and not an
+        // expression — so the dead block was expanded and refused by name rather
+        // than dropped.
+        let tail = match body.tail.as_deref() {
+            None => None,
+            Some(call @ ExprTree { kind: ExprKind::Macro(_), .. }) => {
+                let mut spliced = self.statement(call, diags, failed, depth);
+                match (spliced.len(), spliced.pop()) {
+                    (1, Some(only)) => match only.form {
+                        StmtForm::Expr(expr) => Some(Box::new(expr)),
+                        form => {
+                            stmts.push(StmtTree { span: only.span, form });
+                            None
+                        }
+                    },
+                    _ => {
+                        stmts.extend(spliced);
+                        None
+                    }
+                }
+            }
+            Some(tail) => Some(Box::new(self.expr(tail, diags, failed, depth))),
+        };
+        BodyTree { stmts, tail }
     }
 
     /// A pattern's literal is an expression, so it is expanded like one. A macro
@@ -12937,7 +13038,7 @@ fn builtin_prelude_macro(name: &str, tokens: &proc_macro2::TokenStream, span: Sp
     let parse_arguments = || {
         syn::punctuated::Punctuated::<syn::Expr, syn::Token![,]>::parse_terminated.parse2(tokens.clone())
     };
-    let tree = |expr: &syn::Expr| expr_tree(expr, &SpanMap(span), span.file);
+    let tree = |expr: &syn::Expr| expr_tree(expr, &SpanMap::plain(span), span.file);
     match name {
         // A message macro: `panic!("…")` and the three the language defines to
         // stand for "this branch is not reached".
