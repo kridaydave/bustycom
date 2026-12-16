@@ -21,11 +21,28 @@ fn scratch(name: &str) -> PathBuf {
     dir
 }
 
+/// One program compiled in the test's own directory.
+///
+/// The child's working directory is the scratch directory and not the test
+/// process's, because the compiler writes its object scratch into the working
+/// directory (`busty_out.objN/`) and numbers it per invocation: three tests of one
+/// process running at once in `cargo test`'s default parallelism then wrote the
+/// same `busty_out.objN` paths from three compiles, and `ld` read a truncated or
+/// missing object — `failed to set dynamic section sizes: file truncated`, and
+/// `cannot find ./busty_out.obj56/busty_out.120.o`. This file is where that was
+/// seen, twice in ten runs of the binary, on master as well as on a branch.
 fn build(dir: &Path, name: &str, source: &str, flags: &[&str]) -> Output {
     let path = dir.join(name);
     std::fs::write(&path, source).expect("the program is written out");
     let mut command = Command::new(env!("CARGO_BIN_EXE_bustc"));
-    command.arg("--edition").arg("2021").args(flags).arg(&path).arg("-o").arg(dir.join(format!("{name}.out")));
+    command
+        .current_dir(dir)
+        .arg("--edition")
+        .arg("2021")
+        .args(flags)
+        .arg(&path)
+        .arg("-o")
+        .arg(dir.join(format!("{name}.out")));
     command.output().expect("this compiler runs")
 }
 
