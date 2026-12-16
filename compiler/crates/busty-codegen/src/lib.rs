@@ -425,6 +425,7 @@ impl<'a> CodegenItem<'a> {
                     Rvalue::ElementGet { index, .. } | Rvalue::Remove { index, .. } => vec![index],
                     Rvalue::StrCharStep { at, .. } => vec![at],
                     Rvalue::StringFrom(operand) | Rvalue::StrPush { value: operand, .. } | Rvalue::CharPush { value: operand, .. } => vec![operand],
+                    Rvalue::StrInsert { at, value, .. } => vec![at, value],
                     Rvalue::UnwrapOr { value, default } => vec![value, default],
                     Rvalue::IntMethod { value, arg, arg2, .. } => match (arg, arg2) {
                         (Some(arg), Some(arg2)) => vec![value, arg, arg2],
@@ -1787,6 +1788,10 @@ impl LlvmBackend {
                         uses_string_heap = true;
                         uses_char_encode = true;
                     }
+                    Rvalue::StrInsert { .. } => {
+                        uses_string_heap = true;
+                        uses_char_encode = true;
+                    }
                     _ => {}
                 }
             }
@@ -1922,6 +1927,14 @@ impl LlvmBackend {
                 }
                 if matches!(rvalue, Rvalue::Remove { .. }) && !needed_libc.contains(&"llvm.memmove") {
                     needed_libc.push("llvm.memmove");
+                }
+                // `insert` moves the tail right to open the hole, so it declares
+                // the overlapping copy and the allocator both.
+                if matches!(rvalue, Rvalue::StrInsert { .. }) {
+                    needs_allocator = true;
+                    if !needed_libc.contains(&"llvm.memmove") {
+                        needed_libc.push("llvm.memmove");
+                    }
                 }
                 // A wide aggregate value is copied with `memmove` in this module
                 // rather than loaded whole (`copies_as_bytes`), and both places that
@@ -3607,6 +3620,9 @@ impl LlvmBackend {
                     }
                     Rvalue::CharPush { base, value } => {
                         emit_char_push(item, base, value, &mut temps, &mut ir)?;
+                    }
+                    Rvalue::StrInsert { base, at, value } => {
+                        emit_str_insert(item, base, at, value, &mut temps, &mut ir)?;
                     }
                     // `as_str()` / `as_bytes()`: the buffer and its length are the
                     // two words a `&str` already is, so this is a load of each.
@@ -5521,6 +5537,11 @@ fn scan_rvalue_uses(rvalue: &Rvalue, site: u32, uses: &mut Vec<Vec<u32>>) -> boo
         }
         Rvalue::StrPush { base, value } | Rvalue::CharPush { base, value } => {
             note_place(base, site, uses);
+            note(value, site, uses);
+        }
+        Rvalue::StrInsert { base, at, value } => {
+            note_place(base, site, uses);
+            note(at, site, uses);
             note(value, site, uses);
         }
         Rvalue::VecWithCapacity { cap, .. } => note(cap, site, uses),
@@ -11232,6 +11253,124 @@ fn emit_char_push(
     Ok(())
 }
 
+/// `s.insert(at, c)`: the bytes from `at` moved right by the scalar's width and
+/// the scalar encoded into the hole. rustc's `String::insert` is
+/// `assert!(self.is_char_boundary(idx))` and then that move, and an
+/// `is_char_boundary` is true at the start, at the end, and on a byte that does
+/// not continue a character — so the two checks here are its one panic twice.
+fn emit_str_insert(
+    item: &CodegenItem<'_>,
+    base: &Place,
+    at: &Operand,
+    value: &Operand,
+    temps: &mut TempCounter,
+    ir: &mut String,
+) -> Result<(), String> {
+    let (_, len_slot, cap_slot, ptr_slot) = vec_words(item, base, temps, ir)?;
+    let (code, ty) = value_of(item, value, temps, ir)?;
+    if ty != Ty::Char {
+        return Err(format!("inserting a `{}` into a `String`", ty.name()));
+    }
+    let (index, index_ty) = value_of(item, at, temps, ir)?;
+    if index_ty != Ty::Int(IntTy::Usize) {
+        return Err(format!("an insert offset of `{}`", index_ty.name()));
+    }
+    let len = temps.next();
+    irwrite::load_ty(ir, &len, "i64", &len_slot);
+    let past = temps.next();
+    ir.push_str(&format!("  %{past} = icmp ugt i64 {index}, %{len}\n"));
+    let (far, near) = (temps.next(), temps.next());
+    ir.push_str(&format!("  br i1 %{past}, label %{far}, label %{near}\n"));
+    ir.push_str(&format!("{far}:\n  call void @busty_panic_insert()\n  unreachable\n"));
+    ir.push_str(&format!("{near}:\n"));
+    let empty = temps.next();
+    ir.push_str(&format!("  %{empty} = icmp eq i64 {index}, 0\n"));
+    let whole = temps.next();
+    ir.push_str(&format!("  %{whole} = icmp eq i64 {index}, %{len}\n"));
+    let edge = temps.next();
+    ir.push_str(&format!("  %{edge} = or i1 %{empty}, %{whole}\n"));
+    let (inside_bb, refuse, fits) = (temps.next(), temps.next(), temps.next());
+    ir.push_str(&format!("  br i1 %{edge}, label %{fits}, label %{inside_bb}\n"));
+    ir.push_str(&format!("{inside_bb}:\n"));
+    let first = temps.next();
+    irwrite::load_ty(ir, &first, "ptr", &ptr_slot);
+    let here = temps.next();
+    ir.push_str(&format!("  %{here} = getelementptr inbounds i8, ptr %{first}, i64 {index}\n"));
+    let byte = temps.next();
+    ir.push_str(&format!("  %{byte} = load i8, ptr %{here}\n"));
+    // A continuation byte is `10xxxxxx`; any byte that is not one starts a
+    // character, which is what `str::is_char_boundary` asks.
+    let top = temps.next();
+    ir.push_str(&format!("  %{top} = and i8 %{byte}, -64\n"));
+    let continuation = temps.next();
+    ir.push_str(&format!("  %{continuation} = icmp eq i8 %{top}, -128\n"));
+    ir.push_str(&format!("  br i1 %{continuation}, label %{refuse}, label %{fits}\n"));
+    ir.push_str(&format!("{refuse}:\n  call void @busty_panic_insert()\n  unreachable\n"));
+    ir.push_str(&format!("{fits}:\n"));
+    // The scalar's width, ahead of the encoding: one byte below 0x80, two below
+    // 0x800, three below 0x10000, four above. The hole has to be this wide before
+    // the tail moves, and the encoding writes it afterwards.
+    let two = temps.next();
+    ir.push_str(&format!("  %{two} = icmp uge i32 {code}, 128\n"));
+    let three = temps.next();
+    ir.push_str(&format!("  %{three} = icmp uge i32 {code}, 2048\n"));
+    let four = temps.next();
+    ir.push_str(&format!("  %{four} = icmp uge i32 {code}, 65536\n"));
+    let w2 = temps.next();
+    ir.push_str(&format!("  %{w2} = select i1 %{two}, i64 2, i64 1\n"));
+    let w3 = temps.next();
+    ir.push_str(&format!("  %{w3} = select i1 %{three}, i64 3, i64 %{w2}\n"));
+    let width = temps.next();
+    ir.push_str(&format!("  %{width} = select i1 %{four}, i64 4, i64 %{w3}\n"));
+    let want = temps.next();
+    ir.push_str(&format!("  %{want} = add i64 %{len}, %{width}\n"));
+    let cap = temps.next();
+    irwrite::load_ty(ir, &cap, "i64", &cap_slot);
+    let full = temps.next();
+    ir.push_str(&format!("  %{full} = icmp ugt i64 %{want}, %{cap}\n"));
+    let (grow_bb, room_bb) = (temps.next(), temps.next());
+    ir.push_str(&format!("  br i1 %{full}, label %{grow_bb}, label %{room_bb}\n"));
+    ir.push_str(&format!("{grow_bb}:\n"));
+    let doubled = temps.next();
+    ir.push_str(&format!("  %{doubled} = shl i64 %{cap}, 1\n"));
+    let enough = temps.next();
+    ir.push_str(&format!("  %{enough} = icmp uge i64 %{doubled}, %{want}\n"));
+    let smallest = temps.next();
+    ir.push_str(&format!("  %{smallest} = select i1 %{enough}, i64 %{doubled}, i64 %{want}\n"));
+    let floor = temps.next();
+    ir.push_str(&format!("  %{floor} = icmp ult i64 %{smallest}, 8\n"));
+    let newcap = temps.next();
+    ir.push_str(&format!("  %{newcap} = select i1 %{floor}, i64 8, i64 %{smallest}\n"));
+    let old = temps.next();
+    irwrite::load_ty(ir, &old, "ptr", &ptr_slot);
+    let buffer = temps.next();
+    ir.push_str(&format!("  %{buffer} = call ptr @realloc(ptr noundef %{old}, i64 noundef %{newcap})\n"));
+    checked_allocation(&irwrite::ssa(&buffer), temps, ir);
+    ir.push_str(&format!("  store ptr %{buffer}, ptr {ptr_slot}\n"));
+    ir.push_str(&format!("  store i64 %{newcap}, ptr {cap_slot}\n"));
+    ir.push_str(&format!("  br label %{room_bb}\n"));
+    ir.push_str(&format!("{room_bb}:\n"));
+    let data = temps.next();
+    irwrite::load_ty(ir, &data, "ptr", &ptr_slot);
+    let source = temps.next();
+    ir.push_str(&format!("  %{source} = getelementptr inbounds i8, ptr %{data}, i64 {index}\n"));
+    let after = temps.next();
+    ir.push_str(&format!("  %{after} = add i64 {index}, %{width}\n"));
+    let target = temps.next();
+    ir.push_str(&format!("  %{target} = getelementptr inbounds i8, ptr %{data}, i64 %{after}\n"));
+    let tail = temps.next();
+    ir.push_str(&format!("  %{tail} = sub i64 %{len}, {index}\n"));
+    ir.push_str(&format!(
+        "  call void @llvm.memmove.p0.p0.i64(ptr %{target}, ptr %{source}, i64 %{tail}, i1 false)\n"
+    ));
+    let hole = temps.next();
+    ir.push_str(&format!("  %{hole} = getelementptr inbounds i8, ptr %{data}, i64 {index}\n"));
+    let written = temps.next();
+    ir.push_str(&format!("  %{written} = call i64 @busty_utf8_encode(i32 {code}, ptr %{hole})\n"));
+    ir.push_str(&format!("  store i64 %{want}, ptr {len_slot}\n"));
+    Ok(())
+}
+
 fn sequence_parts_of_value(
     item: &CodegenItem<'_>,
     operand: &Operand,
@@ -14699,6 +14838,13 @@ pub(crate) fn panic_kinds(item: &CodegenItem<'_>) -> Vec<&'static str> {
                     panics.push("index");
                     panics.push("capacity");
                 }
+                // `s.insert(at, c)` checks the offset twice: no further than the
+                // length, and on a character boundary. Both are rustc's one
+                // `assert!(self.is_char_boundary(idx))`.
+                Statement::Assign(_, Rvalue::StrInsert { .. }) => {
+                    panics.push("insert");
+                    panics.push("capacity");
+                }
                 Statement::Assign(_, Rvalue::SliceRange { .. }) => {
                     panics.push("start");
                     panics.push("end");
@@ -14740,13 +14886,15 @@ pub(crate) fn panic_helper(kind: &str) -> String {
     // A capacity this build cannot represent is rustc's `capacity overflow` panic
     // and its exit status, with no count to print. `encode_utf8` on a buffer too
     // short is the same shape: a fixed message and no value worth printing.
-    if kind == "capacity" || kind == "encode" {
+    if kind == "capacity" || kind == "encode" || kind == "insert" {
         let message = match kind {
             "capacity" => "capacity overflow",
+            "insert" => "assertion failed: self.is_char_boundary(idx)",
             _ => "encode_utf8: buffer too small",
         };
         let symbol = match kind {
             "capacity" => "busty_panic_capacity",
+            "insert" => "busty_panic_insert",
             _ => "busty_panic_encode",
         };
         let text = format!(
