@@ -856,6 +856,14 @@ pub enum TExprKind {
     /// `o.unwrap()` on this build's `Option`: the payload, or the panic a `None`
     /// ends the process with.
     OptionUnwrap { value: Box<TExpr> },
+    /// `o.unwrap_unchecked()`: the payload read out of the option's slot with no
+    /// test of the tag, which is the promise the name makes. rustc makes a `None`
+    /// here undefined behaviour rather than a panic, so there is no arm for it to
+    /// take and nothing to report: the read is the whole of the shape.
+    OptionUnwrapUnchecked { value: Box<TExpr> },
+    /// `r.unwrap_unchecked()` on this build's `Result`: the `Ok` payload read out
+    /// of the variant's slot with no discriminant test, for the same reason.
+    ResultUnwrapUnchecked { value: Box<TExpr> },
     /// `o?` where `o` is an `Option`: its payload, or the `None` this body
     /// returns. rustc reaches this through `FromResidual`; here it is the one
     /// shape, and the residual never carries a payload in either.
@@ -2404,7 +2412,9 @@ fn shift_expr(expr: &mut TExpr) {
         TExprKind::StrParse { value, .. }
         | TExprKind::TryOption { operand: value }
         | TExprKind::Ok { value }
-        | TExprKind::OptionUnwrap { value } => shift_expr(value),
+        | TExprKind::OptionUnwrap { value }
+        | TExprKind::OptionUnwrapUnchecked { value }
+        | TExprKind::ResultUnwrapUnchecked { value } => shift_expr(value),
         TExprKind::OptionEq { left, right, .. } | TExprKind::OptionOrd { left, right, .. } => {
             shift_expr(left);
             shift_expr(right);
@@ -16916,12 +16926,17 @@ self.is_place(base)
             // forms answer an `Option` this build does not build here.
             if let ExprKind::Range { .. } = &args[0].kind {
                 if checked {
-                    refusal(
-                        self.diags,
-                        span,
-                        &format!("a `{name}` with a range argument (an `Option` slice this build does not build)"),
-                    );
-                    return Err(());
+                    if mutable {
+                        refusal(
+                            self.diags,
+                            span,
+                            &format!("a `{name}` with a range argument over a mutable reference: this build answers the checked range for a shared slice"),
+                        );
+                        return Err(());
+                    }
+                    let sub = self.checked_range_get(receiver, &args[0], span)?;
+                    let ty = self.expect(span, sub.ty, expected)?;
+                    return Ok(TExpr { ty, ..sub });
                 }
                 let subslice = self.check_slice_range(receiver, &args[0], mutable, span)?;
                 let ty = self.expect(span, subslice.ty, expected)?;
@@ -17862,6 +17877,24 @@ self.is_place(base)
                     });
                 }
             }
+            // `Result::unwrap_unchecked`: the `Ok` payload read out of the
+            // variant's slot with no test of the discriminant, which is the
+            // promise the name makes. An `Err` here is undefined behaviour under
+            // rustc, so this build reads the slot and says nothing about it — and
+            // the `unsafe` the caller writes is asked for here, as it is for
+            // `get_unchecked`.
+            _ if name == "unwrap_unchecked"
+                && args.is_empty()
+                && self.store.prelude.is_some_and(|prelude| {
+                    self.res.decompose(base_ty).is_some_and(|(template, params)| template == prelude.result && params.len() == 2)
+                }) =>
+            {
+                let Some((_, params)) = self.res.decompose(base_ty) else { return Err(()) };
+                let ok_ty = params[0];
+                self.require_unsafe(span, "a call to `Result::unwrap_unchecked`")?;
+                self.consume_result_receiver(&receiver_expr, base_ty, receiver_local, span)?;
+                return Ok(TExpr { ty: ok_ty, span, kind: TExprKind::ResultUnwrapUnchecked { value: Box::new(receiver_expr) } });
+            }
             // `Result::unwrap_or(default)`: the `Ok` payload, or `default` when
             // the `Result` is `Err`. The default is a value, and rustc evaluates
             // it at the call — its side effects happen on the `Ok` path too — so
@@ -18694,6 +18727,19 @@ self.is_place(base)
                         kind: TExprKind::OptionUnwrap { value: Box::new(receiver_expr) },
                     });
                 }
+                // `o.unwrap_unchecked()`: the same payload, read without asking
+                // whether the tag says `Some`. A `None` here is the caller's
+                // undefined behaviour under rustc, so the read is the whole of the
+                // shape and there is no arm to panic from.
+                if let ("unwrap_unchecked", 0) = (name, args.len()) {
+                    self.require_unsafe(span, "a call to `Option::unwrap_unchecked`")?;
+                    self.consume_option_receiver(&mut receiver_expr, receiver, receiver_local, Ty::Option { elem }, span)?;
+                    return Ok(TExpr {
+                        ty: elem.ty(self.store),
+                        span,
+                        kind: TExprKind::OptionUnwrapUnchecked { value: Box::new(receiver_expr) },
+                    });
+                }
                 if let ("unwrap_or", 1) = (name, args.len()) {
                     self.consume_option_receiver(&mut receiver_expr, receiver, receiver_local, Ty::Option { elem }, span)?;
                     let elem_ty = elem.ty(self.store);
@@ -19169,6 +19215,18 @@ self.is_place(base)
                             ty: payload_ty,
                             span,
                             kind: TExprKind::OptionUnwrap { value: Box::new(receiver_expr) },
+                        });
+                    }
+                    // `o.unwrap_unchecked()` on `Option<&T>`: the address, read
+                    // without asking the tag — a reference is no bytes the slot
+                    // could free, so nothing is consumed here.
+                    ("unwrap_unchecked", 0) => {
+                        self.require_unsafe(span, "a call to `Option::unwrap_unchecked`")?;
+                        let payload_ty = Ty::optref_payload(elem, mutable, raw);
+                        return Ok(TExpr {
+                            ty: payload_ty,
+                            span,
+                            kind: TExprKind::OptionUnwrapUnchecked { value: Box::new(receiver_expr) },
                         });
                     }
                     // `o.or_else(|| ..)` on `Option<&T>`: the clap shape —
@@ -21536,6 +21594,114 @@ self.is_place(base)
         })
     }
 
+    /// `s.get(a..b)` — the checked range form: the subslice when the range is inside
+    /// the sequence and an empty option when it is not.
+    ///
+    /// rustc answers `Option<&[T]>`, and the shape is the one `strip_prefix` already
+    /// composes — a guard, a `SliceRange`, and `None` past it — so nothing reaches MIR
+    /// or either backend that they did not already carry. The guard is the range's own
+    /// bounds (`start <= end && end <= len`) where `strip_prefix`'s is a byte test. The
+    /// range ends are evaluated **once**, here, and the trees are reused: asking
+    /// `check_slice_range` for the subslice afterwards would evaluate them a second time.
+    fn checked_range_get(&mut self, base: &ExprTree, index: &ExprTree, span: Span) -> Result<TExpr, ()> {
+        let ExprKind::Range { start, end, inclusive } = &index.kind else {
+            unreachable!("checked_range_get is called on a range index only")
+        };
+        let (place, elem, sequence) = self.check_index_base(base, span)?;
+        // The payload an `Option` of a slice view holds: the two words `strip_prefix`
+        // and `strip_suffix` already answer. A slice of any other element has no
+        // element type here, which is a refusal by name rather than a mislabelled
+        // payload.
+        let payload = match (sequence, elem) {
+            (Ty::Str, _) => ElemTy::Str,
+            (_, ElemTy::Int(IntTy::U8)) => ElemTy::Bytes,
+            (other, _) => {
+                refusal(
+                    self.diags,
+                    span,
+                    &format!("a `get` with a range on a slice of `{}`: this build answers `Option<&[u8]>` and `Option<&str>`", self.shown(other)),
+                );
+                return Err(());
+            }
+        };
+        // The view the subslice is: a slice of the same element, or the text. The
+        // *sequence* may be an array or a vector, whose own type is not two words, so
+        // the subslice's type is never the sequence's.
+        let view_ty = match sequence {
+            Ty::Str => Ty::Str,
+            _ => Ty::Slice { elem, mutable: false },
+        };
+        let usize_ty = Ty::Int(IntTy::Usize);
+        let len = TExpr {
+            ty: usize_ty,
+            span,
+            kind: TExprKind::Len(Box::new(TExpr { ty: sequence, span, kind: TExprKind::Read { place: place.clone() } })),
+        };
+        let start_expr = match start {
+            Some(start) => self.check_expr(start, Some(usize_ty))?,
+            None => TExpr { ty: usize_ty, span, kind: TExprKind::Int(0) },
+        };
+        let mut end_expr = match end {
+            Some(end) => self.check_expr(end, Some(usize_ty))?,
+            None => len.clone(),
+        };
+        if *inclusive {
+            end_expr = TExpr {
+                ty: usize_ty,
+                span,
+                kind: TExprKind::Binary(
+                    BinOp::Add,
+                    Box::new(end_expr),
+                    Box::new(TExpr { ty: usize_ty, span, kind: TExprKind::Int(1) }),
+                ),
+            };
+        }
+        let inside = TExpr {
+            ty: Ty::Bool,
+            span,
+            kind: TExprKind::Binary(
+                BinOp::And,
+                Box::new(TExpr {
+                    ty: Ty::Bool,
+                    span,
+                    kind: TExprKind::Binary(BinOp::Le, Box::new(start_expr.clone()), Box::new(end_expr.clone())),
+                }),
+                Box::new(TExpr {
+                    ty: Ty::Bool,
+                    span,
+                    kind: TExprKind::Binary(BinOp::Le, Box::new(end_expr.clone()), Box::new(len.clone())),
+                }),
+            ),
+        };
+        let option_ty = Ty::Option { elem: payload };
+        let sub = TExpr {
+            ty: view_ty,
+            span,
+            kind: TExprKind::SliceRange { base: place, start: Some(Box::new(start_expr)), end: Some(Box::new(end_expr)), inclusive: false, elem },
+        };
+        let then = TBlock {
+            stmts: Vec::new(),
+            tail: Some(Box::new(TExpr { ty: option_ty, span, kind: TExprKind::Some(Box::new(sub)) })),
+            ty: option_ty,
+            diverges: false,
+        };
+        let otherwise = TBlock {
+            stmts: Vec::new(),
+            tail: Some(Box::new(TExpr { ty: option_ty, span, kind: TExprKind::None { elem: payload } })),
+            ty: option_ty,
+            diverges: false,
+        };
+        Ok(TExpr {
+            ty: option_ty,
+            span,
+            kind: TExprKind::If {
+                cond: Box::new(inside),
+                then,
+                otherwise: Some(Box::new(TExpr { ty: option_ty, span, kind: TExprKind::Block(otherwise) })),
+            },
+        })
+    }
+
     fn check_slice_range(&mut self, base: &ExprTree, index: &ExprTree, mutable: bool, span: Span) -> Result<TExpr, ()> {
         let ExprKind::Range { start, end, inclusive } = &index.kind else {
             unreachable!("check_slice_range is called on a range index only")
@@ -22421,6 +22587,36 @@ self.is_place(base)
         }
         let Some(local) = local else {
             return self.take_option_field(receiver_expr, syntax, span);
+        };
+        let decl = &mut self.locals[local as usize];
+        if decl.moved {
+            let name = decl.name.clone();
+            self.diags.error(Code::USE_OF_MOVED, span, format!("use of moved value: `{name}`"));
+            return Err(());
+        }
+        decl.moved = true;
+        Ok(())
+    }
+
+    /// The receiver of a `Result` method that takes `self` by value. A payload
+    /// that owns nothing is read where it lies; a binding whose payload owns a
+    /// buffer is gone after the call, as a move leaves it; a *field* of a struct
+    /// is refused by name rather than moved, because the payload slot would have
+    /// to be cut and this build cuts `Option`'s slots, not a `Result`'s.
+    fn consume_result_receiver(&mut self, receiver_expr: &TExpr, ty: Ty, local: Option<LocalId>, span: Span) -> Result<(), ()> {
+        if self.copy_on_read(ty) {
+            return Ok(());
+        }
+        let Some(local) = local else {
+            if matches!(receiver_expr.kind, TExprKind::Read { .. }) {
+                refusal(
+                    self.diags,
+                    span,
+                    "an `unwrap_unchecked` on a `Result` that is a field of a struct (the payload slot would have to be cut out of the struct)",
+                );
+                return Err(());
+            }
+            return Ok(());
         };
         let decl = &mut self.locals[local as usize];
         if decl.moved {
@@ -29748,7 +29944,14 @@ self.is_place(base)
                                 });
                                 ((self.locals.len() - 1) as LocalId, held != BindMode::Value)
                             }
-                            PatTree::Tuple { elems, span: tuple_span } => {
+                            // A payload tuple whose elements are a literal and a name is refused
+                            // below by name: a nested pattern has to be *tested* before it binds,
+                            // and this build's lowering binds as it walks, so a rejected `(s, 7)`
+                            // leaves `s` holding a value the arm after it needs. The shapes it can
+                            // answer are the ones that bind nothing to lose.
+                            PatTree::Tuple { elems, span: tuple_span }
+                                if elems.iter().all(|elem| matches!(elem, PatTree::Wild | PatTree::Binding { .. })) =>
+                            {
                                 // `Some((a, b))`: the payload local holds the
                                 // tuple itself (nameless, like `Some(_)`), and
                                 // each element binds its own local, read out
@@ -30314,7 +30517,7 @@ self.is_place(base)
                 let Some(field_tys) = self.variant_field_tys(def, &inst, variant) else { return Err(()) };
                 let layout = self.res.layout(self.slot_def(scrutinee_ty, def)).ok_or(())?.clone();
                 let mut bindings = Vec::with_capacity(fields.len());
-                let nested: Vec<VariantField> = Vec::new();
+                let mut nested: Vec<VariantField> = Vec::new();
                 let mut seen = vec![false; declared.fields.len()];
                 for (written, subpattern) in fields {
                     let found =
@@ -30366,13 +30569,18 @@ self.is_place(base)
                             let local = (self.locals.len() - 1) as LocalId;
                             bindings.push((slot, local, held != BindMode::Value));
                         }
-                        other => {
-                            let (what, span) = match other {
-                                PatTree::Unsupported { what, span } => (what.clone(), *span),
-                                _ => ("a nested pattern".to_owned(), *path_span),
-                            };
-                            refusal(self.diags, span, &what);
+                        // A field whose own pattern is structure — `S { a: 1, b }`,
+                        // `P { inner: Some(x) }` — is read into a local and the
+                        // pattern matched against it, exactly as a tuple element and
+                        // an enum variant's field already are. The field is tested
+                        // where it sits, so the arm matches only the value it names.
+                        PatTree::Unsupported { what, span } => {
+                            refusal(self.diags, *span, what);
                             return Err(());
+                        }
+                        other => {
+                            let field = self.nested_field(other, ty, mode, slot, *path_span)?;
+                            nested.push(field);
                         }
                     }
                 }
@@ -38027,7 +38235,9 @@ impl Finalize<'_> {
             }
             TExprKind::TryOption { operand: value }
             | TExprKind::Ok { value }
-            | TExprKind::OptionUnwrap { value } => self.expr(value, false),
+            | TExprKind::OptionUnwrap { value }
+            | TExprKind::OptionUnwrapUnchecked { value }
+            | TExprKind::ResultUnwrapUnchecked { value } => self.expr(value, false),
             TExprKind::OptionEq { left, right, .. } | TExprKind::OptionOrd { left, right, .. } => {
                 self.expr(left, false);
                 self.expr(right, false);

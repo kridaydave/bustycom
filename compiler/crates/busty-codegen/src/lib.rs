@@ -295,6 +295,15 @@ impl<'a> CodegenItem<'a> {
     /// types.
     fn addressed_defs(&self) -> Result<Vec<DefId>, String> {
         let mut addressed: Vec<DefId> = Vec::new();
+        // A function whose address is written into a `static`'s initialiser is
+        // addressed too, and by nothing else: `AtomicPtr::new(detect as Fn)` names
+        // `detect` once, in data, so a walk over the instructions alone never sees
+        // it and the declaration is emitted with no definition behind it — which the
+        // text arm's assembler reports as `use of undefined value` and the native
+        // encoder hides, because it resolves symbols at link time.
+        for global in self.globals {
+            addressed_of_const(&global.value, &mut addressed);
+        }
         for block in &self.mir.blocks {
             for statement in &block.statements {
                 let rvalue = match statement {
@@ -1206,6 +1215,28 @@ pub(crate) fn global_symbol(item: &CodegenItem<'_>, global: &busty_store::Global
     }
 }
 
+/// Every function's address a constant's data holds: a `static` initialised with one,
+/// and any aggregate or array of them.
+fn addressed_of_const(value: &busty_store::ConstData, out: &mut Vec<DefId>) {
+    use busty_store::ConstData;
+    match value {
+        ConstData::FnAddr(def) => out.push(*def),
+        ConstData::Agg(items) => {
+            for item in items {
+                addressed_of_const(item, out);
+            }
+        }
+        ConstData::Variant(_, items) => {
+            for item in items {
+                addressed_of_const(item, out);
+            }
+        }
+        ConstData::Repeat(value, _) => addressed_of_const(value, out),
+        ConstData::Option(Some(value)) => addressed_of_const(value, out),
+        _ => {}
+    }
+}
+
 /// The row of [`CodegenItem::globals`] a local stands for, when it is a `static`
 /// rather than a frame slot.
 fn global_local(item: &CodegenItem<'_>, local: u32) -> Option<u32> {
@@ -1435,7 +1466,12 @@ fn const_data_ir(
         // the function's own symbol, which the linker resolves. An integer target
         // is refused rather than written, because a number in read-only data is an
         // address that is wrong the moment the program is linked.
-        (Ty::FnPtr(_), ConstData::FnAddr(def)) => Ok(("ptr".to_owned(), format!("@{}", item.symbol_at(*def)))),
+        // A function's address is one word whether the slot is a `fn` pointer or a
+        // raw one: `AtomicPtr::<()>` — memchr's dispatch — holds a `*mut ()` field
+        // initialised with `detect as *mut ()`, and the relocation is the same.
+        (Ty::FnPtr(_) | Ty::RawPtr { .. }, ConstData::FnAddr(def)) => {
+            Ok(("ptr".to_owned(), format!("@{}", item.symbol_at(*def))))
+        }
         // A raw pointer whose initialiser folds to an integer: `static mut T:
         // *mut u8 = 0 as *mut u8;`. `inttoptr` is the one spelling that turns a
         // constant number into a `ptr`, and a pointer whose value is a *symbol*
