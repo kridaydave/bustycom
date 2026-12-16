@@ -1399,6 +1399,7 @@ impl IntMethod {
 enum TextKind {
     Str,
     String,
+    Cow,
     OsStr,
     OsString,
     Path,
@@ -10183,6 +10184,50 @@ self.is_place(base)
     ) -> Option<Result<(Ty, TExprKind), ()>> {
         let left_ty = self.representative(left.ty());
         let right_ty = self.representative(right.ty());
+        // A `Cow<str>` on either side is `Cow`'s own `PartialEq`: the two texts
+        // compared, with no declared `eq` this build can call. The pair table has
+        // already refused the shapes rustc has no impl for (`c == &OsStr`), and an
+        // ordering is left to the caller's refusal by name. A `Cow` under any other
+        // argument (`Cow<[u8]>`) is refused here rather than told it has no
+        // `PartialEq` impl, which is a claim about the library and not true.
+        let text_side = |this: &Self, ty: Ty| this.is_cow(ty) || this.text_kind_of(ty).is_some();
+        if matches!(op, BinOp::Eq | BinOp::Ne)
+            && (self.is_cow(left_ty) || self.is_cow(right_ty))
+            // A pair with a non-text side is still a crate's own
+            // `impl PartialEq<Cow<str>> for MyType`, which the impl lookup below
+            // answers, so `Cow` is not this branch's there.
+            && text_side(self, left_ty)
+            && text_side(self, right_ty)
+        {
+            match (self.text_kind_of(left_ty), self.text_kind_of(right_ty)) {
+                (Some(_), Some(_)) if self.text_pair_comparable(left_ty, right_ty) => {
+                    let left = self.text_operand(span, left);
+                    let right = self.text_operand(span, right);
+                    return Some(Ok(self.text_comparison(op, left, right, span)));
+                }
+                (Some(_), Some(_)) => {
+                    let message = format!(
+                        "can't compare `{}` with `{}`: the standard library has no `PartialEq` impl for that pair",
+                        self.shown(left_ty),
+                        self.shown(right_ty)
+                    );
+                    self.diags.error(Code::BAD_OPERATOR_OPERAND, span, message);
+                    return Some(Err(()));
+                }
+                _ => {
+                    refusal(
+                        self.diags,
+                        span,
+                        &format!(
+                            "a comparison between `{}` and `{}` (this build compares a `Cow` whose own text is `str`)",
+                            self.shown(left_ty),
+                            self.shown(right_ty)
+                        ),
+                    );
+                    return Some(Err(()));
+                }
+            }
+        }
         // Two `Option`s of one payload type compare by tag and then by payload:
         // rustc's `PartialEq` and `PartialOrd` for `Option<T>`, equality and all
         // four orders. The pair is settled here rather than as an arm of the
@@ -10763,6 +10808,9 @@ self.is_place(base)
         let read_place = |checker: &mut Self, expr: &ExprTree| match checker.check_place(expr) {
             Ok((place, ty)) if matches!(checker.representative(ty), Ty::BoxStr) => Some(Some((place, Ty::Str))),
             Ok((place, ty)) if matches!(checker.representative(ty), Ty::String | Ty::Str) => Some(Some((place, ty))),
+            // A `Cow<str>` place is read through its view like a `String`'s buffer,
+            // so `c == c.clone()` borrows `c` rather than moving it first.
+            Ok((place, ty)) if checker.cow_text(ty) => Some(Some((place, ty))),
             Ok(_) => Some(None),
             Err(()) => None,
         };
@@ -10802,6 +10850,7 @@ self.is_place(base)
             }
             match checker.check_expr(expr, None) {
                 Ok(checked) if matches!(checker.representative(checked.ty), Ty::String | Ty::Str) => Some(checked),
+                Ok(checked) if checker.cow_text(checked.ty) => Some(checked),
                 _ => None,
             }
         };
@@ -12189,6 +12238,9 @@ self.is_place(base)
             self.diags.error(Code::BAD_OPERATOR_OPERAND, span, message);
             return Err(());
         }
+        // A `Cow<str>` comparison is `Cow`'s own `PartialEq`, not a declared impl
+        // this build can call; `comparison_call` answers it from the two views.
+        let cow_side = op.is_comparison() && (self.cow_text(left_ty) || self.cow_text(right_ty));
         if op.is_comparison() && self.comparable_by_impl(left_ty, right_ty) {
             self.restore_read_operands([&left, &right], saved_moves.as_deref());
             // A pair the predicate admits and the lowering does not answer — an
@@ -12233,7 +12285,7 @@ self.is_place(base)
         let string_side = self.is_str_or_string(left_ty) || self.is_str_or_string(right_ty);
         let left_reference = self.refers_to_a_string(left_tree, &left);
         let right_reference = self.refers_to_a_string(right_tree, &right);
-        if op.is_comparison() && string_side && ordered {
+        if op.is_comparison() && (string_side || cow_side) && ordered {
             // A side that is a reference to a `String` names itself from the
             // source: the checked type of an inline `&other` is the `&str` view
             // it reads as, and `String == &str` is a pair rustc accepts, so the
@@ -12261,7 +12313,7 @@ self.is_place(base)
             return Err(());
         }
         if op.is_comparison()
-            && (self.is_text_ty(left_ty) || self.is_text_ty(right_ty) || string_side)
+            && (self.is_text_ty(left_ty) || self.is_text_ty(right_ty) || string_side || cow_side)
         {
             self.restore_read_operands([&left, &right], saved_moves.as_deref());
             let shown_left = self.shown(left_ty);
@@ -14757,7 +14809,10 @@ self.is_place(base)
                 _ => None,
             },
             Ty::Ref { def, .. } => kind(def).map(|kind| (kind, true)),
-            Ty::Adt(def) => kind(def).map(|kind| (kind, false)),
+            Ty::Adt(def) => kind(def).map(|kind| (kind, false)).or_else(|| self.cow_text(ty).then_some((TextKind::Cow, false))),
+            // `String::from_utf8_lossy` answers an `App` (`Cow<str>` with its
+            // lifetime still open), and a written `Cow` a resolved `Adt`.
+            Ty::App(_) => self.cow_text(ty).then_some((TextKind::Cow, false)),
             _ => None,
         }
     }
@@ -14781,8 +14836,14 @@ self.is_place(base)
         }
         matches!(
             (left_kind, right_kind),
-            (Str, Str | String | OsStr | OsString | Path)
-                | (String, Str | String | PathBuf)
+            // `Cow<str>` has an impl against `str`, `&str`, `String` and itself
+            // (`PartialEq<str> for Cow`, `PartialEq<&'b str> for Cow`,
+            // `PartialEq<String> for Cow` and the derived `PartialEq`), and the
+            // reverse for the three, in both directions. It has none against the
+            // `std::ffi`/`std::path` four — `c == &OsStr` is `E0277` there.
+            (Str, Str | String | OsStr | OsString | Path | Cow)
+                | (String, Str | String | PathBuf | Cow)
+                | (Cow, Str | String | Cow)
                 | (OsStr, Str | OsStr | OsString | Path | PathBuf)
                 | (OsString, Str | OsStr | OsString | Path | PathBuf)
                 | (Path, Str | OsStr | OsString | Path | PathBuf)
@@ -14996,6 +15057,15 @@ self.is_place(base)
                 place.projections.push(TProjection::Field(0));
                 Some(TExpr { ty: Ty::Str, span, kind: TExprKind::StringView { base: place, bytes: false } })
             }
+            // A `Cow<str>` where a `&str` is wanted — `c == "hello"`, whose
+            // `PartialEq` is `Cow`'s own and compares the text `as_ref` answers
+            // whatever half the value holds. A place is read rather than moved,
+            // because a comparison borrows both sides; a temporary with no place
+            // of its own is the view of the value the call answered.
+            _ if self.cow_text(found.ty) => match place_of(&found) {
+                Some(place) => Some(self.cow_view_of_place(place, found.ty, span)),
+                None => Some(TExpr { ty: Ty::Str, span, kind: TExprKind::CowView { value: Box::new(found) } }),
+            },
             _ => None,
         }
     }
@@ -33369,12 +33439,35 @@ self.is_place(base)
         template == cow && args.len() == 1 && self.representative(args[0]).is_text()
     }
 
+    /// Whether `ty` is a `Cow` of anything at all — `Cow<[u8]>` is a `Cow` this
+    /// build does not compare, and naming that is not the same as naming a
+    /// missing `PartialEq`.
+    fn is_cow(&self, ty: Ty) -> bool {
+        let Some(cow) = self.res.builtins.cow else { return false };
+        self.res.decompose(self.representative(ty)).is_some_and(|(template, _)| template == cow)
+    }
+
     /// The text view of a `Cow<str>` place: the two words `as_ref` answers, built
     /// by the checker because no declared body can write that view. It is what a
     /// `&*cow` and a `cow[..]` are, and it reads the place rather than moving it.
     fn cow_view_of_place(&mut self, place: TPlace, ty: Ty, span: Span) -> TExpr {
         let value = TExpr { ty, span, kind: TExprKind::Read { place } };
         TExpr { ty: Ty::Str, span, kind: TExprKind::CowView { value: Box::new(value) } }
+    }
+
+    /// A comparison operand as the text it compares as: a `Cow<str>` is its
+    /// view, a `String` its buffer, a `&str` itself.
+    fn text_operand(&mut self, span: Span, operand: ComparisonOperand) -> TExpr {
+        if self.cow_text(operand.ty()) {
+            match operand {
+                ComparisonOperand::Place(place, ty) => self.cow_view_of_place(place, ty, span),
+                ComparisonOperand::Value(expr, _) => {
+                    TExpr { ty: Ty::Str, span, kind: TExprKind::CowView { value: Box::new(expr) } }
+                }
+            }
+        } else {
+            operand.text(span)
+        }
     }
 
     /// The text view a slice's base names when it is a `Cow<str>`: the `Cow`
