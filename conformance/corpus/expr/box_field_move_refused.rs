@@ -3,10 +3,12 @@
 // stdout = "x 1\nP 1\n"
 // exit = 0
 //
-// Moving the pointee out of a box that lives in a struct field. rustc moves the
-// field's box into the new binding; this build has no per-field move state, so the
-// parent would keep a box it frees and whose pointee it drops again — a double free
-// of the allocation, not a leak. Refused by name, on the same rule that refuses a field read of an owning value.
+// Moving the pointee out of a box that lives in a struct field. The box itself
+// moves out of the field now (see `items/box_field_move.rs`); what this build has
+// not written is the unboxing that follows, where the value leaves the allocation
+// and the block is released while the parent's slot is still the parent's to cut.
+// Refused by name rather than answered with a copy: the pointee here owns a buffer,
+// and a copy would leave one allocation behind two owners.
 // ---
 struct P {
     v: i64,
