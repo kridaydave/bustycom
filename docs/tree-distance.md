@@ -10,7 +10,7 @@ whose lock file resolves 21 crates from crates.io — `serde`, `serde_derive`,
 `serde_json`, `csv`, `clap`, `anyhow` and their dependencies.
 
 ```
-./scripts/tree_distance.py run --text          # the table below
+./scripts/tree_distance.py run --text          # the summary line and the table
 ./scripts/tree_distance.py run --reps 3        # with a noise reading on the reference
 ```
 
@@ -19,6 +19,53 @@ pull request labelled `heavy`, and uploads `distance-run.json`. It does not run 
 landing: a landing pays `build` and the corpus gate and nothing else (see the `distance`
 job's comment in `.github/workflows/busty.yml`), so the series here is nightly points, not
 one per merge.
+
+## 0. The summary line, and what pins it
+
+One line per run, comparable by reading it (this one is a real measurement, at
+`495cbcab7`, on `poopmachine`):
+
+```
+6 of 22 compiled at 495cbcab7 with --cfg fast_arithmetic="64" --cfg feature="alloc" --cfg feature="clone-impls" --cfg feature="default" --cfg feature="derive" --cfg feature="full" --cfg feature="parsing" --cfg feature="printing" --cfg feature="proc-macro" --cfg feature="result" --cfg feature="serde_derive" --cfg feature="std" --cfg if_docsrs_then_no_serde_core --cfg proc_macro_span_file --cfg proc_macro_span_location --cfg wrap_proc_macro --profile release --jobs 1 and bustc b1c8cff8
+```
+
+`summary.line` in `distance-run.json` carries it, and every token in it is
+**pinned rather than assumed**, because a count with an unpinned rest is what makes
+two censuses incomparable while looking identical:
+
+- **`<sha>`** is the commit the *binary* was built from, read from the build
+  manifest `scripts/build_manifest.py` writes beside it (`head_sha`), and accepted
+  only when that manifest's `binaries[].sha256` equals the sha256 of the file in
+  hand. A binary with no manifest — or one whose manifest describes another build —
+  is reported **`unpinned`** with the reason in `summary.sha_source`; it is never
+  labelled with the checkout's HEAD, which is exactly the guess that lets a binary
+  from one worktree publish the sha of another.
+- **`<flags>`** are the flags cargo passed, taken from the argv cargo actually
+  used, not from the probe table beside them: the union of `--cfg` values over the
+  crates cargo built (so a lock that resolved a crate with a different feature set
+  is a different line), then `--profile` and `--jobs`, which decide what a peak
+  means. They are recorded per crate in `cargo_flags.cfg` with the crates that got
+  each.
+- **`<md5>`** is the binary's own, `bustc.md5` without truncation, beside its
+  sha256, size and mtime.
+- **`tree.lockfile_sha256`** pins the crate *versions* the run measured. Two runs
+  at one sha whose locks resolved `memchr 2.8.3` and `2.8.4` are two different
+  fields, and nothing else in the artifact says so.
+
+The count itself is split, because a total cannot say whose wall stopped a crate:
+
+```
+6 refused this crate's own code, 10 blocked behind another crate's refusal.
+```
+
+`summary.refused_own_code` is the compiler reading that crate's source and
+stopping; `blocked_behind_refusal` is cargo never handing the crate over, so no
+build of it exists and its blocker's wall is the one that matters;
+`refused_arguments` is the compiler refusing the argv cargo handed it (a dummy-span
+diagnostic), which is neither. `refusals` lists the crates in each class, and every
+row carries the same `refusal` field. Counts survive a busy host — this harness
+measures no timing and no memory in that line — while a peak or a ratio taken at
+load above 2.0 does not, which the row's `noise` field says separately.
 
 ## 1. Can cargo drive bustc?
 
@@ -77,6 +124,25 @@ their public surface is methods on types their metadata image cannot spell
 (`itoa` and `ryu`'s `Buffer`, `heck`'s traits), not because the link failed.
 
 ## 2. The scoreboard
+
+**The newest pinned pair, and the one difference between them.** Both binaries were
+built from their own checkout with `scripts/build_manifest.py` beside them, both
+runs used the same locked tree (`tree.lockfile_sha256` `a1d14de3…`), the same
+cargo/rustc (1.100.1), the same `--cfg` set, `--profile release` and `--jobs 1`:
+
+```
+6 of 22 compiled at 495cbcab7 with … and bustc b1c8cff8   6 refused this crate's own code, 10 blocked
+5 of 22 compiled at f78667b97 with … and bustc 5f803c40   7 refused this crate's own code, 10 blocked
+```
+
+The crate that moved is `heck 0.5.0`: compiled at `495cbcab7`, refused in **codegen**
+at `f78667b97` (`a store of 12 bytes into a 8-byte destination (%l43): { i64, i32 } is
+wider than the %l43 it is stored through`), which also moves `clap_derive`'s blocker
+from `proc-macro2` to `heck`. Three other rows stopped later than they did at
+`495cbcab7` — `anyhow`, `clap_builder`, `memchr` — so the field is not simply worse;
+it lost one crate to a codegen regression while three walls moved forward. Both runs
+were taken at load 5–6 with one rep, so the counts are the verdict and the peaks in
+those two artifacts are not a claim.
 
 Measured by the harness, not asserted from a build: `./scripts/tree_distance.py run --jobs 1
 --bustc compiler/target/release/bustc` at `8a7c9454` plus the change that makes an `unsafe` block reach
