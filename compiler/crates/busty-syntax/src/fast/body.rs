@@ -1219,6 +1219,23 @@ impl<'a> Parser<'a> {
         t.kind == Kind::Punct && self.text(t).starts_with('>')
     }
 
+    /// Consume one `<`, splitting a `<<` — which the tokenizer writes as one
+    /// token — so a qualified path that opens on one (`<<V as Vector>::Eq as
+    /// CmpEq>::Mask`) is read exactly as `syn` reads it.
+    fn expect_open_angle(&mut self) -> Result<(), Refusal> {
+        let t = self.cur();
+        if t.kind == Kind::Punct && self.text(t).starts_with('<') {
+            if self.text(t).len() == 1 {
+                self.bump();
+            } else {
+                self.tokens[self.pos] = Token { kind: Kind::Punct, lo: t.lo + 1, hi: t.hi };
+            }
+            Ok(())
+        } else {
+            Err(self.unexpected("`<`"))
+        }
+    }
+
     /// Consume one `>`, splitting a `>>`, `>=` or `>>=` into single `>`s exactly as
     /// `syn` reads type-argument closers.
     fn expect_close_angle(&mut self) -> Result<(), Refusal> {
@@ -1312,8 +1329,9 @@ impl<'a> Parser<'a> {
             Kind::Open(Delim::Bracket) => self.array_or_repeat(),
             Kind::Open(Delim::Brace) => self.block_expr(),
             Kind::Punct if self.cur_text() == "::" => self.path_expr(),
-            // `<T as Trait>::N`: an associated constant read through a trait.
-            Kind::Punct if self.cur_text() == "<" => self.qualified_path_expr(),
+            // `<T as Trait>::N`: an associated constant read through a trait —
+            // and `<<T as A>::B as C>::D::N`, whose opening `<<` is one token.
+            Kind::Punct if self.cur_text().starts_with('<') => self.qualified_path_expr(),
             // A closure with no `move` arrives as a primary starting at `|`/`||`.
             Kind::Punct if matches!(self.cur_text(), "|" | "||") => self.closure_expr(),
             _ => Err(self.unexpected("an expression")),
@@ -1421,9 +1439,14 @@ impl<'a> Parser<'a> {
     /// named, which is a primitive's own constant (`<u16>::BITS`) or an inherent
     /// impl's; `syn` reads both shapes, so a macro argument written either way is
     /// the tree an initialiser already gets.
+    ///
+    /// The path may walk associated types before it reads: `::Mask::first_offset`
+    /// after a qualifier is two items, and `syn` carries the same tail.
     fn qualified_path_expr(&mut self) -> Result<ExprTree, Refusal> {
-        let start = self.pos;
-        self.expect_punct("<")?;
+        // The `<` is read before the split, because a `<<` leaves the second byte
+        // as the token's start and the path's own span begins at the first.
+        let start_lo = self.cur().lo;
+        self.expect_open_angle()?;
         let self_ty = self.ty()?;
         let trait_path = if self.eat_kw("as") {
             let (trait_path, _l, _s) = self.pattern_path()?;
@@ -1435,16 +1458,15 @@ impl<'a> Parser<'a> {
         if !self.eat_punct("::") {
             return Err(self.unexpected("`::`"));
         }
-        let name = self.expect_ident()?.to_owned();
-        let span = self.span_from(start);
-        // More than one item after the trait (`<T as A>::B::C`) is a shape this
-        // build does not read; refuse it by name.
-        if self.at_punct("::") && self.tok(1).kind == Kind::Ident {
-            return Ok(ExprTree { span, kind: ExprKind::Unsupported("the path `<…>::…::…`".to_owned()) });
+        let mut items = vec![self.expect_ident()?.to_owned()];
+        while self.at_punct("::") && self.tok(1).kind == Kind::Ident {
+            self.bump(); // ::
+            items.push(self.expect_ident()?.to_owned());
         }
+        let span = self.span_between(start_lo, self.tokens[self.pos.saturating_sub(1)].hi);
         Ok(ExprTree {
             span,
-            kind: ExprKind::QualifiedPath(Box::new(QualifiedPathExpr { self_ty, trait_path, name, span })),
+            kind: ExprKind::QualifiedPath(Box::new(QualifiedPathExpr { self_ty, trait_path, items, span })),
         })
     }
 
