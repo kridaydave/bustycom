@@ -1291,6 +1291,10 @@ pub struct Reexport {
     pub defs: Vec<DefId>,
 }
 
+/// The crate's tables, empty. `Default` is here for the tests below and for any
+/// caller that has nothing to register yet: a row is added by the pass that reads
+/// it, so an empty bag is a state the type already had — it just had no name.
+#[derive(Default)]
 pub struct Resolution {
     pub modules: ModuleTree,
     /// The `core`/`std` modules this compiler ships, by id: the roots the driver
@@ -2359,6 +2363,11 @@ impl Resolution {
                     (false, true) => format!("&mut dyn {trait_name}{markers}"),
                 }
             }
+            // The object *type* is named by the same trait as a reference to one:
+            // `let d: dyn T = s;` is rustc's `expected `dyn T``, and without this
+            // arm the sentence fell through to `Ty::name`, which has no store and
+            // can only spell `dyn {trait}`.
+            Ty::DynPointee { def, markers } => format!("dyn {}{}", self.trait_name_of(def), markers.suffix()),
             // A container is named by its element under this module's own spelling,
             // so a diagnostic that ends at a field's type reads `[MaybeUninit<u8>; 40]`
             // rather than `[{struct}; 40]`: `Ty::name` renders an element it cannot
@@ -20412,4 +20421,45 @@ pub fn resolve_body(store: &Store, res: &Resolution, owner: DefId, diags: &mut D
 /// copy in the resolver.
 pub fn intern_adt(store: &mut Store, def: DefId) -> TyId {
     store.intern_ty(TyData { kind: TyKind::Adt, arg0: 0, arg1: 0, def })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// One declared trait, as the item pass registers it: a name on a def and
+    /// nothing else. Every other row is the one a `trait` item with no members
+    /// carries.
+    fn a_trait(def: DefId, name: &str) -> TraitDef {
+        TraitDef {
+            def,
+            name: name.to_owned(),
+            methods: Vec::new(),
+            consts: Vec::new(),
+            assoc_types: Vec::new(),
+            supertraits: Vec::new(),
+            prelude: false,
+            builtin: false,
+            auto: false,
+            on_unimplemented: None,
+            foreign: None,
+            methods_read: false,
+        }
+    }
+
+    /// A diagnostic names a trait object by the trait it carries, and the object
+    /// *type* keeps its `dyn` keyword: `let d: dyn Measure = s;` is rustc's
+    /// `expected `dyn Measure``, and a sentence that fell through to the store-free
+    /// `Ty::name` could only say `dyn {trait}` — the placeholder, where the type and
+    /// the trait were both known here.
+    #[test]
+    fn a_trait_object_is_named_by_the_trait_it_carries() {
+        let mut res = Resolution::default();
+        res.traits.push(a_trait(7, "Measure"));
+        let markers = busty_store::AutoTraits::default();
+        assert_eq!(res.ty_name(Ty::DynPointee { def: 7, markers }), "dyn Measure");
+        assert_eq!(res.ty_name(Ty::Dyn { def: 7, mutable: false, owned: false, markers }), "&dyn Measure");
+        assert_eq!(res.ty_name(Ty::Dyn { def: 7, mutable: true, owned: false, markers }), "&mut dyn Measure");
+        assert_eq!(res.ty_name(Ty::Dyn { def: 7, mutable: false, owned: true, markers }), "Box<dyn Measure>");
+    }
 }
