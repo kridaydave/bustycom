@@ -476,6 +476,12 @@ fn clone_value(holder: &str, ty: &TySrc, place: &str) -> Result<String, Refusal>
             // `Box<&str>`, which is not the field's type: the two-word box is the
             // string's, so the copy is the boxed-string constructor.
             Container::Boxed(_) if matches!(inner, TySrc::Str) => format!("Box::from(*{place})"),
+            // `Box<[T]>`: the box owns a block of elements, so its clone is a new
+            // block holding a copy of them. `Box::new` would name a `Box<Box<[T]>>`
+            // and the pointee is an unsized value with no read of its own, so the
+            // copy is the boxed slice's constructor over a view of what the box
+            // holds.
+            Container::Boxed(_) if matches!(inner, TySrc::Slice { .. }) => format!("Box::from(&{place}[..])"),
             Container::Boxed(_) => format!("Box::new({})", clone_value(holder, inner, &format!("(*{place})"))?),
             Container::Array(_, len) => {
                 // A text element is borrowed into a local before its view is
