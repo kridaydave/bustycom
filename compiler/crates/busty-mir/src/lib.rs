@@ -99,6 +99,10 @@ pub struct MirBody {
     pub params: u32,
     pub blocks: Vec<BasicBlock>,
     pub literals: Vec<Literal>,
+    /// The promoted constants this body reads: type and value, one row each, placed
+    /// in read-only data by the emitter. A `const` has no storage of its own, so
+    /// the value travels with the body that named it.
+    pub consts: Vec<(Ty, busty_store::ConstData)>,
     /// What a panic unwinding through this frame releases, in the order it
     /// releases them: every *binding* whose value owns something, newest first,
     /// which is rustc's drop order, and every temporary a statement registered —
@@ -373,6 +377,13 @@ pub enum Rvalue {
     /// are read-only data, so two bodies that hold the same bytes hold one
     /// global.
     BytesLit { index: u32, len: u64 },
+    /// A promoted constant: `consts[index]` is its type and its value, and the
+    /// value is placed in read-only data rather than built in a slot. It is how a
+    /// reference-typed `const` read in a body keeps the address rustc gives it —
+    /// `const NAMES: &[&str] = &["a", "b"]` read twice is one read-only array, and
+    /// a slot in the frame would be a different address per read and gone at the
+    /// end of the statement.
+    ConstLit { index: u32 },
     /// `Vec::new()`: no buffer, no length, no capacity.
     VecNew { elem: ElemTy },
     /// `Vec::with_capacity(n)`: a buffer with room for `n` elements, nothing live
@@ -650,6 +661,7 @@ fn operands_of(rvalue: &Rvalue) -> Vec<&Operand> {
         | Rvalue::ElementLen { .. }
         | Rvalue::StrLit { .. }
         | Rvalue::BytesLit { .. }
+        | Rvalue::ConstLit { .. }
         | Rvalue::StrCharStep { .. }
         | Rvalue::StringNew
         | Rvalue::StringView(_)
@@ -761,6 +773,7 @@ pub fn build(store: &Store, res: &Resolution, checked: &CheckedBody, body: BodyI
             params: checked.params.len() as u32,
             blocks: vec![BasicBlock::default()],
             literals: Vec::new(),
+            consts: Vec::new(),
             unwind: Vec::new(),
         },
         current: 0,
@@ -2654,6 +2667,15 @@ impl Builder<'_> {
             TExprKind::Str(text) => {
                 self.mir.literals.push(Literal::data(text.as_bytes().to_vec()));
                 Ok(Operand::Str(self.mir.literals.len() as u32 - 1))
+            }
+            // A reference-typed constant: the value is placed in read-only data
+            // and the operand is that address, so nothing is built in the frame.
+            TExprKind::ConstData(data) => {
+                self.mir.consts.push((expr.ty, data.clone()));
+                let index = self.mir.consts.len() as u32 - 1;
+                let temp = self.temp(expr.ty);
+                self.assign(temp, Rvalue::ConstLit { index });
+                Ok(Operand::Copy(temp))
             }
             TExprKind::Try { operand, ok, err } => self.lower_try(expr, operand, *ok, *err),
             TExprKind::Float(value) => Ok(Operand::Float(*value, expr.ty)),
@@ -7546,7 +7568,7 @@ pub fn borrow_check(mir: &mut MirBody, diags: &mut Diags) -> bool {
                             }
                         }
                         Rvalue::StringView(place) => read.push(place.local),
-                        Rvalue::StrLit { .. } | Rvalue::BytesLit { .. } => {}
+                        Rvalue::StrLit { .. } | Rvalue::BytesLit { .. } | Rvalue::ConstLit { .. } => {}
                         Rvalue::VecNew { .. } => {}
                         Rvalue::VecWithCapacity { cap, .. } => read.extend(operand_local(cap)),
                         Rvalue::Capacity(place) | Rvalue::Pop(place) | Rvalue::PopFront(place) => {

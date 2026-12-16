@@ -11478,7 +11478,13 @@ pub fn register(
             // it starts with is data in the object, and every body that names the
             // static reads that one place. A `const` is the value itself and needs
             // no storage.
-            let (folded, fold_refusal) = match c.is_static {
+            // A `const` whose type is a reference and whose initialiser names a
+            // value — `&["a", "b"]`, `&7` — has no storage of its own, and rustc
+            // promotes the value into read-only data at every use. Folding it here
+            // is what lets the checker hand its reads that value instead of a
+            // temporary a body would build on its stack.
+            let placeable = c.is_static || (is_reference_ty(ty) && !matches!(ty, Ty::Str));
+            let (folded, fold_refusal) = match placeable {
                 false => (None, None),
                 true => {
                     let mut seen = vec![*def];
@@ -20159,6 +20165,12 @@ fn const_value(
     let value = constant.value.as_ref().and_then(|expr| const_expr(module, store, res, expr, self_ty, seen));
     seen.pop();
     value
+}
+
+/// Whether a type's value is an address rather than the value itself: the shapes a
+/// `static` or a `const` may hold as a reference to read-only data.
+fn is_reference_ty(ty: Ty) -> bool {
+    matches!(ty, Ty::Ref { .. } | Ty::RefTo { .. } | Ty::PrimRef { .. } | Ty::Slice { .. })
 }
 
 /// The type a constant path's qualifier names, when registration can name it
