@@ -22418,14 +22418,17 @@ self.is_place(base)
     /// refused by name — rustc's answer there is E0507, and this build's copy out
     /// of a reference would be a second owner of the buffer.
     fn read_user_index(&mut self, call: TExpr, span: Span) -> Result<TExpr, ()> {
+        let output = self.fmt_subject(call.ty);
         // A read *context* — a formatting argument, a method's receiver — borrows
         // where the element sits, and an `Index` call's `&Self::Output` is already
         // that borrow: `s[0].len()` and `format!("{}", s[0])` are rustc's reads,
         // and copying a `String` out of one would be a second owner of the buffer.
-        if self.place_base == 0 && std::mem::take(&mut self.borrow_element) {
+        // The context is taken only where the copy is the thing that cannot be
+        // made: an output a copy is safe for is read by copy, so `s[0] + 1` and
+        // `s[0] == 5` are the value rustc reads and not a `&T` in an operator.
+        if self.owns_a_read_value(output) && self.place_base == 0 && std::mem::take(&mut self.borrow_element) {
             return Ok(call);
         }
-        let output = self.fmt_subject(call.ty);
         if self.owns_a_read_value(output) {
             refusal(
                 self.diags,
