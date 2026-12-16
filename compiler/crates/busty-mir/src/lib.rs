@@ -1075,6 +1075,9 @@ fn pattern_moves_owned(store: &Store, locals: &[Ty], pattern: &TPat) -> bool {
         // The pointee a reference pattern binds into a local is `Copy` — the
         // checker admits nothing else — so the reference keeps its owner.
         TPat::RefDeref { inner, .. } => pattern_moves_owned(store, locals, inner),
+        // `x @ P` binds the whole value into a local and matches `P` against the
+        // same place, so the binding's own type is what takes the value over.
+        TPat::At { local, inner } => owns(local) || pattern_moves_owned(store, locals, inner),
         // Every alternative binds the same locals out of the same value, so an
         // or-pattern takes the value over when any alternative does.
         TPat::Or(alternatives) => alternatives.iter().any(|alternative| pattern_moves_owned(store, locals, alternative)),
@@ -6739,6 +6742,26 @@ impl Builder<'_> {
                 self.lower_pattern(inner, &held, on_match, on_fail)?;
                 Ok(())
             }
+            // `x @ P`: `P`'s tests are what decide whether the value matches — the
+            // binding adds none — and `P`'s bindings are read out of the place
+            // before the name is copied, because that copy is what empties the
+            // place a name bound first would leave empty. A `P` that takes an
+            // owning part out of the value is refused by the checker, so every
+            // read here copies words the name then becomes the only owner of.
+            TPat::At { local, inner } => {
+                let after = self.new_block();
+                self.lower_pattern(inner, place, after, on_fail)?;
+                self.switch_to(after);
+                self.assign(Local(*local), Rvalue::Use(Operand::Copy(place.local)));
+                let ty = self.mir.locals.get(*local as usize).copied().unwrap_or(Ty::Unit);
+                if releases_on_drop(self.store, ty) {
+                    self.set_flag(Local(*local), true);
+                }
+                self.empty_moved_place(place, ty);
+                self.terminate(Terminator::Goto(on_match));
+                self.switch_to(on_fail);
+                Ok(())
+            }
             // `Some(A | B)`: the payload is read out of the option into a local and
             // the nested pattern is matched against that local, so the value has
             // one owner and the alternatives have a place to be compared in.
@@ -6889,6 +6912,12 @@ impl Builder<'_> {
                 let extra = self.pattern_tests_deep(inner, &held_place);
                 cond = self.both_tests(cond, extra);
             }
+            // `x @ P`: the bound name adds no test of its own, so every test is
+            // `P`'s, made against the value itself.
+            TPat::At { inner, .. } => {
+                let extra = self.pattern_tests_deep(inner, place);
+                cond = self.both_tests(cond, extra);
+            }
             _ => {}
         }
         cond
@@ -7003,6 +7032,10 @@ impl Builder<'_> {
                 let Some(combined) = combined else { return None };
                 self.assign(yes, Rvalue::Use(combined));
             }
+            // `x @ P` binds nothing that changes whether the value matches: the
+            // test is `P`'s, made against the same place — a bare binding would
+            // have no test at all.
+            TPat::At { inner, .. } => return self.pattern_test(inner, place),
         }
         Some(Operand::Copy(yes))
     }
@@ -7069,6 +7102,9 @@ impl Builder<'_> {
             // name (`E0507`), so every binding under this arm is a copy.
             TPat::RefDeref { .. } => false,
             TPat::Slice { bindings, .. } => bindings.iter().any(|(_, _, local)| takes(local)),
+            // The name holds the whole value; the checker refuses a sub-pattern
+            // that takes an owning part out of it, so the binding is the question.
+            TPat::At { local, inner } => takes(local) || self.pattern_takes_payload(inner),
             TPat::Or(alternatives) => alternatives.iter().any(|alternative| self.pattern_takes_payload(alternative)),
             TPat::Wild | TPat::Bool(_) | TPat::Str(_) | TPat::Int { .. } | TPat::IntRange { .. } | TPat::OptionNone => false,
         }
@@ -7224,6 +7260,11 @@ impl Builder<'_> {
                 bind(self, Local(*local), Rvalue::Use(Operand::Copy(scrutinee_local)));
                 let ty = self.mir.locals.get(*local as usize).copied().unwrap_or(Ty::Unit);
                 self.empty_moved_place(place, ty);
+            }
+            // `lower_pattern` binds the name itself, after `P`'s own bindings and
+            // for the reason it gives there, so no `@` reaches this walk.
+            TPat::At { .. } => {
+                unreachable!("lower_pattern binds an `@` name itself, after the sub-pattern")
             }
             TPat::Variant { bindings, .. } => {
                 for (index, local, by_ref) in bindings {
