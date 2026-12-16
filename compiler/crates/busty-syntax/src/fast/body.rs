@@ -2084,24 +2084,13 @@ impl<'a> Parser<'a> {
         Ok(PatTree::Or { alternatives, span: self.span_from(start) })
     }
 
-    fn pattern_single(&mut self) -> Result<PatTree, Refusal> {
-        let start = self.pos;
-        // `&P` / `&mut P`: a reference pattern. `mut` here is the reference's,
-        // not the binding's (`&mut b` binds a value through a mutable reference),
-        // so it is eaten before the inner pattern is read — otherwise `&mut b`
-        // would parse as a reference over a mutable binding.
-        if self.at_punct("&") {
-            self.bump();
-            let mutable = self.eat_kw("mut");
-            let pattern = self.pattern_single()?;
-            return Ok(PatTree::Reference { pattern: Box::new(pattern), mutable, span: self.span_from(start) });
-        }
-        // `_` is lexed as an identifier (it is an identifier in the Rust grammar),
-        // so the wildcard is matched by text, not as punctuation.
-        if self.cur().kind == Kind::Ident && self.cur_text() == "_" {
-            self.bump();
-            return Ok(PatTree::Wild);
-        }
+    /// The binding mode in front of a pattern's name: `mut`, `ref`, or `ref mut`,
+    /// answering whether the binding is `mut` and — when it is `ref` — whether
+    /// the reference it holds is mutable. A struct pattern's field writes it in
+    /// two places, and both read it here: the long form `S { a: ref mut b }`
+    /// takes it in front of the pattern after the colon, and the shorthand
+    /// `S { ref mut a }` takes it in front of the field's own name.
+    fn binding_mode(&mut self) -> (bool, Option<bool>) {
         let mut mutable = false;
         if self.at_kw("mut") {
             self.bump();
@@ -2128,6 +2117,28 @@ impl<'a> Parser<'a> {
             }
             by_ref = Some(borrow_mut);
         }
+        (mutable, by_ref)
+    }
+
+    fn pattern_single(&mut self) -> Result<PatTree, Refusal> {
+        let start = self.pos;
+        // `&P` / `&mut P`: a reference pattern. `mut` here is the reference's,
+        // not the binding's (`&mut b` binds a value through a mutable reference),
+        // so it is eaten before the inner pattern is read — otherwise `&mut b`
+        // would parse as a reference over a mutable binding.
+        if self.at_punct("&") {
+            self.bump();
+            let mutable = self.eat_kw("mut");
+            let pattern = self.pattern_single()?;
+            return Ok(PatTree::Reference { pattern: Box::new(pattern), mutable, span: self.span_from(start) });
+        }
+        // `_` is lexed as an identifier (it is an identifier in the Rust grammar),
+        // so the wildcard is matched by text, not as punctuation.
+        if self.cur().kind == Kind::Ident && self.cur_text() == "_" {
+            self.bump();
+            return Ok(PatTree::Wild);
+        }
+        let (mutable, by_ref) = self.binding_mode();
         let literal_start = self.pos;
         // `-1`: a negated literal is one literal in a pattern, exactly as rustc
         // reads it. A `-` before anything else stays a pattern this layer does
@@ -2275,12 +2286,30 @@ impl<'a> Parser<'a> {
                     self.eat_punct(",");
                     break;
                 }
+                // The binding mode belongs to the shorthand and is written in
+                // front of the field's own name, exactly as it is written in
+                // front of the name the long form binds: `S { mut a }` binds
+                // `a` mutably and `S { ref mut a }` binds a mutable reference
+                // to it.
+                let field_start = self.pos;
+                let (mutable, by_ref) = self.binding_mode();
                 let fname_tok = self.cur();
                 let fname = self.expect_ident()?.to_owned();
                 let p = if self.eat_punct(":") {
+                    // A field that is renamed reads its pattern after the
+                    // colon, and the modifier is the *pattern's*, not the
+                    // field's: rustc refuses `S { ref mut a: b }` and asks for
+                    // the modifier after the colon rather than reading the
+                    // written one as a prefix of the member.
+                    if mutable || by_ref.is_some() {
+                        return Err(Refusal {
+                            span: self.span_from(field_start),
+                            message: "a binding mode in front of a struct pattern field that is renamed".to_owned(),
+                        });
+                    }
                     self.pattern()?
                 } else {
-                    PatTree::Binding { name: fname.clone(), mutable: false, by_ref, span: self.tok_span(fname_tok) }
+                    PatTree::Binding { name: fname.clone(), mutable, by_ref, span: self.tok_span(fname_tok) }
                 };
                 fields.push((fname, p));
                 if !self.eat_punct(",") {
@@ -3307,5 +3336,68 @@ mod tests {
                 "{body}: the trailer must attach: {tail:?}"
             );
         }
+    }
+
+    /// The first struct pattern a body's tail holds, so a test can read the
+    /// binding a shorthand field made rather than the whole tree.
+    fn struct_field(body: &str, field: &str) -> (bool, Option<bool>) {
+        use crate::{MatchExpr, PatTree};
+        let body_tree = parse_body(body, FileId(0), 0).unwrap_or_else(|e| panic!("{body} must parse: {}", e.message));
+        let tail = body_tree.tail.as_ref().unwrap_or_else(|| panic!("{body} must have a tail"));
+        let ExprKind::Match(matched) = &tail.kind else { panic!("{body}: the tail must be the match: {tail:?}") };
+        let MatchExpr { arms, .. } = &**matched;
+        for arm in arms {
+            if let PatTree::Struct { fields, .. } = &arm.pattern {
+                for (name, sub) in fields {
+                    if name == field {
+                        let PatTree::Binding { mutable, by_ref, .. } = sub else {
+                            panic!("{body}: field `{field}` is not a binding: {sub:?}")
+                        };
+                        return (*mutable, *by_ref);
+                    }
+                }
+            }
+        }
+        panic!("{body}: no struct pattern binds `{field}`");
+    }
+
+    /// A struct pattern's shorthand field writes its binding mode in front of the
+    /// field's own name — `S { mut a }`, `S { ref a }`, `S { ref mut a }` — and
+    /// the mode lands on the binding the shorthand makes, as the long form's does
+    /// behind the colon. Before this the fast front end read the field name, then
+    /// expected `:` or `,` and refused the whole body with
+    /// ``expected `}`, found `a` `` on a shape `syn` parses and rustc accepts.
+    #[test]
+    fn a_shorthand_field_carries_its_binding_mode() {
+        for (body, field, mutable, by_ref) in [
+            ("{ match s { S { mut a } => a } }", "a", true, None),
+            ("{ match s { S { ref a } => *a } }", "a", false, Some(false)),
+            ("{ match s { S { ref mut a } => *a } }", "a", true, Some(true)),
+            ("{ match s { S { a: mut b } => b } }", "a", true, None),
+            ("{ match s { S { a: ref mut b } => *b } }", "a", true, Some(true)),
+        ] {
+            assert_eq!(struct_field(body, field), (mutable, by_ref), "{body}");
+        }
+    }
+
+    /// The reverse: a shorthand field takes its mode and then its name and
+    /// nothing else, so a token where the name should be is still refused, and a
+    /// mode in front of a renamed field is refused by name rather than read as a
+    /// prefix of the member — rustc answers `S { ref mut a: b }` with
+    /// ``expected `,` `` and asks for the modifier after the colon.
+    #[test]
+    fn a_shorthand_field_refuses_what_follows_no_name() {
+        for body in [
+            "{ match s { S { mut } => 1 } }",
+            "{ match s { S { mut a b } => a } }",
+            "{ match s { S { ref mut a: b } => b } }",
+            "{ match s { S { ref a: b } => b } }",
+        ] {
+            assert!(refusal(body).is_some(), "{body} must be refused");
+        }
+        assert_eq!(
+            refusal("{ match s { S { ref mut a: b } => b } }").map(|r| r.message),
+            Some("a binding mode in front of a struct pattern field that is renamed".to_owned()),
+        );
     }
 }
