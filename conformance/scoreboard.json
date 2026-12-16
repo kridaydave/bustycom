@@ -3,31 +3,31 @@
   "interface": "cargo build with RUSTC naming bustc, then run both binaries",
   "subject": {
     "corpus": "conformance/corpus",
-    "cases": 2045,
-    "sha256": "d894c423f45a5782360c5b3699c6ce122da6db9cb7c60f7b4b0ea7b299845f69"
+    "cases": 2047,
+    "sha256": "056309a7b0eca4690923c5db3b862537c13cf0f0a70a27b194f357e78f4feae7"
   },
   "compilers": {
     "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
     "cargo": "cargo 1.100.1 (3acc79c0c 2026-11-05)",
     "bustc": "rustc 1.99.0 (busty compiler 0.1.0)",
-    "bustc_sha256": "f9cad5945adb4c7d"
+    "bustc_sha256": "ae97042a8a9417ec"
   },
-  "host": "ip-10-0-131-210",
+  "host": "runnervmdxvd2",
   "binary": {
     "path": "compiler/target/debug/bustc",
-    "md5": "b5cbaf7f0c8b120f8039e5a52084c889",
-    "written": "2026-12-16T19:45:34Z",
-    "newest_source": "2026-12-16T19:45:05Z",
+    "md5": "18944e4b6c307795390f1500ae1a043d",
+    "written": "2026-12-16T20:26:18Z",
+    "newest_source": "2026-12-16T20:25:31Z",
     "stale": false
   },
-  "measured_at": "2026-12-16T19:56:40Z",
-  "run_s": 661.3,
+  "measured_at": "2026-12-16T20:41:00Z",
+  "run_s": 870.6,
   "totals": {
-    "cases": 2045,
-    "passed": 1944,
-    "refused": 101,
+    "cases": 2047,
+    "passed": 1945,
+    "refused": 102,
     "failed": 0,
-    "passed_behaviour": 1500,
+    "passed_behaviour": 1501,
     "passed_diagnostic": 444,
     "passed_promoted": 0
   },
@@ -69,9 +69,9 @@
     },
     {
       "category": "crate",
-      "cases": 223,
+      "cases": 224,
       "passed": 209,
-      "refused": 14,
+      "refused": 15,
       "failed": 0
     },
     {
@@ -97,8 +97,8 @@
     },
     {
       "category": "fmt",
-      "cases": 84,
-      "passed": 78,
+      "cases": 85,
+      "passed": 79,
       "refused": 6,
       "failed": 0
     },
@@ -4570,6 +4570,32 @@
         "stdout_sha256": "74bf0764df816ba28ed0cb35ede4152878f05e6b5adaf910522fdc5a2e47ba3a",
         "exit": 0
       }
+    },
+    {
+      "case": "conformance/corpus/crate/std_any_trait_refused.rs",
+      "category": "crate",
+      "kind": "refuse",
+      "verdict": "refused",
+      "rustc": {
+        "status": "ran",
+        "code": null,
+        "codes": [],
+        "stdout": "true\n",
+        "stdout_sha256": "a17fcf0a2f50e2d495e4f90ce263410edc183add6c62699a2facbccf60410f74",
+        "exit": 0
+      },
+      "busty": {
+        "status": "refused",
+        "code": "BUSTY002",
+        "codes": [
+          "BUSTY002"
+        ],
+        "stdout": null,
+        "stdout_sha256": null,
+        "exit": null
+      },
+      "refusal": "BUSTY002",
+      "refusal_message": "an import of `std::any::Any` is not implemented in this build: `core::any` ships as a module and `Any` is not built in it yet \u2014 the trait rustc impls for every `'static` type by one blanket row, and this build's method lookup answers `(&x).type_id()` with the reference's own row where rustc answers the payload's, so the trait has to wait on rustc's receiver rule (a `&T` receiver naming `Self = T` before `Self = &T`) and on `dyn Any`'s inherent `downcast_ref` \u2014 a blanket row without the first is a wrong `TypeId`, which is a worse answer than a missing name"
     },
     {
       "case": "conformance/corpus/crate/std_binaryheap.rs",
@@ -24785,6 +24811,28 @@
         "codes": [],
         "stdout": "MatchedArg { indices: [0, 2], vals: [[AnyValue(one), AnyValue(other)], []], raw_vals: [[\"a\", \"bb\"]] }\nMatchedArg { indices: [], vals: [], raw_vals: [] }\nGrid([[1, 2], []])\nSlots { rows: [Some(\"x\"), None] }\nEmpty\n",
         "stdout_sha256": "5921fcae4f9510d0f103065114e71ce06850128258e9e815a115b56fa4dd036b",
+        "exit": 0
+      }
+    },
+    {
+      "case": "conformance/corpus/fmt/derive_debug_option_reference.rs",
+      "category": "fmt",
+      "kind": "pass",
+      "verdict": "passed",
+      "rustc": {
+        "status": "ran",
+        "code": null,
+        "codes": [],
+        "stdout": "Holder { opt: Some(S { n: 7 }) }\nHolder { opt: None }\nSome(3)\n",
+        "stdout_sha256": "97b80e2915a2422ab8cd8441172f070ff91ea26950d4d063c4bd9d3ef2120e61",
+        "exit": 0
+      },
+      "busty": {
+        "status": "ran",
+        "code": null,
+        "codes": [],
+        "stdout": "Holder { opt: Some(S { n: 7 }) }\nHolder { opt: None }\nSome(3)\n",
+        "stdout_sha256": "97b80e2915a2422ab8cd8441172f070ff91ea26950d4d063c4bd9d3ef2120e61",
         "exit": 0
       }
     },
@@ -47432,8 +47480,8 @@
   ],
   "notes": "stdout is compared byte for byte and rendered here with backslash escapes; `exit` is the status the program's binary reports \u2014 an exit code, or the negative number a run reports for a signal, `-6` for `SIGABRT`. `refused` means busty stopped with `BUSTY002` (the surface is not implemented) and emitted nothing, so nothing was claimed about its behaviour; for a `pass` case a refusal under any other code is `failed`, while an `error` case's whole demand is that the program be refused. `failed` is a bug in one of the two compilers or a stale case \u2014 `reason` says which, and `corpus-invalid` is a defect in this corpus rather than in busty.",
   "gate": {
-    "min_cases": 2045,
-    "min_passed": 1944,
+    "min_cases": 2047,
+    "min_passed": 1945,
     "slack": {
       "cases": 0,
       "passed": 0
