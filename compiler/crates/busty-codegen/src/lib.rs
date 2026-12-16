@@ -295,6 +295,15 @@ impl<'a> CodegenItem<'a> {
     /// types.
     fn addressed_defs(&self) -> Result<Vec<DefId>, String> {
         let mut addressed: Vec<DefId> = Vec::new();
+        // A function whose address is written into a `static`'s initialiser is
+        // addressed too, and by nothing else: `AtomicPtr::new(detect as Fn)` names
+        // `detect` once, in data, so a walk over the instructions alone never sees
+        // it and the declaration is emitted with no definition behind it — which the
+        // text arm's assembler reports as `use of undefined value` and the native
+        // encoder hides, because it resolves symbols at link time.
+        for global in self.globals {
+            addressed_of_const(&global.value, &mut addressed);
+        }
         for block in &self.mir.blocks {
             for statement in &block.statements {
                 let rvalue = match statement {
@@ -1197,6 +1206,28 @@ impl Backend for LlvmBackend {
 /// one place for the whole program.
 pub(crate) fn global_symbol(item: &CodegenItem<'_>, def: busty_store::DefId) -> String {
     format!("{}.static.{}", item.prefix, def)
+}
+
+/// Every function's address a constant's data holds: a `static` initialised with one,
+/// and any aggregate or array of them.
+fn addressed_of_const(value: &busty_store::ConstData, out: &mut Vec<DefId>) {
+    use busty_store::ConstData;
+    match value {
+        ConstData::FnAddr(def) => out.push(*def),
+        ConstData::Agg(items) => {
+            for item in items {
+                addressed_of_const(item, out);
+            }
+        }
+        ConstData::Variant(_, items) => {
+            for item in items {
+                addressed_of_const(item, out);
+            }
+        }
+        ConstData::Repeat(value, _) => addressed_of_const(value, out),
+        ConstData::Option(Some(value)) => addressed_of_const(value, out),
+        _ => {}
+    }
 }
 
 /// The row of [`CodegenItem::globals`] a local stands for, when it is a `static`
