@@ -296,7 +296,7 @@ def publish(run, note, subject=SUBJECT, branch=BRANCH, moved=None, run_url=None,
     if code == 0 and number:
         code, out = run(["gh", "pr", "comment", number, "--body",
                          body_of(run_url, head, measured, built=built, verdict=verdict,
-                                 promoted=promoted, base=base)])
+                                 promoted=promoted, retired=retired, base=base)])
         if code != 0:
             note("::error::cannot comment on PR #%s: %s" % (number, out.strip()[:300]))
             return 2
