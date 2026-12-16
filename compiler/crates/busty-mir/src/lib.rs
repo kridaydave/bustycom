@@ -2209,7 +2209,7 @@ impl Builder<'_> {
                     // `ref mut` into a copy writes the copy, and `let Pair { n:
                     // ref mut v } = w.p;` would leave `w.p.n` at its old value.
                     let read_place = match (&init.kind, pattern_borrows(pattern)) {
-                        (TExprKind::Read { place }, true) => Some(self.place(place)),
+                        (TExprKind::Read { place } | TExprKind::Move { place }, true) => Some(self.place(place)),
                         _ => None,
                     };
                     let (scrutinee_local, own_temp) = match (&init.kind, reads_only, &read_place) {
@@ -6753,8 +6753,13 @@ impl Builder<'_> {
         // field alone, and a `ref` that outlived the statement named storage the
         // copy's release had already freed.
         let borrows = arms.iter().any(|arm| pattern_borrows(&arm.pattern));
+        // A value taken out of a place and a value read from one name the same
+        // storage, so a pattern that borrows matches it in both spellings: a
+        // `Some(ref v)` over an option whose payload owns something is read as a
+        // move, and the borrow has to be of the field rather than of a copy the
+        // statement would release.
         let read_place = match (&scrutinee.kind, borrows) {
-            (TExprKind::Read { place }, true) => Some(self.place(place)),
+            (TExprKind::Read { place } | TExprKind::Move { place }, true) => Some(self.place(place)),
             _ => None,
         };
         let reads_only = matches!(scrutinee.kind, TExprKind::Local(_)) && !moved_out;

@@ -1,0 +1,232 @@
+# The differential probe
+
+The conformance gate measures the corpus, not the language: `failed` counts rows the
+corpus names, so a wrong answer on a shape nobody wrote a row for is a **missing**
+row, not a failing one. Two of 16 Dec's worst defects lived through
+`ok: true, failed: 0` — `"abc".chars().collect::<String>()` building a `Vec<char>`
+(#1151), and `impl Num for S` accepted for a non-`Copy` `S` (#1140). Every wrong
+answer found that day was found the same way: somebody wrote five lines, compiled
+them with both compilers, and diffed. `scripts/differential.py` is that loop,
+standing, over a directory of ordinary programs.
+
+```
+./scripts/differential.py --text
+./scripts/differential.py --selfcheck --text          # prove it can still fail
+./scripts/differential.py --filter string --text      # one family only
+./scripts/differential.py --valgrind none --text      # a host without valgrind
+./scripts/differential.py --bustc compiler/target/release/bustc --keep ~/.capy/work/tmp/probe-run
+```
+
+Exit 0 when every program agreed, 3 when at least one diverged, 2 on bad input. A
+divergence is something to look at, not a verdict on the compiler — see
+[§5](#5-this-is-not-a-gate).
+
+## 1. What one run does
+
+For each program in `compiler/probe/` (a `.rs` file, or a directory with `main.rs`):
+
+1. Copy it into a scratch tree, one copy per arm.
+2. `bustc prog.rs -o prog` and `rustc -C overflow-checks=off prog.rs -o prog`.
+3. Run both binaries and compare the four things in [§2](#2-the-four-comparison-rules).
+4. Report only what differs, plus the binary each arm was.
+
+A run of the 16 seed programs on master `378d960` (`bustc` release md5
+`b99ca7166efdbb02869da77cec3ba074`, `--print busty-backend` = `native`, its mtime newer than
+every `.rs` under `compiler/crates` and `compiler/slice`):
+
+```
+17 programs, 15 ran under both, 2 diverged (2 build)
+borrow_pattern           build   bustc did not compile a program rustc compiles
+    bustc {"refused": "error[E0614]: type `i32` cannot be dereferenced", "status": {"exit": 1}}
+    rustc {"compiled": true}
+filter_reference_param   build   bustc did not compile a program rustc compiles
+    bustc {"refused": "error[E0614]: type `char` cannot be dereferenced", "status": {"exit": 1}}
+    rustc {"compiled": true}
+```
+
+## 2. The four comparison rules
+
+Each one is here because a defect of exactly that shape shipped.
+
+| rule | what is compared | the defect it exists for |
+| --- | --- | --- |
+| **stdout** | the exact bytes each program prints | `"abc".chars().collect::<String>()` printing `['a','b','c']` where rustc prints `abc` (#1151) — a plausible-looking wrong answer |
+| **exit** | the status, or the signal that ended the program | a program that prints the right first line and then segfaults is a defect; #1134's `trim`, #1146's assignment and #1138's double free were all that shape |
+| **stderr** | the first *non-blank* line of the run's own stderr | a panic on the way out. The first line is skipped over blanks because a Rust panic writes `\nthread 'main' panicked at …`: the literally first line of a program that printed correct output and then aborted is the empty string, which agrees with a clean run |
+| **memory** | `definitely lost` blocks and valgrind's `ERROR SUMMARY`, per arm | #1138's double free printed correct text before aborting. Text alone called it a pass |
+
+The memory rule compares the two arms' *lost blocks* and *error counts*, never their
+total allocation counts: rustc's own std keeps two blocks reachable at exit for its
+stdout buffer (`in use at exit: 548 bytes in 2 blocks`, all `still reachable`), so a
+cross-arm alloc count reports the runtime's bookkeeping on every program and says
+nothing about the program. A program that leaks on purpose leaks the same way under
+both compilers, compares equal, and stays out of the report.
+
+### The arm command lines
+
+`bustc prog.rs -o prog`, never a bare compile plus a hand `cc` link: the object has no
+`main`, and a hand link reports `undefined reference` that reads as a codegen bug.
+
+`rustc -C overflow-checks=off prog.rs -o prog` is the one place the arms are not
+identical. This build documents that it wraps on overflow and says so at every compile
+(`warning: overflow checks are accepted and not emitted`), so with justice's default
+`rustc` panics where `bustc` wraps — a known, documented gap that would otherwise wear
+a divergence's shape on every overflowing program and hide the unknown ones.
+
+### Never compile beside the corpus
+
+`bustc` writes `busty_out.objN/` beside its input. That directory is gitignored, so
+nothing in the working tree shows it, and the next `conformance.py --gate` fails the
+whole run with `cannot be read as UTF-8 source`. Every program is compiled from a
+copy, and the run asserts afterwards that the corpus directory gained no
+`busty_out.obj*` — if it did, the run refuses (exit 2) instead of reporting.
+
+## 3. The self-check: prove the rules still fire
+
+A harness that reports nothing is indistinguishable from one that looks at nothing.
+`--selfcheck` runs six arms — one compiler against itself, and five copies of the
+reference compiler with one defect injected each — and requires each rule to fire with
+the right kind and the null arm to report nothing:
+
+```
+$ ./scripts/differential.py --selfcheck --text
+self-check: every rule fired
+  null     -> nothing
+  build    -> build
+  stdout   -> stdout
+  exit     -> exit
+  stderr   -> exit, stderr
+  memory   -> memory
+```
+
+The injected defects are a program rustc refuses, one that prints a different byte,
+one that exits non-zero, one that panics after printing, and one that leaks a block.
+A failure in any arm exits 2 and says which: the instrument is broken, and its clean
+run does not mean anything until it is fixed.
+
+## 4. The seed corpus
+
+Seventeen small programs in `compiler/probe/`, one file each, each one a shape somebody
+writes. Adding a case is adding a file; there is nothing to register and no count to
+edit.
+
+| file | the shape |
+| --- | --- |
+| `vec_roundtrip.rs` | a `Vec` filled in a loop, read by index, rebuilt by an adaptor |
+| `string_collect.rs` | `chars().collect::<String>()`, and its `rev`/`take`/`skip` neighbours — the #1151 shape |
+| `iter_adaptors.rs` | `map`, `filter`, `fold`, `sum`, `zip`, `enumerate` |
+| `pattern_forms.rs` | tuple, struct, or-pattern and guarded matches, a destructuring `let` |
+| `derive_generic.rs` | `Debug`/`Clone`/`PartialEq` over a generic wrapper, with a `T: Copy` bound |
+| `reference_coercions.rs` | `&Vec<T>` to `&[T]`, `&String` to `&str`, `&mut` to `&`, a reference read through |
+| `drop_order.rs` | two values with a destructor, in and out of an inner scope |
+| `formatting.rs` | widths, integer bases, a composite `{:?}`, floats |
+| `string_methods.rs` | `trim`, `contains`, `replace`, `split`, `push_str`, `starts_with` |
+| `option_chain.rs` | `Option` through a function, through `?`, mapped, defaulted, `if let` |
+| `result_propagation.rs` | `Result` with `?` and `map_err`, matched |
+| `nested_collections.rs` | a `Vec<Vec<i32>>` walked by row and by index |
+| `enum_payloads.rs` | unit, struct and payload variants, handled by `match` |
+| `struct_methods.rs` | a constructor, a chain, a field borrow, a summed field |
+| `closures.rs` | a closure as a parameter, one that captures, one that mutates its capture |
+| `filter_reference_param.rs` | `filter`'s closure parameter dereferenced — **diverges on master today**, see [§6](#6-what-the-corpus-found-on-master) |
+| `borrow_pattern.rs` | matching a reference: `if let Some(v) = &opt` and `match` over `shapes.iter()` — **the same divergence from the pattern side** |
+
+## 5. This is not a gate
+
+There are no golden files and no expected output. `rustc` is the oracle, which is the
+point: the moment an expected value is written down, the instrument measures the same
+thing the corpus measures.
+
+It is not wired into `selftest`, `gate_lanes.sh`, CI, or anything else, and it must not
+be. Its whole value is reporting what the corpus does not name; a gate that fails on it
+would be answered by deleting a program, which is the one repair that makes the
+divergence disappear without making the compiler right. A row written in the corpus is
+what keeps a defect found — the probe is how it gets found.
+
+## 6. What the corpus found on master
+
+Two divergences at `378d960`, one class: **a binding with no declared type over a
+`&T` takes the `T`.** rustc's default binding mode binds by reference; this build binds
+by value, so the dereference that ordinary code writes on top of it is refused.
+
+`filter_reference_param.rs` — the closure side, in its most ordinary spelling:
+
+```rust
+let text: String = "hello world".chars().filter(|c| *c != ' ').collect();
+```
+
+`borrow_pattern.rs` — the pattern side, which is the idiom for reading an `Option`
+without moving it:
+
+```rust
+let opt: Option<i32> = Some(5);
+if let Some(v) = &opt {
+    println!("{}", *v * 2);
+}
+```
+
+Both compile under rustc: the first prints `helloworld 10`, the second `10`, then
+`dot 3` and `line` from the `match`. `bustc` refuses both with
+`error[E0614]: type `char`/`i32` cannot be dereferenced`, because it gives the binding
+the scrutinee's payload type instead of a reference to it.
+
+Measured spellings, on the release binary md5 `b99ca7166efdbb02869da77cec3ba074`:
+
+| program | rustc | bustc |
+| --- | --- | --- |
+| `"abc".chars().filter(|c: &char| *c != 'b')` | `ac` | `ac` — **declared** parameter is passed a reference |
+| `"abc".chars().filter(|c| *c != 'b')` | `ac` | `E0614 type char cannot be dereferenced` |
+| `v.iter().map(|x| x + 0).filter(|n: &u16| *n % 2 == 1)` | `2` | `2` |
+| `v.iter().map(|x| x + 0).filter(|n| *n % 2 == 1)` | `2` | `E0614 type u16 cannot be dereferenced` |
+| `v.iter().map(|x| *x * 2)` | `6` | `6` — the item is already `&i32`, so both rules agree by accident |
+| `if let Some(v) = &opt { *v }` | `5` | `E0614 type i32 cannot be dereferenced` |
+| `if let T::Leaf(n) = &t { *n }` | `3` | `E0614 type i32 cannot be dereferenced` |
+| `for (n, c) in pairs.iter() { (*n, *c) }` | `1 a` | `E0614 type {integer} cannot be dereferenced` |
+
+The rule this build implements is *the closure's or pattern's declared type decides how
+the item arrives*; rustc's is *a binding with no declared type over a `&T` binds by
+reference, whatever arrives*. The two agree whenever the item is itself a reference
+(`map` over `iter()`, which is why that spelling works) and disagree whenever the item
+is produced by value and the place matched is a reference (`filter`, `any`, `all`,
+`chars()`, `if let Some(v) = &opt`, a destructuring `for` over `&` elements).
+
+**The corpus already has a row for this shape, in the annotated spelling only.**
+`conformance/corpus/expr/chain_closure_takes_reference.rs` writes `filter(|n: &u16| *n %
+2 == 1)` and its header states the rule as "the closure's declared parameter decides how
+the item is passed". That row passes, correctly, and it cannot see the divergence because
+the program declares the thing whose inference is wrong. `chain_closure_takes_value.rs` is
+its by-value control — and the two of them together still do not cover a parameter with no
+declared type at all, which is how the shape is written when nobody is thinking about it.
+
+That is the case for this instrument in one example: the table has the row, the row is
+green, and the ordinary spelling of it is missing. Filed as its own unit rather than fixed
+here — this unit is the instrument.
+
+### What the seed writing hit and did not use
+
+Writing sixteen ordinary programs refused far more than it found wrong, and that list is
+itself a measurement of the corpus's gaps — each of these is a shape a user writes, and
+none is a probe defect:
+
+- `"a b".split_whitespace()`, `"abc".to_uppercase()`, `c.to_ascii_uppercase()`,
+  `c.is_alphabetic()` — `E0599 no method named …`
+- `v.sort_by(…)`, `v.reverse()`, `v.contains(&3)`, `v.iter().max()`,
+  `opt.take()` — `BUSTY002` "a `Vec`/`Option` method this build does not implement"
+- `*counts.entry(w).or_insert(0) += 1` — `BUSTY002` compound assignment to a dereferenced place
+- `grid[1][2]` — `BUSTY002` an index into a temporary `&{vec}`
+- `Some(Some(7))` — `BUSTY002` an `Option` of an `Option` payload
+- `loop { break n * 2; }` — `BUSTY002` a `break` with a value
+- `&s[0..2]` on a `String`, `"a,b".split(',').collect::<Vec<&str>>()`
+- `let p: *const i32 = &n;` — `E0308 expected *const i32, found &i32`
+- `"2.5".parse::<f64>()` — `E0308 expected f64, found i32`
+- `97u8 as char` — `E0605 non-primitive cast`
+
+When one of these lands, the probe is where the next person sees it: add the program to
+the corpus and the divergence disappears from the list.
+
+## 7. Reading the artifact
+
+`--keep DIR` leaves every compile, binary, stdout, stderr and valgrind log under `DIR`,
+one directory per program per arm. Without it the scratch tree is removed. The JSON
+carries `programs`, `compared` (both arms compiled and ran), `diverged`, `kinds`, the
+`arbiter` block naming both binaries by path and md5, and one `observations` row per
+program (`"agreed"`, or the kinds that fired).

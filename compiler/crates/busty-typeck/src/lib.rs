@@ -2869,6 +2869,25 @@ fn simple_for_head(
     }
 }
 
+/// Whether any binding in this pattern is written as a borrow — `ref` or
+/// `ref mut`. Both ask the same question of the scrutinee, which is whether it
+/// has a place a borrow may name; only a `ref mut` also asks whether that place
+/// may be written.
+fn pattern_takes_a_borrow(pattern: &PatTree) -> bool {
+    match pattern {
+        PatTree::Binding { by_ref, .. } => by_ref.is_some(),
+        PatTree::At { by_ref, pattern, .. } => by_ref.is_some() || pattern_takes_a_borrow(pattern),
+        PatTree::Reference { pattern, .. } => pattern_takes_a_borrow(pattern),
+        PatTree::Range { lo, hi, .. } => pattern_takes_a_borrow(lo) || pattern_takes_a_borrow(hi),
+        PatTree::Variant { args, .. } | PatTree::Tuple { elems: args, .. } | PatTree::Slice { elems: args, .. } => {
+            args.iter().any(pattern_takes_a_borrow)
+        }
+        PatTree::Struct { fields, .. } => fields.iter().any(|(_, field)| pattern_takes_a_borrow(field)),
+        PatTree::Or { alternatives, .. } => alternatives.iter().any(pattern_takes_a_borrow),
+        PatTree::Wild | PatTree::Literal(_) | PatTree::Unsupported { .. } => false,
+    }
+}
+
 /// Whether a written pattern asks for a mutable borrow of the place it matches:
 /// `ref mut x` anywhere in the tree, including inside `@` and an or-pattern.
 ///
@@ -8672,9 +8691,10 @@ self.is_place(base)
                     assigned: true,
                     untyped: false,
                 });
-                let scrutinee_state = match pattern_borrows_mutably(pattern) {
-                    true => self.ref_mut_scrutinee(&init, mode),
-                    false => PatternScrutinee::Write,
+                let scrutinee_state = match (pattern_borrows_mutably(pattern), pattern_takes_a_borrow(pattern)) {
+                    (true, _) => self.ref_mut_scrutinee(&init, mode),
+                    (false, true) => self.borrow_scrutinee(&init, mode),
+                    (false, false) => PatternScrutinee::Write,
                 };
                 let before_scrutinee = std::mem::replace(&mut self.pattern_scrutinee, scrutinee_state);
                 let checked = self.check_pattern(pattern, pattern_ty, whole_ty, scrutinee, mode, known_len);
@@ -15605,6 +15625,31 @@ self.is_place(base)
                 }
             }
         }
+        // `char::from(byte)`: core's one `From` for `char`, `From<u8>`. Every byte
+        // is a scalar, so the value is the cast `char::from_u32` makes on its
+        // valid side, and no check is needed. An argument of any other integer
+        // width is rustc's E0277 — the trait bound, not a missing name.
+        if item == "from" && args.len() == 1 && self.representative(self_ty) == Ty::Char {
+            let value = self.check_expr(&args[0], None)?;
+            // An unsuffixed literal is the `u8` the impl asks for — rustc's
+            // `char::from(65)` infers the argument's width from the impl.
+            if let Ty::IntVar(_) = self.representative(value.ty) {
+                self.unify(value.ty, Ty::Int(IntTy::U8));
+            }
+            let source = self.representative(value.ty);
+            if source != Ty::Int(IntTy::U8) {
+                let ty = self.shown(source);
+                self.diags.error(
+                    Code::TRAIT_NOT_IMPLEMENTED,
+                    span,
+                    format!("the trait bound `char: From<{ty}>` is not satisfied"),
+                );
+                return Err(());
+            }
+            let value = self.coerce(span, Ty::Int(IntTy::U8), value)?;
+            let ty = self.expect(span, Ty::Char, hint)?;
+            return Ok(TExpr { ty, span, kind: TExprKind::Cast { value: Box::new(value), to: Ty::Char } });
+        }
         // An associated function is a candidate with no receiver; a method reached
         // through `::` is rustc's "it is a method and needs a receiver".
         let (method, _) = match self.applicable_method(self_ty, item, callee_span, false) {
@@ -16942,10 +16987,10 @@ self.is_place(base)
         // A range written at the receiver is a chain source of its own:
         // `(0..n).find(..)` and its adapter/consumer kin walk the same
         // counter a `for` over the range would.
-        if let Some(call) = self.range_chain_call(receiver, name, args, span, expected)? {
+        if let Some(call) = self.range_chain_call(receiver, name, type_args, args, span, expected)? {
             return Ok(call);
         }
-        if let Some(call) = self.iter_chain_call(receiver, name, args, span, expected)? {
+        if let Some(call) = self.iter_chain_call(receiver, name, type_args, args, span, expected)? {
             return Ok(call);
         }
         // `v.join(", ")` over text elements: `[T]::join` in rustc, whose bound is
@@ -17218,16 +17263,25 @@ self.is_place(base)
         // this the chain at the receiver settles its open literal on the fallback
         // first, and a program rustc runs is refused with types it never had.
         // A shipped text iterator's item is already fixed — `bytes()` yields `u8`,
-        // `chars()` a `char`, `char_indices()` the pair — so `collect`'s element has
-        // nothing to settle down there. Pushing the collection's own type into the
-        // constructor is the mismatch `expected Vec<u8>, found Bytes`.
+        // `chars()` a `char`, `char_indices()` the pair, `escape_debug()` a `char` —
+        // so `collect`'s element has nothing to settle down there. Pushing the
+        // collection's own type into the constructor is the mismatch
+        // `expected Vec<u8>, found Bytes`.
         let text_iterator_receiver = matches!(&receiver.kind, ExprKind::MethodCall(payload)
-            if matches!(payload.name.as_str(), "bytes" | "chars" | "char_indices"));
-        let receiver_expected = match (name, expected.map(|ty| self.representative(ty))) {
-            ("collect", Some(Ty::Vec { .. }))
+            if matches!(payload.name.as_str(), "bytes" | "chars" | "char_indices" | "escape_debug"));
+        // `collect::<T>()`'s written target is the same demand as the position's,
+        // read before the receiver for the same reason: the chain at the receiver
+        // materialises into the collection this call named.
+        let written_target = match name {
+            "collect" if matches!(receiver.kind, ExprKind::MethodCall(_)) => self.written_collect_target(type_args, span)?,
+            _ => None,
+        };
+        let collected = written_target.or(expected);
+        let receiver_expected = match (name, collected.map(|ty| self.representative(ty))) {
+            ("collect", Some(Ty::Vec { .. } | Ty::String))
                 if matches!(receiver.kind, ExprKind::MethodCall(_)) && !text_iterator_receiver =>
             {
-                expected
+                collected
             }
             _ => None,
         };
@@ -17277,7 +17331,7 @@ self.is_place(base)
         // `iter`/`into_iter` over a sequence value, and the adapters and consumers
         // over a value this build's iterator is: a vector, or a chain bound to a
         // name. A receiver that is none of those is left to the surface below.
-        if let Some(call) = self.iter_value_call(receiver_expr.clone(), name, args, span, expected)? {
+        if let Some(call) = self.iter_value_call(receiver_expr.clone(), name, type_args, args, span, expected)? {
             return Ok(call);
         }
         // `it.rev()` on a type with its own `impl DoubleEndedIterator`: the `Rev<I>`
@@ -22809,28 +22863,44 @@ self.is_place(base)
         span: Span,
     ) -> Option<(busty_resolve::Method, Vec<Ty>)> {
         let headers: Vec<busty_resolve::ImplHeader> = self.res.implementers_of(self_ty, trait_def).cloned().collect();
-        for header in &headers {
-            if header.trait_args().len() != trait_args.len() {
-                continue;
+        // An impl that names the argument is the one that applies, and an impl
+        // generic over it (`impl<T: Into<String>> From<T>`) is the fallback: a
+        // parameter matches every type, so reading it in declaration order would
+        // hand `From<M>`'s conversion to the generic impl whenever the generic
+        // one was written first, and its own bound then refuses a program rustc
+        // compiles.
+        for exact in [true, false] {
+            for header in &headers {
+                if header.trait_args().len() != trait_args.len() {
+                    continue;
+                }
+                let mut named = true;
+                let fits = header.trait_args().iter().zip(trait_args).all(|(wrote, asked)| match wrote {
+                    Ty::Param(_) | Ty::ParamRef { .. } => {
+                        named = false;
+                        true
+                    }
+                    other => self.representative(*other) == self.representative(*asked),
+                });
+                if !fits || (exact && !named) {
+                    continue;
+                }
+                // The block is what tells two impls' methods apart, so the method
+                // found is the one this header declares — `impl From<A>` and
+                // `impl From<B>` on one enum both write `from` on the same self
+                // type, and the first one found for that type is the wrong call.
+                let Some(method) = self
+                    .res
+                    .methods
+                    .iter()
+                    .find(|method| method.trait_def == Some(trait_def) && method.name == name && method.impl_def == header.def)
+                    .cloned()
+                else {
+                    continue;
+                };
+                let inst = self.instance_of(&method, self_ty, span);
+                return Some((method, inst));
             }
-            let fits = header.trait_args().iter().zip(trait_args).all(|(wrote, asked)| match wrote {
-                Ty::Param(_) | Ty::ParamRef { .. } => true,
-                other => self.representative(*other) == self.representative(*asked),
-            });
-            if !fits {
-                continue;
-            }
-            let Some(method) = self
-                .res
-                .methods
-                .iter()
-                .find(|method| method.trait_def == Some(trait_def) && method.name == name && method.self_ty == header.self_ty)
-                .cloned()
-            else {
-                continue;
-            };
-            let inst = self.instance_of(&method, self_ty, span);
-            return Some((method, inst));
         }
         None
     }
@@ -29753,7 +29823,10 @@ self.is_place(base)
         // whole value still moves the scrutinee.
         let scrutinee_place = match &scrutinee.kind {
             TExprKind::Local(local) => Some(*local),
-            TExprKind::Read { place } => Some(place.local),
+            // A place read as a whole — a field whose type owns something — is the
+            // same place a `Read` names, and an arm that moves nothing leaves it
+            // where it is.
+            TExprKind::Read { place } | TExprKind::Move { place } => Some(place.local),
             // `match *b`: the box is the place an arm that binds only a `Copy`
             // payload leaves usable.
             TExprKind::BoxTake { place } => Some(place.local),
@@ -29794,9 +29867,10 @@ self.is_place(base)
             // Every arm's pattern is matched against this one scrutinee, so what an
             // explicit `ref mut` in an arm may borrow is one answer, asked once per
             // arm only when that arm asks it.
-            let scrutinee_state = match pattern_borrows_mutably(&arm.pattern) {
-                true => self.ref_mut_scrutinee(&scrutinee, mode),
-                false => PatternScrutinee::Write,
+            let scrutinee_state = match (pattern_borrows_mutably(&arm.pattern), pattern_takes_a_borrow(&arm.pattern)) {
+                (true, _) => self.ref_mut_scrutinee(&scrutinee, mode),
+                (false, true) => self.borrow_scrutinee(&scrutinee, mode),
+                (false, false) => PatternScrutinee::Write,
             };
             let before_scrutinee = std::mem::replace(&mut self.pattern_scrutinee, scrutinee_state);
             let checked = self.check_pattern(&arm.pattern, scrutinee_ty, whole_ty, scrutinee_local, mode, known_len);
@@ -29842,7 +29916,14 @@ self.is_place(base)
             // something out of it.
             if !self.pattern_moves(&pattern) {
                 if let Some(local) = scrutinee_place {
-                    self.locals[local as usize].moved = false;
+                    let decl = &mut self.locals[local as usize];
+                    decl.moved = false;
+                    // The *path* the read marked moved too: `match h.opt { Some(ref
+                    // v) => … }` moves nothing out of `h`, and an arm whose body
+                    // reads `h.opt` — `v.len() + h.opt.len()` — is a program rustc
+                    // compiles. One read records one path, at the scrutinee's own
+                    // span, so a field an earlier statement moved keeps its mark.
+                    decl.moved_paths.retain(|(_, at)| *at != scrutinee.span);
                 }
             }
             let body = match self.check_expr(&arm.body, expected.or(result_ty)) {
@@ -30119,6 +30200,31 @@ self.is_place(base)
         }
     }
 
+    /// What a written `ref` in a pattern over `expr` may borrow. A shared borrow
+    /// asks less than a mutable one: it needs a place the borrow may name and no
+    /// write, so a place an immutable binding holds, a place behind a `&`, and a
+    /// place a move was read out of all answer `Write` — the field is still
+    /// there for the pattern's own bindings to borrow, and MIR matches such a
+    /// place in place. Only a value with no place behind it is refused, because
+    /// the borrow would outlive the storage this build releases where the
+    /// statement that made it ends.
+    fn borrow_scrutinee(&mut self, expr: &TExpr, mode: BindMode) -> PatternScrutinee {
+        // Through a reference the binding is a reborrow of the one the expression
+        // checker admitted: a `&T` may be borrowed again however it was named.
+        if mode != BindMode::Value {
+            return PatternScrutinee::Write;
+        }
+        match &expr.kind {
+            // A place read as a whole is still a place: the pattern's bindings
+            // decide what leaves it, and this one leaves it alone.
+            TExprKind::Move { .. } => PatternScrutinee::Write,
+            _ => match option_ref_place(expr) {
+                Some(_) => PatternScrutinee::Write,
+                None => PatternScrutinee::Temporary,
+            },
+        }
+    }
+
     /// The type a pattern binding for one payload gets, and the mode the local it
     /// fills holds — `Value` for a copy of the payload, and the reference the
     /// scrutinee is when MIR fills the local with the payload's address.
@@ -30273,12 +30379,37 @@ self.is_place(base)
     /// variant's field and a tuple's element already take: a value that owns
     /// something binds by reference, so the option behind the reference keeps the
     /// single owner. Off a reference the payload is moved into the binding, and a
-    /// written `ref` there is the borrow of a tagged value's slot this build does
-    /// not have.
+    /// written `ref` there borrows the payload's slot — the scrutinee's own place,
+    /// which is why the refusal below asks what the scrutinee has.
     fn some_payload_binding(&mut self, ty: Ty, mode: BindMode, written: Option<bool>, mutable: bool, span: Span) -> Option<(Ty, BindMode)> {
+        // `Some(ref v)` over an option the scrutinee owns is a borrow of the
+        // payload's own slot, which is a place like any other: the question is
+        // whether the scrutinee has one. Only a value with no place behind it
+        // keeps a refusal, because the borrow would outlive the storage this
+        // build releases where the statement that made it ends.
         if mode == BindMode::Value && written == Some(false) {
-            refusal(self.diags, span, "a `ref` binding of a `Some` payload (an owned option moves its payload into the binding, and only a payload read through a reference is bound by reference)");
-            return None;
+            match self.pattern_scrutinee {
+                PatternScrutinee::Write
+                | PatternScrutinee::NotMutable(_)
+                | PatternScrutinee::BehindShared
+                | PatternScrutinee::Frozen(_) => {}
+                PatternScrutinee::Temporary => {
+                    refusal(
+                        self.diags,
+                        span,
+                        "a `ref` binding of a `Some` payload of a temporary (this build releases the temporary where the statement that made it ends, so the borrow would not outlive it)",
+                    );
+                    return None;
+                }
+                PatternScrutinee::Copied => {
+                    refusal(
+                        self.diags,
+                        span,
+                        "a `ref` binding of a `Some` payload inside a value this build matches through a copy of it",
+                    );
+                    return None;
+                }
+            }
         }
         self.pattern_binding_ty(ty, mode, written, mutable, span)
     }
