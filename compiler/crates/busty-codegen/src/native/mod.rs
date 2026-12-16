@@ -121,6 +121,14 @@ pub fn build_object_for_module(mut module: Module, shared: bool) -> Result<Vec<u
         let is_weak = g.linkage == "linkonce_odr";
         let is_ro = g.kind == "constant";
         let (sec_idx, sec_buf) = if is_ro { (1usize, &mut rodata) } else { (2usize, &mut data_init) };
+        // A global starts at its own alignment. The section's is 8 and a global's
+        // bytes are appended back to back, so without this a pointer array placed
+        // behind an odd-length blob would start one byte off — a value nothing in
+        // the program can see, but an address the type says is aligned and is not.
+        let align = layouts.size_align(&g.ty, &mut Vec::new()).1.max(1);
+        while sec_buf.len() as u64 % align != 0 {
+            sec_buf.push(0);
+        }
         let off = sec_buf.len() as u64;
         let before_ro = relas_rodata.len(); let before_data = relas_data.len();
         sec_buf.extend(emit_global_init(g, &layouts, &mut relas_rodata, &mut relas_data, sec_idx)?);

@@ -2316,7 +2316,7 @@ match name.as_str() {
     /// neighbour now owns.
     fn take_first(&mut self, it: TPlace, elem: ElemTy, span: Span) -> TBlock {
         let vec_ty = Ty::Vec { elem };
-        let option = Ty::Option { elem };
+        let option = self.option_of_element(elem);
         TBlock {
             stmts: Vec::new(),
             tail: Some(Box::new(TExpr {
