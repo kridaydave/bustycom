@@ -471,9 +471,18 @@ fn clone_value(holder: &str, ty: &TySrc, place: &str) -> Result<String, Refusal>
             // the way this build spells it.
             Container::Vec(_) if copied(inner) => format!("{place}.iter().cloned().collect()"),
             Container::Vec(_) => format!("{place}.iter().map(|v| {}).collect()", clone_element(holder, inner, "v")?),
+            // `match __r` binds the payload by reference out of `&Option<T>`, so an
+            // element this build copies is read through that borrow: `Some(*v)` —
+            // unless it is a payload with no reference here, which stays the copy.
             Container::Option(_) => format!(
                 "{{ let __r = &{place}; match __r {{ Some(v) => Some({}), None => None }} }}",
-                clone_element(holder, inner, "v")?
+                match copied(inner) {
+                    true => match payload_binds_by_reference(inner) {
+                        true => "(*v)".to_owned(),
+                        false => "v".to_owned(),
+                    },
+                    false => clone_element(holder, inner, "v")?,
+                }
             ),
             // `Box<str>`: the box owns a block of text, so its clone is a new block
             // holding a copy — rustc's `impl<T: ?Sized + Clone> Clone for Box<T>`
@@ -614,9 +623,31 @@ fn binds_through_ref(ty: &TySrc) -> bool {
     matches!(ty, TySrc::Named(_) | TySrc::Path(_) | TySrc::App { .. }) && !is_string(ty) && !is_vec(ty)
 }
 
+/// Whether a payload of this type is *bound by reference* out of `match self` —
+/// the checker's default binding mode, which binds every payload through the
+/// reference it was read out of except the ones this build has no reference to
+/// name it with: `()`, `!`, `str` and `&str`, a slice and a trait object keep the
+/// copy, and a copied payload's binding is therefore a pointer while an unsized
+/// one's is the value.
+fn payload_binds_by_reference(ty: &TySrc) -> bool {
+    match ty {
+        TySrc::Unit | TySrc::Never | TySrc::Str | TySrc::Slice { .. } | TySrc::Dyn { .. } => false,
+        TySrc::Ref { of, .. } => !matches!(**of, TySrc::Str),
+        _ => true,
+    }
+}
+
 fn clone_binding(ty: &TySrc, bind: &str, variant: &busty_syntax::VariantTree) -> Result<String, Refusal> {
+    // A payload is bound by reference out of `match self` — rustc's default
+    // binding mode, copied payloads included — so a copied one is read through the
+    // borrow to build the variant: `Token::Word(*v0)`. Writing the binding itself
+    // asked for a `u64` and offered a `&u64`. A payload with no reference here
+    // (`&str`, a slice) is still the copy it was.
     if copied(ty) {
-        return Ok(bind.to_owned());
+        return Ok(match payload_binds_by_reference(ty) {
+            true => format!("(*{bind})"),
+            false => bind.to_owned(),
+        });
     }
     // A payload that owns a buffer is cloned the way a field of the same type is:
     // the binding is `&payload`, so the text reads as its view through the borrow
