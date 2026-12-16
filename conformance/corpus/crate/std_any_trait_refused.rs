@@ -1,38 +1,42 @@
-// kind = "refuse"
-// code = "BUSTY002"
-// stdout = "true\n"
+// kind = "pass"
+// stdout = "true\ntrue\ntrue\nfalse\n"
 // exit = 0
-// phrase = "so the trait has to wait on rustc's receiver rule"
 //
-// `std::any::Any` — the first line of `clap_builder 4.6.10`'s
-// `src/parser/matches/arg_matches.rs`, which is where that crate stops once its
-// dependencies build. The trait itself is small: one method, `TypeId::of` of the
-// implementing type, and rustc answers it for every `'static` type through one
-// blanket `impl<T: 'static> Any for T`. This build's method lookup probes the
-// receiver *as written* as the impl's self type, so with that blanket row
-// `(&x).type_id()` answers `TypeId::of::<&Val>()` where rustc answers `Val`, and
-// `Box<dyn Any>::type_id()` answers the box's own type. A wrong `TypeId` in the one
-// trait whose job is telling types apart is a worse answer than a missing name, so
-// the trait is refused by name with the rule it waits on: rustc's first probe step
-// is the by-value receiver, which makes a `&T` receiver name the payload type
-// before it names the reference. `dyn Any`'s inherent `downcast_ref` is the other
-// half of the surface a caller actually reaches.
+// Promoted 2026-12-17: `std::any::Any` is built, so the wall this row pinned — a
+// name refused because `(&x).type_id()` answered `TypeId::of::<&Val>()` where
+// rustc answers `Val` — is gone. The trait is what `clap_builder 4.6.10`'s
+// `src/parser/matches/arg_matches.rs` imports on its first line, and that crate
+// stops there once its dependencies build.
 //
-// `busty-typeck`'s order is deliberate — reading the pointee first is what hid
-// every `impl Trait for &Bag` — so the row is a front-end change, not a prelude
-// one, and the program below is the shape it must answer before `Any` lands.
+// What the row proves now is the *reference* receiver, which is the half the
+// by-name refusal kept out of reach. rustc's probe list is a list of receiver
+// types: for a `&Val` receiver its first two entries are both `&Val` — the
+// reference taking `self`, and the pointee taking `&self`, whose receiver type
+// *is* the reference — and `Any::type_id` is the second. A lookup that asks the
+// written reference with any receiver shape finds the blanket row's instance for
+// `&Val` first and answers the reference's own `TypeId`, which is why every line
+// here fails at once under the old order and passes under rustc's.
 //
-// The `stdout` and `exit` lines are what rustc does with this program; bustc stops
-// at the import and never reaches them, which is what a `refuse` case records.
+// The value receiver is `std_any_value_receiver.rs`; `expr/
+// iter_into_iterator_for_reference.rs` is the other half of the same order — an
+// impl for `&Bag` whose `into_iter` takes `self`, which the by-value pass must
+// still answer before it asks for any borrow.
 // ---
 use std::any::Any;
 
 struct Val(u32);
+
+struct Other;
 
 fn is_val<T: Any>(value: &T) -> bool {
     value.type_id() == std::any::TypeId::of::<Val>()
 }
 
 fn main() {
-    println!("{}", is_val(&Val(1)));
+    let value = Val(1);
+    println!("{}", (&value).type_id() == std::any::TypeId::of::<Val>());
+    println!("{}", is_val(&value));
+    let n: u32 = 7;
+    println!("{}", (&n).type_id() == std::any::TypeId::of::<u32>());
+    println!("{}", (&value).type_id() == std::any::TypeId::of::<Other>());
 }

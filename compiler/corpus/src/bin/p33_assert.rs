@@ -32,6 +32,13 @@ fn main() {
     assert_eq!(values[1], 2);
     println!("{}", matches!(0, 0));
     println!("{}", matches!(7, 1));
+    // A message that carries placeholders is a format string with arguments, and
+    // each of these checks holds: the text is the one rustc would have written had
+    // the check failed.
+    let lanes = 32usize;
+    debug_assert!(lanes >= 32, "vector needs {} lanes, had {}", lanes, 33usize);
+    debug_assert_eq!(lanes, 32, "lanes {:?} and {}", lanes, "none");
+    assert!(lanes >= 32, "assert formats too: {}", lanes);
     assert_eq!(1 + 1, 3);
     println!("not reached");
 }
