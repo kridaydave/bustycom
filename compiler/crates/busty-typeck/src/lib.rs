@@ -1384,7 +1384,10 @@ enum TextKind {
 
 /// A float's own methods this build lowers. `to_bits`/`from_bits` are a
 /// reinterpretation, `abs` the magnitude, `classify` the kind the value falls
-/// into and `is_nan` the one comparison no ordered test answers; the arithmetic a
+/// into, `is_nan` the one comparison no ordered test answers, and `is_finite`
+/// the exponent's every-bit-set read in the integer domain — which is the same
+/// read `classify` makes, so a `NaN` needs no ordered comparison that would be
+/// false for it on both sides; the arithmetic a
 /// float method would name (`fract`, `sqrt`, …) is refused by name where it is
 /// written. An inherent method wins over a trait's, so this table is read first
 /// and a name it does not carry falls through to the impls in scope — that is how
@@ -1395,6 +1398,7 @@ pub enum FloatMethod {
     Abs,
     Classify,
     IsNan,
+    IsFinite,
 }
 
 impl FloatMethod {
@@ -1404,6 +1408,7 @@ impl FloatMethod {
             "abs" => FloatMethod::Abs,
             "classify" => FloatMethod::Classify,
             "is_nan" => FloatMethod::IsNan,
+            "is_finite" => FloatMethod::IsFinite,
             _ => return None,
         })
     }
@@ -19189,7 +19194,7 @@ self.is_place(base)
                             };
                             Ty::Adt(prelude.fp_category)
                         }
-                        FloatMethod::IsNan => Ty::Bool,
+                        FloatMethod::IsNan | FloatMethod::IsFinite => Ty::Bool,
                     };
                     // A borrow of a float is the float's own method set, the same
                     // rule the integer arm above states: `r.is_nan()` on `r: &f64`
