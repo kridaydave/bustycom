@@ -4863,8 +4863,19 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
                         return true;
                     }
                     if let Some(from_def) = self.builtin_trait_def("From") {
-                        return self.implements_args(store, settled(args[0]), from_def, &[ty], own, subst);
+                        if self.implements_args(store, settled(args[0]), from_def, &[ty], own, subst) {
+                            return true;
+                        }
                     }
+                    // `u32: Into<u64>` is `u64: From<u32>` read backwards, and the
+                    // primitive half of that matrix is the lossless rule the `From`
+                    // arm below answers — the one fact no crate writes and the floor
+                    // does not spell. `implements_args` looks for an impl *row*, and a
+                    // widening has none, so asking only it refused a bound a crate
+                    // writes at a type the same conversion runs on: zmij's
+                    // `trait UInt: … + Into<u64>` was unsatisfied at `u32` while
+                    // `u32.into()` in a body answered `u64`.
+                    return numeric_from(ty, settled(args[0]));
                 }
                 "From" if args.len() == 1 && settled(args[0]) == ty => return true,
                 // `u8: From<u8>` is reflexive above; the rest of rustc's `From`
@@ -14573,6 +14584,19 @@ pub(crate) fn len_binary(op: busty_syntax::BinOp, left: LenVal, right: LenVal) -
 /// low bits of the type it is cast to, sign-extended when that type is signed —
 /// which is what `as` means, so a cast to a narrow type can change the answer.
 pub(crate) fn len_cast(value: LenVal, ty: &TySrc) -> Result<LenVal, LenMiss> {
+    // A cast to a raw pointer is a bit pattern, not arithmetic: a pointer is one
+    // word here, so a folded integer keeps its low 64 bits and the emitter writes
+    // them as the address. Only a number has an address to name — a `bool` has no
+    // bit pattern a pointer could hold, and a unit value has no value at all.
+    // A pointer that names a *symbol* (`static S: fn() -> u8 = f;`) never reaches
+    // this arm: that initialiser is not a cast, and its own node keeps the symbol.
+    if matches!(ty, TySrc::Ptr { .. }) {
+        return match value {
+            LenVal::Int(value) => Ok(LenVal::Int(i128::from((value as u64) as i64))),
+            LenVal::Bool(_) => Err(LenMiss::Refused("a `bool` cast to a raw pointer".to_owned())),
+            LenVal::Unit => Err(LenMiss::Refused("a unit value cast to a raw pointer".to_owned())),
+        };
+    }
     let int = match ty {
         TySrc::Int(int) => *int,
         TySrc::Bool => {

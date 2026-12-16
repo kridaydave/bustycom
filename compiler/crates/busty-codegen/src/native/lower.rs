@@ -422,6 +422,16 @@ fn parse_init(ty: &Ty, s: &str) -> Result<Init, String> {
     }
     // int literal
     if let Ok(v) = s.parse::<i128>() { return Ok(Init::Int(v as u128, ty.clone())); }
+    // A raw pointer whose value is a number: `inttoptr (i64 5 to ptr)` is how the
+    // text writer spells one, and the object wants the bit pattern itself — no
+    // relocation, because the address is a constant and not a symbol.
+    if let Some(inner) = s.strip_prefix("inttoptr") {
+        if let Some(number) = inner.trim_ascii().strip_prefix("(i64 ").and_then(|rest| rest.split(" to ").next()) {
+            if let Ok(v) = number.trim_ascii().parse::<i128>() {
+                return Ok(Init::Int(v as u128, ty.clone()));
+            }
+        }
+    }
     if s == "true" { return Ok(Init::Int(1, ty.clone())); }
     if s == "false" { return Ok(Init::Int(0, ty.clone())); }
     // array of ptrs: [i8 0, i8 1, ...] is typed; [ptr @a, ptr @b, ...] is the
@@ -456,7 +466,16 @@ fn parse_init(ty: &Ty, s: &str) -> Result<Init, String> {
         let elem = elements.first().map(|(ty, _)| ty.clone()).unwrap_or_else(|| *elem.clone());
         return Ok(Init::Arr(elem, elements.into_iter().map(|(_, init)| init).collect()));
     }
-    Ok(Init::Zero)
+    // What no arm above reads is refused, never zeroed. A zero here is a wrong
+    // constant that compiles and prints a plausible value — the only instrument
+    // that sees it is the other encoder's answer agreeing with rustc while this
+    // one does not — where a refusal names the initialiser and the form the
+    // reader is missing. Every form the text writer places today has an arm
+    // above, so this fires on a *new* spelling, which is exactly when someone
+    // should be told rather than handed a silent `0`.
+    Err(format!(
+        "a `static` initialiser this reader cannot read (`{s}`): the text writer and the reader disagree, and a zero here would be a wrong constant rather than a missing one"
+    ))
 }
 pub fn decode_c_string(s: &str) -> Result<Vec<u8>, String> {
     // s like c"...\00..."  (LLVM escapes: \XX hex)

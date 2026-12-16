@@ -2489,6 +2489,12 @@ pub enum PatTree {
     /// for `ref x`, `Some(true)` for `ref mut x` — and `mutable` is the binding's
     /// own mutability, which `ref mut x`'s reference does not give it.
     Binding { name: String, mutable: bool, by_ref: Option<bool>, span: Span },
+    /// `name @ P`: the whole value is bound to `name` and the same value is
+    /// matched against `P` — `ch @ ('\n' | '\r')`, `p @ (a, b)`. The sub-pattern
+    /// is a pattern like any other and is parsed by the same path, so a
+    /// parenthesised, or-pattern, tuple or range sub-pattern all arrive here as
+    /// themselves rather than as a case of their own.
+    At { name: String, mutable: bool, by_ref: Option<bool>, pattern: Box<PatTree>, span: Span },
     /// `0`, `1`, `true`, `false`, `'a'`, `b'a'`, `-1`. Anything else is
     /// [`PatTree::Unsupported`].
     Literal(ExprTree),
@@ -4439,6 +4445,10 @@ pub fn rebase_body(body: &mut BodyTree, base: u32) {
     fn pat(p: &mut PatTree, base: u32) {
         match p {
             PatTree::Binding { span, .. } => shift(span, base),
+            PatTree::At { span, pattern, .. } => {
+                shift(span, base);
+                pat(pattern, base);
+            }
             PatTree::Literal(e) => expr(e, base),
             PatTree::Range { lo, hi, span, .. } => {
                 shift(span, base);
@@ -5514,6 +5524,14 @@ fn attr_run<'a>(metas: impl IntoIterator<Item = &'a syn::Meta>, cfg: Option<&Cfg
 /// inert nowhere.
 fn lint_level_attr(path: &str) -> bool {
     matches!(path, "allow" | "warn" | "deny" | "forbid" | "expect")
+}
+
+/// The sentence a statement carrying an attribute this build has no rule for is
+/// refused with, written once for both front ends: the two trees are compared node
+/// for node, and a fast tree that wrote its own wording would be a difference the
+/// differential test reports as a defect.
+fn stmt_attr_refusal(attr: &Attr) -> String {
+    format!("the attribute `{}` on a statement", attr_text(attr))
 }
 
 /// Whether the attributes written on this node keep it in the build: no
@@ -7741,7 +7759,7 @@ fn stmt_tree_inner<S: SpanSource>(s: &syn::Stmt, lines: &S, file: FileId) -> Stm
     if let Some(attr) = produced {
         return StmtTree {
             span: lines.span_of(s.span(), file),
-            form: StmtForm::Unsupported(format!("the attribute `{}` on a statement", attr_text(&attr))),
+            form: StmtForm::Unsupported(stmt_attr_refusal(&attr)),
         };
     }
     let span = lines.span_of(s.span(), file);
@@ -9103,11 +9121,33 @@ fn pat_tree<S: SpanSource>(pat: &syn::Pat, lines: &S, file: FileId) -> PatTree {
                 .collect(),
             rest: structure.rest.is_some(),
         },
-        // `rest @ …`: a binding of part of a pattern, which this build cannot bind.
-        syn::Pat::Ident(ident) if ident.subpat.is_some() => PatTree::Unsupported {
-            what: format!("a binding of part of a pattern (`{}`)", quote::quote!(#ident)),
-            span: lines.span_of(ident.span(), file),
-        },
+        // `name @ P`: the name binds the whole value and `P` matches that same
+        // value, so the sub-pattern is read by this same function — a
+        // parenthesised one included, since `('\n' | '\r')` is a `Pat::Paren`
+        // around an or-pattern and names nothing itself. The span is the whole
+        // `name @ P`, from the name's own token: a refusal about the binding
+        // underlines the binding, and the fast front end's tree carries the same
+        // range.
+        syn::Pat::Ident(ident) if ident.subpat.is_some() => {
+            let (_, sub) = ident.subpat.as_ref().expect("a sub-pattern");
+            let name = lines.span_of(ident.ident.span(), file);
+            let tail = lines.span_of(sub.span(), file);
+            let span = match name.is_dummy() || tail.is_dummy() {
+                true => name,
+                false => {
+                    let hi = tail.lo.saturating_add(tail.width as u32);
+                    let width = hi.saturating_sub(name.lo).min(u16::MAX as u32) as u16;
+                    Span::new(file, name.lo, width)
+                }
+            };
+            PatTree::At {
+                name: ident.ident.to_string(),
+                mutable: ident.mutability.is_some(),
+                by_ref: ident.by_ref.is_some().then(|| ident.mutability.is_some()),
+                pattern: Box::new(pat_tree(sub, lines, file)),
+                span,
+            }
+        }
         other => {
             let what = match other {
                 syn::Pat::Struct(_) => "a struct pattern".to_owned(),
@@ -11401,6 +11441,13 @@ impl BuiltinExpansion {
     fn pattern(&mut self, pat: &PatTree, diags: &mut Diags, failed: &mut bool, depth: usize) -> PatTree {
         match pat {
             PatTree::Literal(expr) => PatTree::Literal(self.expr(expr, diags, failed, depth)),
+            PatTree::At { name, mutable, by_ref, pattern, span } => PatTree::At {
+                name: name.clone(),
+                mutable: *mutable,
+                by_ref: *by_ref,
+                pattern: Box::new(self.pattern(pattern, diags, failed, depth)),
+                span: *span,
+            },
             PatTree::Variant { path, path_span, args, parens, rest } => PatTree::Variant {
                 path: path.clone(),
                 path_span: *path_span,

@@ -12152,13 +12152,17 @@ mod tests {
             // bitwise operators and a tuple element that is itself a pattern
             // (`let ((a, b), c) = t`, #995) are constructs this layer implements
             // now, so the refused cases move one step up: a closure that captures
-            // a capture, and a binding that names part of a pattern (`x @ (a, b)`)
-            // inside a tuple pattern, which is a shape rustc accepts.
+            // a capture, and a `&` pattern over a pointee that owns something —
+            // a pattern shape, refused where it is checked. The witness here was
+            // `x @ (a, b)` until TBE-451 implemented `@` with a sub-pattern.
             (
                 "fn main() { let n = 1; let outer = |x: i32| { let inner = |y: i32| y + n; x + inner(1) }; }",
                 "a closure that captures",
             ),
-            ("fn main() { let t = ((1, 2), 3); let (x @ (a, b), c) = t; }", "a binding of part of a pattern"),
+            (
+                "fn main() { let t = (String::from(\"a\"),); match &t { &(s, ) => println!(\"{}\", s) } }",
+                "a reference pattern whose pointee",
+            ),
         ] {
             let path = write_crate(body);
             let inv = inv_for(&path, "--emit=metadata");
