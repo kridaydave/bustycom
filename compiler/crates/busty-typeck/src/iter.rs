@@ -72,6 +72,12 @@ enum Source {
     /// A vector taken by value: `v.into_iter()`. The loop owns the buffer and
     /// releases it at its end, exactly as `for x in v` already does.
     Vec { value: TExpr, elem: ElemTy },
+    /// An array taken by value whose element owns a buffer: `arr.into_iter()`, and
+    /// every chain rooted there. The walk owns one element per turn — the same
+    /// `for` this build builds for `for x in arr` — because an array holds its
+    /// elements in its own storage and a copy out of it would be a second owner of
+    /// whatever the element points at.
+    Array { value: TExpr, elem: ElemTy },
     /// A range written at the receiver (`(0..n).find(..)`): the counter a
     /// `for` over a range already walks, with no sequence behind it.
     Range { start: TExpr, end: TExpr, inclusive: bool, elem: ElemTy },
@@ -94,6 +100,7 @@ impl Source {
         match self {
             Source::Slice { elem, .. }
             | Source::Vec { elem, .. }
+            | Source::Array { elem, .. }
             | Source::Range { elem, .. }
             | Source::Cursor { elem, .. } => *elem,
         }
@@ -874,6 +881,33 @@ match name.as_str() {
         match self.representative(value.ty) {
             Ty::Slice { elem, .. } => Ok(Some(Source::Slice { value, elem, borrowed: true })),
             Ty::Array { elem, len } => {
+                // An array taken by value whose element owns a buffer is walked as
+                // the `for` this build already has: the elements leave the array one
+                // per turn, so a chain over it — the loop itself, a `collect`, the
+                // Vec an `into_iter()` bound to a name materialises — owns each
+                // element once. Reading them through a made slice copies the words
+                // out while the array keeps them, and the array's own release then
+                // frees a buffer its copy already freed.
+                if by_move && self.owns_a_read_value(elem.ty(self.store)) {
+                    let taken = match &value.kind {
+                        // The array is moved out of the place it was read from, as
+                        // `v.into_iter()` moves a vector: the walk takes the value,
+                        // and a later use of the name is rustc's E0382.
+                        TExprKind::Read { place } => {
+                            if place.projections.is_empty() {
+                                self.move_out(place.local, span)?;
+                            }
+                            TExpr { ty: value.ty, span, kind: TExprKind::Move { place: place.clone() } }
+                        }
+                        TExprKind::Local(local) => {
+                            self.move_out(*local, span)?;
+                            TExpr { ty: value.ty, span, kind: TExprKind::Move { place: place(*local) } }
+                        }
+                        // An array this expression built owns itself already.
+                        _ => value,
+                    };
+                    return Ok(Some(Source::Array { value: taken, elem }));
+                }
                 let place = self.temp_place(prelude, value, span)?;
                 Ok(Some(Source::Slice {
                     value: TExpr {
@@ -2419,6 +2453,9 @@ match name.as_str() {
             }
             Input::Source(Source::Vec { value, .. }) => {
                 TExprKind::ForVec { label: None, var, vec: Box::new(value.clone()), body: block }
+            }
+            Input::Source(Source::Array { value, .. }) => {
+                TExprKind::ForArray { label: None, var, array: Box::new(value.clone()), body: block }
             }
             // A text iterator owns its cursor, so the loop is the one
             // `while let Some(item) = it.next() {}` builds: the iterator bound
