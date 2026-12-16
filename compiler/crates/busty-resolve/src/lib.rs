@@ -14804,24 +14804,28 @@ fn len_value_env(
             let right = len_value_env(store, res, module, right, seen, env)?;
             len_binary(*op, left, right)
         }
+        // A tail of associated types (`<T as A>::B::N`) folds below only through a
+        // type this pass does not walk, so it is refused by naming the shape.
+        Ek::QualifiedPath(path) if path.items.len() > 1 => Err(LenMiss::Refused(
+            "a qualified path through an associated type in a constant".to_owned(),
+        )),
         Ek::QualifiedPath(path) if path.trait_path.is_empty() => {
             // `<u8>::MAX` / `<Mask>::BITS`: a primitive's own constant, read from
             // the type the qualifier names — an alias to it included — so this
             // folds what the same name written as a path folds.
+            let name = &path.items[0];
             let owner = const_owner_src(res, store, module, &path.self_ty, res.len_self_ty.unwrap_or(Ty::Unit));
             match owner.map(|ty| under_alias(res, ty)) {
-                Some(ty) => match busty_store::primitive_const(ty, &path.name) {
+                Some(ty) => match busty_store::primitive_const(ty, name) {
                     Some(bound) => match bound.int_value() {
                         Some(value) => Ok(LenVal::Int(value)),
                         None => Err(LenMiss::Refused(format!(
-                            "`{}` on `{}` is a float, which no length this build folds can be",
-                            path.name,
+                            "`{name}` on `{}` is a float, which no length this build folds can be",
                             res.ty_name(ty)
                         ))),
                     },
                     None => Err(LenMiss::Refused(format!(
-                        "no associated constant named `{}` on `{}`",
-                        path.name,
+                        "no associated constant named `{name}` on `{}`",
                         res.ty_name(ty)
                     ))),
                 },
@@ -21057,17 +21061,20 @@ fn const_expr(
         }
         // `<u64 as Integer>::MAX_STR_LEN`: the trait names the constant, so the
         // path reads it even where two traits declare one of that name.
-        ExprKind::QualifiedPath(path) => {
+        // A tail of associated types is not folded here: the type the last item is
+        // read from is one the checker settles, not this pass.
+        ExprKind::QualifiedPath(path) if path.items.len() == 1 => {
+            let name = &path.items[0];
             let owner = const_owner_src(res, store, module, &path.self_ty, self_ty)?;
             // `<u8>::MAX`: no trait is named, so the primitive's own bound is
             // the value — the qualified spelling of the two-segment path above.
             if path.trait_path.is_empty() {
-                if let Some(bound) = busty_store::primitive_const(under_alias(res, owner), &path.name) {
+                if let Some(bound) = busty_store::primitive_const(under_alias(res, owner), name) {
                     return prim_const_value(bound);
                 }
             }
             let trait_def = res.trait_path(store, module, &path.trait_path.join("::"))?;
-            let constant = res.const_in_trait(store, owner, trait_def, &path.name).first().copied()?.clone();
+            let constant = res.const_in_trait(store, owner, trait_def, name).first().copied()?.clone();
             if seen.iter().any(|(seen_ty, seen_name)| *seen_ty == constant.self_ty && seen_name == &constant.name) {
                 return None;
             }
