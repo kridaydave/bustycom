@@ -230,6 +230,8 @@ comparison. Neither is a discovery.
 | `macro_label_hygiene` | a label a `macro_rules!` transcriber writes is the expansion's own name: its `continue 'outer` reaches the loop it wrote, and a call-site `'outer` of the same spelling is a different loop |
 | `p_unit_struct_path_args` | a generic unit struct's arguments from the field it fills, under a qualified path and a shortened one |
 | `p_cfg_tail_survives` | a `#[cfg]` block dropped after a kept one leaves the kept block as the body's value; a kept one in the middle stays a statement |
+| `p59_widening_bound` | a bound `T: Into<u64>` discharged at each widening width, plus a crate-declared `From` and a concrete `.into()` |
+| `p62_projection_carried_bound` | a bound carried by an associated-type projection, read where the body's local holds only the settled type; and two parameters whose bounds sit in the opposite order to their positions |
 
 <!-- /corpus:programs -->
 

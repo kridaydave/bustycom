@@ -295,6 +295,15 @@ impl<'a> CodegenItem<'a> {
     /// types.
     fn addressed_defs(&self) -> Result<Vec<DefId>, String> {
         let mut addressed: Vec<DefId> = Vec::new();
+        // A function whose address is written into a `static`'s initialiser is
+        // addressed too, and by nothing else: `AtomicPtr::new(detect as Fn)` names
+        // `detect` once, in data, so a walk over the instructions alone never sees
+        // it and the declaration is emitted with no definition behind it — which the
+        // text arm's assembler reports as `use of undefined value` and the native
+        // encoder hides, because it resolves symbols at link time.
+        for global in self.globals {
+            addressed_of_const(&global.value, &mut addressed);
+        }
         for block in &self.mir.blocks {
             for statement in &block.statements {
                 let rvalue = match statement {
@@ -1206,6 +1215,28 @@ pub(crate) fn global_symbol(item: &CodegenItem<'_>, global: &busty_store::Global
     }
 }
 
+/// Every function's address a constant's data holds: a `static` initialised with one,
+/// and any aggregate or array of them.
+fn addressed_of_const(value: &busty_store::ConstData, out: &mut Vec<DefId>) {
+    use busty_store::ConstData;
+    match value {
+        ConstData::FnAddr(def) => out.push(*def),
+        ConstData::Agg(items) => {
+            for item in items {
+                addressed_of_const(item, out);
+            }
+        }
+        ConstData::Variant(_, items) => {
+            for item in items {
+                addressed_of_const(item, out);
+            }
+        }
+        ConstData::Repeat(value, _) => addressed_of_const(value, out),
+        ConstData::Option(Some(value)) => addressed_of_const(value, out),
+        _ => {}
+    }
+}
+
 /// The row of [`CodegenItem::globals`] a local stands for, when it is a `static`
 /// rather than a frame slot.
 fn global_local(item: &CodegenItem<'_>, local: u32) -> Option<u32> {
@@ -1435,7 +1466,21 @@ fn const_data_ir(
         // the function's own symbol, which the linker resolves. An integer target
         // is refused rather than written, because a number in read-only data is an
         // address that is wrong the moment the program is linked.
-        (Ty::FnPtr(_), ConstData::FnAddr(def)) => Ok(("ptr".to_owned(), format!("@{}", item.symbol_at(*def)))),
+        // A function's address is one word whether the slot is a `fn` pointer or a
+        // raw one: `AtomicPtr::<()>` — memchr's dispatch — holds a `*mut ()` field
+        // initialised with `detect as *mut ()`, and the relocation is the same.
+        (Ty::FnPtr(_) | Ty::RawPtr { .. }, ConstData::FnAddr(def)) => {
+            Ok(("ptr".to_owned(), format!("@{}", item.symbol_at(*def))))
+        }
+        // A raw pointer whose initialiser folds to an integer: `static mut T:
+        // *mut u8 = 0 as *mut u8;`. `inttoptr` is the one spelling that turns a
+        // constant number into a `ptr`, and a pointer whose value is a *symbol*
+        // never arrives here — that is `Ty::FnPtr`/`ConstData::FnAddr`, which
+        // writes the symbol itself rather than an address that would be wrong at
+        // link time.
+        (Ty::RawPtr { .. } | Ty::Ptr(_), ConstData::Int(value, _)) => {
+            Ok(("ptr".to_owned(), format!("inttoptr (i64 {value} to ptr)")))
+        }
         (Ty::Int(_), ConstData::FnAddr(_)) => Err(
             "a `static` of an integer whose initialiser is a function's address (rustc places the address; this build places an address only in a `fn` pointer)"
                 .to_owned(),
@@ -10331,6 +10376,28 @@ fn emit_float_method(
             let float_ty = if is_f32 { "float" } else { "double" };
             ir.push_str(&format!("  %{unordered} = fcmp uno {float_ty} {v}, {v}\n"));
             ir.push_str(&format!("  store i1 %{unordered}, ptr %l{}\n", dest.0));
+        }
+        busty_mir::FloatMethod::IsFinite => {
+            // `is_finite` is the exponent's every-bit-set, complemented: a full
+            // exponent is `Inf` or `NaN` and nothing else. Read in the integer
+            // domain rather than as `fabs(x) < inf`, because an ordered comparison
+            // against an infinity needs a float constant and is false for a `NaN`
+            // on both sides, and because the shift-and-mask is the read
+            // `classify` one arm below already makes.
+            let (bits_ty, float_ty, exp_shift, exp_mask) = if is_f32 {
+                ("i32", "float", 23u32, 255u64)
+            } else {
+                ("i64", "double", 52u32, 2047u64)
+            };
+            let bits = temps.next();
+            ir.push_str(&format!("  %{bits} = bitcast {float_ty} {v} to {bits_ty}\n"));
+            let shifted = temps.next();
+            ir.push_str(&format!("  %{shifted} = lshr {bits_ty} %{bits}, {exp_shift}\n"));
+            let exp = temps.next();
+            ir.push_str(&format!("  %{exp} = and {bits_ty} %{shifted}, {exp_mask}\n"));
+            let finite = temps.next();
+            ir.push_str(&format!("  %{finite} = icmp ne {bits_ty} %{exp}, {exp_mask}\n"));
+            ir.push_str(&format!("  store i1 %{finite}, ptr %l{}\n", dest.0));
         }
         busty_mir::FloatMethod::Classify => {
             // `FpCategory::{Nan, Infinite, Zero, Subnormal, Normal}` are tags

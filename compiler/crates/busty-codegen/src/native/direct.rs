@@ -450,9 +450,19 @@ impl Builder<'_, '_> {
             // function's own symbol — the same `Abs64` a `&str` static's pointer
             // is, with the callee where the bytes would be. An integer target is
             // left to the text path, which refuses it by name.
-            (Ty::FnPtr(_), ConstData::FnAddr(def)) => {
+            // A raw pointer slot takes the same relocated word: `AtomicPtr::<()>`
+            // holds a `*mut ()` initialised with a function's address, and the
+            // relocation is the function's own symbol either way.
+            (Ty::FnPtr(_) | Ty::RawPtr { .. }, ConstData::FnAddr(def)) => {
                 let symbol = symbol_of_with(self.item.prefix, self.item.externs, *def);
                 Some((IrTy::Ptr, Init::Ptr(symbol)))
+            }
+            // A raw pointer whose value is a number: one word holding the bit
+            // pattern, with no relocation. `inttoptr` is the spelling the text
+            // writer gives the same value, and a pointer that names a *symbol*
+            // keeps its own `Init::Ptr` arm above.
+            (Ty::RawPtr { .. } | Ty::Ptr(_), ConstData::Int(value, _)) => {
+                Some((IrTy::Ptr, Init::Int(*value as u128, IrTy::I64)))
             }
             // `&[a, b]` and `&value` in a `static`: the referent is a constant of
             // its own, so it becomes a read-only global and the static carries its

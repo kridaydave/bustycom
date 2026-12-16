@@ -216,6 +216,19 @@ fn pat_matches(pattern: &PatTree, value: LenVal, env: &mut Env) -> Result<bool, 
             env.push((name.clone(), value));
             Ok(true)
         }
+        // `x @ P`: `P` decides whether the value matches and the name then holds
+        // the whole value — the same value `P` matched, not a part of it. The
+        // alternative's bindings are kept out unless it matched, as the `Or` arm
+        // below does it.
+        PatTree::At { name, pattern, .. } => {
+            let mut attempt = env.clone();
+            if !pat_matches(pattern, value, &mut attempt)? {
+                return Ok(false);
+            }
+            attempt.push((name.clone(), value));
+            *env = attempt;
+            Ok(true)
+        }
         PatTree::Literal(e) => match (&e.kind, value) {
             (ExprKind::Int { value: want, .. }, LenVal::Int(have)) => Ok(want.get() == have),
             (ExprKind::Bool(want), LenVal::Bool(have)) => Ok(*want == have),

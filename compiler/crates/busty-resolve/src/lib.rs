@@ -1291,6 +1291,10 @@ pub struct Reexport {
     pub defs: Vec<DefId>,
 }
 
+/// The crate's tables, empty. `Default` is here for the tests below and for any
+/// caller that has nothing to register yet: a row is added by the pass that reads
+/// it, so an empty bag is a state the type already had — it just had no name.
+#[derive(Default)]
 pub struct Resolution {
     pub modules: ModuleTree,
     /// The `core`/`std` modules this compiler ships, by id: the roots the driver
@@ -2359,6 +2363,11 @@ impl Resolution {
                     (false, true) => format!("&mut dyn {trait_name}{markers}"),
                 }
             }
+            // The object *type* is named by the same trait as a reference to one:
+            // `let d: dyn T = s;` is rustc's `expected `dyn T``, and without this
+            // arm the sentence fell through to `Ty::name`, which has no store and
+            // can only spell `dyn {trait}`.
+            Ty::DynPointee { def, markers } => format!("dyn {}{}", self.trait_name_of(def), markers.suffix()),
             // A container is named by its element under this module's own spelling,
             // so a diagnostic that ends at a field's type reads `[MaybeUninit<u8>; 40]`
             // rather than `[{struct}; 40]`: `Ty::name` renders an element it cannot
@@ -4863,8 +4872,19 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
                         return true;
                     }
                     if let Some(from_def) = self.builtin_trait_def("From") {
-                        return self.implements_args(store, settled(args[0]), from_def, &[ty], own, subst);
+                        if self.implements_args(store, settled(args[0]), from_def, &[ty], own, subst) {
+                            return true;
+                        }
                     }
+                    // `u32: Into<u64>` is `u64: From<u32>` read backwards, and the
+                    // primitive half of that matrix is the lossless rule the `From`
+                    // arm below answers — the one fact no crate writes and the floor
+                    // does not spell. `implements_args` looks for an impl *row*, and a
+                    // widening has none, so asking only it refused a bound a crate
+                    // writes at a type the same conversion runs on: zmij's
+                    // `trait UInt: … + Into<u64>` was unsatisfied at `u32` while
+                    // `u32.into()` in a body answered `u64`.
+                    return numeric_from(ty, settled(args[0]));
                 }
                 "From" if args.len() == 1 && settled(args[0]) == ty => return true,
                 // `u8: From<u8>` is reflexive above; the rest of rustc's `From`
@@ -14597,6 +14617,19 @@ pub(crate) fn len_binary(op: busty_syntax::BinOp, left: LenVal, right: LenVal) -
 /// low bits of the type it is cast to, sign-extended when that type is signed —
 /// which is what `as` means, so a cast to a narrow type can change the answer.
 pub(crate) fn len_cast(value: LenVal, ty: &TySrc) -> Result<LenVal, LenMiss> {
+    // A cast to a raw pointer is a bit pattern, not arithmetic: a pointer is one
+    // word here, so a folded integer keeps its low 64 bits and the emitter writes
+    // them as the address. Only a number has an address to name — a `bool` has no
+    // bit pattern a pointer could hold, and a unit value has no value at all.
+    // A pointer that names a *symbol* (`static S: fn() -> u8 = f;`) never reaches
+    // this arm: that initialiser is not a cast, and its own node keeps the symbol.
+    if matches!(ty, TySrc::Ptr { .. }) {
+        return match value {
+            LenVal::Int(value) => Ok(LenVal::Int(i128::from((value as u64) as i64))),
+            LenVal::Bool(_) => Err(LenMiss::Refused("a `bool` cast to a raw pointer".to_owned())),
+            LenVal::Unit => Err(LenMiss::Refused("a unit value cast to a raw pointer".to_owned())),
+        };
+    }
     let int = match ty {
         TySrc::Int(int) => *int,
         TySrc::Bool => {
@@ -20465,4 +20498,45 @@ pub fn resolve_body(store: &Store, res: &Resolution, owner: DefId, diags: &mut D
 /// copy in the resolver.
 pub fn intern_adt(store: &mut Store, def: DefId) -> TyId {
     store.intern_ty(TyData { kind: TyKind::Adt, arg0: 0, arg1: 0, def })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// One declared trait, as the item pass registers it: a name on a def and
+    /// nothing else. Every other row is the one a `trait` item with no members
+    /// carries.
+    fn a_trait(def: DefId, name: &str) -> TraitDef {
+        TraitDef {
+            def,
+            name: name.to_owned(),
+            methods: Vec::new(),
+            consts: Vec::new(),
+            assoc_types: Vec::new(),
+            supertraits: Vec::new(),
+            prelude: false,
+            builtin: false,
+            auto: false,
+            on_unimplemented: None,
+            foreign: None,
+            methods_read: false,
+        }
+    }
+
+    /// A diagnostic names a trait object by the trait it carries, and the object
+    /// *type* keeps its `dyn` keyword: `let d: dyn Measure = s;` is rustc's
+    /// `expected `dyn Measure``, and a sentence that fell through to the store-free
+    /// `Ty::name` could only say `dyn {trait}` — the placeholder, where the type and
+    /// the trait were both known here.
+    #[test]
+    fn a_trait_object_is_named_by_the_trait_it_carries() {
+        let mut res = Resolution::default();
+        res.traits.push(a_trait(7, "Measure"));
+        let markers = busty_store::AutoTraits::default();
+        assert_eq!(res.ty_name(Ty::DynPointee { def: 7, markers }), "dyn Measure");
+        assert_eq!(res.ty_name(Ty::Dyn { def: 7, mutable: false, owned: false, markers }), "&dyn Measure");
+        assert_eq!(res.ty_name(Ty::Dyn { def: 7, mutable: true, owned: false, markers }), "&mut dyn Measure");
+        assert_eq!(res.ty_name(Ty::Dyn { def: 7, mutable: false, owned: true, markers }), "Box<dyn Measure>");
+    }
 }
