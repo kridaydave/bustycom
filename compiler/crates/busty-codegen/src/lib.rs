@@ -11536,6 +11536,37 @@ fn place_address(
                     };
                     continue;
                 }
+                // A borrowed `Option<&T>` is the same tag-beside-payload shape with
+                // a reference for a payload. The reference spelling is the null
+                // niche, so the option *is* the pointer word and member one is the
+                // place's own address; a raw pointer's null is a value, so its tag
+                // stays in member zero beside the address.
+                if let Ty::OptRef { elem, mutable, raw } = ty {
+                    let payload = Ty::optref_payload(elem, mutable, raw);
+                    if busty_store::option_niche(ty).is_some() {
+                        ty = match *index {
+                            0 => Ty::Bool,
+                            _ => payload,
+                        };
+                        continue;
+                    }
+                    let temp = temps.next();
+                    ir.push_str("  %");
+                    ir.push_str(&temp);
+                    ir.push_str(" = getelementptr inbounds ");
+                    irwrite::ty(ir, item, ty);
+                    ir.push_str(", ptr ");
+                    ir.push_str(&pointer);
+                    ir.push_str(", i32 0, i32 ");
+                    irwrite::dec(ir, *index as u64);
+                    ir.push('\n');
+                    pointer = irwrite::ssa(&temp);
+                    ty = match *index {
+                        0 => Ty::Bool,
+                        _ => payload,
+                    };
+                    continue;
+                }
                 let Ty::Adt(def) = ty else {
                     return Err(format!("a field of a `{}`", ty.name()));
                 };
