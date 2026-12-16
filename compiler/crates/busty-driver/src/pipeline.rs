@@ -3582,26 +3582,35 @@ use crate::std::result::Result;
 pub trait ToString {
 fn to_string(&self) -> String;
 }
+/// The failure `String::from_utf8` answers with, declared in `core` so the type
+/// exists for every crate and reached here under the path rustc gives it.
+pub use crate::core::string_bytes::FromUtf8Error;
 }
 pub mod boxed {}
 "#;
 
-/// The `alloc::string` constructors that take a byte buffer, and the failure they
-/// report. Spliced only when the crate reaches the text surface: `FromUtf8Error`
-/// names `std::str::Utf8Error`, and `std::str` is demand-gated (#703), so this
-/// block and `wants.text` are one decision — a crate that calls
-/// `String::from_utf8` writes `from_utf8`, which is in `TEXT_NAMES`.
-const ALLOC_STRING_BYTES: &str = r#"pub mod string_bytes {
-use crate::std::result::Result;
-/// `alloc::string::FromUtf8Error`: the buffer that was not text, and
-/// where its text ran out. rustc moves the buffer out of the failed
-/// `String` and hands it back here, which is how a caller retries with a
-/// lossy read.
+/// `core::string_bytes`: the failure `String::from_utf8` reports, as a type.
+///
+/// Spliced into every crate: `use alloc::string::FromUtf8Error;` is a name a real
+/// crate writes and the import has to answer, whatever the crate names. rustc
+/// carries a `Utf8Error` in this struct; that type is demand-gated (#703), so this
+/// build carries the offset instead and rebuilds the value in
+/// `core::string_bytes_ctors`, which is spliced with the text surface.
+const CORE_STRING_ERROR: &str = r#"pub mod string_bytes {
 pub struct FromUtf8Error {
 bytes: Vec<u8>,
-error: crate::std::str::Utf8Error,
+valid_up_to: usize,
 }
 impl FromUtf8Error {
+/// The failure `from_utf8` builds: the buffer it was given, and the offset its
+/// text stopped at.
+pub fn from_parts(bytes: Vec<u8>, valid_up_to: usize) -> FromUtf8Error {
+FromUtf8Error { bytes: bytes, valid_up_to: valid_up_to }
+}
+/// The offset `utf8_error()` reports, for the splice that can name that type.
+pub fn valid_up_to_of(&self) -> usize {
+self.valid_up_to
+}
 /// The bytes the conversion was given, back in the caller's hands.
 pub fn into_bytes(self) -> Vec<u8> {
 self.bytes
@@ -3610,24 +3619,44 @@ self.bytes
 pub fn as_bytes(&self) -> &[u8] {
 &self.bytes
 }
-/// Where inside them the text stopped being UTF-8.
+}
+}
+"#;
+
+/// The `alloc::string` constructors that take a byte buffer, and the one method on
+/// the failure that names a gated type. Spliced only when the crate reaches the text
+/// surface: they name `std::str::Utf8Error`, which is demand-gated (#703), so this
+/// block and `wants.text` are one decision — a crate that calls `String::from_utf8`
+/// writes `from_utf8`, which is in `TEXT_NAMES`.
+const ALLOC_STRING_BYTES: &str = r#"pub mod string_bytes_ctors {
+use crate::std::result::Result;
+impl crate::core::string_bytes::FromUtf8Error {
+/// Where inside the bytes the text stopped being UTF-8. The value is the one the
+/// leaf builds from these bytes — the same call that refused them — rather than a
+/// decoded copy of the offset: `Utf8Error` packs its own word and a second decoder
+/// disagreed with it.
 pub fn utf8_error(&self) -> crate::std::str::Utf8Error {
-self.error
+match crate::std::str::from_utf8(self.as_bytes()) {
+Result::Ok(_) => crate::std::str::Utf8Error::from_offset(self.valid_up_to_of()),
+Result::Err(error) => error,
 }
 }
-/// `String::from_utf8`: the buffer's text, checked. rustc moves the
-/// allocation into the answer and this build copies its bytes into a
-/// `String` of its own — the same value and the same failure for every
-/// program that does not read the allocation by address.
-pub fn from_utf8(bytes: Vec<u8>) -> Result<String, FromUtf8Error> {
+}
+/// `String::from_utf8`: the buffer's text, checked. rustc moves the allocation into
+/// the answer and this build copies its bytes into a `String` of its own — the same
+/// value and the same failure for every program that does not read the allocation
+/// by address.
+pub fn from_utf8(bytes: Vec<u8>) -> Result<String, crate::core::string_bytes::FromUtf8Error> {
 match crate::std::str::from_utf8(&bytes) {
 Result::Ok(text) => Result::Ok(String::from(text)),
-Result::Err(error) => Result::Err(FromUtf8Error { bytes: bytes, error: error }),
+Result::Err(error) => Result::Err(
+crate::core::string_bytes::FromUtf8Error::from_parts(bytes, error.valid_up_to())
+),
 }
 }
-/// `String::from_utf8_unchecked`: the caller has vouched that the bytes
-/// are text. rustc reuses the allocation; this build copies the bytes,
-/// for the reason `from_utf8` above does.
+/// `String::from_utf8_unchecked`: the caller has vouched that the bytes are text.
+/// rustc reuses the allocation; this build copies the bytes, for the reason
+/// `from_utf8` above does.
 pub unsafe fn from_utf8_unchecked(bytes: Vec<u8>) -> String {
 let text = crate::std::str::from_utf8_unchecked(&bytes);
 String::from(text)
@@ -4251,6 +4280,7 @@ fn splice_floor(wants: Floor) -> String {
     let stripped = |body: &str| crate::prelude::without_comment_lines_len(body);
     let mut text = String::with_capacity(
         stripped(CORE_PRELUDE)
+            + stripped(CORE_STRING_ERROR)
             + if wants.mem { stripped(CORE_MEM) } else { 0 }
             + if wants.cmp { stripped(CORE_CMP) } else { 0 }
             + if wants.ops { stripped(CORE_OPS) } else { 0 }
@@ -4297,6 +4327,7 @@ fn splice_floor(wants: Floor) -> String {
             + if wants.proc_macro { stripped(crate::prelude::PROC_MACRO_CRATE) } else { 0 },
     );
     crate::prelude::push_without_comment_lines(&mut text, CORE_PRELUDE);
+    crate::prelude::push_without_comment_lines(&mut text, CORE_STRING_ERROR);
     // `core::{mem, cmp, ops}`: modules a `fn main()` that names none of their items
     // should not parse. Their text is inside `pub mod core`, so it goes before the
     // const that closes that module.

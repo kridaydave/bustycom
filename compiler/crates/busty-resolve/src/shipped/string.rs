@@ -14,9 +14,9 @@ pub(super) const AREA: Area = Area {
 };
 
 fn locate(store: &Store, res: &Resolution, out: &mut Builtins) {
-    out.string_from_utf8 = value(store, res, &["core", "string_bytes", "from_utf8"]);
+    out.string_from_utf8 = value(store, res, &["core", "string_bytes_ctors", "from_utf8"]);
     out.string_from_utf8_unchecked =
-        value(store, res, &["core", "string_bytes", "from_utf8_unchecked"]);
+        value(store, res, &["core", "string_bytes_ctors", "from_utf8_unchecked"]);
     out.from_utf8_error = item(store, res, &["core", "string_bytes", "FromUtf8Error"]);
 }
 
