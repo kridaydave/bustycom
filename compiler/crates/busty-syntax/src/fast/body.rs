@@ -1893,14 +1893,15 @@ impl<'a> Parser<'a> {
         } else {
             self.expect_punct("|")?;
             while !self.at_punct("|") && !self.at_eof() {
-                // `|&x|` / `|&mut x|`: a reference pattern over one binding.
-                let deref = self.eat_punct("&");
-                let ref_mutable = deref && self.eat_kw("mut");
-                let mutable = ref_mutable || self.eat_kw("mut");
-                let name_tok = self.cur();
-                let name = self.expect_ident()?.to_owned();
+                // A parameter is a pattern, and one pattern's worth of parse is
+                // taken here rather than `pattern()`: the `|` that closes the list
+                // is the same token an or-pattern separator is, so the list would
+                // swallow it. `|(a, b)|`, `|S { x }|`, `|&x|`, `|mut x|` and
+                // `|ref x|` all arrive through `pattern_single`.
+                let start = self.pos;
+                let pattern = self.pattern_single()?;
                 let ty = if self.eat_punct(":") { Some(self.ty()?) } else { None };
-                params.push(ClosureParamTree { name, mutable, deref, ty, span: self.tok_span(name_tok) });
+                params.push(ClosureParamTree { pattern, ty, span: self.span_from(start) });
                 if !self.eat_punct(",") {
                     break;
                 }

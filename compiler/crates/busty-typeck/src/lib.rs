@@ -3889,6 +3889,16 @@ struct PendingClosure {
     vars: Vec<VarCell>,
 }
 
+/// How one closure parameter's bindings reach the body: a parameter written as one
+/// plain binding *is* the body's local, and any other pattern is a `let` in front
+/// of the body that takes a hidden parameter local apart.
+enum ParamBinding {
+    Itself { name: String, mutable: bool },
+    /// `deref` is set for a `&P` pattern over a reference parameter, which binds
+    /// the pointee rather than the reference: the prelude reads `*param`.
+    Pattern { pattern: PatTree, deref: bool },
+}
+
 /// Where one capture lives in the environment.
 #[derive(Clone, Copy)]
 struct CaptureAccess {
@@ -26541,13 +26551,27 @@ self.is_place(base)
         self.res.sigs.push(shim, FnSig { unsafety: sig.unsafety, params: sig.params.clone(), ret: sig.ret });
         let outer_generic = self.generic.clone();
         let outer_vars = self.vars.clone();
-        // Computed before `sub` borrows the store: whether each parameter's
-        // binding is a copy read through a reference parameter (below).
-        let deref_copies: Vec<bool> = params
+        // Computed before `sub` borrows the store: how each parameter's bindings
+        // relate to the parameter place (below). A parameter written as one plain
+        // binding is that local itself — the body reads it directly, which is the
+        // shape every closure in the corpus already has. Any other pattern is
+        // taken apart by a `let` in front of the body against a hidden parameter
+        // local, and a `&P` pattern over a reference parameter reads the pointee
+        // (`let P = *param;`), since this build's `let` reads a reference
+        // initialiser through itself for every pattern that binds something.
+        let param_bindings: Vec<ParamBinding> = params
             .iter()
             .zip(sig.params.iter().copied())
-            .map(|(param, ty)| {
-                param.deref && matches!(self.representative(ty), Ty::Ref { .. } | Ty::PrimRef { .. } | Ty::AppRef { .. })
+            .map(|(param, ty)| match &param.pattern {
+                PatTree::Binding { name, mutable, by_ref: None, .. } => {
+                    ParamBinding::Itself { name: name.clone(), mutable: *mutable }
+                }
+                PatTree::Reference { pattern, .. }
+                    if matches!(self.representative(ty), Ty::Ref { .. } | Ty::PrimRef { .. } | Ty::AppRef { .. }) =>
+                {
+                    ParamBinding::Pattern { pattern: pattern.as_ref().clone(), deref: true }
+                }
+                other => ParamBinding::Pattern { pattern: other.clone(), deref: false },
             })
             .collect();
         let mut sub = Checker {
@@ -26671,16 +26695,14 @@ self.is_place(base)
         let mut prelude_stmts: Vec<StmtTree> = Vec::new();
         for (index, (param, ty)) in params.iter().zip(sig.params.iter().copied()).enumerate() {
             let scope = 0;
-            let deref_copy = deref_copies[index];
-            let local_name = if deref_copy {
-                format!("{{param{index}}}")
-            } else {
-                param.name.clone()
+            let (local_name, mutable) = match &param_bindings[index] {
+                ParamBinding::Itself { name, mutable } => (name.clone(), *mutable),
+                ParamBinding::Pattern { .. } => (format!("{{param{index}}}"), false),
             };
             sub.locals.push(LocalDecl {
                 name: local_name.clone(),
                 ty,
-                mutable: param.mutable,
+                mutable,
                 param: true,
                 span: param.span,
                 scope,
@@ -26691,26 +26713,32 @@ self.is_place(base)
                 untyped: false,
             });
             param_ids.push((sub.locals.len() - 1) as LocalId);
-            if deref_copy {
-                let hidden = ExprTree {
-                    span: param.span,
-                    kind: ExprKind::Path(Box::new(PathExpr { segments: vec![local_name], span: param.span })),
-                };
-                let init = ExprTree {
-                    span: param.span,
-                    kind: ExprKind::Unary(UnOp::Deref, Box::new(hidden)),
-                };
-                prelude_stmts.push(StmtTree {
-                    span: param.span,
-                    form: StmtForm::Let(Box::new(LetStmt {
-                        name: param.name.clone(),
-                        name_span: param.span,
-                        mutable: param.mutable,
-                        ty: None,
-                        init: Some(init),
-                    })),
-                });
+            let ParamBinding::Pattern { pattern, deref } = &param_bindings[index] else { continue };
+            // A pattern cannot be checked against a type nothing has named, and
+            // rustc's answer for `|(a, b)| a + b` that nothing calls is E0284 —
+            // the type must be known before the pattern can be read — rather than
+            // the pattern's own bindings reported as names that do not exist.
+            if matches!(sub.representative(ty), Ty::GenVar(_)) {
+                sub.diags.error(
+                    Code::TYPE_MUST_BE_KNOWN,
+                    param.span,
+                    "type annotations needed: this closure's parameter is a pattern, and neither an annotation nor an expected function signature names its type"
+                        .to_owned(),
+                );
+                return Err(());
             }
+            let hidden = ExprTree {
+                span: param.span,
+                kind: ExprKind::Path(Box::new(PathExpr { segments: vec![local_name], span: param.span })),
+            };
+            let init = match deref {
+                true => ExprTree { span: param.span, kind: ExprKind::Unary(UnOp::Deref, Box::new(hidden)) },
+                false => hidden,
+            };
+            prelude_stmts.push(StmtTree {
+                span: param.span,
+                form: StmtForm::LetPat(Box::new(LetPatStmt { pattern: pattern.clone(), ty: None, init, otherwise: None })),
+            });
         }
         self.created_closures.push(id);
         let body_tree = BodyTree { stmts: prelude_stmts, tail: Some(Box::new(body.clone())) };
@@ -26759,24 +26787,32 @@ self.is_place(base)
         // body (`refresh_captures`), not here. A parameter the body never touched at
         // all is a different answer: nothing can settle it, and rustc reports the
         // missing annotation the source wrote.
-        let mut unsettled: Option<(Span, String)> = None;
+        let mut unsettled: Option<(Span, Option<String>)> = None;
         for &index in &open_params {
             let settled = sub.representative(sig.params[index]);
             match settled {
                 Ty::GenVar(_) => {
                     if unsettled.is_none() {
-                        unsettled = Some((params[index].span, params[index].name.clone()));
+                        // A pattern parameter has no name to quote: `|(a, b)| a * b`
+                        // that nothing calls settles nothing, and the sentence names
+                        // the parameter itself rather than a binding that would be
+                        // one of several.
+                        let name = match &params[index].pattern {
+                            PatTree::Binding { name, .. } => Some(name.clone()),
+                            _ => None,
+                        };
+                        unsettled = Some((params[index].span, name));
                     }
                 }
                 other => sig.params[index] = other,
             }
         }
         if let Some((span, name)) = unsettled {
-            sub.diags.error(
-                Code::TYPE_ANNOTATION_NEEDED,
-                span,
-                format!("type annotations needed: the parameter `{name}` of this closure has no type"),
-            );
+            let what = match name {
+                Some(name) => format!("the parameter `{name}` of this closure"),
+                None => "a parameter of this closure".to_owned(),
+            };
+            sub.diags.error(Code::TYPE_ANNOTATION_NEEDED, span, format!("type annotations needed: {what} has no type"));
             return Err(());
         }
         // The `?` uses that could not see the return type when they were checked:
