@@ -1,10 +1,10 @@
 // `impl Copy for dyn Shape`: an object type has no size of its own — the two
 // words live in the reference or the box, not in the object — so there is
-// nothing to copy. rustc refuses it with E0206 beside E0117.
-//
-// The trait is local so the refusal is about the size and not about coherence,
-// which is a rule this build does not have: `impl Copy for [u8; 4]` is accepted
-// here where rustc's E0117 refuses it.
+// nothing to copy. rustc refuses it with E0206 alone here, and that is the whole
+// of rustc's answer: the principal trait is local, so the subject is local and
+// coherence has nothing to say. `impl Copy for dyn std::fmt::Debug` is the pair
+// that draws E0117 first, and `conformance/corpus/errors/impl_copy_for_unsized_dyn.rs`
+// records both codes for it.
 trait Shape {}
 
 impl Copy for dyn Shape {}
