@@ -35,6 +35,10 @@ tool; humans read `results/report.md`, agents drive `./busty`.
   is the reading, the cargo contract it answers, and why an absent ratio is stated rather than guessed.
 - `./busty doctor` — host, toolchain, load, available profilers.
 - `./busty stats <run>`, `./busty compare <a> <b>`, `./busty baseline save <run> --as <name>`.
+- `./scripts/differential.py --text` — ordinary code against both compilers: `compiler/probe/` is one small
+  program per shape, each compiled and run under `bustc` and `rustc`, compared on stdout bytes, exit
+  code, first stderr line and valgrind. **Not a gate and not wired into one** — it reports what the
+  corpus does not name. `--selfcheck` proves the four rules still fire; `docs/differential-probe.md`.
 - The full agent contract: `skills/busty-profile/SKILL.md`.
 
 ## Layout
