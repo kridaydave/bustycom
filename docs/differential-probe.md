@@ -109,7 +109,7 @@ run does not mean anything until it is fixed.
 Seventy-seven small programs in `compiler/probe/`, one file each, each one a shape
 somebody writes. Adding a case is adding a file; there is nothing to register and no
 count to edit. [§8](#8-adding-a-program-and-adding-a-group) has the rules and
-[§9](#9-the-sweep-of-16-dec-75-programs-what-they-found) what the first sweep found.
+[§9](#9-the-sweep-of-16-dec-77-programs-what-they-found) what the first sweep found.
 
 The twenty-one at the root were written one at a time when something needed proving. The
 rest live one directory per area a user is in when they hit the shape, and a program in
@@ -146,9 +146,9 @@ The root seeds, in the order they were written:
 | `enum_payloads.rs` | unit, struct and payload variants, handled by `match` |
 | `struct_methods.rs` | a constructor, a chain, a field borrow, a summed field |
 | `closures.rs` | a closure as a parameter, one that captures, one that mutates its capture |
-| `filter_reference_param.rs` | `filter`'s closure parameter dereferenced — **still refuses**, one reference level short when the item is already a reference; see [§9](#9-the-sweep-of-16-dec-75-programs-what-they-found) |
+| `filter_reference_param.rs` | `filter`'s closure parameter dereferenced — **still refuses**, one reference level short when the item is already a reference; see [§9](#9-the-sweep-of-16-dec-77-programs-what-they-found) |
 | `borrow_pattern.rs` | matching a reference: `if let Some(v) = &opt` and `match` over `shapes.iter()` — agrees since #1160 |
-| `debug_read_after_ref_binding.rs` | a field bound by `ref`, then read twice through `{:?}` — **refuses with E0382**; the narrowing is in the file's own header |
+| `debug_read_after_ref_binding.rs` | a field bound by `ref`, then read twice through `{:?}` — refused until #1159, green now |
 | `cfg_on_pattern_field.rs` | a `#[cfg]` on a pattern field, and a variant pattern naming the whole path (BUST-227's #1176) |
 | `field_read_twice.rs` | a field printed and then asked about again, and the same after a `Some(ref v)` match — the read that a move refuses second |
 
@@ -298,24 +298,27 @@ A group that agrees is a finding and goes in the report as one. The value of a g
 the ratio it measures, and "twelve programs of `numbers/` agree" is a statement about
 that surface that nothing else in this repository makes.
 
-## 9. The sweep of 16 Dec: 75 programs, what they found
+## 9. The sweep of 16 Dec: 77 programs, what they found
 
 The probe pack was eighteen programs written one at a time. This is what it looks like
-as a sweep: 75 programs in nine groups plus the root seeds, each run under both
+as a sweep: 77 programs in nine groups plus the root seeds, each run under both
 compilers with the memory rule on.
 
 ```
-75 programs, 44 ran under both, 31 diverged (31 build)
-bustc  compiler/target/release/bustc  md5 5882c70f0601915100d1cf4037b45bc2  native
+77 programs, 47 ran under both, 31 diverged (30 build, 1 exit, 1 memory)
+bustc  compiler/target/release/bustc  md5 441e27e1a6191eddc987ab9d8671c28a  native
 rustc  1.99.0 (b940084d7 2026-09-28)
-master 3ef6a4d
+master 8877270
 ```
 
-**Zero wrong answers.** Every one of the 31 divergences is `build`: a program rustc
-compiles and this build refuses. Nothing printed a different byte, nothing exited
-differently, nothing panicked and nothing leaked. That is the sentence this instrument
-exists to be able to say, and it is the first time it can say it about a corpus this
-size.
+**One wrong answer in 31, and the worst of them is not a refusal.** Thirty of the 31
+divergences are `build`: a program rustc compiles and this build refuses, which is a
+missing surface or a misjudged rule and never a value a user would read. The thirty-first
+is a bug of the other kind, in `zero_sized_boxed_object.rs` — a root seed another unit
+landed, not one of the group programs — where the arm dies on `SIGSEGV` and valgrind
+counts an invalid free against a clean run on the rustc side. Its repair is #1183, and
+the lesson is the one that made the instrument: a crash is invisible to a byte
+comparison of anything that was printed before it.
 
 | group | programs | agreed | refused |
 | --- | --- | --- | --- |
@@ -328,11 +331,10 @@ size.
 | `numbers/` | 5 | 4 | 1 |
 | `errors/` | 4 | 1 | 3 |
 | `pointers/` | 6 | 2 | 4 |
-| root seeds | 19 | 17 | 2 |
+| root seeds | 21 | 18 | 3 |
 
-The refusals fall into three classes, and only the third is a candidate for a defect:
-13 missing names, 7 acknowledged limits, and 11 valid programs judged by the wrong rule
-(nine new programs and the two root seeds).
+The 30 refusals fall into three classes, and only the third is a candidate for a defect:
+13 missing names, 7 acknowledged limits, and 10 valid programs judged by the wrong rule.
 
 ### (a) A name or method this build does not carry — 13
 
@@ -367,7 +369,7 @@ Each `BUSTY002` says what to write instead. These are the pack's most useful pro
 they are how a user finds out, in one line, that the ordinary spelling does not work
 yet.
 
-### (c) A valid program judged by the wrong rule — 11
+### (c) A valid program judged by the wrong rule — 10
 
 These read like defects rather than gaps, because the feature is there and the rule
 around it is off. Each has a reduction under `~/.capy/work/tmp/red/` verified on both
@@ -385,9 +387,9 @@ compilers at the binary above.
 | `"x,y,z".split(',').collect::<Vec<&str>>()` | `["x", "y", "z"]` | `E0308 expected \`Vec<&str>\`, found \`Split\`` |
 | `let mut m = BTreeMap::new(); m.insert(key.clone(), "one")` | `1` | `E0282 type annotations needed` — and the same map keyed by `Key::default()` answers `BUSTY002`, so one gap has two answers and one of them misnames the cause |
 
-The two root seeds that still refuse are the same class: `filter_reference_param.rs`
-(the `**x` row above) and `debug_read_after_ref_binding.rs` (E0382 after a `{:?}` read
-of a field bound by `ref`, narrowed in the file's own header).
+One root seed is in this class: `filter_reference_param.rs` (the `**x` row above).
+`debug_read_after_ref_binding.rs` was the second until #1159 — a formatting argument is
+a read of the field rather than a move of it — and its own header says so now.
 
 ### What the sweep closed since §6
 
@@ -398,6 +400,8 @@ the control that says so:
 - `"abc".chars().filter(|c| *c != 'b').collect::<String>()` prints `ac`. The filter
   defect that remains is narrower than §6's table: it needs an item that is *already* a
   reference (`v.iter()`), which the table's `map(|x| x + 0)` rows did not reach.
+- `debug_read_after_ref_binding.rs` prints `xy`, `Some("xy")`, `true` since #1159; it was
+  the sweep's `E0382` row on the binary before that landing.
 
 Still open, unchanged: `split_whitespace`, `to_uppercase`, `is_alphabetic`, `sort_by`,
 `reverse`, `contains`, `iter().max()`, `*m.entry(k).or_insert(0) += 1`, `grid[1][2]`,
