@@ -3024,11 +3024,36 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
             | Ty::BoxStr
             | Ty::Dyn { owned: true, .. } => false,
             // The text family shares one head, so the head cannot answer this: `&str`
-            // is a copyable pair, `&mut str` is a mutable borrow like any other, and
-            // the bare `str` is unsized and never a value — rustc's E0277 for
-            // `fn f<T: Copy>(x: &T)` given a `&str` is about the pointee, not the
-            // reference.
-            Ty::StrMut | Ty::StrPointee | Ty::DynPointee { .. } => false,
+            // is a copyable pair and the bare `str` is unsized and never a value —
+            // rustc's E0277 for `fn f<T: Copy>(x: &T)` given a `&str` is about the
+            // pointee, not the reference. `&mut str` is an exclusive borrow and is
+            // answered with the rest of them below.
+            Ty::StrPointee | Ty::DynPointee { .. } => false,
+            // A reference answers by its **own** mutability word and never by its
+            // pointee's: rustc's builtin `impl<T: ?Sized> Copy for &T` covers the
+            // shared borrows alone, because a copy of an exclusive one is two live
+            // `&mut` naming one place. So `&mut u8`, `&mut S`, `&mut [T]`, `&mut
+            // dyn Trait` and `&mut str` all answer false while their shared
+            // spellings answer true — one word distinguishes them, and it says the
+            // same thing about a reference shape added later. The shapes are listed
+            // because this match is exhaustive over `Ty`, so a new one is a compile
+            // error here rather than a silently wrong answer; the *decision* is
+            // [`Ty::is_exclusive_borrow`], which owns it.
+            Ty::StrMut
+            | Ty::Ref { .. }
+            | Ty::PrimRef { .. }
+            | Ty::AppRef { .. }
+            | Ty::RefTo { .. }
+            | Ty::ParamRef { .. }
+            | Ty::GenRef { .. }
+            | Ty::AssocRef { .. }
+            | Ty::Slice { .. }
+            | Ty::Dyn { owned: false, .. } => !ty.is_exclusive_borrow(),
+            // An `Option<&T>` is the `&T` it holds beside a tag, so the mutable
+            // spelling takes the same answer; a raw pointer stays `Copy` either way,
+            // because rustc's builtin impl covers `*const T` and `*mut T`.
+            Ty::OptRef { mutable: true, raw: false, .. } => false,
+            Ty::OptRef { mutable: false, .. } | Ty::OptRef { raw: true, .. } => true,
             // A number, a `char`, a `bool`, and the shapes that name storage someone
             // else owns: a word or two that copies no owner.
             Ty::Bool
@@ -3039,23 +3064,11 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
             | Ty::FloatVar(_)
             | Ty::Unit
             | Ty::Never
-            | Ty::Ref { .. }
-            | Ty::PrimRef { .. }
-            | Ty::AppRef { .. }
-            | Ty::RefTo { .. }
-            | Ty::ParamRef { .. }
-            | Ty::GenRef { .. }
-            | Ty::AssocRef { .. }
             | Ty::RawPtr { .. }
-            | Ty::OptRef { .. }
-            | Ty::Slice { .. }
             | Ty::Str
             | Ty::Ptr(_)
             | Ty::FnPtr(_)
-            | Ty::FnItem(_)
-            // `&dyn Trait` / `&mut dyn Trait`: two words naming an object someone else
-            // owns. The owning spelling is `Box<dyn Trait>` and answers above.
-            | Ty::Dyn { owned: false, .. } => true,
+            | Ty::FnItem(_) => true,
             // An array and an `Option` are their element's answer: a length and a
             // tag own nothing.
             Ty::Array { elem, .. } | Ty::ArrayParam { elem, .. } | Ty::Option { elem } => {
