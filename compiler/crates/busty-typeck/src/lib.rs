@@ -15525,7 +15525,16 @@ self.is_place(base)
         // The second argument is the sink the method declares: `&mut Formatter`.
         // Anything else is rustc's `E0308` and is left to the ordinary path.
         let mark = self.diags.checkpoint();
-        let target = self.check_expr(&rest[0], None)?;
+        // The sink is this call's *argument*, and an argument reborrows: the same
+        // `&mut Formatter` is written to by every field of one `Display` body, so a
+        // lowering that read it as a value took it at the first line and refused the
+        // second — `fmt/display_fmt_of_a_scalar.rs`, which two landings meet here
+        // rather than either alone.
+        let saved_reborrow = self.reborrow_read;
+        self.reborrow_read = true;
+        let target = self.check_expr(&rest[0], None);
+        self.reborrow_read = saved_reborrow;
+        let target = target?;
         match self.representative(target.ty) {
             Ty::Ref { def, mutable: true } if def == formatter => {}
             _ => {
