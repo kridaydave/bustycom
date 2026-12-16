@@ -36898,14 +36898,15 @@ self.function_item_of(segments)
                     // so `&self.sym` is `&&str` and not the pair it used to be
                     // read as over one word.
                     other => match busty_resolve::referenced(self.store, other, *mutable) {
-                        // `&y` where nothing has settled `y`'s width takes rustc's
-                        // fallback: `let y = 2; let r = &y;` is `&i32`, and a borrow
-                        // has no other way to name one.
-                        Some(Ty::PrimRef { elem, mutable }) => {
-                            let settled = self.settle_elem(elem);
-                            let _ = self.unify(elem.ty(self.store), settled.ty(self.store));
-                            Ty::PrimRef { elem: settled, mutable }
-                        }
+                        // `&y` where nothing has settled `y`'s width keeps the
+                        // element open, because the borrow names a place and the
+                        // place's width is the body's to settle: `sw(&mut a); a =
+                        // 7u8;` makes the literal a `u8` in rustc, and taking the
+                        // fallback here decided `i32` at the borrow and refused the
+                        // assignment. rustc's fallback is a rule for the end of the
+                        // body, which finalisation already applies to an element
+                        // nothing settled (`let y = 2; let r = &y;` is `&i32`).
+                        Some(Ty::PrimRef { elem, mutable }) => Ty::PrimRef { elem, mutable },
                         // `referenced` answered the pointee itself — a slice or a
                         // trait object, whose reference and pointee are one type in
                         // this build. `&&[T]` has no distinct type to be, so it is
