@@ -141,6 +141,30 @@ def noise(level_threshold: float = 0.5) -> dict:
             "load": load, "thermal": th, "flags": flags, "threshold": level_threshold}
 
 
+def empty_reading(reading: str, noise_now: dict = None) -> str:
+    """The refusal sentence for a host reading that came back empty, or "".
+
+    A reading this harness takes from the kernel -- the resident pages of an image, a
+    child's high-water mark, the Pss of a tree -- comes back empty for two reasons and
+    the reading does not say which: the tree stopped producing it, or the host never
+    allowed it. Reported as a failure, the second names the tree for what the machine
+    was doing, which is how a required `selftest` lane went red at load 12 on the
+    self-hosted box for one test out of 1021 (BUST-664).
+
+    So a test refuses **by name** when the host has a reason, and keeps its assertion
+    when it has none: a quiet host has no excuse for an empty reading. The refusal is a
+    property of the reading *and* of the box, never of the reading alone -- a caller
+    that skipped on the box alone would be a test that asserts nothing.
+    """
+    noise_now = noise() if noise_now is None else noise_now
+    if noise_now["claimable"]:
+        return ""
+    load = noise_now["load"]
+    return (f"an unmeasurable host: {reading}; load {load['load1']} on {load['threads']} "
+            f"threads ({load['normalized']}x, over the {noise_now['threshold']}x this harness "
+            f"stops claiming a number at), so the host is the candidate and the tree is not")
+
+
 def canonical(host: dict) -> dict:
     """The fields a baseline must match before its numbers may be compared."""
     return {

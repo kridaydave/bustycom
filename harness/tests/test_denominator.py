@@ -15,11 +15,14 @@ gate to fail when it should:
   peak and passes the compiler's exit code through.
 
 The check lives in `./busty selftest` because a check no merge waits on is
-decoration however green its logic. The two sampler tests are the exception to
-running on every pull request: their thresholds are absolute and move with host
-load, so `selftest` runs them on master, a schedule and a dispatch and skips them
-on a pull request (`BUSTY_SAMPLER_TESTS`, see below). Everything that re-derives
-the published page from its artifact runs in both cases.
+decoration however green its logic. The two sampler tests hold 120-200 MiB of live
+allocation and read its tree PSS, so a busy box moves their answer; they used to be
+skipped on every pull request by an environment variable, which meant the merge bar
+never ran them at all. They now run everywhere and refuse **by name** when the host
+is busy and the reading came back short (`host.empty_reading`), and assert in full
+on a quiet one, so a sampler that stops seeing a child is caught before the next
+published peak uses it. Everything that re-derives the published page from its
+artifact runs in both cases.
 """
 
 import json
@@ -34,6 +37,8 @@ ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 sys.path.insert(0, ROOT)
 
 import importlib.util  # noqa: E402
+
+from harness.core import host  # noqa: E402
 
 HERE = os.path.join(ROOT, "experiments", "denominator")
 SCRIPTS = os.path.join(HERE, "scripts")
@@ -60,14 +65,13 @@ measure = _load("denominator_measure", "measure.py")
 # someone else's tree in the same minute. A verdict that moves with the load is
 # not evidence about the sampler.
 #
-# `selftest` sets BUSTY_SAMPLER_TESTS=1 for a push to master, a schedule and a
-# dispatch and leaves it unset on a pull request, so the merge bar keeps only the
-# checks whose verdict does not depend on what else the machine is doing, while
-# every landing still runs these two on a runner: a sampler that stops walking
-# children from worker threads is caught before the next published peak uses it.
-SAMPLER_INSTRUMENT = os.environ.get("BUSTY_SAMPLER_TESTS") == "1"
-HOST_DEPENDENT = ("its thresholds are absolute tree-PSS values and move with host "
-                  "load; `selftest` sets BUSTY_SAMPLER_TESTS=1 on master")
+# The answer used to be an environment variable that skipped both on every pull
+# request, which traded a coin flip for a check that never ran on the merge bar.
+# They now run everywhere and take the shape `host.empty_reading` was added for: a
+# short reading on a busy box is refused by name, and on a quiet box it fails. The
+# direction matters -- an absolute threshold read *too low* is what load does, so
+# only that side is refusable; a Pss above the window is a bug on any host and stays
+# a red.
 
 
 def problems_for(artifact, readme=README):
@@ -314,7 +318,6 @@ class Fingerprint(unittest.TestCase):
 
 
 class Instrument(unittest.TestCase):
-    @unittest.skipUnless(SAMPLER_INSTRUMENT, HOST_DEPENDENT)
     def test_sampler_reads_a_known_allocation(self):
         tmp = tempfile.mkdtemp(prefix="denominator-sampler-")
         try:
@@ -324,6 +327,11 @@ class Instrument(unittest.TestCase):
             rec = measure.measure_process(cmd, ROOT, dict(os.environ), curve, 120, label="sampler")
             self.assertEqual(rec["exit"], 0)
             pss = rec["peaks"]["tree_pss_kb"] / 1024.0
+            if pss <= 180.0 or rec["samples"] < 3:
+                why = host.empty_reading(f"a child holding 200 MiB read {pss:.0f} MiB over "
+                                         f"{rec['samples']} samples")
+                if why:
+                    self.skipTest(why)
             self.assertGreater(pss, 180.0, "the sampler missed a 200 MiB allocation")
             self.assertLess(pss, 320.0, "the sampler overstates a 200 MiB allocation")
             self.assertGreaterEqual(rec["ru_maxrss_kb"] / 1024.0, 180.0,
@@ -332,7 +340,6 @@ class Instrument(unittest.TestCase):
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 
-    @unittest.skipUnless(SAMPLER_INSTRUMENT, HOST_DEPENDENT)
     def test_sampler_sees_children_spawned_from_worker_threads(self):
         """cargo spawns rustc from jobserver threads, not its main thread.
 
@@ -355,6 +362,11 @@ class Instrument(unittest.TestCase):
                                           os.path.join(tmp, "curve.csv"), 120, label="threads")
             pss = rec["peaks"]["tree_pss_kb"] / 1024.0
             self.assertEqual(rec["exit"], 0)
+            if pss <= 300.0 or rec["samples"] < 3:
+                why = host.empty_reading(f"three children holding 360 MiB read {pss:.0f} MiB over "
+                                         f"{rec['samples']} samples")
+                if why:
+                    self.skipTest(why)
             self.assertGreater(pss, 300.0,
                                "the tree walk missed children spawned from worker threads")
         finally:
