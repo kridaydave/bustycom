@@ -1900,6 +1900,49 @@ def raise_floor(floor, totals):
     return raised
 
 
+def retire_dead_exemptions(floor, rows):
+    """The floor with every exemption this run proved dead removed, and the list of them.
+
+    `gate_of` refuses a stale exemption — a `failed_exempt` whose case no longer fails,
+    a `refused_exempt` whose case this build no longer refuses — and asks for the entry
+    to be removed beside the `min_passed` raise. The writer is the only actor that can
+    do either, and it is the process holding the evidence: it measured the rows the
+    entry has become a false statement about. Asked of the gate alone that is a loop,
+    because the landing which makes an exempted case pass reddens the write that would
+    raise the rung over it — `derive` run 49845400007 measured master for twelve
+    minutes and exited 2 with this as its only reason, and every later run would
+    refuse the same entry.
+
+    Only this run's own rows can kill an entry, and only in the direction the gate
+    already names as stale: a case this run measured and no longer refuses (or fails).
+    An entry whose case this run did not measure at all is left alone — an absent case
+    is a corpus decision for a person, not something a measurement retired — and an
+    entry whose case still refuses, or refuses differently, stays for `gate_of` to
+    refuse as before. Retirement only ever tightens the floor: the case has to pass
+    now, and the write raises `min_passed` over it in the same commit.
+    """
+    measured = {row["case"] for row in rows if isinstance(row, dict) and row.get("case")}
+    alive = {"refused_exempt": {row["case"] for row in rows
+                                if isinstance(row, dict) and row.get("kind") == "pass"
+                                and row.get("verdict") == "refused"},
+             "failed_exempt": {row["case"] for row in rows
+                               if isinstance(row, dict) and row.get("verdict") == "failed"}}
+    out = dict(floor)
+    retired = []
+    for key, still in sorted(alive.items()):
+        kept, dead = [], []
+        for entry in floor.get(key) or []:
+            case = entry.get("case") if isinstance(entry, dict) else entry
+            if case in measured and case not in still:
+                dead.append(case)
+            else:
+                kept.append(entry)
+        if dead:
+            out[key] = kept
+            retired.extend("%s: %s" % (key, case) for case in dead)
+    return out, retired
+
+
 def write_floor(floor, path):
     """Write the floor beside its target and move it into place."""
     tmp = "%s.tmp-%d" % (path, os.getpid())
@@ -3190,10 +3233,14 @@ def main(argv=None):
                 print(json.dumps(artifact, indent=2))
                 return 0 if not problems else 2
             changed = not same_measurement(artifact, before)
+            retired = []
             if args.write:
                 # The writer leaves no slack: the rungs become what this run measured
-                # before the gate is asked, and `tight` then holds it to that.
-                raised = raise_floor(floor, artifact["totals"])
+                # before the gate is asked, and `tight` then holds it to that. An
+                # exemption the run proved dead goes with them, because the gate asks
+                # for its removal and the writer is the only actor that may remove one.
+                raised, retired = retire_dead_exemptions(raise_floor(floor, artifact["totals"]),
+                                                         artifact["cases"])
                 if raised != floor:
                     problems = write_floor(raised, args.floor)
                     if problems:
@@ -3215,7 +3262,7 @@ def main(argv=None):
                 # gate, not the whole artifact: a key set on the artifact alone never
                 # reaches the workflow that reads it.
                 return report(artifact["gate"]["ok"], artifact["gate"]["reasons"], artifact, text=args.text,
-                              extra={"changed": changed, "promoted": promoted})
+                              extra={"changed": changed, "promoted": promoted, "retired": retired})
             if args.gate:
                 # The artifact this job uploads is the record the gate decided on: the
                 # rows, the subject digest and the compiler block, not only the verdict.
