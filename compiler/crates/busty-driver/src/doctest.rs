@@ -310,6 +310,11 @@ struct Flags {
     /// rustdoc hands these to each snippet it runs, so they are handed on too —
     /// dropping them would change what a `test_harness` snippet prints.
     harness_args: Vec<String>,
+    /// `--cfg`: what cargo derived from the crate's features. rustdoc hands each
+    /// one to the snippet it compiles, and so does this — a fence built without
+    /// the crate's cfg set is a fence about a different program, which is why a
+    /// `--cfg` this stage cannot act on is refused rather than dropped.
+    cfgs: Vec<String>,
 }
 
 impl Flags {
@@ -325,6 +330,7 @@ impl Flags {
         let mut externs = Vec::new();
         let mut libraries = Vec::new();
         let mut harness_args = Vec::new();
+        let mut cfgs = Vec::new();
 
         let mut unrecognised: Vec<String> = Vec::new();
         let mut index = 0;
@@ -345,6 +351,7 @@ impl Flags {
                     "--target" => target = Some(inline),
                     "--extern" => externs.push(inline),
                     "--test-args" => harness_args.extend(inline.split(',').map(str::to_owned)),
+                    "--cfg" => cfgs.push(inline),
                     _ => {}
                 }
                 continue;
@@ -377,6 +384,7 @@ impl Flags {
                     "--target" => target = Some(value),
                     "--extern" => externs.push(value),
                     "--test-args" => harness_args.extend(value.split(',').map(str::to_owned)),
+                    "--cfg" => cfgs.push(value),
                     _ => {}
                 }
                 continue;
@@ -406,7 +414,7 @@ impl Flags {
         if !source.is_file() {
             return Err(format!("the crate root `{}` is not a file", source.display()));
         }
-        Ok(Flags { source, edition, run_dir, externs, libraries, target, harness_args })
+        Ok(Flags { source, edition, run_dir, externs, libraries, target, harness_args, cfgs })
     }
 }
 
@@ -414,7 +422,7 @@ impl Flags {
 /// the rest are the ones that cannot change a snippet's meaning — rustdoc's rendering
 /// flags (a snippet is compiled, not rendered) and cargo's codegen bookkeeping.
 fn understood(name: &str) -> bool {
-    const UNDERSTOOD: [&str; 25] = [
+    const UNDERSTOOD: [&str; 26] = [
         "--test",
         "--edition",
         "--test-run-directory",
@@ -429,6 +437,7 @@ fn understood(name: &str) -> bool {
         "--check-cfg",
         "--cap-lints",
         "--test-args",
+        "--cfg",
         "--out-dir",
         "-o",
         "--crate-version",
@@ -1264,6 +1273,9 @@ fn compile(work: &Path, snippet: &Snippet, flags: &Flags, index: usize) -> Optio
     }
     for library in &flags.libraries {
         command.arg("-L").arg(library);
+    }
+    for cfg in &flags.cfgs {
+        command.arg("--cfg").arg(cfg);
     }
     command.arg(&source);
     let output = command.current_dir(flags.run_dir.clone().unwrap_or_else(|| work.to_path_buf())).output().ok()?;

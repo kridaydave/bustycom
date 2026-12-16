@@ -678,6 +678,23 @@ fn operands_of(rvalue: &Rvalue) -> Vec<&Operand> {
 /// compiled before a callee that only it names. A generic definition is not here:
 /// its bodies exist per instantiation, and the instantiations are the checker's
 /// list, not this one.
+/// The vtable rows this body builds, in the order it builds them and without
+/// repeats: the same walk the backend's declaration pass makes, so the two agree
+/// on which tables the module names.
+pub fn vtables(mir: &MirBody) -> Vec<u32> {
+    let mut rows = Vec::new();
+    for block in &mir.blocks {
+        for statement in &block.statements {
+            if let Statement::Assign(_, Rvalue::MakeDyn { vtable, .. }) = statement {
+                if !rows.contains(vtable) {
+                    rows.push(*vtable);
+                }
+            }
+        }
+    }
+    rows
+}
+
 pub fn callees(mir: &MirBody) -> Vec<DefId> {
     let mut out: Vec<DefId> = Vec::new();
     let mut push = |def: DefId| {
@@ -2680,7 +2697,10 @@ impl Builder<'_> {
                 self.assign(temp, Rvalue::ConstLit { index });
                 Ok(Operand::Copy(temp))
             }
-            TExprKind::Try { operand, ok, err } => self.lower_try(expr, operand, *ok, *err),
+            TExprKind::Try { operand, ok, err, convert } => {
+                let convert = convert.as_ref().map(|(callee, _)| *callee);
+                self.lower_try(expr, operand, *ok, *err, convert)
+            }
             TExprKind::Float(value) => Ok(Operand::Float(*value, expr.ty)),
             TExprKind::Bool(value) => Ok(Operand::Bool(*value)),
             TExprKind::Local(local) => {
@@ -4809,6 +4829,23 @@ impl Builder<'_> {
     /// The LLVM struct slot of a variant's first payload field, from the layout
     /// registration fixed. A `Result` payload is read through it, so the index
     /// here and the index the backend writes come from one table.
+    /// The type of a `Result`'s `Err` payload for the operand of a `?`: the
+    /// generic `Result`'s second argument, or a nominal result's own field.
+    fn operand_error_ty(&mut self, ty: Ty, err: u32) -> Result<Ty, ()> {
+        if let Some((_, args)) = self.res.decompose(ty) {
+            if let Some(error) = args.get(1) {
+                return Ok(*error);
+            }
+        }
+        let Ty::Adt(def) = ty else { return Err(()) };
+        self.res
+            .adt(def)
+            .and_then(|adt| adt.variants.get(err as usize))
+            .and_then(|variant| variant.fields.first())
+            .map(|field| field.ty)
+            .ok_or(())
+    }
+
     fn payload_slot(&self, ty: Ty, variant: u32) -> Result<u32, ()> {
         // An application (`Result<i64, _>` before finalisation) names its
         // layout through its template, exactly as `decompose` reads it.
@@ -4925,8 +4962,14 @@ impl Builder<'_> {
         let flag = self.temp(Ty::Bool);
         let borrowed = self.temp(Ty::PrimRef { elem: ElemTy::Bool, mutable: true });
         self.assign(borrowed, Rvalue::Borrow(Place { local: flag, projections: Vec::new() }));
+        // Why the digits were refused, written by the routine on the failing path:
+        // the kind byte the error carries, which is what its `Display` reads.
+        let kind = self.temp(Ty::Int(IntTy::U8));
+        let kind_slot = self.temp(Ty::PrimRef { elem: ElemTy::Int(IntTy::U8), mutable: true });
+        self.assign(kind_slot, Rvalue::Borrow(Place { local: kind, projections: Vec::new() }));
         let mut args = args;
         args.push(Operand::Copy(borrowed));
+        args.push(Operand::Copy(kind_slot));
         // The accumulator is the destination's own width: a 128-bit parse
         // accumulates in a 128-bit word, and the routine is told which by the type
         // it stores.
@@ -4955,7 +4998,7 @@ impl Builder<'_> {
 
         self.switch_to(err_bb);
         let error = self.temp(error_ty);
-        self.assign(error, Rvalue::Aggregate { variant: None, fields: vec![Operand::Int(1, Ty::Int(IntTy::U8))] });
+        self.assign(error, Rvalue::Aggregate { variant: None, fields: vec![Operand::Copy(kind)] });
         self.assign(dest, Rvalue::Aggregate { variant: Some(prelude.err), fields: vec![Operand::Copy(error)] });
         self.terminate(Terminator::Goto(join));
 
@@ -5482,7 +5525,7 @@ impl Builder<'_> {
         Ok(Operand::Copy(dest))
     }
 
-    fn lower_try(&mut self, expr: &TExpr, operand: &TExpr, ok: u32, err: u32) -> Result<Operand, ()> {
+    fn lower_try(&mut self, expr: &TExpr, operand: &TExpr, ok: u32, err: u32, convert: Option<DefId>) -> Result<Operand, ()> {
         let value = self.lower_expr(operand)?;
         let local = self.materialise(value, operand.ty);
         let place = Place { local, projections: Vec::new() };
@@ -5526,8 +5569,23 @@ impl Builder<'_> {
         self.terminate(Terminator::Goto(join));
 
         self.switch_to(err_bb);
-        let error = self.temp(returned_err);
-        self.assign(error, Rvalue::Read(Place { local, projections: vec![Projection::Field(err_slot)] }));
+        // The payload is read at the operand's own error type: when the body's is a
+        // different one, the conversion is what turns it, and a read typed at the
+        // body's would hand the conversion a value the operand never wrote.
+        let read_ty = if convert.is_some() { self.operand_error_ty(operand.ty, err)? } else { returned_err };
+        let operand_error = self.temp(read_ty);
+        self.assign(operand_error, Rvalue::Read(Place { local, projections: vec![Projection::Field(err_slot)] }));
+        // `Err(From::from(e))`: the floor's conversion, called with the operand's
+        // own error. The argument is moved into the callee, which is the value the
+        // box it returns then owns.
+        let error = match convert {
+            Some(callee) => {
+                let converted = self.temp(returned_err);
+                self.assign(converted, Rvalue::Call { callee: Callee::Func(callee), args: vec![Operand::Copy(operand_error)] });
+                converted
+            }
+            None => operand_error,
+        };
         let ret_ty = self.mir.ret;
         let stopped = self.temp(ret_ty);
         self.assign(stopped, Rvalue::Aggregate { variant: Some(err), fields: vec![Operand::Copy(error)] });
