@@ -163,6 +163,14 @@ pub struct Place {
     pub projections: Vec<Projection>,
 }
 
+impl Place {
+    /// The place a local alone names, which is what an rvalue that took a whole
+    /// local now takes through a place.
+    fn of(local: Local) -> Self {
+        Place { local, projections: Vec::new() }
+    }
+}
+
 /// A MIR statement: a value written into a local, or into a place.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Statement {
@@ -416,7 +424,13 @@ pub enum Rvalue {
     /// `o.unwrap_or(default)`: the payload when the tag is set, else the default.
     OptionUnwrapOr { option: Operand, default: Operand },
     /// `o.is_some()` / `o.is_none()`: the tag of an `Option`, or its negation.
-    OptionTag { value: Operand, negated: bool },
+    ///
+    /// The value is a *place*, not a whole local: a pattern matches the place its
+    /// scrutinee names, so the tag read for `match w.p { Pair { n: Some(_) } }` —
+    /// with `n` an `Option` — is the tag of the `Option` at `w.p.n`, not of some
+    /// local a copy of the struct was read into. A consumer reads the place and,
+    /// when its type is a reference, the option the reference points at.
+    OptionTag { value: Place, negated: bool },
     /// `o.as_ref()`: the option's tag beside the payload's own address, read out
     /// of the place the option lives in. The result is the `Option<&T>` shape —
     /// a tag and a pointer — and nothing is copied out of the payload, so a
@@ -424,8 +438,9 @@ pub enum Rvalue {
     OptionAsRef(Place),
     /// The payload of an `Option` whose tag is set: the second member of
     /// `{ i1, T }`. A `?` and an `Option`'s `==` both read it, and both have
-    /// already branched on the tag when they do.
-    OptionPayload(Operand),
+    /// already branched on the tag when they do. A place, for the reason
+    /// [`Rvalue::OptionTag`] carries one.
+    OptionPayload(Place),
     /// A float's own method (`to_bits`, `abs`): bits out, or the magnitude.
     FloatMethod { op: busty_typeck::FloatMethod, value: Operand },
     /// `f32::from_bits(u)` / `f64::from_bits(u)`: the float those bits name.
@@ -628,9 +643,7 @@ fn operands_of(rvalue: &Rvalue) -> Vec<&Operand> {
         Rvalue::SliceRange { start, end, .. } => vec![start, end],
         Rvalue::SliceDataPtr(operand) => vec![operand],
         Rvalue::VecWithCapacity { cap, .. } => vec![cap],
-        Rvalue::OptionTag { value, .. } => vec![value],
-        Rvalue::OptionAsRef(_) => Vec::new(),
-        Rvalue::OptionPayload(value) => vec![value],
+        Rvalue::OptionTag { .. } | Rvalue::OptionAsRef(_) | Rvalue::OptionPayload(_) => Vec::new(),
         Rvalue::OptionSome(operand) => vec![operand],
         Rvalue::StringFrom(operand) => vec![operand],
         Rvalue::StringWithCapacity(operand) => vec![operand],
@@ -1107,6 +1120,39 @@ fn pattern_moves_owned(store: &Store, locals: &[Ty], pattern: &TPat) -> bool {
     }
 }
 
+/// Whether any binding in this pattern holds a borrow of the value rather than a
+/// copy of it: a written `ref`/`ref mut`, or the by-reference binding rustc's
+/// default binding mode gives a payload read through a reference.
+///
+/// A pattern that holds a borrow is matched against the place the borrow names,
+/// because a copy is a different place: a `ref mut` wrote the copy and left the
+/// field alone, and a `ref` that outlived the statement that made the copy named
+/// storage that copy's release had freed. A pattern with no borrow in it cannot
+/// tell a copy from the place, so it keeps the copy — one owner, released once,
+/// which is the shape every other pattern here is matched through.
+fn pattern_borrows(pattern: &TPat) -> bool {
+    match pattern {
+        TPat::OptionSome { by_ref, .. } => *by_ref,
+        TPat::OptionTuple { payload_by_ref, elements, .. } => {
+            *payload_by_ref || elements.iter().any(|(_, by_ref)| *by_ref)
+        }
+        TPat::Variant { bindings, nested, .. } => {
+            bindings.iter().any(|(_, _, by_ref)| *by_ref) || nested.iter().any(|field| pattern_borrows(&field.inner))
+        }
+        TPat::OptionNested { by_ref, inner, .. } => *by_ref || pattern_borrows(inner),
+        TPat::RefDeref { inner, .. } | TPat::At { inner, .. } => pattern_borrows(inner),
+        TPat::Or(alternatives) => alternatives.iter().any(pattern_borrows),
+        TPat::Wild
+        | TPat::Bind(_)
+        | TPat::Bool(_)
+        | TPat::Str(_)
+        | TPat::Int { .. }
+        | TPat::IntRange { .. }
+        | TPat::Slice { .. }
+        | TPat::OptionNone => false,
+    }
+}
+
 /// One lexical scope's locals.
 struct Scope {
     locals: Vec<Local>,
@@ -1342,7 +1388,7 @@ impl Builder<'_> {
                     // binding with length 0.
                     let held = self.fmt_argument(value, pending)?;
                     let set = self.temp(Ty::Bool);
-                    self.assign(set, Rvalue::OptionTag { value: Operand::Copy(held), negated: false });
+                    self.assign(set, Rvalue::OptionTag { value: Place::of(held), negated: false });
                     let some_bb = self.new_block();
                     let none_bb = self.new_block();
                     let join = self.new_block();
@@ -1362,7 +1408,7 @@ impl Builder<'_> {
                         _ => (elem.ty(self.store), false),
                     };
                     let payload = self.temp(payload_ty);
-                    self.assign(payload, Rvalue::OptionPayload(Operand::Copy(held)));
+                    self.assign(payload, Rvalue::OptionPayload(Place::of(held)));
                     // A payload that is itself a reference — `Option<&T>` where the
                     // element row is a reference — prints the value behind it too:
                     // rustc writes `Some(10)`, and an address is not that.
@@ -1935,7 +1981,7 @@ impl Builder<'_> {
                 self.assign(held, Rvalue::Use(operand));
                 self.set_flag(held, false);
                 let set = self.temp(Ty::Bool);
-                self.assign(set, Rvalue::OptionTag { value: Operand::Copy(held), negated: false });
+                self.assign(set, Rvalue::OptionTag { value: Place::of(held), negated: false });
                 let some_bb = self.new_block();
                 let none_bb = self.new_block();
                 let join = self.new_block();
@@ -1944,7 +1990,7 @@ impl Builder<'_> {
                 self.append_lit(formatter, "Some(");
                 let payload_ty = elem.ty(self.store);
                 let payload = self.temp(payload_ty);
-                self.assign(payload, Rvalue::OptionPayload(Operand::Copy(held)));
+                self.assign(payload, Rvalue::OptionPayload(Place::of(held)));
                 self.set_flag(payload, false);
                 self.write_debug_payload(formatter, Operand::Copy(payload), payload_ty)?;
                 self.append_lit(formatter, ")");
@@ -2158,8 +2204,17 @@ impl Builder<'_> {
                     // `sink` still frees it once.
                     let reads_only = matches!(init.kind, TExprKind::Local(_))
                         && !pattern_moves_owned(self.store, &self.mir.locals, pattern);
-                    let (scrutinee_local, own_temp) = match (&init.kind, reads_only) {
-                        (TExprKind::Local(local), true) => (Local(*local), false),
+                    // A pattern that borrows is matched against the place the
+                    // initialiser names, for the reason `lower_match` gives: a
+                    // `ref mut` into a copy writes the copy, and `let Pair { n:
+                    // ref mut v } = w.p;` would leave `w.p.n` at its old value.
+                    let read_place = match (&init.kind, pattern_borrows(pattern)) {
+                        (TExprKind::Read { place }, true) => Some(self.place(place)),
+                        _ => None,
+                    };
+                    let (scrutinee_local, own_temp) = match (&init.kind, reads_only, &read_place) {
+                        (_, _, Some(place)) => (place.local, false),
+                        (TExprKind::Local(local), true, _) => (Local(*local), false),
                         _ => match self.lower_expr(init)? {
                             Operand::Copy(local) => (local, true),
                             value => {
@@ -2170,7 +2225,14 @@ impl Builder<'_> {
                         },
                     };
                     let through = scrutinee_derefs(self.store, init.ty);
-                    let place = Place { local: scrutinee_local, projections: through.clone() };
+                    let place = match &read_place {
+                        Some(at) => {
+                            let mut at = at.clone();
+                            at.projections.extend(through.iter().cloned());
+                            at
+                        }
+                        None => Place { local: scrutinee_local, projections: through.clone() },
+                    };
                     let bound_bb = self.new_block();
                     let otherwise_bb = self.new_block();
                     self.lower_pattern(pattern, &place, bound_bb, otherwise_bb)?;
@@ -2514,12 +2576,12 @@ impl Builder<'_> {
         self.terminate(Terminator::Switch { cond: Operand::Copy(flag), then_bb: some_bb, else_bb: join_bb });
         self.switch_to(some_bb);
         let held = self.temp(Ty::Bool);
-        self.assign(held, Rvalue::OptionTag { value: Operand::Copy(local), negated: false });
+        self.assign(held, Rvalue::OptionTag { value: Place::of(local), negated: false });
         let drop_bb = self.new_block();
         self.terminate(Terminator::Switch { cond: Operand::Copy(held), then_bb: drop_bb, else_bb: join_bb });
         self.switch_to(drop_bb);
         let payload = self.temp(payload_ty);
-        self.assign(payload, Rvalue::OptionPayload(Operand::Copy(local)));
+        self.assign(payload, Rvalue::OptionPayload(Place::of(local)));
         // The option is given up from the moment its payload's release starts, so a
         // panic inside that release unwinds past a flag that already says so. The
         // payload has its own drop plan — the copy this reads carries the same
@@ -3069,15 +3131,18 @@ impl Builder<'_> {
                 // Reading a tag is a borrow of the value, not a move out of it: a
                 // binding whose option is asked `is_some` still owns its payload,
                 // and the end of its scope is still what releases it.
-                let value = match value.kind {
-                    TExprKind::Local(local) if is_place => Operand::Copy(Local(local)),
-                    _ => self.lower_expr(value)?,
+                let at = match value.kind {
+                    TExprKind::Local(local) if is_place => Local(local),
+                    _ => {
+                        let read = self.lower_expr(value)?;
+                        self.materialise(read, ty)
+                    }
                 };
                 let temp = self.temp(Ty::Bool);
-                self.assign(temp, Rvalue::OptionTag { value, negated: *negated });
+                self.assign(temp, Rvalue::OptionTag { value: Place::of(at), negated: *negated });
                 if owned {
                     let held = self.temp(ty);
-                    self.assign(held, Rvalue::Use(value));
+                    self.assign(held, Rvalue::Use(Operand::Copy(at)));
                     self.defer_temp_drop(held);
                 }
                 Ok(Operand::Copy(temp))
@@ -3666,6 +3731,32 @@ impl Builder<'_> {
                 self.assign(dest, Rvalue::Read(Place { local: temp, projections }));
                 Ok(Operand::Copy(dest))
             }
+            // The **address** of a field rather than a read of it: `&w.f` where
+            // the field is reached through a user `Deref`. The walk is the field
+            // read's — the base is materialised only when it is not already a
+            // place — and the borrow is taken of the field inside it, so the
+            // reference points into the value rather than at a copy of the field.
+            TExprKind::FieldRef { base, deref, index, mutable: _ } => {
+                let mut place = match self.place_of_expr(base) {
+                    Some(place) => place,
+                    None => {
+                        let value = self.lower_expr(base)?;
+                        let temp = self.temp(base.ty);
+                        self.assign(temp, Rvalue::Use(value));
+                        if owns_something(self.store, base.ty) {
+                            self.defer_temp_drop(temp);
+                        }
+                        Place { local: temp, projections: Vec::new() }
+                    }
+                };
+                if *deref {
+                    place.projections.push(Projection::Deref);
+                }
+                place.projections.push(Projection::Field(*index));
+                let dest = self.temp(expr.ty);
+                self.assign(dest, Rvalue::Borrow(place));
+                Ok(Operand::Copy(dest))
+            }
             TExprKind::ReadField { base, deref, index } => {
                 // **A payload printer borrows; it never copies.** `{:?}` of a
                 // tuple is lowered as one field read per member, and reading a
@@ -3743,7 +3834,7 @@ impl Builder<'_> {
                 let (some_bb, none_bb, join) = (self.new_block(), self.new_block(), self.new_block());
                 let dest = self.temp(expr.ty);
                 let tag = self.temp(Ty::Bool);
-                self.assign(tag, Rvalue::OptionTag { value: Operand::Copy(held), negated: false });
+                self.assign(tag, Rvalue::OptionTag { value: Place::of(held), negated: false });
                 self.terminate(Terminator::Switch { cond: Operand::Copy(tag), then_bb: some_bb, else_bb: none_bb });
                 self.switch_to(some_bb);
                 self.assign(dest, Rvalue::Use(Operand::Copy(held)));
@@ -3785,11 +3876,11 @@ impl Builder<'_> {
                 let join = self.new_block();
                 let dest = self.temp(expr.ty);
                 let tag = self.temp(Ty::Bool);
-                self.assign(tag, Rvalue::OptionTag { value: Operand::Copy(held), negated: false });
+                self.assign(tag, Rvalue::OptionTag { value: Place::of(held), negated: false });
                 self.terminate(Terminator::Switch { cond: Operand::Copy(tag), then_bb: some_bb, else_bb: none_bb });
                 self.switch_to(some_bb);
                 let payload = self.temp(payload_ty);
-                self.assign(payload, Rvalue::OptionPayload(Operand::Copy(held)));
+                self.assign(payload, Rvalue::OptionPayload(Place::of(held)));
                 let callee = self.callable_callee(callee, callee_ty)?;
                 self.assign(dest, Rvalue::Call { callee, args: vec![Operand::Copy(payload)] });
                 self.terminate(Terminator::Goto(join));
@@ -3810,10 +3901,10 @@ impl Builder<'_> {
                 let join = self.new_block();
                 let dest = self.temp(expr.ty);
                 let tag = self.temp(Ty::Bool);
-                self.assign(tag, Rvalue::OptionTag { value: Operand::Copy(held), negated: false });
+                self.assign(tag, Rvalue::OptionTag { value: Place::of(held), negated: false });
                 self.terminate(Terminator::Switch { cond: Operand::Copy(tag), then_bb: some_bb, else_bb: none_bb });
                 self.switch_to(some_bb);
-                self.assign(dest, Rvalue::OptionPayload(Operand::Copy(held)));
+                self.assign(dest, Rvalue::OptionPayload(Place::of(held)));
                 self.terminate(Terminator::Goto(join));
                 self.switch_to(none_bb);
                 let callee = match callee_ty {
@@ -3842,11 +3933,11 @@ impl Builder<'_> {
                 let join = self.new_block();
                 let dest = self.temp(expr.ty);
                 let tag = self.temp(Ty::Bool);
-                self.assign(tag, Rvalue::OptionTag { value: Operand::Copy(held), negated: false });
+                self.assign(tag, Rvalue::OptionTag { value: Place::of(held), negated: false });
                 self.terminate(Terminator::Switch { cond: Operand::Copy(tag), then_bb: some_bb, else_bb: none_bb });
                 self.switch_to(some_bb);
                 let payload = self.temp(elem.ty(self.store));
-                self.assign(payload, Rvalue::OptionPayload(Operand::Copy(held)));
+                self.assign(payload, Rvalue::OptionPayload(Place::of(held)));
                 let borrowed_ty = match elem {
                     busty_store::ElemTy::Adt(def) => Ty::Ref { def, mutable: false },
                     other => Ty::PrimRef { elem: other, mutable: false },
@@ -4104,11 +4195,11 @@ impl Builder<'_> {
                 let some_bb = self.new_block();
                 let join = self.new_block();
                 let tag = self.temp(Ty::Bool);
-                self.assign(tag, Rvalue::OptionTag { value: Operand::Copy(held), negated: false });
+                self.assign(tag, Rvalue::OptionTag { value: Place::of(held), negated: false });
                 self.terminate(Terminator::Switch { cond: Operand::Copy(tag), then_bb: some_bb, else_bb: join });
                 self.switch_to(some_bb);
                 let payload = self.temp(elem.ty(self.store));
-                self.assign(payload, Rvalue::OptionPayload(Operand::Copy(held)));
+                self.assign(payload, Rvalue::OptionPayload(Place::of(held)));
                 self.emit(Statement::Push { base: Place { local: dest, projections: Vec::new() }, value: Operand::Copy(payload) });
                 self.terminate(Terminator::Goto(join));
                 self.switch_to(join);
@@ -4891,13 +4982,13 @@ impl Builder<'_> {
         let held = self.lower_expr(value)?;
         let local = self.materialise(held, value.ty);
         let set = self.temp(Ty::Bool);
-        self.assign(set, Rvalue::OptionTag { value: Operand::Copy(local), negated: false });
+        self.assign(set, Rvalue::OptionTag { value: Place::of(local), negated: false });
         let dest = self.temp(expr.ty);
         let (some_bb, none_bb, join) = (self.new_block(), self.new_block(), self.new_block());
         self.terminate(Terminator::Switch { cond: Operand::Copy(set), then_bb: some_bb, else_bb: none_bb });
 
         self.switch_to(some_bb);
-        self.assign(dest, Rvalue::OptionPayload(Operand::Copy(local)));
+        self.assign(dest, Rvalue::OptionPayload(Place::of(local)));
         self.terminate(Terminator::Goto(join));
 
         self.switch_to(none_bb);
@@ -4918,7 +5009,7 @@ impl Builder<'_> {
         let held = self.lower_expr(value)?;
         let local = self.materialise(held, value.ty);
         let dest = self.temp(expr.ty);
-        self.assign(dest, Rvalue::OptionPayload(Operand::Copy(local)));
+        self.assign(dest, Rvalue::OptionPayload(Place::of(local)));
         Ok(Operand::Copy(dest))
     }
 
@@ -5032,7 +5123,7 @@ impl Builder<'_> {
     fn lower_try_option(&mut self, expr: &TExpr, operand: &TExpr) -> Result<Operand, ()> {
         let value = self.lower_expr(operand)?;
         let local = self.materialise(value, operand.ty);
-        let held = Operand::Copy(local);
+        let held = Place::of(local);
         let set = self.temp(Ty::Bool);
         self.assign(set, Rvalue::OptionTag { value: held.clone(), negated: false });
         let some_bb = self.new_block();
@@ -5078,9 +5169,9 @@ impl Builder<'_> {
         let left_local = self.materialise(left_value, left.ty);
         let right_local = self.materialise(right_value, right.ty);
         let left_tag = self.temp(Ty::Bool);
-        self.assign(left_tag, Rvalue::OptionTag { value: Operand::Copy(left_local), negated: false });
+        self.assign(left_tag, Rvalue::OptionTag { value: Place::of(left_local), negated: false });
         let right_tag = self.temp(Ty::Bool);
-        self.assign(right_tag, Rvalue::OptionTag { value: Operand::Copy(right_local), negated: false });
+        self.assign(right_tag, Rvalue::OptionTag { value: Place::of(right_local), negated: false });
         let agree = self.temp(Ty::Bool);
         self.assign(agree, Rvalue::Binary(BinOp::Eq, Operand::Copy(left_tag), Operand::Copy(right_tag)));
 
@@ -5107,9 +5198,9 @@ impl Builder<'_> {
         self.switch_to(payload_bb);
         let payload_ty = elem.ty(self.store);
         let left_payload = self.temp(payload_ty);
-        self.assign(left_payload, Rvalue::OptionPayload(Operand::Copy(left_local)));
+        self.assign(left_payload, Rvalue::OptionPayload(Place::of(left_local)));
         let right_payload = self.temp(payload_ty);
-        self.assign(right_payload, Rvalue::OptionPayload(Operand::Copy(right_local)));
+        self.assign(right_payload, Rvalue::OptionPayload(Place::of(right_local)));
         let equal = self.temp(Ty::Bool);
         match elem {
             // A `&str` compares byte for byte, which is one kernel-free loop in
@@ -5147,9 +5238,9 @@ impl Builder<'_> {
         let left_local = self.materialise(left_value, left.ty);
         let right_local = self.materialise(right_value, right.ty);
         let left_tag = self.temp(Ty::Bool);
-        self.assign(left_tag, Rvalue::OptionTag { value: Operand::Copy(left_local), negated: false });
+        self.assign(left_tag, Rvalue::OptionTag { value: Place::of(left_local), negated: false });
         let right_tag = self.temp(Ty::Bool);
-        self.assign(right_tag, Rvalue::OptionTag { value: Operand::Copy(right_local), negated: false });
+        self.assign(right_tag, Rvalue::OptionTag { value: Place::of(right_local), negated: false });
         let agree = self.temp(Ty::Bool);
         self.assign(agree, Rvalue::Binary(BinOp::Eq, Operand::Copy(left_tag), Operand::Copy(right_tag)));
 
@@ -5182,9 +5273,9 @@ impl Builder<'_> {
         self.switch_to(payload_bb);
         let payload_ty = elem.ty(self.store);
         let left_payload = self.temp(payload_ty);
-        self.assign(left_payload, Rvalue::OptionPayload(Operand::Copy(left_local)));
+        self.assign(left_payload, Rvalue::OptionPayload(Place::of(left_local)));
         let right_payload = self.temp(payload_ty);
-        self.assign(right_payload, Rvalue::OptionPayload(Operand::Copy(right_local)));
+        self.assign(right_payload, Rvalue::OptionPayload(Place::of(right_local)));
         match elem {
             // A text payload orders by its bytes: `StrCmp` answers `-1`, `0` or
             // `1`, and the operator is that integer against zero.
@@ -5240,11 +5331,11 @@ impl Builder<'_> {
         let join = self.new_block();
         let dest = self.temp(expr.ty);
         let tag = self.temp(Ty::Bool);
-        self.assign(tag, Rvalue::OptionTag { value: Operand::Copy(held), negated: false });
+        self.assign(tag, Rvalue::OptionTag { value: Place::of(held), negated: false });
         self.terminate(Terminator::Switch { cond: Operand::Copy(tag), then_bb: some_bb, else_bb: none_bb });
         self.switch_to(some_bb);
         let payload = self.temp(elem.ty(self.store));
-        self.assign(payload, Rvalue::OptionPayload(Operand::Copy(held)));
+        self.assign(payload, Rvalue::OptionPayload(Place::of(held)));
         let callee_kind = self.callable_callee(callee, callee_ty)?;
         self.assign(dest, Rvalue::Call { callee: callee_kind, args: vec![Operand::Copy(payload)] });
         self.terminate(Terminator::Goto(join));
@@ -5266,11 +5357,11 @@ impl Builder<'_> {
         let (ok_bb, err_bb, join) = (self.new_block(), self.new_block(), self.new_block());
         let dest = self.temp(expr.ty);
         let tag = self.temp(Ty::Bool);
-        self.assign(tag, Rvalue::OptionTag { value: Operand::Copy(held), negated: false });
+        self.assign(tag, Rvalue::OptionTag { value: Place::of(held), negated: false });
         self.terminate(Terminator::Switch { cond: Operand::Copy(tag), then_bb: ok_bb, else_bb: err_bb });
         self.switch_to(ok_bb);
         let payload = self.temp(elem.ty(self.store));
-        self.assign(payload, Rvalue::OptionPayload(Operand::Copy(held)));
+        self.assign(payload, Rvalue::OptionPayload(Place::of(held)));
         self.assign(dest, Rvalue::Aggregate { variant: Some(prelude.ok), fields: vec![Operand::Copy(payload)] });
         self.terminate(Terminator::Goto(join));
         self.switch_to(err_bb);
@@ -5430,11 +5521,11 @@ impl Builder<'_> {
         let join = self.new_block();
         let dest = self.temp(expr.ty);
         let tag = self.temp(Ty::Bool);
-        self.assign(tag, Rvalue::OptionTag { value: Operand::Copy(held), negated: false });
+        self.assign(tag, Rvalue::OptionTag { value: Place::of(held), negated: false });
         self.terminate(Terminator::Switch { cond: Operand::Copy(tag), then_bb: some_bb, else_bb: none_bb });
         self.switch_to(some_bb);
         let payload = self.temp(payload_ty);
-        self.assign(payload, Rvalue::OptionPayload(Operand::Copy(held)));
+        self.assign(payload, Rvalue::OptionPayload(Place::of(held)));
         let callee_kind = self.callable_callee(callee, callee_ty)?;
         let mapped = self.temp(mapped_ty);
         self.assign(mapped, Rvalue::Call { callee: callee_kind, args: vec![Operand::Copy(payload)] });
@@ -6209,11 +6300,11 @@ impl Builder<'_> {
             Rvalue::Call { callee: Callee::Intrinsic(intrinsic), args: vec![Operand::Copy(borrowed)] },
         );
         let more = self.temp(Ty::Bool);
-        self.assign(more, Rvalue::OptionTag { value: Operand::Copy(part), negated: false });
+        self.assign(more, Rvalue::OptionTag { value: Place::of(part), negated: false });
         self.terminate(Terminator::Switch { cond: Operand::Copy(more), then_bb: body_bb, else_bb: exit });
         self.switch_to(body_bb);
         let piece = self.temp(Ty::Str);
-        self.assign(piece, Rvalue::OptionPayload(Operand::Copy(part)));
+        self.assign(piece, Rvalue::OptionPayload(Place::of(part)));
         self.assign(Local(var), Rvalue::Use(Operand::Copy(piece)));
         // A loop body runs more than once: the temporaries its tail expression
         // built are this turn's, and go before the next turn begins.
@@ -6654,9 +6745,22 @@ impl Builder<'_> {
         // `Some(x)` over a `u64` leaves the owner's own scope to drop it, in that
         // scope's order.
         let moved_out = arms.iter().any(|arm| self.pattern_takes_payload(&arm.pattern));
+        // A pattern that takes no owning value out of its scrutinee only reads or
+        // borrows it, so the place the scrutinee names is the place the pattern
+        // matches — rustc's rule, and the reason a `ref` binding into it has the
+        // field's own address rather than a copy's. A copy here is not a wrong
+        // answer only when nothing can tell: a `&mut` wrote the copy and left the
+        // field alone, and a `ref` that outlived the statement named storage the
+        // copy's release had already freed.
+        let borrows = arms.iter().any(|arm| pattern_borrows(&arm.pattern));
+        let read_place = match (&scrutinee.kind, borrows) {
+            (TExprKind::Read { place }, true) => Some(self.place(place)),
+            _ => None,
+        };
         let reads_only = matches!(scrutinee.kind, TExprKind::Local(_)) && !moved_out;
-        let (scrutinee_local, own_temp) = match (&scrutinee.kind, reads_only) {
-            (TExprKind::Local(local), true) => (Local(*local), false),
+        let (scrutinee_local, own_temp) = match (&scrutinee.kind, reads_only, &read_place) {
+            (_, _, Some(place)) => (place.local, false),
+            (TExprKind::Local(local), true, _) => (Local(*local), false),
             _ => match self.lower_expr(scrutinee)? {
                 Operand::Copy(local) => (local, true),
                 value => {
@@ -6684,7 +6788,14 @@ impl Builder<'_> {
         // own type and ignore this projection, which is why it was not needed until
         // a payload was borrowed rather than copied.
         let through = scrutinee_derefs(self.store, scrutinee.ty);
-        let scrutinee_place = Place { local: scrutinee_local, projections: through.clone() };
+        let scrutinee_place = match &read_place {
+            Some(place) => {
+                let mut at = place.clone();
+                at.projections.extend(through.iter().cloned());
+                at
+            }
+            None => Place { local: scrutinee_local, projections: through.clone() },
+        };
         // A payload taken out of a place is a move: the place no longer holds it,
         // so the scope that owns the place does not release it a second time.
         // rustc's `match s.inner { Some(x) => .. }` leaves `s.inner` empty — for
@@ -6855,7 +6966,14 @@ impl Builder<'_> {
                 let after = self.new_block();
                 self.lower_pattern(inner, place, after, on_fail)?;
                 self.switch_to(after);
-                self.assign(Local(*local), Rvalue::Use(Operand::Copy(place.local)));
+                // The name holds the value `P` matched, wherever the place says
+                // that value lives: a place with projections is a field, and
+                // reading the local under it would bind the struct around it.
+                let value = match place.projections.is_empty() {
+                    true => Rvalue::Use(Operand::Copy(place.local)),
+                    false => Rvalue::Read(place.clone()),
+                };
+                self.assign(Local(*local), value);
                 let ty = self.mir.locals.get(*local as usize).copied().unwrap_or(Ty::Unit);
                 if releases_on_drop(self.store, ty) {
                     self.set_flag(Local(*local), true);
@@ -6879,7 +6997,7 @@ impl Builder<'_> {
                 // be a second owner, and the arm's end would free it.
                 let value = match by_ref {
                     true => Rvalue::Borrow(option_payload_place(place)),
-                    false => Rvalue::OptionPayload(Operand::Copy(place.local)),
+                    false => Rvalue::OptionPayload(place.clone()),
                 };
                 // Every test in the payload's own pattern, asked against a temp
                 // read of the payload and before any binding takes it: a refused
@@ -6889,7 +7007,7 @@ impl Builder<'_> {
                     let held = self.temp(payload_ty);
                     let watched = match by_ref {
                         true => Rvalue::Borrow(option_payload_place(place)),
-                        false => Rvalue::OptionPayload(Operand::Copy(place.local)),
+                        false => Rvalue::OptionPayload(place.clone()),
                     };
                     self.assign(held, watched);
                     let held_place = Place { local: held, projections: Vec::new() };
@@ -6962,10 +7080,22 @@ impl Builder<'_> {
                     let mut projections = place.projections.clone();
                     projections.push(Projection::Field(field.slot));
                     let field_place = Place { local: place.local, projections };
-                    let ty = self.mir.locals.get(field.local as usize).copied().unwrap_or(Ty::Unit);
-                    self.assign(Local(field.local), Rvalue::Read(field_place.clone()));
-                    self.empty_moved_place(&field_place, ty);
-                    let inner_place = Place { local: Local(field.local), projections: Vec::new() };
+                    // A field whose own pattern takes nothing owned out of it is
+                    // matched where it is: the copy was only ever a place for the
+                    // inner pattern to stand on, and a `ref` or a `ref mut` inside
+                    // it named that copy rather than the field. A pattern that does
+                    // move an owning value out keeps the copy, whose release the
+                    // binding takes over.
+                    let in_place = pattern_borrows(&field.inner);
+                    let inner_place = match in_place {
+                        true => field_place,
+                        false => {
+                            let ty = self.mir.locals.get(field.local as usize).copied().unwrap_or(Ty::Unit);
+                            self.assign(Local(field.local), Rvalue::Read(field_place.clone()));
+                            self.empty_moved_place(&field_place, ty);
+                            Place { local: Local(field.local), projections: Vec::new() }
+                        }
+                    };
                     self.lower_pattern(&field.inner, &inner_place, next, on_fail)?;
                     if index + 1 < nested.len() {
                         self.switch_to(next);
@@ -7082,10 +7212,10 @@ impl Builder<'_> {
                 );
             }
             TPat::OptionSome { .. } | TPat::OptionTuple { .. } | TPat::OptionNested { .. } => {
-                self.assign(yes, Rvalue::OptionTag { value: Operand::Copy(place.local), negated: false });
+                self.assign(yes, Rvalue::OptionTag { value: place.clone(), negated: false });
             }
             TPat::OptionNone => {
-                self.assign(yes, Rvalue::OptionTag { value: Operand::Copy(place.local), negated: true });
+                self.assign(yes, Rvalue::OptionTag { value: place.clone(), negated: true });
             }
             TPat::Int { value, .. } => {
                 let (operand, ty) = self.pattern_value(place);
@@ -7425,7 +7555,7 @@ impl Builder<'_> {
                 // owner, and copying the header here would free one buffer twice.
                 let value = match by_ref {
                     true => Rvalue::Borrow(option_payload_place(place)),
-                    false => Rvalue::OptionPayload(Operand::Copy(scrutinee_local)),
+                    false => Rvalue::OptionPayload(place.clone()),
                 };
                 bind(self, Local(*local), value);
             }
@@ -7435,7 +7565,7 @@ impl Builder<'_> {
                 // and each element local reads or borrows its field out of it.
                 let value = match payload_by_ref {
                     true => Rvalue::Borrow(option_payload_place(place)),
-                    false => Rvalue::OptionPayload(Operand::Copy(scrutinee_local)),
+                    false => Rvalue::OptionPayload(place.clone()),
                 };
                 bind(self, Local(*payload), value);
                 let through = match payload_by_ref {
@@ -7628,9 +7758,8 @@ pub fn borrow_check(mir: &mut MirBody, diags: &mut Diags) -> bool {
                             read.push(base.local);
                             read.extend(operand_local(index));
                         }
-                        Rvalue::OptionSome(operand) | Rvalue::OptionPayload(operand) => {
-                            read.extend(operand_local(operand))
-                        }
+                        Rvalue::OptionSome(operand) => read.extend(operand_local(operand)),
+                        Rvalue::OptionPayload(place) => read.push(place.local),
                         Rvalue::OptionNone { .. } => {}
                         Rvalue::OptionUnwrapOr { option, default } => {
                             read.extend(operand_local(option));
@@ -7724,7 +7853,7 @@ pub fn borrow_check(mir: &mut MirBody, diags: &mut Diags) -> bool {
                             read.push(base.local);
                             read.extend(operand_local(index));
                         }
-                        Rvalue::OptionTag { value, .. } => read.extend(operand_local(value)),
+                        Rvalue::OptionTag { value, .. } => read.push(value.local),
                         Rvalue::OptionAsRef(place) => read.push(place.local),
                         Rvalue::FloatMethod { value, .. } | Rvalue::FloatFromBits { value, .. } => {
                             read.extend(operand_local(value))

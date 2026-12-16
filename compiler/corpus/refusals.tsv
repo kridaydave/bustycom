@@ -269,3 +269,5 @@ impl_foreign_trait_for_reference.rs	E0117	only traits defined in the current cra
 impl_foreign_trait_for_box.rs	E0117	only traits defined in the current crate can be implemented
 impl_foreign_trait_uncovered_parameter.rs	E0210	must be covered by another type when it appears before the first local type
 impl_foreign_trait_no_local_type.rs	E0210	must be used as an argument to some local type
+field_through_user_deref_missing.rs	E0609	no field `y` on type `W`
+field_through_user_deref_move.rs	E0507	cannot move out of dereference of `W`

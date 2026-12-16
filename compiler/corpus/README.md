@@ -232,6 +232,11 @@ comparison. Neither is a discovery.
 | `p_cfg_tail_survives` | a `#[cfg]` block dropped after a kept one leaves the kept block as the body's value; a kept one in the middle stays a statement |
 | `p59_widening_bound` | a bound `T: Into<u64>` discharged at each widening width, plus a crate-declared `From` and a concrete `.into()` |
 | `p62_projection_carried_bound` | a bound carried by an associated-type projection, read where the body's local holds only the settled type; and two parameters whose bounds sit in the opposite order to their positions |
+| `p66_impl_proves_its_marker_supertrait` | an `impl` proves its trait's marker supertraits — `impl Num for S` under `trait Num: Copy` for a derived-`Copy` struct, a hand-written `impl Copy`, a tuple, and a two-deep chain |
+| `p65_copy_through_a_supertrait` | `Copy` promised by a supertrait of a parameter's bound — `T: Num` with `trait Num: Copy`, one and two levels deep — so a value of `T` is read twice without moving |
+| `p64_bound_path_conversion` | a conversion named through a declared type: `UInt::from(1)` answered from a parameter's own `From` bound with an untyped literal, and `Self::Sig::into(..)` / `T::into(..)` reaching the one target their bound names |
+| `p63_cpu_features` | `is_x86_feature_detected!` for every x86 feature this build answers, read from the running machine and compared with rustc's own answers |
+| `p67_copy_sized_subjects` | the subjects a `Copy` promise is asked of that *have* a size — `impl Num for [u8; 4]`, for a tuple of copyables, for a `&str` literal and for a derived-`Copy` and a hand-written-`Copy` struct — each handed to a function by value and read again afterwards, which is the use the three unsized refusals beside it are the other half of |
 
 <!-- /corpus:programs -->
 
@@ -731,13 +736,19 @@ because they are runtime behaviour this layer deliberately does not implement:
     header is the spelling that both compilers accept.
   - **A user `Deref`/`DerefMut` impl is reached by method calls, one level deep.**
     `w.method()` on a wrapper whose `Target` has `method` runs the wrapper's own
-    `deref` first. What rustc reaches through the same impl and this build does
-    not is refused by name rather than reported as a diagnostic on a program
-    rustc accepts: field access through a user `Deref` (`w.field`, which rustc
-    autoderefs), a *place* use of `*w` (`&*w`, `&mut *w`) — which the write
-    `*w = v` shares — and a method more than one wrapper deep. A name that
-    exists on no level keeps its `E0609`/`E0599`. `Box`'s own dereference is the language's and is
-    not a `Deref` impl.
+    `deref` first. A *field* is reached the way rustc reaches it: `w.field` on a
+    wrapper that does not declare the name **autoderefs** the chain, one `deref`
+    call per level of any depth, and reads — or borrows — the field inside the
+    target the last call points at (`field_through_user_deref`). The wrapper's
+    own field wins over anything behind it, a field that owns a buffer cannot
+    leave the target by value (rustc's `E0507`), and a name that exists on no
+    level keeps its `E0609` on the wrapper. What this build does not reach
+    through the same impl, and refuses by name rather than reporting a
+    diagnostic on a program rustc accepts: a *write* through the chain (`w.field
+    = v`, `&mut w.field`), a mixed chain where a user `Deref` hands back a
+    `Box` whose pointee holds the field, a *place* use of `*w` (`&*w`, `&mut
+    *w`) — which the write `*w = v` shares — and a method more than one wrapper
+    deep. `Box`'s own dereference is the language's and is not a `Deref` impl.
   - **A box held in a struct field is reached, not moved out of.** Read and copy
     (`h.b.v`, `*h.b` where the pointee is `Copy`) lower; moving the pointee out
     (`let x = *h.b;`) is refused by name with `BUSTY002`, because it is the same

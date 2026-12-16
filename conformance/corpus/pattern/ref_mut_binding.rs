@@ -18,14 +18,18 @@
 // `ref_mut_shorthand_refused.rs` is that reading on its own) and the long form
 // (`a: ref mut x`, whose mode belongs behind the colon).
 //
-// Two shapes are not written here, each for a reason of its own. A `&mut`
-// scrutinee makes the same binding legal, but edition 2024 — which every case is
-// built as — refuses an explicit `ref` or `ref mut` inside an implicitly
-// borrowing pattern, so `match &mut w { S { ref mut a } => … }` is the 2024
-// migration error in rustc; `expr/match_ref_mut_payload.rs` covers the binding
-// that shape asks for. And a `ref mut` inside a field's own pattern
-// (`W { p: Pair { ref mut n } }`) is refused by name: this build matches such a
-// field through a copy.
+// Every shape here is over a bare local, and the two places one can be reached
+// through have files of their own: `pattern/ref_mut_field_place_refused.rs` for
+// `match w.p { Pair { ref mut n } }` and
+// `pattern/ref_mut_nested_field_refused.rs` for a field's own pattern. Both keep
+// the name of the refusal they were, because the place a pattern borrows is now
+// matched where it is.
+//
+// The one shape not written here is a `&mut` scrutinee, which makes the same
+// binding legal: edition 2024 — which every case is built as — refuses an
+// explicit `ref` or `ref mut` inside an implicitly borrowing pattern, so
+// `match &mut w { S { ref mut a } => … }` is the 2024 migration error in rustc,
+// and `expr/match_ref_mut_payload.rs` covers the binding that shape asks for.
 // ---
 struct S {
     a: i32,
