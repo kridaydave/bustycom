@@ -193,6 +193,21 @@ impl Layouts {
 }
 pub fn align_up(x: u64, a: u64) -> u64 { if a<=1 {x} else { (x + a - 1) / a * a } }
 
+/// The same address, `add` bytes further in — the second read of a value
+/// narrower than a word, and nothing else: every shape below keeps its own
+/// base register and displacement kind.
+fn mem_plus(m: &Mem, add: i32) -> Mem {
+    if add == 0 { return m.clone(); }
+    match m {
+        Mem::Base(b) => Mem::BaseDisp(*b, add),
+        Mem::BaseDisp(b, d) => Mem::BaseDisp(*b, d + add),
+        Mem::BaseIdxDisp(b, i, d) => Mem::BaseIdxDisp(*b, *i, d + add),
+        Mem::Rip => Mem::RipDisp(add),
+        Mem::RipDisp(d) => Mem::RipDisp(d + add),
+        Mem::Sym(name, kind, a) => Mem::Sym(name.clone(), *kind, a + add),
+    }
+}
+
 // ---------- parser ----------
 /// A module assembled one item at a time.
 ///
@@ -1350,6 +1365,68 @@ impl<'a> FnCtx<'a> {
             _ => self.asm.mov_mem_r64(m, RAX),
         }
     }
+    /// Load a value of `ty` from an address the emitter was handed — a heap
+    /// element, an array member, a field — into RAX, zero-extended, reading
+    /// exactly the bytes the type occupies.
+    ///
+    /// A value wider than a word is an aggregate and is copied byte-wise before
+    /// it reaches here, so everything below is at most eight bytes: 1, 2, 4 and 8
+    /// are one instruction, and the widths between them are a pair of narrower
+    /// reads ORed into their places.
+    ///
+    /// The width was a word for every type that is not one of the four integer
+    /// scalars, and that is wrong wherever the address is not a frame slot: the
+    /// element read of a `for` over a `Vec` of a one-byte struct is one byte at
+    /// stride one, and a word read there takes seven bytes of the elements after
+    /// it (BUST-687). The frame hides the same shape — a slot is never narrower
+    /// than eight bytes, so a word read of a four-byte struct stays inside its
+    /// own slot — which is why only the address-taking loads need this.
+    pub fn load_value_from_address(&mut self, ty: &Ty, m: Mem) {
+        let sz = self.sz(ty);
+        if sz >= 8 {
+            self.asm.mov_r64_mem(RAX, m);
+            return;
+        }
+        if sz == 0 {
+            self.asm.xor_eax_eax();
+            return;
+        }
+        let mut off = 0;
+        while off < sz {
+            let rem = sz - off;
+            let at = mem_plus(&m, off as i32);
+            let n = match rem >= 4 {
+                true => 4,
+                false => match rem >= 2 {
+                    true => 2,
+                    false => 1,
+                },
+            };
+            // The first read lands in RAX; every later one lands in RDX, is
+            // shifted to its own byte position, and ORs in: the value is little
+            // endian, so the low read is the low bits.
+            let reg = match off == 0 {
+                true => RAX,
+                false => RDX,
+            };
+            match n {
+                4 => self.asm.mov_r32_mem(reg, at),
+                2 => {
+                    self.asm.mov_r16_mem(reg, at);
+                    self.asm.movzx_r64_r16(reg, reg);
+                }
+                _ => {
+                    self.asm.mov_r8_mem(reg, at);
+                    self.asm.movzx_r64_r8(reg, reg);
+                }
+            }
+            if off > 0 {
+                self.asm.shl_r64_imm(RDX, (8 * off) as u8);
+                self.asm.or_r64_r64(RAX, RDX);
+            }
+            off += n;
+        }
+    }
     pub fn store_xmm0_to_slot(&mut self, slot_name: &str, ty: &Ty) {
         let o = self.slot(slot_name);
         match ty { Ty::Float => self.asm.movss_mem_xmm(Mem::BaseDisp(RBP,o), 0), _ => self.asm.movsd_mem_xmm(Mem::BaseDisp(RBP,o), 0) }
@@ -2325,12 +2402,7 @@ fn lower_load(ctx: &mut FnCtx, dest: &str, ty: &Ty, src: &Operand, _atomic: bool
     }
     ctx.load_ptr_operand(src)?;
     ctx.asm.mov_r64_r64(R11, RAX);
-    match ty {
-        Ty::I1|Ty::I8 => { ctx.asm.mov_r8_mem(RAX, Mem::Base(R11)); ctx.asm.movzx_r64_r8(RAX,RAX); }
-        Ty::I16 => { ctx.asm.mov_r16_mem(RAX, Mem::Base(R11)); ctx.asm.movzx_r64_r16(RAX,RAX); }
-        Ty::I32 => { ctx.asm.mov_r32_mem(RAX, Mem::Base(R11)); }
-        _ => { ctx.asm.mov_r64_mem(RAX, Mem::Base(R11)); }
-    }
+    ctx.load_value_from_address(ty, Mem::Base(R11));
     ctx.store_rax_to_slot(dest, ty);
     Ok(())
 }
