@@ -1223,7 +1223,33 @@ jobs:
     # merge commit, and this lane is not a required check, so nothing in the queue waits on
     # it — adding 8-12 minutes per batch would buy a second reading of the same corpus at
     # the price of every queued pull request's gate.
-    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || github.event_name == 'pull_request'
+    #
+    # BEHIND THE RUN'S OWN `build`, and that is a queue rule rather than a dependency: this
+    # job reads no artifact `build` writes. GitHub hands a free runner to whichever job is
+    # next *eligible* across every run in the account, so a lane with no ordering takes a
+    # slot ahead of the required pair of the very run it belongs to. Measured on 15 Dec from
+    # the jobs API (`started_at - created_at` per job) over the 47 pull-request runs that
+    # started this lane between 19:48Z and 23:30Z: it was eligible and started ahead of
+    # `build` in 3 of them, by 34.0, 8.0 and 7.3 minutes, and its own wait reached 52.9
+    # minutes against `build`'s 35.5. In two (49665185310, 49666984504) it held a slot 12.7
+    # and 14.7 minutes while `build`'s 0.5-minute job waited 35.5 and 24.5 minutes to start,
+    # and `selftest` — which `needs: build` like `memory` — could not report until +41.9 and
+    # +29.4: the lane no merge waits on starved the two that decide landings.
+    #
+    # What it costs is the reason it is safe: on a free pool this lane starts when `build`
+    # finishes rather than beside it, and `build` is 0.7 minutes beside a lane whose median
+    # is 10.1 — a 7% later start for the arm, and nothing for the required pair, because both
+    # of them already waited on the same build. What it must NOT be: a concurrency group.
+    # #1052's job-level group cancelled *running* arms under `cancel-in-progress: false`
+    # (#1068 reverted it), and a cancelled arm is not a red, so that coverage loss is
+    # silent; `needs` is a global ordering that cancels nothing.
+    #
+    # `always()` and the green build for the same reason `selftest` carries them: `settle`
+    # is push-only, and a job that needs a skipped one is skipped whatever its own `if`
+    # says. On a red build this lane is skipped rather than reading a tree that does not
+    # compile, which is not silence — `verdict` names the arm's conclusion.
+    needs: build
+    if: always() && needs.build.result == 'success' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || github.event_name == 'pull_request')
     # `GRADED_RUNNER`, not the anchor: the `llvm` feature links LLVM 23's development
     # headers, which the box does not have, and no `--features llvm` build on it has been
     # green. Every pull request asks for this lane, so it is hosted for every pull request.

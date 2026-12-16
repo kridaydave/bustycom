@@ -285,7 +285,7 @@ impl Builder<'_, '_> {
         let rows: Vec<u32> = item.mir.globals.iter().map(|(_, row)| *row).collect();
         for row in rows {
             let global = item.globals.get(row as usize)?;
-            let symbol = crate::global_symbol(item, global.def);
+            let symbol = crate::global_symbol(item, global);
             if self.module.globals.iter().any(|row| row.name == symbol) {
                 continue;
             }
@@ -326,6 +326,21 @@ impl Builder<'_, '_> {
             (Ty::Int(_), ConstData::Int(value, _)) => Some((ir_ty.clone(), Init::Int(*value as u128, ir_ty))),
             (Ty::Option { elem }, ConstData::Option(inner)) => {
                 let element = elem_ty(self.item, elem);
+                // A niche'd option is the payload's own constant, and its `None` the
+                // pattern no value of that type has.
+                if let Some(niche) = busty_store::elem_niche(elem) {
+                    let ty = self.ty(element);
+                    return match inner {
+                        Some(value) => Some((ty, self.const_data(element, value)?.1)),
+                        None => {
+                            let init = match niche.value {
+                                0 => Init::Zero,
+                                value => Init::Int(u128::from(value), ty.clone()),
+                            };
+                            Some((ty, init))
+                        }
+                    };
+                }
                 let payload = match inner {
                     Some(value) => self.const_data(element, value)?.1,
                     None => Init::Zero,
@@ -508,7 +523,7 @@ impl Builder<'_, '_> {
             // A `static`'s local is not a frame slot: it is the address of the
             // one global the whole program shares.
             if let Some(row) = item.mir.globals.iter().find(|(slot, _)| slot.0 == index as u32).map(|(_, row)| *row) {
-                let symbol = crate::global_symbol(item, item.globals[row as usize].def);
+                let symbol = crate::global_symbol(item, &item.globals[row as usize]);
                 entry.push(Instr::Gep { dest, ty: IrTy::I8, base: Operand::Global(symbol), indices: vec![(IrTy::I64, Operand::Int(0))] });
                 continue;
             }
@@ -1262,8 +1277,16 @@ impl Builder<'_, '_> {
                 IrTy::Struct(vec![IrTy::Ptr, IrTy::I64])
             }
             Ty::Vec { .. } | Ty::String => IrTy::Struct(vec![IrTy::Ptr, IrTy::I64, IrTy::I64]),
-            Ty::Option { elem } => IrTy::Struct(vec![IrTy::I1, self.value_ty(elem_ty(self.item, elem))]),
-            Ty::OptRef { .. } => IrTy::Struct(vec![IrTy::I1, IrTy::Ptr]),
+            // An option whose payload leaves a bit pattern unused is that payload:
+            // `None` is the pattern, so no tag sits beside it.
+            Ty::Option { elem } => match busty_store::elem_niche(elem) {
+                Some(_) => self.value_ty(elem_ty(self.item, elem)),
+                None => IrTy::Struct(vec![IrTy::I1, self.value_ty(elem_ty(self.item, elem))]),
+            },
+            Ty::OptRef { elem, mutable, raw } => match raw {
+                true => IrTy::Struct(vec![IrTy::I1, IrTy::Ptr]),
+                false => self.value_ty(Ty::optref_payload(elem, mutable, false)),
+            },
             Ty::Closure(_) | Ty::Dyn { .. } => IrTy::Struct(vec![IrTy::Ptr, IrTy::Ptr]),
             Ty::Adt(def) => match self.item.layout(def) {
                 Some(layout) if layout.is_zst() => IrTy::Void,

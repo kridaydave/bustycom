@@ -2477,6 +2477,92 @@ class GateLaneToolTest(unittest.TestCase):
         self.assertIn("not a gate", result.stdout,
                       "the failure does not say why the lane cannot skip the test instead")
 
+    def install_on(self, install_tries, sources=None):
+        """Run the function where `sudo` works and `apt-get install` fails first N times.
+
+        `sources` records every `apt-get` invocation, so a case can assert what the function
+        refreshed as well as whether it succeeded: on 15 Dec a *global* update ahead of the
+        install failed on the Microsoft repository's 403 and took the whole compiler lane
+        with it, before a single crate was compiled.
+        """
+        shim = tempfile.mkdtemp(prefix="lane-apt-")
+        self.addCleanup(shutil.rmtree, shim, ignore_errors=True)
+        state = os.path.join(shim, "tries")
+        log = os.path.join(shim, "apt.log")
+        with open(state, "w", encoding="utf-8") as f:
+            f.write(str(install_tries))
+        for name, body in (
+                ("sudo", "#!/bin/sh\n[ \"$1\" = -n ] && exit 0\nexec \"$@\"\n"),
+                ("apt-get", textwrap.dedent("""\
+                    #!/bin/sh
+                    echo "$@" >> "%s"
+                    case " $* " in
+                      *" install "*)
+                        n=$(cat "%s")
+                        if [ "$n" -gt 0 ]; then echo $((n - 1)) > "%s"; exit 100; fi
+                        # The install "succeeds": put a valgrind on PATH for `command -v`.
+                        printf '#!/bin/sh\\necho valgrind-3.22.0\\n' > "%s/valgrind"
+                        chmod +x "%s/valgrind"
+                        exit 0 ;;
+                    esac
+                    exit 0
+                    """ % (log, state, state, shim, shim))),
+        ):
+            path = os.path.join(shim, name)
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(body)
+            os.chmod(path, 0o755)
+        # A curated PATH, because this *host* has valgrind and `/usr/bin` on PATH would
+        # short-circuit the function before it installed anything. The stubs need only
+        # `cat` and `chmod` from the system.
+        tools = os.path.join(shim, "tools")
+        os.mkdir(tools)
+        for needed in ("cat", "chmod"):
+            os.symlink(shutil.which(needed), os.path.join(tools, needed))
+        script = self.function() + "\nensure_valgrind\n"
+        done = subprocess.run([shutil.which("bash"), "-c", script], capture_output=True,
+                              text=True, env=dict(os.environ, PATH=shim + ":" + tools),
+                              timeout=60)
+        invocations = open(log, encoding="utf-8").read() if os.path.exists(log) else ""
+        return done, invocations
+
+    def test_a_healthy_image_installs_without_refreshing_anything(self):
+        """The lists an image ships are enough for a Ubuntu package, so nothing is refreshed.
+
+        This is the regression: a global `apt-get update` fails whenever any configured
+        source is unhealthy, and the hosted image carries third-party repositories this lane
+        never uses. One of them answering 403 reddened `selftest` on every pull request.
+        """
+        done, invocations = self.install_on(0)
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertNotIn("update", invocations,
+                         "the lane refreshes package lists before trying the install, so a "
+                         "third-party repository's failure reddens it: %r" % invocations)
+        self.assertIn("install", invocations)
+
+    def test_an_image_that_lacks_it_refreshes_ubuntu_only(self):
+        """When the install does need a refresh, the refresh excludes other repositories."""
+        done, invocations = self.install_on(1)
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertIn("update", invocations)
+        update = [line for line in invocations.splitlines() if "update" in line]
+        self.assertEqual(len(update), 1, "more than one refresh: %r" % invocations)
+        self.assertIn("Dir::Etc::sourceparts=-", update[0],
+                      "the fallback refresh still reads every configured repository, so one "
+                      "third-party 403 can still kill the lane: %r" % update[0])
+        self.assertIn("ubuntu.sources", update[0],
+                      "the fallback refresh does not name the list it reads, so it is not "
+                      "restricted to Ubuntu's own archive: %r" % update[0])
+
+    def test_a_package_that_cannot_be_had_fails_naming_the_rows(self):
+        """It still fails rather than passing quietly, and it says the rows went unchecked."""
+        done, _ = self.install_on(2)
+        self.assertEqual(done.returncode, 2, done.stdout + done.stderr)
+        self.assertIn("::error::", done.stdout)
+        self.assertIn("valgrind", done.stdout)
+        self.assertIn("did not produce it", done.stdout)
+        self.assertIn("not a gate", done.stdout)
+
 
 class PeakLaneTest(unittest.TestCase):
     """`memory` is scoped to changes that can move the compiler's own peak, and it is
@@ -3145,6 +3231,91 @@ class MergeQueueTest(unittest.TestCase):
     def test_the_writer_is_never_started_by_a_merge_queue_entry(self):
         self.assertNotIn("merge_group", self.trigger(self.read("derive.yml")),
                          "the writer measures a tree somebody landed; a merge group is not on master")
+
+
+class LaneOrderTest(unittest.TestCase):
+    """A lane no merge waits on is not *eligible* before the run's own `build`.
+
+    GitHub hands a free runner to whichever job is next eligible across every run in the
+    account, not to the run that asked first — so eligibility, not intent, decides who gets
+    the slot. `selftest` and `memory` both `needs: build`; a lane with no `needs` is
+    eligible from second zero and can hold the runner the required pair is waiting for.
+    Measured on 15 Dec over 80 pull-request runs (18:35Z-23:23Z): `in-process` queued a p90
+    of 5.6 minutes and a worst of 52.9 against `build`'s 0.1, and in the 22:37Z/22:47Z
+    burst it held a slot 12.7 and 14.7 minutes while `build`'s 0.5-minute job waited 35.5
+    and 24.5 minutes (runs 49665185310, 49666984504), so neither required check could
+    report until +42 and +29 minutes. Ordering, not capping: the arm is cheap to delay and
+    the pair is not, and nothing is cancelled.
+
+    The rule is one-directional and both directions are asserted here, because only one of
+    them is safe: a lane nothing waits on may be ordered behind `build`, and a required
+    lane may never be ordered behind one. `preflight` is the exception with a reason — its
+    whole subject is a lane that is not starting, so a `preflight` that waits for the build
+    it is watching is blind exactly when it is needed.
+    """
+
+    REQUIRED = ("selftest", "memory")
+
+    def read(self, name):
+        with open(os.path.join(ROOT, ".github", "workflows", name), encoding="utf-8") as f:
+            return f.read()
+
+    def jobs(self, text):
+        body = text[text.index("\njobs:\n"):]
+        marks = [(m.start(), m.group(1)) for m in re.finditer(r"(?m)^  ([A-Za-z][\w-]*):$", body)]
+        return {name: body[at:(marks[i + 1][0] if i + 1 < len(marks) else len(body))]
+                for i, (at, name) in enumerate(marks)}
+
+    def needs(self, job):
+        found = re.search(r"(?m)^    needs: (.+)$", job)
+        if not found:
+            return []
+        return [n.strip().strip("'\"") for n in found.group(1).strip("[]").split(",") if n.strip()]
+
+    def condition(self, job):
+        found = re.search(r"(?m)^    if: (.+)$", job)
+        return found.group(1).strip() if found else None
+
+    def test_the_arm_is_not_eligible_before_the_run_build(self):
+        job = self.jobs(self.read("busty.yml"))["in-process"]
+        self.assertIn("build", self.needs(job),
+                      "`in-process` is eligible before the run's own `build`, so it can take a runner "
+                      "`selftest` and `memory` are queued for, and the required pair reports nothing "
+                      "until the arm finishes")
+        condition = self.condition(job) or ""
+        self.assertIn("always()", condition,
+                      "`in-process` needs `build` and its `if` has no `always()`, so a skipped "
+                      "`settle` two levels up skips the arm while its own condition is true")
+        self.assertIn("needs.build.result == 'success'", condition,
+                      "`in-process` runs on a tree whose build failed")
+
+    def test_the_stall_watch_is_not_ordered_behind_what_it_watches(self):
+        job = self.jobs(self.read("busty.yml"))["preflight"]
+        self.assertEqual(self.needs(job), [],
+                         "`preflight` waits for another lane, so a `build` still queued is a lane it "
+                         "cannot observe — the one answer it exists to give is 'this lane never started'")
+        self.assertNotIn("needs.", self.condition(job) or "",
+                         "`preflight` is the only witness a queued lane has, and a condition that reads "
+                         "another lane's result is skipped while that lane is still queued")
+
+    def test_no_required_lane_waits_on_a_lane_no_merge_waits_on(self):
+        jobs = self.jobs(self.read("busty.yml"))
+        for name in self.REQUIRED:
+            for need in self.needs(jobs[name]):
+                self.assertIn(need, ("settle", "build"),
+                              "`%s` is required and needs `%s`, which no merge waits on: an ordering "
+                              "that makes a required lane wait on an unrequired one is the starvation "
+                              "this rule removes, in the other direction" % (name, need))
+
+    def test_no_job_carries_a_concurrency_group(self):
+        body = self.read("busty.yml")
+        body = body[body.index("\njobs:\n"):]
+        found = re.findall(r"(?m)^    concurrency:", body)
+        self.assertEqual(found, [],
+                         "a job-level concurrency group cancels *running* jobs even with "
+                         "`cancel-in-progress: false` (#1052, reverted in #1068), and a cancelled "
+                         "lane is not a red, so the coverage loss is silent")
+
 
 if __name__ == "__main__":
     unittest.main()

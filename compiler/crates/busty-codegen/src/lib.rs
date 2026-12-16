@@ -1194,9 +1194,15 @@ impl Backend for LlvmBackend {
 
 /// The linker symbol one `static`'s storage has: the crate's prefix and the def,
 /// never the Rust name — two modules may declare the same name, and a static is
-/// one place for the whole program.
-pub(crate) fn global_symbol(item: &CodegenItem<'_>, def: busty_store::DefId) -> String {
-    format!("{}.static.{}", item.prefix, def)
+/// one place for the whole program. A **promoted** temporary has no item behind
+/// it, so its number names it: the checker numbers the promotions of a crate and
+/// the symbol keeps that number, which is what lets two promotions of one value
+/// be two places.
+pub(crate) fn global_symbol(item: &CodegenItem<'_>, global: &busty_store::Global) -> String {
+    match global.promoted {
+        0 => format!("{}.static.{}", item.prefix, global.def),
+        promoted => format!("{}.promoted.{}", item.prefix, promoted),
+    }
 }
 
 /// The row of [`CodegenItem::globals`] a local stands for, when it is a `static`
@@ -1256,6 +1262,14 @@ fn const_data_ir(
         (Ty::Int(_), ConstData::Int(value, _)) => Ok((ty_text, value.to_string())),
         (Ty::Option { elem }, ConstData::Option(inner)) => {
             let element = elem_ty(item, elem);
+            // A niche'd option is the payload's own constant, and its `None` the
+            // pattern no value of that type has.
+            if let Some(niche) = busty_store::elem_niche(elem) {
+                return match inner {
+                    Some(value) => const_data_ir(item, element, value, arrays, written),
+                    None => Ok((ty_text.clone(), niche_none_text(item, ty_text.as_str(), niche))),
+                };
+            }
             let payload = match inner {
                 Some(value) => {
                     let (member_ty, member) = const_data_ir(item, element, value, arrays, written)?;
@@ -1441,7 +1455,9 @@ impl LlvmBackend {
     /// One item's module, as LLVM IR text. This is the whole of this backend's
     /// context: it exists between the call and the assembler, and nothing of it
     /// survives the object.
-    pub(crate) fn module_text_for_native_into(&self, item: &CodegenItem<'_>, ir: &mut String) -> Result<(), String> { self.module_text_into(item, ir) }
+    pub(crate) fn module_text_for_native_into(&self, item: &CodegenItem<'_>, ir: &mut String) -> Result<(), String> {
+        self.module_text_into(item, ir)
+    }
     pub(crate) fn module_text(&self, item: &CodegenItem<'_>) -> Result<String, String> {
         let mut ir = String::new();
         self.module_text_into(item, &mut ir)?;
@@ -1534,7 +1550,7 @@ impl LlvmBackend {
             let Some(global) = item.globals.get(*row as usize) else {
                 return Err(format!("a static names row {row}, which the store does not hold"));
             };
-            let symbol = global_symbol(item, global.def);
+            let symbol = global_symbol(item, global);
             let (ty, value) = const_data_ir(item, global.ty, &global.value, &mut arrays, &mut written)?;
             if irwrite::is_void(item, global.ty) {
                 // A zero-sized static has no bytes to hold; one does not need any,
@@ -2465,7 +2481,7 @@ impl LlvmBackend {
             if let Some(row) = global_local(item, index as u32) {
                 let global = item.globals.get(row as usize).ok_or_else(|| format!("a static names row {row}, which the store does not hold"))?;
                 ir.push_str(" = getelementptr i8, ptr @");
-                ir.push_str(&global_symbol(item, global.def));
+                ir.push_str(&global_symbol(item, global));
                 ir.push_str(", i64 0\n");
                 continue;
             }
@@ -2533,10 +2549,22 @@ impl LlvmBackend {
             if global_local(item, index as u32).is_some() {
                 continue;
             }
-            if matches!(ty, Ty::Vec { .. } | Ty::String | Ty::Option { .. }) {
+            let empty = match ty {
+                Ty::Vec { .. } | Ty::String => Some("zeroinitializer".to_owned()),
+                // `None` is the unused pattern where the option has one — not
+                // zero, which for a `char` payload is a value.
+                Ty::Option { .. } | Ty::OptRef { .. } => Some(match busty_store::option_niche(ty) {
+                    Some(niche) => niche_none_text(item, item.llvm(ty).as_str(), niche),
+                    None => "zeroinitializer".to_owned(),
+                }),
+                _ => None,
+            };
+            if let Some(empty) = empty {
                 ir.push_str("  store ");
                 irwrite::ty(&mut ir, item, ty);
-                ir.push_str(" zeroinitializer, ptr %l");
+                ir.push(' ');
+                ir.push_str(&empty);
+                ir.push_str(", ptr %l");
                 irwrite::dec(&mut ir, index as u64);
                 ir.push_str("\n");
             }
@@ -3369,7 +3397,7 @@ impl LlvmBackend {
                         list::emit_step(item, *cursor, *dest, dest_ty, &mut temps, &mut ir)?;
                     }
                     Rvalue::ListPop { list: list_place, elem, from_front } => {
-                        list::emit_pop(item, list_place, *elem, *from_front, *dest, &mut temps, &mut ir)?;
+                        list::emit_pop(item, list_place, *elem, *from_front, *dest, dest_ty, &mut temps, &mut ir)?;
                     }
                     // `list.clear()`: the caller's own module empties the list, so
                     // the element's destructor is a call this body can make.
@@ -3479,7 +3507,7 @@ impl LlvmBackend {
                         let (none_bb, some_bb, join_bb) = (temps.next(), temps.next(), temps.next());
                         ir.push_str(&format!("  br i1 %{empty}, label %{none_bb}, label %{some_bb}\n"));
                         ir.push_str(&format!("{none_bb}:\n"));
-                        ir.push_str(&format!("  store {option_ty} zeroinitializer, ptr %l{}\n", dest.0));
+                        store_option_none(item, &mut ir, dest_ty, *dest);
                         ir.push_str(&format!("  br label %{join_bb}\n"));
                         ir.push_str(&format!("{some_bb}:\n"));
                         let data = temps.next();
@@ -3502,11 +3530,15 @@ impl LlvmBackend {
                             "  call void @llvm.memmove.p0.p0.i64(ptr %{data}, ptr %{from}, i64 %{bytes}, i1 false)\n"
                         ));
                         ir.push_str(&format!("  store i64 %{rest}, ptr {len_slot}\n"));
-                        let tagged = temps.next();
-                        ir.push_str(&format!("  %{tagged} = insertvalue {option_ty} undef, i1 true, 0\n"));
-                        let full = temps.next();
-                        ir.push_str(&format!("  %{full} = insertvalue {option_ty} %{tagged}, {elem_ty} %{value}, 1\n"));
-                        ir.push_str(&format!("  store {option_ty} %{full}, ptr %l{}\n", dest.0));
+                        store_option_some(
+                            item,
+                            &mut ir,
+                            &mut temps,
+                            dest_ty,
+                            &elem_ty,
+                            &irwrite::ssa(&value),
+                            *dest,
+                        );
                         ir.push_str(&format!("  br label %{join_bb}\n"));
                         ir.push_str(&format!("{join_bb}:\n"));
                     }
@@ -3520,7 +3552,7 @@ impl LlvmBackend {
                         let (none_bb, some_bb, join_bb) = (temps.next(), temps.next(), temps.next());
                         ir.push_str(&format!("  br i1 %{empty}, label %{none_bb}, label %{some_bb}\n"));
                         ir.push_str(&format!("{none_bb}:\n"));
-                        ir.push_str(&format!("  store {option_ty} zeroinitializer, ptr %l{}\n", dest.0));
+                        store_option_none(item, &mut ir, dest_ty, *dest);
                         ir.push_str(&format!("  br label %{join_bb}\n"));
                         ir.push_str(&format!("{some_bb}:\n"));
                         let last = temps.next();
@@ -3547,11 +3579,15 @@ impl LlvmBackend {
                         ir.push_str(&format!("  %{at} = getelementptr inbounds {elem_ty}, ptr %{data}, i64 %{last}\n"));
                         let value = temps.next();
                         ir.push_str(&format!("  %{value} = load {elem_ty}, ptr %{at}\n"));
-                        let tagged = temps.next();
-                        ir.push_str(&format!("  %{tagged} = insertvalue {option_ty} undef, i1 true, 0\n"));
-                        let full = temps.next();
-                        ir.push_str(&format!("  %{full} = insertvalue {option_ty} %{tagged}, {elem_ty} %{value}, 1\n"));
-                        ir.push_str(&format!("  store {option_ty} %{full}, ptr %l{}\n", dest.0));
+                        store_option_some(
+                            item,
+                            &mut ir,
+                            &mut temps,
+                            dest_ty,
+                            &elem_ty,
+                            &irwrite::ssa(&value),
+                            *dest,
+                        );
                         ir.push_str(&format!("  store i64 %{last}, ptr {len_slot}\n"));
                         ir.push_str(&format!("  br label %{join_bb}\n"));
                         ir.push_str(&format!("{join_bb}:\n"));
@@ -3565,23 +3601,68 @@ impl LlvmBackend {
                         let Ty::Option { elem } = ty else {
                             return Err(format!("an `as_ref` of a `{}`, which is not an option", ty.name()));
                         };
-                        let payload_ty = item.value_llvm(elem_ty(item, elem));
-                        let option_ty = format!("{{ i1, {payload_ty} }}");
-                        let tag_at = temps.next();
+                        // An *untagged* option whose payload is two words — `&str`,
+                        // `&[u8]`, `&dyn Trait` — would make the answer an
+                        // `Option<&&str>`, a shape this build has no reference for;
+                        // it is refused by name rather than stored as one word of
+                        // two. A tagged option's payload address is a field's, which
+                        // is one word whatever the payload is.
+                        if busty_store::elem_niche(elem).is_some()
+                            && elem.inline().is_some_and(|pointee| irwrite::ty_is_pair(item, pointee))
+                        {
+                            return Err(format!(
+                                "an `as_ref` of an `{}`, whose payload is two words",
+                                ty.name()
+                            ));
+                        }
+                        let option_ty = item.llvm(ty);
+                        // The tag: the niche word's test, or the field a tagged
+                        // option keeps it in.
+                        let tag = match busty_store::elem_niche(elem) {
+                            Some(niche) => {
+                                let word_at = temps.next();
+                                ir.push_str(&format!(
+                                    "  %{word_at} = getelementptr i8, ptr {pointer}, i64 {}\n",
+                                    niche.at
+                                ));
+                                let word = temps.next();
+                                irwrite::load_ty(ir, &word, niche_word_llvm(niche), &irwrite::ssa(&word_at));
+                                let tag = temps.next();
+                                ir.push_str(&format!(
+                                    "  %{tag} = icmp ne {} %{word}, {}\n",
+                                    niche_word_llvm(niche),
+                                    niche_pattern(niche)
+                                ));
+                                tag
+                            }
+                            None => {
+                                let tag_at = temps.next();
+                                ir.push_str(&format!(
+                                    "  %{tag_at} = getelementptr inbounds {option_ty}, ptr {pointer}, i32 0, i32 0\n"
+                                ));
+                                let tag = temps.next();
+                                irwrite::load_ty(ir, &tag, "i1", &irwrite::ssa(&tag_at));
+                                tag
+                            }
+                        };
+                        // The payload's address: the option itself where the niche
+                        // is its payload's first word, its second field otherwise.
+                        let payload = match busty_store::elem_niche(elem) {
+                            Some(_) => pointer,
+                            None => {
+                                let payload = temps.next();
+                                ir.push_str(&format!(
+                                    "  %{payload} = getelementptr inbounds {option_ty}, ptr {pointer}, i32 0, i32 1\n"
+                                ));
+                                irwrite::ssa(&payload)
+                            }
+                        };
+                        // `Option<&T>` is the reference, and `None` its null word.
+                        let borrowed = temps.next();
                         ir.push_str(&format!(
-                            "  %{tag_at} = getelementptr inbounds {option_ty}, ptr {pointer}, i32 0, i32 0\n"
+                            "  %{borrowed} = select i1 %{tag}, ptr {payload}, ptr null\n"
                         ));
-                        let tag = temps.next();
-                        irwrite::load_ty(ir, &tag, "i1", &irwrite::ssa(&tag_at));
-                        let payload = temps.next();
-                        ir.push_str(&format!(
-                            "  %{payload} = getelementptr inbounds {option_ty}, ptr {pointer}, i32 0, i32 1\n"
-                        ));
-                        let tagged = temps.next();
-                        ir.push_str(&format!("  %{tagged} = insertvalue {{ i1, ptr }} undef, i1 %{tag}, 0\n"));
-                        let full = temps.next();
-                        ir.push_str(&format!("  %{full} = insertvalue {{ i1, ptr }} %{tagged}, ptr %{payload}, 1\n"));
-                        ir.push_str(&format!("  store {{ i1, ptr }} %{full}, ptr %l{}\n", dest.0));
+                        ir.push_str(&format!("  store ptr %{borrowed}, ptr %l{}\n", dest.0));
                     }
                     // `v.remove(i)`: the element moves out into the destination and
                     // the tail moves down over the hole it left. What the buffer
@@ -3640,23 +3721,42 @@ impl LlvmBackend {
                         // so the tag is loaded from the field the option's own layout
                         // puts it in.
                         let (value, pointee, through) = through_references(item, value, ty, &mut temps, &mut ir)?;
-                        let option_ty = match pointee {
-                            Ty::Option { elem } => format!("{{ i1, {} }}", item.value_llvm(elem_ty(item, elem))),
-                            Ty::OptRef { .. } => "{ i1, ptr }".to_owned(),
-                            other => {
-                                return Err(format!("a tag read from a `{}`, which is not an option", other.name()));
+                        let tag = match busty_store::option_niche(pointee) {
+                            // A niche'd option has no tag: `Some` is "the word is not
+                            // the pattern no value of the payload type has".
+                            Some(niche) => {
+                                option_niche_tag(item, &mut ir, &mut temps, &value, pointee, through, niche)
+                            }
+                            None => {
+                                let option_ty = match pointee {
+                                    Ty::Option { elem } => {
+                                        format!("{{ i1, {} }}", item.value_llvm(elem_ty(item, elem)))
+                                    }
+                                    // A raw pointer's null is a value, so its tag
+                                    // sits beside the address.
+                                    Ty::OptRef { .. } => "{ i1, ptr }".to_owned(),
+                                    other => {
+                                        return Err(format!(
+                                            "a tag read from a `{}`, which is not an option",
+                                            other.name()
+                                        ));
+                                    }
+                                };
+                                let tag = temps.next();
+                                if through {
+                                    let at = temps.next();
+                                    ir.push_str(&format!(
+                                        "  %{at} = getelementptr inbounds {option_ty}, ptr {value}, i32 0, i32 0\n"
+                                    ));
+                                    irwrite::load_ty(ir, &tag, "i1", &irwrite::ssa(&at));
+                                } else {
+                                    ir.push_str(&format!(
+                                        "  %{tag} = extractvalue {option_ty} {value}, 0\n"
+                                    ));
+                                }
+                                tag
                             }
                         };
-                        let tag = temps.next();
-                        if through {
-                            let at = temps.next();
-                            ir.push_str(&format!(
-                                "  %{at} = getelementptr inbounds {option_ty}, ptr {value}, i32 0, i32 0\n"
-                            ));
-                            irwrite::load_ty(ir, &tag, "i1", &irwrite::ssa(&at));
-                        } else {
-                            ir.push_str(&format!("  %{tag} = extractvalue {option_ty} {value}, 0\n"));
-                        }
                         if *negated {
                             let flipped = temps.next();
                             ir.push_str(&format!("  %{flipped} = xor i1 %{tag}, true\n"));
@@ -3923,15 +4023,13 @@ impl LlvmBackend {
                                         "  %{address} = getelementptr inbounds {element_ty}, ptr {data}, i64 %{safe}\n"
                                     )),
                                 }
-                                let tagged = temps.next();
+                                // `Option<&T>` is the reference, and an index that
+                                // missed is its null word.
+                                let chosen = temps.next();
                                 ir.push_str(&format!(
-                                    "  %{tagged} = insertvalue {{ i1, ptr }} undef, i1 %{inside}, 0\n"
+                                    "  %{chosen} = select i1 %{inside}, ptr %{address}, ptr null\n"
                                 ));
-                                let full = temps.next();
-                                ir.push_str(&format!(
-                                    "  %{full} = insertvalue {{ i1, ptr }} %{tagged}, ptr %{address}, 1\n"
-                                ));
-                                ir.push_str(&format!("  store {{ i1, ptr }} %{full}, ptr %l{}\n", dest.0));
+                                ir.push_str(&format!("  store ptr %{chosen}, ptr %l{}\n", dest.0));
                             }
                             false => {
                                 // `get_unchecked`: the caller promised the index is in
@@ -3954,21 +4052,31 @@ impl LlvmBackend {
                         let (default, _) = value_of(item, default, &mut temps, &mut ir)?;
                         // `Option<&T>` only: an `Option<T>` is master's own
                         // `OptionUnwrapOr`, which reads the payload at the element's
-                        // own type.
-                        let option_ty = match ty {
-                            Ty::OptRef { .. } => "{ i1, ptr }",
-                            other => {
-                                return Err(format!("`unwrap_or` on a `{}`, which is not an `Option<&T>`", other.name()));
+                        // own type. A reference's option *is* the reference, so the
+                        // payload is the value and the tag is the null word's test.
+                        let (tag, payload) = match busty_store::option_niche(ty) {
+                            Some(niche) => (
+                                option_niche_tag(item, &mut ir, &mut temps, &value, ty, false, niche),
+                                value.clone(),
+                            ),
+                            None => {
+                                let Ty::OptRef { .. } = ty else {
+                                    return Err(format!(
+                                        "`unwrap_or` on a `{}`, which is not an `Option<&T>`",
+                                        ty.name()
+                                    ));
+                                };
+                                let tag = temps.next();
+                                ir.push_str(&format!("  %{tag} = extractvalue {{ i1, ptr }} {value}, 0\n"));
+                                let payload = temps.next();
+                                ir.push_str(&format!("  %{payload} = extractvalue {{ i1, ptr }} {value}, 1\n"));
+                                (tag, irwrite::ssa(&payload))
                             }
                         };
                         let payload_ty = "ptr";
-                        let tag = temps.next();
-                        ir.push_str(&format!("  %{tag} = extractvalue {option_ty} {value}, 0\n"));
-                        let payload = temps.next();
-                        ir.push_str(&format!("  %{payload} = extractvalue {option_ty} {value}, 1\n"));
                         let chosen = temps.next();
                         ir.push_str(&format!(
-                            "  %{chosen} = select i1 %{tag}, {payload_ty} %{payload}, {payload_ty} {default}\n"
+                            "  %{chosen} = select i1 %{tag}, {payload_ty} {payload}, {payload_ty} {default}\n"
                         ));
                         ir.push_str(&format!("  store {payload_ty} %{chosen}, ptr %l{}\n", dest.0));
                     }
@@ -4105,27 +4213,51 @@ impl LlvmBackend {
                             }
                         }
                     }
-                    // `Option` is `{ i1, T }`: the tag, then the payload.
+                    // `Option` is `{ i1, T }` — the tag, then the payload — or, where
+                    // the payload leaves a bit pattern unused, the payload itself.
                     Rvalue::OptionSome(value) => {
                         let (payload, _) = value_of(item, value, &mut temps, &mut ir)?;
                         let option = item.llvm(dest_ty);
-                        let tagged = temps.next();
-                        ir.push_str(&format!("  %{tagged} = insertvalue {option} undef, i1 1, 0\n"));
-                        let filled = temps.next();
-                        let filled_operand = match dest_ty {
-                            Ty::Option { elem } => item.operand_llvm(elem_ty(item, elem), &payload),
-                            // An `OptRef` is `{ i1, ptr }`: its payload is the address.
-                            Ty::OptRef { .. } => format!("ptr {payload}"),
-                            _ => return Err(format!("`Some` into a `{}`", dest_ty.name())),
-                        };
-                        ir.push_str(&format!("  %{filled} = insertvalue {option} %{tagged}, {filled_operand}, 1\n"));
-                        ir.push_str(&format!("  store {option} %{filled}, ptr %l{}\n", dest.0));
+                        match busty_store::option_niche(dest_ty) {
+                            // `Some(v)` *is* `v`: a reference, a box, a function
+                            // pointer or a char, with the tag in the value.
+                            Some(_) => {
+                                ir.push_str(&format!("  store {option} {payload}, ptr %l{}\n", dest.0));
+                            }
+                            None => {
+                                let tagged = temps.next();
+                                ir.push_str(&format!("  %{tagged} = insertvalue {option} undef, i1 1, 0\n"));
+                                let filled = temps.next();
+                                let filled_operand = match dest_ty {
+                                    Ty::Option { elem } => item.operand_llvm(elem_ty(item, elem), &payload),
+                                    // A raw pointer's null is a value, so its tag
+                                    // stays beside the address.
+                                    Ty::OptRef { raw: true, .. } => format!("ptr {payload}"),
+                                    other => {
+                                        return Err(format!("`Some` into a `{}`", other.name()));
+                                    }
+                                };
+                                ir.push_str(&format!(
+                                    "  %{filled} = insertvalue {option} %{tagged}, {filled_operand}, 1\n"
+                                ));
+                                ir.push_str(&format!("  store {option} %{filled}, ptr %l{}\n", dest.0));
+                            }
+                        }
                     }
                     Rvalue::OptionNone { .. } => {
                         let option = item.llvm(dest_ty);
-                        let tagged = temps.next();
-                        ir.push_str(&format!("  %{tagged} = insertvalue {option} undef, i1 0, 0\n"));
-                        ir.push_str(&format!("  store {option} %{tagged}, ptr %l{}\n", dest.0));
+                        match busty_store::option_niche(dest_ty) {
+                            // The pattern no value of the payload type has.
+                            Some(niche) => {
+                                let empty = niche_none_text(item, option.as_str(), niche);
+                                ir.push_str(&format!("  store {option} {empty}, ptr %l{}\n", dest.0));
+                            }
+                            None => {
+                                let tagged = temps.next();
+                                ir.push_str(&format!("  %{tagged} = insertvalue {option} undef, i1 0, 0\n"));
+                                ir.push_str(&format!("  store {option} %{tagged}, ptr %l{}\n", dest.0));
+                            }
+                        }
                     }
                     // The payload of an `{ i1, T }`: the caller has branched on
                     // the tag, so the member is the one the option wrote.
@@ -4135,13 +4267,33 @@ impl LlvmBackend {
                         // the payload is too: a `&Option<T>`'s member is the field of
                         // the option it points at, not of the pointer.
                         let (value, pointee, through) = through_references(item, value, ty, &mut temps, &mut ir)?;
-                        // An `OptRef` is `{ i1, ptr }`: its payload is the pointer.
-                        let (elem, pointee_is_optref) = match pointee {
+                        let payload_ty = item.value_llvm(dest_ty);
+                        // A niche'd option *is* its payload, so nothing is taken
+                        // apart: the value is the reference, the box, the char.
+                        if busty_store::option_niche(pointee).is_some() {
+                            if !irwrite::is_void(item, dest_ty) {
+                                if through {
+                                    let temp = temps.next();
+                                    ir.push_str(&format!("  %{temp} = load {payload_ty}, ptr {value}\n"));
+                                    ir.push_str(&format!("  store {payload_ty} %{temp}, ptr %l{}\n", dest.0));
+                                } else {
+                                    ir.push_str(&format!("  store {payload_ty} {value}, ptr %l{}\n", dest.0));
+                                }
+                            }
+                            continue;
+                        }
+                        // A raw pointer's payload is the address; its tag is the
+                        // field beside it, because its null is a value.
+                        let (elem, is_optref) = match pointee {
                             Ty::Option { elem } => (elem, false),
                             Ty::OptRef { elem, .. } => (elem, true),
                             other => return Err(format!("a payload read from a `{}`", other.name())),
                         };
-                        let payload_ty = if pointee_is_optref { "ptr".to_owned() } else { item.value_llvm(elem_ty(item, elem)) };
+                        let payload_ty = if is_optref {
+                            "ptr".to_owned()
+                        } else {
+                            item.value_llvm(elem_ty(item, elem))
+                        };
                         let temp = temps.next();
                         if through {
                             let at = temps.next();
@@ -4161,26 +4313,42 @@ impl LlvmBackend {
                         let (value, ty) = value_of(item, option, &mut temps, &mut ir)?;
                         let (fallback, _) = value_of(item, default, &mut temps, &mut ir)?;
                         // The payload's type is the element, not the option: the
-                        // slot is `{ i1, T }`'s second field.
-                        let Ty::Option { elem } = ty else {
-                            return Err(format!("`unwrap_or` on a `{}`", ty.name()));
-                        };
-                        let payload_ty = item.value_llvm(elem_ty(item, elem));
+                        // slot is `{ i1, T }`'s second field, or the whole value
+                        // where the option is its payload.
+                        let payload_ty = item.value_llvm(dest_ty);
                         // A payload of no bytes has nothing to select between and
                         // nothing to store: `select i1 …, {} %t, {} 0` is a constant
                         // of the wrong type, the same shape the array literal's store
                         // had one layer down. The answer is the value that occupies
                         // no bytes, which is no instruction at all.
-                        if irwrite::is_void(item, elem_ty(item, elem)) {
+                        if irwrite::is_void(item, dest_ty) {
                             continue;
                         }
-                        // The payload slot of an `{ i1, T }` is field 1.
-                        let tag = temps.next();
-                        ir.push_str(&format!("  %{tag} = extractvalue {} {value}, 0\n", item.llvm(ty)));
-                        let payload = temps.next();
-                        ir.push_str(&format!("  %{payload} = extractvalue {} {value}, 1\n", item.llvm(ty)));
+                        let (tag, payload) = match busty_store::option_niche(ty) {
+                            Some(niche) => {
+                                let tag =
+                                    option_niche_tag(item, &mut ir, &mut temps, &value, ty, false, niche);
+                                (tag, value.clone())
+                            }
+                            None => {
+                                let Ty::Option { .. } = ty else {
+                                    return Err(format!("`unwrap_or` on a `{}`", ty.name()));
+                                };
+                                let tag = temps.next();
+                                ir.push_str(&format!(
+                                    "  %{tag} = extractvalue {} {value}, 0\n",
+                                    item.llvm(ty)
+                                ));
+                                let payload = temps.next();
+                                ir.push_str(&format!(
+                                    "  %{payload} = extractvalue {} {value}, 1\n",
+                                    item.llvm(ty)
+                                ));
+                                (tag, irwrite::ssa(&payload))
+                            }
+                        };
                         let picked = temps.next();
-                        ir.push_str(&format!("  %{picked} = select i1 %{tag}, {payload_ty} %{payload}, {payload_ty} {fallback}\n"));
+                        ir.push_str(&format!("  %{picked} = select i1 %{tag}, {payload_ty} {payload}, {payload_ty} {fallback}\n"));
                         ir.push_str(&format!("  store {payload_ty} %{picked}, ptr %l{}\n", dest.0));
                     }
                     Rvalue::Binary(op, left, right) => {
@@ -5656,6 +5824,191 @@ fn emit_arc_release(
     Ok(())
 }
 
+/// Where an option keeps its answer on a type that leaves a bit pattern unused:
+/// the niche is the whole tag, so `Some` is the payload and `None` is the pattern.
+///
+/// The word's LLVM type is a pointer for the null data word every reference, box
+/// and function pointer leaves, and an integer for the `char` encodings that name
+/// no scalar value.
+fn niche_word_llvm(niche: busty_store::Niche) -> &'static str {
+    match (niche.size, niche.value) {
+        (8, 0) => "ptr",
+        (4, _) => "i32",
+        (8, _) => "i64",
+        _ => "i128",
+    }
+}
+
+/// The constant a niche's word is compared against, and written as its `None`:
+/// `null` for the null data word, the unused pattern otherwise.
+fn niche_pattern(niche: busty_store::Niche) -> String {
+    match (niche_word_llvm(niche), niche.value) {
+        ("ptr", 0) => "null".to_owned(),
+        (_, value) => value.to_string(),
+    }
+}
+
+/// The constant a niche'd option's `None` is written as, in the spelling of the
+/// option's own LLVM type: `null` for a word of pointers, `zeroinitializer` for a
+/// pair, the pattern itself for an integer.
+pub(crate) fn niche_none_text(item: &CodegenItem<'_>, ty: &str, niche: busty_store::Niche) -> String {
+    let _ = item;
+    match niche.value {
+        0 if ty == "ptr" => "null".to_owned(),
+        0 if ty.starts_with('{') => "zeroinitializer".to_owned(),
+        0 => "0".to_owned(),
+        value => value.to_string(),
+    }
+}
+
+/// Whether a niche'd option's payload is a pair of words rather than one scalar:
+/// `&str`, `&[u8]`, `&dyn Trait` and `&CStr` are two, and the niche is the first.
+fn niche_payload_is_pair(item: &CodegenItem<'_>, ty: Ty) -> bool {
+    irwrite::ty_is_pair(item, ty)
+}
+
+/// The SSA holding the word a niche lives in, of an option `value` — or of the
+/// option `value` points at, when `through`.
+fn niche_word(
+    item: &CodegenItem<'_>,
+    ir: &mut String,
+    temps: &mut TempCounter,
+    value: &str,
+    ty: Ty,
+    through: bool,
+    niche: busty_store::Niche,
+) -> String {
+    if through {
+        let at = temps.next();
+        ir.push_str(&format!("  %{at} = getelementptr i8, ptr {value}, i64 {}\n", niche.at));
+        let word = temps.next();
+        irwrite::load_ty(ir, &word, niche_word_llvm(niche), &irwrite::ssa(&at));
+        irwrite::ssa(&word)
+    } else if niche_payload_is_pair(item, ty) {
+        let word = temps.next();
+        ir.push_str(&format!("  %{word} = extractvalue {} {value}, 0\n", item.llvm(ty)));
+        irwrite::ssa(&word)
+    } else {
+        value.to_owned()
+    }
+}
+
+/// An `i1` set when a niche'd option holds a payload: the word is not the pattern
+/// no value of its type has.
+fn option_niche_tag(
+    item: &CodegenItem<'_>,
+    ir: &mut String,
+    temps: &mut TempCounter,
+    value: &str,
+    ty: Ty,
+    through: bool,
+    niche: busty_store::Niche,
+) -> String {
+    let word = niche_word(item, ir, temps, value, ty, through, niche);
+    let tag = temps.next();
+    ir.push_str(&format!(
+        "  %{tag} = icmp ne {} {word}, {}\n",
+        niche_word_llvm(niche),
+        niche_pattern(niche)
+    ));
+    tag
+}
+
+
+/// `None` of an option whose type may have a niche, stored into `dest`: the
+/// pattern no payload value has, or the tagged `{ i1 false, ... }` pair.
+fn store_option_none(
+    item: &CodegenItem<'_>,
+    ir: &mut String,
+    dest_ty: Ty,
+    dest: Local,
+) {
+    let option_ty = item.llvm(dest_ty);
+    let empty = match busty_store::option_niche(dest_ty) {
+        Some(niche) => niche_none_text(item, option_ty.as_str(), niche),
+        None => "zeroinitializer".to_owned(),
+    };
+    ir.push_str(&format!("  store {option_ty} {empty}, ptr %l{}\n", dest.0));
+}
+
+/// `Some(payload)` of an option whose type may have a niche, stored into `dest`:
+/// the payload itself, or the `{ i1 true, payload }` pair.
+fn store_option_some(
+    item: &CodegenItem<'_>,
+    ir: &mut String,
+    temps: &mut TempCounter,
+    dest_ty: Ty,
+    elem_ty: &str,
+    value: &str,
+    dest: Local,
+) {
+    let option_ty = item.llvm(dest_ty);
+    if busty_store::option_niche(dest_ty).is_some() {
+        ir.push_str(&format!("  store {elem_ty} {value}, ptr %l{}\n", dest.0));
+        return;
+    }
+    let tagged = temps.next();
+    ir.push_str(&format!("  %{tagged} = insertvalue {option_ty} undef, i1 true, 0\n"));
+    let full = temps.next();
+    ir.push_str(&format!("  %{full} = insertvalue {option_ty} %{tagged}, {elem_ty} {value}, 1\n"));
+    ir.push_str(&format!("  store {option_ty} %{full}, ptr %l{}\n", dest.0));
+}
+
+/// The two shapes `Option` reaches a body in, so an answer this lowering builds and
+/// one a `match` reads cannot disagree: the builtin niche'd payload, the builtin
+/// tag-and-payload (`{ i1, T }`, Some's tag 1) and the shipped enum's own layout.
+struct OptionParts {
+    ty: String,
+    member: String,
+    some: String,
+    none: String,
+    slot: u32,
+    niche: Option<busty_store::Niche>,
+}
+
+/// The value of an option of `parts`' type: `Some` when a payload is given, `None`
+/// otherwise. A niche'd option is its payload and the pattern; a tagged one is the
+/// pair, the tag first.
+fn option_build(
+    item: &CodegenItem<'_>,
+    ir: &mut String,
+    temps: &mut TempCounter,
+    parts: &OptionParts,
+    payload: Option<&str>,
+) -> String {
+    if let Some(niche) = parts.niche {
+        return match payload {
+            Some(payload) => payload.to_owned(),
+            None => niche_none_text(item, parts.ty.as_str(), niche),
+        };
+    }
+    let ty = &parts.ty;
+    match payload {
+        Some(payload) => {
+            let tagged = temps.next();
+            ir.push_str(&format!("  %{tagged} = insertvalue {ty} zeroinitializer, {}, 0\n", parts.some));
+            let full = temps.next();
+            ir.push_str(&format!(
+                "  %{full} = insertvalue {ty} %{tagged}, {} {payload}, {}\n",
+                parts.member, parts.slot
+            ));
+            irwrite::ssa(&full)
+        }
+        None => {
+            let empty = temps.next();
+            ir.push_str(&format!("  %{empty} = insertvalue {ty} zeroinitializer, {}, 0\n", parts.none));
+            irwrite::ssa(&empty)
+        }
+    }
+}
+
+/// `option_shape` beside the niche the return type has, if it has one: the whole
+/// description of how a value of that option type is built.
+fn option_parts(item: &CodegenItem<'_>, what: &str) -> Result<OptionParts, String> {
+    let (ty, _payload_ty, member, some, none, slot) = option_shape(item, what)?;
+    Ok(OptionParts { ty, member, some, none, slot, niche: busty_store::option_niche(item.mir.ret) })
+}
+
 /// The two shapes `Option` reaches a body in, so an answer this lowering builds and
 /// one a `match` reads cannot disagree: the builtin tag-and-payload (`{ i1, T }`,
 /// Some's tag 1) and the shipped enum's own layout. Answers the option's LLVM type,
@@ -6144,6 +6497,9 @@ fn type_id_elem(item: &CodegenItem<'_>, elem: ElemTy, out: &mut String) -> Resul
             out.push(')');
         }
         ElemTy::Adt(def) => type_id_adt(item, def, out)?,
+        // `()` spells the same word `Ty::Unit` does, so a `*mut ()`'s id is
+        // `rawmut(unit)` — its own type, not a second name for the unit value.
+        ElemTy::Unit => out.push_str("unit"),
         ElemTy::Str => out.push_str("strref"),
         ElemTy::String => out.push_str("string"),
         ElemTy::Bytes => out.push_str("bytesref"),
@@ -6654,7 +7010,8 @@ fn intrinsic_call(
             let (this, this_ty) = argument(0, temps, ir)?;
             let value_ty = arc_value_ty(item, this_ty);
             let (strong_at, _) = refcount_offsets(item, value_ty);
-            let (option_ty, _payload_ty, member, some_tag, none_tag, payload_slot) = option_shape(item, "Weak::upgrade")?;
+            let parts = option_parts(item, "Weak::upgrade")?;
+            let option_ty = parts.ty.clone();
             let block = temps.next();
             irwrite::load_ty(ir, &block, "ptr", &this);
             let none = temps.label();
@@ -6682,17 +7039,13 @@ fn intrinsic_call(
             ir.push_str(&format!("  br label %{none}\n"));
             ir.push_str(&format!("{some_label}:\n"));
             let rc = temps.next();
-            ir.push_str(&format!("  %{rc} = insertvalue {member} undef, ptr %{block}, 0\n"));
-            let tagged = temps.next();
-            ir.push_str(&format!("  %{tagged} = insertvalue {option_ty} zeroinitializer, {some_tag}, 0\n"));
-            let value = temps.next();
-            ir.push_str(&format!("  %{value} = insertvalue {option_ty} %{tagged}, {member} %{rc}, {payload_slot}\n"));
-            ir.push_str(&format!("  store {option_ty} %{value}, ptr %l{}\n", dest.0));
+            ir.push_str(&format!("  %{rc} = insertvalue {} undef, ptr %{block}, 0\n", parts.member));
+            let value = option_build(item, ir, temps, &parts, Some(&irwrite::ssa(&rc)));
+            ir.push_str(&format!("  store {option_ty} {value}, ptr %l{}\n", dest.0));
             ir.push_str(&format!("  br label %{done}\n"));
             ir.push_str(&format!("{none}:\n"));
-            let empty = temps.next();
-            ir.push_str(&format!("  %{empty} = insertvalue {option_ty} zeroinitializer, {none_tag}, 0\n"));
-            ir.push_str(&format!("  store {option_ty} %{empty}, ptr %l{}\n", dest.0));
+            let empty = option_build(item, ir, temps, &parts, None);
+            ir.push_str(&format!("  store {option_ty} {empty}, ptr %l{}\n", dest.0));
             ir.push_str(&format!("  br label %{done}\n"));
             ir.push_str(&format!("{done}:\n"));
         }
@@ -6706,7 +7059,8 @@ fn intrinsic_call(
             let (this, this_ty) = argument(0, temps, ir)?;
             let value_ty = arc_value_ty(item, this_ty);
             let (strong_at, weak_at) = refcount_offsets(item, value_ty);
-            let (option_ty, _payload_ty, member, some_tag, none_tag, payload_slot) = option_shape(item, name)?;
+            let parts = option_parts(item, name)?;
+            let option_ty = parts.ty.clone();
             let block = temps.next();
             let strong_slot = temps.next();
             let weak_slot = temps.next();
@@ -6728,16 +7082,12 @@ fn intrinsic_call(
             ir.push_str(&format!("  %{unique} = and i1 %{one_strong}, %{one_weak}\n"));
             ir.push_str(&format!("  br i1 %{unique}, label %{some_label}, label %{none}\n"));
             ir.push_str(&format!("{some_label}:\n"));
-            let tagged = temps.next();
-            ir.push_str(&format!("  %{tagged} = insertvalue {option_ty} zeroinitializer, {some_tag}, 0\n"));
-            let value = temps.next();
-            ir.push_str(&format!("  %{value} = insertvalue {option_ty} %{tagged}, {member} %{block}, {payload_slot}\n"));
-            ir.push_str(&format!("  store {option_ty} %{value}, ptr %l{}\n", dest.0));
+            let value = option_build(item, ir, temps, &parts, Some(&irwrite::ssa(&block)));
+            ir.push_str(&format!("  store {option_ty} {value}, ptr %l{}\n", dest.0));
             ir.push_str(&format!("  br label %{done}\n"));
             ir.push_str(&format!("{none}:\n"));
-            let empty = temps.next();
-            ir.push_str(&format!("  %{empty} = insertvalue {option_ty} zeroinitializer, {none_tag}, 0\n"));
-            ir.push_str(&format!("  store {option_ty} %{empty}, ptr %l{}\n", dest.0));
+            let empty = option_build(item, ir, temps, &parts, None);
+            ir.push_str(&format!("  store {option_ty} {empty}, ptr %l{}\n", dest.0));
             ir.push_str(&format!("  br label %{done}\n"));
             ir.push_str(&format!("{done}:\n"));
         }
@@ -10646,6 +10996,15 @@ fn place_address(
                 // reference takes this field's address, which is the one place a
                 // borrowed option's payload can be borrowed from.
                 if let Ty::Option { elem } = ty {
+                    // A niche'd option is its payload, so member one is the option's
+                    // own address and there is no member zero to address at all.
+                    if busty_store::elem_niche(elem).is_some() {
+                        ty = match *index {
+                            0 => Ty::Bool,
+                            _ => elem_ty(item, elem),
+                        };
+                        continue;
+                    }
                     let temp = temps.next();
                     ir.push_str("  %");
                     ir.push_str(&temp);
