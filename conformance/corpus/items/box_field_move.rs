@@ -1,12 +1,11 @@
-// kind = "refuse"
-// code = "BUSTY002"
+// kind = "pass"
 // stdout = "out 5\n"
 // exit = 0
 //
 // Moving a boxed field out of a struct is a partial move in rustc: the parent's
-// glue must not release that field afterwards. This build copies a field out of a
-// place and has no per-field move state, so the read is refused by name instead of
-// freed twice.
+// glue must not release that field afterwards. The read takes the box and the slot
+// it came from is zeroed, so the release that walks the parent at the end of its
+// scope finds a word naming no block and frees nothing.
 // ---
 struct Holder {
     b: Box<i64>,

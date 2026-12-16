@@ -584,6 +584,12 @@ pub struct TraitDef {
     /// associated type), and a trait object's vtable flattens them, so this is what
     /// says which methods a `dyn` value has beyond its own.
     pub supertraits: Vec<SuperTrait>,
+    /// The *marker* bounds the supertrait list wrote, by name — `trait Num: Copy`
+    /// records `Copy`. A marker is not a trait this build implements, so it is kept
+    /// by name beside `supertraits` rather than resolved into one: a parameter bound
+    /// that reaches this trait promises the marker, and whether a `Copy` row
+    /// happened to exist when the declaration was read must not decide that.
+    pub markers: Vec<String>,
     /// Whether this is one of the language's own traits (`Drop`, `Deref`,
     /// `DerefMut`) rather than one the crate declares. A user `trait Drop` shadows
     /// the prelude's name and is not the lang item, exactly as rustc reads it, so
@@ -4736,6 +4742,22 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
         if matches!(ty, Ty::Ref { .. }) && self.impls_answer(store, ty, trait_def, args, own, subst) {
             return true;
         }
+        // The composite shapes `Copy` covers with no `impl` block of their own: a
+        // tuple, an array, an `Option`, a shared reference, a slice. They are
+        // rustc's builtin impls, and the scalar line below answers only the scalars
+        // — so `impl Num for (u8, i64)` under `trait Num: Copy` owed a bound
+        // nothing in the crate spelled. Asked *before* the erasure above, which
+        // reads `&S` as `S` and would answer a reference to a type that is not
+        // `Copy` with that type's answer. `Adt` and `App` are left to the rows
+        // below: [`Resolution::is_copy`] asks *them* through this function, and
+        // taking its answer here would re-enter it.
+        if args.is_empty()
+            && self.trait_of(trait_def).is_some_and(|decl| decl.builtin && decl.name == "Copy")
+            && !matches!(ty, Ty::Adt(_) | Ty::App(_))
+            && self.is_copy(store, ty)
+        {
+            return true;
+        }
         let ty = ty_matched(self, ty);
         // A bare marker bound on a scalar, which is a builtin impl rustc ships and
         // this build has no row for: `&str: Copy`, `u8: Send`, `char: Sized`.
@@ -7368,6 +7390,7 @@ fn register_items<'a>(
                         consts: Vec::new(),
                         assoc_types,
                         supertraits: Vec::new(),
+                        markers: Vec::new(),
                         prelude: false,
                         builtin: false,
                         auto: false,
@@ -8044,6 +8067,7 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
                 consts: Vec::new(),
                 assoc_types: Vec::new(),
                 supertraits: Vec::new(),
+                markers: Vec::new(),
                 prelude: false,
                 builtin: false,
                 auto: false,
@@ -9170,6 +9194,7 @@ fn ensure_builtin_trait(store: &mut Store, res: &mut Resolution, name: &str) -> 
         methods,
         consts: Vec::new(),
         supertraits,
+        markers: Vec::new(),
         assoc_types,
         prelude: false,
         builtin: true,
@@ -11100,6 +11125,13 @@ pub fn register(
         let params = res.params(*def).to_vec();
         let scope = Scope { params: &params, self_ty: Some(Ty::Param(0)), self_trait: Some(*def), bindings: &[], owner: res.nested.get(def).copied(), blocks: res.block_scoped.get(def).copied().into_iter().collect() };
         let mut supertraits = Vec::new();
+        // The marker bounds the list wrote, by name. A marker is a promise no
+        // `impl` answers here, so it is recorded rather than resolved into
+        // `supertraits` — and recorded whether or not a row for it exists yet,
+        // because `fn f<T: Copy>` somewhere else in the crate decides that, and a
+        // parameter bound reaching this trait has to promise the same thing either
+        // way.
+        let mut markers: Vec<String> = Vec::new();
         for bound in &t.supertraits {
             let (name, written, bound_bindings): (&String, &[TySrc], &[(String, TySrc)]) = match bound {
                 BoundTree::Trait(name) => (name, &[], &[]),
@@ -11127,8 +11159,16 @@ pub fn register(
             // has to reach the row an impl header materialises exactly as
             // `T: core::ops::Add` does.
             let found = match bound_trait(store, &mut res, *module, name) {
-                Some(def) => def,
-                None if marker_bound(name) => continue,
+                Some(def) => {
+                    if let Some(marker) = resolved_marker_name(&res, def) {
+                        markers.push(marker.to_owned());
+                    }
+                    def
+                }
+                None if marker_bound(name) => {
+                    markers.push(marker_name(name).to_owned());
+                    continue;
+                }
                 // A prelude trait that no `impl` or import has materialised yet gets
                 // its row here, exactly as it does in a parameter's bound: the
                 // supertraits are resolved before any body is, and `zmij`'s
@@ -11224,6 +11264,7 @@ pub fn register(
         }
         if let Some(declared) = res.traits.iter_mut().find(|declared| declared.def == *def) {
             declared.supertraits = supertraits;
+            declared.markers = markers;
         }
     }
 
@@ -11803,6 +11844,31 @@ pub fn register(
     // derived `impl Copy` is the same impl and meets the same check.
     copy_impls_are_plain(store, &mut res, diags);
 
+    // Every *marker* supertrait a declaration wrote (`trait Num: Copy`), with a row
+    // to ask the obligation at. Registration keeps a marker by name rather than
+    // resolving it into `supertraits`, because a marker has no impl row for the
+    // name to reach — and it keeps it whether or not the row existed at the time,
+    // which left the promise unasked until something else in the crate happened to
+    // name `Copy` first. The row is materialised here, where the obligation is
+    // asked and every impl exists, so one declaration meets one check whichever
+    // order its file was written in.
+    //
+    // `Copy` alone: it is the one marker with a shape-based answer here
+    // ([`Resolution::is_copy`] walks a type's fields and its impl rows). `Send` and
+    // `Sync` are auto traits whose impls nothing in this build derives, and every
+    // type an impl can name is `Sized`, so asking those would refuse correct code —
+    // `struct S; impl Foo for S` with `trait Foo: Send` has no row to find.
+    let marker_rows: Vec<(String, DefId)> = {
+        let mut names: Vec<String> = res.traits.iter().flat_map(|decl| decl.markers.iter().cloned()).collect();
+        names.sort_unstable();
+        names.dedup();
+        names
+            .into_iter()
+            .filter(|name| name == "Copy")
+            .map(|name| (name.clone(), ensure_builtin_trait(store, &mut res, &name)))
+            .collect()
+    };
+
     // Two obligations an impl carries are answered only by the whole crate — the
     // bounds on the associated types it binds, and its trait's supertraits — so
     // both are checked here rather than where the impl was read. `impl Encode for
@@ -11812,7 +11878,25 @@ pub fn register(
     for header in res.impls.clone() {
         let Some(trait_def) = header.trait_def else { continue };
         let Some(decl) = res.trait_of(trait_def).cloned() else { continue };
-        for supertrait in header.super_bounds() {
+        // A marker the declaration wrote, as the same kind of bound the list above
+        // holds, so the one call below asks it. Two are left out: a trait's own row
+        // (`impl Copy for S` must not ask itself), and a marker that *was* resolved
+        // when the declaration was read — that one is already in `super_bounds` and
+        // asking it twice would report one promise as two errors.
+        let markers: Vec<SuperTrait> = marker_rows
+            .iter()
+            .filter(|(name, _)| decl.markers.iter().any(|written| written == name))
+            .filter(|(_, marker)| *marker != trait_def && !header.super_bounds().iter().any(|bound| bound.def == *marker))
+            // A type the shipped surface declares — `std::time::Duration`, which
+            // rustc makes `Copy` — carries its `Copy` impl in the image this build
+            // does not read, so its absence from `copies` is not a no. `fn f<T:
+            // Copy>(x: T)` given one is already refused here for that same reason;
+            // an impl of a marker-supertrait trait is no place to say a promise the
+            // build cannot check is unkept.
+            .filter(|_| !matches!(res.head(header.self_ty), Ty::Adt(def) if res.is_floor(res.module_of(def))))
+            .map(|(_, marker)| SuperTrait { def: *marker, args: Some(Vec::new()), bindings: Vec::new(), written: 0 })
+            .collect();
+        for supertrait in header.super_bounds().iter().chain(markers.iter()) {
             let Some(args) = &supertrait.args else { continue };
             let shown = &args[..supertrait.written.min(args.len())];
             let bound = res.bound_name(supertrait.def, shown, &header.params());
@@ -17461,6 +17545,7 @@ fn operator_trait(store: &mut Store, res: &mut Resolution, name: &str) -> Option
         consts: Vec::new(),
         assoc_types: outputs,
         supertraits: Vec::new(),
+        markers: Vec::new(),
         // Not `prelude`: that flag means the language's own glue traits (`Drop`,
         // `Deref`), whose bindings are read into the glue rather than checked
         // against the declaration. An operator trait's `Output` *is* checked.
@@ -17585,6 +17670,7 @@ fn prelude_trait(store: &mut Store, res: &mut Resolution, path: &str) -> Option<
         // [`DerefImpl`] rather than into this list, so no projection selects it.
         assoc_types: Vec::new(),
         supertraits: Vec::new(),
+        markers: Vec::new(),
         prelude: true,
         builtin: false,
         auto: false,
@@ -17781,6 +17867,7 @@ fn register_trait(
             consts: Vec::new(),
             assoc_types,
             supertraits: Vec::new(),
+            markers: Vec::new(),
             prelude: false,
             builtin: false,
             auto,
@@ -17959,6 +18046,7 @@ fn register_trait(
             consts: Vec::new(),
             assoc_types: Vec::new(),
             supertraits: Vec::new(),
+            markers: Vec::new(),
             prelude: false,
             builtin: false,
             auto: false,
@@ -20541,6 +20629,7 @@ mod tests {
             consts: Vec::new(),
             assoc_types: Vec::new(),
             supertraits: Vec::new(),
+            markers: Vec::new(),
             prelude: false,
             builtin: false,
             auto: false,

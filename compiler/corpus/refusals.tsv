@@ -170,6 +170,9 @@ derive_clone_nested_container.rs	BUSTY002	walks one container at a time
 derive_debug_box_of_struct.rs	E0277	the trait bound `Plain: Debug` is not satisfied
 derive_copy_without_clone_impl.rs	E0277	the trait bound `Tag: Clone` is not satisfied
 copy_generic_bound_failed.rs	E0382	moved value: `w`
+copy_not_reached_by_bound.rs	E0382	moved value: `x`
+impl_owes_marker_supertrait.rs	E0277	the trait bound `S: Copy` is not satisfied
+impl_owes_marker_supertrait_two_deep.rs	E0277	the trait bound `S: Copy` is not satisfied
 path_unimplemented_method.rs	BUSTY002	a `std::path`/`std::ffi` method this build does not implement
 dyn_self_in_applied.rs	E0277	the size for values of type `Self` cannot be known
 array_len_generic_param.rs	BUSTY002	a generic parameter may not be used in a const operation
@@ -255,3 +258,4 @@ compound_assignment_to_a_call.rs	BUSTY002	reading that place twice would evaluat
 projection_bound_ambiguous.rs	E0282	type annotations needed
 path_call_bound_ambiguous.rs	E0282	type annotations needed
 is_x86_feature_detected_unknown.rs	BUSTY002	has no `cpuid` bit for
+option_is_some_and_moves.rs	E0382	use of moved value: `o`

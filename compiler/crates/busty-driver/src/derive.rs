@@ -1384,7 +1384,7 @@ fn debug_body(shape: &Shape) -> Result<String, Refusal> {
         Shape::Union(_) => return Err(Refusal::not_built("a `#[derive(Debug)]` on a union")),
         Shape::Struct(structure) => {
             for field in &structure.fields {
-                debug_check(&structure.name, &field.ty)?;
+                debug_check(shape, &field.ty)?;
             }
             lines.push(format!("        f.write_str({:?});", structure.name));
             if !structure.fields.is_empty() {
@@ -1400,7 +1400,7 @@ fn debug_body(shape: &Shape) -> Result<String, Refusal> {
                     if structure.style == FieldsStyle::Named {
                         lines.push(format!("        f.write_str({:?});", format!("{}: ", field.describe())));
                     }
-                    debug_value(&structure.name, &field.ty, &place("self", field), &mut lines, 2, &mut names)?;
+                    debug_value(shape, &field.ty, &place("self", field), &mut lines, 2, &mut names)?;
                 }
                 lines.push(format!("        f.write_str({close:?});"));
             }
@@ -1435,7 +1435,7 @@ fn debug_body(shape: &Shape) -> Result<String, Refusal> {
                         if variant.style == FieldsStyle::Named {
                             arm.push(format!("                f.write_str({:?});", format!("{}: ", field.describe())));
                         }
-                        debug_value(&enumeration.name, &field.ty, &format!("v{}", field.index), &mut arm, 4, &mut names)?;
+                        debug_value(shape, &field.ty, &format!("v{}", field.index), &mut arm, 4, &mut names)?;
                     }
                     arm.push(format!("                f.write_str({close:?});"));
                 }
@@ -1478,7 +1478,8 @@ fn phantom_debug_argument(ty: &TySrc) -> Option<String> {
 
 /// Whether `{:?}` writes this type in this build: a leaf the formatter has, or a
 /// container of one.
-fn debug_check(holder: &str, ty: &TySrc) -> Result<(), Refusal> {
+fn debug_check(shape: &Shape, ty: &TySrc) -> Result<(), Refusal> {
+    let holder = shape.name();
     match container_of(ty) {
         Some(container) => {
             // A `Box` is unwrapped here as in the other walks: the pointee is
@@ -1496,7 +1497,7 @@ fn debug_check(holder: &str, ty: &TySrc) -> Result<(), Refusal> {
             {
                 return Err(nested_container(holder, "Debug", ty));
             }
-            debug_check(holder, container.inner())
+            debug_check(shape, container.inner())
         }
         None => match ty {
             TySrc::Unit | TySrc::Int(_) | TySrc::Float(_) | TySrc::Bool | TySrc::Char | TySrc::Str | TySrc::Ptr { .. } => Ok(()),
@@ -1510,15 +1511,15 @@ fn debug_check(holder: &str, ty: &TySrc) -> Result<(), Refusal> {
             // A reference prints the value it points at, which this build prints
             // for a `&str` (quoted and escaped) and for a reference to a type that
             // has a `Debug` impl of its own.
-            TySrc::Ref { of, .. } => debug_check(holder, of),
+            TySrc::Ref { of, .. } => debug_check(shape, of),
             // An array whose length is not a literal here (`[u8; CAP]`) prints
             // by walking it, as a vector does: the length is the type's, and
             // the walk needs no number this table cannot read.
-            TySrc::Array { elem, .. } => debug_check(holder, elem),
+            TySrc::Array { elem, .. } => debug_check(shape, elem),
             // A slice prints through `{:?}` on the slice itself, the leaf the
             // formatter already writes for a byte slice (memchr's `&[u8]`
             // haystack fields): the element check is the array's.
-            TySrc::Slice { of, .. } => debug_check(holder, of),
+            TySrc::Slice { of, .. } => debug_check(shape, of),
             // A tuple is its own `Debug` shape — elements between parentheses,
             // one comma-joined list, a one-element tuple keeping its trailing
             // comma — which the formatter's lowering already writes for any
@@ -1528,7 +1529,7 @@ fn debug_check(holder: &str, ty: &TySrc) -> Result<(), Refusal> {
             // `aliases: Vec<(Str, bool)>`.
             TySrc::Tuple(items) => {
                 for item in items {
-                    debug_check(holder, item)?;
+                    debug_check(shape, item)?;
                 }
                 Ok(())
             }
@@ -1560,7 +1561,7 @@ fn debug_check(holder: &str, ty: &TySrc) -> Result<(), Refusal> {
 /// container is printed element by element between its own brackets, so a `Vec`
 /// comes out `[1, 2]` and an `Option` `Some(1)` or `None`.
 fn debug_value(
-    holder: &str,
+    shape: &Shape,
     ty: &TySrc,
     place: &str,
     lines: &mut Vec<String>,
@@ -1576,7 +1577,7 @@ fn debug_value(
             lines.push(format!("{pad}let mut {first}: bool = true;"));
             lines.push(format!("{pad}for {item} in {place}.iter() {{"));
             lines.push(format!("{pad}    if {first} {{ {first} = false; }} else {{ f.write_str(\", \"); }}"));
-            debug_value(holder, inner, &item, lines, depth + 1, names)?;
+            debug_value(shape, inner, &item, lines, depth + 1, names)?;
             lines.push(format!("{pad}}}"));
             lines.push(format!("{pad}f.write_str(\"]\");"));
         }
@@ -1586,7 +1587,7 @@ fn debug_value(
                 if index > 0 {
                     lines.push(format!("{pad}f.write_str(\", \");"));
                 }
-                debug_value(holder, inner, &format!("{place}[{index}]"), lines, depth, names)?;
+                debug_value(shape, inner, &format!("{place}[{index}]"), lines, depth, names)?;
             }
             lines.push(format!("{pad}f.write_str(\"]\");"));
         }
@@ -1595,14 +1596,14 @@ fn debug_value(
             lines.push(format!("{pad}match {place} {{"));
             lines.push(format!("{pad}    Some({item}) => {{"));
             lines.push(format!("{pad}        f.write_str(\"Some(\");"));
-            debug_value(holder, inner, &item, lines, depth + 2, names)?;
+            debug_value(shape, inner, &item, lines, depth + 2, names)?;
             lines.push(format!("{pad}        f.write_str(\")\");"));
             lines.push(format!("{pad}    }}"));
             lines.push(format!("{pad}    None => {{ f.write_str(\"None\"); }}"));
             lines.push(format!("{pad}}}"));
         }
         Some(Container::Boxed(inner)) => {
-            debug_value(holder, inner, &format!("(*{place})"), lines, depth, names)?;
+            debug_value(shape, inner, &format!("(*{place})"), lines, depth, names)?;
         }
         None => match ty {
             // An array of non-literal length walks by `iter()`, the vector's
@@ -1614,7 +1615,7 @@ fn debug_value(
                 lines.push(format!("{pad}let mut {first}: bool = true;"));
                 lines.push(format!("{pad}for {item} in {place}.iter() {{"));
                 lines.push(format!("{pad}    if {first} {{ {first} = false; }} else {{ f.write_str(\", \"); }}"));
-                debug_value(holder, elem, &item, lines, depth + 1, names)?;
+                debug_value(shape, elem, &item, lines, depth + 1, names)?;
                 lines.push(format!("{pad}}}"));
                 lines.push(format!("{pad}f.write_str(\"]\");"));
             }
@@ -1625,7 +1626,7 @@ fn debug_value(
                 lines.push(format!("{pad}write!(f, \"{{:?}}\", {place});"));
             }
             TySrc::Ref { of, .. } if !matches!(**of, TySrc::Str) => {
-                debug_value(holder, of, &format!("(*{place})"), lines, depth, names)?;
+                debug_value(shape, of, &format!("(*{place})"), lines, depth, names)?;
             }
             // `PhantomData<T>`'s `{:?}` is `PhantomData<` + the instantiation's
             // `type_name` + `>`: no value is read, because there is none. The

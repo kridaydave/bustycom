@@ -1582,6 +1582,17 @@ impl BindMode {
         }
     }
 
+    /// What a pattern over the value this mode holds may borrow mutably: the local
+    /// a field pattern is matched through is a copy in `Value`, the shared borrow
+    /// `Shared` is, and only `Mutable` is a place a write reaches.
+    fn scrutinee(self) -> PatternScrutinee {
+        match self {
+            BindMode::Value => PatternScrutinee::Copied,
+            BindMode::Shared => PatternScrutinee::BehindShared,
+            BindMode::Mutable => PatternScrutinee::Write,
+        }
+    }
+
     /// The mode after reading one more reference through this one. rustc peels
     /// every reference layer, and the mode only ever narrows: the outermost
     /// reference sets it, a `&mut` underneath a `&` leaves it shared, and a `&`
@@ -1594,6 +1605,43 @@ impl BindMode {
             (BindMode::Mutable, BindMode::Mutable | BindMode::Value) => BindMode::Mutable,
         }
     }
+}
+
+/// What an explicit `ref mut` binding may borrow, read off the scrutinee the
+/// pattern is matched against.
+///
+/// rustc's rule for `ref mut` is a place rule and not a type rule: the binding is
+/// a `&mut` to the matched place, so the place has to be one a write may reach.
+/// The pattern's own types cannot answer it — two programs with the same types
+/// differ only in whether the scrutinee is a `mut` binding — so it is asked once,
+/// at the root of the pattern, and carried here.
+#[derive(Clone, PartialEq, Eq, Debug)]
+enum PatternScrutinee {
+    /// A place this build may write through, or a `&mut` scrutinee the expression
+    /// checker already admitted: the binding is a `&mut` to it.
+    Write,
+    /// Behind a `&`: rustc's E0596, which names the reference rather than a
+    /// binding.
+    BehindShared,
+    /// A place whose own binding is not `mut`: E0596 with the binding named.
+    NotMutable(String),
+    /// A place a live `for` loop is reading through a slice of: E0502.
+    Frozen(String),
+    /// A value with no place behind it — a call, an arithmetic value, a literal —
+    /// whose storage this build releases where the statement that made it ends. A
+    /// borrow of it does not outlive that statement, so the binding would name
+    /// freed storage; keeping the temporary alive for the binding's scope is a
+    /// lifetime rule this build does not have yet.
+    Temporary,
+    /// A field read out of the scrutinee into a local of its own, which is how a
+    /// pattern with structure inside a field is matched. The local is a copy, so a
+    /// `&mut` into it would name the copy and a write through the binding would
+    /// never reach the field.
+    Copied,
+    /// A place reached through a field or a dereference (`match s.field`), which
+    /// this build reads into a local before the pattern sees it. Same failure as
+    /// `Copied`, one level up: the borrow would name the copy.
+    Projected,
 }
 
 /// What a slice pattern tests before it binds: rustc's length check.
@@ -2809,6 +2857,27 @@ fn simple_for_head(
     }
 }
 
+/// Whether a written pattern asks for a mutable borrow of the place it matches:
+/// `ref mut x` anywhere in the tree, including inside `@` and an or-pattern.
+///
+/// The binding mode's own rules read the scrutinee's storage, which the root of
+/// the pattern is the one thing that knows, so this is what tells the root whether
+/// the question is worth asking at all.
+fn pattern_borrows_mutably(pattern: &PatTree) -> bool {
+    match pattern {
+        PatTree::Binding { by_ref, .. } => *by_ref == Some(true),
+        PatTree::At { by_ref, pattern, .. } => *by_ref == Some(true) || pattern_borrows_mutably(pattern),
+        PatTree::Reference { pattern, .. } => pattern_borrows_mutably(pattern),
+        PatTree::Range { lo, hi, .. } => pattern_borrows_mutably(lo) || pattern_borrows_mutably(hi),
+        PatTree::Variant { args, .. } | PatTree::Tuple { elems: args, .. } | PatTree::Slice { elems: args, .. } => {
+            args.iter().any(pattern_borrows_mutably)
+        }
+        PatTree::Struct { fields, .. } => fields.iter().any(|(_, field)| pattern_borrows_mutably(field)),
+        PatTree::Or { alternatives, .. } => alternatives.iter().any(pattern_borrows_mutably),
+        PatTree::Wild | PatTree::Literal(_) | PatTree::Unsupported { .. } => false,
+    }
+}
+
 /// Every local a pattern binds, once each: an or-pattern's alternatives write the
 /// same locals, so the local they share is one binding.
 pub fn pattern_locals(pattern: &TPat) -> Vec<LocalId> {
@@ -3630,6 +3699,10 @@ struct Checker<'a> {
     /// that with E0502, and this build has no borrow checker to reach the same
     /// answer any other way.
     frozen: Vec<TPlace>,
+    /// What an explicit `ref mut` in the pattern being checked may borrow. Set at
+    /// the root of a `match` arm's pattern and of a `let`'s, because it is the
+    /// scrutinee's own storage that decides and only the root knows it.
+    pattern_scrutinee: PatternScrutinee,
     /// The locals a live `for` loop borrows *part* of. A method call on one of
     /// them takes `&mut` of the whole value — the call does not say which field it
     /// writes — so it is refused where a direct write to a sibling field is not,
@@ -4415,6 +4488,7 @@ impl<'a> Checker<'a> {
             next_scope: 1,
             loops: Vec::new(),
             frozen: Vec::new(),
+            pattern_scrutinee: PatternScrutinee::Write,
             frozen_roots: Vec::new(),
             borrows: Vec::new(),
             frame: 0,
@@ -8566,7 +8640,14 @@ self.is_place(base)
                     assigned: true,
                     untyped: false,
                 });
-                let checked = self.check_pattern(pattern, pattern_ty, whole_ty, scrutinee, mode, known_len)?;
+                let scrutinee_state = match pattern_borrows_mutably(pattern) {
+                    true => self.ref_mut_scrutinee(&init, mode),
+                    false => PatternScrutinee::Write,
+                };
+                let before_scrutinee = std::mem::replace(&mut self.pattern_scrutinee, scrutinee_state);
+                let checked = self.check_pattern(pattern, pattern_ty, whole_ty, scrutinee, mode, known_len);
+                self.pattern_scrutinee = before_scrutinee;
+                let checked = checked?;
                 self.check_pattern_bindings_unique(&checked)?;
                 // A payload that copies consumes nothing, so the place the
                 // initialiser read is still there to read again — rustc binds
@@ -18938,6 +19019,27 @@ self.is_place(base)
                         kind: TExprKind::OptionTag { value: Box::new(receiver_expr), negated: name == "is_none" },
                     });
                 }
+                // `o.is_some_and(f)`: the predicate's answer where there is a
+                // payload and `false` where there is none. rustc takes the option
+                // *by value*, so the payload is the closure's — one that owns a
+                // buffer moves into it and the binding is gone afterwards, which
+                // `consume_option_receiver` is what makes true here. The lowering
+                // is `map_or(false, f)`'s: `false` is a constant, so evaluating
+                // it before the tag asks the same question `map_or` asks.
+                if let ("is_some_and", 1) = (name, args.len()) {
+                    self.consume_option_receiver(&mut receiver_expr, receiver, receiver_local, Ty::Option { elem }, span)?;
+                    let elem_ty = elem.ty(self.store);
+                    let predicate = self.check_option_bool_predicate(args[0].span, &args[0], elem_ty)?;
+                    return Ok(TExpr {
+                        ty: Ty::Bool,
+                        span,
+                        kind: TExprKind::OptionMapOr {
+                            option: Box::new(receiver_expr),
+                            default: Box::new(TExpr { ty: Ty::Bool, span, kind: TExprKind::Bool(false) }),
+                            f: Box::new(predicate),
+                        },
+                    });
+                }
                 // `o.as_ref()`: the tag beside the payload's own address — the
                 // `Option<&T>` shape a `get` already answers, borrowed where the
                 // payload lives rather than moved out of it. The address is the
@@ -19373,6 +19475,24 @@ self.is_place(base)
                             ty: Ty::Bool,
                             span,
                             kind: TExprKind::OptionTag { value: Box::new(receiver_expr), negated: name == "is_none" },
+                        });
+                    }
+                    // `o.is_some_and(f)` on `Option<&T>`: the shape `chars.peek()`
+                    // hands back, where the closure sees the reference the option
+                    // holds. The tag and the address are the whole value — a
+                    // reference owns no bytes to release — so nothing is consumed
+                    // here, exactly as `map_or` below reads it.
+                    ("is_some_and", 1) => {
+                        let seen = Ty::optref_payload(elem, mutable, raw);
+                        let predicate = self.check_option_bool_predicate(args[0].span, &args[0], seen)?;
+                        return Ok(TExpr {
+                            ty: Ty::Bool,
+                            span,
+                            kind: TExprKind::OptionMapOr {
+                                option: Box::new(receiver_expr),
+                                default: Box::new(TExpr { ty: Ty::Bool, span, kind: TExprKind::Bool(false) }),
+                                f: Box::new(predicate),
+                            },
                         });
                     }
                     // `o.map_or(d, f)` on `Option<&T>`: `f(&payload)` where the option
@@ -22856,6 +22976,44 @@ self.is_place(base)
         }
         decl.moved = true;
         Ok(())
+    }
+
+    /// The predicate of `Option::is_some_and`: rustc's `FnOnce(T) -> bool`, where
+    /// `T` is the payload the receiver hands over. A closure written in place is
+    /// checked against exactly that signature; a named function keeps its own and
+    /// is measured against it here, so a predicate reading the wrong type or
+    /// answering something other than `bool` is that mismatch rather than a body
+    /// the backend would have to guess at.
+    fn check_option_bool_predicate(&mut self, span: Span, arg: &ExprTree, seen: Ty) -> Result<TExpr, ()> {
+        let hint = FnSig { unsafety: false, params: vec![seen], ret: Ty::Bool };
+        let predicate = match &arg.kind {
+            ExprKind::Closure(payload) => {
+                let ClosureExpr { params, body, by_move, ret } = &**payload;
+                self.check_closure(arg.span, params, body, *by_move, ret, Some(&hint))?
+            }
+            _ => self.check_expr(arg, None)?,
+        };
+        let Some(sig) = self.callable_sig(predicate.ty) else {
+            self.diags.error(Code::NOT_CALLABLE, span, format!("expected a closure, found `{}`", self.shown(predicate.ty)));
+            return Err(());
+        };
+        if sig.params.len() != 1 {
+            self.diags.error(
+                Code::CLOSURE_WRONG_ARG_COUNT,
+                span,
+                format!(
+                    "this function takes {} argument{} but 0 were supplied",
+                    sig.params.len(),
+                    if sig.params.len() == 1 { "" } else { "s" }
+                ),
+            );
+            return Err(());
+        }
+        if !self.expr_diverges(&predicate) {
+            self.expect(span, seen, Some(sig.params[0]))?;
+            self.expect(span, Ty::Bool, Some(sig.ret))?;
+        }
+        Ok(predicate)
     }
 
     /// The receiver of a `Result` method that takes `self` by value. A payload
@@ -26810,6 +26968,7 @@ self.is_place(base)
             next_scope: 1,
             loops: Vec::new(),
             frozen: Vec::new(),
+            pattern_scrutinee: PatternScrutinee::Write,
             frozen_roots: Vec::new(),
             borrows: Vec::new(),
             frame: 0,
@@ -27373,6 +27532,11 @@ self.is_place(base)
         }
         match self.representative(ty) {
             Ty::Vec { .. } | Ty::String | Ty::Option { .. } => true,
+            // A box owns one block and the zeroes leave the word naming none: its
+            // glue reads that word first and releases nothing when it is null, the
+            // pointee's own release included. A boxed slice and a box of a
+            // type with no size are the same block behind the same null word.
+            Ty::Box(_) | Ty::BoxSlice { .. } | Ty::BoxUnsized(_) => true,
             Ty::Array { elem, len } => len == 0 || self.cut_from_place(elem.ty(self.store)),
             Ty::Tuple(index) => match self.store.tuple_of(index).map(|elements| elements.to_vec()) {
                 Some(elements) => elements.iter().all(|element| self.cut_from_place(*element)),
@@ -29049,8 +29213,11 @@ self.is_place(base)
         Ok((TPlace { local: base_local, projections }, ty))
     }
 
-    /// `&mut place`: the same two mutability rules, with the borrow's own wording.
-    fn check_place_can_write(&mut self, place: &TPlace, span: Span, writing: bool) -> Result<(), ()> {
+    /// The two mutability answers a place's projections give, with nothing said:
+    /// whether the place may be written and whether the walk reached it through a
+    /// `&`. [`check_place_can_write`](Self::check_place_can_write) reports them, and
+    /// an explicit `ref mut` binding asks them without a second sentence.
+    fn place_write_state(&mut self, place: &TPlace) -> (bool, bool) {
         let local = &self.locals[place.local as usize];
         // Writability follows the projections the place walks, exactly as
         // `check_place_target` follows them for an assignment: a plain binding is
@@ -29142,6 +29309,13 @@ self.is_place(base)
                 }
             }
         }
+        (writable, through_shared)
+    }
+
+    /// `&mut place`: the same two mutability rules, with the borrow's own wording.
+    fn check_place_can_write(&mut self, place: &TPlace, span: Span, writing: bool) -> Result<(), ()> {
+        let (writable, through_shared) = self.place_write_state(place);
+        let local = &self.locals[place.local as usize];
         if through_shared {
             // An assignment behind a `&` is rustc's E0594 and a `&mut` borrow of
             // one is its E0596: the two codes name the two different things the
@@ -29287,14 +29461,17 @@ self.is_place(base)
             let scope = self.next_scope;
             self.next_scope += 1;
             self.scopes.push(scope);
-            let pattern = match self.check_pattern(
-                &arm.pattern,
-                scrutinee_ty,
-                whole_ty,
-                scrutinee_local,
-                mode,
-                known_len,
-            ) {
+            // Every arm's pattern is matched against this one scrutinee, so what an
+            // explicit `ref mut` in an arm may borrow is one answer, asked once per
+            // arm only when that arm asks it.
+            let scrutinee_state = match pattern_borrows_mutably(&arm.pattern) {
+                true => self.ref_mut_scrutinee(&scrutinee, mode),
+                false => PatternScrutinee::Write,
+            };
+            let before_scrutinee = std::mem::replace(&mut self.pattern_scrutinee, scrutinee_state);
+            let checked = self.check_pattern(&arm.pattern, scrutinee_ty, whole_ty, scrutinee_local, mode, known_len);
+            self.pattern_scrutinee = before_scrutinee;
+            let pattern = match checked {
                 Ok(pattern) => pattern,
                 Err(()) => {
                     self.scopes.pop();
@@ -29531,6 +29708,9 @@ self.is_place(base)
 
     /// Whether a generic parameter of the body being checked declares `Copy`.
     /// Read off the bound list, not off an instantiation: the body is one body.
+    /// A bound on a trait that promises `Copy` is the same promise — `trait Num:
+    /// Copy` makes `T: Num` a `T: Copy`, at whatever depth of supertraits the
+    /// declaration wrote it — so the bounds are asked as well as the markers.
     fn param_copies(&self, index: u32) -> bool {
         // Keyed on the synthesised row: a crate's own `trait Copy` is a different
         // trait and copies nothing. The bounds are the *template's*: a body checked
@@ -29543,7 +29723,49 @@ self.is_place(base)
             // a call, which is exactly why the body's own bookkeeping has to read it
             // here rather than asking the impls.
             param.markers.iter().any(|marker| marker == "Copy")
+                || self
+                    .bound_trait_closure(param.bounds.iter().map(|bound| (*bound, Vec::new())).collect())
+                    .iter()
+                    .any(|(def, _)| self.res.trait_of(*def).is_some_and(|decl| decl.markers.iter().any(|name| name == "Copy")))
         })
+    }
+
+    /// What an explicit `ref mut` in a pattern over `expr` may borrow, with nothing
+    /// said: the root of the pattern asks this once and every binding in it reads
+    /// the answer.
+    ///
+    /// A `&mut` scrutinee needs no place of its own — the bindings are reborrows of
+    /// the one the expression checker admitted — and a `&` one is E0596 whatever
+    /// the place is. Off a reference the question is the place's: the same walk
+    /// `&mut place` takes, so a field behind a `&` and a binding that is not `mut`
+    /// answer with rustc's two different sentences.
+    fn ref_mut_scrutinee(&mut self, expr: &TExpr, mode: BindMode) -> PatternScrutinee {
+        match mode {
+            BindMode::Mutable => PatternScrutinee::Write,
+            BindMode::Shared => PatternScrutinee::BehindShared,
+            // A place the arms match where it is: the binding's address is the
+            // field's own only when the scrutinee is the local itself. Everything
+            // else — a call, a field, a dereference — is read into a local before
+            // the pattern sees it, and a borrow of the copy is not a borrow of the
+            // place.
+            BindMode::Value => match (&expr.kind, option_ref_place(expr)) {
+                // Only a bare local is matched where it is; every other place is
+                // read into a local first, and a borrow of that names the copy.
+                (TExprKind::Read { .. }, _) => PatternScrutinee::Projected,
+                (_, Some(place)) => {
+                    let (writable, through_shared) = self.place_write_state(&place);
+                    let name = self.locals[place.local as usize].name.clone();
+                    let frozen_here = self.frozen.iter().any(|frozen| frozen.local == place.local && frozen.projections == place.projections);
+                    match (through_shared, frozen_here, writable) {
+                        (true, _, _) => PatternScrutinee::BehindShared,
+                        (false, true, _) => PatternScrutinee::Frozen(name),
+                        (false, false, true) => PatternScrutinee::Write,
+                        (false, false, false) => PatternScrutinee::NotMutable(name),
+                    }
+                }
+                _ => PatternScrutinee::Temporary,
+            },
+        }
     }
 
     /// The type a pattern binding for one payload gets, and the mode the local it
@@ -29559,11 +29781,64 @@ self.is_place(base)
     /// value, as before.
     fn pattern_binding_ty(&mut self, ty: Ty, mode: BindMode, explicit: Option<bool>, mutable: bool, span: Span) -> Option<(Ty, BindMode)> {
         match explicit {
-            // `ref mut x`: the binding is a `&mut` to the matched place, which is a
-            // write through a pattern this build does not give out.
+            // `ref mut x`: the binding is a `&mut` to the matched place, so the place
+            // has to be one this build may write — and the ways it may not are
+            // rustc's own: a `&` in the way is E0596 naming the reference, a binding
+            // that is not `mut` is E0596 naming the binding, and a temporary is a
+            // borrow this build cannot keep alive past the statement that made it.
             Some(true) => {
-                refusal(self.diags, span, "a `ref mut` binding (a mutable borrow of a matched place)");
-                return None;
+                match self.pattern_scrutinee.clone() {
+                    PatternScrutinee::Write => {}
+                    PatternScrutinee::BehindShared => {
+                        self.diags.error(
+                            Code::BORROW_AS_MUTABLE,
+                            span,
+                            "cannot borrow as mutable, as it is behind a `&` reference".to_owned(),
+                        );
+                        return None;
+                    }
+                    PatternScrutinee::NotMutable(name) => {
+                        self.diags.error(
+                            Code::BORROW_AS_MUTABLE,
+                            span,
+                            format!("cannot borrow `{name}` as mutable, as it is not declared as mutable"),
+                        );
+                        return None;
+                    }
+                    PatternScrutinee::Frozen(name) => {
+                        self.diags.error(
+                            Code::BORROW_CONFLICT,
+                            span,
+                            format!("cannot borrow `{name}` as mutable because it is also borrowed as immutable"),
+                        );
+                        return None;
+                    }
+                    PatternScrutinee::Temporary => {
+                        refusal(
+                            self.diags,
+                            span,
+                            "a `ref mut` binding of a temporary (this build releases the temporary where the statement that made it ends, so the borrow would not outlive it)",
+                        );
+                        return None;
+                    }
+                    PatternScrutinee::Projected => {
+                        refusal(
+                            self.diags,
+                            span,
+                            "a `ref mut` binding of a place reached through a field or a dereference (this build reads such a place into a local before the pattern sees it, so the borrow would name that local rather than the place)",
+                        );
+                        return None;
+                    }
+                    PatternScrutinee::Copied => {
+                        refusal(
+                            self.diags,
+                            span,
+                            "a `ref mut` binding inside a field's own pattern (this build matches such a field through a copy of it, so a write through the binding would not reach the field)",
+                        );
+                        return None;
+                    }
+                }
+                return self.borrowed_payload_ty(ty, span, BindMode::Mutable);
             }
             // `ref x`: a borrow whatever the payload is, including a payload this
             // build copies — `ref n` on a `u8` is `&u8` in rustc. The `mut` before
@@ -29658,7 +29933,7 @@ self.is_place(base)
     /// written `ref` there is the borrow of a tagged value's slot this build does
     /// not have.
     fn some_payload_binding(&mut self, ty: Ty, mode: BindMode, written: Option<bool>, mutable: bool, span: Span) -> Option<(Ty, BindMode)> {
-        if mode == BindMode::Value && written.is_some() {
+        if mode == BindMode::Value && written == Some(false) {
             refusal(self.diags, span, "a `ref` binding of a `Some` payload (an owned option moves its payload into the binding, and only a payload read through a reference is bound by reference)");
             return None;
         }
@@ -29693,7 +29968,10 @@ self.is_place(base)
         // The inner pattern sees the payload behind whatever reference the local
         // holds, so `Some(Ok(x))` over a `&Option<Result<..>>` binds the way
         // rustc's default binding mode does.
-        let inner = self.check_pattern(inner_tree, payload, payload, payload_local, held_mode, None).ok()?;
+        let before_scrutinee = std::mem::replace(&mut self.pattern_scrutinee, held_mode.scrutinee());
+        let inner = self.check_pattern(inner_tree, payload, payload, payload_local, held_mode, None);
+        self.pattern_scrutinee = before_scrutinee;
+        let inner = inner.ok()?;
         // Does the nested pattern cover every value of the payload's own type?
         // Only then does the whole pattern cover `Some(_)`, which is what the
         // exhaustiveness walk reads.
@@ -29714,6 +29992,9 @@ self.is_place(base)
     /// applies to a binding — and the nested pattern then binds through the borrow.
     fn nested_field(&mut self, arg: &PatTree, ty: Ty, mode: BindMode, slot: u32, span: Span) -> Result<VariantField, ()> {
         let (held_ty, held_mode) = self.pattern_binding_ty(ty, mode, None, false, span).ok_or(())?;
+        // The inner pattern sees the field through the local just declared, so an
+        // explicit `ref mut` in it may borrow exactly what that local holds.
+        let before_scrutinee = std::mem::replace(&mut self.pattern_scrutinee, held_mode.scrutinee());
         self.locals.push(LocalDecl {
             name: String::new(),
             ty: held_ty,
@@ -29728,7 +30009,9 @@ self.is_place(base)
             untyped: false,
         });
         let local = (self.locals.len() - 1) as LocalId;
-        let inner = self.check_pattern(arg, held_ty, held_ty, local, held_mode, None)?;
+        let inner = self.check_pattern(arg, held_ty, held_ty, local, held_mode, None);
+        self.pattern_scrutinee = before_scrutinee;
+        let inner = inner?;
         let covers_all = covers_every_value(self.res, self.store, &inner, held_ty);
         Ok(VariantField { slot, local, inner: Box::new(inner), covers_all })
     }
@@ -39407,6 +39690,26 @@ fn laid_out_shape(res: &mut Resolution, store: &mut busty_store::Store, ty: Ty) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The question the root of a pattern asks before it looks at the scrutinee:
+    /// a `ref mut` anywhere in the tree, including under `@` and inside an
+    /// alternative, and nothing for the two spellings that borrow shared or not at
+    /// all. Getting this wrong in the false direction leaves an explicit `ref mut`
+    /// reporting whatever the last pattern left in the field, which is a wrong
+    /// answer rather than a refusal.
+    #[test]
+    fn a_pattern_says_whether_it_borrows_mutably() {
+        let span = Span::DUMMY;
+        let bind = |by_ref| PatTree::Binding { name: "x".to_owned(), mutable: false, by_ref, span };
+        let field = |inner| PatTree::Struct { path: vec!["S".to_owned()], path_span: span, fields: vec![("a".to_owned(), inner)], rest: false };
+        assert!(pattern_borrows_mutably(&field(bind(Some(true)))));
+        assert!(!pattern_borrows_mutably(&field(bind(Some(false)))));
+        assert!(!pattern_borrows_mutably(&field(bind(None))));
+        assert!(pattern_borrows_mutably(&PatTree::Tuple { elems: vec![bind(None), bind(Some(true))], span }));
+        assert!(pattern_borrows_mutably(&PatTree::Or { alternatives: vec![bind(None), field(bind(Some(true)))], span }));
+        assert!(pattern_borrows_mutably(&PatTree::At { name: "y".to_owned(), mutable: false, by_ref: None, pattern: Box::new(field(bind(Some(true)))), span }));
+        assert!(!pattern_borrows_mutably(&PatTree::Wild));
+    }
 
     /// The formatting traits a spec's type character has to find, on the values
     /// this build names. Measured against rustc 1.99: `{:x}` of an `f64`, a `bool`,

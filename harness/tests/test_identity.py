@@ -77,6 +77,41 @@ class TheBinaryIsNamedAndDated(unittest.TestCase):
         self.assertFalse(identity.binary_identity(self.binary, self.tree)["stale"],
                          "a file under `target/` is build output, not a source")
 
+    def test_a_runtime_c_file_newer_than_the_binary_makes_it_stale(self):
+        runtime = os.path.join(self.tree, "compiler", "crates", "crate-a", "src", "runtime.c")
+        with open(runtime, "w") as f:
+            f.write("void busty_runtime(void) {}\n")
+        self._age(self.source, 900)
+        self._age(self.manifest, 900)
+        self._age(self.binary, 600)
+        self._age(runtime, 60)
+        self.assertTrue(identity.binary_identity(self.binary, self.tree)["stale"],
+                        "a `.c` compiled into the binary is a source the freeze must see")
+
+    def test_a_runtime_header_newer_than_the_binary_makes_it_stale(self):
+        header = os.path.join(self.tree, "compiler", "crates", "crate-a", "src", "runtime.h")
+        with open(header, "w") as f:
+            f.write("void busty_runtime(void);\n")
+        self._age(self.source, 900)
+        self._age(self.manifest, 900)
+        self._age(self.binary, 600)
+        self._age(header, 60)
+        self.assertTrue(identity.binary_identity(self.binary, self.tree)["stale"],
+                        "a `.h` a runtime `.c` includes is a source too")
+
+    def test_a_build_script_counts_as_a_source(self):
+        # `build.rs` needs no extension of its own: it already ends in `.rs`, and the two
+        # in this repository (`busty-driver`, `busty-macro-host`) are read by that arm.
+        # The case is here so the claim is a test rather than a reading of the walk.
+        build = os.path.join(self.tree, "compiler", "crates", "crate-a", "build.rs")
+        with open(build, "w") as f:
+            f.write("fn main() {}\n")
+        self._age(self.source, 900)
+        self._age(self.manifest, 900)
+        self._age(self.binary, 600)
+        self._age(build, 60)
+        self.assertTrue(identity.binary_identity(self.binary, self.tree)["stale"])
+
     def test_a_missing_binary_is_null_not_a_record(self):
         self.assertIsNone(identity.binary_identity(os.path.join(self.tree, "absent"), self.tree))
 
