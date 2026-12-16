@@ -106,12 +106,12 @@ run does not mean anything until it is fixed.
 
 ## 4. The corpus: root seeds and groups
 
-Seventy-seven small programs in `compiler/probe/`, one file each, each one a shape
+Eighty-one small programs in `compiler/probe/`, one file each, each one a shape
 somebody writes. Adding a case is adding a file; there is nothing to register and no
 count to edit. [§8](#8-adding-a-program-and-adding-a-group) has the rules and
 [§9](#9-the-sweep-of-16-dec-77-programs-what-they-found) what the first sweep found.
 
-The twenty-one at the root were written one at a time when something needed proving. The
+The twenty-two at the root were written one at a time when something needed proving. The
 rest live one directory per area a user is in when they hit the shape, and a program in
 a group is named `<group>/<file>` in every report row:
 
@@ -122,8 +122,8 @@ a group is named `<group>/<file>` in every report row:
 | `patterns/` | 8 | `@`, `ref`, `ref mut`, or-patterns, ranges, guards, tuple/struct/slice patterns, unused bindings, arm order |
 | `derives/` | 6 | `Clone`/`Debug`/`PartialEq`/`Ord`/`Hash`/`Default` over scalars, containers, generics, tuples, enum payloads |
 | `ownership/` | 7 | partial moves, reborrows, `mem::{swap, replace, take}`, destructor and field drop order |
-| `text/` | 6 | escapes, `char_indices`, `split`, `lines`, format widths and precision, `Display` vs `Debug`, char-boundary slicing |
-| `numbers/` | 5 | integer bounds, wrapping/checked/saturating, float formatting and comparison, casts, shifts |
+| `text/` | 8 | escapes, `char_indices`, `split`, `lines`, format widths and precision, `Display` vs `Debug`, char-boundary slicing, a `Cow` against text, a field through autoderef inside a format argument |
+| `numbers/` | 6 | integer bounds, wrapping/checked/saturating, float formatting and comparison, casts, shifts |
 | `errors/` | 4 | `?` in an `Option` function and a `Result` function, `map_err`, `From`, a custom error enum |
 | `pointers/` | 6 | reference-to-pointer coercion, `slice::from_raw_parts`, `ptr::read`/`write`, a struct two references deep |
 

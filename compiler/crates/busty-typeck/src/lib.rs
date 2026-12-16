@@ -552,6 +552,11 @@ pub enum TExprKind {
     /// buffer first when it is full. The same three words a `Vec` is.
     StringPushStr { base: TPlace, value: Box<TExpr> },
     StringPushChar { base: TPlace, value: Box<TExpr> },
+    /// `s.insert(at, c)`: the bytes from `at` moved right by the scalar's width
+    /// and the scalar encoded into the hole. `at` is a byte offset that must be
+    /// a character boundary; the check is the code generator's, because it is a
+    /// run-time one — rustc's `assert!(self.is_char_boundary(idx))`.
+    StringInsert { base: TPlace, at: Box<TExpr>, value: Box<TExpr> },
     /// `s.as_str()` / `s.as_bytes()`: the buffer and its length, as the fat
     /// pointer a `&str` or a `&[u8]` is. Nothing is copied.
     StringView { base: TPlace, bytes: bool },
@@ -2407,6 +2412,11 @@ fn shift_expr(expr: &mut TExpr) {
         TExprKind::StringFrom(inner) | TExprKind::StringWithCapacity(inner) | TExprKind::OsStrFromBytes { bytes: inner, .. } => shift_expr(inner),
         TExprKind::StringPushStr { base, value } | TExprKind::StringPushChar { base, value } => {
             shift_place(base);
+            shift_expr(value);
+        }
+        TExprKind::StringInsert { base, at, value } => {
+            shift_place(base);
+            shift_expr(at);
             shift_expr(value);
         }
         TExprKind::StringView { base, .. } => shift_place(base),
@@ -4424,6 +4434,24 @@ fn finalize_closure_body(
     true
 }
 
+/// Which `self` receivers a method probe accepts.
+///
+/// rustc's probe list is a list of receiver *types*, so one type is asked for two
+/// spellings of `self` that arrive at it from different sides: an impl for `&T`
+/// whose method takes `self`, and an impl for `T` whose method takes `&self`. A
+/// receiver written as a reference is therefore asked by value before it is asked
+/// for a borrow — the order that makes `(&x).type_id()` answer the payload's
+/// `TypeId`, where the reference's own `&self` row would answer the reference's.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReceiverShape {
+    /// The method's `self` is the probed type itself.
+    ByValue,
+    /// The method borrows the probed type: `&self` or `&mut self`.
+    Borrow,
+    /// Either, in the order the probe list reaches them.
+    Any,
+}
+
 /// What a method lookup found: the one that applies, several that could, or none.
 enum Lookup {
     Found(busty_resolve::Method, Vec<Ty>),
@@ -6159,6 +6187,10 @@ impl<'a> Checker<'a> {
                         // the box's two words are the view's, so the borrow keeps its
                         // own type here and `coerce` reads the text out of it.
                         (Ty::Str | Ty::StrMut, Some(Ty::BoxStr)) => true,
+                        // `&&str` where a `&str` is wanted: rustc's deref
+                        // coercion, which `coerce` builds by reading through the
+                        // outer pointer, so the borrow keeps its own type here.
+                        (Ty::Str, Some(Ty::Str)) => true,
                         // The slice's element is the callee's own open parameter in
                         // `fn first<T>(s: &[T])` called as `first(&v)`, so the two
                         // elements *unify* rather than comparing equal — and the
@@ -13746,13 +13778,14 @@ self.is_place(base)
         Ok(Some(TExpr { ty: Ty::Vec { elem }, span, kind: TExprKind::VecOnce { value: Box::new(value) } }))
     }
 
-    /// A zero-sized argument this build cannot pass. A parameter is passed by
-    /// value, and a zero-sized ADT has no register for one — the LLVM arm renders
-    /// the parameter as `void` and LLVM rejects the module. Resolve already refuses
-    /// a *declared* zero-sized parameter by name (`anstyle`'s `Reset`); this is the
-    /// same rule at the call an instantiation brings it in at, which the declared
-    /// signature cannot see: `fn show<R>(range: R)` is honest for every `R` except
-    /// the one a range literal `..` supplies.
+    /// A zero-sized argument this build cannot pass: one whose value has a shape
+    /// with no room for a marker. Both arms drop a parameter of no bytes from their
+    /// signatures, so a marker — a struct of no fields, `RangeFull`, `Span` — crosses
+    /// a call and the callee reads nothing. What does not cross is a *tagged* enum
+    /// (the tag is bytes a zero-sized parameter has no slot to carry) and the shipped
+    /// `CStr`, and this is the call an instantiation brings one in at, which the
+    /// declared signature cannot see: `fn show<R>(range: R)` is honest for every `R`
+    /// except the one that fills it with one of those.
     fn refuse_zero_sized_argument(&mut self, shape: &FnSig, span: Span) -> bool {
         // The *value* parameters, after substitution: a type argument is not a
         // parameter, and `size_of::<Empty>()` names a zero-sized type it never
@@ -13760,6 +13793,14 @@ self.is_place(base)
         for param in &shape.params {
             let Ty::Adt(def) = self.representative(*param) else { continue };
             if self.res.layout(def).is_none_or(|layout| !layout.is_zst()) {
+                continue;
+            }
+            // A marker — a struct of no fields — is placeable: both arms drop a
+            // parameter of no bytes from the signature, so the argument moves
+            // nothing and the callee reads nothing. What is not placeable is a
+            // *tagged* enum (the tag is bytes this model has no slot for) or the
+            // shipped `CStr`, which has no size at all.
+            if self.res.adt(def).is_some_and(|adt| adt.variants.len() <= 1) {
                 continue;
             }
             let name = self.res.adt_name(def).unwrap_or("this type").to_owned();
@@ -14500,6 +14541,35 @@ self.is_place(base)
         if self.representative(expected) == Ty::Str {
             if let Some(view) = self.text_view(span, found.clone()) {
                 return Ok(view);
+            }
+            // `&&str` where a `&str` is wanted: rustc's deref coercion, `&V` to
+            // `&U` where `V`'s own dereference chain reaches `U`, which for a
+            // built-in reference is one read through the outer pointer. Without
+            // it `["r\"", "r#\""].iter().any(|prefix| s.starts_with(prefix))` is
+            // refused: an iterator over an array of `&str` hands the closure a
+            // `&&str`, and a `&str` position is what `starts_with` takes.
+            if let Ty::RefTo { pointee, mutable: false } = self.representative(found.ty) {
+                if let Some(inner) = self.store.pointee_of(pointee) {
+                    let place = match &found.kind {
+                        // The borrow's place is the storage of the inner value:
+                        // `&s` for `s: &str` is the address of `s`, so the read
+                        // is `s` itself.
+                        TExprKind::Borrow { place, .. } => Some(place.clone()),
+                        TExprKind::Local(local) => Some(TPlace { local: *local, projections: vec![TProjection::Deref] }),
+                        TExprKind::Read { place } => {
+                            let mut place = place.clone();
+                            place.projections.push(TProjection::Deref);
+                            Some(place)
+                        }
+                        _ => None,
+                    };
+                    if let Some(place) = place {
+                        let read = TExpr { ty: inner, span, kind: TExprKind::Read { place } };
+                        if let Some(view) = self.text_view(span, read) {
+                            return Ok(view);
+                        }
+                    }
+                }
             }
             // A type whose own `impl Deref` binds `Target = str` answers a `&str`
             // position with its `deref` call — the coercion is the resolved row's,
@@ -16229,6 +16299,15 @@ self.is_place(base)
     }
 
     fn applicable_method(&mut self, ty: Ty, name: &str, span: Span, needs_receiver: bool) -> Lookup {
+        self.applicable_method_of(ty, name, span, needs_receiver, ReceiverShape::Any)
+    }
+
+    /// The same lookup, asking only about one shape of `self`: rustc probes the
+    /// receiver's own type by value before it probes a borrow of it, and the two
+    /// answers can differ — `(&x).type_id()` is the payload's `TypeId` because the
+    /// payload's `&self` row is asked first, and `(&bag).into_iter()` is the
+    /// reference's impl because that one takes `self`.
+    fn applicable_method_of(&mut self, ty: Ty, name: &str, span: Span, needs_receiver: bool, shape: ReceiverShape) -> Lookup {
         // A bound that stops *this* lookup, not one an earlier lookup met: the
         // candidates below may each be rejected for a different reason, and only
         // this question's answer is reported.
@@ -16238,6 +16317,11 @@ self.is_place(base)
             .candidates(ty, name)
             .into_iter()
             .filter(|method| method.receiver.is_some() == needs_receiver)
+            .filter(|method| match shape {
+                ReceiverShape::Any => true,
+                ReceiverShape::ByValue => matches!(method.receiver, Some(busty_syntax::ReceiverKind::Value)),
+                ReceiverShape::Borrow => !matches!(method.receiver, Some(busty_syntax::ReceiverKind::Value)),
+            })
             // A trait's methods are candidates only where the trait is in scope:
             // rustc's rule, and the reason `hasher.finish()` needs `Hasher`
             // imported. An inherent method is always one.
@@ -19668,6 +19752,32 @@ self.is_place(base)
                         };
                         return Ok(TExpr { ty: Ty::Unit, span, kind: pushed });
                     }
+                    ("insert", 2) => {
+                        // Same three words written through, then a hole opened at
+                        // a byte offset: rustc's `String::insert`, which takes the
+                        // hole's offset and one scalar.
+                        let place = match view_of(&receiver_expr) {
+                            Some(place) => place,
+                            None => self.check_place(receiver)?.0,
+                        };
+                        self.check_place_can_write(&place, span, false)?;
+                        let at = self.check_expr(&args[0], Some(Ty::Int(IntTy::Usize)))?;
+                        let at = self.coerce(span, Ty::Int(IntTy::Usize), at)?;
+                        let value = self.check_expr(&args[1], Some(Ty::Char))?;
+                        if self.representative(value.ty) != Ty::Char {
+                            self.diags.error(
+                                Code::TYPE_MISMATCH,
+                                span,
+                                format!("mismatched types: expected `char`, found `{}`", self.shown(value.ty)),
+                            );
+                            return Err(());
+                        }
+                        return Ok(TExpr {
+                            ty: Ty::Unit,
+                            span,
+                            kind: TExprKind::StringInsert { base: place, at: Box::new(at), value: Box::new(value) },
+                        });
+                    }
                     _ => {}
                 }
             }
@@ -20585,11 +20695,35 @@ self.is_place(base)
         // hid every impl a crate wrote for a reference, so `(&bag).into_iter()`
         // was E0599 for an impl that registered.
         let mut walked_reference: Option<Ty> = None;
+        // A reference receiver is asked about in four shapes before the walk, and
+        // this names which: rustc's probe list is made of *receiver types*, and for
+        // `&T` the first two entries are both `&T` — an impl for `&T` whose method
+        // takes `self`, and an impl for `T` whose method takes `&self`. So the
+        // written reference taking `self` (`impl IntoIterator for &Bag`) and the
+        // pointee taking `&self` (`Any::type_id`, whose receiver type *is* the
+        // reference) answer before the reference's own `&self`, whose receiver is
+        // `&&T`. Reading the pointee first hid every `impl Trait for &Bag`; asking
+        // the reference with any receiver first answered `(&x).type_id()` with the
+        // reference's row where rustc answers the payload's.
+        let mut reference_pass = match receiver_ty {
+            Ty::Ref { def, .. } => Some((0u8, Ty::Adt(def))),
+            Ty::AppRef { app, .. } => Some((0, Ty::App(app))),
+            Ty::PrimRef { elem, .. } => Some((0, elem.ty(self.store))),
+            _ => None,
+        };
         // What this lookup asks about. It starts as the receiver written and moves
         // to the pointee one step in; the receiver itself stays what the call's
         // own borrow machinery reads below.
         let mut probe_ty = receiver_ty;
         let (method, inst, base_ty) = 'lookup: loop {
+            // The written receiver by value, the pointee's borrow of it, the
+            // receiver's own borrow, then the pointee itself — after which the
+            // walk below asks about every type it reaches with no filter at all.
+            let shape = match reference_pass {
+                Some((0, _)) => ReceiverShape::ByValue,
+                Some((1, _)) | Some((2, _)) => ReceiverShape::Borrow,
+                _ => ReceiverShape::Any,
+            };
             let base_ty = match probe_ty {
                 // The reference itself: the head its own impls are filed under.
                 Ty::Ref { .. } | Ty::AppRef { .. } | Ty::PrimRef { .. } if walked_reference != Some(probe_ty) => probe_ty,
@@ -20619,7 +20753,7 @@ self.is_place(base)
             if let Ty::Dyn { def: trait_def, mutable, owned, .. } = base_ty {
                 return self.check_dyn_call(trait_def, mutable, owned, receiver_expr, receiver, receiver_local, name, name_span, args, span);
             }
-            match self.applicable_method(base_ty, name, span, true) {
+            match self.applicable_method_of(base_ty, name, span, true, shape) {
                 Lookup::Found(method, inst) => break (method, inst, base_ty),
                 Lookup::Ambiguous(undetermined) => {
                     // Two impls of *one generic trait* at two argument lists on one
@@ -20702,6 +20836,23 @@ self.is_place(base)
                     return Err(());
                 }
                 Lookup::Missing => {
+                    // The reference's other two shapes before its pointee's walk:
+                    // the pointee's own `&self` — whose receiver type is the
+                    // reference as written, so it is the entry after the reference
+                    // taking `self` — and then the reference's `&self`, whose
+                    // receiver is a borrow of the reference itself.
+                    if let Some((pass, pointee)) = reference_pass {
+                        if pass < 3 {
+                            reference_pass = Some((pass + 1, pointee));
+                            // The pointee is a walk step of its own, and the
+                            // reference's own borrow is the shape between the two.
+                            probe_ty = if pass + 1 == 2 { receiver_ty } else { pointee };
+                            if pass + 1 == 3 {
+                                walked_reference = Some(receiver_ty);
+                            }
+                            continue 'lookup;
+                        }
+                    }
                     // The step after the reference as written: its pointee, which
                     // is where a method the reference itself does not implement is
                     // declared. Every other receiver starts on its own type.
@@ -20786,6 +20937,12 @@ self.is_place(base)
                     // `DerefMut` is the one that applies when the method needs a
                     // mutable receiver.
                     if !through_user_deref {
+                        // A `&mut self` method of an object target with no
+                        // `DerefMut` beside the `Deref`: the method is there and
+                        // rustc refuses the *borrow* (E0596), so the level is not
+                        // taken and the walk's E0599 would name a method the
+                        // program's trait declares.
+                        let mut object_needs_mut = false;
                         for mutable in [false, true] {
                             let Some((call, referent)) = self.deref_call(receiver_expr.clone(), base_ty, span, mutable) else {
                                 continue;
@@ -20803,6 +20960,12 @@ self.is_place(base)
                             // rustc finds (memchr's `Prefilter::is_empty`).
                             let search = match self.representative(referent) {
                                 Ty::Adt(_) | Ty::App(_) | Ty::Vec { .. } | Ty::String => referent,
+                                // An object's target is a `dyn Trait` the wrapper
+                                // derefs to, and its methods are the trait's: the
+                                // level is searched as the object the `deref` call
+                                // hands back, where `&dyn Poke` already answers a
+                                // lookup made directly on it.
+                                Ty::DynPointee { .. } => referent,
                                 Ty::Str => Ty::Str,
                                 Ty::Slice { .. } if matches!(name, "len" | "is_empty") => referent,
                                 _ => continue,
@@ -20816,11 +20979,26 @@ self.is_place(base)
                             // mutable level and no earlier one: `Deref` is tried
                             // before `DerefMut`, and a wrapper that implements
                             // only the second must use it.
-                            if let Lookup::Found(found, _) = self.applicable_method(search, name, span, true) {
-                                let needs_mutable = matches!(found.receiver, Some(busty_syntax::ReceiverKind::MutRef));
-                                if needs_mutable && !mutable {
-                                    continue;
-                                }
+                            // An object's method set is its trait's declaration
+                            // rather than impl rows, so the receiver kind the
+                            // choice between the two levels turns on is read from
+                            // there: `w.bump()` on a `Deref<Target = dyn Poke>`
+                            // wrapper must take the `DerefMut` level, and a lookup
+                            // of the object type alone finds no row to ask.
+                            let needs_mutable = match self.representative(search) {
+                                Ty::DynPointee { def: object, .. } => self
+                                    .res
+                                    .trait_of(object)
+                                    .and_then(|decl| decl.methods.iter().find(|method| method.name == name).map(|method| method.receiver))
+                                    .is_some_and(|receiver| matches!(receiver, Some(busty_syntax::ReceiverKind::MutRef))),
+                                _ => matches!(
+                                    self.applicable_method(search, name, span, true),
+                                    Lookup::Found(found, _) if matches!(found.receiver, Some(busty_syntax::ReceiverKind::MutRef))
+                                ),
+                            };
+                            if needs_mutable && !mutable {
+                                object_needs_mut |= matches!(self.representative(search), Ty::DynPointee { .. });
+                                continue;
                             }
                             // `len` and `is_empty` on the target are answered by
                             // the compiler rather than by a declared method, and
@@ -20841,6 +21019,16 @@ self.is_place(base)
                             receiver_local = None;
                             through_user_deref = true;
                             continue 'lookup;
+                        }
+                        if object_needs_mut {
+                            self.diags.error(
+                                Code::BORROW_AS_MUTABLE,
+                                name_span,
+                                format!(
+                                    "cannot borrow the receiver as mutable, as it is behind a `&` reference: `{name}` takes `&mut self`"
+                                ),
+                            );
+                            return Err(());
                         }
                     }
                     // A second wrapper: rustc walks as many `Deref` levels as it
@@ -28596,10 +28784,20 @@ self.is_place(base)
             return false;
         }
         let Some(layout) = self.res.layout(def) else { return false };
-        layout
-            .variants
-            .iter()
-            .all(|variant| variant.fields.iter().all(|field| self.cut_from_place(*field)))
+        // A tagged value's zeroes name the variant whose tag is `0`, so that is
+        // the only variant whose fields the glue walks afterwards: the others are
+        // never read, and what they would have released was handed to whoever took
+        // the field. Checking them anyway refused `move` out of every enum that has
+        // one owning variant — `TokenTree::Group(group) => group.inner` over the
+        // `Compiler(_) | Fallback(_)` enum proc-macro2 builds.
+        let walked: Vec<&busty_store::VariantLayout> = match layout.has_tag {
+            true => layout.variants.iter().filter(|variant| variant.tag == 0).collect(),
+            false => layout.variants.iter().collect(),
+        };
+        !walked.is_empty()
+            && walked
+                .iter()
+                .all(|variant| variant.fields.iter().all(|field| self.cut_from_place(*field)))
     }
 
     /// The reference a place is reached *through*, if any: a `Deref` step whose
@@ -37043,14 +37241,15 @@ self.function_item_of(segments)
                     // so `&self.sym` is `&&str` and not the pair it used to be
                     // read as over one word.
                     other => match busty_resolve::referenced(self.store, other, *mutable) {
-                        // `&y` where nothing has settled `y`'s width takes rustc's
-                        // fallback: `let y = 2; let r = &y;` is `&i32`, and a borrow
-                        // has no other way to name one.
-                        Some(Ty::PrimRef { elem, mutable }) => {
-                            let settled = self.settle_elem(elem);
-                            let _ = self.unify(elem.ty(self.store), settled.ty(self.store));
-                            Ty::PrimRef { elem: settled, mutable }
-                        }
+                        // `&y` where nothing has settled `y`'s width keeps the
+                        // element open, because the borrow names a place and the
+                        // place's width is the body's to settle: `sw(&mut a); a =
+                        // 7u8;` makes the literal a `u8` in rustc, and taking the
+                        // fallback here decided `i32` at the borrow and refused the
+                        // assignment. rustc's fallback is a rule for the end of the
+                        // body, which finalisation already applies to an element
+                        // nothing settled (`let y = 2; let r = &y;` is `&i32`).
+                        Some(Ty::PrimRef { elem, mutable }) => Ty::PrimRef { elem, mutable },
                         // `referenced` answered the pointee itself — a slice or a
                         // trait object, whose reference and pointee are one type in
                         // this build. `&&[T]` has no distinct type to be, so it is
@@ -40126,6 +40325,10 @@ impl Finalize<'_> {
             TExprKind::StringWithCapacity(inner) => self.expr(inner, false),
             TExprKind::OsStrFromBytes { bytes, .. } => self.expr(bytes, false),
             TExprKind::StringPushStr { value, .. } | TExprKind::StringPushChar { value, .. } => {
+                self.expr(value, false)
+            }
+            TExprKind::StringInsert { at, value, .. } => {
+                self.expr(at, false);
                 self.expr(value, false)
             }
             TExprKind::StringAdd { value, bytes } => {

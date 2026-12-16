@@ -6286,6 +6286,17 @@ pub fn names_slice_iter<'a>(texts: impl Iterator<Item = &'a str>) -> bool {
     texts.into_iter().any(|text| code_names(text, "Iter"))
 }
 
+/// Whether the crate writes `Any`, the trait `core::any` is named for.
+///
+/// A program reaches it by importing the name — `use std::any::Any;` — because a
+/// trait's methods are candidates only where the trait is in scope, so the import
+/// is written by every crate that can call one. `type_id` is in the test too: a
+/// crate that spells the method and reaches the trait through a bound it took from
+/// somewhere else still asks the module for its row.
+pub fn names_any<'a>(texts: impl Iterator<Item = &'a str>) -> bool {
+    texts.into_iter().any(|text| code_names(text, "Any") || code_names(text, "type_id"))
+}
+
 /// Whether the crate writes `from_raw_parts`, the one item in `core::slice` this
 /// build lowers rather than declares in source.
 ///

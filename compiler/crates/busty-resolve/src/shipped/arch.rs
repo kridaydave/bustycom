@@ -21,33 +21,15 @@ use crate::{GlobSource, ModuleId, Resolution};
 /// case whose `phrase` is that clause, so a name that is modelled later fails its
 /// own case until the row is deleted with it.
 ///
-/// Two rows today: `Any` at both of its spellings, which waits on rustc's
-/// receiver rule rather than on floor text.
-///
-/// This is not an inventory of everything the compiler does not build: nothing here
-/// decides *whether* a name is refused, the floor's own test does, so a name this
-/// build does build never reaches these sites and a row whose name lands stops
-/// being reachable at all. Each row is pinned the other way round by a conformance
-/// case whose `phrase` is that clause, so a name that is modelled later fails its
-/// own case until the row is deleted with it.
-const NOT_BUILT_REASONS: &[(&str, &str)] = &[
-    (
-        "std::any::Any",
-        "the trait rustc impls for every `'static` type by one blanket row, and this build's method \
-         lookup answers `(&x).type_id()` with the reference's own row where rustc answers the \
-         payload's, so the trait has to wait on rustc's receiver rule (a `&T` receiver naming \
-         `Self = T` before `Self = &T`) and on `dyn Any`'s inherent `downcast_ref` — a blanket row \
-         without the first is a wrong `TypeId`, which is a worse answer than a missing name",
-    ),
-    (
-        "core::any::Any",
-        "the trait rustc impls for every `'static` type by one blanket row, and this build's method \
-         lookup answers `(&x).type_id()` with the reference's own row where rustc answers the \
-         payload's, so the trait has to wait on rustc's receiver rule (a `&T` receiver naming \
-         `Self = T` before `Self = &T`) and on `dyn Any`'s inherent `downcast_ref` — a blanket row \
-         without the first is a wrong `TypeId`, which is a worse answer than a missing name",
-    ),
-];
+/// No row today. The last two were `Any` at both of its spellings, and they went
+/// when the receiver rule they waited on landed: `busty-typeck`'s probe list now
+/// asks a reference receiver's own type by value, and the pointee's `&self` in the
+/// same rank, so a blanket `impl<T: 'static> Any for T` answers `(&x).type_id()`
+/// with the payload's `TypeId` the way rustc's does. The table stays because the
+/// call sites that append its clause are the places a name this build does not
+/// build is told so, and the next wall named there gets a row rather than a
+/// sentence written twice.
+const NOT_BUILT_REASONS: &[(&str, &str)] = &[];
 
 /// The clause that says why a name in [`NOT_BUILT_REASONS`] is not built, or
 /// nothing at all for every other name.

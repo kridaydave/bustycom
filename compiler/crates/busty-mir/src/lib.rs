@@ -376,6 +376,10 @@ pub enum Rvalue {
     StrPush { base: Place, value: Operand },
     /// `s.push(c)`: the scalar value's UTF-8 encoding appended at the length.
     CharPush { base: Place, value: Operand },
+    /// `s.insert(at, c)`: the bytes from `at` moved right by the scalar's width
+    /// and the scalar encoded into the hole. The offset must be a character
+    /// boundary no further than the length, which is a run-time check.
+    StrInsert { base: Place, at: Operand, value: Operand },
     /// `s.as_str()` / `s.as_bytes()`: the buffer and its length, as the fat
     /// pointer a `&str` and a `&[u8]` already are.
     StringView(Place),
@@ -648,6 +652,7 @@ fn operands_of(rvalue: &Rvalue) -> Vec<&Operand> {
         Rvalue::StringFrom(operand) => vec![operand],
         Rvalue::StringWithCapacity(operand) => vec![operand],
         Rvalue::StrPush { value, .. } | Rvalue::CharPush { value, .. } => vec![value],
+        Rvalue::StrInsert { at, value, .. } => vec![at, value],
         Rvalue::OptionUnwrapOr { option, default } => vec![option, default],
         Rvalue::FloatMethod { value, .. } | Rvalue::FloatFromBits { value, .. } => vec![value],
         Rvalue::StrReplace { base, from, to } => vec![base, from, to],
@@ -3020,6 +3025,14 @@ impl Builder<'_> {
                 let value = self.lower_expr(value)?;
                 let sink = self.temp(Ty::Unit);
                 self.assign(sink, Rvalue::CharPush { base: place, value });
+                Ok(Operand::Unit)
+            }
+            TExprKind::StringInsert { base, at, value } => {
+                let place = self.place(base);
+                let at = self.lower_expr(at)?;
+                let value = self.lower_expr(value)?;
+                let sink = self.temp(Ty::Unit);
+                self.assign(sink, Rvalue::StrInsert { base: place, at, value });
                 Ok(Operand::Unit)
             }
             TExprKind::StrViewOf { value, field } => {
@@ -7882,6 +7895,11 @@ pub fn borrow_check(mir: &mut MirBody, diags: &mut Diags) -> bool {
                             if let Rvalue::StrPush { base, .. } | Rvalue::CharPush { base, .. } = rvalue {
                                 read.push(base.local);
                             }
+                        }
+                        Rvalue::StrInsert { base, at, value } => {
+                            read.push(base.local);
+                            read.extend(operand_local(at));
+                            read.extend(operand_local(value));
                         }
                         Rvalue::StringView(place) => read.push(place.local),
                         Rvalue::StrLit { .. } | Rvalue::BytesLit { .. } | Rvalue::ConstLit { .. } => {}
