@@ -13092,7 +13092,7 @@ self.is_place(base)
             // every other item is a miss on the type, which is rustc's E0599.
             if qualifier.len() == 1
                 && qualifier[0] == "String"
-                && !matches!(item.as_str(), "new" | "from" | "with_capacity" | "from_utf8" | "from_utf8_unchecked")
+                && !matches!(item.as_str(), "new" | "from" | "with_capacity" | "from_utf8" | "from_utf8_unchecked" | "from_utf8_lossy")
                 && self.res.lookup_type(self.store, self.module, "String").is_none()
             {
                 if !type_args_ok(self, callee_span) {
@@ -13757,7 +13757,7 @@ self.is_place(base)
             [qualifier, item] => match qualifier.as_str() {
                 "String" => {
                     let declared_type = self.res.lookup_type(self.store, self.module, "String").is_some();
-                    !declared_type && matches!(item.as_str(), "new" | "from" | "with_capacity" | "from_utf8" | "from_utf8_unchecked")
+                    !declared_type && matches!(item.as_str(), "new" | "from" | "with_capacity" | "from_utf8" | "from_utf8_unchecked" | "from_utf8_lossy")
                 }
                 "Vec" => matches!(item.as_str(), "new" | "with_capacity" | "from"),
                 "BTreeMap" => item == "new",
@@ -16824,6 +16824,25 @@ self.is_place(base)
                 let ty = self.expect(span, ty, expected)?;
                 Ok(TExpr { ty, span, kind: TExprKind::Call { callee, inst: Vec::new(), args: vec![source] } })
             }
+            // `String::from_utf8_lossy(&[u8]) -> Cow<'_, str>`: the text of a byte
+            // string with each sequence that is not UTF-8 replaced by `U+FFFD`. The
+            // body is the floor's own `alloc::borrow::from_utf8_lossy`, spliced with
+            // the `Cow` its answer is — the substitution is the floor's loop over
+            // `Utf8Error`'s two numbers, not a second one written here.
+            ("from_utf8_lossy", 1) => {
+                let bytes_ty = Ty::Slice { elem: ElemTy::Int(IntTy::U8), mutable: false };
+                let source = self.check_expr(&args[0], Some(bytes_ty))?;
+                let source = self.coerce(span, bytes_ty, source)?;
+                let (Some(callee), Some(cow)) = (self.res.builtins.from_utf8_lossy, self.res.builtins.cow) else {
+                    refusal(self.diags, span, "`String::from_utf8_lossy` in a crate built without the `alloc::borrow` floor");
+                    return Err(());
+                };
+                // The answer's `B` is the unsized `str`, the same instantiation the
+                // `Cow<str>` a `to_string_lossy` call builds carries.
+                let ty = self.res.app(cow, vec![Ty::StrPointee]);
+                let ty = self.expect(span, ty, expected)?;
+                Ok(TExpr { ty, span, kind: TExprKind::Call { callee, inst: Vec::new(), args: vec![source] } })
+            }
             ("new", count) => {
                 self.diags.error(
                     Code::WRONG_ARG_COUNT,
@@ -16840,7 +16859,7 @@ self.is_place(base)
                 );
                 Err(())
             }
-            ("from_utf8" | "from_utf8_unchecked", count) => {
+            ("from_utf8" | "from_utf8_unchecked" | "from_utf8_lossy", count) => {
                 self.diags.error(
                     Code::WRONG_ARG_COUNT,
                     span,
@@ -16848,7 +16867,7 @@ self.is_place(base)
                 );
                 Err(())
             }
-            _ => unreachable!("only `new`, `from`, `with_capacity` and the two `from_utf8` calls reach here"),
+            _ => unreachable!("only `new`, `from`, `with_capacity`, the two `from_utf8` calls and `from_utf8_lossy` reach here"),
         }
     }
 
@@ -34649,7 +34668,7 @@ self.is_place(base)
             if let [qualifier, item] = callee.as_slice() {
                 if qualifier == "String"
                     && self.res.lookup_type(self.store, self.module, "String").is_none()
-                    && matches!(item.as_str(), "new" | "from" | "with_capacity" | "from_utf8" | "from_utf8_unchecked")
+                    && matches!(item.as_str(), "new" | "from" | "with_capacity" | "from_utf8" | "from_utf8_unchecked" | "from_utf8_lossy")
                 {
                     return self.check_string_ctor(item, args, expected, span);
                 }
