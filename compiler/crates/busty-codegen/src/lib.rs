@@ -7871,10 +7871,20 @@ pub(crate) fn emit_drop(
             }
             let loaded = temps.next();
             irwrite::load_ty(ir, &loaded, "ptr", &pointer);
+            // A box a move emptied is all zeroes, and zero is the address no
+            // allocation has: the pointee's release must not follow it, and the
+            // `free` of it is nothing. This is the branch that makes a cut box
+            // inert, which `Statement::Inert`'s zeroes promise.
+            let gone = temps.next();
+            ir.push_str(&format!("  %{gone} = icmp eq ptr %{loaded}, null\n"));
+            let live = temps.next();
+            let done = temps.next();
+            ir.push_str(&format!("  br i1 %{gone}, label %{done}, label %{live}\n{live}:\n"));
             if needs_glue(item, pointee) {
                 emit_drop(item, pointee, irwrite::ssa(&loaded), temps, ir, glues)?;
             }
             ir.push_str(&format!("  call void @free(ptr %{loaded})\n"));
+            ir.push_str(&format!("  br label %{done}\n{done}:\n"));
         }
         // A boxed slice owns one block: the data word is what `free` takes, and
         // the length is not an allocation. An element that owns storage of its own
@@ -7892,7 +7902,15 @@ pub(crate) fn emit_drop(
             ir.push_str(&format!("  %{pair} = load {{ ptr, i64 }}, ptr {pointer}\n"));
             let data = temps.next();
             ir.push_str(&format!("  %{data} = extractvalue {{ ptr, i64 }} %{pair}, 0\n"));
+            // The one word a cut leaves is the block's address, and the zeroes
+            // name no block: the release of that is the null branch.
+            let gone = temps.next();
+            ir.push_str(&format!("  %{gone} = icmp eq ptr %{data}, null\n"));
+            let live = temps.next();
+            let done = temps.next();
+            ir.push_str(&format!("  br i1 %{gone}, label %{done}, label %{live}\n{live}:\n"));
             ir.push_str(&format!("  call void @free(ptr %{data})\n"));
+            ir.push_str(&format!("  br label %{done}\n{done}:\n"));
         }
         // A box of a type with no size is the same one block, one word of the
         // pair: the length beside the address is not an allocation. The pointee
@@ -7902,7 +7920,13 @@ pub(crate) fn emit_drop(
             ir.push_str(&format!("  %{pair} = load {{ ptr, i64 }}, ptr {pointer}\n"));
             let data = temps.next();
             ir.push_str(&format!("  %{data} = extractvalue {{ ptr, i64 }} %{pair}, 0\n"));
+            let gone = temps.next();
+            ir.push_str(&format!("  %{gone} = icmp eq ptr %{data}, null\n"));
+            let live = temps.next();
+            let done = temps.next();
+            ir.push_str(&format!("  br i1 %{gone}, label %{done}, label %{live}\n{live}:\n"));
             ir.push_str(&format!("  call void @free(ptr %{data})\n"));
+            ir.push_str(&format!("  br label %{done}\n{done}:\n"));
         }
         // An array and a tuple release their fields through a function of their
         // own, like a struct: a frame that inlined the release would have no

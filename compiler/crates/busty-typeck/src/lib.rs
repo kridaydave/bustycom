@@ -27373,6 +27373,11 @@ self.is_place(base)
         }
         match self.representative(ty) {
             Ty::Vec { .. } | Ty::String | Ty::Option { .. } => true,
+            // A box owns one block and the zeroes leave the word naming none: its
+            // glue reads that word first and releases nothing when it is null, the
+            // pointee's own release included. A boxed slice and a box of a
+            // type with no size are the same block behind the same null word.
+            Ty::Box(_) | Ty::BoxSlice { .. } | Ty::BoxUnsized(_) => true,
             Ty::Array { elem, len } => len == 0 || self.cut_from_place(elem.ty(self.store)),
             Ty::Tuple(index) => match self.store.tuple_of(index).map(|elements| elements.to_vec()) {
                 Some(elements) => elements.iter().all(|element| self.cut_from_place(*element)),
