@@ -2788,6 +2788,19 @@ pub trait Expand {
     /// `dep`'s macros may invoke another of `dep`'s by name, which is the scope
     /// the definition was written in.
     fn import_macros(&mut self, _krate: &str, _macros: &[(String, String)]) {}
+
+    /// The id the next file this walk reads is handed. A `mod name;` a macro wrote
+    /// names a real file, and the items in it have that file's offsets rather than
+    /// the invocation's — one span per item, which is what pairs a body's items with
+    /// the body that declared them. The caller owns the source map, so it registers
+    /// the text under the id after the walk ([`Expand::read_files`]).
+    fn set_file_base(&mut self, _base: Option<u16>) {}
+
+    /// The files this walk read on its own, in the order their ids were minted:
+    /// the name a diagnostic quotes and the text the id stands for.
+    fn read_files(&mut self) -> Vec<(String, String, Vec<String>)> {
+        Vec::new()
+    }
 }
 
 /// The v1 front end.
@@ -5903,6 +5916,37 @@ pub fn parse_items(tokens: &str, at: Span, cfg: &CfgSet) -> Result<Vec<ItemTree>
         syn::Item::ForeignMod(block) => foreign_trees(block, &SpanMap::plain(at), at.file, cfg),
         _ => item_tree_at(item, at, cfg).into_iter().collect(),
     }).collect())
+}
+
+/// A file's own text, parsed into items positioned at the file's own offsets.
+///
+/// [`parse_items`] positions an expansion's output at its invocation, because that
+/// output has no file behind it. A `mod name;` a macro wrote is not that: the text
+/// is `src/de/mod.rs`, a file a reader can open, and every item in it has a line of
+/// its own. Positioning the whole file at the invocation gives every item one span,
+/// which is one identity — and spans are what this build pairs a body's items with
+/// the body that declared them, so a `struct` inside one of those functions is
+/// recorded as declared by whichever function the pairing happened to reach last.
+///
+/// The returned attributes are the file's own header, decided against this crate's
+/// cfg set: a file whose `#![cfg]` does not hold contributes no items and no
+/// attributes, exactly as [`SynFrontend::parse_file`] answers it.
+#[cfg(feature = "syn-frontend")]
+pub fn parse_items_in(file: FileId, text: &str, cfg: &CfgSet) -> Result<(Vec<ItemTree>, Vec<String>), String> {
+    // Stripped and packed the way the front end reads a file: the bodies are the
+    // driver's to re-read from the slice their span names, and both rewrite the
+    // text to the same length with the same newlines, so every span here is the
+    // source's own byte.
+    let stripped = strip_fn_bodies(text);
+    let packed = pack_big_const_arrays(&stripped);
+    let ast: syn::File = syn::parse_str(&packed).map_err(|err| err.to_string())?;
+    let mut resolved = Vec::new();
+    if push_attrs(&ast.attrs, cfg, &mut resolved).is_none() {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    let attrs = resolved.into_iter().map(|attr| attr.path).collect();
+    let lines = LineIndex::new(&packed).with_cfg(cfg.clone());
+    Ok((ast.items.iter().flat_map(|item| item_trees(item, &lines, file, cfg)).collect(), attrs))
 }
 
 /// A list of `impl` items, parsed from the text of an expansion. `syn` reads an
@@ -9396,6 +9440,15 @@ pub struct BuiltinExpansion {
     /// How many files this crate has `include!`d, for the bound that keeps a file
     /// which includes itself from splicing without end.
     included: usize,
+    /// The id the next file this walk reads is handed, when the caller owns a
+    /// source map to register it in. `None` (a unit test's engine, a body's own
+    /// expansion) keeps the old reading: the text is positioned at the invocation,
+    /// because nothing can name the file afterwards.
+    file_base: Option<u16>,
+    /// The files this walk read on its own, in the order their ids were minted:
+    /// the name a diagnostic quotes, the text the id stands for, and the header the
+    /// text wrote. [`Expand::read_files`] hands them to the caller's source map.
+    read_files: Vec<(String, String, Vec<String>)>,
     /// The directory of the crate root — the file `expand_file` is handed — so a
     /// relative `include!` written in the root resolves beside it as it does in
     /// any other file. `None` when the caller never named the file.
@@ -11780,16 +11833,41 @@ impl BuiltinExpansion {
                 return None;
             }
         };
-        let items = match parse_items(&text, span, &self.cfg) {
-            Ok(items) => items,
-            Err(err) => {
-                diags.error(
-                    busty_diag::Code::UNSUPPORTED,
-                    span,
-                    format!("module `{name}` at {} is not a list of items, because {err}", path.display()),
-                );
-                return None;
-            }
+        // The file this `mod` names is a file like the crate root: its items get
+        // its own offsets rather than the invocation's, so two of them are two
+        // items and a `struct` in one function is that function's. The caller
+        // registers the text under the id once the walk is over.
+        let named = path.display().to_string();
+        let read = self.file_base.and_then(|base| {
+            let id = u32::from(base).checked_add(self.read_files.len() as u32)?;
+            (id < u32::from(u16::MAX)).then_some(FileId(id as u16))
+        });
+        let items = match read {
+            Some(file) => match parse_items_in(file, &text, &self.cfg) {
+                Ok((items, header)) => {
+                    self.read_files.push((named, text, header));
+                    items
+                }
+                Err(err) => {
+                    diags.error(
+                        busty_diag::Code::UNSUPPORTED,
+                        span,
+                        format!("module `{name}` at {} is not a list of items, because {err}", path.display()),
+                    );
+                    return None;
+                }
+            },
+            None => match parse_items(&text, span, &self.cfg) {
+                Ok(items) => items,
+                Err(err) => {
+                    diags.error(
+                        busty_diag::Code::UNSUPPORTED,
+                        span,
+                        format!("module `{name}` at {} is not a list of items, because {err}", path.display()),
+                    );
+                    return None;
+                }
+            },
         };
         Some((items, path))
     }
@@ -11853,6 +11931,14 @@ impl Expand for BuiltinExpansion {
 
     fn set_item_dir(&mut self, dir: Option<&std::path::Path>) {
         self.item_dir = dir.map(|dir| std::sync::Arc::new(dir.to_path_buf()));
+    }
+
+    fn set_file_base(&mut self, base: Option<u16>) {
+        self.file_base = base;
+    }
+
+    fn read_files(&mut self) -> Vec<(String, String, Vec<String>)> {
+        std::mem::take(&mut self.read_files)
     }
 
     fn expand_body(&mut self, body: &BodyTree, diags: &mut Diags) -> Option<BodyTree> {
