@@ -7567,10 +7567,14 @@ fn register_module(
 /// Bind the name an `extern crate` item introduces.
 ///
 /// A `--extern` dependency is already a module at the crate root and a spliced
-/// `core`/`std` is too, so for those the item has nothing left to do. `alloc` is a
-/// sysroot crate this build ships as [`__busty_alloc_crate`]: the item binds its
-/// name to that module, and the module joins the floor roots so `alloc::…` starts
-/// a path from any module, exactly as rustc's extern prelude does.
+/// `core`/`std` is a floor root, so an item in the crate root has nothing left to
+/// do. In any other module the item still binds the crate's name where it is
+/// written — `mod m { extern crate std; }` makes `std` a path `m` may start, and
+/// rustc accepts it — so the target is found by name and the name is bound in the
+/// declaring module. `alloc` is a sysroot crate this build ships as
+/// [`__busty_alloc_crate`]: the item binds its name to that module, and the module
+/// joins the floor roots so `alloc::…` starts a path from any module, exactly as
+/// rustc's extern prelude does.
 ///
 /// `proc_macro` is the same shape with one difference that is rustc's rule and not
 /// a choice here: it is **not** in the extern prelude of a crate that is not itself
@@ -7585,6 +7589,28 @@ fn bind_extern_crates(
 ) {
     for (module, krate, bind) in crates {
         if res.child(store, *module, bind).is_some() {
+            continue;
+        }
+        // A crate this build has already stood up at the crate root — a spliced
+        // `core`/`std`, a `--extern` dependency — needs only the binding: every
+        // path in the crate already starts at that root, and the item is what
+        // names it where the item is written. A crate the root does not hold is
+        // one of the hidden-name arms below. A module the *crate itself* declares
+        // is not a crate at all, so it is not a target: `extern crate std` in a
+        // crate with a `mod std` still means the shipped one, and an `extern crate`
+        // naming a crate nothing passed is rustc's `E0463`.
+        let standing = res.floor_root(krate).or_else(|| {
+            res.child(store, CRATE_ROOT, bind)
+                .map(|child| child.module)
+                .filter(|module| res.module(*module).def.is_none())
+        });
+        if let Some(target) = standing {
+            res.modules.modules[*module as usize].children.push(Child {
+                name: store.intern_str(bind),
+                module: target,
+                vis: Vis::Public,
+                imported: true,
+            });
             continue;
         }
         let target = match krate.as_str() {
