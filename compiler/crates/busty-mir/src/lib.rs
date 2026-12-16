@@ -7005,14 +7005,15 @@ impl Builder<'_> {
                 }
             }
             // A reference pattern always matches; its inner pattern's tests are made
-            // against the pointee, read into a temp for the same reason.
-            TPat::RefDeref { inner, .. } => {
+            // against the pointee, read into a temp for the same reason. The temp is
+            // the pointee's own size — the `local` the checker declared for this
+            // pattern, which is the pointee — and not the reference's: reading a
+            // twelve-byte tuple through an eight-byte temp wrote past it.
+            TPat::RefDeref { local, inner, .. } => {
                 let mut projections = place.projections.clone();
                 projections.push(Projection::Deref);
                 let pointee = Place { local: place.local, projections };
-                let ty = self.mir.locals.get(place.local.0 as usize).copied().unwrap_or(Ty::Unit);
-                let _ = ty;
-                let held = self.temp(self.mir.locals.get(place.local.0 as usize).copied().unwrap_or(Ty::Unit));
+                let held = self.temp(self.mir.locals.get(*local as usize).copied().unwrap_or(Ty::Unit));
                 self.assign(held, Rvalue::Read(pointee));
                 let held_place = Place { local: held, projections: Vec::new() };
                 let extra = self.pattern_tests_deep(inner, &held_place);

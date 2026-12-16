@@ -1570,17 +1570,18 @@ pub struct FnTree {
 }
 
 /// A block: its statements, and the tail expression that is its value.
-/// One closure parameter: its name, and the type it was annotated with. rustc
-/// infers a closure's parameter types from its call sites; this build takes them
-/// from the annotation or from the expected `Fn(..)` signature, and refuses a
-/// parameter neither supplies (E0282) instead of guessing one.
+/// One closure parameter: the pattern it binds, and the type it was annotated
+/// with. rustc infers a closure's parameter types from its call sites; this build
+/// takes them from the annotation or from the expected `Fn(..)` signature, and
+/// refuses a parameter neither supplies (E0282) instead of guessing one.
+///
+/// The parameter is a pattern like any other — `(a, b)`, `S { x, .. }`, `mut x`,
+/// `ref x`, `&x` — and is read here by the same pattern parser every `match` arm
+/// and `let` goes through, so a shape that parser learns is a shape a closure
+/// parameter takes.
 #[derive(Clone, Debug)]
 pub struct ClosureParamTree {
-    pub name: String,
-    pub mutable: bool,
-    /// A `&ident` pattern (`|&x| …`): the binding is the copied pointee,
-    /// not the parameter itself.
-    pub deref: bool,
+    pub pattern: PatTree,
     pub ty: Option<TySrc>,
     pub span: Span,
 }
@@ -2788,6 +2789,19 @@ pub trait Expand {
     /// `dep`'s macros may invoke another of `dep`'s by name, which is the scope
     /// the definition was written in.
     fn import_macros(&mut self, _krate: &str, _macros: &[(String, String)]) {}
+
+    /// The id the next file this walk reads is handed. A `mod name;` a macro wrote
+    /// names a real file, and the items in it have that file's offsets rather than
+    /// the invocation's — one span per item, which is what pairs a body's items with
+    /// the body that declared them. The caller owns the source map, so it registers
+    /// the text under the id after the walk ([`Expand::read_files`]).
+    fn set_file_base(&mut self, _base: Option<u16>) {}
+
+    /// The files this walk read on its own, in the order their ids were minted:
+    /// the name a diagnostic quotes and the text the id stands for.
+    fn read_files(&mut self) -> Vec<(String, String, Vec<String>)> {
+        Vec::new()
+    }
 }
 
 /// The v1 front end.
@@ -5905,6 +5919,37 @@ pub fn parse_items(tokens: &str, at: Span, cfg: &CfgSet) -> Result<Vec<ItemTree>
     }).collect())
 }
 
+/// A file's own text, parsed into items positioned at the file's own offsets.
+///
+/// [`parse_items`] positions an expansion's output at its invocation, because that
+/// output has no file behind it. A `mod name;` a macro wrote is not that: the text
+/// is `src/de/mod.rs`, a file a reader can open, and every item in it has a line of
+/// its own. Positioning the whole file at the invocation gives every item one span,
+/// which is one identity — and spans are what this build pairs a body's items with
+/// the body that declared them, so a `struct` inside one of those functions is
+/// recorded as declared by whichever function the pairing happened to reach last.
+///
+/// The returned attributes are the file's own header, decided against this crate's
+/// cfg set: a file whose `#![cfg]` does not hold contributes no items and no
+/// attributes, exactly as [`SynFrontend::parse_file`] answers it.
+#[cfg(feature = "syn-frontend")]
+pub fn parse_items_in(file: FileId, text: &str, cfg: &CfgSet) -> Result<(Vec<ItemTree>, Vec<String>), String> {
+    // Stripped and packed the way the front end reads a file: the bodies are the
+    // driver's to re-read from the slice their span names, and both rewrite the
+    // text to the same length with the same newlines, so every span here is the
+    // source's own byte.
+    let stripped = strip_fn_bodies(text);
+    let packed = pack_big_const_arrays(&stripped);
+    let ast: syn::File = syn::parse_str(&packed).map_err(|err| err.to_string())?;
+    let mut resolved = Vec::new();
+    if push_attrs(&ast.attrs, cfg, &mut resolved).is_none() {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    let attrs = resolved.into_iter().map(|attr| attr.path).collect();
+    let lines = LineIndex::new(&packed).with_cfg(cfg.clone());
+    Ok((ast.items.iter().flat_map(|item| item_trees(item, &lines, file, cfg)).collect(), attrs))
+}
+
 /// A list of `impl` items, parsed from the text of an expansion. `syn` reads an
 /// `impl` block's item list only through a `syn::ItemImpl`, so an expansion is
 /// parsed item by item rather than re-parsed as a file and read back out.
@@ -8291,36 +8336,11 @@ fn expr_tree_at<S: SpanSource>(expr: &syn::Expr, lines: &S, file: FileId) -> Exp
                     syn::Pat::Type(annotated) => (annotated.pat.as_ref(), Some(ty_src(&annotated.ty, cfg))),
                     other => (other, None),
                 };
-                // `|&x|` / `|&mut x|`: a reference pattern over one binding
-                // is the copied pointee under that name; any other pattern
-                // (a tuple, a struct, a reference to a pattern) is refused.
-                let (deref, ref_mutable) = match pat {
-                    syn::Pat::Reference(reference) => (true, reference.mutability.is_some()),
-                    _ => (false, false),
-                };
-                let inner = match pat {
-                    syn::Pat::Reference(reference) => reference.pat.as_ref(),
-                    other => other,
-                };
-                let syn::Pat::Ident(binding) = inner else {
-                    return ExprTree {
-                        span,
-                        kind: ExprKind::Unsupported(format!("the closure parameter `{}`", quote::quote!(#pat))),
-                    };
-                };
-                if binding.subpat.is_some() {
-                    return ExprTree {
-                        span,
-                        kind: ExprKind::Unsupported(format!("the closure parameter `{}`", quote::quote!(#pat))),
-                    };
-                }
-                params.push(ClosureParamTree {
-                    name: binding.ident.to_string(),
-                    mutable: binding.mutability.is_some() || ref_mutable,
-                    deref,
-                    ty,
-                    span: lines.span_of(binding.ident.span(), file),
-                });
+                // A closure parameter is a pattern, read here by the same
+                // function every `match` arm goes through: `|(a, b)|`, `|S { x }|`,
+                // `|&x|`, `|mut x|` and `|ref x|` are the shapes it builds.
+                let pattern = pat_tree(pat, lines, file);
+                params.push(ClosureParamTree { pattern, ty, span: lines.span_of(input.span(), file) });
             }
             let ret = match &closure.output {
                 syn::ReturnType::Default => None,
@@ -9396,6 +9416,15 @@ pub struct BuiltinExpansion {
     /// How many files this crate has `include!`d, for the bound that keeps a file
     /// which includes itself from splicing without end.
     included: usize,
+    /// The id the next file this walk reads is handed, when the caller owns a
+    /// source map to register it in. `None` (a unit test's engine, a body's own
+    /// expansion) keeps the old reading: the text is positioned at the invocation,
+    /// because nothing can name the file afterwards.
+    file_base: Option<u16>,
+    /// The files this walk read on its own, in the order their ids were minted:
+    /// the name a diagnostic quotes, the text the id stands for, and the header the
+    /// text wrote. [`Expand::read_files`] hands them to the caller's source map.
+    read_files: Vec<(String, String, Vec<String>)>,
     /// The directory of the crate root — the file `expand_file` is handed — so a
     /// relative `include!` written in the root resolves beside it as it does in
     /// any other file. `None` when the caller never named the file.
@@ -11780,16 +11809,41 @@ impl BuiltinExpansion {
                 return None;
             }
         };
-        let items = match parse_items(&text, span, &self.cfg) {
-            Ok(items) => items,
-            Err(err) => {
-                diags.error(
-                    busty_diag::Code::UNSUPPORTED,
-                    span,
-                    format!("module `{name}` at {} is not a list of items, because {err}", path.display()),
-                );
-                return None;
-            }
+        // The file this `mod` names is a file like the crate root: its items get
+        // its own offsets rather than the invocation's, so two of them are two
+        // items and a `struct` in one function is that function's. The caller
+        // registers the text under the id once the walk is over.
+        let named = path.display().to_string();
+        let read = self.file_base.and_then(|base| {
+            let id = u32::from(base).checked_add(self.read_files.len() as u32)?;
+            (id < u32::from(u16::MAX)).then_some(FileId(id as u16))
+        });
+        let items = match read {
+            Some(file) => match parse_items_in(file, &text, &self.cfg) {
+                Ok((items, header)) => {
+                    self.read_files.push((named, text, header));
+                    items
+                }
+                Err(err) => {
+                    diags.error(
+                        busty_diag::Code::UNSUPPORTED,
+                        span,
+                        format!("module `{name}` at {} is not a list of items, because {err}", path.display()),
+                    );
+                    return None;
+                }
+            },
+            None => match parse_items(&text, span, &self.cfg) {
+                Ok(items) => items,
+                Err(err) => {
+                    diags.error(
+                        busty_diag::Code::UNSUPPORTED,
+                        span,
+                        format!("module `{name}` at {} is not a list of items, because {err}", path.display()),
+                    );
+                    return None;
+                }
+            },
         };
         Some((items, path))
     }
@@ -11855,6 +11909,14 @@ impl Expand for BuiltinExpansion {
         self.item_dir = dir.map(|dir| std::sync::Arc::new(dir.to_path_buf()));
     }
 
+    fn set_file_base(&mut self, base: Option<u16>) {
+        self.file_base = base;
+    }
+
+    fn read_files(&mut self) -> Vec<(String, String, Vec<String>)> {
+        std::mem::take(&mut self.read_files)
+    }
+
     fn expand_body(&mut self, body: &BodyTree, diags: &mut Diags) -> Option<BodyTree> {
         let mut failed = false;
         let expanded = self.block(body, diags, &mut failed, 0);
@@ -11874,6 +11936,45 @@ impl Expand for BuiltinExpansion {
         out
     }
 }
+
+/// The x86 CPU features `is_x86_feature_detected!` answers, and the id
+/// `busty_cpu_feature` in `std_runtime.c` reads. Both halves are one list in
+/// practice because a corpus case runs every one of them beside rustc's own
+/// answer on the same machine: a bit attached to the wrong name is a red case,
+/// not a `false` nobody notices.
+///
+/// The bits are Intel's, and the ones that describe a state the *operating
+/// system* has to enable (`avx`, `avx2`, `fma`, `f16c`, `avx512f`) are checked
+/// together with `XCR0` by the runtime, which is what `std_detect` does too — a
+/// CPU that has AVX2 and an OS that saves only the first 128 bits of its state
+/// is a machine where executing `vpxor` is a fault, and rustc answers `false`
+/// there.
+#[cfg(feature = "syn-frontend")]
+const CPU_FEATURES: &[(&str, u32)] = &[
+    ("sse", 0),
+    ("sse2", 1),
+    ("sse3", 2),
+    ("ssse3", 3),
+    ("sse4.1", 4),
+    ("sse4.2", 5),
+    ("popcnt", 6),
+    ("aes", 7),
+    ("pclmulqdq", 8),
+    ("movbe", 9),
+    ("cmpxchg16b", 10),
+    ("f16c", 11),
+    ("avx", 12),
+    ("avx2", 13),
+    ("fma", 14),
+    ("bmi1", 15),
+    ("bmi2", 16),
+    ("rdrand", 17),
+    ("rdseed", 18),
+    ("sha", 19),
+    ("adx", 20),
+    ("lzcnt", 21),
+    ("avx512f", 22),
+];
 
 #[cfg(feature = "syn-frontend")]
 fn expand_macro(
@@ -12098,15 +12199,41 @@ fn expand_macro(
         }
         return Some(ExprKind::AddrOfRaw { mutable, inner: Box::new(operand.clone()) });
     }
-    // `is_x86_feature_detected!("avx2")` and its siblings ask the machine the
-    // program *runs* on, so the answer is not a fact about this build. rustc expands
-    // them into a `std_detect` query cached once per process; a compiler that settled
-    // one here would be answering for whichever host happened to compile the crate,
-    // and `false` is as wrong as `true` for a program that prints it. Refused by
-    // name, and the sentence names the question this build *can* answer, because a
-    // reader who wrote this is usually choosing a code path rather than a value.
-    if matches!(path.last().map(String::as_str), Some("is_x86_feature_detected") | Some("is_aarch64_feature_detected")) {
-        refuse(diags, format!("`{dotted}!` asks the machine the program runs on which CPU features it has, and the answer is not known when the crate is compiled: this build has no run-time feature detection, so it refuses the query rather than settling it here (a `cfg!(target_feature = \"…\")` is the question it can answer)"));
+    // `is_x86_feature_detected!("avx2")` asks the machine the program *runs* on
+    // which CPU features it has, so the answer is not a fact about this build. rustc
+    // answers it with a call and not a constant — it expands the macro to
+    // `::std_detect::detect::__is_feature_detected::avx2()`, a routine in the
+    // standard library that runs `cpuid` once per process — and this build answers
+    // it the same way: `__busty_cpu_feature(<id>)` is one `cpuid` in the C runtime
+    // every binary already links, so the answer belongs to the running machine and
+    // not to whichever host compiled the crate. The feature is read here because it
+    // picks the id; a name this runtime does not answer is refused by name rather
+    // than folded to `false`, which would print a different program.
+    if path.last().map(String::as_str) == Some("is_x86_feature_detected") {
+        let Some(feature) = format else {
+            refuse(diags, format!("`{dotted}!` takes one CPU feature name as a string literal, and this call does not have one"));
+            return None;
+        };
+        let Some(id) = CPU_FEATURES.iter().find_map(|(name, id)| (*name == feature).then_some(*id)) else {
+            let names = CPU_FEATURES.iter().map(|(name, _)| format!("`{name}`")).collect::<Vec<_>>().join(", ");
+            refuse(
+                diags,
+                format!("`{dotted}!` names the CPU feature `{feature}`, which this build's run-time detection has no `cpuid` bit for: it answers {names}. Refused rather than folded to `false`, which would build a different program from the one rustc builds"),
+            );
+            return None;
+        };
+        return Some(ExprKind::Call(Box::new(CallExpr {
+            callee: vec!["core".to_owned(), "arch".to_owned(), "x86_64".to_owned(), "__busty_cpu_feature".to_owned()],
+            callee_span: span,
+            type_args: Vec::new(),
+            args: vec![ExprTree { span, kind: ExprKind::Int { value: IntValue::from_i128(i128::from(id)), suffix: Some(IntTy::U32) } }],
+        })));
+    }
+    // The aarch64 sibling asks about a CPU this backend does not emit for: rustc on
+    // an x86_64 target has no such macro at all, so there is no routine to call and
+    // the query is refused by name.
+    if path.last().map(String::as_str) == Some("is_aarch64_feature_detected") {
+        refuse(diags, format!("`{dotted}!` asks about an aarch64 CPU, and this compiler targets x86_64: rustc has no such macro for an x86_64 crate, and this build has no aarch64 run-time detection to call"));
         return None;
     }
     // The whole path, not its last segment: `nosuchmodule::println!` compiled and

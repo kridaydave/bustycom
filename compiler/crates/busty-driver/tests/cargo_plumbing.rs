@@ -621,7 +621,18 @@ fn a_rustdoc_doc_test_line_runs_every_fence() {
          /// ```no_run\n\
          /// let _path = \"https://example.invalid\";\n\
          /// ```\n\
-         pub fn add(a: i64, b: i64) -> i64 { a + b }\n",
+         pub fn add(a: i64, b: i64) -> i64 { a + b }\n\
+         \n\
+         /// A panic the documentation describes rather than runs.\n\
+         ///\n\
+         /// ```no_run\n\
+         /// let n: i64 = 1 / 0;\n\
+         /// ```\n\
+         ///\n\
+         /// ```no_run\n\
+         /// let wrapped: i8 = 127i8 + 1;\n\
+         /// ```\n\
+         pub fn panics() -> i64 { 0 }\n",
     )
     .expect("the crate");
     let (code, _, stderr) = run(&[
@@ -659,13 +670,17 @@ fn a_rustdoc_doc_test_line_runs_every_fence() {
         "human".as_ref(),
     ]);
     assert_eq!(code, Some(0), "the doc stage passes:\n{stderr}");
-    assert!(stdout.contains("running 3 tests"), "one row per fence:\n{stdout}");
+    assert!(stdout.contains("running 5 tests"), "one row per fence:\n{stdout}");
     // rustdoc names a row by the crate root as the line gave it, so the path here
     // is the absolute one this test passed.
     assert!(stdout.contains(" - (line 1) ... ok"), "the inner `//!` fence runs, named as rustdoc names it:\n{stdout}");
     assert!(stdout.contains(" - add (line 7) ... ok"), "an item's fence runs:\n{stdout}");
     assert!(stdout.contains(" - add (line 11) - compile ... ok"), "a `no_run` fence compiles and carries rustdoc's suffix:\n{stdout}");
-    assert!(stdout.contains("test result: ok. 3 passed; 0 failed"), "rustdoc's summary line:\n{stdout}");
+    // rustdoc compiles a fence that describes a panic, and these two are the lints
+    // it leaves allowed: `1 / 0` and an overflow that wraps.
+    assert!(stdout.contains(" - panics (line 18) - compile ... ok"), "a fence holding `1 / 0` compiles:\n{stdout}");
+    assert!(stdout.contains(" - panics (line 22) - compile ... ok"), "a fence holding an overflowing add compiles:\n{stdout}");
+    assert!(stdout.contains("test result: ok. 5 passed; 0 failed"), "rustdoc's summary line:\n{stdout}");
 
     // And a fence that asserts something false fails the stage, with cargo's own
     // exit code for a failed doc test.
@@ -1734,13 +1749,19 @@ fn a_main_return_type_rustc_refuses_is_refused_with_its_sentence() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// A fence that divides by zero is a *failed* fence, and both stages say so:
-/// rustdoc compiles doctests under the deny-by-default `unconditional_panic` lint
-/// and does **not** cap it — `cargo test --doc` prints `error: this operation will
-/// panic at runtime` and `Couldn't compile the test` on rustc 1.99 — and this stage
-/// refuses the fence with the same sentence under `BUSTY003`, its name for that
-/// lint (`conformance/corpus/README.md`). Answering `ok` here would be a verdict
-/// about a program rustc never built.
+/// A fence that divides by zero and lets rustdoc **run** it is a *failed* fence, and
+/// both stages say so: rustdoc compiles doctests with the deny-by-default
+/// `unconditional_panic` lint in force, so `cargo test --doc` prints `error: this
+/// operation will panic at runtime` and `Couldn't compile the test` on rustc 1.100,
+/// and this stage refuses the fence with the same sentence under `BUSTY003`, its name
+/// for that lint (`conformance/corpus/README.md`). Answering `ok` here would be a
+/// verdict about a program rustc never built.
+///
+/// The `no_run` spelling of the same fence is the opposite case, and it is pinned in
+/// `a_rustdoc_doc_test_line_runs_every_fence`: rustdoc allows that lint for a fence it
+/// will not run, so `let n: i64 = 1 / 0;` under `no_run` is `ok` there, and the stage
+/// now compiles it with the same allowance. The line between the two is the `no_run`
+/// word, not the division.
 ///
 /// Two neighbouring facts, so the next reader does not take this pin for more than
 /// it holds. **The lint is not reachable from a fence's attribute at all**: an inner

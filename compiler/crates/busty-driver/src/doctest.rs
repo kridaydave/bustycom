@@ -1265,6 +1265,19 @@ fn compile(work: &Path, snippet: &Snippet, flags: &Flags, index: usize) -> Optio
         .arg(&stem)
         .arg("-o")
         .arg(&binary);
+    // A fence rustdoc will not run is compiled with the two lints that only
+    // report a trap the program would hit at run time at their allowed level:
+    // `no_run` documents a shape, and `let n: i64 = 1 / 0;` under it compiles
+    // there. A fence rustdoc *does* run keeps the lint, because rustc reports the
+    // trap when it would actually happen: the same fence without `no_run` is
+    // `error: this operation will panic at runtime` in both compilers (measured
+    // against rustdoc 1.100 on both spellings, and on `5 % 0`, `a[5]`,
+    // `127i8 + 1` and `-x` on `i8::MIN`, which follow the same rule). A literal
+    // too large for its type (`let x: u8 = 300;`) is an error in both either way,
+    // so the allowance is these two by name and nothing wider.
+    if snippet.attributes.no_run && !snippet.attributes.compile_fail {
+        command.arg("-A").arg("unconditional_panic").arg("-A").arg("arithmetic_overflow");
+    }
     if harness {
         command.arg("--test");
     }
