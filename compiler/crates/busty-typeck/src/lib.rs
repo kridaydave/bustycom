@@ -20866,47 +20866,20 @@ self.is_place(base)
                             // there: `w.bump()` on a `Deref<Target = dyn Poke>`
                             // wrapper must take the `DerefMut` level, and a lookup
                             // of the object type alone finds no row to ask.
-                            let (found, needs_mutable) = match self.representative(search) {
-                                Ty::DynPointee { def: object, .. } => {
-                                    match self
-                                        .res
-                                        .trait_of(object)
-                                        .and_then(|decl| decl.methods.iter().find(|method| method.name == name).map(|method| method.receiver))
-                                    {
-                                        Some(receiver) => (true, matches!(receiver, Some(busty_syntax::ReceiverKind::MutRef))),
-                                        None => (false, false),
-                                    }
-                                }
-                                _ => match self.applicable_method(search, name, span, true) {
-                                    Lookup::Found(found, _) => (true, matches!(found.receiver, Some(busty_syntax::ReceiverKind::MutRef))),
-                                    _ => (false, false),
-                                },
+                            let needs_mutable = match self.representative(search) {
+                                Ty::DynPointee { def: object, .. } => self
+                                    .res
+                                    .trait_of(object)
+                                    .and_then(|decl| decl.methods.iter().find(|method| method.name == name).map(|method| method.receiver))
+                                    .is_some_and(|receiver| matches!(receiver, Some(busty_syntax::ReceiverKind::MutRef))),
+                                _ => matches!(
+                                    self.applicable_method(search, name, span, true),
+                                    Lookup::Found(found, _) if matches!(found.receiver, Some(busty_syntax::ReceiverKind::MutRef))
+                                ),
                             };
                             if needs_mutable && !mutable {
                                 object_needs_mut |= matches!(self.representative(search), Ty::DynPointee { .. });
                                 continue;
-                            }
-                            // A receiver that reached the wrapper by stepping
-                            // through a `&`/`&mut`, with the method found on the
-                            // target: the level runs the wrapper's own `deref`, but
-                            // the expression is still typed as the reference, and
-                            // the call that level builds takes the address of the
-                            // *reference* — `t.method()` on `t: &Wrapper` reads the
-                            // pointer itself as the wrapper's first field. Refused
-                            // by name where the method is found; a lookup that finds
-                            // nothing keeps the diagnostic it had.
-                            if found
-                                && matches!(
-                                    self.representative(receiver_expr.ty),
-                                    Ty::Ref { .. } | Ty::AppRef { .. } | Ty::RefTo { .. }
-                                )
-                            {
-                                refusal(
-                                    self.diags,
-                                    name_span,
-                                    "a method through a user `Deref` on a `&`/`&mut` reference to the wrapper",
-                                );
-                                return Err(());
                             }
                             // `len` and `is_empty` on the target are answered by
                             // the compiler rather than by a declared method, and
