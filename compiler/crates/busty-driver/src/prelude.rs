@@ -6004,6 +6004,12 @@ pub fn names_arch<'a>(texts: impl Iterator<Item = &'a str>) -> bool {
         *word == "arch"
             || (*word).starts_with("__m") && word.len() > 3
             || (*word).starts_with("_mm_")
+            // `is_x86_feature_detected!`'s leaf is declared under
+            // `core::arch::x86_64` and nowhere else, so a crate whose only reach
+            // into the module is the macro keeps it — the item it expands to is a
+            // name the crate never writes, and leaving the module out would refuse
+            // the expansion at a name the program did not spell.
+            || *word == "is_x86_feature_detected"
     })
 }
 
@@ -8215,6 +8221,18 @@ pub fn classify(
         }
         slots
     };
+    // `is_x86_feature_detected!`'s leaf lives with the vector types under
+    // `core::arch::x86_64`, which the floor carries only when the crate reaches it
+    // (`names_arch` keeps it for the macro too). A crate that never reaches it has
+    // no such module, and the slot stays zero, which is what makes a call refuse
+    // rather than compile against a stub.
+    let cpu_feature = module(0, "core")
+        .and_then(|core| module(core, "arch"))
+        .filter(|found| !res.is_unspliced(*found))
+        .and_then(|arch| module(arch, "x86_64"))
+        .filter(|found| !res.is_unspliced(*found))
+        .map(|amd64| item(Some(amd64), "__busty_cpu_feature", false))
+        .unwrap_or(0);
     // `core::cell`'s two operations are the backend's: a load and a store through a
     // shared reference. The other two names in that module are declared and left
     // unbound on purpose, so calling one refuses by name.
@@ -8393,6 +8411,7 @@ pub fn classify(
         (str_from_utf8_unchecked, Intrinsic::StrFromUtf8Unchecked.code()),
         (core_from_utf8_unchecked.unwrap_or(0), Intrinsic::StrFromUtf8Unchecked.code()),
         (env_var_os, Intrinsic::EnvVarOs.code()),
+        (cpu_feature, Intrinsic::CpuFeature.code()),
         (env_args_os, Intrinsic::ArgsOs.code()),
         (env_current_dir, Intrinsic::CurrentDir.code()),
         (thread_join, Intrinsic::ThreadJoin.code()),

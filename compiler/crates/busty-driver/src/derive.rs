@@ -1826,7 +1826,11 @@ fn default_of(shape: &Shape, field: &FieldTree) -> Result<String, Refusal> {
         // constructor this build recognises rather than a path a type answers.
         _ if is_string(&field.ty) => Ok("String::new()".to_owned()),
         _ if is_vec(&field.ty) => Ok("Vec::new()".to_owned()),
-        TySrc::Named(_) | TySrc::Path(_) => Ok(format!("{}::default()", type_path(&field.ty))),
+        // A type applied to arguments (`FlatMap<AnyValueId, AnyValue>`) is the
+        // field's own `Default` exactly as a bare name is: the elided arguments
+        // come from the field's declared type, where the literal lands. rustc's
+        // expansion asks for `Default::default()` and infers all of them.
+        TySrc::Named(_) | TySrc::Path(_) | TySrc::App { .. } => Ok(format!("{}::default()", type_path(&field.ty))),
         other => Err(unsupported(&format!("value for {}", describe(other)))),
     }
 }
@@ -1847,11 +1851,14 @@ fn default_literal(ty: &TySrc) -> Result<String, Refusal> {
     }
 }
 
-/// The path a type was written with, as an expression's prefix.
+/// The path a type was written with, as an expression's prefix: a name applied
+/// to arguments keeps the name and drops the arguments, which the enclosing
+/// expression's own type supplies.
 fn type_path(ty: &TySrc) -> String {
     match ty {
         TySrc::Named(name) => name.clone(),
         TySrc::Path(segments) => segments.join("::"),
+        TySrc::App { name, .. } => name.clone(),
         _ => String::new(),
     }
 }
