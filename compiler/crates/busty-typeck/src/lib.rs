@@ -10897,6 +10897,35 @@ self.is_place(base)
         Ty::Array { elem: ElemTy::Int(IntTy::U8), .. } if debug => {
             TFmtPart::SliceDbg { expr: Box::new(arg), elem: ElemTy::Int(IntTy::U8) }
         }
+        // A `Box<[u8]>` is that same pair once more, owning the block: rustc reaches
+        // it through `impl<T: Debug> Debug for Box<T>` and `[T]`'s own impl, so the
+        // element list is the pointee's and not a rendering of the box. This build
+        // formats `[u8]` and not every slice, so a boxed slice answers exactly where
+        // its pointee would and refuses where the pointee does.
+        Ty::BoxSlice { elem } => {
+            if !debug {
+                let name = format!("[{}]", self.ty_text(elem.ty(self.store)));
+                self.diags.error(
+                    Code::TRAIT_NOT_IMPLEMENTED,
+                    arg.span,
+                    format!("`{name}` doesn't implement `std::fmt::Display`: a slice is formatted with `{{:?}}`"),
+                );
+                return Err(());
+            }
+            match elem {
+                ElemTy::Int(IntTy::U8) => TFmtPart::SliceDbg { expr: Box::new(arg), elem },
+                other => {
+                    let name = self.ty_text(ty);
+                    let _ = other;
+                    refusal(
+                        self.diags,
+                        arg.span,
+                        &format!("formatting a `{name}` with `Debug` (this build formats `Box<[u8]>` and `&[u8]`, not every boxed slice)"),
+                    );
+                    return Err(());
+                }
+            }
+        }
         // A `&str` is the same two words a `&[u8]` slice is —
         // a pointer and a length — so a formatter writes it
         // through the same leaves rather than a second one. A `&mut str` is
@@ -17647,6 +17676,49 @@ self.is_place(base)
                     ),
                 );
                 return Err(());
+            }
+        }
+        // `x.clone()` on a `Box<[T]>`: rustc's `impl<T: Clone> Clone for Box<[T]>`
+        // copies the elements into a **fresh** block, so the clone owns its own
+        // bytes and the original keeps its. The copy is read from the pair the box
+        // holds, where it lies: reading the elements out as a value would copy a
+        // header out of storage the original still frees. A boxed slice has no
+        // per-element clone to call here, so the copy is the bytes of elements that
+        // copy by reading them — an element that owns storage would be two owners
+        // of it, and is refused rather than copied.
+        if name == "clone" && args.is_empty() {
+            if let Ty::BoxSlice { elem } = base_ty {
+                let element = elem.ty(self.store);
+                if self.owns_a_read_value(element) {
+                    refusal(
+                        self.diags,
+                        span,
+                        &format!(
+                            "a `clone` of a box of a slice of `{}` (the copy is a block of the elements' bytes, and an element that owns storage would be two owners of it)",
+                            self.shown(element)
+                        ),
+                    );
+                    return Err(());
+                }
+                let place = match &receiver_expr.kind {
+                    TExprKind::Local(local) => Some(TPlace { local: *local, projections: Vec::new() }),
+                    TExprKind::Read { place } => Some(place.clone()),
+                    _ => None,
+                };
+                let Some(place) = place else {
+                    refusal(
+                        self.diags,
+                        span,
+                        "a `clone` of a box of a slice that is not a place (bind the box to a `let` first, because its elements are copied where they lie)",
+                    );
+                    return Err(());
+                };
+                let view = TExpr {
+                    ty: Ty::Slice { elem, mutable: false },
+                    span,
+                    kind: TExprKind::MakeSlice { place, mutable: false, elem, len: 0 },
+                };
+                return Ok(TExpr { ty: base_ty, span, kind: TExprKind::BoxSliceFrom(Box::new(view)) });
             }
         }
         // `clone` on a tuple is rustc's builtin `Clone`: element by element, which
