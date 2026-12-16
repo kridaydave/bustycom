@@ -1203,9 +1203,15 @@ impl Backend for LlvmBackend {
 
 /// The linker symbol one `static`'s storage has: the crate's prefix and the def,
 /// never the Rust name — two modules may declare the same name, and a static is
-/// one place for the whole program.
-pub(crate) fn global_symbol(item: &CodegenItem<'_>, def: busty_store::DefId) -> String {
-    format!("{}.static.{}", item.prefix, def)
+/// one place for the whole program. A **promoted** temporary has no item behind
+/// it, so its number names it: the checker numbers the promotions of a crate and
+/// the symbol keeps that number, which is what lets two promotions of one value
+/// be two places.
+pub(crate) fn global_symbol(item: &CodegenItem<'_>, global: &busty_store::Global) -> String {
+    match global.promoted {
+        0 => format!("{}.static.{}", item.prefix, global.def),
+        promoted => format!("{}.promoted.{}", item.prefix, promoted),
+    }
 }
 
 /// Every function's address a constant's data holds: a `static` initialised with one,
@@ -1273,6 +1279,7 @@ fn const_data_ir(
     ty: Ty,
     data: &busty_store::ConstData,
     arrays: &mut Vec<(String, Vec<u8>)>,
+    promoted: &mut Vec<String>,
     written: &mut std::collections::HashSet<String>,
 ) -> Result<(String, String), String> {
     use busty_store::{ConstData, ElemTy};
@@ -1291,13 +1298,13 @@ fn const_data_ir(
             // pattern no value of that type has.
             if let Some(niche) = busty_store::elem_niche(elem) {
                 return match inner {
-                    Some(value) => const_data_ir(item, element, value, arrays, written),
+                    Some(value) => const_data_ir(item, element, value, arrays, promoted, written),
                     None => Ok((ty_text.clone(), niche_none_text(item, ty_text.as_str(), niche))),
                 };
             }
             let payload = match inner {
                 Some(value) => {
-                    let (member_ty, member) = const_data_ir(item, element, value, arrays, written)?;
+                    let (member_ty, member) = const_data_ir(item, element, value, arrays, promoted, written)?;
                     format!("{member_ty} {member}")
                 }
                 None => zero_member(item, element),
@@ -1337,7 +1344,7 @@ fn const_data_ir(
                     let field_ty = variant.fields[field];
                     match (chosen, payload.get(field)) {
                         (true, Some(value)) => {
-                            let (member_ty, member) = const_data_ir(item, field_ty, value, arrays, written)?;
+                            let (member_ty, member) = const_data_ir(item, field_ty, value, arrays, promoted, written)?;
                             members.push(format!("{member_ty} {member}"));
                         }
                         _ => members.push(zero_member(item, field_ty)),
@@ -1358,7 +1365,7 @@ fn const_data_ir(
             }
             let mut members = Vec::new();
             for (field_ty, value) in fields.iter().zip(elements) {
-                let (member_ty, member) = const_data_ir(item, *field_ty, value, arrays, written)?;
+                let (member_ty, member) = const_data_ir(item, *field_ty, value, arrays, promoted, written)?;
                 members.push(format!("{member_ty} {member}"));
             }
             Ok((ty_text, format!("{{ {} }}", members.join(", "))))
@@ -1370,7 +1377,7 @@ fn const_data_ir(
             let element_ty = elem_ty(item, elem);
             let mut members = Vec::new();
             for value in elements {
-                let (member_ty, member) = const_data_ir(item, element_ty, value, arrays, written)?;
+                let (member_ty, member) = const_data_ir(item, element_ty, value, arrays, promoted, written)?;
                 members.push(format!("{member_ty} {member}"));
             }
             Ok((ty_text, format!("[{}]", members.join(", "))))
@@ -1385,7 +1392,7 @@ fn const_data_ir(
                 return Ok((ty_text, "zeroinitializer".to_owned()));
             }
             let element_ty = elem_ty(item, elem);
-            let (member_ty, member) = const_data_ir(item, element_ty, value, arrays, written)?;
+            let (member_ty, member) = const_data_ir(item, element_ty, value, arrays, promoted, written)?;
             let members = std::iter::repeat(format!("{member_ty} {member}")).take(len as usize).collect::<Vec<_>>();
             Ok((ty_text, format!("[{}]", members.join(", "))))
         }
@@ -1416,6 +1423,44 @@ fn const_data_ir(
             let label = blob_label(arrays, written, busty_mir::Literal::data(bytes.clone()));
             Ok(("ptr".to_owned(), format!("@{label}")))
         }
+        // `&[a, b]` and `&value` in a `static`: the referent is a constant of its
+        // own, so it becomes a read-only global and the static carries its address.
+        // A literal's bytes are placed above, by the arm that knows they are bytes;
+        // every other constant is placed by the type of the pointee, exactly as a
+        // `static` of that type would be. `&[&str]` is a `{ ptr, i64 }` into an
+        // array of `{ ptr, i64 }` rows, each of which points at its own text.
+        (Ty::Slice { elem, .. }, data) => {
+            let element = elem_ty(item, elem);
+            let (len, members) = array_members_ir(item, element, data, arrays, promoted, written)?;
+            let element_ty = member_ty_ir(item, element);
+            let label = format!("__busty_promoted.{}", promoted.len());
+            promoted.push(format!("@{label} = private unnamed_addr constant [{len} x {element_ty}] [{}]\n", members.join(", ")));
+            Ok(("{ ptr, i64 }".to_owned(), format!("{{ ptr @{label}, i64 {len} }}")))
+        }
+        (Ty::RefTo { pointee, .. }, data) => {
+            let Some(target) = item.pointees.get(pointee as usize).copied() else {
+                return Err("a static whose reference has no pointee row".to_owned());
+            };
+            let (target_ty, target_value) = const_data_ir(item, target, data, arrays, promoted, written)?;
+            let label = format!("__busty_promoted.{}", promoted.len());
+            promoted.push(format!("@{label} = private unnamed_addr constant {target_ty} {target_value}\n"));
+            Ok(("ptr".to_owned(), format!("@{label}")))
+        }
+        // `&S` for a struct or an enum: `Ty::Ref` names its pointee by def.
+        (Ty::Ref { def, mutable: false }, data) => {
+            let (target_ty, target_value) = const_data_ir(item, Ty::Adt(def), data, arrays, promoted, written)?;
+            let label = format!("__busty_promoted.{}", promoted.len());
+            promoted.push(format!("@{label} = private unnamed_addr constant {target_ty} {target_value}\n"));
+            Ok(("ptr".to_owned(), format!("@{label}")))
+        }
+        // `&7` is a `PrimRef`: the same placement one word wide.
+        (Ty::PrimRef { elem, .. }, data) => {
+            let target = elem_ty(item, elem);
+            let (target_ty, target_value) = const_data_ir(item, target, data, arrays, promoted, written)?;
+            let label = format!("__busty_promoted.{}", promoted.len());
+            promoted.push(format!("@{label} = private unnamed_addr constant {target_ty} {target_value}\n"));
+            Ok(("ptr".to_owned(), format!("@{label}")))
+        }
         // A function's address, where the type is the pointer it is: one `ptr` to
         // the function's own symbol, which the linker resolves. An integer target
         // is refused rather than written, because a number in read-only data is an
@@ -1432,6 +1477,46 @@ fn const_data_ir(
         ),
         (other, _) => Err(format!("a `static` of `{}` whose initialiser this backend cannot place", other.name())),
     }
+}
+
+/// The members of an array-shaped constant, written as one IR value apiece for the
+/// promoted global that holds them. A repeated value is written out element by
+/// element, up to a bound: read-only data has no `memset` and a repeat of a
+/// million values is a megabyte of object nothing here asks for.
+fn array_members_ir(
+    item: &CodegenItem<'_>,
+    element: Ty,
+    data: &busty_store::ConstData,
+    arrays: &mut Vec<(String, Vec<u8>)>,
+    promoted: &mut Vec<String>,
+    written: &mut std::collections::HashSet<String>,
+) -> Result<(u64, Vec<String>), String> {
+    use busty_store::ConstData;
+    match data {
+        ConstData::Agg(elements) => {
+            let mut members = Vec::with_capacity(elements.len());
+            for value in elements {
+                let (member_ty, member) = const_data_ir(item, element, value, arrays, promoted, written)?;
+                members.push(format!("{member_ty} {member}"));
+            }
+            Ok((elements.len() as u64, members))
+        }
+        ConstData::Repeat(value, count) => {
+            if *count > 1 << 20 {
+                return Err(format!("a repeated constant of {count} values, which this backend places whole"));
+            }
+            let (member_ty, member) = const_data_ir(item, element, value, arrays, promoted, written)?;
+            Ok((*count, vec![format!("{member_ty} {member}"); *count as usize]))
+        }
+        _ => Err("a `static` holding an array whose value is not an aggregate".to_owned()),
+    }
+}
+
+/// The IR name of one element type, for the promoted array's own type.
+fn member_ty_ir(item: &CodegenItem<'_>, ty: Ty) -> String {
+    let mut text = String::new();
+    irwrite::value_ty(&mut text, item, ty);
+    text
 }
 
 /// A float constant, written with enough decimal digits that its round trip is
@@ -1556,6 +1641,9 @@ impl LlvmBackend {
         // this module emits identically are written once.
         let mut written = std::collections::HashSet::new();
         let mut arrays: Vec<(String, Vec<u8>)> = Vec::new();
+        // A constant a `static` holds the address of: a promoted value nobody can
+        // name, emitted as its own private read-only global.
+        let mut promoted: Vec<String> = Vec::new();
         for literal in &item.mir.literals {
             let label = literal.label();
             if written.insert(label.clone()) {
@@ -1571,8 +1659,8 @@ impl LlvmBackend {
             let Some(global) = item.globals.get(*row as usize) else {
                 return Err(format!("a static names row {row}, which the store does not hold"));
             };
-            let symbol = global_symbol(item, global.def);
-            let (ty, value) = const_data_ir(item, global.ty, &global.value, &mut arrays, &mut written)?;
+            let symbol = global_symbol(item, global);
+            let (ty, value) = const_data_ir(item, global.ty, &global.value, &mut arrays, &mut promoted, &mut written)?;
             if irwrite::is_void(item, global.ty) {
                 // A zero-sized static has no bytes to hold; one does not need any,
                 // and LLVM has no global of a type with no size.
@@ -1580,6 +1668,9 @@ impl LlvmBackend {
                 continue;
             }
             storage.push_str(&format!("@{symbol} = linkonce_odr global {ty} {value}\n"));
+        }
+        for line in &promoted {
+            ir.push_str(line);
         }
         for (label, bytes) in &arrays {
             let escaped = escape_c_bytes(bytes);
@@ -2502,7 +2593,7 @@ impl LlvmBackend {
             if let Some(row) = global_local(item, index as u32) {
                 let global = item.globals.get(row as usize).ok_or_else(|| format!("a static names row {row}, which the store does not hold"))?;
                 ir.push_str(" = getelementptr i8, ptr @");
-                ir.push_str(&global_symbol(item, global.def));
+                ir.push_str(&global_symbol(item, global));
                 ir.push_str(", i64 0\n");
                 continue;
             }
@@ -3516,11 +3607,10 @@ impl LlvmBackend {
                     Rvalue::PopFront(place) => {
                         let (_, len_slot, _, ptr_slot) = vec_words(item, place, &mut temps, &mut ir)?;
                         let option_ty = item.llvm(dest_ty);
-                        let Ty::Option { elem } = dest_ty else {
+                        let Some(payload_ty) = option_payload(item, dest_ty) else {
                             return Err("a first element read into a value that is not an option".to_owned());
                         };
-                        let element_ty = elem_ty(item, elem);
-                        let elem_ty = item.value_llvm(element_ty);
+                        let elem_ty = item.value_llvm(payload_ty);
                         let len = temps.next();
                         irwrite::load_ty(ir, &len, "i64", &len_slot);
                         let empty = temps.next();
@@ -3537,7 +3627,7 @@ impl LlvmBackend {
                         ir.push_str(&format!("  %{value} = load {elem_ty}, ptr %{data}\n"));
                         let rest = temps.next();
                         ir.push_str(&format!("  %{rest} = sub i64 %{len}, 1\n"));
-                        let size = elem_bytes(item, elem).max(1);
+                        let size = ty_shape(item, payload_ty).0.max(1);
                         let from = temps.next();
                         ir.push_str(&format!("  %{from} = getelementptr inbounds {elem_ty}, ptr %{data}, i64 1\n"));
                         let bytes = temps.next();
@@ -3580,10 +3670,13 @@ impl LlvmBackend {
                         ir.push_str(&format!("  %{last} = sub i64 %{len}, 1\n"));
                         let data = temps.next();
                         irwrite::load_ty(ir, &data, "ptr", &ptr_slot);
+                        let Some(payload_ty) = option_payload(item, dest_ty) else {
+                            return Err("a pop into a value that is not an option".to_owned());
+                        };
                         // An element with no bytes has nothing to load: the option's
                         // payload is zero bytes, so the tagged value is the whole
                         // answer and the length is the only thing that changes.
-                        if matches!(dest_ty, Ty::Option { elem } if elem_bytes(item, elem) == 0) {
+                        if ty_shape(item, payload_ty).0 == 0 {
                             let tagged = temps.next();
                             ir.push_str(&format!("  %{tagged} = insertvalue {option_ty} undef, i1 true, 0\n"));
                             ir.push_str(&format!("  store {option_ty} %{tagged}, ptr %l{}\n", dest.0));
@@ -3592,10 +3685,7 @@ impl LlvmBackend {
                             ir.push_str(&format!("{join_bb}:\n"));
                             continue;
                         }
-                        let elem_ty = match dest_ty {
-                            Ty::Option { elem } => item.value_llvm(elem_ty(item, elem)),
-                            _ => return Err("a pop into a value that is not an option".to_owned()),
-                        };
+                        let elem_ty = item.value_llvm(payload_ty);
                         let at = temps.next();
                         ir.push_str(&format!("  %{at} = getelementptr inbounds {elem_ty}, ptr %{data}, i64 %{last}\n"));
                         let value = temps.next();
@@ -5936,6 +6026,17 @@ fn option_niche_tag(
 }
 
 
+/// The value type an option carries, whichever spelling the option came in: the
+/// element itself for an `Option<T>`, and the address `Some` holds for the
+/// niche'd `Option<&T>`.
+fn option_payload(item: &CodegenItem<'_>, option: Ty) -> Option<Ty> {
+    match option {
+        Ty::Option { elem } => Some(elem_ty(item, elem)),
+        Ty::OptRef { elem, mutable, raw } => Some(Ty::optref_payload(elem, mutable, raw)),
+        _ => None,
+    }
+}
+
 /// `None` of an option whose type may have a niche, stored into `dest`: the
 /// pattern no payload value has, or the tagged `{ i1 false, ... }` pair.
 fn store_option_none(
@@ -6518,6 +6619,9 @@ fn type_id_elem(item: &CodegenItem<'_>, elem: ElemTy, out: &mut String) -> Resul
             out.push(')');
         }
         ElemTy::Adt(def) => type_id_adt(item, def, out)?,
+        // `()` spells the same word `Ty::Unit` does, so a `*mut ()`'s id is
+        // `rawmut(unit)` — its own type, not a second name for the unit value.
+        ElemTy::Unit => out.push_str("unit"),
         ElemTy::Str => out.push_str("strref"),
         ElemTy::String => out.push_str("string"),
         ElemTy::Bytes => out.push_str("bytesref"),
@@ -11326,6 +11430,11 @@ fn cast_value(
         // instructions a data pointer's is: nothing at all to a raw pointer, and
         // `ptrtoint` to an integer.
         (Ty::FnItem(_) | Ty::FnPtr(_), Ty::RawPtr { .. }) => return Ok(text.to_owned()),
+        // A function item cast to a function pointer of its own shape is the
+        // address it already is — the operand is `@symbol`, a pointer's value is one
+        // opaque word, and the checker compared the two signatures before admitting
+        // it — so the cast moves nothing.
+        (Ty::FnItem(_), Ty::FnPtr(_)) => return Ok(text.to_owned()),
         (Ty::FnItem(_) | Ty::FnPtr(_), Ty::Int(_)) => {
             irwrite::cast(ir, &temp, "ptrtoint", "ptr", text, &to_llvm)
         }

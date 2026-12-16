@@ -1502,10 +1502,11 @@ pub enum ElemTy {
     RawPtr { pointee: u32, mutable: bool },
     /// `()`: an element of no bytes. It is here for the one shape a function's
     /// address needs — a raw pointer to it, memchr's `type Fn = *mut ();` — so
-    /// `*const ()` is one word whose pointee has no byte to read. A sequence of
-    /// `()` stays refused by name (`Vec<()>` is not an element), and the width a
-    /// slot of this gives is zero, which is the same answer a struct with no field
-    /// already has.
+    /// `*const ()` is one word whose pointee has no byte to read. The width a slot
+    /// of this gives is zero, the same answer a struct with no field has, so a
+    /// sequence of it is the sequence a zero-sized struct's is: `Vec<()>` is 24
+    /// bytes and pushes, indexes and walks like any other, and `[(); N]` is no
+    /// bytes at all.
     Unit,
     /// A function pointer as an element: `[fn(i32) -> i32; 2]`, `Vec<fn(..)>`,
     /// `Option<fn(..)>`, by the row in [`Store::fn_ptrs`] that holds its
@@ -2322,6 +2323,15 @@ pub fn elem_size(elem: ElemTy, layouts: &[(DefId, AdtLayout)], tuples: &[Box<[Ty
                 Some(ty) => size_of(*ty, layouts, tuples, pointees),
                 None => 8,
             },
+            // A reference element is its row's own type — one word, or the pair a
+            // `&CStr` is — and never a container: answering 24 here made
+            // `Option<&T>` over a sequence element 32 bytes while both backends
+            // spelled it `{ i1, ptr }`, so a copy of one read and wrote 16 bytes
+            // past its own slot.
+            ElemTy::RefTo(pointee) => match pointees.get(pointee as usize) {
+                Some(ty) => size_of(*ty, layouts, tuples, pointees),
+                None => 8,
+            },
             // A vector is three words whatever it holds.
             _ => 24,
         },
@@ -2338,6 +2348,11 @@ pub fn elem_align(elem: ElemTy, layouts: &[(DefId, AdtLayout)], tuples: &[Box<[T
                 None => 1,
             },
             ElemTy::RawPtr { pointee, .. } => match pointees.get(pointee as usize) {
+                Some(ty) => align_of(*ty, layouts, tuples, pointees),
+                None => 8,
+            },
+            // A reference element is aligned as its row is, on `elem_size`'s rule.
+            ElemTy::RefTo(pointee) => match pointees.get(pointee as usize) {
                 Some(ty) => align_of(*ty, layouts, tuples, pointees),
                 None => 8,
             },
@@ -2394,6 +2409,10 @@ pub fn elem_niche(elem: ElemTy) -> Option<Niche> {
         // table; the data word is the one that may not be null.
         ElemTy::Str | ElemTy::Bytes | ElemTy::Dyn { .. } => Some(Niche::NULL_WORD),
         ElemTy::FnPtr(_) => Some(Niche::NULL_WORD),
+        // A reference *element* is an address as well — a `Vec<&T>`'s slot holds
+        // one — so the option of one is that address and its `None` is the null
+        // word, exactly as the `&str` and `&dyn Trait` rows above already answer.
+        ElemTy::Ref { .. } | ElemTy::RefTo(_) => Some(Niche::NULL_WORD),
         ElemTy::Char => Some(Niche { at: 0, size: 4, value: 0x11_0000 }),
         _ => None,
     }
@@ -2852,13 +2871,20 @@ pub enum ConstData {
     FnAddr(DefId),
 }
 
-/// One module-level `static` with real storage: its declared type and the value
-/// it is initialised with.
+/// One `static` with real storage: its declared type and the value it is
+/// initialised with.
 #[derive(Clone, Debug)]
 pub struct Global {
+    /// The item behind the storage. For a promoted temporary this is `0` and
+    /// names nothing: there is no source item, only a `&` on a constant value.
     pub def: DefId,
     pub ty: Ty,
     pub value: ConstData,
+    /// A **promoted** temporary: a constant value a `&` borrow put in read-only
+    /// data rather than a frame, which is what makes that reference `'static`.
+    /// It is the row's own index plus one, so two promotions of the same value
+    /// are two places, and `0` is a `static` the source declared.
+    pub promoted: u32,
 }
 
 #[derive(Clone, Debug)]
@@ -3282,14 +3308,28 @@ impl Store {
 
     /// Give a `static` storage, or answer the row it already has. A static is
     /// evaluated once, where it is declared; a second reader names the same row.
+    /// A promoted temporary has no item to be counted by, so every promotion is
+    /// its own row.
     pub fn add_global(&mut self, global: Global) -> u32 {
-        match self.global_of(global.def) {
-            Some(index) => index,
-            None => {
+        match global.promoted {
+            0 => match self.global_of(global.def) {
+                Some(index) => index,
+                None => {
+                    self.globals.push(global);
+                    (self.globals.len() - 1) as u32
+                }
+            },
+            _ => {
                 self.globals.push(global);
                 (self.globals.len() - 1) as u32
             }
         }
+    }
+
+    /// The number the next promoted temporary takes, so its row is the only one
+    /// with that number.
+    pub fn next_promoted(&self) -> u32 {
+        self.globals.len() as u32 + 1
     }
 
     pub fn push_hir(&mut self, node: HirNode) -> HirId {

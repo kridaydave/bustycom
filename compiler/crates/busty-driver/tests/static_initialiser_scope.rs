@@ -113,6 +113,7 @@ fn main() {
     );
 }
 
+
 /// A function's address cast to a raw pointer inside a folded initialiser is the
 /// symbol it already is, and the emitter places it in a raw pointer slot exactly as
 /// it places one in a `fn` pointer slot. This is `memchr`'s dispatch verbatim:
@@ -138,3 +139,4 @@ fn main() {
     );
     assert_eq!(stdout, "false\n", "the address is placed and read back non-null:\n{stderr}");
 }
+=======
