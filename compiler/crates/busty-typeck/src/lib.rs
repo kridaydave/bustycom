@@ -19420,6 +19420,22 @@ self.is_place(base)
                     kind: TExprKind::Call { callee, inst: Vec::new(), args: vec![arg, radix] },
                 });
             }
+            // `char::escape_debug`: rustc answers `core::char::EscapeDebug`, the
+            // walk of `char`s the scalar's `Debug` spelling is made of. It takes
+            // the receiver by value, as rustc's `const fn` does, and its answer
+            // is the floor's own type — built by `EscapeDebug::from_char`, the
+            // way `chars()` reads `Chars::from_text`.
+            Ty::Char if name == "escape_debug" && args.is_empty() => {
+                let Some(escape) = self.res.builtins.char_escape_debug else { return Err(()) };
+                let Lookup::Found(method, inst) = self.applicable_method(Ty::Adt(escape), "from_char", span, false) else {
+                    return Err(());
+                };
+                let sig = self.shape_of_sig(&method.sig, &inst);
+                let Some(param) = sig.params.first().copied() else { return Err(()) };
+                let arg = self.coerce(span, param, receiver_expr)?;
+                self.check_own_bounds(&method, &inst, span)?;
+                return Ok(TExpr { ty: sig.ret, span, kind: TExprKind::Call { callee: method.def, inst, args: vec![arg] } });
+            }
             // `char::is_lowercase` / `is_uppercase` / `is_alphanumeric`: the
             // floor's predicates over the same blocks its case mappings cover
             // (see `core::fmt::is_lowercase_char` for the named divergence).

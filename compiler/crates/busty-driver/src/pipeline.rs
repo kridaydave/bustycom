@@ -1766,7 +1766,7 @@ Result::Err(_) => Result::Err(ParseError { code: 1 }),
 /// a `&str`), so a sequence that does not decode reads as the
 /// replacement character one byte at a time rather than being
 /// re-validated.
-fn decode_at(text: &str, at: usize) -> (char, usize) {
+pub fn decode_at(text: &str, at: usize) -> (char, usize) {
 let bytes = text.as_bytes();
 let b0 = bytes[at] as u32;
 let (len, first) = if b0 < 0x80 {
@@ -2298,6 +2298,55 @@ if value < 0x80 {
 3
 } else {
 4
+}
+}
+/// One scalar's `Debug` spelling appended to `out`, the way a text's
+/// first scalar is spelled. A `char`'s escape takes no context — rustc's
+/// `char::escape_debug` asks the same question of one scalar that
+/// `str::escape_debug` asks of a text's first — which is why the two
+/// share [`escape_into`], and why `core::char::EscapeDebug` below reads
+/// this rather than a table of its own.
+pub fn escape_char_into(out: &mut String, c: char) {
+escape_into(out, c, true);
+}
+}
+/// `core::char`: the one method a lexer asks a scalar for — its `Debug`
+/// spelling — as the walk of `char`s rustc's `char::escape_debug` answers.
+///
+/// `EscapeDebug` here is a text rather than rustc's source-and-args pair:
+/// a scalar's escape does not depend on what follows it, so the whole
+/// answer is known in `from_char`, and each step hands back one `char` of
+/// it. That is what `String::extend` absorbs (`repr.extend(ch.escape_debug())`
+/// in `proc-macro2`), and what `Display` prints without quotes.
+pub mod char {
+pub struct EscapeDebug {
+text: String,
+index: usize,
+}
+impl EscapeDebug {
+/// The constructor `c.escape_debug()` reads, spelled by the checker the
+/// way `Chars::from_text` is.
+pub fn from_char(scalar: char) -> EscapeDebug {
+let mut text = String::new();
+crate::core::str::escape_char_into(&mut text, scalar);
+EscapeDebug { text, index: 0 }
+}
+}
+impl Iterator for EscapeDebug {
+type Item = char;
+fn next(&mut self) -> Option<char> {
+if self.index >= self.text.len() {
+return None;
+}
+let (scalar, len) = crate::core::str::decode_at(self.text.as_str(), self.index);
+self.index += len;
+Some(scalar)
+}
+}
+impl crate::core::fmt::Display for EscapeDebug {
+fn fmt(&self, f: &mut crate::core::fmt::Formatter) -> crate::core::fmt::Result {
+f.write_str(self.text.as_str());
+crate::core::fmt::Result::Ok(())
 }
 }
 }"#;
