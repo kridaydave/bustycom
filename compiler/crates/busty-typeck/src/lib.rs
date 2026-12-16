@@ -982,6 +982,12 @@ pub enum TExprKind {
     /// always the borrowed slice: a `Vec`'s buffer and an array by value are the
     /// next unit.
     BoxSliceFrom(Box<TExpr>),
+    /// A `Box<[T; N]>` where a `Box<[T]>` is wanted: rustc's unsizing of an owning
+    /// pointer. The box already owns one block of `N` elements, so the conversion
+    /// is the address it holds beside the length its *type* fixes — nothing is
+    /// allocated, copied or freed, and the pair is the block's one owner where the
+    /// box was.
+    BoxUnsize { value: Box<TExpr>, len: u64 },
     /// `Box::from(text)`: the boxed string, built from a `&str` view — one block
     /// holding a copy of the text's bytes, and the pair of words that owns it. The
     /// same allocation the boxed slice makes, over text rather than a slice.
@@ -2185,6 +2191,7 @@ fn shift_expr(expr: &mut TExpr) {
         | TExprKind::BoxSliceFrom(inner)
         | TExprKind::BoxStrFrom(inner)
         | TExprKind::VecFromSlice(inner) => shift_expr(inner),
+        TExprKind::BoxUnsize { value, .. } => shift_expr(value),
         TExprKind::BoxTake { place } => shift_place(place),
         TExprKind::Call { args, .. } => args.iter_mut().for_each(shift_expr),
         TExprKind::CallValue { callee, args } => {
@@ -6022,6 +6029,21 @@ impl<'a> Checker<'a> {
                         Some(Ty::Array { elem: got, .. }) if got == want
                     ) {
                         return Ok(self.representative(ty));
+                    }
+                }
+                // A `Box<[T; N]>` where a `Box<[T]>` is wanted: the value keeps its
+                // own type here so `coerce` can unsize it, for the same reason the
+                // array reference above keeps `&[T; N]`. The two are one rule over
+                // two pointers — a reference and an owning box — and the length
+                // that differs is the array's in both.
+                if let (Ty::BoxSlice { elem: want }, Ty::Box(row)) =
+                    (self.representative(expected), self.representative(ty))
+                {
+                    let pointee = self.store.pointee_of(row).map(|inner| self.representative(inner));
+                    if let Some(Ty::Array { elem: got, .. }) = pointee {
+                        if self.unify_elem(got, want).is_some() {
+                            return Ok(self.representative(ty));
+                        }
                     }
                 }
                 // A shared borrow of what the value holds where a mutable one was
@@ -14119,10 +14141,25 @@ self.is_place(base)
         let view = matches!(self.representative(want), Ty::Str)
             || (matches!(self.representative(value.ty), Ty::RefTo { .. })
                 && matches!(self.representative(want), Ty::Slice { .. }));
-        match view {
+        // A body answering `Box<[T]>` from a `Box<[T; N]>` is the same unsizing
+        // the annotation and the call argument make. It has to happen here rather
+        // than be left to the caller's coercion: the one-word box returned where
+        // the signature promises the two-word pair hands back a length read out of
+        // whatever followed the address — a program that prints, and prints a
+        // number that means nothing.
+        match view || self.unsizes_a_box(want, value.ty) {
             true => self.coerce(span, want, value),
             false => Ok(value),
         }
+    }
+
+    /// Whether a value of `have` is a `Box<[T; N]>` that the position's `Box<[T]>`
+    /// unsizes: the one coercion an owning pointer makes. The sites that have to
+    /// keep the value's own type so `coerce` can convert it (`expect`) and the ones
+    /// that convert it where no `coerce` runs (a body's tail, an assignment) ask
+    /// this one question, so the shape has one name rather than three.
+    fn unsizes_a_box(&self, want: Ty, have: Ty) -> bool {
+        matches!(self.representative(want), Ty::BoxSlice { .. }) && matches!(self.representative(have), Ty::Box(_))
     }
 
     fn coerce(&mut self, span: Span, expected: Ty, found: TExpr) -> Result<TExpr, ()> {
@@ -14310,6 +14347,28 @@ self.is_place(base)
                     ty: expected,
                     span,
                     kind: TExprKind::MakeSlice { place, mutable: want_mut, elem: want, len },
+                })
+            }
+            // A `Box<[T; N]>` where a `Box<[T]>` is wanted: rustc's unsizing of an
+            // owning pointer, and the arm above one pointer over. The box already
+            // owns one block of `N` elements, so the conversion writes the length
+            // its type fixes beside the address it holds — nothing moves, nothing
+            // is copied, and the block's one owner is the pair. The elements are
+            // the same question as the reference's (`Box<[u8; 3]>` into a
+            // `Box<[u16]>` is E0308), and a box already holding a slice is its own
+            // two words and has nothing to unsize.
+            (Ty::BoxSlice { elem: want }, Ty::Box(row)) => {
+                let pointee = self.store.pointee_of(row).map(|inner| self.representative(inner));
+                let Some(Ty::Array { elem: got, len }) = pointee else {
+                    return self.mismatch(span, expected, self.representative(found.ty));
+                };
+                let Some(elem) = self.unify_elem(got, want) else {
+                    return self.mismatch(span, expected, self.representative(found.ty));
+                };
+                Ok(TExpr {
+                    ty: Ty::BoxSlice { elem },
+                    span,
+                    kind: TExprKind::BoxUnsize { value: Box::new(found), len },
                 })
             }
             // `&mut String` where a `&mut str` is wanted: rustc's `DerefMut`, the
@@ -34663,6 +34722,13 @@ self.function_item_of(segments)
                 for (at, element) in elements.iter().enumerate() {
                     let hint = wanted_members.as_ref().and_then(|list| list.get(at)).copied();
                     let one = self.check_expr(element, hint)?;
+                    // A boxed array where the element's place wants a boxed slice
+                    // coerces in place, as it does in a `let`: the tuple holds the
+                    // pair, not the one-word box.
+                    let one = match hint {
+                        Some(want) if self.unsizes_a_box(want, one.ty) => self.coerce(span, want, one)?,
+                        _ => one,
+                    };
                     members.push(self.representative(one.ty));
                     checked.push(one);
                 }
@@ -36774,6 +36840,16 @@ self.function_item_of(segments)
                             }
                         }
                         let value = self.check_expr(value, Some(place_ty))?;
+                        // An assignment is a coercion site, and the one conversion
+                        // this build makes here is the box's: `a = Box::new([1u8, 2])`
+                        // on a `Box<[u8]>` binding writes the two-word pair. Without
+                        // it the one-word box is stored where the pair is expected,
+                        // and every later read of the length reads whatever followed
+                        // the address.
+                        let value = match self.unsizes_a_box(place_ty, value.ty) {
+                            true => self.coerce(span, place_ty, value)?,
+                            false => value,
+                        };
                         // `s.name = s.other` (and `s.name = s.name`): the write
                         // copies a value out of the very holder it writes into, so
                         // the old slot's release would free a buffer the new value
@@ -38662,6 +38738,7 @@ impl Finalize<'_> {
             // became; the value they name needs no further checking.
             TExprKind::FnItem(_) => {}
             TExprKind::BoxNew(inner) | TExprKind::BoxRetype(inner) | TExprKind::BoxSliceFrom(inner) | TExprKind::BoxStrFrom(inner) | TExprKind::VecFromSlice(inner) => self.expr(inner, false),
+            TExprKind::BoxUnsize { value, .. } => self.expr(value, false),
             TExprKind::BoxTake { .. } => {}
             TExprKind::CoerceFnPtr(inner) => self.expr(inner, false),
             TExprKind::CallValue { callee, args } => {

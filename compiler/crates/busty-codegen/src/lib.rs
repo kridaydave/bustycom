@@ -392,6 +392,7 @@ impl<'a> CodegenItem<'a> {
                     | Rvalue::Unary(_, operand)
                     | Rvalue::Heap(operand)
                     | Rvalue::BoxSliceFrom(operand)
+                    | Rvalue::BoxUnsize { value: operand, .. }
                     | Rvalue::VecFromSlice(operand)
                     | Rvalue::MakeDyn { value: operand, .. } => vec![operand],
                     Rvalue::CStrBox(_) | Rvalue::CStrBytes(_) => Vec::new(),
@@ -3391,6 +3392,18 @@ impl LlvmBackend {
                         let filled = temps.next();
                         ir.push_str(&format!("  %{filled} = insertvalue {{ ptr, ptr }} %{pair}, ptr @{table}, 1\n"));
                         ir.push_str(&format!("  store {{ ptr, ptr }} %{filled}, ptr %l{}\n", dest.0));
+                    }
+                    // `Box<[T; N]>` where a `Box<[T]>` was wanted: the address the
+                    // box holds beside the array's own length. Nothing is allocated
+                    // and nothing is copied — the word the box owns becomes the
+                    // pair's data word, so one block still has one owner.
+                    Rvalue::BoxUnsize { value, len } => {
+                        let (word, _) = value_of(item, value, &mut temps, &mut ir)?;
+                        let pair = temps.next();
+                        ir.push_str(&format!("  %{pair} = insertvalue {{ ptr, i64 }} poison, ptr {word}, 0\n"));
+                        let filled = temps.next();
+                        ir.push_str(&format!("  %{filled} = insertvalue {{ ptr, i64 }} %{pair}, i64 {len}, 1\n"));
+                        ir.push_str(&format!("  store {{ ptr, i64 }} %{filled}, ptr %l{}\n", dest.0));
                     }
                     Rvalue::Discriminant(place) => {
                         let (pointer, ty) = place_address(item, place, &mut temps, &mut ir)?;
