@@ -332,10 +332,10 @@ their helper attributes.
 `host/bustc-abi` for a `bustc`-built crate: calling the crate's expander needs an
 entry point the loader can name, and the generated one is emitted `internal` under a
 def-id symbol — there is no exported-name channel for it yet. Two walls stand behind
-that one: `extern "C"` functions are refused by this build (so the entry point's ABI
-has to be scalar-only and documented), and `core::slice::from_raw_parts` is refused
-(so a caller's buffer is reached by raw pointer arithmetic, which this build does
-support). The surface itself is exercised inside the dylib today: the derive's body
+that one: `extern "C"` functions are refused by this build, so the entry point's ABI
+has to be scalar-only and documented. The buffer is not a wall any more:
+`core::slice::from_raw_parts` is built, so a caller's bytes are a slice the callee
+can read rather than a length walked by pointer arithmetic. The surface itself is exercised inside the dylib today: the derive's body
 typechecks against real token trees and would read its own input, which is what
 `compiler/crates/busty-driver/tests/proc_macro_crate.rs` builds and what the crate
 `compiler/slice/derive` will be built with once the call path exists.

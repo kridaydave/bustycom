@@ -243,7 +243,6 @@ float_method_sqrt.rs	BUSTY002	a float method this build does not implement (`sqr
 system_time_now_refused.rs	BUSTY002	a call to `SystemTime::now`
 trim_view_of_local.rs	BUSTY002	a returned borrow of a place this function owns
 trim_view_of_temporary.rs	BUSTY002	a returned borrow of a place this function owns
-std_slice_from_raw_parts.rs	BUSTY002	a path to `std::slice::from_raw_parts` is not implemented in this build
 static_mismatch_widening.rs	E0308	mismatched types: expected `i64`, found `u8`
 static_mismatch_text.rs	E0308	mismatched types: expected `i64`, found `&str`
 static_negated_unsigned.rs	E0600	cannot apply unary operator `-` to type `u32`
@@ -271,3 +270,4 @@ impl_foreign_trait_uncovered_parameter.rs	E0210	must be covered by another type 
 impl_foreign_trait_no_local_type.rs	E0210	must be used as an argument to some local type
 field_through_user_deref_missing.rs	E0609	no field `y` on type `W`
 field_through_user_deref_move.rs	E0507	cannot move out of dereference of `W`
+index_temporary_get_unchecked.rs	BUSTY002	an index into a temporary value
