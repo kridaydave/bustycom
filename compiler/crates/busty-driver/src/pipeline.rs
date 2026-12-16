@@ -12877,6 +12877,7 @@ mod tests {
             Default::default(),
             &Default::default(),
             &[],
+            &[],
             &mut s.diags,
         );
         res.mark_unspliced(&crate::prelude::omitted(&demanded));
