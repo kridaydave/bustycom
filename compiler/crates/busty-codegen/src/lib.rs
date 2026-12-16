@@ -1389,7 +1389,12 @@ fn const_data_ir(
         // the function's own symbol, which the linker resolves. An integer target
         // is refused rather than written, because a number in read-only data is an
         // address that is wrong the moment the program is linked.
-        (Ty::FnPtr(_), ConstData::FnAddr(def)) => Ok(("ptr".to_owned(), format!("@{}", item.symbol_at(*def)))),
+        // A function's address is one word whether the slot is a `fn` pointer or a
+        // raw one: `AtomicPtr::<()>` — memchr's dispatch — holds a `*mut ()` field
+        // initialised with `detect as *mut ()`, and the relocation is the same.
+        (Ty::FnPtr(_) | Ty::RawPtr { .. }, ConstData::FnAddr(def)) => {
+            Ok(("ptr".to_owned(), format!("@{}", item.symbol_at(*def))))
+        }
         (Ty::Int(_), ConstData::FnAddr(_)) => Err(
             "a `static` of an integer whose initialiser is a function's address (rustc places the address; this build places an address only in a `fn` pointer)"
                 .to_owned(),

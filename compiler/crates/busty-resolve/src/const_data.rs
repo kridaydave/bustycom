@@ -12,7 +12,7 @@
 //! accepts must be one rustc evaluates the same way.
 
 use busty_store::{AdtKind, ConstData, DefId, ElemTy, FieldName, IntTy, Store, Ty};
-use busty_syntax::{BodyTree, ExprKind, ExprTree, StmtForm, UnOp};
+use busty_syntax::{BodyTree, ExprKind, ExprTree, StmtForm, TySrc, UnOp};
 
 use crate::{LenMiss, LenVal, ModuleId, Namespace, Resolution};
 
@@ -450,6 +450,18 @@ fn expr(
         ExprKind::Cast(cast) => {
             let folded = (|| {
                 let value = expr(store, res, ctx, &cast.value, env, seen, depth)?;
+                // A function's address cast to a pointer or an integer is the
+                // symbol it already is, and `FnAddr` is what the emitter places a
+                // relocation for: a number here would be an address that is wrong at
+                // link time. `memchr` writes `detect as *mut ()` in a `static`'s
+                // initialiser, which is this arm; the module-level spelling of the
+                // same thing has been a value since a function's address became one.
+                if matches!(value, ConstData::FnAddr(_)) {
+                    return match cast.ty {
+                        TySrc::Ptr { .. } | TySrc::Int(_) => Ok(value),
+                        _ => Err(LenMiss::Refused("a function's address cast to that type".to_owned())),
+                    };
+                }
                 let value = len_of(&value).ok_or_else(|| LenMiss::Refused("an operand that is not a number".to_owned()))?;
                 let target = cast_int(&cast.ty).unwrap_or(ctx.hint);
                 crate::len_cast(value, &cast.ty).and_then(|value| typed(value, target))
