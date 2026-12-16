@@ -262,9 +262,11 @@ lowering. rustc's other `unsafe`-only surface — `unsafe fn`, `union`, `static
 mut` — is still refused by name, so nothing else is silently admitted.
 
 **Raw pointers go over the layout that already exists.** `*const T` / `*mut T`
-for a number, a `bool`, a struct or an enum is one word, an element is addressed by
-its own size, and `as` converts between a pointer and an integer, between
-pointers, and from a reference. The arithmetic a real crate writes is carried as
+for a number, a `bool`, a struct, an enum or `()` is one word — a zero-sized
+pointee is C's `void*`, and nothing about the width asks it for a layout, where a
+pointer to a slice carries the slice's own pair of words instead — an element is
+addressed by its own size, and `as` converts between a pointer and an integer,
+between pointers, and from a reference. The arithmetic a real crate writes is carried as
 methods, not as operators: `p.add(n)` / `p.sub(n)` take a `usize`, `p.offset(n)` /
 `p.wrapping_offset(n)` an `isize`, `p.wrapping_add(n)` and `p.offset_from(q)`
 answer, and `p.is_null()`, `p.addr()`, `p.cast::<T>()`, `p.cast_const()`,

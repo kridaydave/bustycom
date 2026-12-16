@@ -354,24 +354,39 @@ fn expr(
                 _ => Err(LenMiss::Refused("a dereference of a value that is not a literal's bytes".to_owned())),
             }
         }
-        // A reference to anything but a literal's bytes has nowhere to point: this
-        // build places byte literals in read-only data and nothing else. A
-        // reference to a named constant or static is rustc's own E0013 and says so.
-        ExprKind::Ref { inner, .. } => {
-            let names_a_place = match &inner.kind {
+        // `&value` in a `static`: the value is folded here and the *type* is what
+        // says the address — a `&[&str]` is a pointer and a length, a `&[i64]` the
+        // same, a `&i64` one word — so the fold carries the value and the emitter
+        // places it in read-only data (as it already does for a literal's bytes).
+        // rustc promotes such a reference out of the temporary it was written in;
+        // here the promoted value *is* the initialiser, so nothing is built at run
+        // time and nothing can dangle.
+        //
+        // A reference to a *name* stays refused: `&SOME_CONST` asks for the address
+        // of a constant this evaluation only has the value of, and `&SOME_STATIC`
+        // asks for another global's address, which is a relocation this build does
+        // not emit. A `&mut` promises a place to write, and read-only data is not
+        // one.
+        ExprKind::Ref { inner, mutable: false } => {
+            let names_a_static = match &inner.kind {
                 ExprKind::Path(payload) => payload
                     .segments
                     .last()
                     .and_then(|name| res.lookup_value(store, ctx.module, name))
                     .and_then(|def| res.value_item(def))
-                    .is_some(),
+                    .is_some_and(|item| item.is_static),
                 _ => false,
             };
-            Err(LenMiss::Refused(match names_a_place {
-                true => "a reference to a constant or static this build cannot place in read-only data".to_owned(),
-                false => "a reference to a temporary (only a byte literal's bytes can be placed in read-only data)".to_owned(),
-            }))
+            // `&SOME_STATIC` asks for another global's address, which is a
+            // relocation this build does not emit; rustc's own `&CONST` is not that
+            // question — a constant has no storage, so each use is a promoted copy
+            // of its value, which is what folding it here places.
+            if names_a_static {
+                return Err(LenMiss::Refused("a reference to a static this build cannot place in read-only data".to_owned()));
+            }
+            expr(store, res, ctx, inner, env, seen, depth)
         }
+        ExprKind::Ref { mutable: true, .. } => Err(LenMiss::Refused("a mutable reference".to_owned())),
         // A parameter or a `let` binding of this evaluation, and — when the name
         // is not one — a module-level constant or a unit variant such as `None`.
         ExprKind::Path(payload) if payload.segments.len() == 1 => {

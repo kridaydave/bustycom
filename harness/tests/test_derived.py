@@ -2477,6 +2477,92 @@ class GateLaneToolTest(unittest.TestCase):
         self.assertIn("not a gate", result.stdout,
                       "the failure does not say why the lane cannot skip the test instead")
 
+    def install_on(self, install_tries, sources=None):
+        """Run the function where `sudo` works and `apt-get install` fails first N times.
+
+        `sources` records every `apt-get` invocation, so a case can assert what the function
+        refreshed as well as whether it succeeded: on 15 Dec a *global* update ahead of the
+        install failed on the Microsoft repository's 403 and took the whole compiler lane
+        with it, before a single crate was compiled.
+        """
+        shim = tempfile.mkdtemp(prefix="lane-apt-")
+        self.addCleanup(shutil.rmtree, shim, ignore_errors=True)
+        state = os.path.join(shim, "tries")
+        log = os.path.join(shim, "apt.log")
+        with open(state, "w", encoding="utf-8") as f:
+            f.write(str(install_tries))
+        for name, body in (
+                ("sudo", "#!/bin/sh\n[ \"$1\" = -n ] && exit 0\nexec \"$@\"\n"),
+                ("apt-get", textwrap.dedent("""\
+                    #!/bin/sh
+                    echo "$@" >> "%s"
+                    case " $* " in
+                      *" install "*)
+                        n=$(cat "%s")
+                        if [ "$n" -gt 0 ]; then echo $((n - 1)) > "%s"; exit 100; fi
+                        # The install "succeeds": put a valgrind on PATH for `command -v`.
+                        printf '#!/bin/sh\\necho valgrind-3.22.0\\n' > "%s/valgrind"
+                        chmod +x "%s/valgrind"
+                        exit 0 ;;
+                    esac
+                    exit 0
+                    """ % (log, state, state, shim, shim))),
+        ):
+            path = os.path.join(shim, name)
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(body)
+            os.chmod(path, 0o755)
+        # A curated PATH, because this *host* has valgrind and `/usr/bin` on PATH would
+        # short-circuit the function before it installed anything. The stubs need only
+        # `cat` and `chmod` from the system.
+        tools = os.path.join(shim, "tools")
+        os.mkdir(tools)
+        for needed in ("cat", "chmod"):
+            os.symlink(shutil.which(needed), os.path.join(tools, needed))
+        script = self.function() + "\nensure_valgrind\n"
+        done = subprocess.run([shutil.which("bash"), "-c", script], capture_output=True,
+                              text=True, env=dict(os.environ, PATH=shim + ":" + tools),
+                              timeout=60)
+        invocations = open(log, encoding="utf-8").read() if os.path.exists(log) else ""
+        return done, invocations
+
+    def test_a_healthy_image_installs_without_refreshing_anything(self):
+        """The lists an image ships are enough for a Ubuntu package, so nothing is refreshed.
+
+        This is the regression: a global `apt-get update` fails whenever any configured
+        source is unhealthy, and the hosted image carries third-party repositories this lane
+        never uses. One of them answering 403 reddened `selftest` on every pull request.
+        """
+        done, invocations = self.install_on(0)
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertNotIn("update", invocations,
+                         "the lane refreshes package lists before trying the install, so a "
+                         "third-party repository's failure reddens it: %r" % invocations)
+        self.assertIn("install", invocations)
+
+    def test_an_image_that_lacks_it_refreshes_ubuntu_only(self):
+        """When the install does need a refresh, the refresh excludes other repositories."""
+        done, invocations = self.install_on(1)
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertIn("update", invocations)
+        update = [line for line in invocations.splitlines() if "update" in line]
+        self.assertEqual(len(update), 1, "more than one refresh: %r" % invocations)
+        self.assertIn("Dir::Etc::sourceparts=-", update[0],
+                      "the fallback refresh still reads every configured repository, so one "
+                      "third-party 403 can still kill the lane: %r" % update[0])
+        self.assertIn("ubuntu.sources", update[0],
+                      "the fallback refresh does not name the list it reads, so it is not "
+                      "restricted to Ubuntu's own archive: %r" % update[0])
+
+    def test_a_package_that_cannot_be_had_fails_naming_the_rows(self):
+        """It still fails rather than passing quietly, and it says the rows went unchecked."""
+        done, _ = self.install_on(2)
+        self.assertEqual(done.returncode, 2, done.stdout + done.stderr)
+        self.assertIn("::error::", done.stdout)
+        self.assertIn("valgrind", done.stdout)
+        self.assertIn("did not produce it", done.stdout)
+        self.assertIn("not a gate", done.stdout)
+
 
 class PeakLaneTest(unittest.TestCase):
     """`memory` is scoped to changes that can move the compiler's own peak, and it is
@@ -3220,6 +3306,26 @@ class LaneOrderTest(unittest.TestCase):
                               "`%s` is required and needs `%s`, which no merge waits on: an ordering "
                               "that makes a required lane wait on an unrequired one is the starvation "
                               "this rule removes, in the other direction" % (name, need))
+
+    def test_the_arm_is_written_after_the_lanes_that_decide_landings(self):
+        """Definition order is the tie-break when several jobs become eligible at once.
+
+        `needs` decides *eligibility*; it does not decide who wins a runner when a run's
+        `build` succeeds and this lane, `selftest` and `memory` all become runnable in the
+        same second. GitHub dispatches those in the order the jobs are written, and measured
+        on 15 Dec over the 38 runs where both the arm and `selftest` started, the arm was
+        dispatched first in 37 of them (one tie), a median of 0.7 minutes ahead and 14.4 at
+        the worst. So the arm's block belongs below both required lanes, and that is the
+        whole of the change here: no group, no `needs` in that direction, no wait added.
+        """
+        text = self.read("busty.yml")
+        body = text[text.index("\njobs:\n"):]
+        at = {name: body.index("\n  %s:\n" % name) for name in ("selftest", "memory", "in-process")}
+        for lane in self.REQUIRED:
+            self.assertLess(at[lane], at["in-process"],
+                            "`in-process` is written above `%s`, so it is dispatched first when "
+                            "both become eligible in the same second — the arm takes the runner "
+                            "the required check was about to get" % lane)
 
     def test_no_job_carries_a_concurrency_group(self):
         body = self.read("busty.yml")
