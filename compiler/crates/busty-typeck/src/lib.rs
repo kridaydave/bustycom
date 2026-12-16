@@ -2737,6 +2737,39 @@ fn borrowed_object(ty: Ty) -> Ty {
     }
 }
 
+/// Whether `ty` is an *exclusive* borrow — `&mut T` in each spelling this build
+/// has one: `&mut S`, `&mut u8`, `&mut [T]`, `&mut str`, `&mut dyn Trait`, and
+/// the open references a template holds.
+///
+/// The answer is the pointer's own mutability word and never its pointee's, and
+/// the two spellings that carry the word elsewhere are read as well: `Ty::StrMut`
+/// is `&mut str` with the mutability in the variant, and the borrowed `Ty::Dyn`
+/// is the one shape whose `owned` word says whether a reference is there at all.
+/// Two live `&mut` naming one place is the unsoundness this asks about, so what
+/// it must not answer is a shared reference.
+fn is_exclusive_borrow(ty: Ty) -> bool {
+    match ty {
+        Ty::Ref { mutable, .. }
+        | Ty::PrimRef { mutable, .. }
+        | Ty::AppRef { mutable, .. }
+        | Ty::RefTo { mutable, .. }
+        | Ty::ParamRef { mutable, .. }
+        | Ty::GenRef { mutable, .. }
+        | Ty::AssocRef { mutable, .. }
+        | Ty::Slice { mutable, .. }
+        | Ty::Dyn { owned: false, mutable, .. } => mutable,
+        Ty::StrMut => true,
+        _ => false,
+    }
+}
+
+/// Whether a value of `ty` is written at a point that can apply a coercion to a
+/// reference — a reference itself in any spelling this build has, and the two
+/// text-and-object spellings whose referencehood is a variant rather than a word.
+fn meets_a_reference(ty: Ty) -> bool {
+    ty.is_reference() || matches!(ty, Ty::Slice { .. } | Ty::Str | Ty::StrMut | Ty::Dyn { owned: false, .. })
+}
+
 /// Whether two places name overlapping storage: one lies inside the other, or
 /// they are the same place. A sibling field is disjoint, which is what keeps
 /// `&self.finder` and `&mut self.prestate` two borrows of one struct.
@@ -3803,6 +3836,14 @@ struct Checker<'a> {
     /// `Fn`/`FnMut` closure borrows the closure, and reading it as a value first
     /// would have consumed it.
     no_move: bool,
+    /// Set while the expression being checked stands where rustc applies an
+    /// implicit **reborrow**: an exclusive borrow written there is borrowed
+    /// through rather than moved, so the binding is still live after it. Every
+    /// argument, a returned value, and a binding whose declared type is a
+    /// reference are such places; a bare `let a = r;` is not, and the read moves
+    /// there. Without the split, `let a = r; let b = r;` compiled into two live
+    /// `&mut` naming one place.
+    reborrow_read: bool,
     /// Every read of a by-value type parameter that declares no `Copy`, as the
     /// binding it reads and the span it is read at. The span is what keeps one
     /// occurrence counted once: a single read is walked more than once by this
@@ -4533,6 +4574,7 @@ impl<'a> Checker<'a> {
             suppressed: false,
             bound_failure: None,
             no_move: false,
+            reborrow_read: false,
             param_reads: Vec::new(),
             suppress_borrow_note: false,
             guard_bindings: Vec::new(),
@@ -6648,23 +6690,45 @@ impl<'a> Checker<'a> {
         }
         let partially_moved = !self.locals[local as usize].moved_paths.is_empty();
         let ty = self.representative(self.locals[local as usize].ty);
-        // A whole-value read is a move unless the type is `Copy`, and that is one
-        // question about the type rather than a list of the shapes this build
-        // knows. The list it used to be was wrong in both directions: an array of
+        // An exclusive borrow is not `Copy` and a read of it takes it wherever
+        // rustc applies no reborrow: `let a = r;` takes the borrow, so `let b = r;`
+        // afterwards is E0382. Where rustc *does* reborrow — `f(r)`, `return r`, a
+        // binding written at a reference type — the read hands over a new borrow
+        // through the old one and the binding stays live, which is why the same
+        // call may read it twice. `reborrow_read` is that position's flag.
+        let exclusive = is_exclusive_borrow(ty);
+        let reborrows = self.reborrow_read && exclusive;
+        // A whole-value read takes the value unless the read copies it, and the
+        // position decides that only for an exclusive borrow. Every other type asks
+        // one question about the type rather than a list of the shapes this build
+        // knows: the list it used to be was wrong in both directions — an array of
         // a `Copy` struct moved whichever impl existed, so `let a: [One<u8>; 2]`
-        // never read twice; and a tuple or an array that holds a `String` was
+        // never read twice, and a tuple or an array that holds a `String` was
         // nobody's move at all, so two reads freed one buffer twice.
-        let moved = if self.copy_on_read(ty) {
-            false
-        } else {
+        let takes = match exclusive {
+            true => !reborrows,
+            false => !self.copy_on_read(ty),
+        };
+        // A taken value does not come back: the read that reborrows still needs a
+        // binding that is there, so `f(r)` after `let a = r;` is E0382.
+        let moved = if takes {
             let decl = &mut self.locals[local as usize];
             let was = decl.moved;
             decl.moved = true;
             was
+        } else {
+            exclusive && self.locals[local as usize].moved
         };
         if moved {
             let name = self.locals[local as usize].name.clone();
-            self.diags.error(Code::USE_OF_MOVED, span, format!("borrow of moved value: `{name}`"));
+            // rustc's two words for the two positions: a value read out of the
+            // binding is a *use* of it, and a read standing where a reborrow was
+            // taken is a *borrow* of a value that is no longer there.
+            let verb = match reborrows {
+                true => "borrow",
+                false => "use",
+            };
+            self.diags.error(Code::USE_OF_MOVED, span, format!("{verb} of moved value: `{name}`"));
             return Err(());
         }
         // A binding some path moved a field out of is only *partly* gone: what is
@@ -13986,6 +14050,13 @@ self.is_place(base)
             self.bytes_view_param = marked;
             let saved = self.temp_ref_ok;
             self.temp_ref_ok = true;
+            // An argument is a reborrow position whatever its parameter's type is:
+            // rustc propagates the expectation through a tuple, a struct literal and
+            // a constructor call, so `f((r, 1))` and `f(Some(r))` borrow through
+            // `r` as `f(r)` does. `let a = r;` is not a call, and there the read
+            // takes the borrow.
+            let saved_reborrow = self.reborrow_read;
+            self.reborrow_read = true;
             let found = match (&arg.kind, hints.get(index).and_then(|hint| hint.as_ref())) {
                 (ExprKind::Closure(payload), Some(hint)) => {
                     let ClosureExpr { params, body, by_move, ret } = &**payload;
@@ -14001,6 +14072,7 @@ self.is_place(base)
                 _ => self.check_expr(arg, Some(param)),
             };
             self.temp_ref_ok = saved;
+            self.reborrow_read = saved_reborrow;
             let found = found?;
             let found = self.coerce(span, param, found)?;
             self.bytes_view_param = saved_view;
@@ -27366,6 +27438,7 @@ self.is_place(base)
             suppressed: false,
             bound_failure: None,
             no_move: false,
+            reborrow_read: false,
             param_reads: self.param_reads.clone(),
             created_closures: Vec::new(),
             expanding_consts: Vec::new(),
@@ -29643,6 +29716,18 @@ self.is_place(base)
                         if let Some(pointee) = self.store.pointee_of(id) {
                             ty = pointee;
                         }
+                    }
+                    // A reference to a number, a `bool`, a `char` or a tuple —
+                    // `Ty::PrimRef`, the spelling a `&mut i64` has — is the same
+                    // question as `Ty::Ref`, and answering it here is what makes
+                    // `&mut *r` a reborrow through the binding rather than a
+                    // mutable borrow *of* it: rustc's authority is the pointer's
+                    // mutability, so `let r = &mut n; f(&mut *r)` needs no `mut` on
+                    // `r`, and this build refused it as E0596.
+                    Ty::PrimRef { elem, mutable } => {
+                        writable = mutable;
+                        through_shared |= !mutable;
+                        ty = elem.ty(self.store);
                     }
                     // A reference to a container writes what a reference writes:
                     // `out: &mut Vec<T>` makes `(*out).push(..)` a write through a
@@ -34184,6 +34269,22 @@ self.is_place(base)
     }
 
     fn check_expr(&mut self, expr: &ExprTree, expected: Option<Ty>) -> Result<TExpr, ()> {
+        // A position that wants a reference is one where rustc applies an implicit
+        // reborrow: `f(r)`, `return r`, `let a: &mut T = r;` and a struct field
+        // written against one all borrow through an exclusive borrow instead of
+        // taking it, so the binding behind it stays live. `let a = r;`, a tuple
+        // built from it, and every other move position want no type and reborrow
+        // nothing, which is what leaves the read a move there.
+        let saved = self.reborrow_read;
+        if expected.is_some_and(|want| meets_a_reference(self.representative(want))) {
+            self.reborrow_read = true;
+        }
+        let answer = self.check_expr_written(expr, expected);
+        self.reborrow_read = saved;
+        answer
+    }
+
+    fn check_expr_written(&mut self, expr: &ExprTree, expected: Option<Ty>) -> Result<TExpr, ()> {
         // A trait object is not an inference hint: nothing about `dyn Trait` says
         // what the value that becomes one is, so the inner expression is checked
         // with no expected type and the coercion — which does know the concrete
@@ -34823,7 +34924,14 @@ self.function_item_of(segments)
                         }
                     }
                 }
-                let ptr = self.check_expr(place, None)?;
+                // The star's operand is a pointer this store is written through,
+                // so its word is read and never its value: `*r = 5` on a `&mut`
+                // parameter borrows through the binding, as `*r += 1` does.
+                let saved = self.no_move;
+                self.no_move = true;
+                let ptr = self.check_expr(place, None);
+                self.no_move = saved;
+                let ptr = ptr?;
                 let (elem_ty, mutable) = match self.representative(ptr.ty) {
                     Ty::RawPtr { elem, mutable } => {
                         self.require_unsafe(span, "a write through a raw pointer")?;
@@ -35538,6 +35646,22 @@ self.function_item_of(segments)
                         self.note_field_move(&place, &written, span)?;
                         (ty, TExprKind::Move { place })
                     } else {
+                        // An exclusive borrow stored in a field is not `Copy`
+                        // either, so a read of it takes it exactly as a binding's
+                        // does — `let a = h.r; let b = h.r;` is E0382 — and the
+                        // slot is not cut, because a reference owns nothing the
+                        // parent's glue would release. The positions that reborrow
+                        // (`f(h.r)`, a returned field) and the reads that are
+                        // borrows rather than value uses (a format argument, a
+                        // method's receiver) take nothing.
+                        let taken = is_exclusive_borrow(ty)
+                            && !self.reborrow_read
+                            && !self.in_format_arg
+                            && self.receiver_borrow == 0;
+                        if taken {
+                            let written = field_text(base, field);
+                            self.note_field_move(&place, &written, span)?;
+                        }
                         (ty, TExprKind::Read { place })
                     }
                 } else {
@@ -36853,7 +36977,15 @@ self.function_item_of(segments)
                     // here is moved.
                     if let Ok((_, inner_ty)) = self.check_place(inner) {
                         if let Some(pointee) = self.deref_scalar_pointee(inner_ty, span)? {
-                            let value = self.check_expr(inner, None)?;
+                            // The pointer's word is read to dereference it, not used
+                            // as a value: an exclusive borrow behind a star is
+                            // borrowed through, never taken, which is what keeps
+                            // `*r += 1` on a `&mut` parameter a write through it.
+                            let saved = self.no_move;
+                            self.no_move = true;
+                            let value = self.check_expr(inner, None);
+                            self.no_move = saved;
+                            let value = value?;
                             let ty = self.expect(span, pointee, expected)?;
                             return Ok(TExpr { ty, span, kind: TExprKind::Deref(Box::new(value)) });
                         }
