@@ -15593,6 +15593,31 @@ self.is_place(base)
                 }
             }
         }
+        // `char::from(byte)`: core's one `From` for `char`, `From<u8>`. Every byte
+        // is a scalar, so the value is the cast `char::from_u32` makes on its
+        // valid side, and no check is needed. An argument of any other integer
+        // width is rustc's E0277 — the trait bound, not a missing name.
+        if item == "from" && args.len() == 1 && self.representative(self_ty) == Ty::Char {
+            let value = self.check_expr(&args[0], None)?;
+            // An unsuffixed literal is the `u8` the impl asks for — rustc's
+            // `char::from(65)` infers the argument's width from the impl.
+            if let Ty::IntVar(_) = self.representative(value.ty) {
+                self.unify(value.ty, Ty::Int(IntTy::U8));
+            }
+            let source = self.representative(value.ty);
+            if source != Ty::Int(IntTy::U8) {
+                let ty = self.shown(source);
+                self.diags.error(
+                    Code::TRAIT_NOT_IMPLEMENTED,
+                    span,
+                    format!("the trait bound `char: From<{ty}>` is not satisfied"),
+                );
+                return Err(());
+            }
+            let value = self.coerce(span, Ty::Int(IntTy::U8), value)?;
+            let ty = self.expect(span, Ty::Char, hint)?;
+            return Ok(TExpr { ty, span, kind: TExprKind::Cast { value: Box::new(value), to: Ty::Char } });
+        }
         // An associated function is a candidate with no receiver; a method reached
         // through `::` is rustc's "it is a method and needs a receiver".
         let (method, _) = match self.applicable_method(self_ty, item, callee_span, false) {
@@ -16930,10 +16955,10 @@ self.is_place(base)
         // A range written at the receiver is a chain source of its own:
         // `(0..n).find(..)` and its adapter/consumer kin walk the same
         // counter a `for` over the range would.
-        if let Some(call) = self.range_chain_call(receiver, name, args, span, expected)? {
+        if let Some(call) = self.range_chain_call(receiver, name, type_args, args, span, expected)? {
             return Ok(call);
         }
-        if let Some(call) = self.iter_chain_call(receiver, name, args, span, expected)? {
+        if let Some(call) = self.iter_chain_call(receiver, name, type_args, args, span, expected)? {
             return Ok(call);
         }
         // `v.join(", ")` over text elements: `[T]::join` in rustc, whose bound is
@@ -17206,16 +17231,25 @@ self.is_place(base)
         // this the chain at the receiver settles its open literal on the fallback
         // first, and a program rustc runs is refused with types it never had.
         // A shipped text iterator's item is already fixed — `bytes()` yields `u8`,
-        // `chars()` a `char`, `char_indices()` the pair — so `collect`'s element has
-        // nothing to settle down there. Pushing the collection's own type into the
-        // constructor is the mismatch `expected Vec<u8>, found Bytes`.
+        // `chars()` a `char`, `char_indices()` the pair, `escape_debug()` a `char` —
+        // so `collect`'s element has nothing to settle down there. Pushing the
+        // collection's own type into the constructor is the mismatch
+        // `expected Vec<u8>, found Bytes`.
         let text_iterator_receiver = matches!(&receiver.kind, ExprKind::MethodCall(payload)
-            if matches!(payload.name.as_str(), "bytes" | "chars" | "char_indices"));
-        let receiver_expected = match (name, expected.map(|ty| self.representative(ty))) {
-            ("collect", Some(Ty::Vec { .. }))
+            if matches!(payload.name.as_str(), "bytes" | "chars" | "char_indices" | "escape_debug"));
+        // `collect::<T>()`'s written target is the same demand as the position's,
+        // read before the receiver for the same reason: the chain at the receiver
+        // materialises into the collection this call named.
+        let written_target = match name {
+            "collect" if matches!(receiver.kind, ExprKind::MethodCall(_)) => self.written_collect_target(type_args, span)?,
+            _ => None,
+        };
+        let collected = written_target.or(expected);
+        let receiver_expected = match (name, collected.map(|ty| self.representative(ty))) {
+            ("collect", Some(Ty::Vec { .. } | Ty::String))
                 if matches!(receiver.kind, ExprKind::MethodCall(_)) && !text_iterator_receiver =>
             {
-                expected
+                collected
             }
             _ => None,
         };
@@ -17265,7 +17299,7 @@ self.is_place(base)
         // `iter`/`into_iter` over a sequence value, and the adapters and consumers
         // over a value this build's iterator is: a vector, or a chain bound to a
         // name. A receiver that is none of those is left to the surface below.
-        if let Some(call) = self.iter_value_call(receiver_expr.clone(), name, args, span, expected)? {
+        if let Some(call) = self.iter_value_call(receiver_expr.clone(), name, type_args, args, span, expected)? {
             return Ok(call);
         }
         // `it.rev()` on a type with its own `impl DoubleEndedIterator`: the `Rev<I>`
