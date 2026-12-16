@@ -101,6 +101,9 @@ pub fn declarations(intrinsic: Intrinsic) -> &'static [&'static str] {
         Intrinsic::FileClose => &["close"],
         Intrinsic::MetadataLen | Intrinsic::MetadataIsFile | Intrinsic::MetadataIsDir => &[],
         Intrinsic::DirEntryFileName => &["strlen"],
+        // Nothing is called: the slice is the pointer and the length as the pair
+        // the destination already is.
+        Intrinsic::SliceFromRawParts => &[],
         Intrinsic::ReadDirNext => &["readdir", "llvm.memcpy", "strlen", "__errno_location"],
         Intrinsic::StrFromUtf8 => &[],
         // Never called through here: MIR turns it into its slice's own pair of
@@ -645,6 +648,32 @@ pub fn emit(
             let answer = temps.next();
             ir.push_str(&format!("  %{answer} = call i32 @busty_escape_kind(i32 {code})\n"));
             ir.push_str(&format!("  store i32 %{answer}, ptr %l{}\n", dest.0));
+            Ok(())
+        }
+        // `slice::from_raw_parts(data, len)`: the value is the address the pointer
+        // holds beside the length, and no word of it is read from a place. That is
+        // the whole difference between this and `MakeSlice`, which takes a *place*
+        // and uses its address: here the address is the operand's own value, so
+        // `%l7` holding a pointer must be loaded, not pointed at. A slice built
+        // from the slot instead of from what it holds is a program that prints the
+        // pointer's own bytes — a wrong answer with no diagnostic, which is the
+        // shape three of this campaign's silent miscompiles took.
+        Intrinsic::SliceFromRawParts => {
+            let pointer = args.first().ok_or("`from_raw_parts` with no pointer")?;
+            let (data, data_ty) = value_of(item, pointer, temps, ir)?;
+            if !matches!(data_ty, Ty::RawPtr { .. }) && !data_ty.is_reference() {
+                return Err(format!("`from_raw_parts` over a {}, which carries no address", data_ty.name()));
+            }
+            let length = args.get(1).ok_or("`from_raw_parts` with no length")?;
+            let (len, len_ty) = value_of(item, length, temps, ir)?;
+            if len_ty != Ty::Int(busty_store::IntTy::Usize) {
+                return Err(format!("`from_raw_parts` with a length of {}, which is not a `usize`", len_ty.name()));
+            }
+            let with_data = temps.next();
+            ir.push_str(&format!("  %{with_data} = insertvalue {{ ptr, i64 }} undef, ptr {data}, 0\n"));
+            let pair = temps.next();
+            ir.push_str(&format!("  %{pair} = insertvalue {{ ptr, i64 }} %{with_data}, i64 {len}, 1\n"));
+            ir.push_str(&format!("  store {{ ptr, i64 }} %{pair}, ptr %l{}\n", dest.0));
             Ok(())
         }
         Intrinsic::DirEntryFileName => {

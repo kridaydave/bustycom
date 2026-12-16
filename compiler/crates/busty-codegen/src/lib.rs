@@ -4661,7 +4661,8 @@ impl LlvmBackend {
                                 | Intrinsic::AvailableParallelism
                                 | Intrinsic::CpuFeature
                                 | Intrinsic::EscapeKind
-                                | Intrinsic::RawAllocError),
+                                | Intrinsic::RawAllocError
+                                | Intrinsic::SliceFromRawParts),
                             ) => {
                                 os::emit(item, *intrinsic, args, *dest, dest_ty, &mut temps, &mut ir)?;
                             }
@@ -14966,6 +14967,58 @@ mod tests {
         assert!(text.contains("shl i64 %"), "the growth doubles the capacity: {text}");
         // The element's eight bytes are the allocation's unit: `4 * 8`.
         assert!(text.contains("mul i64 %"), "{text}");
+    }
+
+    /// `slice::from_raw_parts` is the pointer's own value beside the length, so the
+    /// address the slice carries is the one the program passed. The local holding
+    /// the pointer is a slot like any other: reading *it* — the slot's address —
+    /// rather than the pointer it holds would build a slice over the stack word
+    /// that held the pointer, print that word's bytes and raise nothing. This is
+    /// the one shape in the lowering that can be wrong without a diagnostic, so it
+    /// is pinned: the data word is a `load`, and no `getelementptr` over the
+    /// pointer's slot reaches the pair.
+    #[test]
+    fn from_raw_parts_loads_the_pointer_rather_than_its_slot() {
+        let backend = backend();
+        let byte = ElemTy::Int(IntTy::U8);
+        let mut mir = MirBody {
+            owner: 0,
+            ret: Ty::Unit,
+            locals: vec![Ty::Slice { elem: byte, mutable: false }, Ty::RawPtr { elem: byte, mutable: false }, Ty::Int(IntTy::Usize)],
+            params: 1,
+            blocks: Vec::new(),
+            literals: Vec::new(),
+            consts: Vec::new(),
+            globals: Vec::new(),
+            unwind: Vec::new(),
+        };
+        let mut block = BasicBlock::default();
+        block.statements.push(Statement::Assign(
+            Local(0),
+            Rvalue::Call {
+                callee: Callee::Intrinsic(Intrinsic::SliceFromRawParts),
+                args: vec![Operand::Copy(Local(1)), Operand::Copy(Local(2))],
+            },
+        ));
+        block.terminator = Some(Terminator::Return(None));
+        mir.blocks.push(block);
+        let text = backend.module_text(&item_of(&mir, empty_sigs())).expect("a module");
+        let load = text
+            .lines()
+            .find(|line| line.contains("load ptr, ptr %l1"))
+            .expect("the pointer is read out of its slot");
+        let loaded = load.split(" = ").next().expect("a named load").trim();
+        assert_eq!(text.matches("insertvalue { ptr, i64 }").count(), 2, "one pair, built word by word: {text}");
+        assert!(
+            text.contains(&format!("insertvalue {{ ptr, i64 }} undef, ptr {loaded}, 0")),
+            "the pair's data word is the pointer the load read, not another value: {text}"
+        );
+        assert!(text.contains("= insertvalue { ptr, i64 } %"), "the length fills the second word: {text}");
+        assert!(text.contains("store { ptr, i64 } %"), "the pair is the destination: {text}");
+        assert!(
+            !text.contains("ptr %l1, i64 0") && !text.contains("ptr %l1, i32 0"),
+            "the pointer's slot is never addressed: that address is a different object: {text}"
+        );
     }
 
     /// A vector parameter arrives holding its buffer, so the prologue's empty

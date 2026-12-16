@@ -6239,6 +6239,18 @@ pub fn names_slice_iter<'a>(texts: impl Iterator<Item = &'a str>) -> bool {
     texts.into_iter().any(|text| code_names(text, "Iter"))
 }
 
+/// Whether the crate writes `from_raw_parts`, the one item in `core::slice` this
+/// build lowers rather than declares in source.
+///
+/// The name is not one rustc gives any other item, so the whole-word test is the
+/// crate's own mention of it: a program that builds a slice from a buffer writes
+/// the path or the bare name, and a crate that writes neither resolves nothing in
+/// the module. It sits in the same module `Iter` opens, so a crate that asks for
+/// both parses one module and not two.
+pub fn names_slice_parts<'a>(texts: impl Iterator<Item = &'a str>) -> bool {
+    texts.into_iter().any(|text| code_names(text, "from_raw_parts"))
+}
+
 /// Whether the crate names one of `char`'s width or digit answers.
 ///
 /// The three names are what a caller writes — `c.len_utf8()`, `ch.len_utf16()`,
@@ -8186,6 +8198,14 @@ pub fn classify(
     let fs_close = item(fs, "__busty_close", false);
     let str_from_utf8 = item(str_mod, "from_utf8", false);
     let str_from_utf8_unchecked = item(str_mod, "from_utf8_unchecked", false);
+    // `core::slice::from_raw_parts`: the one item of `core::slice` this build lowers
+    // rather than runs, because the value is the pointer and the length as the pair
+    // a slice already is. The module node exists whether or not the fragment was
+    // spliced — the floor table stands one up for every crate — so the item's
+    // presence is what is asked, and a miss is a crate that never wrote the name
+    // rather than a surface this build owes.
+    let core_slice = module(0, "core").and_then(|core| module(core, "slice")).filter(|found| res.lookup_value(store, *found, "from_raw_parts").is_some());
+    let slice_from_raw_parts = item(core_slice, "from_raw_parts", false);
     let env_var_os = item(env_mod, "var_os", false);
     let env_args_os = item(env_mod, "args_os", false);
     let env_current_dir = item(env_mod, "current_dir", false);
@@ -8484,6 +8504,7 @@ pub fn classify(
         (str_escape_kind.unwrap_or(0), Intrinsic::EscapeKind.code()),
         (path_is_dir, Intrinsic::PathIsDir.code()),
         (path_is_file, Intrinsic::PathIsFile.code()),
+        (slice_from_raw_parts, Intrinsic::SliceFromRawParts.code()),
     ]
     .into_iter()
     // A pair whose item was not spliced names no def, and a def of zero is not a

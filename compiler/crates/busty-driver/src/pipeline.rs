@@ -2626,13 +2626,32 @@ PhantomData
 }
 "#;
 
-/// `core::slice::Iter`: the borrowed walk of a slice, as a value a program can
-/// name, hold in a field and step.
+/// `core::slice`, in one block with the two items a crate can ask for by name.
 ///
-/// `Iter<'a, T>` is the cursor `str::Chars` already is for text — a view and an
-/// offset — and its `next` is source rather than a lowering, so a `for` loop over
-/// one is the same call a hand-written `loop { match it.next() }` makes. The item
-/// is `&'a T`, which what rustc answers: a slice's iterator copies nothing.
+/// One block and one module, because a crate has one `core::slice`: two of them in
+/// one splice are `E0428` on a program rustc accepts, and the two items are asked
+/// for independently — `proc-macro2` and syn write `Iter`, `anyhow` and ryu write
+/// `from_raw_parts`. The price of the arrangement is that a crate naming one parses
+/// the other's text: four lines for `Iter`'s crates and twenty for
+/// `from_raw_parts`'s, which is under the page-peak spread this floor is measured in.
+/// The alternative — two blocks and one opening brace — puts a stub in a block whose
+/// owner no `pub mod` names, and `scripts/stub_body_audit.py` reads ownership from
+/// the block's text.
+///
+/// `from_raw_parts` is refused by no crate that writes it any more: the answer is the
+/// pointer and the length as the pair a slice already is, lowered by the backend
+/// ([`busty_store::Intrinsic::SliceFromRawParts`]) rather than called, which is why
+/// its body is a stub. rustc's signature carries a named lifetime; this build's
+/// references carry the place they borrow rather than a region, so `'static` is what
+/// a caller can hold.
+///
+/// `Iter<'a, T>` is the borrowed walk of a slice, as a value a program can name,
+/// hold in a field and step.
+///
+/// `Iter` is the cursor `str::Chars` already is for text — a view and an offset —
+/// and its `next` is source rather than a lowering, so a `for` loop over one is the
+/// same call a hand-written `loop { match it.next() }` makes. The item is `&'a T`,
+/// which what rustc answers: a slice's iterator copies nothing.
 ///
 /// The checker builds this value where a sequence's own `.iter()` is written in a
 /// position that names the type (`iter.rs`'s `slice_iter_value`), so `.iter()` on a
@@ -2640,9 +2659,14 @@ PhantomData
 /// `.iter()` keeps the lowering it had. `proc-macro2`'s `RcVec::iter` and syn's
 /// `Punctuated` both write the type in a signature, which is the wall this clears.
 ///
-/// Spliced only for a crate that names `Iter`, like every other core module whose
-/// items a crate has to spell.
-const CORE_SLICE_ITER: &str = r#"    pub mod slice {
+/// Spliced only for a crate that writes one of the two names, like every other core
+/// module whose items a crate has to spell.
+const CORE_SLICE: &str = r#"    pub mod slice {
+        /// `core::slice::from_raw_parts`: the pair a pointer and a length make.
+        pub unsafe fn from_raw_parts<T>(data: *const T, len: usize) -> &'static [T] {
+            loop {}
+        }
+
         /// `core::slice::Iter`: a slice and the offset the next `&T` sits at.
         pub struct Iter<'a, T> {
             data: &'a [T],
@@ -4330,6 +4354,12 @@ pub(crate) struct Floor {
     /// `proc-macro2`'s `RcVec::iter` and syn's `Punctuated`, and parsed by no crate
     /// that does not write it.
     pub slice_iter: bool,
+    /// `core::slice::from_raw_parts`, the pointer-and-length constructor: written
+    /// by `anyhow`'s `Buf::as_str` and by every crate that hands a buffer back as
+    /// a slice, and parsed by no crate that does not write it. Its item lives in
+    /// the module [`Self::slice_iter`] may also open, so the two flags decide one
+    /// module between them.
+    pub slice_parts: bool,
     pub alloc: crate::prelude::AllocModules,
     /// Whether this crate is a `--crate-type proc-macro` build. It is the one
     /// thing that decides *which* `proc_macro` surface is spliced: outside a
@@ -4370,6 +4400,7 @@ impl Floor {
             proc_macro: true,
             exact_size: true,
             slice_iter: true,
+            slice_parts: true,
             vec_into_iter: true,
             char_predicates: true,
             alloc: crate::prelude::AllocModules { sync: true, collections: true, ffi: true },
@@ -4408,7 +4439,7 @@ fn floor_parts(wants: Floor) -> Vec<(&'static str, &'static str, bool)> {
         ("debug", CORE_DEBUG_IMPLS, wants.builders || wants.debug_format),
         ("box_rows", CORE_BOX_ROWS, wants.box_rows),
         ("exact_size", CORE_EXACT_SIZE_ITER, wants.exact_size),
-        ("slice_iter", CORE_SLICE_ITER, wants.slice_iter),
+        ("slice", CORE_SLICE, wants.slice_iter || wants.slice_parts),
         ("hashers", CORE_HASHERS, wants.hash),
         ("char_predicates", CORE_CHAR_PREDICATES, wants.char_predicates),
         ("scalars", CORE_SCALAR_ROWS, wants.scalar_rows),
@@ -4477,7 +4508,7 @@ fn splice_floor(wants: Floor) -> String {
             + stripped(CORE_PRELUDE_AFTER_SCALARS)
             + if wants.casemap { stripped(CORE_CASEMAP) } else { 0 }
             + if wants.hash { stripped(CORE_HASHERS) } else { 0 }
-            + if wants.slice_iter { stripped(CORE_SLICE_ITER) } else { 0 }
+            + if wants.slice_iter || wants.slice_parts { stripped(CORE_SLICE) } else { 0 }
             + if wants.char_predicates { stripped(CORE_CHAR_PREDICATES) } else { 0 }
             + stripped(CORE_PRELUDE_AFTER_SYNC)
             + if wants.arch { stripped(CORE_ARCH) } else { 0 }
@@ -4562,8 +4593,10 @@ fn splice_floor(wants: Floor) -> String {
         crate::prelude::push_without_comment_lines(&mut text, CORE_HASHERS);
     }
     crate::prelude::push_without_comment_lines(&mut text, CORE_PRELUDE_AFTER_HASHES);
-    if wants.slice_iter {
-        crate::prelude::push_without_comment_lines(&mut text, CORE_SLICE_ITER);
+    // One block for the one `core::slice`, spliced for a crate that writes either
+    // of the two names it carries.
+    if wants.slice_iter || wants.slice_parts {
+        crate::prelude::push_without_comment_lines(&mut text, CORE_SLICE);
     }
     if wants.char_predicates {
         crate::prelude::push_without_comment_lines(&mut text, CORE_CHAR_PREDICATES);
@@ -6138,6 +6171,7 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
                     text: false,
                     exact_size: crate::prelude::names_exact_size(texts.clone()),
                     slice_iter: crate::prelude::names_slice_iter(texts.clone()),
+                    slice_parts: crate::prelude::names_slice_parts(texts.clone()),
                     char_predicates: crate::prelude::names_char_predicates(texts.clone()),
                     num: crate::prelude::names_num(texts.clone()),
                     hint: crate::prelude::names_hint(texts.clone()),
@@ -11789,6 +11823,32 @@ mod tests {
         assert!(crate::prelude::names_slice_iter(std::iter::once("fn f(i: &mut slice::Iter<u8>) {}\n")));
         assert!(!crate::prelude::names_slice_iter(std::iter::once("fn f<I: Iterator<Item = u8>>(i: I) {}\n")));
         assert!(crate::prelude::names_vec_into_iter(std::iter::once("let it: vec::IntoIter<u8> = v.into_iter();\n")));
+    }
+
+    /// `core::slice` is one module holding the two items a crate asks for by name, so
+    /// a crate that writes either name gets the module and a crate that writes neither
+    /// gets no text at all. One block means one `core::slice`: two would be `E0428` on
+    /// a program rustc accepts, and a stub in a block no `pub mod` names is a stub
+    /// `scripts/stub_body_audit.py` cannot attribute.
+    #[test]
+    fn the_slice_module_is_spliced_only_when_a_crate_writes_one_of_its_names() {
+        let without = core_prelude(alloc_surface());
+        assert!(!without.contains("fn from_raw_parts"), "the elided floor declares `from_raw_parts`");
+        assert!(!without.contains("pub mod slice"), "the elided floor opens a `core::slice`");
+
+        for (wants, why) in [
+            (Floor { slice_parts: true, ..alloc_surface() }, "`from_raw_parts`"),
+            (Floor { slice_iter: true, ..alloc_surface() }, "`slice::Iter`"),
+            (Floor { slice_iter: true, slice_parts: true, ..alloc_surface() }, "both names"),
+        ] {
+            let text = core_prelude(wants);
+            assert_eq!(text.matches("pub mod slice {").count(), 1, "{why} opened more than one `core::slice`: {text}");
+            assert!(text.contains("pub unsafe fn from_raw_parts<T>"), "{why} lacks `from_raw_parts`: {text}");
+            assert!(text.contains("pub struct Iter<'a, T>"), "{why} lacks `slice::Iter`: {text}");
+        }
+
+        assert!(crate::prelude::names_slice_parts(std::iter::once("let s = slice::from_raw_parts(p, 3);\n")));
+        assert!(!crate::prelude::names_slice_parts(std::iter::once("let s: &mut slice::Iter<u8> = i;\n")));
     }
 
     /// What a three-line `fn main()` materialises, pinned as a set: the `core` floor,
