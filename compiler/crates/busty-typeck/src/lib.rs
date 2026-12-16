@@ -3507,6 +3507,16 @@ struct Checker<'a> {
     /// where the checked signature has the instantiation substituted in. A call
     /// through such a parameter is decided by the bound the name carries.
     written_params: Vec<Option<Ty>>,
+    /// An item's parameter types as its **template** wrote them — `Ty::Param` and
+    /// `Ty::Assoc` and all — in the order this body's parameter locals were
+    /// declared, where the checked signature has the instantiation substituted in.
+    /// The settled local is what the body is checked against, and it is exactly
+    /// what erases the declaration a conversion with no expected type has to read:
+    /// `bits: Self::SigType` where the trait declared `type SigType: UInt` and
+    /// `UInt: Into<u64>` converts to `u64` and nothing else, and only the written
+    /// type still says so. Empty for a closure shim, whose written parameters are
+    /// [`Self::written_params`].
+    declared_params: Vec<Ty>,
     /// The generic arguments a call site left open, and the span that site is at.
     /// A body finalised with one of these still unbound is rustc's E0282: there is
     /// no fallback for a type parameter, and guessing one would compile a program
@@ -3907,6 +3917,15 @@ pub fn check_body(
     // and this said the two phases disagreed. Resolution refuses the written type
     // now (`report_instantiation_failure`), so this stays as the guard that notices
     // if a future path leaves a def without a signature and without a sentence.
+    // The types the **template** wrote for its parameters, in the order this body's
+    // parameter locals are declared. The instantiation's own row is substituted, so
+    // this is the only copy of a declaration like `bits: Self::SigType` left once
+    // the body is checked — and that declaration is what a conversion with no
+    // expected type reads its target from.
+    let declared_params = {
+        let template = res.instantiation_of(row.owner).unwrap_or(row.owner);
+        res.sig(template).map(|declared| declared.params.clone()).unwrap_or_default()
+    };
     let Some(template_sig) = res.sig(row.owner).cloned() else {
         diags.error(
             Code::NOT_BUILT,
@@ -3989,6 +4008,7 @@ pub fn check_body(
     // so the block is the first one in the stack rather than a later one.
     let declared_in = res.block_of(row.owner);
     let mut checker = Checker::new(store, res, diags, module, row.owner, owner_name, sig.ret, subst.to_vec(), self_ty, prelude.to_vec());
+    checker.declared_params = declared_params;
     checker.block_scopes.extend(declared_in);
     checker.self_unsized = self_unsized;
     // An `unsafe fn`'s body is an unsafe context of its own, as rustc reads
@@ -4308,6 +4328,7 @@ impl<'a> Checker<'a> {
             param_owner,
             prelude,
             written_params: Vec::new(),
+            declared_params: Vec::new(),
             generic: Vec::new(),
             vars: Vec::new(),
             locals: Vec::new(),
@@ -21873,7 +21894,19 @@ self.is_place(base)
         span: Span,
         expected: Option<Ty>,
     ) -> Result<Option<TExpr>, ()> {
-        let Some(target) = expected.map(|ty| self.representative(ty)) else { return Ok(None) };
+        // A position that names no type leaves the target to the receiver's own
+        // bounds: a parameter written `T: UInt` where `UInt: Into<u64>` converts
+        // to `u64` and nothing else, which is how `(bits << 1u8 >> 9).into() as
+        // i64` is a program at all. Two bounds naming different targets is
+        // rustc's `E0282`, never a pick — the value would otherwise convert to
+        // whichever bound was met first.
+        let target = match expected.map(|ty| self.representative(ty)) {
+            Some(target) => target,
+            None => match self.into_bound_target(receiver, span)? {
+                Some(target) => target,
+                None => return Ok(None),
+            },
+        };
         let receiver_expr = self.check_expr(receiver, None)?;
         let recv_ty = self.representative(receiver_expr.ty);
         if recv_ty == target {
@@ -21935,6 +21968,177 @@ self.is_place(base)
             return Ok(Some(TExpr { ty: sig.ret, span, kind: TExprKind::Intrinsic { id, receiver: None, args: vec![arg] } }));
         }
         Ok(Some(TExpr { ty: sig.ret, span, kind: TExprKind::Call { callee: method.def, inst, args: vec![arg] } }))
+    }
+
+    /// The one `Into<U>` the *declared* type of a receiver's origin names, when the
+    /// call's position names no target. `Ok(None)` when nothing is bound — the
+    /// ordinary lookup then answers as it always has — and `Err(())` when two
+    /// bounds name different targets, which rustc reports as `E0282 type
+    /// annotations needed`.
+    ///
+    /// The declaration is what is read, not the type the body was checked at: a
+    /// body is checked per instantiation, so `bits: Self::SigType` is a settled
+    /// `u32` local by the time the call is seen, and the `Into` the trait declared
+    /// on the projection (`type SigType: UInt`, `trait UInt: Into<u64>`) survives
+    /// only in the template's own parameter list. Anything with no declared origin
+    /// — a field, an index, a call's answer — has no bound of its own, so the
+    /// question has no answer rather than a guessed one.
+    fn into_bound_target(&mut self, receiver: &busty_syntax::ExprTree, span: Span) -> Result<Option<Ty>, ()> {
+        let Some(local) = self.receiver_param(receiver) else { return Ok(None) };
+        let Some(into_def) = self.res.builtin_trait_def("Into") else { return Ok(None) };
+        let Some(declared) = self.declared_param_ty(local) else { return Ok(None) };
+        // The traits the declaration promises, and the ones it promises with
+        // arguments: `T: UInt` fills the first, `T: Into<u64>` and `C: Carrier<u8>`
+        // the second.
+        let mut bounds: Vec<DefId> = Vec::new();
+        let mut applied: Vec<(DefId, Vec<Ty>)> = Vec::new();
+        match declared {
+            Ty::Param(index) => {
+                let params = self.res.params(self.param_owner).to_vec();
+                let Some(param) = params.get(index as usize) else { return Ok(None) };
+                bounds.extend(param.bounds.iter().copied());
+                applied.extend(param.applied.iter().cloned());
+            }
+            // `Self::SigType`: the bound is the one the *declaration* wrote, which is
+            // the trait the projection names. The impl's binding answers what the
+            // projection resolves to, and says nothing about what it may convert to.
+            Ty::Assoc(id) => {
+                let Some(row) = self.res.projection_row(id) else { return Ok(None) };
+                let name = self.store.get_str(row.name).map(str::to_owned);
+                let Some(name) = name else { return Ok(None) };
+                let Some(declaration) = self.res.trait_of(row.trait_def) else { return Ok(None) };
+                let Some(assoc) = declaration.assoc_types.iter().find(|assoc| assoc.name == name) else { return Ok(None) };
+                for bound in &assoc.bounds {
+                    bounds.push(bound.def);
+                    if let Some(args) = &bound.args {
+                        applied.push((bound.def, args.clone()));
+                    }
+                }
+            }
+            _ => return Ok(None),
+        }
+        let mut targets: Vec<Ty> = Vec::new();
+        let mut collect = |targets: &mut Vec<Ty>, args: &[Ty]| {
+            if let [target] = args {
+                let target = *target;
+                if matches!(target, Ty::Unit | Ty::Param(_)) {
+                    return;
+                }
+                if !targets.iter().any(|seen| self.representative(*seen) == self.representative(target)) {
+                    targets.push(target);
+                }
+            }
+        };
+        // `T: Into<u64>`, `type SigType: Into<u64>`: written on the declaration itself.
+        for (def, args) in &applied {
+            if *def == into_def {
+                collect(&mut targets, args);
+            }
+        }
+        // `T: UInt` where `trait UInt: Into<u64>`: the bound is one level out, and
+        // its arguments are in the declaring trait's own parameter scope.
+        for def in &bounds {
+            if *def == into_def {
+                continue;
+            }
+            let Some(decl) = self.res.trait_of(*def) else { continue };
+            for super_trait in &decl.supertraits {
+                if super_trait.def != into_def {
+                    continue;
+                }
+                let Some(args) = &super_trait.args else { continue };
+                collect(&mut targets, args);
+            }
+        }
+        match targets.as_slice() {
+            [one] => Ok(Some(*one)),
+            [] => Ok(None),
+            _ => {
+                self.diags.error(Code::TYPE_ANNOTATIONS_NEEDED, span, "type annotations needed");
+                Err(())
+            }
+        }
+    }
+
+    /// The type a parameter was **declared** with, before the instantiation
+    /// substituted its arguments — `Ty::Param` or `Ty::Assoc` where the body's local
+    /// holds the settled type. `None` when this body carries no declaration for it,
+    /// which is the answer for a body checked without one rather than a settlement
+    /// read back as a declaration.
+    fn declared_param_ty(&self, local: LocalId) -> Option<Ty> {
+        if !self.locals.get(local as usize)?.param {
+            return None;
+        }
+        let ordinal = self.locals[..=local as usize].iter().filter(|inner| inner.param).count().checked_sub(1)?;
+        let total = self.locals.iter().filter(|inner| inner.param).count();
+        // A closure shim's list has the environment in front of its own parameters,
+        // so the count is anchored at the end, as the call-trait lookup does it.
+        if !self.written_params.is_empty() {
+            let index = (self.written_params.len() + ordinal).checked_sub(total)?;
+            return match self.written_params.get(index) {
+                Some(Some(ty)) => Some(*ty),
+                _ => None,
+            };
+        }
+        let index = (self.declared_params.len() + ordinal).checked_sub(total)?;
+        self.declared_params.get(index).copied()
+    }
+
+    /// The parameter a receiver is computed from, when it is one: a bare name, or
+    /// the left operand of a chain of number operators, whose result is that
+    /// operand's own type. `None` for anything else — a field, an index, a call —
+    /// so a bound is never read off a declaration the value was not written with.
+    fn receiver_param(&self, receiver: &busty_syntax::ExprTree) -> Option<LocalId> {
+        match &receiver.kind {
+            busty_syntax::ExprKind::Path(payload) => {
+                let [name] = payload.segments.as_slice() else { return None };
+                let local = self.lookup_local(name)?;
+                if !self.locals.get(local as usize)?.param {
+                    return None;
+                }
+                Some(local)
+            }
+            // `bits << 1u8 >> 9`: an operator over a primitive number answers the
+            // operand's type, because core's is the only impl a settled number
+            // reaches and its `Output` is `Self`. The operand is required to *be* a
+            // primitive number, so a crate's own `Shl` — whose `Output` may be
+            // anything — never lends this walk a type it did not compute.
+            busty_syntax::ExprKind::Binary(op, left, _) if Self::keeps_operand_ty(*op) => {
+                let local = self.receiver_param(left)?;
+                match self.representative(self.locals.get(local as usize)?.ty) {
+                    Ty::Int(_) | Ty::Float(_) | Ty::IntVar(_) | Ty::FloatVar(_) => Some(local),
+                    _ => None,
+                }
+            }
+            busty_syntax::ExprKind::Unary(busty_syntax::UnOp::Neg, inner) => {
+                let local = self.receiver_param(inner)?;
+                match self.representative(self.locals.get(local as usize)?.ty) {
+                    Ty::Int(_) | Ty::Float(_) | Ty::IntVar(_) | Ty::FloatVar(_) => Some(local),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether an operator over a primitive number answers its left operand's type:
+    /// the arithmetic and bitwise operators, whose core impls have `Output = Self`.
+    /// A comparison answers `bool`, and no number operator answers anything else.
+    fn keeps_operand_ty(op: busty_syntax::BinOp) -> bool {
+        use busty_syntax::BinOp;
+        matches!(
+            op,
+            BinOp::Add
+                | BinOp::Sub
+                | BinOp::Mul
+                | BinOp::Div
+                | BinOp::Rem
+                | BinOp::BitAnd
+                | BinOp::BitOr
+                | BinOp::BitXor
+                | BinOp::Shl
+                | BinOp::Shr
+        )
     }
 
     /// `core::convert::Infallible`, the floor's empty enum: the `Err` of a
@@ -26024,6 +26228,7 @@ self.is_place(base)
             owner_trait: self.owner_trait,
             param_owner: self.param_owner,
             written_params: written.clone(),
+            declared_params: Vec::new(),
             generic: outer_generic,
             vars: outer_vars,
             locals: Vec::new(),
