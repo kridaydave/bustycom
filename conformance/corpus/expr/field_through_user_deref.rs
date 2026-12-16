@@ -1,5 +1,5 @@
 // kind = "pass"
-// stdout = "7 kept\n5\nz 1\n8 deep\n100 2\n"
+// stdout = "7 kept\n5\nz 1\n8 deep\nmid\n100 2\n"
 // exit = 0
 //
 // A field rustc reaches by **autoderef**: the wrapper's own type does not declare
