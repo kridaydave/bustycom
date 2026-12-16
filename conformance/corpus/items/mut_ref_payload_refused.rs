@@ -15,9 +15,10 @@
 // compilers refuse it now, so nothing about the program runs and the row pins the
 // code rather than an output.
 //
-// The payload position is the one that matters: `ref mut x` beside it is a surface
-// this build has not written and is refused by `ref_payload_mut_refused.rs`, while
-// the two spellings are one keyword apart.
+// The payload position is the one that matters: `ref mut x` beside it is the
+// spelling this build *does* implement — it is a mutable borrow of the matched
+// place, and `ref_payload_mut_refused.rs` binds one in a `match` arm — while the
+// two spellings are one keyword apart and mean different things.
 struct Sink {
     bytes: Box<[u8]>,
     tag: u8,

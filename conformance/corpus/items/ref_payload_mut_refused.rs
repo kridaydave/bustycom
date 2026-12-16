@@ -1,17 +1,23 @@
-// kind = "refuse"
-// code = "BUSTY002"
+// kind = "pass"
 // stdout = "3\n"
 // exit = 0
-// ---
-// The `ref mut` form on a payload asks for a *mutable* borrow of the matched
-// place, and the borrow a `ref` binding makes in this build is a shared one: the
-// field's address, with nothing that writes back through it. Refusing it by name
-// is the difference between a program that changes a value and one that changes a
-// copy — the arm below is rustc's own mutable borrow of the box.
 //
+// TLDR: a `ref mut` payload binds a `&mut` to the matched field, so the arm
+// answers `3` and a build that bound the payload by value or by a shared borrow
+// would answer the same here — the difference is what a write through it reaches.
+//
+// The file keeps the name and the prose of the build that refused it: this was
+// `BUSTY002`, "a `ref mut` binding (a mutable borrow of a matched place)", and the
+// borrow lowering made the refusal unnecessary rather than moving the program.
 // The scrutinee is taken by value, as it has to be: edition 2024 refuses an
 // explicit `ref` inside an implicitly-borrowing pattern, so a `match` over a
-// `&mut Imp` is not the shape to refuse for this.
+// `&mut Imp` is a different shape.
+//
+// The two directions this case's category used to answer by refusing live beside
+// it now: `pattern/ref_mut_binding.rs` is the write that reaches the field, and
+// `pattern/ref_mut_temporary_refused.rs` is the temporary whose life this build
+// cannot extend.
+// ---
 enum Imp<'a> {
     Borrowed(&'a [u8]),
     Owned(Box<[u8]>),
