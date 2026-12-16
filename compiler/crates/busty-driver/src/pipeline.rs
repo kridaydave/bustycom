@@ -11073,6 +11073,7 @@ fn hoist_expanded_items(s: &mut Session, items: &mut Vec<ItemTree>) {
     fn of_body(
         s: &mut Session,
         item: &ItemTree,
+        owner: (FileId, u32),
         f: &busty_syntax::FnTree,
         seen: Option<&HashSet<(FileId, u32)>>,
     ) -> Vec<(ItemTree, Option<(FileId, u32)>)> {
@@ -11101,8 +11102,14 @@ fn hoist_expanded_items(s: &mut Session, items: &mut Vec<ItemTree>) {
                 owned.as_ref().expect("the body was re-read and expanded")
             }
         };
+        // The body whose `use` this is, by the key its own def row carries: a
+        // method's body binds its names to the method, not to the `impl` block the
+        // method is written in. An `impl`'s scope holds the names a method's
+        // *signature* reads, and a `use` inside a method body is not one of them —
+        // bound to the block, it was invisible to the items that body declares,
+        // because their own scope starts at the method.
         for (leaf, block) in busty_syntax::nested_uses_scoped(body) {
-            s.block_uses.push((leaf, (item.span.file, item.span.lo), block.map(|span| (span.file, span.lo))));
+            s.block_uses.push((leaf, owner, block.map(|span| (span.file, span.lo))));
         }
         busty_syntax::nested_items_scoped(body)
             .into_iter()
@@ -11120,7 +11127,7 @@ fn hoist_expanded_items(s: &mut Session, items: &mut Vec<ItemTree>) {
     ) -> Vec<(ItemTree, (FileId, u32), Option<(FileId, u32)>)> {
         let mut out = Vec::new();
         let mut take = |body: &busty_syntax::FnTree, owner: Span, out: &mut Vec<(ItemTree, (FileId, u32), Option<(FileId, u32)>)>| {
-            for (mut nested, block) in of_body(s, item, body, seen) {
+            for (mut nested, block) in of_body(s, item, (owner.file, owner.lo), body, seen) {
                 // The declaring item's scope is the scope the declared one is in,
                 // for the same reason as in `hoist_item`: a macro call in its body
                 // resolves from that scope, not from the file it happens to be in.

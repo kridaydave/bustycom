@@ -2473,7 +2473,16 @@ impl LlvmBackend {
             if needs_glue(item, Ty::Adt(table.concrete)) {
                 emit_drop(item, Ty::Adt(table.concrete), "%p".to_owned(), &mut drop_temps, &mut body, &mut glues)?;
             }
-            body.push_str("  call void @free(ptr %p)\n");
+            // A payload with no bytes was never allocated: `Box::new` stores the
+            // alignment word as the object's address, so slot 0 is handed that word
+            // — `0x1` at alignment 1 — and not a block. Its release is nothing at
+            // all, because a zero-size allocation needs no deallocation, and the
+            // `free` of it is the one way this goes wrong loudly. The frame's own
+            // box release skips the same case; this is the only other code that
+            // knows the concrete type and so the only other place that can ask.
+            if zero_sized_align(item, Ty::Adt(table.concrete)).is_none() {
+                body.push_str("  call void @free(ptr %p)\n");
+            }
             ir.push_str("entry:\n");
             let slots = drop_temps.take_scratch();
             ir.push_str(&slots);
@@ -2841,7 +2850,15 @@ impl LlvmBackend {
                         // A box of a type with no size releases the same one word a
                         // box does: the first of its pair is the allocation.
                         match ty {
-                            Ty::Box(_) => {
+                            Ty::Box(row) => {
+                                // A box of a type with no size holds the alignment
+                                // word rather than a block, and the release of
+                                // nothing at all is no release: the `free` of that
+                                // address is the one way this goes wrong loudly.
+                                let pointee = item.pointees.get(row as usize).copied();
+                                if pointee.and_then(|pointee| zero_sized_align(item, pointee)).is_some() {
+                                    continue;
+                                }
                                 let allocation = temps.next();
                                 irwrite::load_ty(ir, &allocation, "ptr", &pointer);
                                 ir.push_str(&format!("  call void @free(ptr %{allocation})\n"));
@@ -8255,17 +8272,33 @@ pub(crate) fn emit_drop(
         Ty::Option { elem } => {
             let element = elem_ty(item, elem);
             if sequence_element_glue(item, element) {
-                let shape = item.llvm(ty);
-                let tag_at = temps.next();
-                ir.push_str(&format!("  %{tag_at} = getelementptr inbounds {shape}, ptr {pointer}, i64 0, i32 0\n"));
-                let tag = temps.next();
-                irwrite::load_ty(ir, &tag, "i1", &irwrite::ssa(&tag_at));
                 let some = temps.next();
                 let done = temps.next();
-                ir.push_str(&format!("  br i1 %{tag}, label %{some}, label %{done}\n{some}:\n"));
-                let payload = temps.next();
-                ir.push_str(&format!("  %{payload} = getelementptr inbounds {shape}, ptr {pointer}, i64 0, i32 1\n"));
-                emit_drop(item, element, irwrite::ssa(&payload), temps, ir, glues)?;
+                // A niche'd option has no tag field at all: `None` is the pattern in
+                // the payload's own first word, and a `Some` payload sits where the
+                // option does. Reading a tag member out of it takes the data
+                // pointer's low byte as the flag and the word beside it as the
+                // payload, which for `Option<Box<dyn Trait>>` is the table called as
+                // the dropper — the pair read one member to the right.
+                let payload = match busty_store::option_niche(ty) {
+                    Some(niche) => {
+                        let tag = option_niche_tag(item, ir, temps, &pointer, ty, true, niche);
+                        ir.push_str(&format!("  br i1 %{tag}, label %{some}, label %{done}\n{some}:\n"));
+                        pointer.clone()
+                    }
+                    None => {
+                        let shape = item.llvm(ty);
+                        let tag_at = temps.next();
+                        ir.push_str(&format!("  %{tag_at} = getelementptr inbounds {shape}, ptr {pointer}, i64 0, i32 0\n"));
+                        let tag = temps.next();
+                        irwrite::load_ty(ir, &tag, "i1", &irwrite::ssa(&tag_at));
+                        ir.push_str(&format!("  br i1 %{tag}, label %{some}, label %{done}\n{some}:\n"));
+                        let payload = temps.next();
+                        ir.push_str(&format!("  %{payload} = getelementptr inbounds {shape}, ptr {pointer}, i64 0, i32 1\n"));
+                        irwrite::ssa(&payload)
+                    }
+                };
+                emit_drop(item, element, payload, temps, ir, glues)?;
                 ir.push_str(&format!("  br label %{done}\n{done}:\n"));
             }
         }

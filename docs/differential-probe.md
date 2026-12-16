@@ -106,7 +106,7 @@ run does not mean anything until it is fixed.
 
 ## 4. The seed corpus
 
-Seventeen small programs in `compiler/probe/`, one file each, each one a shape somebody
+Eighteen small programs in `compiler/probe/`, one file each, each one a shape somebody
 writes. Adding a case is adding a file; there is nothing to register and no count to
 edit.
 
@@ -129,6 +129,7 @@ edit.
 | `closures.rs` | a closure as a parameter, one that captures, one that mutates its capture |
 | `filter_reference_param.rs` | `filter`'s closure parameter dereferenced — **diverges on master today**, see [§6](#6-what-the-corpus-found-on-master) |
 | `borrow_pattern.rs` | matching a reference: `if let Some(v) = &opt` and `match` over `shapes.iter()` — **the same divergence from the pattern side** |
+| `field_read_twice.rs` | a field printed and then asked about again, and the same after a `Some(ref v)` match — the read that a move refuses second |
 
 ## 5. This is not a gate
 

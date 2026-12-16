@@ -2,7 +2,7 @@
 
 use busty_store::Store;
 
-use super::{item, Area, Builtins, TraitRow};
+use super::{item, value, Area, Builtins, TraitRow};
 use crate::Resolution;
 
 pub(super) const AREA: Area = Area {
@@ -14,4 +14,5 @@ pub(super) const AREA: Area = Area {
 
 fn locate(store: &Store, res: &Resolution, out: &mut Builtins) {
     out.cow = item(store, res, &["std", "alloc", "borrow", "Cow"]);
+    out.from_utf8_lossy = value(store, res, &["std", "alloc", "borrow", "from_utf8_lossy"]);
 }

@@ -120,7 +120,7 @@ def restack(run, note, master="master"):
 
 
 def publish(run, note, subject=SUBJECT, branch=BRANCH, moved=None, run_url=None, root=None,
-            built="artifact", verdict="success", promoted=()):
+            built="artifact", verdict="success", promoted=(), retired=()):
     """Land the derived files and say which door they went through.
 
     `run(argv)` returns `(returncode, output)`; `note(line)` writes one line to the
@@ -150,6 +150,8 @@ def publish(run, note, subject=SUBJECT, branch=BRANCH, moved=None, run_url=None,
     files = saved + [path for path in promoted if path not in saved]
     if promoted:
         note("promoted %d row(s) the compiler outgrew: %s" % (len(promoted), ", ".join(promoted)))
+    if retired:
+        note("retired %d stale exemption(s) the run measured dead: %s" % (len(retired), ", ".join(retired)))
     # Scoped to that set: a working tree carrying someone else's untracked scratch is not a
     # measurement that moved, and asking about all of it would make this commit an empty
     # change or, worse, treat scratch as the writer's work.
@@ -294,7 +296,7 @@ def publish(run, note, subject=SUBJECT, branch=BRANCH, moved=None, run_url=None,
     if code == 0 and number:
         code, out = run(["gh", "pr", "comment", number, "--body",
                          body_of(run_url, head, measured, built=built, verdict=verdict,
-                                 promoted=promoted, base=base)])
+                                 promoted=promoted, retired=retired, base=base)])
         if code != 0:
             note("::error::cannot comment on PR #%s: %s" % (number, out.strip()[:300]))
             return 2
@@ -303,7 +305,7 @@ def publish(run, note, subject=SUBJECT, branch=BRANCH, moved=None, run_url=None,
     code, out = run(["gh", "pr", "create", "--base", "master", "--head", branch,
                      "--title", "chore(derived): re-measure the conformance corpus and raise the floors",
                      "--body", body_of(run_url, head, measured, built=built, verdict=verdict,
-                                       base=base)])
+                                       promoted=promoted, retired=retired, base=base)])
     if code != 0:
         note("::error::cannot open the derive pull request: " + out.strip()[:400])
         return 2
@@ -321,7 +323,8 @@ def publish(run, note, subject=SUBJECT, branch=BRANCH, moved=None, run_url=None,
     return 0
 
 
-def body_of(run_url, head, measured=None, built="artifact", verdict="success", promoted=(), base=None):
+def body_of(run_url, head, measured=None, built="artifact", verdict="success", promoted=(), retired=(),
+            base=None):
     """What a reader of this pull request is owed about where the numbers came from.
 
     `built` is `artifact` when the writer measured with a build a `busty` run handed it,
@@ -359,6 +362,12 @@ def body_of(run_url, head, measured=None, built="artifact", verdict="success", p
     else:
         provenance = ("The build is that run's artifact, the one whose `selftest` passed, so the "
                       "tree these numbers describe is a tree the gate accepted.")
+    stale = ""
+    if retired:
+        stale = (" It also retired %d stale exemption(s) from `conformance/floor.json` -- %s -- because "
+                 "this run measured them passing: an exemption that outlives the gap it was written for "
+                 "is a hole in the gate, and the case it named is held to `min_passed` from now on."
+                 % (len(retired), ", ".join("`%s`" % entry for entry in retired)))
     grew = ""
     if promoted:
         grew = (" It also promoted %d row(s) the compiler outgrew -- %s -- in the same commit "
@@ -375,7 +384,7 @@ def body_of(run_url, head, measured=None, built="artifact", verdict="success", p
             "measurement waits here rather than forcing its way in. And **a floor that must "
             "fall**: `--raise-floors` lowers a rung only by what `compiler/corpus/retirements.tsv` "
             "records, so a corpus that genuinely shrank is a diff somebody writes, not a number "
-            "this job quietly moves.%s" % (where, head[:9], tree, provenance, grew))
+            "this job quietly moves.%s" % (where, head[:9], tree, provenance, grew + stale))
 
 
 def main(argv=None):
@@ -404,7 +413,8 @@ def main(argv=None):
     code = publish(shell_runner(), note, branch=args.branch, run_url=args.run_url,
                    moved=groups(args.write, args.corpus, args.floors),
                    built=args.built, verdict=args.verdict,
-                   promoted=said(args.write, "promoted") or [])
+                   promoted=said(args.write, "promoted") or [],
+                   retired=said(args.write, "retired") or [])
     return code
 
 
