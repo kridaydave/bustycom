@@ -1436,6 +1436,15 @@ fn const_data_ir(
         // is refused rather than written, because a number in read-only data is an
         // address that is wrong the moment the program is linked.
         (Ty::FnPtr(_), ConstData::FnAddr(def)) => Ok(("ptr".to_owned(), format!("@{}", item.symbol_at(*def)))),
+        // A raw pointer whose initialiser folds to an integer: `static mut T:
+        // *mut u8 = 0 as *mut u8;`. `inttoptr` is the one spelling that turns a
+        // constant number into a `ptr`, and a pointer whose value is a *symbol*
+        // never arrives here — that is `Ty::FnPtr`/`ConstData::FnAddr`, which
+        // writes the symbol itself rather than an address that would be wrong at
+        // link time.
+        (Ty::RawPtr { .. } | Ty::Ptr(_), ConstData::Int(value, _)) => {
+            Ok(("ptr".to_owned(), format!("inttoptr (i64 {value} to ptr)")))
+        }
         (Ty::Int(_), ConstData::FnAddr(_)) => Err(
             "a `static` of an integer whose initialiser is a function's address (rustc places the address; this build places an address only in a `fn` pointer)"
                 .to_owned(),

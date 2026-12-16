@@ -14573,6 +14573,19 @@ pub(crate) fn len_binary(op: busty_syntax::BinOp, left: LenVal, right: LenVal) -
 /// low bits of the type it is cast to, sign-extended when that type is signed —
 /// which is what `as` means, so a cast to a narrow type can change the answer.
 pub(crate) fn len_cast(value: LenVal, ty: &TySrc) -> Result<LenVal, LenMiss> {
+    // A cast to a raw pointer is a bit pattern, not arithmetic: a pointer is one
+    // word here, so a folded integer keeps its low 64 bits and the emitter writes
+    // them as the address. Only a number has an address to name — a `bool` has no
+    // bit pattern a pointer could hold, and a unit value has no value at all.
+    // A pointer that names a *symbol* (`static S: fn() -> u8 = f;`) never reaches
+    // this arm: that initialiser is not a cast, and its own node keeps the symbol.
+    if matches!(ty, TySrc::Ptr { .. }) {
+        return match value {
+            LenVal::Int(value) => Ok(LenVal::Int(i128::from((value as u64) as i64))),
+            LenVal::Bool(_) => Err(LenMiss::Refused("a `bool` cast to a raw pointer".to_owned())),
+            LenVal::Unit => Err(LenMiss::Refused("a unit value cast to a raw pointer".to_owned())),
+        };
+    }
     let int = match ty {
         TySrc::Int(int) => *int,
         TySrc::Bool => {
