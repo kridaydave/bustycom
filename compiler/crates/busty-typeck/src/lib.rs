@@ -3056,6 +3056,13 @@ fn castable(from: Ty, to: Ty) -> bool {
         // integer, truncating or zero-extending. It is what `ch as usize` in a
         // trie lookup is.
         (Ty::Char, Ty::Int(_)) => true,
+        // The other direction is one integer wide and no further. `u8 as char`
+        // is total: no byte is a surrogate and every one is below `0x110000`,
+        // so the value is the byte zero-extended and nothing can refuse it at
+        // run time — `proc-macro2`'s `Literal::byte_character` writes every
+        // printable byte through it (`repr.push(byte as char)`). Every other
+        // integer is rustc's E0604, refused below with its own sentence.
+        (Ty::Int(IntTy::U8), Ty::Char) => true,
         (Ty::Int(_) | Ty::IntVar(_), Ty::RawPtr { .. }) => true,
         (Ty::RawPtr { .. }, Ty::Int(_)) => true,
         (Ty::RawPtr { .. }, Ty::RawPtr { .. }) => true,
@@ -35576,13 +35583,25 @@ self.function_item_of(segments)
                     ExprKind::Float { value, suffix: None } => Some(*value),
                     _ => None,
                 };
+                // The same inference at a `char` target reaches the literal and
+                // nothing behind it: `65 as char` is a `u8`, while `let x = 65;
+                // x as char` is the `i32` `x` fell back to, which is E0604.
+                let unsuffixed_int = matches!(&value.kind, ExprKind::Int { suffix: None, .. });
                 let value = self.check_expr(value, None)?;
+                let Some(to) = self.ty_of(to_src, span) else { return Err(()) };
                 // A literal cast has no other evidence for its own type, so it
-                // settles on rustc's fallback before the conversion is judged.
+                // settles on rustc's fallback before the conversion is judged —
+                // except at a `char` target, which only a `u8` reaches: `65 as
+                // char` is the `u8` that cast asks for, and `300 as char` is a
+                // `u8` literal out of range rather than an `i32` that E0604.
                 let from = match self.representative(value.ty) {
                     Ty::IntVar(_) => {
-                        self.unify(value.ty, Ty::Int(IntTy::I32));
-                        Ty::Int(IntTy::I32)
+                        let settled = match to {
+                            Ty::Char if unsuffixed_int => Ty::Int(IntTy::U8),
+                            _ => Ty::Int(IntTy::I32),
+                        };
+                        self.unify(value.ty, settled);
+                        settled
                     }
                     Ty::FloatVar(_) => {
                         self.unify(value.ty, Ty::Float(FloatTy::F64));
@@ -35590,7 +35609,6 @@ self.function_item_of(segments)
                     }
                     other => other,
                 };
-                let Some(to) = self.ty_of(to_src, span) else { return Err(()) };
                 if let (Ty::Float(FloatTy::F32), Some(written)) = (to, unsuffixed_float) {
                     if written.is_finite() && (written as f32).is_infinite() {
                         let message = format!("literal out of range for `f32`: {written}");
@@ -35635,6 +35653,14 @@ self.function_item_of(segments)
                             Code::CAST_TO_CHAR,
                             format!("only `u8` can be cast as `char`, not `{}`", self.shown(from)),
                         ),
+                        // A `char` is entered from one integer width, and rustc
+                        // says which type it would have taken — a number, a
+                        // flag, a float or an address alike. A `()` and a
+                        // reference are the E0605 and E0606 below.
+                        (Ty::Int(_) | Ty::Bool | Ty::Float(_) | Ty::RawPtr { .. }, Ty::Char) => (
+                            Code::CAST_TO_CHAR,
+                            format!("only `u8` can be cast as `char`, not `{}`", self.shown(from)),
+                        ),
                         (Ty::FnItem(_) | Ty::FnPtr(_), Ty::Float(_) | Ty::Slice { .. } | Ty::Str) => (
                             Code::CAST_REF_TO_INT,
                             format!("casting `{}` as `{}` is invalid", self.shown(from), self.shown(to)),
@@ -35647,6 +35673,16 @@ self.function_item_of(segments)
                                 self.shown(to),
                                 self.shown(to)
                             ),
+                        ),
+                        // A `char` is not a type a reference reaches at all:
+                        // rustc's E0606 asks for the dereference
+                        // (`&b as char` → `*b as char`).
+                        (
+                            Ty::PrimRef { .. } | Ty::Ref { .. } | Ty::ParamRef { .. } | Ty::AppRef { .. } | Ty::Str | Ty::StrMut,
+                            Ty::Char,
+                        ) => (
+                            Code::CAST_REF_TO_INT,
+                            format!("casting `{}` as `{}` is invalid", self.shown(from), self.shown(to)),
                         ),
                         _ => (
                             Code::INVALID_CAST,
