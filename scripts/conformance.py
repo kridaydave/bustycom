@@ -73,11 +73,13 @@ what it measured and re-renders the block, all in one commit
 The two rungs are minima, so growing the corpus never edits the floor, and the
 slack a minimum allows is published by both the artifact and the block.
 
-`--gate` on a branch reads the floor and the scoreboard out of `origin/master`
-(`--master-ref` names the revision) rather than out of its own tree, and holds this
-head to what that record claims, row by row: a case master passes must still pass, a
-case master refuses must still be refused, no case may vanish, and the totals may not
-fall below master's rungs. A branch therefore never needs those files current — which
+`--gate` on a branch reads the floor and the scoreboard out of master rather than out
+of its own tree, and holds this head to what that record claims, row by row: a case
+master passes must still pass, a case master refuses must still be refused, no case
+may vanish, and the totals may not fall below master's rungs. Which master is
+`judged_master_ref`'s: the base a pull request's merge ref was built on (`HEAD^1`),
+or `origin/master` when this checkout is not a merge ref. `--master-ref` names the
+revision outright. A branch therefore never needs those files current — which
 is what makes a branch independent of the master it was forked from, and why a landing
 no longer invalidates every open branch.
 
@@ -2728,6 +2730,8 @@ def report(ok, problems, artifact=None, mutations_caught=None, text=False, extra
                      "asked about: touch the crate you changed, rebuild, and check the md5 moves"
                      if binary.get("stale") else
                      "newer than every source in this tree"))
+        if (extra or {}).get("base"):
+            print("base: %s — the floor and scoreboard this verdict was judged against" % extra["base"])
         if (extra or {}).get("unrecorded"):
             owed = extra["unrecorded"]
             print("unrecorded: %d %s this head measured and the record does not name (%s) — the writer adds the "
@@ -2799,14 +2803,54 @@ def master_text(path, ref="origin/master"):
     return result.stdout
 
 
-def stale_base_problems(ref="origin/master", root=ROOT):
-    """Whether the revision this gate reads is the base this checkout is testing against.
+def judged_master_ref(asked=None, root=ROOT):
+    """The master whose floor and record this head is judged against.
 
-    A pull request is checked out as a merge commit: `HEAD^1` is the base tip the merge
-    ref was built on, and `HEAD^2` is the head. Master's floor and scoreboard are then
-    read from `origin/master`, which is only that same commit if the fetch brought the
-    latest base — and a ref that has fallen behind judges the branch against a floor
-    older than the base it is testing, which is a weaker bar wearing the same name.
+    `asked` is a caller's `--master-ref`, and it wins: a person who names a revision
+    is asking this gate a question about that revision.
+
+    Otherwise the answer is the master this head was *merged with*, because a pull
+    request run checks out the merge ref GitHub builds and nothing else in that
+    checkout is the base under test. `HEAD^1` is that base tip exactly — the merge ref
+    is master-then-head — while `origin/master` is whatever master was when the lane
+    started, which in a repository that lands every few minutes is usually a later
+    commit than the merge ref was built on. Judging a head against that later commit
+    is what reddened #1033, #890 and #1112 in one hour on branches that had deleted
+    nothing: a case master landed after the merge ref was built is a case this tree
+    does not hold, and the record that counts it reads as a case deleted. The mirror
+    case is the same mistake from the other side — a record trailing the corpus on a
+    head judged as master — so a run whose base is fixed in its checkout reads that
+    base, and the only ref that moves under the gate is the one nobody pinned.
+
+    A push to master is not a merge checkout and keeps `origin/master`: there the
+    record and the corpus must be one tree, and a record behind the corpus is a writer
+    that has not run — `record_covers_corpus` fails it on a push run and tolerates it
+    on a branch, so reading a revision that is not this head would take the check out
+    of the only place it can fire.
+    """
+    if asked:
+        return asked
+
+    def rev(name):
+        done = subprocess.run(["git", "rev-parse", "--verify", "--quiet", name],
+                              cwd=root, capture_output=True, text=True)
+        return done.stdout.strip() if done.returncode == 0 else None
+
+    if rev("HEAD^2") is None:
+        return "origin/master"
+    return rev("HEAD^1") or "origin/master"
+
+
+def stale_base_problems(ref="origin/master", root=ROOT):
+    """Whether a revision a caller named is behind the base this checkout is testing.
+
+    `judged_master_ref` resolves the base itself on a merge ref, so the default answer
+    cannot fall behind; this is the guard for a caller that named a revision instead
+    (`--master-ref origin/master` by hand, or an older tag). A pull request is checked
+    out as a merge commit — `HEAD^1` is the base tip the merge ref was built on and
+    `HEAD^2` is the head — and a revision that is a strict ancestor of that base judges
+    the branch against a floor older than the base it is testing, which is a weaker bar
+    wearing the same name.
 
     It fires only on a merge ref, and only when the named revision is a **strict ancestor**
     of `HEAD^1` — the direction that weakens the bar. A base that has moved *past* the
@@ -2922,10 +2966,11 @@ def main(argv=None):
     ap.add_argument("--as-writer", action="store_true",
                     help="this process is the writer on master (the `derive` workflow (.github/workflows/derive.yml)): required for "
                          "--write, and the only mode that refuses slack between the floor and the run")
-    ap.add_argument("--master-ref", default="origin/master",
+    ap.add_argument("--master-ref", default=None,
                     help="with --gate on a branch: the revision whose floor and scoreboard this head is judged "
-                         "against (default: origin/master). The artifacts in a branch's own tree are its base's, "
-                         "and a measurement is master's to state")
+                         "against. Default: the base this checkout was merged with (`HEAD^1` on a pull request's "
+                         "merge ref), and `origin/master` when this checkout is not one. The artifacts in a "
+                         "branch's own tree are its base's, and a measurement is master's to state")
     ap.add_argument("--shard", metavar="K/N",
                     help="run shard K of N: whole categories, largest first into the emptiest shard. A shard "
                          "reports its slice and holds its rows to master's rows; it reads no floor, because a "
@@ -2959,10 +3004,16 @@ def main(argv=None):
                                   "reads no floor, so it is a `--run`: pass `--run` with it. A union this "
                                   "repository decides is `--gate --union`"], text=args.text)
         if args.run or args.write or args.gate:
+            # One resolution for every read of master below — the record, the floor,
+            # the shards, the union and `on_masters_history` — because a gate whose
+            # inputs come from two different revisions is a claim about neither
+            # (BUST-227). On a pull request that revision is the base its merge ref
+            # was built on, not the tip `origin/master` pointed at when the lane ran.
+            args.master_ref = judged_master_ref(args.master_ref)
             if args.gate and not args.as_writer:
-                # Before anything else: a gate reading a base that has fallen behind
-                # this pull request's own merge commit would spend a corpus run judging
-                # against a floor nobody is being held to.
+                # Before anything else: a caller that named a base which has fallen
+                # behind this pull request's own merge commit would spend a corpus run
+                # judging against a floor nobody is being held to.
                 stale_base = stale_base_problems(args.master_ref)
                 if stale_base:
                     return report(False, stale_base, text=args.text)
@@ -3070,10 +3121,12 @@ def main(argv=None):
                 reference = (committed.get("compilers") or {}).get("rustc")
                 live = (artifact["compilers"] or {}).get("rustc")
                 artifact["reference"] = {"recorded": reference, "live": live, "same": reference == live}
+                artifact["base"] = args.master_ref
                 if args.text:
                     return report(not problems, problems, artifact, text=True,
                                   extra={"reference": artifact["reference"],
-                                         "binary": artifact.get("binary")})
+                                         "binary": artifact.get("binary"),
+                                         "base": args.master_ref})
                 print(json.dumps(artifact, indent=2))
                 return 0 if not problems else 2
             changed = not same_measurement(artifact, before)
@@ -3143,10 +3196,15 @@ def main(argv=None):
                 reference = (committed.get("compilers") or {}).get("rustc")
                 live = (artifact["compilers"] or {}).get("rustc")
                 artifact["reference"] = {"recorded": reference, "live": live, "same": reference == live}
+                # The revision the verdict belongs to, in the record the lane uploads:
+                # a reader asking "judged against what" gets an answer, and a base that
+                # moved under the gate is visible after the fact.
+                artifact["base"] = args.master_ref
                 if args.text:
                     return report(not problems, problems, artifact, text=True,
                                   extra={"reference": artifact["reference"],
                                          "binary": artifact.get("binary"),
+                                         "base": args.master_ref,
                                          "unrecorded": artifact.get("unrecorded") or []})
                 print(json.dumps(artifact, indent=2))
                 return 0 if not problems else 2
