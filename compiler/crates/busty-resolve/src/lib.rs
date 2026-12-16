@@ -2859,6 +2859,50 @@ impl Resolution {
         }
     }
 
+    /// The element one of the build's **sequence containers** yields when it is
+    /// iterated by value: `BTreeSet<T>` and `HashSet<T, _>` yield `T`, and so do
+    /// `LinkedList`, `VecDeque` and `BinaryHeap`. rustc's `impl IntoIterator` for
+    /// each of them names that type, and this build has no `impl` block to read it
+    /// from — the prelude's containers are opaque blocks whose methods the checker
+    /// answers — so the item is a fact about the container rather than about a row,
+    /// the same way [`Resolution::range_iter_item`] answers it for the floor's
+    /// ranges.
+    ///
+    /// A **map** is left out on purpose: its by-value item is the pair `(K, V)`,
+    /// and naming a tuple needs the store's table, which this `&self` answer does
+    /// not have. Answering the key instead would accept `M: IntoIterator<Item = K>`
+    /// for a `BTreeMap<K, V>`, which rustc refuses. [`Resolution::shipped_collection`]
+    /// still says a map *is* `IntoIterator`, which is all the declaration of its
+    /// item needs.
+    ///
+    /// Recognised by the module that declares the type and not by its name alone: a
+    /// crate's own `struct BTreeSet<T>` is a type of its own, and its item is
+    /// whatever its `impl IntoIterator` binds. A reference is left out — `&Set`
+    /// yields `&T`, which is not the by-value item — as `builtin_iter_item` leaves
+    /// out `&[T]`.
+    fn container_iter_item(&self, ty: Ty) -> Option<Ty> {
+        let (def, args) = self.decompose(ty)?;
+        if !self.is_floor(self.module_of(def)) {
+            return None;
+        }
+        match self.adt_name(def)? {
+            "BTreeSet" | "HashSet" | "LinkedList" | "VecDeque" | "BinaryHeap" => args.first().copied(),
+            _ => None,
+        }
+    }
+
+    /// Whether a value of `ty` is a container the build ships that rustc iterates by
+    /// value — the maps included, whose item is a pair this answer cannot name.
+    fn shipped_collection(&self, ty: Ty) -> bool {
+        let Some((def, _)) = self.decompose(ty) else { return false };
+        if !self.is_floor(self.module_of(def)) {
+            return false;
+        }
+        matches!(
+            self.adt_name(def),
+            Some("BTreeSet" | "HashSet" | "BTreeMap" | "HashMap" | "LinkedList" | "VecDeque" | "BinaryHeap")
+        )
+    }
 /// The element a sequence carries, read out of the store's pointee table: the
 /// shapes [`Resolution::builtin_iter_item`] cannot answer without a `Store` —
 /// a reference an element row names (`Vec<&i64>`), a container of containers.
@@ -4360,6 +4404,15 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
                 if let Some(item) = self.builtin_iter_item(self_ty) {
                     return vec![item];
                 }
+                // A container the build ships is the same answer one step later:
+                // `BTreeSet<T>`'s item is `T` in rustc's own impl, and asking
+                // `IntoIterator`'s item of it must not fall through to the crate's
+                // rows, where no such impl was written.
+                if is_into_iter {
+                    if let Some(item) = self.container_iter_item(self_ty) {
+                        return vec![item];
+                    }
+                }
                 // An element row carried out of line — a reference landed by a
                 // chain (`Vec<&i64>`), a container of containers — is named by the
                 // store's pointee table, which `builtin_iter_item` has no `Store`
@@ -4681,7 +4734,10 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
         // other trait. Refusing here closed the bound to every implementation a
         // reference carries.
         if self.traits.iter().any(|decl| decl.def == trait_def && decl.name == "IntoIterator")
-            && (self.builtin_iter_item(ty).is_some() || matches!(ty, Ty::Vec { .. } | Ty::Array { .. }) || self.range_iter_item(ty).is_some())
+            && (self.builtin_iter_item(ty).is_some()
+                || matches!(ty, Ty::Vec { .. } | Ty::Array { .. })
+                || self.range_iter_item(ty).is_some()
+                || self.shipped_collection(ty))
         {
             return true;
         }
@@ -4938,7 +4994,9 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
             other if self.pin_is_the_iterated_item(trait_def, name) => other,
             _ => return None,
         };
-        self.builtin_iter_item(carrier).or_else(|| self.range_iter_item(carrier))
+        self.builtin_iter_item(carrier)
+            .or_else(|| self.container_iter_item(carrier))
+            .or_else(|| self.range_iter_item(carrier))
     }
 
     /// Whether a pin is `Item` of the floor's `Iterator` or `IntoIterator` — the two
