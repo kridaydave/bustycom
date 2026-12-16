@@ -59,7 +59,7 @@ mod floor;
 mod fmt;
 mod hash;
 mod io;
-mod iter;
+pub(crate) mod iter;
 mod mem;
 mod ops;
 mod option;

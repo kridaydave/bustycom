@@ -5048,6 +5048,13 @@ impl<'a> Checker<'a> {
         if let Some(Some(def)) = self.self_head(segments) {
             return Some(def);
         }
+        // `std::vec::IntoIter` and `std::iter::{Map, Cloned, Flatten}`: the shipped
+        // spellings answered by their def rather than by a module walk, because
+        // `std::vec` is a name this floor does not carry as a module and each
+        // adaptor is the sequence `adaptor_ty` names rather than a struct body.
+        if let Some(def) = busty_resolve::shipped_iterator_path(self.store, self.res, segments) {
+            return Some(def);
+        }
         let (from, rest) = self.path_root(segments);
         if segments.len() == 1 {
             return self.bare_type(segments, span);
@@ -9755,6 +9762,28 @@ self.is_place(base)
         // the one `Some`/`None` build, not a second enum with the same name.
         if self.res.is_option_def(def) {
             return self.option_ty(args, span);
+        }
+        // `core::iter::{Map, Cloned, Flatten}` named as a type: this build's
+        // iterator is the sequence a chain materialised, so the name is the `Vec`
+        // of the items it hands. The item is read from the written arguments by the
+        // same function a declaration's field type asks, so a field and a body's
+        // annotation cannot disagree about what the name is.
+        if let Some(kind) = busty_resolve::adaptor(self.store, self.res, def) {
+            let mut concrete = Vec::with_capacity(args.len());
+            for arg in args {
+                concrete.push(self.ty_of(arg, span)?);
+            }
+            return match busty_resolve::adaptor_ty(self.store, self.res, kind, &concrete) {
+                Some(ty) => Some(ty),
+                None => {
+                    refusal(
+                        self.diags,
+                        span,
+                        "an iterator adaptor type whose item this build cannot name from its arguments",
+                    );
+                    None
+                }
+            };
         }
         let expected = self.res.params(def).len();
         // A trailing parameter the declaration gives a default may be omitted:

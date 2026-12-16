@@ -48,6 +48,7 @@ pub use shipped::{
     Builtins, arch_intrinsic_message, arch_missing, builtin_trait, builtin_trait_alternatives,
     builtin_trait_module, builtin_trait_required, trait_provided_members,
 };
+pub use shipped::iter::{Adaptor, adaptor, adaptor_ty, shipped_iterator_path};
 use shipped::{
     arch_intrinsic, locate_builtins, mark_floor, materialisable_builtin_bound, mirror_floor_items,
     not_built_reason, prelude_trait_name, push_floor_module, register_floor, trait_member_signature,
@@ -15703,11 +15704,19 @@ fn ty_of(
             // name from the module's own type namespace.
             let resolved = if name.contains("::") {
                 let segments: Vec<String> = name.split("::").map(str::to_owned).collect();
-                match res.item_path(store, module, &segments, false, Namespace::Type, span) {
-                    Ok(def) => Some(def),
-                    Err(error) => {
-                        diags.error(error.code, span, format!("{}: {what}", error.message));
-                        return None;
+                // `std::vec::IntoIter` and `std::iter::{Map, Cloned, Flatten}`: the
+                // spellings rustc answers through a module this floor does not
+                // carry as a walk. The def they name goes through the same
+                // instantiation this arm gives every other application.
+                if let Some(def) = shipped_iterator_path(store, res, &segments) {
+                    Some(def)
+                } else {
+                    match res.item_path(store, module, &segments, false, Namespace::Type, span) {
+                        Ok(def) => Some(def),
+                        Err(error) => {
+                            diags.error(error.code, span, format!("{}: {what}", error.message));
+                            return None;
+                        }
                     }
                 }
             } else {
@@ -15740,6 +15749,29 @@ fn ty_of(
             // name.
             if res.is_option_def(def) {
                 return option_ty(store, res, module, args, scope, what, span, diags);
+            }
+            // `core::iter::{Map, Cloned, Flatten}`: the three adaptors a crate
+            // may name as a type. This build's iterator is the sequence a chain
+            // materialised, so each name is the `Vec` of the items it hands — see
+            // [`shipped::iter::adaptor_ty`], which the checker asks the same
+            // question of, so a declaration's field and a body's annotation cannot
+            // disagree about what the name is.
+            if let Some(kind) = shipped::iter::adaptor(store, res, def) {
+                let mut concrete = Vec::with_capacity(args.len());
+                for arg in args {
+                    concrete.push(ty_of(store, res, module, arg, scope, what, span, diags)?);
+                }
+                return match shipped::iter::adaptor_ty(store, res, kind, &concrete) {
+                    Some(ty) => Some(ty),
+                    None => {
+                        refusal(
+                            diags,
+                            span,
+                            &format!("an iterator adaptor type whose item this build cannot name from its arguments: {what}"),
+                        );
+                        None
+                    }
+                };
             }
             if !matches!(store.defs.get(def as usize).map(|row| row.kind), Some(def_kind::STRUCT | def_kind::UNION | def_kind::ENUM)) {
                 refusal(diags, span, &format!("`{name}` applied to type arguments (it is not a struct, a union or an enum)"));

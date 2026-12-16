@@ -54,7 +54,8 @@ use crate::{refusal, Checker, LocalDecl, LocalId, Lookup, TBlock, TExpr, TExprKi
 /// The calls that name a sequence: the sources.
 const SOURCES: [&str; 2] = ["iter", "into_iter"];
 /// The calls that transform a sequence into another one.
-const ADAPTERS: [&str; 10] = ["map", "filter", "take", "skip", "rev", "enumerate", "zip", "cloned", "copied", "fuse"];
+const ADAPTERS: [&str; 11] =
+    ["map", "filter", "take", "skip", "rev", "enumerate", "zip", "cloned", "copied", "fuse", "flatten"];
 /// The calls that end a sequence with a value.
 const CONSUMERS: [&str; 11] = [
     "collect", "count", "sum", "for_each", "last", "next", "find", "fold", "any", "all", "position",
@@ -124,6 +125,11 @@ enum Step {
     /// element the step hands on, and the loop reads it through the item's own
     /// address.
     Copied { to: ElemTy },
+    /// `flatten`: the item is itself a sequence, and the step hands that sequence's
+    /// elements. `to` is the element the step hands on — `T` for an owned inner
+    /// sequence (`vec::IntoIter<Vec<T>>`), `&T` for a borrowed one (`&Vec<T>`,
+    /// which is `slice::Iter<Vec<T>>`'s item).
+    Flatten { to: ElemTy },
     Rev,
     /// `fuse`: no instruction, and no item of its own. A chain here is a sequence
     /// walked once, so it already answers nothing after the end; the step exists to
@@ -183,6 +189,7 @@ impl Chain {
             let next = match step {
                 Step::Map { to, .. } => *to,
                 Step::Copied { to } => *to,
+                Step::Flatten { to } => *to,
                 Step::Enumerate { tuple } => ElemTy::Tuple(*tuple),
                 Step::Zip { tuple, .. } => ElemTy::Tuple(*tuple),
                 _ => *elems.last().unwrap_or(&self.item),
@@ -237,6 +244,11 @@ enum Prepared {
     Zip { vec: LocalId, elem: ElemTy, index: LocalId },
     /// `cloned`/`copied`: the item read through, into the element it hands on.
     Copied { to: ElemTy },
+    /// `flatten`: the element the step hands on. The step is a nested loop over the
+    /// inner sequence, so it is where the chain materialises: everything before it
+    /// is collected into a vector of the inner sequences and the rest of the chain
+    /// walks the flattened result (see `run`).
+    Flatten { to: ElemTy },
     Rev,
     /// `fuse`: the item is the item before it, so the step is empty.
     Fuse,
@@ -1082,6 +1094,15 @@ match name.as_str() {
             chain.steps.push(Step::Fuse);
             return Ok(());
         }
+        if name == "flatten" {
+            if !args.is_empty() {
+                self.diags.error(Code::WRONG_ARG_COUNT, span, "this method takes 0 arguments");
+                return Err(());
+            }
+            let to = self.flatten_item(chain.elem(), span)?;
+            chain.steps.push(Step::Flatten { to });
+            return Ok(());
+        }
         if name == "cloned" || name == "copied" {
             if !args.is_empty() {
                 self.diags.error(Code::WRONG_ARG_COUNT, span, "this method takes 0 arguments");
@@ -1300,6 +1321,56 @@ match name.as_str() {
         let elem = chain.elem();
         let vec = self.chain_block(chain, Ask::Collect, span, Some(Ty::Vec { elem }))?;
         Ok((vec, elem))
+    }
+
+    /// The inner sequence a `flatten` reads, as `(the row holding its Ty::Vec,
+    /// borrowed)`: an owned inner sequence — `vec::IntoIter<Vec<T>>` — is
+    /// [`ElemTy::Vec`]'s own row and hands its elements by value, and a borrowed one
+    /// — `slice::Iter<Vec<T>>`'s `&Vec<T>` — is the container row behind the
+    /// reference and hands `&T`, which is rustc's `Flatten<Iter<Vec<T>>>` item.
+    fn flatten_inner(&mut self, item: ElemTy) -> Option<(u32, bool)> {
+        match item {
+            ElemTy::Vec(row) => Some((row, false)),
+            ElemTy::RefTo(_) => match item.pointee(self.store) {
+                Some(ElemTy::Vec(row)) => Some((row, true)),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// The item a `flatten` hands on, from the item the step before it carries.
+    fn flatten_item(&mut self, item: ElemTy, span: Span) -> Result<ElemTy, ()> {
+        let Some((row, borrowed)) = self.flatten_inner(item) else {
+            refusal(
+                self.diags,
+                span,
+                &format!(
+                    "a `flatten` whose item is not a sequence (`{}`): this build's flatten reads a `Vec` of `Vec`s, or the borrowed `&Vec` a slice walk hands",
+                    self.shown(item.ty(self.store))
+                ),
+            );
+            return Err(());
+        };
+        let Some(Ty::Vec { elem }) = self.store.pointee_of(row) else {
+            refusal(self.diags, span, "a `flatten` whose inner sequence did not settle");
+            return Err(());
+        };
+        if !borrowed {
+            return Ok(elem);
+        }
+        let reference = reference_to(self.store, elem, false);
+        match ElemTy::of(self.store, reference) {
+            Some(to) => Ok(to),
+            None => {
+                refusal(
+                    self.diags,
+                    span,
+                    &format!("a borrowed `flatten` over `{}` elements (a reference to one has no element here)", self.shown(elem.ty(self.store))),
+                );
+                Err(())
+            }
+        }
     }
 
     /// A closure — or a name, a function item or a function pointer — checked
@@ -2026,6 +2097,7 @@ match name.as_str() {
                     block.push(TStmt::Let { local: index, init: Some(int(0, usize_ty(), span)) });
                     Prepared::Zip { vec: local, elem: *elem, index }
                 }
+                Step::Flatten { to } => Prepared::Flatten { to: *to },
                 Step::Rev => Prepared::Rev,
                 Step::Fuse => Prepared::Fuse,
             });
@@ -2108,7 +2180,86 @@ match name.as_str() {
             let next = Input::Vec { local: reversed, elem: here };
             return self.run(next, &steps[at + 1..], &elems[at + 1..], item, terminal, span, out);
         }
+        // `flatten` is the other boundary: the item before it is a sequence, so the
+        // chain up to here is collected into a vector of those sequences and walked
+        // by a nested loop into the flattened one, which the rest of the chain then
+        // reads. It is a step and not an instruction inside the loop because the
+        // element a `flatten` hands is the item the *next* step reads, and a nested
+        // body would have to hold every step above it — the vector boundary is the
+        // shape `rev` already chose, and the two are the only two.
+        if let Some(at) = steps.iter().position(|step| matches!(step, Prepared::Flatten { .. })) {
+            let Prepared::Flatten { to } = steps[at] else { unreachable!("guarded above") };
+            let here = elems[at];
+            let mid = self.mint(Ty::Vec { elem: here }, true, span);
+            out.push(TStmt::Let { local: mid, init: Some(vec_new(here, span)) });
+            let forward = Terminal::Collect { out: mid };
+            self.run(input, &steps[..at], &elems[..=at], here, &forward, span, out)?;
+            let flat = self.mint(Ty::Vec { elem: to }, true, span);
+            out.push(TStmt::Let { local: flat, init: Some(vec_new(to, span)) });
+            self.flatten_into(mid, here, flat, to, span, out)?;
+            let next = Input::Vec { local: flat, elem: to };
+            return self.run(next, &steps[at + 1..], &elems[at + 1..], item, terminal, span, out);
+        }
         self.emit_loop(&input, steps, elems, item, terminal, span, out)
+    }
+
+    /// The nested loop a `flatten` lowers to: every inner sequence in `outer`,
+    /// every element of it, pushed into `flat`.
+    ///
+    /// An owned inner sequence (`vec::IntoIter<Vec<T>>`) moves its elements out of
+    /// the loop that walks it, exactly as `for x in inner` does; a borrowed one
+    /// (`&Vec<T>`) hands `&T` through the slice the for head builds, so the
+    /// flattened vector holds the addresses the source holds.
+    fn flatten_into(&mut self, outer: LocalId, outer_elem: ElemTy, flat: LocalId, to: ElemTy, span: Span, out: &mut Vec<TStmt>) -> Result<(), ()> {
+        let Some((row, borrowed)) = self.flatten_inner(outer_elem) else {
+            refusal(self.diags, span, "a `flatten` whose item is not a sequence");
+            return Err(());
+        };
+        let Some(Ty::Vec { elem }) = self.store.pointee_of(row) else {
+            refusal(self.diags, span, "a `flatten` whose inner sequence did not settle");
+            return Err(());
+        };
+        let inner_vec_ty = Ty::Vec { elem };
+        // The outer loop's binding is the inner sequence itself: the value for an
+        // owned one, the reference a borrowed walk holds for `&Vec<T>`.
+        let var_ty = outer_elem.ty(self.store);
+        let var = self.mint(var_ty, false, span);
+        let item_ty = to.ty(self.store);
+        let element = self.mint(item_ty, false, span);
+        let push = TStmt::Expr(TExpr {
+            ty: Ty::Unit,
+            span,
+            kind: TExprKind::VecPush { base: place(flat), value: Box::new(read(element, item_ty, span)) },
+        });
+        let body = TBlock { stmts: vec![push], tail: None, ty: Ty::Unit, diverges: false };
+        let inner = if borrowed {
+            // `&Vec<T>`: the for head's own coercion, which is the one place that
+            // knows a borrowed vector is walked as its slice.
+            let slice = self.coerce(span, Ty::Slice { elem, mutable: false }, read(var, var_ty, span))?;
+            TExpr {
+                ty: Ty::Unit,
+                span,
+                kind: TExprKind::ForSlice { label: None, var: element, slice: Box::new(slice), by_ref: true, body },
+            }
+        } else {
+            TExpr {
+                ty: Ty::Unit,
+                span,
+                kind: TExprKind::ForVec { label: None, var: element, vec: Box::new(read(var, inner_vec_ty, span)), body },
+            }
+        };
+        // The loop owns the buffer it walks, exactly as the `for x in v` over a
+        // vector does, so the binding it was collected into must not release it
+        // again at the end of the block.
+        let outer_ty = Ty::Vec { elem: outer_elem };
+        self.locals[outer as usize].moved = true;
+        let body = TBlock { stmts: vec![TStmt::Expr(inner)], tail: None, ty: Ty::Unit, diverges: false };
+        out.push(TStmt::Expr(TExpr {
+            ty: Ty::Unit,
+            span,
+            kind: TExprKind::ForVec { label: None, var, vec: Box::new(read(outer, outer_ty, span)), body },
+        }));
+        Ok(())
     }
 
     /// The one loop of a stage: the source's turn, the steps inline in its body, and
@@ -2271,6 +2422,10 @@ match name.as_str() {
                     cur = y;
                     cur_ty = next.ty(self.store);
                 }
+                // `flatten` is materialised in `run` before any loop is emitted:
+                // the item it hands is the one the next step reads, so the loop that
+                // walks it is the next stage's.
+                Prepared::Flatten { .. } => unreachable!("a flatten step is materialised before a loop is emitted"),
             }
         }
         let value = read(cur, cur_ty, span);
