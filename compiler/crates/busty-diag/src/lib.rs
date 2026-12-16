@@ -162,6 +162,12 @@ impl Lints {
 
 impl Code {
     pub const CONFLICTING_IMPL: Code = Code("E0119");
+    /// An `impl` of a trait this crate does not declare whose subject names no type
+    /// this crate declares either: rustc's E0117, the orphan rule's last word.
+    pub const FOREIGN_IMPL: Code = Code("E0117");
+    /// A type parameter an `impl` of a foreign trait leaves uncovered in front of a
+    /// local type, or with no local type anywhere: rustc's E0210.
+    pub const ORPHAN_UNCOVERED_PARAMETER: Code = Code("E0210");
     /// A `main` whose return type is not `()`: rustc reports this against
     /// `Termination`, which is the trait this compiler does not have.
     pub const INVALID_MAIN_RETURN: Code = Code("E0277");
