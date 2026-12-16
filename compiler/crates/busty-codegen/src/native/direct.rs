@@ -445,7 +445,10 @@ impl Builder<'_, '_> {
             // function's own symbol — the same `Abs64` a `&str` static's pointer
             // is, with the callee where the bytes would be. An integer target is
             // left to the text path, which refuses it by name.
-            (Ty::FnPtr(_), ConstData::FnAddr(def)) => {
+            // A raw pointer slot takes the same relocated word: `AtomicPtr::<()>`
+            // holds a `*mut ()` initialised with a function's address, and the
+            // relocation is the function's own symbol either way.
+            (Ty::FnPtr(_) | Ty::RawPtr { .. }, ConstData::FnAddr(def)) => {
                 let symbol = symbol_of_with(self.item.prefix, self.item.externs, *def);
                 Some((IrTy::Ptr, Init::Ptr(symbol)))
             }
