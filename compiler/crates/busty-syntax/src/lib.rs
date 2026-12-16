@@ -5516,6 +5516,14 @@ fn lint_level_attr(path: &str) -> bool {
     matches!(path, "allow" | "warn" | "deny" | "forbid" | "expect")
 }
 
+/// The sentence a statement carrying an attribute this build has no rule for is
+/// refused with, written once for both front ends: the two trees are compared node
+/// for node, and a fast tree that wrote its own wording would be a difference the
+/// differential test reports as a defect.
+fn stmt_attr_refusal(attr: &Attr) -> String {
+    format!("the attribute `{}` on a statement", attr_text(attr))
+}
+
 /// Whether the attributes written on this node keep it in the build: no
 /// `#[cfg]` is `false` — however many `cfg_attr`s it was written inside — and a
 /// `#[test]`/`#[bench]` item in a block is `#[cfg(test)]` too, so it is dropped
@@ -7741,7 +7749,7 @@ fn stmt_tree_inner<S: SpanSource>(s: &syn::Stmt, lines: &S, file: FileId) -> Stm
     if let Some(attr) = produced {
         return StmtTree {
             span: lines.span_of(s.span(), file),
-            form: StmtForm::Unsupported(format!("the attribute `{}` on a statement", attr_text(&attr))),
+            form: StmtForm::Unsupported(stmt_attr_refusal(&attr)),
         };
     }
     let span = lines.span_of(s.span(), file);
