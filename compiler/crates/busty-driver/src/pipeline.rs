@@ -168,6 +168,15 @@ const CORE_ARCH: &str = r#"/// `core::arch`: the target's intrinsics, one module
 /// cases wrap every call, which is the spelling both compilers accept.
 pub mod arch {
 pub mod x86_64 {
+/// `is_x86_feature_detected!`'s leaf: `1` when the machine this binary *runs*
+/// on has the CPU feature `feature` names, `0` when it does not. The id is the
+/// one `busty-syntax` attaches to the literal, and the query is one `cpuid` in
+/// the C runtime every binary already links — so the answer belongs to the
+/// running machine and never to the host that compiled the crate, which is the
+/// whole difference between this leaf and a constant.
+pub fn __busty_cpu_feature(feature: u32) -> bool {
+loop {}
+}
 #[repr(C, align(16))]
 #[derive(Clone, Copy)]
 pub struct __m128i {

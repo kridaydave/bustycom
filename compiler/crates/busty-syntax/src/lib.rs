@@ -11875,6 +11875,45 @@ impl Expand for BuiltinExpansion {
     }
 }
 
+/// The x86 CPU features `is_x86_feature_detected!` answers, and the id
+/// `busty_cpu_feature` in `std_runtime.c` reads. Both halves are one list in
+/// practice because a corpus case runs every one of them beside rustc's own
+/// answer on the same machine: a bit attached to the wrong name is a red case,
+/// not a `false` nobody notices.
+///
+/// The bits are Intel's, and the ones that describe a state the *operating
+/// system* has to enable (`avx`, `avx2`, `fma`, `f16c`, `avx512f`) are checked
+/// together with `XCR0` by the runtime, which is what `std_detect` does too — a
+/// CPU that has AVX2 and an OS that saves only the first 128 bits of its state
+/// is a machine where executing `vpxor` is a fault, and rustc answers `false`
+/// there.
+#[cfg(feature = "syn-frontend")]
+const CPU_FEATURES: &[(&str, u32)] = &[
+    ("sse", 0),
+    ("sse2", 1),
+    ("sse3", 2),
+    ("ssse3", 3),
+    ("sse4.1", 4),
+    ("sse4.2", 5),
+    ("popcnt", 6),
+    ("aes", 7),
+    ("pclmulqdq", 8),
+    ("movbe", 9),
+    ("cmpxchg16b", 10),
+    ("f16c", 11),
+    ("avx", 12),
+    ("avx2", 13),
+    ("fma", 14),
+    ("bmi1", 15),
+    ("bmi2", 16),
+    ("rdrand", 17),
+    ("rdseed", 18),
+    ("sha", 19),
+    ("adx", 20),
+    ("lzcnt", 21),
+    ("avx512f", 22),
+];
+
 #[cfg(feature = "syn-frontend")]
 fn expand_macro(
     path: &[String],
@@ -12098,15 +12137,41 @@ fn expand_macro(
         }
         return Some(ExprKind::AddrOfRaw { mutable, inner: Box::new(operand.clone()) });
     }
-    // `is_x86_feature_detected!("avx2")` and its siblings ask the machine the
-    // program *runs* on, so the answer is not a fact about this build. rustc expands
-    // them into a `std_detect` query cached once per process; a compiler that settled
-    // one here would be answering for whichever host happened to compile the crate,
-    // and `false` is as wrong as `true` for a program that prints it. Refused by
-    // name, and the sentence names the question this build *can* answer, because a
-    // reader who wrote this is usually choosing a code path rather than a value.
-    if matches!(path.last().map(String::as_str), Some("is_x86_feature_detected") | Some("is_aarch64_feature_detected")) {
-        refuse(diags, format!("`{dotted}!` asks the machine the program runs on which CPU features it has, and the answer is not known when the crate is compiled: this build has no run-time feature detection, so it refuses the query rather than settling it here (a `cfg!(target_feature = \"…\")` is the question it can answer)"));
+    // `is_x86_feature_detected!("avx2")` asks the machine the program *runs* on
+    // which CPU features it has, so the answer is not a fact about this build. rustc
+    // answers it with a call and not a constant — it expands the macro to
+    // `::std_detect::detect::__is_feature_detected::avx2()`, a routine in the
+    // standard library that runs `cpuid` once per process — and this build answers
+    // it the same way: `__busty_cpu_feature(<id>)` is one `cpuid` in the C runtime
+    // every binary already links, so the answer belongs to the running machine and
+    // not to whichever host compiled the crate. The feature is read here because it
+    // picks the id; a name this runtime does not answer is refused by name rather
+    // than folded to `false`, which would print a different program.
+    if path.last().map(String::as_str) == Some("is_x86_feature_detected") {
+        let Some(feature) = format else {
+            refuse(diags, format!("`{dotted}!` takes one CPU feature name as a string literal, and this call does not have one"));
+            return None;
+        };
+        let Some(id) = CPU_FEATURES.iter().find_map(|(name, id)| (*name == feature).then_some(*id)) else {
+            let names = CPU_FEATURES.iter().map(|(name, _)| format!("`{name}`")).collect::<Vec<_>>().join(", ");
+            refuse(
+                diags,
+                format!("`{dotted}!` names the CPU feature `{feature}`, which this build's run-time detection has no `cpuid` bit for: it answers {names}. Refused rather than folded to `false`, which would build a different program from the one rustc builds"),
+            );
+            return None;
+        };
+        return Some(ExprKind::Call(Box::new(CallExpr {
+            callee: vec!["core".to_owned(), "arch".to_owned(), "x86_64".to_owned(), "__busty_cpu_feature".to_owned()],
+            callee_span: span,
+            type_args: Vec::new(),
+            args: vec![ExprTree { span, kind: ExprKind::Int { value: IntValue::from_i128(i128::from(id)), suffix: Some(IntTy::U32) } }],
+        })));
+    }
+    // The aarch64 sibling asks about a CPU this backend does not emit for: rustc on
+    // an x86_64 target has no such macro at all, so there is no routine to call and
+    // the query is refused by name.
+    if path.last().map(String::as_str) == Some("is_aarch64_feature_detected") {
+        refuse(diags, format!("`{dotted}!` asks about an aarch64 CPU, and this compiler targets x86_64: rustc has no such macro for an x86_64 crate, and this build has no aarch64 run-time detection to call"));
         return None;
     }
     // The whole path, not its last segment: `nosuchmodule::println!` compiled and
