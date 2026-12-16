@@ -666,7 +666,7 @@ pub fn emit(
             }
             let length = args.get(1).ok_or("`from_raw_parts` with no length")?;
             let (len, len_ty) = value_of(item, length, temps, ir)?;
-            if len_ty != Ty::Int(busty_store::IntTy::Usize) {
+            if len_ty != Ty::Int(IntTy::Usize) {
                 return Err(format!("`from_raw_parts` with a length of {}, which is not a `usize`", len_ty.name()));
             }
             let with_data = temps.next();
