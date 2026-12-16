@@ -1198,7 +1198,27 @@ match name.as_str() {
                 Ok(())
             }
             "filter" => {
-                let want = FnSig { unsafety: false, params: vec![item], ret: Ty::Bool };
+                // `filter` hands its predicate the item through a borrow — rustc's
+                // `filter<P: FnMut(&Self::Item) -> bool>` — so an unannotated
+                // `|c| *c != ' '` is a `&char` and the dereference is ordinary code.
+                // Declaring the item itself made that deref an `E0614` on a `char`
+                // the closure never received. `find`, a few arms down, declares the
+                // same thing.
+                //
+                // An item that is *already* a reference keeps its own type. rustc
+                // declares `&&Item` there, and a parameter of that type cannot read
+                // a field yet: this build's field place walk reads one reference
+                // layer, so `filter(|a| a.required)` over a slice of structs would
+                // be `E0609` on the `&&Arg` — the shape
+                // `expr/iter_chain_borrowed_element.rs` carries. That is its own
+                // unit (it moves `find` too, which declares `&Item` unconditionally);
+                // until it lands, a reference item keeps the declaration it has.
+                let item = chain.elem();
+                let param = match item.ty(self.store).is_reference() {
+                    true => item.ty(self.store),
+                    false => reference_to(self.store, item, false),
+                };
+                let want = FnSig { unsafety: false, params: vec![param], ret: Ty::Bool };
                 let (f, _) = self.iter_closure(&args[0], &want, None, span)?;
                 chain.steps.push(Step::Filter { f });
                 Ok(())

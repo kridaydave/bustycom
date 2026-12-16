@@ -27292,8 +27292,17 @@ self.is_place(base)
                 PatTree::Binding { name, mutable, by_ref: None, .. } => {
                     ParamBinding::Itself { name: name.clone(), mutable: *mutable }
                 }
+                // A `&P` parameter pattern consumes the one reference the parameter
+                // is, and the prelude reads `*param` to match `P` against what it
+                // names. `RefTo` is one of those references — `&Vec<T>`, `&String`,
+                // and a borrow of an item that is itself a reference, which is
+                // `|&&c|`'s parameter at `&&char` — so leaving it out sent the
+                // whole written pattern at the reference instead of at its pointee.
                 PatTree::Reference { pattern, .. }
-                    if matches!(self.representative(ty), Ty::Ref { .. } | Ty::PrimRef { .. } | Ty::AppRef { .. }) =>
+                    if matches!(
+                        self.representative(ty),
+                        Ty::Ref { .. } | Ty::PrimRef { .. } | Ty::AppRef { .. } | Ty::RefTo { .. }
+                    ) =>
                 {
                     ParamBinding::Pattern { pattern: pattern.as_ref().clone(), deref: true }
                 }
@@ -30159,13 +30168,14 @@ self.is_place(base)
     /// fills holds — `Value` for a copy of the payload, and the reference the
     /// scrutinee is when MIR fills the local with the payload's address.
     ///
-    /// Through a shared reference, a payload this build does not copy binds as
-    /// `&payload` in the one-word reference shapes a borrow already takes; a
-    /// payload with no such shape (a `String`, a `Vec`, a fat `&[T; N]`) keeps the
-    /// refusal by name. Through a `&mut` one every payload binds as `&mut payload`,
-    /// copied or not: that is the mode a write through the binding needs, and a
-    /// copy would write into itself. Off a reference the binding is the payload by
-    /// value, as before.
+    /// Through a shared reference every payload with a reference shape this build
+    /// can name binds as `&payload` — copied or not, which is rustc's default
+    /// binding mode and what makes `if let Some(v) = &opt { *v }` read through the
+    /// binding; a payload with no such shape (a `str`, a slice, a trait object)
+    /// keeps the copy, the one place the two still differ. Through a `&mut` one
+    /// every payload binds as `&mut payload`: that is the mode a write through the
+    /// binding needs, and a copy would write into itself. Off a reference the
+    /// binding is the payload by value, as before.
     fn pattern_binding_ty(&mut self, ty: Ty, mode: BindMode, explicit: Option<bool>, mutable: bool, span: Span) -> Option<(Ty, BindMode)> {
         match explicit {
             // `ref mut x`: the binding is a `&mut` to the matched place, so the place
@@ -30261,8 +30271,17 @@ self.is_place(base)
         }
         match mode {
             BindMode::Value => Some((ty, BindMode::Value)),
-            BindMode::Shared if self.res.is_copy(self.store, self.representative(ty)) => Some((ty, BindMode::Value)),
-            mode => self.borrowed_payload_ty(ty, span, mode),
+            // rustc's default binding mode reads a payload out of a reference as a
+            // reference whether or not the payload is `Copy`: `if let Some(v) = &opt`
+            // over an `Option<i32>` binds `v: &i32`, and the body dereferences it.
+            // Binding the copy instead made the `*v` ordinary code writes an `E0614`
+            // on a payload that was never a pointer. A payload with no reference
+            // shape this build can name (a `str`, a slice, a trait object) keeps the
+            // copy, which is where the two still differ.
+            mode => match self.payload_borrow(ty, mode == BindMode::Mutable) {
+                Some(borrowed) => Some((borrowed, mode)),
+                None => Some((ty, BindMode::Value)),
+            },
         }
     }
 
@@ -30279,26 +30298,30 @@ self.is_place(base)
     /// than a copy of a header out of a borrow.
     fn borrowed_payload_ty(&mut self, ty: Ty, span: Span, mode: BindMode) -> Option<(Ty, BindMode)> {
         let mutable = mode == BindMode::Mutable;
-        let borrowed = match self.representative(ty) {
-            Ty::Dyn { .. } | Ty::StrMut | Ty::StrPointee => Ty::Unit,
-            // A payload whose type is the body's own parameter borrows as the `&T`
-            // a signature writes: the reference's pointee is open, and the refusal
-            // below is about a pointee no borrow can name at all. Without this arm
-            // no generic impl could read a container's payload behind a reference,
-            // so `impl<T: Clone> Clone for Option<T>` could not bind `Some(v)` out
-            // of `&Option<T>`.
-            payload @ Ty::Param(_) => Ty::RefTo { pointee: self.store.intern_pointee(payload), mutable },
-            payload => match self.closed_pointee(payload) {
-                Some(_) => self.reference_of(payload, mutable),
-                None => Ty::Unit,
-            },
-        };
-        match borrowed {
-            Ty::Unit => {
+        match self.payload_borrow(ty, mutable) {
+            Some(borrowed) => Some((borrowed, BindMode::of(mutable))),
+            None => {
                 refusal(self.diags, span, &format!("a payload bound through a reference (`{}`)", self.shown(ty)));
                 None
             }
-            borrowed => Some((borrowed, BindMode::of(mutable))),
+        }
+    }
+
+    /// The reference a payload takes when its binding borrows it, and `None` for a
+    /// payload that has no reference shape this build can name. The one place the
+    /// shape list lives, so a binding that takes the borrow and a `ref` that asks
+    /// for it cannot answer differently.
+    fn payload_borrow(&mut self, ty: Ty, mutable: bool) -> Option<Ty> {
+        match self.representative(ty) {
+            Ty::Dyn { .. } | Ty::StrMut | Ty::StrPointee => None,
+            // A payload whose type is the body's own parameter borrows as the `&T`
+            // a signature writes: the reference's pointee is open, and this is not
+            // the refusal about a pointee no borrow can name at all. Without this
+            // arm no generic impl could read a container's payload behind a
+            // reference, so `impl<T: Clone> Clone for Option<T>` could not bind
+            // `Some(v)` out of `&Option<T>`.
+            payload @ Ty::Param(_) => Some(Ty::RefTo { pointee: self.store.intern_pointee(payload), mutable }),
+            payload => self.closed_pointee(payload).map(|payload| self.reference_of(payload, mutable)),
         }
     }
 
@@ -30344,9 +30367,12 @@ self.is_place(base)
             });
             (self.locals.len() - 1) as LocalId
         };
-        // The inner pattern sees the payload behind whatever reference the local
-        // holds, so `Some(Ok(x))` over a `&Option<Result<..>>` binds the way
-        // rustc's default binding mode does.
+        // The inner pattern sees the payload where the payload is: rustc's default
+        // binding mode decides how a *binding* takes the payload, not what type the
+        // pattern is matched against, which is why `Some(&v)` over `&Option<i32>` is
+        // rustc's `E0308` — the payload is an `i32`, not the `&i32` the written `&`
+        // needs — while `Some(v)` binds `v: &i32`, and `Some(Ok(x))` over a
+        // `&Option<Result<..>>` binds the way the mode says.
         let before_scrutinee = std::mem::replace(&mut self.pattern_scrutinee, held_mode.scrutinee());
         let inner = self.check_pattern(inner_tree, payload, payload, payload_local, held_mode, None);
         self.pattern_scrutinee = before_scrutinee;
