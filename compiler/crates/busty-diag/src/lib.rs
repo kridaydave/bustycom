@@ -401,6 +401,13 @@ impl Code {
     /// An associated-type binding a bound asks for that the instantiation does not
     /// have: rustc's E0271, "type mismatch resolving `<X as Trait>::Item == T`".
     pub const ASSOC_TYPE_MISMATCH: Code = Code("E0271");
+    /// A `?` whose error type must equal the body's and does not, where no `From`
+    /// impl is written for the body's error type at all: rustc's E0271, "type
+    /// mismatch resolving `<E as FromStr>::Err == Box<dyn Debug>`". A conversion
+    /// that has an impl written for it but whose own bound fails — `Box<dyn
+    /// Error>` reached by a type that is not an `Error` — is `TRAIT_NOT_IMPLEMENTED`
+    /// instead, which is rustc's code and sentence for the missing conversion.
+    pub const RESIDUAL_EQUALITY_MISMATCH: Code = Code("E0271");
     /// A trait that cannot become a trait object: rustc's E0038, "the trait
     /// `X` cannot be made into an object". This build's table holds methods and
     /// nothing else, so every rule it enforces is rustc's own or narrower.
