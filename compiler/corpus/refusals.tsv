@@ -144,6 +144,7 @@ hashmap_insert_immutable.rs	E0596	cannot borrow `m` as mutable
 hashmap_wrong_key.rs	E0308	mismatched types
 hashmap_array_move.rs	E0508	cannot move out of type `[HashMap; 2]`, a non-copy array
 hashmap_frozen_walk.rs	E0502	cannot borrow `m` as mutable
+hashmap_struct_key.rs	BUSTY002	keyed by `Point`
 hashmap_owned_value.rs	BUSTY002	a value that owns a buffer
 iter_map_vec_annotation.rs	E0308	expected `Vec<String>`, found `Map<IntoIter<String, 1>, {closure@...}>`
 next_not_mut.rs	E0596	cannot borrow `over` as mutable
