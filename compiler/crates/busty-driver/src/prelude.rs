@@ -250,7 +250,7 @@ loop {}
 // because its body is this module's own.
 "#;
 
-const MEM_REEXPORT: &str = r#"pub use crate::core::mem::{align_of, align_of_val, forget, replace, size_of, size_of_val, swap, take, transmute, ManuallyDrop, MaybeUninit};
+const MEM_REEXPORT: &str = r#"pub use crate::core::mem::{align_of, align_of_val, forget, needs_drop, replace, size_of, size_of_val, swap, take, transmute, ManuallyDrop, MaybeUninit};
 "#;
 
 const ALWAYS_3: &str = r#"}
@@ -1691,6 +1691,24 @@ Vacant(VacantEntry<K, V>),
 Occupied(OccupiedEntry<K, V>),
 }
 }
+/// `btree_set::Iter`: rustc's borrowed walk of the sorted set, which `quote`
+/// names as an associated type's value (`type Iter = btree_set::Iter<'q, T>`).
+///
+/// The struct is the map's walk with one column: the table's block and the two
+/// ends of the range, so `next` reads the key at the cursor and nothing else —
+/// exactly what `btree_map::Keys` does. rustc's `BTreeSet::iter` answers this
+/// type and not a borrow of the set, which is why the name has to exist: a
+/// program that writes the type in a signature is asking for a value that
+/// carries a cursor, and `s.iter()` answers this one whenever the position names
+/// it.
+pub mod btree_set {
+pub use crate::std::collections::BTreeSet;
+pub struct Iter<'a, T> {
+map: __ptr<u8>,
+at: usize,
+end: usize,
+}
+}
 /// `std::collections::LinkedList`: order is the type's definition, so the
 /// model is the structure rustc's is — a doubly linked list whose nodes are
 /// separate allocations, with the head, the tail and the length on the value
@@ -2191,6 +2209,11 @@ DirectoryNotEmpty,
 /// `WriteZero`: `Write::write_all` answered by a writer that takes no
 /// bytes, which is rustc's own error for one that cannot progress.
 WriteZero,
+/// `InvalidData`: bytes that are not the text they claim to be —
+/// `fs::read_to_string` on a file that is not UTF-8. Last, because the
+/// enum's variant order is its tag and a variant inserted above would move
+/// every code below it.
+InvalidData,
 }
 impl PartialEq for ErrorKind {
 pub fn eq(&self, other: &ErrorKind) -> bool {
@@ -2212,6 +2235,7 @@ ErrorKind::InvalidInput => 5,
 ErrorKind::Other => 6,
 ErrorKind::DirectoryNotEmpty => 7,
 ErrorKind::WriteZero => 8,
+ErrorKind::InvalidData => 9,
 }
 }
 }
@@ -2271,6 +2295,7 @@ ErrorKind::InvalidInput => "invalid input parameter",
 ErrorKind::Other => "uncategorized error",
 ErrorKind::DirectoryNotEmpty => "directory not empty",
 ErrorKind::WriteZero => "failed to write whole buffer",
+ErrorKind::InvalidData => "invalid data",
 }
 }
 fn __busty_strerror(raw: i32) -> &'static str {
@@ -2409,6 +2434,15 @@ out
 pub trait Seek {
 fn seek(&mut self, pos: SeekFrom) -> Result<u64>;
 }
+/// `impl From<ErrorKind> for Error`: rustc's own conversion, and the one way
+/// this build's `fs` names an error it makes itself. The `errno` field is
+/// zero, which is what makes `raw_os_error` answer `None` — no kernel call
+/// produced it.
+impl From<ErrorKind> for Error {
+pub fn from(kind: ErrorKind) -> Error {
+Error { code: kind.code(), raw: 0 }
+}
+}
 }
 "#),
     // fs
@@ -2421,6 +2455,39 @@ use crate::std::io::Write;
 use crate::std::result::Result;
 pub struct File {
 fd: i64,
+}
+/// The whole of a file as text: rustc's `fs::read_to_string`, whose path
+/// parameter here is the `&str` every other path-taking function in this
+/// module takes rather than rustc's `P: AsRef<Path>`.
+///
+/// The bytes are collected first and validated once, so a character split
+/// across two reads is a character and not an error — the difference between
+/// this and validating each buffer as it arrives.
+pub fn read_to_string(path: &str) -> Result<String, Error> {
+let mut file = match File::open(path) {
+Result::Ok(file) => file,
+Result::Err(error) => return Result::Err(error),
+};
+let mut bytes: Vec<u8> = Vec::new();
+let mut buffer = [0u8; 4096];
+loop {
+let count = match Read::read(&mut file, &mut buffer) {
+Result::Ok(count) => count,
+Result::Err(error) => return Result::Err(error),
+};
+if count == 0 {
+break;
+}
+let mut at = 0;
+while at < count {
+bytes.push(buffer[at]);
+at += 1;
+}
+}
+match String::from_utf8(bytes) {
+Result::Ok(text) => Result::Ok(text),
+Result::Err(_) => Result::Err(Error::from(crate::std::io::ErrorKind::InvalidData)),
+}
 }
 /// One `close`, on the descriptor a `File` owns. Declared and never
 /// compiled: a call to it is the backend's `close(2)`, and the value's
@@ -4669,6 +4736,36 @@ loop {}
 pub fn available_parallelism() -> Result<NonZeroUsize, Error> {
 loop {}
 }
+/// One thread's identity — rustc's opaque `ThreadId`. This build's threads are
+/// the kernel's (`spawn` is a `pthread_create`), so the identity is the
+/// `pthread_t` the thread runs on, which is what equality compares. rustc's
+/// derives are `Clone`, `Copy`, `PartialEq`, `Eq`, `Hash` and the two ordering
+/// ones; the four here are the ones its `thread.rs`-shaped code reaches
+/// (`syn`'s `ThreadBound` compares two and copies one).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct ThreadId {
+id: usize,
+}
+/// The thread a call is running on, of which `id` is the only part this build
+/// answers. rustc's `Thread` also carries a name and unparks the thread; both
+/// are refused by name rather than answered with something rustc never gives.
+#[derive(Clone, Copy)]
+pub struct Thread {
+id: ThreadId,
+}
+impl Thread {
+pub fn id(&self) -> ThreadId {
+self.id
+}
+}
+/// The calling thread: `pthread_self`, which is the identity a comparison of
+/// two ids is about.
+pub fn current() -> Thread {
+Thread { id: ThreadId { id: __busty_thread_current() } }
+}
+fn __busty_thread_current() -> usize {
+loop {}
+}
 }
 "#),
 
@@ -6357,7 +6454,7 @@ pub fn alloc_modules<'a>(texts: impl Iterator<Item = &'a str>) -> AllocModules {
         // the module and the table. A miss here refuses the import with "`alloc`
         // ships as a module and its items are not built yet", which names the
         // wrong module and hides that the mirror was simply not spliced.
-        collections: any(&["BTreeMap", "BTreeSet", "LinkedList", "VecDeque", "BinaryHeap", "collections", "btree_map"]),
+        collections: any(&["BTreeMap", "BTreeSet", "LinkedList", "VecDeque", "BinaryHeap", "collections", "btree_map", "btree_set"]),
         ffi: any(&["CString"]),
     }
 }

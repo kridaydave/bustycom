@@ -4298,6 +4298,11 @@ pub use crate::std::collections::{BTreeMap, BTreeSet, BinaryHeap, LinkedList, Ve
 pub mod btree_map {
 pub use crate::std::collections::btree_map::{BTreeEntry, Entry, IntoIter, IntoValues, Iter, IterMut, Keys, OccupiedEntry, VacantEntry, Values, ValuesMut};
 }
+/// `alloc::collections::btree_set`: the set's borrowed walk, the same one
+/// `std::collections::btree_set` declares — `quote` writes the `alloc` path.
+pub mod btree_set {
+pub use crate::std::collections::btree_set::{BTreeSet, Iter};
+}
 }
 "#;
 
@@ -4346,6 +4351,14 @@ AtomicU8, AtomicUsize, Ordering,
 pub(crate) const CORE_MEM: &str = r#"pub mod mem {
 pub fn size_of<T>() -> usize {
 __busty_size_of::<T>()
+}
+/// `mem::needs_drop`: whether a value of `T` releases anything when it goes.
+/// rustc answers it from the type's drop glue, and so does this build: the
+/// emitter's own `needs_glue` is the question "is there a release at all", so
+/// the constant this call answers cannot disagree with the release the same
+/// type gets. `ManuallyDrop<T>` answers false, which is the type's purpose.
+pub fn needs_drop<T>() -> bool {
+__busty_needs_drop::<T>()
 }
 pub fn size_of_val<T: ?Sized>(value: &T) -> usize {
 __busty_size_of_val(value)
@@ -4474,6 +4487,9 @@ fn __busty_manually_drop_into_inner_not_built<T>() -> T {
 loop {}
 }
 fn __busty_size_of<T>() -> usize {
+loop {}
+}
+fn __busty_needs_drop<T>() -> bool {
 loop {}
 }
 fn __busty_size_of_val<T: ?Sized>(value: &T) -> usize {
@@ -4723,6 +4739,30 @@ Bound::Unbounded
 pub trait Index<Idx> {
 type Output;
 fn index(&self, index: Idx) -> &Self::Output;
+}
+// `core::ops::IndexMut`: the trait `x[i] = v` and `&mut x[i]` are written
+// through, declared beside `Index` and with rustc's supertrait because the
+// two are one obligation — an `impl IndexMut` that writes no `impl Index` is
+// the `E0277` rustc gives, not a program this build accepts. `syn` writes
+// `impl<T, P> IndexMut<usize> for Punctuated<T, P>`, and this is the wall it
+// met.
+pub trait IndexMut<Idx>: Index<Idx> {
+fn index_mut(&mut self, index: Idx) -> &mut Self::Output;
+}
+// `core::ops::ControlFlow`: rustc's two-variant enum, `Continue` first and
+// therefore tag 0 exactly as rustc's is. `syn`'s `classify.rs` answers one
+// from six walks of a path and matches on the two variants.
+//
+// Four of rustc's seven derives: `Clone`, `Copy`, `PartialEq` and `Eq` are
+// this build's own rows and need no module behind them. `Debug`, `Hash` and
+// the two ordering derives are rustc's too and are left off, because each is
+// expanded *here*, inside the floor, where the crate's words cannot keep
+// `core::fmt`'s builders or `core::hash` spliced — a program asking for one
+// is refused by name rather than answered with a body the floor cannot build.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ControlFlow<B, C = ()> {
+Continue(C),
+Break(B),
 }
 }
 "#;
@@ -8212,6 +8252,21 @@ fn shipped_path(res: &busty_resolve::Resolution, store: &Store, def: DefId) -> O
     }
 }
 
+/// One trait impl this image carries: the rows a dependent's calls run and the
+/// record an obligation is answered from.
+struct SpelledImpl {
+    def: DefId,
+    trait_def: DefId,
+    self_ty: Ty,
+    trait_path: String,
+    self_name: String,
+    /// The index of the `trait-impl` record written for it, absent when the
+    /// impl's arguments or bindings name a shape this image cannot spell. The
+    /// methods are still carried: they are answerable by trait and self type, and
+    /// only the obligation is lost.
+    record: Option<usize>,
+}
+
 fn metadata_image(
     inv: &Invocation,
     store: &mut Store,
@@ -8767,44 +8822,47 @@ fn metadata_image(
     // keeps the shipped crate's own root name, which `module_name` drops — without it
     // `core::ops::Add` came back as a bare `Add` a dependent cannot resolve.
     let shipped_trait_path = |trait_def: busty_store::DefId| res.item_path_of(store, trait_def);
-    let spelled_traits: Vec<(busty_store::DefId, busty_store::DefId, Ty, String, String)> = res
-        .impls
-        .iter()
-        .filter(|header| res.params(header.def).is_empty())
-        // The floor's own impls — `Clone for i8`, `ToOwned for String` — are the
-        // dependent's already, and their symbols are not this crate's.
-        .filter(|header| !shipped_def(store, preludes, header.def))
-        // An impl that wrote trait arguments — `impl PartialEq<Mask> for Flag` — is
-        // not carried: the row would lose the argument, and the operand a comparison
-        // selects by would then be a different impl than the one rustc runs. A row
-        // is `impl Tr for T` and nothing else, which is the rule the reader's
-        // operand fallback is built on.
-        // An impl that wrote trait arguments other than its own self type —
-        // `impl PartialEq<Mask> for Flag` — is not carried: the row would lose the
-        // argument, and a comparison selects its impl *by* that operand, so the body
-        // called would be a different impl than the one rustc runs. `impl Add for Q`
-        // writes `Add<Q>` (the declared `Rhs` defaults to `Self`), which is the self
-        // type and carries no such ambiguity. Carrying the others is a
-        // trait-argument field on the record, priced in `docs/dependency-metadata.md`.
-        .filter(|header| match header.trait_args() {
-            [] => true,
-            [written] => *written == header.self_ty,
-            _ => false,
-        })
-        .filter_map(|header| {
-            let trait_def = header.trait_def?;
-            let path = match shipped_def(store, preludes, trait_def) {
-                true => shipped_trait_path(trait_def)?,
-                false => public_path(trait_def)?,
-            };
-            Some((header.def, trait_def, header.self_ty, path, self_token(header.self_ty)?))
-        })
-        .collect();
-    // A signature inside a trait impl may name a type the **compiler ships** —
-    // `Debug`'s `fn fmt(&self, f: &mut Formatter<'_>) -> Result<(), Error>` is the
-    // one that matters. `published_name` answers the path (`core::fmt::Formatter`)
-    // from `shipped_paths`, which every signature walk shares now.
-    for (impl_def, trait_def, self_ty, trait_path, self_name) in &spelled_traits {
+    // Every impl of a trait the image can name, as a row of its own: an
+    // obligation (`A: Into<B>`, `It: Iterator<Item = u8>`) is answered from the
+    // impl and not from a method, and a row without the header's own trait
+    // arguments answers the wrong one of two conversions a crate wrote.
+    //
+    // An impl that declares parameters of its own is not carried: a dependent's
+    // instantiation of it is a body this image does not produce. The floor's own
+    // impls — `Clone for i8`, `ToOwned for String` — are the dependent's already,
+    // and their symbols are not this crate's.
+    let mut spelled_impls: Vec<SpelledImpl> = Vec::new();
+    for header in &res.impls {
+        if !res.params(header.def).is_empty() || shipped_def(store, preludes, header.def) {
+            continue;
+        }
+        let Some(trait_def) = header.trait_def else { continue };
+        let Some(path) = (match shipped_def(store, preludes, trait_def) {
+            true => shipped_trait_path(trait_def),
+            false => public_path(trait_def),
+        }) else {
+            continue;
+        };
+        let Some(self_name) = self_token(header.self_ty) else { continue };
+        let spell = |ty: Ty| ty_to_meta(ty, &published_name, store);
+        let record = header
+            .trait_args()
+            .iter()
+            .map(|ty| spell(*ty))
+            .collect::<Option<Vec<_>>>()
+            .zip(header.assoc().iter().map(|(name, ty)| Some((name.clone(), spell(*ty)?))).collect::<Option<Vec<_>>>())
+            .map(|(trait_args, assoc)| {
+                index.trait_impls.push(busty_meta::MetaImpl {
+                    trait_path: path.clone(),
+                    self_ty: self_name.clone(),
+                    trait_args,
+                    assoc,
+                });
+                index.trait_impls.len() - 1
+            });
+        spelled_impls.push(SpelledImpl { def: header.def, trait_def, self_ty: header.self_ty, trait_path: path, self_name, record });
+    }
+    for SpelledImpl { def: impl_def, trait_def, self_ty, trait_path, self_name, record } in &spelled_impls {
         let rows: Vec<busty_resolve::Method> = res
             .methods
             .with_head(*self_ty)
@@ -8848,6 +8906,7 @@ fn metadata_image(
             let ret = normalize(res, store, method.sig.ret).and_then(|ty| ty_to_meta(ty, &published_name, store));
             let Some(ret) = ret.filter(|_| spelled) else { continue };
             index.trait_methods.push(busty_meta::MetaTraitMethod {
+                impl_ix: *record,
                 trait_path: trait_path.clone(),
                 self_ty: self_name.clone(),
                 name: method.name.clone(),
@@ -8866,7 +8925,7 @@ fn metadata_image(
     // A type's associated *constants*, beside its methods: `Effects::BOLD` is a
     // value a dependent reads where it names it, so the record carries the value
     // the dependency folded rather than a symbol (nothing links a constant).
-    publish_assoc_consts(&mut index, &*store, &*res, &kept, &spelled_traits, &shipped_paths, diags);
+    publish_assoc_consts(&mut index, &*store, &*res, &kept, &spelled_impls, &shipped_paths, diags);
     let published = publish_reexports(&mut index, store, res, &module_paths, &public_module, preludes, &shipped_paths, &kept, &prefix);
     // A type's inherent methods come last, and cover every type the image ended up
     // carrying: a type published under a `pub use` path is reachable exactly like
@@ -9142,7 +9201,7 @@ fn publish_assoc_consts(
     store: &Store,
     res: &busty_resolve::Resolution,
     types: &[(DefId, String)],
-    spelled_traits: &[(DefId, DefId, Ty, String, String)],
+    spelled_traits: &[SpelledImpl],
     shipped_paths: &[(DefId, String)],
     diags: &mut Diags,
 ) {
@@ -9168,7 +9227,7 @@ fn publish_assoc_consts(
     // trait in scope, and it is carried only where both halves of that are: the
     // trait's path (from the same table the method rows use) and the self type's
     // token.
-    for (_, trait_def, self_ty, trait_path, self_name) in spelled_traits {
+    for SpelledImpl { trait_def, self_ty, trait_path, self_name, .. } in spelled_traits {
         for constant in res.consts.iter() {
             if constant.trait_def != Some(*trait_def) || constant.self_ty != *self_ty || !constant.public {
                 continue;
