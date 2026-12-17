@@ -1007,8 +1007,14 @@ class GateTest(unittest.TestCase):
         """A key added to the artifact later must not fall silently out of `changed`."""
         with open(ARTIFACT, encoding="utf-8") as f:
             artifact = json.load(f)
+        # `promoted` is the cases *this run* promoted, written only by a run that promoted
+        # something (`promote_outgrown`). Naming it as a property of the run and not a
+        # measurement is forced by its own construction: a later artifact with nothing to
+        # promote does not carry the key at all, so comparing it would make `changed` true
+        # for every hour after a promotion and commit a restamp nobody asked for. What a
+        # promotion really changes is the row's `kind`, and that is inside `cases`.
         run_only = {"host", "binary", "measured_at", "run_s", "notes", "gate", "ok", "problems", "changed",
-                    "reference", "stale", "mutations_caught"}
+                    "reference", "stale", "mutations_caught", "promoted"}
         unclassified = set(artifact) - set(conformance.MEASUREMENT) - run_only
         self.assertEqual(unclassified, set(),
                          "these artifact keys are neither compared by `same_measurement` nor named as a property "
