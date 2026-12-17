@@ -1342,6 +1342,49 @@ fn an_item_the_image_withholds_is_refused_by_its_shape() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A signature naming a type the *dependent's* floor has not demanded — `core::cmp::
+/// Ordering`, because nothing in the dependent writes `cmp` — is a shape the reader
+/// cannot spell, and it used to be a hard `BUSTY002` for the whole dependent: five
+/// such names in `proc-macro2` stopped `quote` at its import line. The item is
+/// withheld instead, the writer's own policy, so a dependent that never names it
+/// builds; and a dependent that *does* name it is refused by the shape that withheld
+/// it rather than bound to a symbol that is not there.
+///
+/// The third half is the proof that the fact is known and withheld rather than
+/// unknown: the same call compiles once the dependent itself writes the type, which
+/// is what demands the floor fragment carrying it.
+#[test]
+fn a_signature_the_dependent_does_not_demand_is_withheld_not_fatal() {
+    let dir = scratch("withheld-unspellable");
+    compile_dependency(
+        &dir,
+        "pub fn order() -> core::cmp::Ordering {\n\
+         \x20   core::cmp::Ordering::Less\n\
+         }\n\
+         pub fn plain() -> i64 { 3 }\n",
+    );
+    let (code, stderr) = compile_dependent(&dir, "fn main() { println!(\"{}\", dep::plain()); }\n");
+    assert_eq!(code, Some(0), "a dependent that never names the item builds:\n{stderr}");
+    let output = Command::new(dir.join("out").join("app")).output().expect("the program runs");
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "3\n");
+
+    let (code, stderr) = compile_dependent(&dir, "fn main() { let _ = dep::order(); }\n");
+    assert_ne!(code, Some(0), "a dependent that names it is refused:\n{stderr}");
+    assert!(
+        stderr.contains("`dep` exports `order`, which is of a shape this build's metadata image has no spelling for"),
+        "the refusal names the item, the crate and the shape:\n{stderr}"
+    );
+
+    let (code, stderr) = compile_dependent(
+        &dir,
+        "fn main() { let a: core::cmp::Ordering = dep::order(); println!(\"{:?}\", a); }\n",
+    );
+    assert_eq!(code, Some(0), "the type is spellable once the dependent writes it:\n{stderr}");
+    let output = Command::new(dir.join("out").join("app")).output().expect("the program runs");
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "Less\n");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A signature that names a type the **compiler ships** (`core::any::TypeId`) crosses
 /// the image: the writer spells the shipped type by the path a program writes and
 /// carries the type's own symbol, and the dependent resolves both through its own
