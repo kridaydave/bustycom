@@ -3046,6 +3046,30 @@ impl Builder<'_> {
                 self.assign(sink, Rvalue::CharPush { base: place, value });
                 Ok(Operand::Unit)
             }
+            // `words[0].push_str(t)`: the same push through the element's address,
+            // bounds-checked as a read's is. The place is the one `receiver_place`
+            // builds for an indexed receiver — the address dereferenced — so the
+            // bytes are appended where the element sits and the sequence keeps the
+            // one owner it had. Reading the element out and putting a copy back
+            // would give its buffer two owners for the length of the statement.
+            TExprKind::StringPushAtIndex { base, index, value, ch } => {
+                let base = self.place(base);
+                // The receiver's index is evaluated before the pushed value, as
+                // rustc evaluates a method's receiver before its arguments.
+                let index = self.lower_expr(index)?;
+                let Some(elem) = ElemTy::inline_of(Ty::String) else { return Err(()) };
+                let address = self.temp(Ty::PrimRef { elem, mutable: true });
+                self.assign(address, Rvalue::ElementRef { base, index });
+                let place = Place { local: address, projections: vec![Projection::Deref] };
+                let value = self.lower_expr(value)?;
+                let sink = self.temp(Ty::Unit);
+                let pushed = match ch {
+                    false => Rvalue::StrPush { base: place, value },
+                    true => Rvalue::CharPush { base: place, value },
+                };
+                self.assign(sink, pushed);
+                Ok(Operand::Unit)
+            }
             TExprKind::StringInsert { base, at, value } => {
                 let place = self.place(base);
                 let at = self.lower_expr(at)?;
@@ -3715,40 +3739,6 @@ impl Builder<'_> {
                 }
                 let temp = self.temp(expr.ty);
                 self.assign(temp, Rvalue::Borrow(Place { local: slot, projections: Vec::new() }));
-                Ok(Operand::Copy(temp))
-            }
-            // The same slot as `TempRef`, but a slot the enclosing **block** owns
-            // rather than the statement: a `let` initialiser's borrow keeps the
-            // temporary alive as long as the binding (rustc's temporary-lifetime
-            // extension), and the read happens after the call that built it has
-            // returned. Registering it on the scope drops it where the block ends,
-            // after the binding, exactly where rustc's temporary dies.
-            TExprKind::TempExtRef { value, shape, mutable: _ } => {
-                let inner_ty = value.ty;
-                let lowered = self.lower_expr(value)?;
-                let slot = self.temp(inner_ty);
-                self.assign(slot, Rvalue::Use(lowered));
-                if releases_on_drop(self.store, inner_ty) {
-                    self.set_flag(slot, true);
-                    if let Some(scope) = self.scopes.last_mut() {
-                        scope.locals.push(slot);
-                    }
-                }
-                let place = Place { local: slot, projections: Vec::new() };
-                let temp = self.temp(expr.ty);
-                let borrowed = match shape {
-                    busty_typeck::TempShape::Whole => Rvalue::Borrow(place),
-                    busty_typeck::TempShape::Field(index) => {
-                        Rvalue::Borrow(Place { local: slot, projections: vec![Projection::Field(*index)] })
-                    }
-                    // Bounds checked where the borrow is taken, exactly as a
-                    // borrow of an indexed place is.
-                    busty_typeck::TempShape::Element(index) => {
-                        let index = self.lower_expr(index)?;
-                        Rvalue::ElementRef { base: place, index }
-                    }
-                };
-                self.assign(temp, borrowed);
                 Ok(Operand::Copy(temp))
             }
             TExprKind::SliceGet { base, index, checked, .. } => {
