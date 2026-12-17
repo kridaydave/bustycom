@@ -4319,6 +4319,12 @@ struct Checker<'a> {
     /// program rustc runs. A written `Vec` demand arrives at a `let`'s annotation
     /// or a call's parameter, where this stays off.
     assign_place: bool,
+    /// The instantiation's own arguments, in the order the declaration wrote its
+    /// parameters. A body is checked once per instantiation, and the one place that
+    /// must read an *open* element's concrete identity — an iteration over a
+    /// container reference, whose element `subst_ty` leaves open on purpose — reads
+    /// it here.
+    instance_args: Vec<Ty>,
     /// How many field reads are currently checking their base because the base is
     /// a place they will project into. An index of a container whose element owns
     /// a buffer is not a value to copy there — rustc projects it in place — and
@@ -4757,6 +4763,7 @@ pub fn check_body(
     let declared_in = res.block_of(row.owner);
     let mut checker = Checker::new(store, res, diags, module, row.owner, owner_name, sig.ret, subst.to_vec(), self_ty, prelude.to_vec());
     checker.declared_params = declared_params;
+    checker.instance_args = subst.to_vec();
     checker.block_scopes.extend(declared_in);
     checker.self_unsized = self_unsized;
     // An `unsafe fn`'s body is an unsafe context of its own, as rustc reads
@@ -5096,6 +5103,7 @@ impl<'a> Checker<'a> {
             prelude,
             written_params: Vec::new(),
             declared_params: Vec::new(),
+            instance_args: Vec::new(),
             generic: Vec::new(),
             vars: Vec::new(),
             locals: Vec::new(),
@@ -15061,7 +15069,7 @@ self.is_place(base)
                     let declared_type = self.res.lookup_type(self.store, self.module, "String").is_some();
                     !declared_type && matches!(item.as_str(), "new" | "from" | "with_capacity" | "from_utf8" | "from_utf8_unchecked" | "from_utf8_lossy")
                 }
-                "Vec" => matches!(item.as_str(), "new" | "with_capacity" | "from"),
+                "Vec" => matches!(item.as_str(), "new" | "with_capacity" | "from" | "clone"),
                 "BTreeMap" => item == "new",
                 "Box" => item == "new",
                 _ => false,
@@ -17588,6 +17596,13 @@ self.is_place(base)
         span: Span,
         written: &[TySrc],
     ) -> Result<TExpr, ()> {
+        // `Vec::clone(&v)`: the trait's method written with its receiver as an
+        // argument, which is how `proc-macro2` spells it (`Vec::clone(&self.inner)`
+        // in `RcVec::make_owned`). The lowering is the method's — the argument is
+        // the receiver it was written out — so the element clone is one rule.
+        if item == "clone" && args.len() == 1 && written.is_empty() && matches!(self.representative(self_ty), Ty::Vec { .. }) {
+            return self.check_method_call(&args[0], "clone", callee_span, &[], &[], span, hint);
+        }
         // A variant belongs to a struct or an enum; a primitive has none, and its
         // associated functions are trait impls like any other type's.
         if let Some((def, inst)) = self.decompose(self_ty) {
@@ -20661,15 +20676,12 @@ self.is_place(base)
                         }
                         let held = self.representative(elem.ty(self.store));
                         if self.owns_a_read_value(held) || elem.is_open() {
-                            refusal(
-                                self.diags,
-                                span,
-                                &format!(
-                                    "`clone` on a `Vec` of `{}` (a clone of an element that owns storage is not implemented in this build; a byte copy of it would be two owners of one buffer)",
-                                    self.shown(held)
-                                ),
-                            );
-                            return Err(());
+                            // An element that owns storage — or one still open, whose
+                            // body is a parameter's — is cloned through its own `Clone`,
+                            // which is rustc's `impl<T: Clone> Clone for Vec<T>`:
+                            // `proc-macro2`'s `RcVec::make_owned` reaches it with
+                            // `Vec::clone(&self.inner)` over an open `T: Clone`.
+                            return self.clone_elements(receiver, span);
                         }
                         let view = self.sequence_view(place, receiver_expr.ty, elem, None, None, false, span);
                         return self.copied_sequence(elem, view, span);
@@ -28517,6 +28529,137 @@ self.is_place(base)
     /// that walk binds. The receiver is written again in the body rather than held
     /// in a temporary: it is a place the caller already proved writable, and a
     /// second copy of a `Vec` would be a second owner.
+    /// `v.clone()` over an element that owns storage, or one still open: rustc's
+    /// `impl<T: Clone> Clone for Vec<T>` is a fresh buffer and one `clone` per
+    /// element, so the method is that loop. Written as the expression rustc's body
+    /// is — a new vector, one push per cloned element — rather than as a kernel,
+    /// because every part of it (a `for` over the sequence, `push`, the element's own
+    /// `clone`) is a shape this build already lowers, and the element's `Clone` is
+    /// then whatever rule that element has: an impl row for a struct, the declared
+    /// bound for a parameter.
+    ///
+    /// An element with no `Clone` at all is refused by the inner call, where rustc's
+    /// bound lands too, rather than byte-copied into two owners of one buffer.
+    fn clone_elements(&mut self, receiver: &ExprTree, span: Span) -> Result<TExpr, ()> {
+        let out = "<the vector this clone builds>";
+        let item = "<the element this clone copies>";
+        let at = |name: &str| ExprTree {
+            span,
+            kind: ExprKind::Path(Box::new(PathExpr { segments: vec![name.to_owned()], span, type_args: Vec::new() })),
+        };
+        let called = |on: ExprTree, name: &str, args: Vec<ExprTree>| ExprTree {
+            span,
+            kind: ExprKind::MethodCall(Box::new(MethodCallExpr {
+                receiver: Box::new(on),
+                name: name.to_owned(),
+                name_span: span,
+                type_args: Vec::new(),
+                args,
+            })),
+        };
+        // A receiver written as a sequence value is borrowed for the walk; one
+        // written as something that already reads as a borrow — a `&Vec<T>`
+        // parameter, a field of an `Rc<Vec<T>>` — is walked as it stands. The
+        // *written* type decides, because the checker reads a borrow through and
+        // the checked receiver is the sequence in both shapes.
+        let written = self
+            .probe_rolled_back(|checked| checked.check_expr(receiver, None).map(|value| value.ty))
+            .map(|ty| self.representative(ty))
+            .unwrap_or(Ty::Unit);
+        let walked = match matches!(written, Ty::Vec { .. } | Ty::Array { .. } | Ty::Slice { .. }) {
+            true => ExprTree { span, kind: ExprKind::Ref { inner: Box::new(receiver.clone()), mutable: false } },
+            false => receiver.clone(),
+        };
+        let cloned = called(at(item), "clone", Vec::new());
+        let pushed = called(at(out), "push", vec![cloned]);
+        let walk = ExprTree {
+            span,
+            kind: ExprKind::For(Box::new(ForExpr {
+                label: None,
+                head: PatTree::Binding { name: item.to_owned(), mutable: false, by_ref: None, span },
+                iter: Box::new(walked),
+                body: BodyTree {
+                    stmts: vec![StmtTree { span, form: StmtForm::Expr(pushed) }],
+                    tail: None,
+                },
+            })),
+        };
+        // `Vec::new()` rather than `vec![]`: an empty literal is refused until a
+        // place names its element, while the constructor stays open for the first
+        // `push` to settle — which is the vector rustc's own body starts with.
+        let empty = ExprTree {
+            span,
+            kind: ExprKind::Call(Box::new(CallExpr {
+                callee: vec!["Vec".to_owned(), "new".to_owned()],
+                callee_span: span,
+                type_args: Vec::new(),
+                args: Vec::new(),
+            })),
+        };
+        let block = ExprTree {
+            span,
+            kind: ExprKind::Block(Box::new(BodyTree {
+                stmts: vec![
+                    StmtTree {
+                        span,
+                        form: StmtForm::Let(Box::new(LetStmt {
+                            name: out.to_owned(),
+                            name_span: span,
+                            mutable: true,
+                            ty: None,
+                            init: Some(empty),
+                        })),
+                    },
+                    StmtTree { span, form: StmtForm::Expr(walk) },
+                ],
+                tail: Some(Box::new(at(out))),
+            })),
+        };
+        self.check_expr(&block, None)
+    }
+
+    /// How many `*` a value of `ty` stands behind before it *is* a `Vec`: the
+    /// references and the smart pointers (`Box`, `Rc`, `Arc`) rustc's deref coercion
+    /// walks to reach a `&Vec<T>` parameter. `0` when the type already is one.
+    fn vector_layers(&mut self, ty: Ty) -> usize {
+        let mut layers = 0;
+        let mut ty = self.representative(ty);
+        for _ in 0..8 {
+            ty = self.representative(ty);
+            let next = match ty {
+                Ty::Vec { .. } => break,
+                Ty::Ref { def, .. } => Ty::Adt(def),
+                Ty::AppRef { app, .. } => Ty::App(app),
+                Ty::PrimRef { elem, .. } => elem.ty(self.store),
+                Ty::RefTo { pointee, .. } => match self.store.pointee_of(pointee) {
+                    Some(pointee) => pointee,
+                    None => break,
+                },
+                Ty::Box(id) => match self.store.pointee_of(id) {
+                    Some(pointee) => pointee,
+                    None => break,
+                },
+                Ty::Adt(_) | Ty::App(_) => match self.res.builtin_kind(match ty {
+                    Ty::Adt(def) => def,
+                    Ty::App(app) => app,
+                    _ => break,
+                }) {
+                    Some((busty_store::BuiltinKind::Rc, _)) | Some((busty_store::BuiltinKind::Arc, _)) => {
+                        match self.res.decompose(ty).and_then(|(_, args)| args.first().copied()) {
+                            Some(inner) => inner,
+                            None => break,
+                        }
+                    }
+                    _ => break,
+                },
+                _ => break,
+            };
+            layers += 1;
+            ty = next;
+        }
+        layers
+    }
+
     fn absorb_walk(&mut self, receiver: &ExprTree, walk: &ExprTree, method: &str, span: Span) -> Result<TExpr, ()> {
         let item = "<the item this extend absorbs>";
         let read_item = ExprTree {
@@ -29923,7 +30066,24 @@ self.is_place(base)
                 // `&T` parameter while a loop still reads its elements.
                 let slice = match self.representative(slice.ty) {
                     Ty::RefTo { pointee, mutable } => match self.store.pointee_of(pointee).map(|ty| self.representative(ty)) {
-                        Some(Ty::Vec { elem }) => self.coerce(span, Ty::Slice { elem, mutable }, slice.clone())?,
+                        Some(Ty::Vec { elem }) => {
+                            let mut view = self.coerce(span, Ty::Slice { elem, mutable }, slice.clone())?;
+                            // A reference to a container is deliberately left open by
+                            // `Resolution::subst_ty` — that is what keeps `v[0]`'s move
+                            // out of an open element rustc's `E0507`. An iteration only
+                            // ever *reads*, so the element it binds is the
+                            // instantiation's and the view says so: `for item in v` over
+                            // `v: &Vec<T>` reached codegen with an open slice and broke
+                            // the build, and a `clone` of the item could not be found for
+                            // the same reason.
+                            if elem.is_open() {
+                                let settled = self.res.subst_elem(self.store, elem, &self.instance_args);
+                                if !settled.is_open() {
+                                    view.ty = Ty::Slice { elem: settled, mutable };
+                                }
+                            }
+                            view
+                        }
                         _ => slice.clone(),
                     },
                     _ => slice.clone(),
@@ -30732,6 +30892,7 @@ self.is_place(base)
             param_owner: self.param_owner,
             written_params: written.clone(),
             declared_params: Vec::new(),
+            instance_args: Vec::new(),
             generic: outer_generic,
             vars: outer_vars,
             locals: Vec::new(),
@@ -38032,7 +38193,7 @@ self.is_place(base)
         span: Span,
     ) -> Option<Result<TExpr, ()>> {
         let [head, item] = callee else { return None };
-        if head != "Vec" || !matches!(item.as_str(), "new" | "with_capacity" | "from") {
+        if head != "Vec" || !matches!(item.as_str(), "new" | "with_capacity" | "from" | "clone") {
             return None;
         }
         // A crate's own `Vec` — a type or a binding — shadows the built-in one,
@@ -38042,6 +38203,75 @@ self.is_place(base)
         }
         if item == "from" {
             return Some(self.check_vec_from(args, expected, span));
+        }
+        // `Vec::clone(&v)`: the trait's method written with its receiver as an
+        // argument — `proc-macro2`'s `RcVec::make_owned` spells it that way, and
+        // hands it `&Rc<Vec<T>>`. rustc reaches the vector through the reference and
+        // the smart pointer by deref coercion; this build coerces neither, so the
+        // layers the argument stands behind are walked here and the method is read
+        // on the vector itself.
+        if item == "clone" {
+            if args.len() != 1 {
+                self.diags.error(Code::WRONG_ARG_COUNT, span, format!("this function takes 1 argument but {} were supplied", args.len()));
+                return Some(Err(()));
+            }
+            // The argument is bound to a local first, then `clone` is read on it one
+            // dereference at a time until the call answers a `Vec`: `&Vec<T>` needs
+            // none, because the method lookup reads through a borrow, and
+            // `&Rc<Vec<T>>` needs two — the reference and the smart pointer rustc's
+            // deref coercion walks. `*expr` on the argument as written is a
+            // dereference of a value, which this build does not have; `*it` on the
+            // binding is a place.
+            let held = "<the value this clone hands to the vector's own clone>";
+            let at = |depth: usize| {
+                let mut receiver = ExprTree {
+                    span,
+                    kind: ExprKind::Path(Box::new(PathExpr { segments: vec![held.to_owned()], span, type_args: Vec::new() })),
+                };
+                for _ in 0..depth {
+                    receiver = ExprTree { span, kind: ExprKind::Unary(UnOp::Deref, Box::new(receiver)) };
+                }
+                ExprTree {
+                    span,
+                    kind: ExprKind::Block(Box::new(BodyTree {
+                        stmts: vec![StmtTree {
+                            span,
+                            form: StmtForm::Let(Box::new(LetStmt {
+                                name: held.to_owned(),
+                                name_span: span,
+                                mutable: false,
+                                ty: None,
+                                init: Some(args[0].clone()),
+                            })),
+                        }],
+                        tail: Some(Box::new(ExprTree {
+                            span,
+                            kind: ExprKind::MethodCall(Box::new(MethodCallExpr {
+                                receiver: Box::new(receiver),
+                                name: "clone".to_owned(),
+                                name_span: span,
+                                type_args: Vec::new(),
+                                args: Vec::new(),
+                            })),
+                        })),
+                    })),
+                }
+            };
+            let mut chosen: Option<ExprTree> = None;
+            for depth in 0..=3 {
+                let candidate = at(depth);
+                let answer = self.probe_rolled_back(|checked| checked.check_expr(&candidate, expected));
+                if let Ok(call) = answer {
+                    if matches!(self.representative(call.ty), Ty::Vec { .. }) {
+                        chosen = Some(candidate);
+                        break;
+                    }
+                }
+            }
+            // A call that reaches no vector is the plain method read on the argument,
+            // so the diagnostic is the one the program's own spelling earns.
+            let chosen = chosen.unwrap_or_else(|| at(0));
+            return Some(self.check_expr(&chosen, expected));
         }
         let elem = match expected.map(|ty| self.representative(ty)) {
             Some(Ty::Vec { elem }) => elem,
