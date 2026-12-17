@@ -4713,15 +4713,13 @@ impl Builder<'_> {
             // cursor at zero and the back cursor at the length, which is the range
             // the walk covers. The three fields are the two cursors' whole state,
             // so the seven walks are one shape here.
-            TExprKind::BTreeWalkNew { map, map_ty, own } => {
-                // An owning walk (`into_iter`, `into_values`) takes its entries out
-                // of the table but does not take the table: the binding it was built
-                // from still owns it and releases it where its scope ends, and the
-                // slots the walk emptied are the zeros the runtime's take writes, so
-                // that release gives back only what the walk never reached. A second
-                // owner here was a second `free` — the walk's block and the map's are
-                // one block.
-                let _ = (map_ty, own);
+            // An owning walk (`into_iter`, `into_values`) takes its entries out of
+            // the table but does not take the table: the binding it was built from
+            // still owns it and releases it where its scope ends, and the slots the
+            // walk emptied are the zeros the runtime's take writes, so that release
+            // gives back only what the walk never reached. A second owner here was a
+            // second `free` — the walk's block and the map's are one block.
+            TExprKind::BTreeWalkNew { map } => {
                 let dest = self.temp(expr.ty);
                 self.assign(dest, Rvalue::BTreeWalkNew { map: self.place(map) });
                 Ok(Operand::Copy(dest))

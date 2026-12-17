@@ -898,7 +898,7 @@ pub enum TExprKind {
     /// `map.iter()` and its six siblings: the walk as a value — the table's block
     /// and the two cursors the range has. The seven walks hold the same three
     /// fields, so one shape builds all of them and `expr.ty` says which.
-    BTreeWalkNew { map: TPlace, map_ty: Ty, own: bool },
+    BTreeWalkNew { map: TPlace },
     /// One entry a walk hands out: the key or the value, read where the table
     /// holds it (`&K`, `&V`) or taken out of it (`K`, `V`).
     BTreeWalkEntry { walk: TPlace, map_ty: Ty, index: Box<TExpr>, column: BTreeColumn, take: bool },
@@ -37014,7 +37014,8 @@ self.is_place(base)
             .and_then(|template| self.res.instantiate(&mut *self.store, template, &[key, value]))
             .map(Ty::Adt)
             .unwrap_or(Ty::Unit);
-        TExpr { ty, span, kind: TExprKind::BTreeWalkNew { map: place, map_ty, own } }
+        let _ = (map_ty, own);
+        TExpr { ty, span, kind: TExprKind::BTreeWalkNew { map: place } }
     }
 
     /// The seven `btree_map::` walks this build declares, by the names rustc spells
