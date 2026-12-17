@@ -6848,6 +6848,12 @@ out.push('"');
                 }
             }
             pub fn into_iter(self) -> self::token_stream::IntoIter { self::token_stream::IntoIter { items: self.trees, pos: 0 } }
+            /// rustc's `Extend<TokenTree> for TokenStream`, the append `quote`
+            /// leans on. This build's `core::iter` declares no `Extend` trait to
+            /// implement, so the method is inherent and appends in place.
+            pub fn extend(&mut self, trees: Vec<TokenTree>) {
+                for tree in trees { self.trees.push(tree); }
+            }
         }
 
         impl Default for TokenStream { fn default() -> TokenStream { TokenStream::new() } }
@@ -7687,10 +7693,28 @@ pub fn from_str_unchecked(src: &str) -> TokenStream {
 let _ = src;
 outside_a_procedural_macro()
 }
+/// rustc's `Extend<TokenTree> for TokenStream`, the append `quote` leans on.
+/// This build's `core::iter` declares no `Extend` trait to implement, so the
+/// method is inherent here; appending to a stream outside a procedural macro
+/// is the same panic every producer of one is.
+pub fn extend(&mut self, trees: Vec<TokenTree>) {
+let _ = trees;
+outside_a_procedural_macro()
+}
 }
 impl Clone for TokenStream {
 fn clone(&self) -> TokenStream {
 TokenStream { _private: self._private }
+}
+}
+/// `impl From<TokenTree> for TokenStream`: rustc has it, and `proc-macro2`'s
+/// `wrapper` builds a stream out of one tree through it. Without the impl the
+/// call was ambiguous over the crate's own two `From<..> for TokenStream` impls,
+/// which is a different answer from rustc's.
+impl From<TokenTree> for TokenStream {
+fn from(tree: TokenTree) -> TokenStream {
+let _ = tree;
+outside_a_procedural_macro()
 }
 }
 impl Default for TokenStream {

@@ -427,6 +427,7 @@ impl<'a> CodegenItem<'a> {
                     Rvalue::StrCharStep { at, .. } => vec![at],
                     Rvalue::StringFrom(operand) | Rvalue::StrPush { value: operand, .. } | Rvalue::CharPush { value: operand, .. } => vec![operand],
                     Rvalue::StrInsert { at, value, .. } => vec![at, value],
+                    Rvalue::StrRemove { at, .. } => vec![at],
                     Rvalue::UnwrapOr { value, default } => vec![value, default],
                     Rvalue::IntMethod { value, arg, arg2, .. } => match (arg, arg2) {
                         (Some(arg), Some(arg2)) => vec![value, arg, arg2],
@@ -1767,7 +1768,17 @@ impl LlvmBackend {
         });
         let used_str_test = item.mir.blocks.iter().any(|block| block.statements.iter().any(|s| matches!(s, Statement::Assign(_, Rvalue::StrTest { .. }))));
         let uses_char_decode = item.mir.blocks.iter().any(|block| {
-            block.statements.iter().any(|statement| matches!(statement, Statement::Assign(_, Rvalue::StrCharStep { .. })))
+            block.statements.iter().any(|statement| {
+                match statement {
+                    Statement::Assign(_, Rvalue::StrCharStep { .. }) => true,
+                    // A closure-pattern text test decodes its first scalar, and
+                    // `String::remove` the scalar it takes out, with the same
+                    // runtime routine the walk does.
+                    Statement::Assign(_, Rvalue::StrTest { kind: 3, .. }) => true,
+                    Statement::Assign(_, Rvalue::StrRemove { .. }) => true,
+                    _ => false,
+                }
+            })
         });
         // A `String` that is made or appended to needs the allocator and the byte
         // copy; a `push(char)` also needs the UTF-8 encoder.
@@ -1937,6 +1948,11 @@ impl LlvmBackend {
                     if !needed_libc.contains(&"llvm.memmove") {
                         needed_libc.push("llvm.memmove");
                     }
+                }
+                // `remove` moves the tail back over the scalar it took out, and
+                // frees nothing, so it declares the overlapping copy alone.
+                if matches!(rvalue, Rvalue::StrRemove { .. }) && !needed_libc.contains(&"llvm.memmove") {
+                    needed_libc.push("llvm.memmove");
                 }
                 // A wide aggregate value is copied with `memmove` in this module
                 // rather than loaded whole (`copies_as_bytes`), and both places that
@@ -3638,6 +3654,9 @@ impl LlvmBackend {
                     }
                     Rvalue::StrInsert { base, at, value } => {
                         emit_str_insert(item, base, at, value, &mut temps, &mut ir)?;
+                    }
+                    Rvalue::StrRemove { base, at } => {
+                        emit_str_remove(item, *dest, base, at, &mut temps, &mut ir)?;
                     }
                     // `as_str()` / `as_bytes()`: the buffer and its length are the
                     // two words a `&str` already is, so this is a load of each.
@@ -5560,6 +5579,10 @@ fn scan_rvalue_uses(rvalue: &Rvalue, site: u32, uses: &mut Vec<Vec<u32>>) -> boo
             note_place(base, site, uses);
             note(at, site, uses);
             note(value, site, uses);
+        }
+        Rvalue::StrRemove { base, at } => {
+            note_place(base, site, uses);
+            note(at, site, uses);
         }
         Rvalue::VecWithCapacity { cap, .. } => note(cap, site, uses),
         Rvalue::OptionTag { value, .. } | Rvalue::OptionPayload(value) => note_place(value, site, uses),
@@ -10633,6 +10656,38 @@ fn emit_str_test(
     ir: &mut String,
 ) -> Result<(), String> {
     let (text_data, text_len, text_ty) = sequence_parts_of_value(item, base, temps, ir)?;
+    // The mode a closure pattern asks for: whether the first scalar satisfies
+    // the predicate, which is `str::starts_with`'s answer for a `FnMut(char) ->
+    // bool` pattern. The pattern word is that function's own address rather
+    // than text, so it is read before the two-word sequence the text modes
+    // compare against.
+    if kind == 3 {
+        let is_text = |ty: Ty| matches!(ty, Ty::Str | Ty::StrMut | Ty::String);
+        if !is_text(text_ty) {
+            return Err(format!("a text test on a `{}`", text_ty.name()));
+        }
+        let (pred, _) = value_of(item, pat, temps, ir)?;
+        let empty = temps.label();
+        let head = temps.label();
+        let join = temps.label();
+        let none = temps.next();
+        ir.push_str(&format!("  %{none} = icmp eq i64 {text_len}, 0\n"));
+        ir.push_str(&format!("  br i1 %{none}, label %{empty}, label %{head}\n"));
+        ir.push_str(&format!("{empty}:\n"));
+        ir.push_str(&format!("  store i1 false, ptr %l{}\n", dest.0));
+        ir.push_str(&format!("  br label %{join}\n"));
+        ir.push_str(&format!("{head}:\n"));
+        let decoded = temps.next();
+        ir.push_str(&format!("  %{decoded} = call {{ i32, i64 }} @busty_utf8_decode(ptr noundef {text_data}, i64 0, i64 {text_len})\n"));
+        let scalar = temps.next();
+        ir.push_str(&format!("  %{scalar} = extractvalue {{ i32, i64 }} %{decoded}, 0\n"));
+        let hit = temps.next();
+        ir.push_str(&format!("  %{hit} = call i1 {pred}(i32 %{scalar})\n"));
+        ir.push_str(&format!("  store i1 %{hit}, ptr %l{}\n", dest.0));
+        ir.push_str(&format!("  br label %{join}\n"));
+        ir.push_str(&format!("{join}:\n"));
+        return Ok(());
+    }
     // A byte slice is the same two words a `&str` is, and the kernel reads
     // bytes either way: `&[u8]`'s `starts_with` is the string test. Text in both
     // spellings is the same question (`is_text`), so a `&mut str` tests too.
@@ -11267,6 +11322,78 @@ fn emit_char_push(
     let after = temps.next();
     ir.push_str(&format!("  %{after} = add i64 %{len}, %{width}\n"));
     ir.push_str(&format!("  store i64 %{after}, ptr {len_slot}\n"));
+    Ok(())
+}
+
+/// `s.remove(at)`: the scalar that starts at `at` taken out, the bytes after it
+/// moved back over it, and the length shortened by that scalar's width. rustc's
+/// `String::remove` panics on an offset past the end — its own message says the
+/// char cannot be removed from the end of a string — and on one inside a scalar,
+/// which is the char-boundary check `insert` already makes.
+fn emit_str_remove(
+    item: &CodegenItem<'_>,
+    dest: Local,
+    base: &Place,
+    at: &Operand,
+    temps: &mut TempCounter,
+    ir: &mut String,
+) -> Result<(), String> {
+    let (_, len_slot, _cap_slot, ptr_slot) = vec_words(item, base, temps, ir)?;
+    let (index, index_ty) = value_of(item, at, temps, ir)?;
+    if index_ty != Ty::Int(IntTy::Usize) {
+        return Err(format!("a remove offset of `{}`", index_ty.name()));
+    }
+    let len = temps.next();
+    irwrite::load_ty(ir, &len, "i64", &len_slot);
+    let past = temps.next();
+    ir.push_str(&format!("  %{past} = icmp uge i64 {index}, %{len}\n"));
+    let (far, near) = (temps.next(), temps.next());
+    ir.push_str(&format!("  br i1 %{past}, label %{far}, label %{near}\n"));
+    ir.push_str(&format!("{far}:\n  call void @busty_panic_remove_end()\n  unreachable\n"));
+    ir.push_str(&format!("{near}:\n"));
+    let empty = temps.next();
+    ir.push_str(&format!("  %{empty} = icmp eq i64 {index}, 0\n"));
+    let (inside_bb, fits) = (temps.next(), temps.next());
+    ir.push_str(&format!("  br i1 %{empty}, label %{fits}, label %{inside_bb}\n"));
+    ir.push_str(&format!("{inside_bb}:\n"));
+    let first = temps.next();
+    irwrite::load_ty(ir, &first, "ptr", &ptr_slot);
+    let here = temps.next();
+    ir.push_str(&format!("  %{here} = getelementptr inbounds i8, ptr %{first}, i64 {index}\n"));
+    let byte = temps.next();
+    ir.push_str(&format!("  %{byte} = load i8, ptr %{here}\n"));
+    let top = temps.next();
+    ir.push_str(&format!("  %{top} = and i8 %{byte}, -64\n"));
+    let continuation = temps.next();
+    ir.push_str(&format!("  %{continuation} = icmp eq i8 %{top}, -128\n"));
+    let (refuse, checked) = (temps.next(), temps.next());
+    ir.push_str(&format!("  br i1 %{continuation}, label %{refuse}, label %{checked}\n"));
+    ir.push_str(&format!("{refuse}:\n  call void @busty_panic_insert()\n  unreachable\n"));
+    ir.push_str(&format!("{checked}:\n  br label %{fits}\n"));
+    ir.push_str(&format!("{fits}:\n"));
+    let data = temps.next();
+    irwrite::load_ty(ir, &data, "ptr", &ptr_slot);
+    // The scalar's own width is the distance to the offset the decode answers, so
+    // a last-scalar removal moves nothing and needs no second boundary test.
+    let decoded = temps.next();
+    ir.push_str(&format!("  %{decoded} = call {{ i32, i64 }} @busty_utf8_decode(ptr noundef %{data}, i64 {index}, i64 %{len})\n"));
+    let code = temps.next();
+    ir.push_str(&format!("  %{code} = extractvalue {{ i32, i64 }} %{decoded}, 0\n"));
+    let next_at = temps.next();
+    ir.push_str(&format!("  %{next_at} = extractvalue {{ i32, i64 }} %{decoded}, 1\n"));
+    let width = temps.next();
+    ir.push_str(&format!("  %{width} = sub i64 %{next_at}, {index}\n"));
+    let source = temps.next();
+    ir.push_str(&format!("  %{source} = getelementptr inbounds i8, ptr %{data}, i64 %{next_at}\n"));
+    let target = temps.next();
+    ir.push_str(&format!("  %{target} = getelementptr inbounds i8, ptr %{data}, i64 {index}\n"));
+    let tail = temps.next();
+    ir.push_str(&format!("  %{tail} = sub i64 %{len}, %{next_at}\n"));
+    ir.push_str(&format!("  call void @llvm.memmove.p0.p0.i64(ptr %{target}, ptr %{source}, i64 %{tail}, i1 false)\n"));
+    let after = temps.next();
+    ir.push_str(&format!("  %{after} = sub i64 %{len}, %{width}\n"));
+    ir.push_str(&format!("  store i64 %{after}, ptr {len_slot}\n"));
+    ir.push_str(&format!("  store i32 %{code}, ptr %l{}\n", dest.0));
     Ok(())
 }
 
@@ -14862,6 +14989,13 @@ pub(crate) fn panic_kinds(item: &CodegenItem<'_>) -> Vec<&'static str> {
                     panics.push("insert");
                     panics.push("capacity");
                 }
+                // `s.remove(at)`: an offset past the end and one inside a scalar
+                // are rustc's two run-time refusals, and the char-boundary
+                // message is the one `insert` already prints.
+                Statement::Assign(_, Rvalue::StrRemove { .. }) => {
+                    panics.push("insert");
+                    panics.push("remove_end");
+                }
                 Statement::Assign(_, Rvalue::SliceRange { .. }) => {
                     panics.push("start");
                     panics.push("end");
@@ -14903,15 +15037,17 @@ pub(crate) fn panic_helper(kind: &str) -> String {
     // A capacity this build cannot represent is rustc's `capacity overflow` panic
     // and its exit status, with no count to print. `encode_utf8` on a buffer too
     // short is the same shape: a fixed message and no value worth printing.
-    if kind == "capacity" || kind == "encode" || kind == "insert" {
+    if kind == "capacity" || kind == "encode" || kind == "insert" || kind == "remove_end" {
         let message = match kind {
             "capacity" => "capacity overflow",
             "insert" => "assertion failed: self.is_char_boundary(idx)",
+            "remove_end" => "cannot remove a char from the end of a string",
             _ => "encode_utf8: buffer too small",
         };
         let symbol = match kind {
             "capacity" => "busty_panic_capacity",
             "insert" => "busty_panic_insert",
+            "remove_end" => "busty_panic_remove_end",
             _ => "busty_panic_encode",
         };
         let text = format!(

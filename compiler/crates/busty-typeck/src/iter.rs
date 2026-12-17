@@ -1553,10 +1553,14 @@ match name.as_str() {
         expected: Option<Ty>,
         span: Span,
     ) -> Result<(), ()> {
-        // The one position that hands a chain a collection without demanding one:
-        // the receiver of `collect`, which this build checks with the type the call
-        // builds so the item settles. rustc's receiver there is the iterator.
-        if self.collect_receiver {
+        // Two positions hand a chain a collection without demanding one: the
+        // receiver of `collect`, which this build checks with the type the call
+        // builds so the item settles (rustc's receiver there is the iterator), and
+        // the value of an assignment, which is checked with the type of the place
+        // it writes — for an iterator binding that type is the `Vec` this build
+        // materialised the chain into, so the demand came from here and not from
+        // the program.
+        if self.collect_receiver || self.assign_place {
             return Ok(());
         }
         let Some(want) = expected else { return Ok(()) };

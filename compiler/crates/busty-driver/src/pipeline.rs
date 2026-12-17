@@ -6488,6 +6488,12 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
     // span per file — so the walk mints the file's id against the source map's
     // length and the text is registered under it here, before anything reads a
     // span into it.
+    // `line!()`'s answer is a position in the file the invocation sits in, so the
+    // engine is told which path each real file's id stands for: it reads the text
+    // back when the invocation needs the number, and never indexes the crate.
+    if let Some(path) = input_path.as_deref() {
+        s.expansion.set_file_path(file, path);
+    }
     s.expansion.set_file_base(Some(s.sources.len().min(usize::from(u16::MAX)) as u16));
     s.expansion.expand_file(&mut parsed.items, &mut s.diags);
     s.expansion.set_file_base(None);
@@ -10824,6 +10830,11 @@ fn load_module_at(s: &mut Session, tree: &mut busty_syntax::ModTree, span: Span,
         return None;
     };
     s.crate_files.push(file);
+    // `line!()` answers a position in the file its invocation sits in, so the
+    // engine is told where each file's id points and reads the text back when a
+    // caller asks. A line index for every file is resident bytes the peak would
+    // carry for one rare invocation; the file itself is already in page cache.
+    s.expansion.set_file_path(file, &path);
     let text = s.sources.get(file).map(|f| f.src.clone()).unwrap_or_default();
     let before_parse = crate::accounting::live();
     let parsed_now = s.frontend.parse_file(file, &text, &mut s.diags);

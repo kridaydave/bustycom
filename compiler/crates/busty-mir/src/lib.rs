@@ -386,6 +386,10 @@ pub enum Rvalue {
     /// and the scalar encoded into the hole. The offset must be a character
     /// boundary no further than the length, which is a run-time check.
     StrInsert { base: Place, at: Operand, value: Operand },
+    /// `s.remove(at)`: the scalar that starts at `at`, with the bytes after it
+    /// moved back over it and the length shortened by its width. The offset must
+    /// be a character boundary below the length, which is a run-time check.
+    StrRemove { base: Place, at: Operand },
     /// `s.as_str()` / `s.as_bytes()`: the buffer and its length, as the fat
     /// pointer a `&str` and a `&[u8]` already are.
     StringView(Place),
@@ -659,6 +663,7 @@ fn operands_of(rvalue: &Rvalue) -> Vec<&Operand> {
         Rvalue::StringWithCapacity(operand) => vec![operand],
         Rvalue::StrPush { value, .. } | Rvalue::CharPush { value, .. } => vec![value],
         Rvalue::StrInsert { at, value, .. } => vec![at, value],
+        Rvalue::StrRemove { at, .. } => vec![at],
         Rvalue::OptionUnwrapOr { option, default } => vec![option, default],
         Rvalue::FloatMethod { value, .. } | Rvalue::FloatFromBits { value, .. } => vec![value],
         Rvalue::StrReplace { base, from, to } => vec![base, from, to],
@@ -3053,6 +3058,13 @@ impl Builder<'_> {
                 let sink = self.temp(Ty::Unit);
                 self.assign(sink, Rvalue::StrInsert { base: place, at, value });
                 Ok(Operand::Unit)
+            }
+            TExprKind::StringRemove { base, at } => {
+                let place = self.place(base);
+                let at = self.lower_expr(at)?;
+                let temp = self.temp(Ty::Char);
+                self.assign(temp, Rvalue::StrRemove { base: place, at });
+                Ok(Operand::Copy(temp))
             }
             TExprKind::StrViewOf { value, field } => {
                 let lowered = self.lower_expr(value)?;
@@ -8082,6 +8094,10 @@ pub fn borrow_check(mir: &mut MirBody, diags: &mut Diags) -> bool {
                             read.push(base.local);
                             read.extend(operand_local(at));
                             read.extend(operand_local(value));
+                        }
+                        Rvalue::StrRemove { base, at } => {
+                            read.push(base.local);
+                            read.extend(operand_local(at));
                         }
                         Rvalue::StringView(place) => read.push(place.local),
                         Rvalue::StrLit { .. } | Rvalue::BytesLit { .. } | Rvalue::ConstLit { .. } => {}
