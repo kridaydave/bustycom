@@ -13522,6 +13522,21 @@ fn binary_op(
         _ => 0,
     };
     let ty = item.llvm(lhs_ty);
+    // An integer division or remainder checks its divisor before the machine
+    // sees it. `sdiv`/`srem` by zero is undefined behaviour, so a bare one is a
+    // trap — `ud2` when the divisor is provably zero, `SIGFPE` when it is only
+    // zero at run time — where rustc prints a panic and exits 101. The wrapped
+    // `MIN / -1`, which the machine cannot compute either, is the divisor
+    // replaced by 1 and the answer picked afterwards: this build's arithmetic
+    // wraps on overflow, so that shape answers `MIN` and `0` rather than
+    // faulting.
+    if !float && matches!(op, BinOp::Div | BinOp::Rem) {
+        let Ty::Int(int) = lhs_ty else {
+            return Err(format!("an integer division of `{}`", lhs_ty.name()));
+        };
+        let (answer, _) = emit_div(temps, ir, &ty, int, &lhs, &rhs, op == BinOp::Rem, false, true);
+        return Ok(answer);
+    }
     let instruction = match op {
         BinOp::Add if float => "fadd",
         BinOp::Sub if float => "fsub",
@@ -14883,6 +14898,15 @@ pub(crate) fn panic_kinds(item: &CodegenItem<'_>) -> Vec<&'static str> {
                 Statement::Assign(_, Rvalue::IntMethod { op, value, .. }) => {
                     int_method_panics(&mut panics, item, *op, value);
                 }
+                // A plain `/` or `%` on an integer checks its divisor, so the
+                // module that divides carries the same panic an integer method's
+                // division does. `MIN / -1` wraps here rather than panicking, so
+                // only the zero-divisor helper is named.
+                Statement::Assign(_, Rvalue::Binary(op @ (BinOp::Div | BinOp::Rem), left, _))
+                    if matches!(operand_ty(item, left), Some(Ty::Int(_))) =>
+                {
+                    panics.push(if *op == BinOp::Rem { "rem" } else { "div" });
+                }
                 // `c.encode_utf8(dst)` asks the buffer's length against the
                 // scalar's own width: a buffer shorter than the encoding is
                 // rustc's panic, not a write past the end.
@@ -15196,6 +15220,50 @@ mod tests {
         assert!(text.contains("shl i64 %"), "the growth doubles the capacity: {text}");
         // The element's eight bytes are the allocation's unit: `4 * 8`.
         assert!(text.contains("mul i64 %"), "{text}");
+    }
+
+    /// An integer division carries the check rustc's does, in the module text: the
+    /// divisor is compared against zero and the failing path calls the panicking
+    /// helper, so the `sdiv`/`srem` below it never sees a zero. A bare instruction
+    /// is what a zero divisor traps on — `ud2` when the zero is provable and
+    /// `SIGFPE` when it is not — where rustc prints a frame and exits 101.
+    #[test]
+    fn an_integer_division_guards_its_divisor() {
+        let backend = backend();
+        let i64_ty = Ty::Int(IntTy::I64);
+        for (op, helper, step) in [
+            (BinOp::Div, "busty_panic_div", "sdiv"),
+            (BinOp::Rem, "busty_panic_rem", "srem"),
+        ] {
+            let mut mir = MirBody {
+                owner: 0,
+                ret: i64_ty,
+                locals: vec![i64_ty, i64_ty, i64_ty],
+                params: 2,
+                blocks: Vec::new(),
+                literals: Vec::new(),
+                consts: Vec::new(),
+                globals: Vec::new(),
+                unwind: Vec::new(),
+            };
+            let mut block = BasicBlock::default();
+            block
+                .statements
+                .push(Statement::Assign(Local(2), Rvalue::Binary(op, Operand::Copy(Local(0)), Operand::Copy(Local(1)))));
+            block.terminator = Some(Terminator::Return(Some(Operand::Copy(Local(2)))));
+            mir.blocks.push(block);
+            let text = backend.module_text(&item_of(&mir, empty_sigs())).expect("a module");
+            assert!(
+                text.contains(&format!("call void @{helper}(i64 0, i64 0)")),
+                "{op:?} calls the panicking helper: {text}"
+            );
+            assert!(
+                text.contains(&format!("define internal void @{helper}(")),
+                "{op:?} defines the helper it calls: {text}"
+            );
+            assert!(text.contains("icmp eq i64 %"), "{op:?} compares the divisor against zero: {text}");
+            assert!(text.contains(&format!(" {step} i64 %")), "{op:?} still divides: {text}");
+        }
     }
 
     /// `slice::from_raw_parts` is the pointer's own value beside the length, so the
