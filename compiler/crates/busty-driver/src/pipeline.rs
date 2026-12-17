@@ -8352,7 +8352,51 @@ fn read_externs(inv: &Invocation, diags: &mut Diags) -> Option<busty_resolve::Ex
             }
         }
     }
-    ok.then_some(busty_resolve::Externs { crates })
+    if !ok {
+        return None;
+    }
+    // The crates a direct dependency re-exported as a whole: `syn`'s `pub use
+    // quote;` is a path a dependent of `syn` may name, and cargo hands a dependent
+    // only its *direct* dependencies, so the archive is found the way the link line
+    // finds it — by the base name the image recorded, in the `-L` search paths and
+    // beside the archive that named it. An image that resolves nowhere is left out:
+    // a dependent that names that path is then told the re-exported crate is not
+    // one this build was handed, rather than handed a name that resolves to nothing.
+    let mut reexported: Vec<(String, busty_meta::MetaIndex)> = Vec::new();
+    let mut wanted: Vec<(String, Vec<String>)> = crates
+        .iter()
+        .flat_map(|(_, index)| index.reexport_crates.iter().map(move |item| (item.krate.clone(), index.deps.clone())))
+        .collect();
+    let mut at = 0;
+    while at < wanted.len() {
+        let (name, deps) = wanted[at].clone();
+        at += 1;
+        if crates.iter().any(|(_, index)| index.name == name) || reexported.iter().any(|(seen, _)| seen == &name) {
+            continue;
+        }
+        // Cargo writes `lib<name>-<hash>.rlib`; a build with no `-C extra-filename`
+        // writes `lib<name>.rlib`. Both are the same crate whose image named it.
+        let base = deps.iter().find(|base| {
+            base.strip_prefix("lib")
+                .and_then(|rest| rest.strip_prefix(name.as_str()))
+                .is_some_and(|rest| rest.starts_with('-') || rest.starts_with('.'))
+        });
+        let Some(base) = base else { continue };
+        let candidates = inv
+            .codegen
+            .link_search
+            .iter()
+            .map(|dir| std::path::Path::new(dir).join(base))
+            .chain(inv.externs.iter().filter_map(|extern_crate| extern_crate.path.parent().map(|dir| dir.join(base))));
+        let Some(archive) = candidates.into_iter().find(|candidate| candidate.is_file()) else { continue };
+        let Ok(bytes) = std::fs::read(meta_path(&archive)) else { continue };
+        let Ok(index) = busty_meta::read_meta(&bytes) else { continue };
+        for item in &index.reexport_crates {
+            wanted.push((item.krate.clone(), index.deps.clone()));
+        }
+        reexported.push((name, index));
+    }
+    ok.then_some(busty_resolve::Externs { crates, reexported })
 }
 
 /// The shape that keeps a public item out of the image: a generic item's
@@ -9258,12 +9302,27 @@ fn publish_reexports(
                     continue;
                 }
                 let inner = module_paths.get(module as usize).cloned().flatten();
-                let foreign = res.extern_image_of(module).is_some();
-                match inner.filter(|inner| !inner.is_empty() && public_module[module as usize] && !foreign) {
+                let foreign = res.extern_image_of(module);
+                match inner.filter(|inner| !inner.is_empty() && public_module[module as usize] && foreign.is_none()) {
                     Some(inner) => {
                         index.reexports.push(busty_meta::MetaReexport { path: path.clone(), target: inner.join("::") })
                     }
-                    None => index.opaque.push(busty_meta::MetaOpaque { path: path.clone(), shape: busty_meta::MetaShape::Module }),
+                    // `pub use quote;` — a whole crate root under this crate's name
+                    // for it. The root is another crate's, so no path in this image
+                    // reaches it; what a dependent can resolve is the crate, and it
+                    // has that crate only when cargo handed it over. Recorded by name
+                    // and answered there, rather than withheld as a dead end.
+                    None => match &foreign {
+                        Some((image, inside)) if inside.is_empty() && !image.krate.is_empty() => index
+                            .reexport_crates
+                            .push(busty_meta::MetaReexportCrate { path: path.clone(), krate: image.krate.clone() }),
+                        _ => match res.is_floor(module).then(|| res.module_name(module)).filter(|name| !name.contains("::")) {
+                            Some(krate) => index
+                                .reexport_crates
+                                .push(busty_meta::MetaReexportCrate { path: path.clone(), krate }),
+                            None => index.opaque.push(busty_meta::MetaOpaque { path: path.clone(), shape: busty_meta::MetaShape::Module }),
+                        },
+                    },
                 }
                 continue;
             }
@@ -11026,7 +11085,7 @@ fn compact_tree(items: &mut Vec<ItemTree>) {
             }
             ItemData::Const(constant) => compact_const(constant),
             ItemData::Macro(path) => path.shrink_to_fit(),
-            ItemData::ExternCrate { krate, bind } => {
+            ItemData::ExternCrate { krate, bind, .. } => {
                 krate.shrink_to_fit();
                 bind.shrink_to_fit();
             }

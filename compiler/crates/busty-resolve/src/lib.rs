@@ -77,6 +77,12 @@ use busty_syntax::{
 #[derive(Default)]
 pub struct Externs {
     pub crates: Vec<(String, MetaIndex)>,
+    /// The crates a direct dependency re-exported as a whole — `syn`'s `pub use
+    /// quote;` — read from the archives the dependency was linked against because
+    /// cargo hands a dependent only its *direct* dependencies as `--extern`. A
+    /// dependent that was handed one of these itself keeps its own image; this list
+    /// is what answers the re-exported path when it was not.
+    pub reexported: Vec<(String, MetaIndex)>,
 }
 
 /// One module of the tree. The crate root is [`CRATE_ROOT`]; every other module
@@ -1429,6 +1435,17 @@ pub struct Resolution {
     /// path a dependent wrote into a crate this build *did* read is answered with
     /// the shape that withheld the item rather than as a name that does not exist.
     pub extern_images: Vec<ExternImage>,
+    /// The names an `extern crate self as name;` item at the crate root gave the
+    /// crate's own root. rustc answers such a name from every module, and through a
+    /// leading `::`, exactly as it answers a crate in the extern prelude — this is
+    /// how `syn` names itself in its own nested modules.
+    self_aliases: Vec<String>,
+    /// The crates a dependency re-exported wholesale, by the crate's own name, with
+    /// the module that roots the image this build read for it. The module is a child
+    /// of the crate root under a name no source can spell, so the re-exported path
+    /// is the only way a program reaches it — which is rustc's rule for a crate a
+    /// dependent did not name.
+    reexport_roots: Vec<(String, ModuleId)>,
     /// The methods a dependency's traits declare, by trait def, method name and
     /// crate: a call to one is refused by name, because the method it would run
     /// belongs to an impl in the crate that wrote it.
@@ -1819,6 +1836,13 @@ impl Resolution {
         self.floor_roots.iter().find(|(root, _)| root == name).map(|(_, id)| *id)
     }
 
+    /// Whether an `extern crate self as name;` item at the crate root gave this
+    /// name to the crate's own root, which is what makes `name::` start a path
+    /// from the root the way a crate name does.
+    fn self_alias(&self, name: &str) -> bool {
+        self.self_aliases.iter().any(|alias| alias == name)
+    }
+
     /// Whether `module` already imports a name `name`.
     ///
     /// A spliced library root can provide a module by re-export rather than by
@@ -1886,6 +1910,13 @@ impl Resolution {
         }
         if let Some(root) = self.floor_root(name) {
             return Some(root);
+        }
+        // `extern crate self as name;` makes the crate's own root answer to that
+        // name from every module and through a leading `::`, which is rustc's rule
+        // for the item and the reason `syn` can write `syn::Token` in its own
+        // `scan_expr`. It is not a module of the crate: the answer is the root.
+        if self.self_alias(name) {
+            return Some(CRATE_ROOT);
         }
         let root = self.child(store, CRATE_ROOT, name)?.module;
         self.extern_images.iter().any(|image| image.root == root).then_some(root)
@@ -7871,7 +7902,7 @@ fn register_items<'a>(
     index: &mut DefIndex,
     pending: &mut Vec<(DefId, PendingItem<'a>, ModuleId)>,
     impls: &mut Vec<(DefId, &'a ImplTree, Span, bool)>,
-    extern_crates: &mut Vec<(ModuleId, String, String)>,
+    extern_crates: &mut Vec<(ModuleId, String, String, Vis, Span)>,
     owners: &Hoisted,
     diags: &mut Diags,
 ) {
@@ -8093,11 +8124,11 @@ fn register_items<'a>(
                     continue;
                 }
             }
-            (ItemData::ExternCrate { krate, bind }, _) => {
+            (ItemData::ExternCrate { krate, bind, vis }, _) => {
                 // The crate's name is bound after the floor and the `--extern`
                 // crates are registered, because the module it names (`alloc`) is a
                 // spliced module that does not exist yet at this point in the walk.
-                extern_crates.push((module, krate.clone(), bind.clone()));
+                extern_crates.push((module, krate.clone(), bind.clone(), vis.clone(), item.span));
             }
             (ItemData::Use(tree), _) => {
                 for leaf in &tree.leaves {
@@ -8212,25 +8243,37 @@ fn register_module(
 fn bind_extern_crates(
     store: &mut Store,
     res: &mut Resolution,
-    crates: &[(ModuleId, String, String)],
+    crates: &[(ModuleId, String, String, Vis, Span)],
     diags: &mut Diags,
 ) {
-    for (module, krate, bind) in crates {
+    for (module, krate, bind, vis, span) in crates {
         if res.child(store, *module, bind).is_some() {
             continue;
         }
-        // `extern crate self as syn;` names *this* crate: the item binds `name` to
-        // the crate root, so `name::…` is a path the crate already answers — it is
-        // how `syn` reaches its own `token::…` from a macro it expands in itself.
-        // Nothing is stood up and nothing joins the floor: the target is the root
-        // this module tree was built from.
+        // `extern crate self as name;` — the crate being compiled, named inside
+        // itself so `name::` starts a path from its root. rustc requires the
+        // rename: `extern crate self;` is refused because `self` is a keyword
+        // rather than a name a program can spell, and it says so with no code.
         if krate == "self" {
+            if bind == "self" {
+                // rustc's own sentence, with the reason: `self` is a keyword and not
+                // a name a path can start with, so the item has nothing to bind.
+                diags.error(
+                    Code::UNSUPPORTED,
+                    *span,
+                    "`extern crate self;` requires renaming: the item names the crate this build is compiling, and `self` is a keyword rather than a name a path can start with",
+                );
+                continue;
+            }
             res.modules.modules[*module as usize].children.push(Child {
                 name: store.intern_str(bind),
                 module: CRATE_ROOT,
-                vis: Vis::Public,
-                imported: true,
+                vis: vis.clone(),
+                imported: false,
             });
+            if *module == CRATE_ROOT && !res.self_alias(bind) {
+                res.self_aliases.push(bind.clone());
+            }
             continue;
         }
         // A crate this build has already stood up at the crate root — a spliced
@@ -8262,7 +8305,7 @@ fn bind_extern_crates(
             res.modules.modules[*module as usize].children.push(Child {
                 name: store.intern_str(bind),
                 module: target,
-                vis: Vis::Public,
+                vis: vis.clone(),
                 imported: true,
             });
             continue;
@@ -8287,7 +8330,7 @@ fn bind_extern_crates(
         res.modules.modules[*module as usize].children.push(Child {
             name: store.intern_str(bind),
             module: target,
-            vis: Vis::Public,
+            vis: vis.clone(),
             imported: true,
         });
     }
@@ -8454,14 +8497,42 @@ fn withhold_unspellable(
 /// The images are read in the order [`image_order`] answers, so a row may name a
 /// type another image declares and find it declared.
 fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, diags: &mut Diags) {
+    // Every image this build roots at the crate root: the `--extern` crates under
+    // the name the build addresses them by, in the order [`image_order`] answers so
+    // a row may name a type another image declares — and then the crates a
+    // dependency re-exported wholesale, under a name no source can spell, which a
+    // dependent names through the re-export path and nowhere else.
+    let mut plan: Vec<(String, &MetaIndex, bool)> = Vec::new();
     for index in image_order(&externs.crates) {
         let (addressed_as, krate) = &externs.crates[index];
+        let extern_name = match addressed_as.is_empty() {
+            true => krate.name.clone(),
+            false => addressed_as.clone(),
+        };
+        plan.push((extern_name, krate, true));
+    }
+    for (name, krate) in &externs.reexported {
+        if plan.iter().any(|(direct, _, _)| direct == name || direct == &krate.name) {
+            continue;
+        }
+        // The root is created here rather than by the registration below, because a
+        // dependency's image may bind a re-export of a crate this list names after
+        // it: every path a re-export can reach exists before any of them is bound.
+        let hidden = format!("\u{1}reexport_{name}");
+        let root = push_floor_module(res, CRATE_ROOT, &hidden);
+        res.modules.modules[CRATE_ROOT as usize].children.push(Child {
+            name: store.intern_str(&hidden),
+            module: root,
+            vis: Vis::Private,
+            imported: false,
+        });
+        res.reexport_roots.push((name.clone(), root));
+        plan.push((hidden, krate, false));
+    }
+    for (extern_name, krate, visible) in plan {
+        let extern_name = extern_name.as_str();
         // The name the dependent spells. `--extern other=libdep.rlib` renames the
         // crate, so the image's own name is not the name in scope.
-        let extern_name = match addressed_as.is_empty() {
-            true => krate.name.as_str(),
-            false => addressed_as.as_str(),
-        };
         if extern_name.is_empty() {
             diags.error(Code::UNSUPPORTED, Span::DUMMY, "a dependency's metadata names no crate");
             continue;
@@ -8469,11 +8540,11 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
         // A name the crate root already holds — a module of the same name, or the
         // shipped `std` — is a conflict the crate's own tree wins; rustc refuses
         // it, and resolving the dependency under the same name would silently
-        // change what a path means. A `use dep;` at the root is that same name and
-        // not a rival to it, which is what `imports_module_named` leaves out.
-        if res.child(store, CRATE_ROOT, extern_name).is_some()
-            || res.imports_module_named(CRATE_ROOT, extern_name)
-            || res.floor_root(extern_name).is_some()
+        // change what a path means.
+        if visible
+            && (res.child(store, CRATE_ROOT, extern_name).is_some()
+                || res.imports_module_named(CRATE_ROOT, extern_name)
+                || res.floor_root(extern_name).is_some())
         {
             diags.error(
                 Code::UNSUPPORTED,
@@ -8484,13 +8555,19 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
             );
             continue;
         }
-        let root = push_floor_module(res, CRATE_ROOT, extern_name);
-        res.modules.modules[CRATE_ROOT as usize].children.push(Child {
-            name: store.intern_str(extern_name),
-            module: root,
-            vis: Vis::Public,
-            imported: false,
-        });
+        let root = match res.child(store, CRATE_ROOT, extern_name) {
+            Some(child) => child.module,
+            None => {
+                let root = push_floor_module(res, CRATE_ROOT, extern_name);
+                res.modules.modules[CRATE_ROOT as usize].children.push(Child {
+                    name: store.intern_str(extern_name),
+                    module: root,
+                    vis: if visible { Vis::Public } else { Vis::Private },
+                    imported: false,
+                });
+                root
+            }
+        };
         // The modules the dependency publishes, before the items inside them: a
         // `use dep::inner;` imports a module and not an item, so a module with
         // nothing the image carries at its top level would otherwise be a name
@@ -9342,10 +9419,47 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
         // after the items they name exist, in a fixpoint because one re-export may
         // name another's path.
         bind_extern_reexports(store, res, root, &krate.reexports);
+        // A whole crate root this dependency re-exported — `syn`'s `pub use quote;`
+        // — is a path a dependent may name, and the root it names is the crate
+        // itself. Bound to the image this build read for that crate: its own
+        // `--extern` one when cargo handed it over, the archive the dependency was
+        // linked against when it did not (the driver reads those, because cargo
+        // passes a dependent only its direct dependencies), and withheld by name
+        // when neither is there.
+        let mut withheld: Vec<(String, busty_meta::MetaShape)> =
+            krate.opaque.iter().map(|item| (item.path.clone(), item.shape)).collect();
+        for item in &krate.reexport_crates {
+            let Some((module_path, name)) = split_item_path(&item.path) else { continue };
+            let target = ensure_extern_modules(store, res, root, &module_path);
+            if res.child(store, target, name).is_some() {
+                continue;
+            }
+            // The crate's own root, and never a module of *this* crate that shares
+            // its name: a local `mod quote` would make `dep::quote::x` resolve to a
+            // different item than `quote::x` does, which is the wrong answer this
+            // family of shapes exists to prevent.
+            let crate_root = res
+                .floor_root(&item.krate)
+                .filter(|root| res.module_name(*root) == item.krate)
+                .or_else(|| {
+                    let root = res.child(store, CRATE_ROOT, &item.krate)?.module;
+                    res.extern_image_of(root).filter(|(_, inside)| inside.is_empty()).map(|_| root)
+                })
+                .or_else(|| res.reexport_roots.iter().find(|(seen, _)| *seen == item.krate).map(|(_, root)| *root));
+            match crate_root {
+                Some(crate_root) => res.modules.modules[target as usize].children.push(Child {
+                    name: store.intern_str(name),
+                    module: crate_root,
+                    vis: Vis::Public,
+                    imported: true,
+                }),
+                None => withheld.push((item.path.clone(), busty_meta::MetaShape::Foreign)),
+            }
+        }
         res.extern_images.push(ExternImage {
             krate: krate.name.clone(),
             root,
-            withheld: krate.opaque.iter().map(|item| (item.path.clone(), item.shape)).chain(unspellable).collect(),
+            withheld: withheld.into_iter().chain(unspellable).collect(),
             macros: krate.macros.iter().map(|mac| (mac.name.clone(), !mac.body.is_empty())).collect(),
         });
     }
@@ -10563,6 +10677,18 @@ pub fn resolve_leaf(
         let module = leaf_modules(res, store, from, segments, leaf.leading_colon)?;
         return Ok((Target { module: Some(module), defs: Vec::new(), variants: Vec::new() }, alias.clone()));
     }
+    // `use quote;` — one segment, and the name a crate in the extern prelude
+    // answers to. rustc resolves the first segment of a `use` through the extern
+    // prelude before a module of the crate root that shares the name, which is why
+    // `use quote;` in a module of a crate that also declares `mod quote` is the
+    // *crate*. What the name binds is the crate's root, so `mid::quote::x` in a
+    // dependent is the same item `quote::x` is.
+    if segments.len() == 1 && !matches!(segments[0].as_str(), "crate" | "self" | "super") {
+        if let Some(root) = res.crate_root_named(store, &segments[0]) {
+            let name = leaf.alias.clone().unwrap_or_else(|| segments[0].clone());
+            return Ok((Target { module: Some(root), defs: Vec::new(), variants: Vec::new() }, name));
+        }
+    }
     // `use crate::a::{self}` imports the module itself, under its own name.
     if segments.last().is_some_and(|last| last == "self") {
         let path = &segments[..segments.len() - 1];
@@ -11151,6 +11277,10 @@ fn bind(
                 && existing.module == child
                 && res.crate_root_named(store, name) == Some(child)
             {
+                let held = res.modules.modules[module as usize].children.iter_mut().find(|held| store.get_str(held.name) == Some(name));
+                if let Some(held) = held {
+                    held.imported = true;
+                }
                 return;
             }
             let code = collides_existing_child(existing);
@@ -12229,6 +12359,8 @@ pub fn register(
         macros: Vec::new(),
         proc_macro_derives: Vec::new(),
         extern_images: Vec::new(),
+        self_aliases: Vec::new(),
+        reexport_roots: Vec::new(),
         foreign_methods: Vec::new(),
         ambiguous: Vec::new(),
         glob_variants: Vec::new(),
@@ -12271,7 +12403,7 @@ pub fn register(
     //    types wait for every name to exist.
     let mut pending: Vec<(DefId, PendingItem<'_>, ModuleId)> = Vec::new();
     let mut impls: Vec<(DefId, &ImplTree, Span, bool)> = Vec::new();
-    let mut extern_crates: Vec<(ModuleId, String, String)> = Vec::new();
+    let mut extern_crates: Vec<(ModuleId, String, String, Vis, Span)> = Vec::new();
     let mut index = DefIndex::of(store);
     register_items(store, &mut res, &root.items, CRATE_ROOT, &mut index, &mut pending, &mut impls, &mut extern_crates, &owners, diags);
     // After the items, because a `core` module the crate (or the driver's prelude)
