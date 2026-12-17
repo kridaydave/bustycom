@@ -8300,11 +8300,24 @@ impl<'a> Checker<'a> {
     /// boundary `char` instead of comparing bytes. `None` when the argument is
     /// not a closure — a `char` or a `&str` is `pattern_arg`'s.
     fn pattern_pred(&mut self, arg: &ExprTree, span: Span) -> Result<Option<TExpr>, ()> {
+        let want = Ty::FnPtr(self.store.intern_fn_ptr(FnSig { unsafety: false, params: vec![Ty::Char], ret: Ty::Bool }));
+        // A named predicate — `s.contains(is_space)`, a function this crate
+        // wrote — is the same callable a closure is: a `fn(char) -> bool` value,
+        // which `coerce` writes from the item. Anything that is not one keeps
+        // the string-pattern path below, so this asks the question rather than
+        // demanding an answer.
+        if let ExprKind::Path(_) | ExprKind::MethodCall(_) = &arg.kind {
+            let value = self.check_expr(arg, None)?;
+            if matches!(self.representative(value.ty), Ty::FnPtr(_) | Ty::FnItem(_) | Ty::Closure(_)) {
+                let pred = self.coerce(span, want, value)?;
+                return Ok(Some(pred));
+            }
+            return Ok(None);
+        }
         let ExprKind::Closure(payload) = &arg.kind else {
             return Ok(None);
         };
         let ClosureExpr { params, body, by_move, ret } = &**payload;
-        let want = Ty::FnPtr(self.store.intern_fn_ptr(FnSig { unsafety: false, params: vec![Ty::Char], ret: Ty::Bool }));
         // The signature is the hint `Pattern`'s bound gives the closure's
         // parameter, checked the way a call argument's is — but by `check_closure`
         // directly, because a closure that captured something is still a `Pattern`
@@ -17882,6 +17895,45 @@ self.is_place(base)
                 }
             }
         }
+        // `char::is_whitespace(c)` and the rest of the classes in their
+        // associated-function form: rustc declares every class on the scalar
+        // itself, and the method form is the table this build already lowers —
+        // the call is that table read with its argument as the receiver, so a
+        // program that writes `char::is_whitespace(c)` (or hands the call to a
+        // predicate position) answers what `c.is_whitespace()` answers.
+        // The ASCII classes are declared `&self` by rustc (`char::is_ascii_digit`
+        // is `fn(&char) -> bool`), so they are not this arm's: taking a `char`
+        // there would accept a call rustc refuses.
+        if args.len() == 1 && self.representative(self_ty) == Ty::Char && !item.starts_with("is_ascii_") {
+            let ranges = char_class(item).or_else(|| match item {
+                "is_control" => Some(&[(0x0, 0x1f), (0x7f, 0x9f)][..]),
+                _ => None,
+            });
+            if let Some(ranges) = ranges {
+                let value = self.check_expr(&args[0], Some(Ty::Char))?;
+                let value = self.coerce(span, Ty::Char, value)?;
+                return Ok(self.char_in_ranges(value, span, ranges));
+            }
+            // `is_alphanumeric`, `is_lowercase` and `is_uppercase` are the three
+            // classes that are a property table rather than a range list, and
+            // the floor's own predicates answer them: the call is the same call
+            // the method form makes, with its argument as the receiver.
+            let callee = match item {
+                "is_lowercase" => self.res.builtins.char_is_lower,
+                "is_uppercase" => self.res.builtins.char_is_upper,
+                "is_alphanumeric" => self.res.builtins.char_is_alphanumeric,
+                _ => None,
+            };
+            if let Some(callee) = callee {
+                let value = self.check_expr(&args[0], Some(Ty::Char))?;
+                let value = self.coerce(span, Ty::Char, value)?;
+                return Ok(TExpr {
+                    ty: Ty::Bool,
+                    span,
+                    kind: TExprKind::Call { callee, inst: Vec::new(), args: vec![value] },
+                });
+            }
+        }
         // `char::from_u32(x)`: a scalar value out of a number, `None` outside
         // the scalar range and in the surrogate gap.
         if item == "from_u32" && args.len() == 1 && self.representative(self_ty) == Ty::Char {
@@ -21268,6 +21320,31 @@ self.is_place(base)
             // primitive here and no impl declares these, so they are resolved
             // beside `len()` and a `Vec`'s methods.
             Ty::Str | Ty::StrMut => {
+                // `words.first()` answers `Option<&&str>`, so a `Some(w)` pattern
+                // binds `&&str`: the text's own two words, one reference in.
+                // rustc's autoderef steps through that reference before it finds
+                // `trim` on the text, and this is that step — read through it, so
+                // every method below is the ordinary one on the pair.
+                if let Some(pointee) = self.text_pointee(receiver_expr.ty) {
+                    match self.text_payload(&receiver_expr, span, pointee) {
+                        Some(view) => receiver_expr = view,
+                        // A one-word pointer to the pair that is not held in a
+                        // place — `words.first().unwrap().trim()` — has nowhere the
+                        // two words can be read from, since reading them would name
+                        // a slot the statement does not own. rustc hands the
+                        // dereference's value straight on; this build would have to
+                        // invent the place, so the shape is refused by name rather
+                        // than left to the backend as an internal error.
+                        None => {
+                            refusal(
+                                self.diags,
+                                span,
+                                &format!("`{name}` on a temporary `&&str` (bind the `&str` to a name first, because the text's two words are read through the place that holds them)"),
+                            );
+                            return Err(());
+                        }
+                    }
+                }
                 // `as_bytes_mut` is the one `str` method whose answer is mutable:
                 // rustc takes it only through a `&mut str` (a `&str` is E0596) and
                 // it is how a program writes a string's bytes in place. The value
@@ -25176,6 +25253,41 @@ self.is_place(base)
     /// a[1..3];` is rustc's E0277 and stays refused in the `Index` arm).
     fn is_bare_slice_range(&self, expr: &ExprTree) -> bool {
         matches!(&expr.kind, ExprKind::Index { index, .. } if matches!(index.kind, ExprKind::Range { .. }))
+    }
+
+    /// The text a receiver one reference in from `str` names: `w: &&str` reads
+    /// through the outer reference to the `&str` pair, which is the step rustc's
+    /// autoderef takes before a text method is found (`words.first()` hands back
+    /// `Option<&&str>`, so a pattern's payload is exactly this shape). A receiver
+    /// that is the pair already, or is not text at all, is handed back untouched.
+    fn text_pointee(&self, ty: Ty) -> Option<Ty> {
+        match self.representative(ty) {
+            Ty::PrimRef { elem: ElemTy::Str, mutable } => Some(match mutable {
+                true => Ty::StrMut,
+                false => Ty::Str,
+            }),
+            Ty::RefTo { pointee, .. } => match self.store.pointee_of(pointee) {
+                Some(inner) if matches!(self.representative(inner), Ty::Str | Ty::StrMut) => Some(self.representative(inner)),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    fn text_payload(&mut self, receiver: &TExpr, span: Span, pointee: Ty) -> Option<TExpr> {
+        match &receiver.kind {
+            TExprKind::Local(local) => Some(TExpr {
+                ty: pointee,
+                span,
+                kind: TExprKind::Read { place: TPlace { local: *local, projections: vec![TProjection::Deref] } },
+            }),
+            TExprKind::Read { place } => {
+                let mut place = place.clone();
+                place.projections.push(TProjection::Deref);
+                Some(TExpr { ty: pointee, span, kind: TExprKind::Read { place } })
+            }
+            _ => None,
+        }
     }
 
     /// The text a `str` method or loop reads off its receiver: a place read where
