@@ -1381,6 +1381,7 @@ mod tests {
         index.structs.push(MetaStruct {
             path: "Point".to_owned(),
             symbol: "busty_test".to_owned(),
+            params: Vec::new(),
             kind: MetaKind::Struct,
             variants: vec![MetaVariant {
                 name: "Point".to_owned(),
@@ -1478,6 +1479,7 @@ mod tests {
         index.structs.push(MetaStruct {
             path: "Buffer".to_owned(),
             symbol: "busty_test".to_owned(),
+            params: Vec::new(),
             kind: MetaKind::Struct,
             variants: vec![MetaVariant {
                 name: "Buffer".to_owned(),
@@ -1507,6 +1509,7 @@ mod tests {
         index.structs.push(MetaStruct {
             path: "Quad".to_owned(),
             symbol: "busty_test".to_owned(),
+            params: Vec::new(),
             kind: MetaKind::Struct,
             variants: vec![MetaVariant {
                 name: "Quad".to_owned(),
