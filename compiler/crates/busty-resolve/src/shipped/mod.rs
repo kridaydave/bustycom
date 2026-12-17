@@ -36,7 +36,7 @@
 //! rustc answers at a second path — are in [`floor`], and the refusals a name the
 //! floor does not build carries are in [`arch`].
 //!
-//! A row's four booleans are not derivable from one another: `TryFrom` is a
+//! A row's four booleans are not derivable from one another: `Copy` is a
 //! builtin in the prelude that no bound materialises, `Hash` materialises and is
 //! not in the prelude, and `DoubleEndedIterator` is known only by its member
 //! lists. Each is its own column because each used to be its own table.
@@ -90,6 +90,9 @@ pub struct Builtins {
     pub fmt: Option<ModuleId>,
     pub formatter: Option<DefId>,
     pub string: Option<DefId>,
+    /// `core::fmt::Arguments`: the value `format_args!` answers and the first
+    /// parameter of `fmt::write`.
+    pub arguments: Option<DefId>,
     /// `core::fmt::Result`.
     pub result: Option<DefId>,
     pub error: Option<DefId>,
@@ -528,12 +531,12 @@ mod tests {
         }
 
         for name in [
-            "From", "Into", "Default", "Clone", "PartialEq", "Eq", "PartialOrd", "Ord", "Hash",
-            "Display", "Debug", "AsRef", "AsMut",
+            "From", "Into", "TryFrom", "TryInto", "Default", "Clone", "PartialEq", "Eq",
+            "PartialOrd", "Ord", "Hash", "Display", "Debug", "AsRef", "AsMut",
         ] {
             assert!(materialisable_builtin_bound(name), "a bound on {name} materialises its row");
         }
-        for name in ["Copy", "TryFrom", "TryInto", "Iterator", "ToString"] {
+        for name in ["Copy", "Iterator", "ToString"] {
             assert!(!materialisable_builtin_bound(name), "a bound on {name} does not");
         }
         assert!(materialisable_builtin_bound("core::cmp::Ord"));
