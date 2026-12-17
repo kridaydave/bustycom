@@ -7142,6 +7142,13 @@ impl<'a> Checker<'a> {
                 {
                     return Ok(self.representative(ty));
                 }
+                // A counted handle of a concrete type where one holding a trait
+                // object is wanted: the value keeps its own type here so the
+                // position's `coerce` builds the object's second word, the rule
+                // the reference arms above follow.
+                if self.counted_unsize(expected, ty).is_some() {
+                    return Ok(self.representative(ty));
+                }
                 // A reference where a raw pointer is expected. It is the same
                 // word, so the position's own type is the answer here rather than
                 // the value's — and every position that hands a value an expected
@@ -15845,7 +15852,12 @@ self.is_place(base)
         // A mismatch is not reported from here: the call's own `expect` reports it
         // against the type the program wrote.
         if let Some(expected) = hint {
-            if self.unify(shape.ret, expected).is_some() {
+            // A position holding a counted handle of a trait object is the one
+            // expectation that must not reach the return type: `let a: Arc<dyn
+            // Speak> = Arc::new(7u8)` would bind `new`'s `T` to `dyn Speak` and
+            // refuse the concrete argument the unsizing exists to accept. The
+            // relaxation belongs to the coercion, which runs after the call.
+            if !self.counted_handle_of_an_object(expected) && self.unify(shape.ret, expected).is_some() {
                 let settled_now: Vec<Ty> = inst.iter().map(|ty| self.settled(*ty)).collect();
                 for (slot, param) in shape.params.iter_mut().zip(sig.params.iter()) {
                     *slot = self.res.subst_shape(&mut *self.store, *param, &settled_now);
@@ -16728,7 +16740,57 @@ self.is_place(base)
                 }
                 self.mismatch(span, expected, got)
             }
-            _ => Ok(found),
+            // A counted handle of a concrete type where one holding an object is
+            // wanted: `Arc<u8>` into `Arc<dyn Speak>`, and `Rc`'s the same pair.
+            // The block does not move — the handle's second word is the table the
+            // coercion chose, and the block's one owner becomes the object.
+            _ => match self.counted_unsize(expected, found.ty) {
+                Some((trait_def, concrete)) => self.unsize(found, trait_def, concrete, expected, span),
+                None => Ok(found),
+            },
+        }
+    }
+
+    /// Whether `ty` is a shared-counted handle holding a trait object —
+    /// `Arc<dyn Trait>` or `Rc<dyn Trait>` — the one expectation a call must not
+    /// read into its return type (`Arc::new`'s `T` would bind to the object).
+    fn counted_handle_of_an_object(&self, ty: Ty) -> bool {
+        let Some((def, args)) = self.decompose(ty) else { return false };
+        if args.len() != 1 {
+            return false;
+        }
+        matches!(self.res.builtin_kind(def), Some((busty_store::BuiltinKind::Arc | busty_store::BuiltinKind::Rc, _)))
+            && self.object_of(args[0]).is_some()
+    }
+
+    /// The pair rustc's `CoerceUnsized` gives a counted handle: an `Arc<C>` (or
+    /// `Rc<C>`) where the same template holding a trait object is wanted answers
+    /// the trait and the concrete type whose table the object names.
+    fn counted_unsize(&self, want: Ty, have: Ty) -> Option<(DefId, Ty)> {
+        let (want_def, want_args) = self.decompose(want)?;
+        let (have_def, have_args) = self.decompose(have)?;
+        if want_def != have_def || want_args.len() != 1 || have_args.len() != 1 {
+            return None;
+        }
+        if !matches!(self.res.builtin_kind(want_def), Some((busty_store::BuiltinKind::Arc | busty_store::BuiltinKind::Rc, _))) {
+            return None;
+        }
+        let trait_def = self.object_of(want_args[0])?;
+        // A handle with the same object on both sides has nothing to unsize, and
+        // a concrete type that is itself an object has no table to name.
+        if self.object_of(have_args[0]).is_some() {
+            return None;
+        }
+        Some((trait_def, have_args[0]))
+    }
+
+    /// The trait a type names when it is a trait object, in both spellings this
+    /// build gives one: the object a value has, and the pointee a counted handle
+    /// stores. An *owning* object is a value, not a pointee, and is not one.
+    fn object_of(&self, ty: Ty) -> Option<DefId> {
+        match self.representative(ty) {
+            Ty::Dyn { def, owned: false, .. } | Ty::DynPointee { def, .. } => Some(def),
+            _ => None,
         }
     }
 
@@ -18426,7 +18488,10 @@ self.is_place(base)
         // not reported: the call's own `expect` reports it against what was
         // written.
         if let Some(expected) = hint {
-            if self.unify(sig.ret, expected).is_some() {
+            // The counted-handle guard the free-function path keeps: `Arc::new`
+            // takes this arm, and its `T` must be settled by the argument rather
+            // than by the position's object.
+            if !self.counted_handle_of_an_object(expected) && self.unify(sig.ret, expected).is_some() {
                 let settled_now: Vec<Ty> = inst.iter().map(|ty| self.settled(*ty)).collect();
                 for (slot, param) in sig.params.iter_mut().zip(method.sig.params.iter()) {
                     *slot = self.res.subst_shape(&mut *self.store, *param, &settled_now);
@@ -45438,7 +45503,22 @@ impl Finalize<'_> {
                     Ty::Box(id) | Ty::RefTo { pointee: id, .. } | Ty::Ptr(id) => self.store.pointee_of(id).unwrap_or(Ty::Unit),
                     Ty::Ref { def, .. } => Ty::Adt(def),
                     Ty::PrimRef { elem, .. } | Ty::RawPtr { elem, .. } => elem.ty(self.store),
-                    other => other,
+                    // A counted handle's table is its argument's: `Arc<u8>` into
+                    // `Arc<dyn Speak>` is `u8`'s table. Reading the handle itself
+                    // answered `Arc<u8>`, and the table over the handle is the
+                    // `the trait bound Arc<u8>: Speak is not satisfied` refusal.
+                    other => match self.res.decompose(other) {
+                        Some((def, args))
+                            if args.len() == 1
+                                && matches!(
+                                    self.res.builtin_kind(def),
+                                    Some((busty_store::BuiltinKind::Arc | busty_store::BuiltinKind::Rc, _))
+                                ) =>
+                        {
+                            args[0]
+                        }
+                        _ => other,
+                    },
                 };
                 *vtable = self.build_vtable(*trait_def, concrete, expr.span);
             }
