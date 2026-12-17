@@ -19,8 +19,9 @@
 //! pairs with rustc's own `E0277` sentence, since rustc has no impl for those
 //! either. The same holds the other way for the byte form: `Cow<[u8]>` with a
 //! `&str`, with `Cow<str>` or with a scalar is `E0277` in rustc too, while a
-//! `Cow<[u8; N]>`, a `Vec<u8>` and a fixed byte array are impls rustc *has*, so
-//! those are refused as this build's own gap and never as a missing library impl.
+//! `Vec<u8>` and a `&[u8; N]` value are impls rustc has that this build still
+//! refuses as its own gap and never as a missing library impl. A `Cow` built from
+//! a byte *array* was in that list and is answered now.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -182,28 +183,42 @@ fn a_cow_of_bytes_against_text_is_rustc_s_e0277() {
     }
 }
 
+/// `Cow<[u8]>` against a `Cow` built from a byte **array** — `Cow::Borrowed(b"h")`
+/// — in both orders and with `!=`. This was this build's own gap and was pinned as
+/// one (`a_cow_of_a_byte_array_is_this_build_s_gap_and_says_so`): a comparison with
+/// one side a place and the other a value was read through the value path, and the
+/// `Cow` of an array had no row there. It is answered now, by the rule that borrows
+/// the place side of a comparison, so the rows are rustc's answers and not a
+/// refusal.
 #[test]
-fn a_cow_of_a_byte_array_is_this_build_s_gap_and_says_so() {
-    let stderr = refused(
-        "bytes-array",
+fn a_cow_of_a_byte_array_compares_with_the_slice_it_views() {
+    let dir = scratch("bytes-array");
+    let built = build(
+        &dir,
+        "bytes-array.rs",
         r#"
 use std::borrow::Cow;
 
 fn main() {
     let c: Cow<[u8]> = Cow::Borrowed(b"hi");
-    println!("{}", c == Cow::Borrowed(b"h"));
+    println!("{} {}", c == Cow::Borrowed(b"h"), c == Cow::Borrowed(b"hi"));
+    println!("{} {}", Cow::Borrowed(b"h") == c, c != Cow::Borrowed(b"ho"));
 }
 "#,
     );
-    assert!(stderr.contains("error[BUSTY002]"), "a gap of this build, not an error: {stderr}");
     assert!(
-        stderr.contains("this build compares a `Cow` of bytes with another `Cow` of bytes or with the `&[u8]` it views"),
-        "the refusal names the gap: {stderr}"
+        built.status.success(),
+        "the comparison is accepted: {}",
+        String::from_utf8_lossy(&built.stderr)
     );
-    assert!(
-        !stderr.contains("the standard library has no `PartialEq` impl"),
-        "rustc has that impl, so the refusal must not claim otherwise: {stderr}"
+    let ran = Command::new(dir.join("bytes-array.rs.out")).output().expect("the program runs");
+    assert_eq!(
+        String::from_utf8_lossy(&ran.stdout),
+        "false true\nfalse true\n",
+        "every row is rustc's answer: {}",
+        String::from_utf8_lossy(&ran.stderr)
     );
+    assert_eq!(ran.status.code(), Some(0), "the program exited cleanly");
 }
 
 #[test]
