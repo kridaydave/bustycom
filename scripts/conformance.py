@@ -1504,8 +1504,7 @@ def gate_of(floor, totals, rows=(), floor_path=FLOOR, tight=False):
                        "either raise `min_passed` or fix the record" % (case, exempt[case]))
     for row in rows:
         if row.get("promote"):
-            reasons.append("%s now compiles and matches rustc: a refusal the compiler outgrew must be promoted "
-                           "to `pass` and `min_passed` raised in the same commit" % row["case"])
+            reasons.append(promotion_reason(row["case"]))
 
     allowed = {}
     for entry in floor.get("refused_exempt") or []:
@@ -2511,6 +2510,20 @@ def record_covers_corpus(artifact, committed, corpus=CORPUS, ref="origin/master"
                            ", ".join(missing[:6]) + (", …" if len(missing) > 6 else ""),
                            "case" if one else "cases", "is" if one else "are"))
     return problems
+
+
+def promotion_reason(case):
+    """Why a `refuse` row that passes now has to be promoted, in the gate's own words.
+
+    Pure and here rather than inline in `gate`, because it is a rule the writer has to
+    recognise: `--write` promotes an outgrown refusal (`promote_outgrown`), so a
+    `selftest` that went red for exactly this is the writer's own input, and
+    `scripts/derive_admit.py` admits it by matching this sentence's tail. The harness
+    test builds the message from this function, so a reword here fails there instead of
+    turning into a silent refusal at the writer.
+    """
+    return ("%s now compiles and matches rustc: a refusal the compiler outgrew must be promoted "
+            "to `pass` and `min_passed` raised in the same commit" % case)
 
 
 def reference_problems(artifact, committed, ref="origin/master", record=ARTIFACT):

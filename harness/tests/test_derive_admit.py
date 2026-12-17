@@ -67,6 +67,26 @@ class TheTwoRulesTheWriterClearsTest(unittest.TestCase):
         self.assertTrue(admitted, problems)
         self.assertEqual(len(problems), 2, "an admitted reason is dropped from the record it admits")
 
+    def test_an_outgrown_refusal_is_the_writer_s_to_promote(self):
+        """`--write` promotes it, so a `selftest` that went red on it is the writer's input.
+
+        This is the third rule and the last leg of the loop: master's lane goes red on a
+        `refuse` row the compiler outgrew, `promote_outgrown` rewrites that row during
+        `--write`, and refusing the tree for it kept every cut from running. Built from
+        `conformance.promotion_reason` so a reword on that side fails here.
+        """
+        problem = conformance.promotion_reason("conformance/corpus/vec/clone_through_deref_refused.rs")
+        admitted, problems = derive_admit.admit(refused(problem))
+        self.assertTrue(admitted, problems)
+        self.assertEqual(problems, [problem], "an admitted reason is dropped from the record it admits")
+
+    def test_a_promotion_beside_a_broken_row_is_still_refused(self):
+        promotion = conformance.promotion_reason("conformance/corpus/vec/clone_through_deref_refused.rs")
+        row = "conformance/corpus/slice/exit_three.rs failed: stdout differs"
+        admitted, problems = derive_admit.admit(refused(promotion, row))
+        self.assertFalse(admitted, "a promotion buys a broken row a measurement")
+        self.assertEqual(problems, [row])
+
 
 class EverythingElseIsRefusedTest(unittest.TestCase):
 
