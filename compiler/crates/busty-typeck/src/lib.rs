@@ -8303,8 +8303,10 @@ impl<'a> Checker<'a> {
             ExprKind::Unary(UnOp::Deref, inner) => self.is_place(inner),
             // A name this body does not declare but the body around it does is a
             // capture, and a capture is a place: `p.x` inside a closure reads a
-            // field rather than moving the whole struct.
-            ExprKind::Path(payload) if payload.segments.len() == 1 => {
+            // field rather than moving the whole struct. A path writing type
+            // arguments names a function item's instantiation, which is a value
+            // and not a place.
+            ExprKind::Path(payload) if payload.segments.len() == 1 && payload.type_args.is_empty() => {
                 let segments = &payload.segments;
                 self.lookup_local(&segments[0]).is_some() || self.captured_name(&segments[0])
             }
@@ -13109,7 +13111,7 @@ self.is_place(base)
             if self.lookup_local(name).is_some() || self.captured_name(name) {
                 let callee_expr = ExprTree {
                     span: callee_span,
-                    kind: ExprKind::Path(Box::new(PathExpr { segments: callee.to_vec(), span: callee_span })),
+                    kind: ExprKind::Path(Box::new(PathExpr { segments: callee.to_vec(), type_args: Vec::new(), span: callee_span })),
                 };
                 // The callee is checked here rather than through `check_expr`, so a
                 // local that is both a value and a type name still calls its value.
@@ -13623,7 +13625,7 @@ self.is_place(base)
                     }
                     let callee_expr = ExprTree {
                         span: callee_span,
-                        kind: ExprKind::Path(Box::new(PathExpr { segments: callee.to_vec(), span: callee_span })),
+                        kind: ExprKind::Path(Box::new(PathExpr { segments: callee.to_vec(), type_args: Vec::new(), span: callee_span })),
                     };
                     return self.check_value_call(&callee_expr, args, span);
                 };
@@ -13805,7 +13807,7 @@ self.is_place(base)
             }
             let callee_expr = ExprTree {
                 span: callee_span,
-                kind: ExprKind::Path(Box::new(PathExpr { segments: vec![callee.to_owned()], span: callee_span })),
+                kind: ExprKind::Path(Box::new(PathExpr { segments: vec![callee.to_owned()], type_args: Vec::new(), span: callee_span })),
             };
             return self.check_value_call(&callee_expr, args, span);
         };
@@ -14218,6 +14220,46 @@ self.is_place(base)
         params
     }
 
+    /// The instantiation a turbofish names, read at the slots the template
+    /// declared. rustc's E0107 is the arity, and an instantiation written in the
+    /// source is used as written rather than inferred: the two positions that
+    /// write one — a call's own type arguments and a function item's address —
+    /// share this so they cannot report the number two ways.
+    fn written_inst(
+        &mut self,
+        def: DefId,
+        params: &[busty_resolve::GenericParam],
+        written: &[TySrc],
+        span: Span,
+    ) -> Result<Vec<Ty>, ()> {
+        if written.len() != params.len() {
+            self.diags.error(
+                Code::GENERIC_ARGS,
+                span,
+                format!(
+                    "this function takes {} type argument{} but {} {} supplied",
+                    params.len(),
+                    if params.len() == 1 { "" } else { "s" },
+                    written.len(),
+                    if written.len() == 1 { "was" } else { "were" }
+                ),
+            );
+            return Err(());
+        }
+        let mut inst = Vec::with_capacity(written.len());
+        // Each written argument is read at the slot the template declared for it,
+        // so a const argument (`enc::<{ N - 16 }>`) in a const parameter's slot
+        // folds to its value rather than being read as a type and refused.
+        let owner = self.store.def_name(def).unwrap_or("this function").to_owned();
+        for (src, slot) in written.iter().zip(params.iter()) {
+            match self.arg_of(src, slot, &owner, span) {
+                Some(ty) => inst.push(ty),
+                None => return Err(()),
+            }
+        }
+        Ok(inst)
+    }
+
     fn bind_generics_inner(
         &mut self,
         sig: &FnSig,
@@ -14229,35 +14271,7 @@ self.is_place(base)
     ) -> Result<(FnSig, Vec<TExpr>, Vec<Ty>), ()> {
         let params = self.res.params(def).to_vec();
         if !written.is_empty() {
-            // A turbofish names every parameter itself: rustc's E0107 is the
-            // arity, and an instantiation from the source is used as written
-            // rather than inferred from the arguments.
-            if written.len() != params.len() {
-                self.diags.error(
-                    Code::GENERIC_ARGS,
-                    span,
-                    format!(
-                        "this function takes {} type argument{} but {} {} supplied",
-                        params.len(),
-                        if params.len() == 1 { "" } else { "s" },
-                        written.len(),
-                        if written.len() == 1 { "was" } else { "were" }
-                    ),
-                );
-                return Err(());
-            }
-            let mut inst = Vec::with_capacity(written.len());
-            // Each written argument is read at the slot the template declared
-            // for it, so a const argument (`enc::<{ N - 16 }>`) in a const
-            // parameter's slot folds to its value rather than being read as a
-            // type and refused.
-            let owner = self.store.def_name(def).unwrap_or("this function").to_owned();
-            for (src, slot) in written.iter().zip(params.iter()) {
-                match self.arg_of(src, slot, &owner, span) {
-                    Some(ty) => inst.push(ty),
-                    None => return Err(()),
-                }
-            }
+            let inst = self.written_inst(def, &params, written, span)?;
             let mut shape = FnSig { unsafety: sig.unsafety, params: Vec::with_capacity(sig.params.len()), ret: sig.ret };
             for param in &sig.params {
                 shape.params.push(self.res.subst_shape(&mut *self.store, *param, &inst));
@@ -21903,7 +21917,7 @@ self.is_place(base)
         span: Span,
         field: &FieldName,
         field_span: Span,
-    ) -> Option<Result<(TExpr, u32, Ty, Ty), ()>> {
+    ) -> Option<Result<FieldThroughDeref, ()>> {
         let mut receiver = TExpr { ty: base_ty, span, kind: TExprKind::Read { place } };
         let mut wrapper = self.representative(base_ty);
         let mut passed = Vec::new();
@@ -21922,7 +21936,7 @@ self.is_place(base)
             if self.field_reaches(target, field) {
                 return Some(
                     self.field_of(self.representative(target), field, field_span)
-                        .map(|(index, ty)| (call, index, ty, wrapper)),
+                        .map(|(index, ty)| FieldThroughDeref { base: call, deref: true, index, ty, wrapper }),
                 );
             }
             passed.push(wrapper);
@@ -21935,18 +21949,49 @@ self.is_place(base)
     /// refused: the base is typed here — speculatively, so a base that does not
     /// type leaves the refusal the walk made standing — and then the chain is
     /// asked whether any level declares the field.
+    ///
+    /// A base that is not a place but is a **read** is the second level of a
+    /// chained access through a user `Deref`: `wrapper.inner.field`, where
+    /// `wrapper` derefs to a struct whose field `inner` is itself a struct. The
+    /// one-level shape is a `deref` call plus a read of `inner`, so `inner` is a
+    /// value this build produced and the field under it is read off that value,
+    /// exactly as `P { x: … }.x` is read. `read` says which of the two answers
+    /// the caller can use: a value is not addressable for long enough to borrow a
+    /// field from it, so the borrow arm asks for the place alone.
     fn deref_field_reference(
         &mut self,
         base: &ExprTree,
         field: &FieldName,
         span: Span,
         field_span: Span,
-    ) -> Option<Result<(TExpr, u32, Ty, Ty), ()>> {
+        read: bool,
+    ) -> Option<Result<FieldThroughDeref, ()>> {
         let mark = self.diags.checkpoint();
         let probed = self.check_place(base);
         self.diags.rewind(mark);
-        let (place, base_ty) = probed.ok()?;
-        self.field_through_deref(place, base_ty, span, field, field_span)
+        if let Ok((place, base_ty)) = probed {
+            return self.field_through_deref(place, base_ty, span, field, field_span);
+        }
+        if !read {
+            return None;
+        }
+        let mark = self.diags.checkpoint();
+        let value = self.check_expr(base, None);
+        let base_ty = match &value {
+            Ok(value) => self.representative(value.ty),
+            Err(()) => {
+                self.diags.rewind(mark);
+                return None;
+            }
+        };
+        let found = self.field_of(base_ty, field, field_span);
+        let value = value.ok()?;
+        self.diags.rewind(mark);
+        let (index, ty) = found.ok()?;
+        if !self.field_reaches(base_ty, field) {
+            return None;
+        }
+        Some(Ok(FieldThroughDeref { base: value, deref: false, index, ty, wrapper: base_ty }))
     }
 
     fn deref_call(&mut self, receiver: TExpr, base_ty: Ty, span: Span, mutable: bool) -> Option<(TExpr, Ty)> {
@@ -26005,7 +26050,7 @@ self.is_place(base)
         let iter_span = iter.span;
         let iter_path = ExprTree {
             span: iter_span,
-            kind: ExprKind::Path(Box::new(PathExpr { segments: vec![iter_name.to_owned()], span: iter_span })),
+            kind: ExprKind::Path(Box::new(PathExpr { segments: vec![iter_name.to_owned()], type_args: Vec::new(), span: iter_span })),
         };
         // The loop's own iterator: the value itself, or — for a `Rev<I>` — the `I` it
         // wraps, which is the one `next_back` is a method of.
@@ -26146,7 +26191,7 @@ self.is_place(base)
         let item_name = "<the item of this for loop>";
         let read = |name: &str| ExprTree {
             span,
-            kind: ExprKind::Path(Box::new(PathExpr { segments: vec![name.to_owned()], span })),
+            kind: ExprKind::Path(Box::new(PathExpr { segments: vec![name.to_owned()], type_args: Vec::new(), span })),
         };
         let next_call = ExprTree {
             span,
@@ -26317,7 +26362,7 @@ self.is_place(base)
         let item = "<the item this extend absorbs>";
         let read_item = ExprTree {
             span,
-            kind: ExprKind::Path(Box::new(PathExpr { segments: vec![item.to_owned()], span })),
+            kind: ExprKind::Path(Box::new(PathExpr { segments: vec![item.to_owned()], type_args: Vec::new(), span })),
         };
         let pushed = ExprTree {
             span,
@@ -27257,7 +27302,7 @@ self.is_place(base)
         let item = "<the item of this for loop>";
         let read = ExprTree {
             span,
-            kind: ExprKind::Path(Box::new(PathExpr { segments: vec![item.to_owned()], span })),
+            kind: ExprKind::Path(Box::new(PathExpr { segments: vec![item.to_owned()], type_args: Vec::new(), span })),
         };
         let destructured = ExprTree {
             span,
@@ -28488,7 +28533,7 @@ self.is_place(base)
             }
             let hidden = ExprTree {
                 span: param.span,
-                kind: ExprKind::Path(Box::new(PathExpr { segments: vec![local_name], span: param.span })),
+                kind: ExprKind::Path(Box::new(PathExpr { segments: vec![local_name], type_args: Vec::new(), span: param.span })),
             };
             let init = match deref {
                 true => ExprTree { span: param.span, kind: ExprKind::Unary(UnOp::Deref, Box::new(hidden)) },
@@ -28758,6 +28803,36 @@ self.is_place(base)
             span,
             kind: TExprKind::Closure { id, captures: sources.iter().map(|local| ClosureInit { local: *local, by_ref: !by_move }).collect() },
         })
+    }
+
+    /// `helper::<u8>` in a value position: one instantiation's address.
+    ///
+    /// A generic function's own name has no address — one address would stand for
+    /// every instantiation — and a turbofish is how rustc is told which one. So
+    /// `let f: fn(u8) -> u8 = ident::<u8>;` is the instance's address, and a
+    /// struct field declared `unsafe fn(Own<ErrorImpl>)` takes
+    /// `object_drop::<BoxedError>` the same way (anyhow's `ErrorVTable`). The
+    /// written arguments settle the def exactly as a call's own turbofish settles
+    /// the body it calls, bounds and all, so the address emitted is a body that
+    /// was compiled at that instantiation.
+    fn generic_fn_value(&mut self, segments: &[String], written: &[TySrc], span: Span) -> Result<TExpr, ()> {
+        let shown = segments.join("::");
+        let Some(def) = self.try_value_path(segments, span) else {
+            refusal(self.diags, span, &format!("type arguments on `{shown}`, which is not a function this build resolves"));
+            return Err(());
+        };
+        if self.res.sig(def).is_none() {
+            refusal(self.diags, span, &format!("type arguments on `{shown}`, which is not a function"));
+            return Err(());
+        }
+        let params = self.res.params(def).to_vec();
+        let inst = self.written_inst(def, &params, written, span)?;
+        let mut callee = def;
+        let mut inst = inst;
+        if !instantiate_item(self.store, self.res, self.diags, &mut callee, &mut inst, span) {
+            return Err(());
+        }
+        Ok(TExpr { ty: Ty::FnItem(callee), span, kind: TExprKind::FnItem(callee) })
     }
 
     /// The function a path names, when it names one: `helper`, `m::helper`.
@@ -36383,7 +36458,14 @@ self.function_item_of(segments)
                 (Ty::Tuple(self.store.intern_tuple(&members)), TExprKind::Tuple(checked))
             }
             ExprKind::Path(payload) => {
-                let PathExpr { segments, .. } = &**payload;
+                let PathExpr { segments, type_args, .. } = &**payload;
+                // `helper::<u8>` names one instantiation of a function, and a
+                // value position reads it as that instantiation's address — the
+                // shape `let f: fn(u8) -> u8 = ident::<u8>;` and every entry of
+                // anyhow's `ErrorVTable` are written in.
+                if !type_args.is_empty() {
+                    return self.generic_fn_value(segments, type_args, span);
+                }
 {
                 // `None` is the built-in option's other constructor, and its
                 // payload's type is the expected one's.
@@ -36838,13 +36920,22 @@ self.function_item_of(segments)
                         Ok(found) => found,
                         Err(()) => {
                             let refused = self.diags.take_since(mark);
-                            let found = self.deref_field_reference(base, field, span, *field_span);
+                            let found = self.deref_field_reference(base, field, span, *field_span, true);
                             let Some(found) = found else {
                                 self.diags.replay(refused);
                                 return Err(());
                             };
-                            let (call, index, ty, wrapper) = found?;
+                            let FieldThroughDeref { base: call, deref, index, ty, wrapper } = found?;
                             if self.owns_a_read_value(ty) {
+                                if !deref {
+                                    let written = field_text(base, field);
+                                    refusal(
+                                        self.diags,
+                                        span,
+                                        &format!("moving a field out of a temporary (`{written}`)"),
+                                    );
+                                    return Err(());
+                                }
                                 // rustc's E0507: the `deref` call lends its target,
                                 // so the field cannot leave it by value — the
                                 // borrower still holds what it points at.
@@ -36859,7 +36950,7 @@ self.function_item_of(segments)
                                 );
                                 return Err(());
                             }
-                            return Ok(TExpr { ty, span, kind: TExprKind::ReadField { base: Box::new(call), deref: true, index } });
+                            return Ok(TExpr { ty, span, kind: TExprKind::ReadField { base: Box::new(call), deref, index } });
                         }
                     };
                     // Reading a field whose type owns something is a *partial
@@ -37574,7 +37665,7 @@ self.function_item_of(segments)
                         let found = match (&inner.kind, *mutable) {
                             (ExprKind::Field(payload), false) => {
                                 let FieldExpr { base, field, field_span } = &**payload;
-                                self.deref_field_reference(base, field, span, *field_span)
+                                self.deref_field_reference(base, field, span, *field_span, false)
                             }
                             _ => None,
                         };
@@ -37582,7 +37673,7 @@ self.function_item_of(segments)
                             self.diags.replay(refused);
                             return Err(());
                         };
-                        let (call, index, ty, _wrapper) = found?;
+                        let FieldThroughDeref { base: call, index, ty, .. } = found?;
                         let borrowed = self.reference_of(ty, *mutable);
                         let ty = self.expect(span, borrowed, expected)?;
                         return Ok(TExpr {
@@ -39926,59 +40017,11 @@ impl Finalize<'_> {
         if inst.is_empty() {
             return;
         }
-        let args: Vec<Ty> = inst.iter().map(|arg| self.resolve(*arg)).collect();
-        let params = self.res.params(*callee).to_vec();
-        if let Some((kind, message)) = call_bound_failure(self.store, self.res, &params, &args) {
-            let code = match kind {
-                Some(_) => Code::CLOSURE_KIND_MISMATCH,
-                None => Code::TRAIT_NOT_IMPLEMENTED,
-            };
-            self.diags.error(code, span, message);
+        for arg in inst.iter_mut() {
+            *arg = self.resolve(*arg);
+        }
+        if !instantiate_item(self.store, self.res, self.diags, callee, inst, span) {
             self.ok = false;
-        }
-        if let Some(name) = unsized_argument(&params, &args) {
-            report_unsized(self.diags, span, name);
-            self.ok = false;
-        }
-        for (param, arg) in params.iter().zip(args.iter()) {
-            for (bound, bound_args) in self.res.param_bounds(param) {
-                // A bound that re-asks itself is not a bound that failed: rustc
-                // names the cycle (E0275) instead of saying the type does not
-                // implement the trait (E0277), and a program it reports that way
-                // gets the same sentence here.
-                let answer = self.res.bound_answer(self.store, *arg, bound, bound_args, &args);
-                if answer == busty_resolve::BoundAnswer::Overflow {
-                    let name = self.res.bound_name(bound, bound_args, &params);
-                    if let Some((code, message)) = bound_failure(answer, self.res.ty_name(*arg), name) {
-                        self.diags.error(code, span, message);
-                    }
-                    self.ok = false;
-                    continue;
-                }
-                if !self.res.bound_holds_in_with(&self.store, *arg, bound, bound_args, &args)
-                    && bound_really_broken(self.res, self.store, *arg, bound)
-                {
-                                report_unmet_bound(self.store, self.res, self.diags, span, *arg, bound, bound_args, &args, &params);
-                    self.ok = false;
-                }
-            }
-        }
-        // `where T::Item: Pair` folded into the callee's own parameter list asks
-        // what the instantiation's item is: judged here, where every argument the
-        // call settled is in hand, which is the same point the bounds above are.
-        if let Some((subject, bound, bound_args)) = self.res.broken_subject_bounds(self.store, &params, &args).into_iter().next() {
-            report_unmet_bound(self.store, self.res, self.diags, span, subject, bound, &bound_args, &args, &params);
-            self.ok = false;
-        }
-        match self.res.instantiate(self.store, *callee, &args) {
-            Some(def) => {
-                *callee = def;
-                inst.clear();
-            }
-            None => {
-                busty_resolve::report_instantiation_failure(self.store, self.res, *callee, &args, span, self.diags);
-                self.ok = false;
-            }
         }
     }
 
@@ -41996,4 +42039,95 @@ fn report_unmet_bound(
 fn bound_really_broken(res: &busty_resolve::Resolution, store: &busty_store::Store, arg: Ty, bound: DefId) -> bool {
     let copy = res.trait_of(bound).is_some_and(|decl| decl.builtin && decl.name == "Copy");
     !copy || !res.is_copy(store, arg)
+}
+
+/// Settle one item's generic arguments onto the instantiation they name, checking
+/// every bound on the way, and rewrite the def to that instance.
+///
+/// Two positions write an instantiation down: a call's turbofish, settled at the
+/// end of a body (`Finalize::instantiate_callee`) because the arguments may settle
+/// what the turbofish left open, and a function item's turbofish in a value
+/// position, settled as the value is read because nothing else will. Both ask the
+/// same question of the same template, so both get the same answer from here —
+/// rustc's E0277 and E0107 for the former, and an instance def whose body is
+/// compiled at those arguments for both.
+fn instantiate_item(
+    store: &mut Store,
+    res: &mut Resolution,
+    diags: &mut Diags,
+    callee: &mut DefId,
+    inst: &mut Vec<Ty>,
+    span: Span,
+) -> bool {
+    let mut ok = true;
+    let args: Vec<Ty> = inst.clone();
+    let params = res.params(*callee).to_vec();
+    if let Some((kind, message)) = call_bound_failure(store, res, &params, &args) {
+        let code = match kind {
+            Some(_) => Code::CLOSURE_KIND_MISMATCH,
+            None => Code::TRAIT_NOT_IMPLEMENTED,
+        };
+        diags.error(code, span, message);
+        ok = false;
+    }
+    if let Some(name) = unsized_argument(&params, &args) {
+        report_unsized(diags, span, name);
+        ok = false;
+    }
+    for (param, arg) in params.iter().zip(args.iter()) {
+        for (bound, bound_args) in res.param_bounds(param) {
+            // A bound that re-asks itself is not a bound that failed: rustc
+            // names the cycle (E0275) instead of saying the type does not
+            // implement the trait (E0277), and a program it reports that way
+            // gets the same sentence here.
+            let answer = res.bound_answer(store, *arg, bound, bound_args, &args);
+            if answer == busty_resolve::BoundAnswer::Overflow {
+                let name = res.bound_name(bound, bound_args, &params);
+                if let Some((code, message)) = bound_failure(answer, res.ty_name(*arg), name) {
+                    diags.error(code, span, message);
+                }
+                ok = false;
+                continue;
+            }
+            if !res.bound_holds_in_with(&*store, *arg, bound, bound_args, &args)
+                && bound_really_broken(res, store, *arg, bound)
+            {
+                report_unmet_bound(store, res, diags, span, *arg, bound, bound_args, &args, &params);
+                ok = false;
+            }
+        }
+    }
+    // `where T::Item: Pair` folded into the callee's own parameter list asks
+    // what the instantiation's item is: judged here, where every argument the
+    // call settled is in hand, which is the same point the bounds above are.
+    if let Some((subject, bound, bound_args)) = res.broken_subject_bounds(store, &params, &args).into_iter().next() {
+        report_unmet_bound(store, res, diags, span, subject, bound, &bound_args, &args, &params);
+        ok = false;
+    }
+    match res.instantiate(store, *callee, &args) {
+        Some(def) => {
+            *callee = def;
+            inst.clear();
+        }
+        None => {
+            busty_resolve::report_instantiation_failure(store, res, *callee, &args, span, diags);
+            ok = false;
+        }
+    }
+    ok
+}
+
+/// A field reached through a user `Deref`, as the node that reads or borrows it
+/// needs it: the base value the walk built, whether the field sits behind the
+/// reference the last `deref` call handed back, and where it is.
+struct FieldThroughDeref {
+    base: TExpr,
+    /// `true` when `base` is that reference — the field is behind a borrow, so
+    /// moving it out is rustc's E0507 — and `false` when it is a value this
+    /// statement owns, which is the second level of a chained access.
+    deref: bool,
+    index: u32,
+    ty: Ty,
+    /// The wrapper the chain started at, for the E0507 text.
+    wrapper: Ty,
 }

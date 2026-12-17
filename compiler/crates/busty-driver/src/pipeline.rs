@@ -568,6 +568,35 @@ pub enum Result {
 Ok(()),
 Err(Error),
 }
+// rustc's `fmt::Result` is `Result<(), Error>`, a type alias, so a caller
+// reads it with every method the generic `Result` carries. This build has no
+// type aliases, so the enum is nominal and the read methods are written out —
+// the same three the generic `Result` declares, answering the same way. A
+// `Display` body that ends in `f.write_str(..)` hands one back, and `anyhow`
+// asks `fmt::write(..).is_ok()` before trusting the buffer it wrote into.
+impl Result {
+pub fn is_ok(&self) -> bool {
+match self {
+Result::Ok(_) => true,
+Result::Err(_) => false,
+}
+}
+pub fn is_err(&self) -> bool {
+match self {
+Result::Ok(_) => false,
+Result::Err(_) => true,
+}
+}
+pub fn unwrap(self) {
+match self {
+Result::Ok(()) => {}
+Result::Err(_) => __busty_fmt_panic(),
+}
+}
+}
+fn __busty_fmt_panic() {
+loop {}
+}
 /// `core::fmt::Error`: rustc's unit struct, the value `fmt::Result`'s `Err`
 /// carries and the one a program writes as `fmt::Error`. It was declared
 /// here with a `code` field no program and no part of the runtime read,
@@ -1253,6 +1282,14 @@ fn write_char(&mut self, c: char) -> Result {
 self.push(c);
 Result::Ok(())
 }
+}
+/// `core::fmt::write`: the free function that drives a formatted value into
+/// a sink of its own choosing. rustc's version walks the format spec into the
+/// `&mut dyn Write`; an `Arguments` here already holds its formatted text, so
+/// the sink is handed that text in one `write_str`. `anyhow`'s `ensure` writes
+/// each side of a comparison into a 40-byte stack buffer this way.
+pub fn write(output: &mut dyn Write, args: Arguments<'_>) -> Result {
+output.write_str(args.text.as_str())
 }
 impl Formatter {
 pub fn open(kind: i64) -> Formatter {
