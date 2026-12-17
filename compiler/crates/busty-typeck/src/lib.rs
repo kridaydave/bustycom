@@ -24677,6 +24677,69 @@ self.is_place(base)
     /// exactly as `P { x: … }.x` is read. `read` says which of the two answers
     /// the caller can use: a value is not addressable for long enough to borrow a
     /// field from it, so the borrow arm asks for the place alone.
+    /// `&(*p).f` where the pointer is a **value** — `h.as_ptr()`, `make_ptr()` —
+    /// rather than a place: the field of the place a dereference of that value
+    /// names. rustc's lowering gives the pointer its own temporary in the
+    /// statement and projects `*tmp` and `.f` off it, which is what `FieldRef`
+    /// with `deref` performs; the pointer's slot is the statement's, and the
+    /// borrow names the field inside the pointee rather than a copy of it.
+    ///
+    /// The operand is the source's own `*`, so a raw pointer inside is read
+    /// through an `unsafe` block exactly as a place use of one is, and an
+    /// exclusive borrow of a field behind a shared reference keeps the refusal
+    /// the place walk gives — the shapes this cannot name answer `None` and the
+    /// ordinary walk's sentence is replayed.
+    fn deref_value_field_reference(
+        &mut self,
+        base: &ExprTree,
+        field: &FieldName,
+        field_span: Span,
+        span: Span,
+        mutable: bool,
+    ) -> Option<Result<FieldThroughDeref, ()>> {
+        let ExprKind::Unary(UnOp::Deref, pointee) = &base.kind else { return None };
+        if self.is_place(pointee) {
+            return None;
+        }
+        let mark = self.diags.checkpoint();
+        let value = match self.check_expr(pointee, None) {
+            Ok(value) => value,
+            Err(()) => {
+                self.diags.rewind(mark);
+                return None;
+            }
+        };
+        let value_ty = self.representative(value.ty);
+        let through = |mutable_word: bool| mutable_word || !mutable;
+        let target = match value_ty {
+            Ty::RawPtr { elem, .. } => {
+                if self.require_unsafe(span, "a dereference of a raw pointer").is_err() {
+                    return Some(Err(()));
+                }
+                elem.ty(self.store)
+            }
+            // An address this build minted for a borrow or a box: the pointee is
+            // the row, and the dereference is one `Deref` projection.
+            Ty::Ptr(id) | Ty::Box(id) => self.store.pointee_of(id)?,
+            Ty::Ref { def, mutable: only, .. } if through(only) => Ty::Adt(def),
+            Ty::AppRef { app, mutable: only, .. } if through(only) => Ty::App(app),
+            Ty::RefTo { pointee, mutable: only } if through(only) => self.store.pointee_of(pointee)?,
+            Ty::PrimRef { elem, mutable: only } if through(only) => elem.ty(self.store),
+            _ => {
+                self.diags.rewind(mark);
+                return None;
+            }
+        };
+        let found = self.field_of(self.representative(target), field, field_span);
+        // A `Deref` this build lowers through a smart pointer's word is not this
+        // walk: the word is a projection `FieldRef` does not carry, so the
+        // ordinary sentence stands rather than a borrow of the wrong bytes.
+        match found {
+            Ok((index, ty)) => Some(Ok(FieldThroughDeref { base: value, deref: true, index, ty, wrapper: value_ty })),
+            Err(()) => Some(Err(())),
+        }
+    }
+
     fn deref_field_reference(
         &mut self,
         base: &ExprTree,
@@ -34144,6 +34207,14 @@ self.is_place(base)
             // point at.
             ExprKind::Unary(UnOp::Deref, inner) => {
                 let (mut place, ty) = self.check_place(inner)?;
+                // `*p` on a raw pointer reads bytes the type system has no claim
+                // on, which is rustc's E0133 — the same rule the union field read
+                // beside it follows. Only the source's own `*` is asked here: a
+                // smart pointer's word and a box's pointee are this build's
+                // lowering of an ordinary place, not a raw address.
+                if matches!(self.representative(ty), Ty::RawPtr { .. }) {
+                    self.require_unsafe(expr.span, "a dereference of a raw pointer")?;
+                }
                 // `*b` where `b` is a pair-destructured item: rustc's item is a
                 // `&u8` and this build carries the same byte by value, so the
                 // dereference is the value the binding already holds rather than a
@@ -39810,7 +39881,18 @@ self.is_place(base)
             Ty::PrimRef { elem, .. } if !self.holds_buffer(elem.ty(self.store)) => Some(elem.ty(self.store)),
             Ty::RawPtr { elem, .. } => {
                 self.require_unsafe(span, "a raw-pointer dereference")?;
-                Some(elem.ty(self.store))
+                let pointee = elem.ty(self.store);
+                // rustc's E0507: a raw pointer's pointee is read by value only
+                // when it copies. A value that owns a buffer would be copied out
+                // of the address into a second owner and freed twice; a value that
+                // merely lacks `Copy` is a move rustc refuses, and this build has
+                // no place to move it out of, so it is refused too rather than
+                // answered with a copy rustc does not make.
+                if !self.res.is_copy(self.store, self.representative(pointee)) {
+                    self.diags.error(Code::MOVE_OUT_OF_REF, span, "cannot move out of a raw pointer");
+                    return Err(());
+                }
+                Some(pointee)
             }
             _ => None,
         })
@@ -41988,6 +42070,25 @@ self.function_item_of(segments)
                             kind: TExprKind::TempRef { value: Box::new(value), mutable: *mutable },
                         });
                     }
+                    // `&(*p).f` where `p` is a **value** — a call's answer,
+                    // `h.as_ptr()`: the field of the place the dereference names.
+                    // rustc gives the pointer a temporary of the statement and
+                    // projects the dereference and the field off it, which is the
+                    // walk `FieldRef` with `deref` performs; the borrow names the
+                    // field inside the pointee rather than a copy of it.
+                    if let ExprKind::Field(payload) = &inner.kind {
+                        let FieldExpr { base, field, field_span } = &**payload;
+                        if let Some(found) = self.deref_value_field_reference(base, field, *field_span, span, *mutable) {
+                            let FieldThroughDeref { base: pointer, index, ty, .. } = found?;
+                            let borrowed = self.reference_of(ty, *mutable);
+                            let ty = self.expect(span, borrowed, expected)?;
+                            return Ok(TExpr {
+                                ty,
+                                span,
+                                kind: TExprKind::FieldRef { base: Box::new(pointer), deref: true, index, mutable: *mutable },
+                            });
+                        }
+                    }
                     let what = match &inner.kind {
                         ExprKind::Index { index, .. } if !matches!(index.kind, ExprKind::Range { .. }) => {
                             "a borrow of an indexed place (`&a[i]`, `&mut a[i]`)"
@@ -42984,6 +43085,20 @@ self.function_item_of(segments)
                     // this build has no refusal for.
                     let base = self.check_expr(inner, None)?;
                     let base_ty = self.representative(base.ty);
+                    // A raw pointer in source: the same `unsafe` a place use of it
+                    // asks for, and rustc's E0507 when the pointee does not copy —
+                    // there is no place to move it out of, and a copy of a value
+                    // that owns a buffer is two owners of one allocation.
+                    if matches!(base_ty, Ty::RawPtr { .. }) {
+                        self.require_unsafe(inner.span, "a dereference of a raw pointer")?;
+                        let (_, target) = self.smart_deref_target(base_ty, span)?;
+                        if !self.res.is_copy(self.store, self.representative(target))
+                            && self.owns_a_read_value(self.representative(target))
+                        {
+                            self.diags.error(Code::MOVE_OUT_OF_REF, inner.span, "cannot move out of a raw pointer");
+                            return Err(());
+                        }
+                    }
                     let through_word = self.smart_pointer_word(base_ty).is_some()
                         || matches!(base_ty, Ty::Ptr(_) | Ty::Ref { .. } | Ty::AppRef { .. });
                     if through_word {
