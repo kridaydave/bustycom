@@ -2142,11 +2142,8 @@ impl<'a> Parser<'a> {
                         _ => None,
                     }
                 };
-                let (format, first, rest) = match (string_at(0), string_at(1)) {
-                    (Some(text), _) => (Some(text), None, 1),
-                    (None, Some(text)) => (Some(text), exprs.first().map(|e| Box::new(e.clone())), 2),
-                    (None, None) => (None, None, 0),
-                };
+                let (format, sink, rest) = crate::macro_arguments(&path, exprs.len(), string_at);
+                let first = sink.and_then(|index| exprs.get(index)).map(|e| Box::new(e.clone()));
                 let args: Vec<ExprTree> = exprs[rest.min(exprs.len())..].to_vec();
                 Ok(ExprTree {
                     span,

@@ -8023,6 +8023,32 @@ pub(crate) fn cfg_bang_answer(path: &[String], leading_colon: bool, tokens: &str
     Some(cfg.holds(&predicate))
 }
 
+/// How a macro invocation's argument list divides: the format string, the index
+/// of the sink a writer macro takes, and where the formatting arguments start.
+///
+/// A format string is the *second* argument of a writer macro (`write!(f, "…")`)
+/// and the first of every other one. A writer macro that writes only the
+/// newline — `writeln!(f)` — has no literal at all and the sink is still its
+/// first argument: rustc's `writeln!` expands to `f.write_fmt(format_args!("\n"))`,
+/// and anyhow's `debug` writes one (`src/fmt.rs:33`). Every other macro with no
+/// literal has no format (`println!(x)`), which expansion refuses by name.
+///
+/// Both front ends call this, so the fast body parser and `syn` cannot disagree
+/// about which argument is the sink.
+pub(crate) fn macro_arguments(
+    path: &[String],
+    len: usize,
+    string_at: impl Fn(usize) -> Option<String>,
+) -> (Option<String>, Option<usize>, usize) {
+    let writer_macro = path.len() == 1 && matches!(path[0].as_str(), "write" | "writeln");
+    match (string_at(0), string_at(1)) {
+        (Some(text), _) => (Some(text), None, 1),
+        (None, Some(text)) => (Some(text), Some(0), 2),
+        (None, None) if writer_macro && len > 0 => (Some(String::new()), Some(0), 1),
+        (None, None) => (None, None, 0),
+    }
+}
+
 /// A macro invocation, with its token stream read as `"format", args…`.
 #[cfg(feature = "syn-frontend")]
 fn macro_expr<S: SpanSource>(mac: &syn::Macro, lines: &S, file: FileId) -> ExprKind {
@@ -8080,12 +8106,8 @@ fn macro_expr<S: SpanSource>(mac: &syn::Macro, lines: &S, file: FileId) -> ExprK
     // and the first of every other one. Detecting it by position keeps `write!`'s
     // target as the expression it is, rather than reading the writer as a format
     // and the format as a writer.
-    let (format, first, rest) = match (string_at(0), string_at(1)) {
-        (Some(text), _) => (Some(text), None, 1),
-        (None, Some(text)) => (Some(text), exprs.first().map(|expr| Box::new(expr_tree(expr, lines, file))), 2),
-        // No string literal at all (`println!(x)`): expansion refuses it by name.
-        (None, None) => (None, None, 0),
-    };
+    let (format, sink, rest) = macro_arguments(&path, exprs.len(), string_at);
+    let first = sink.and_then(|index| exprs.get(index)).map(|expr| Box::new(expr_tree(expr, lines, file)));
     let args: Vec<ExprTree> = exprs[rest.min(exprs.len())..].iter().map(|expr| expr_tree(expr, lines, file)).collect();
     // A format string the transcriber wrote is in the macro's syntax context; one
     // a call site handed in through a fragment keeps the call site's.

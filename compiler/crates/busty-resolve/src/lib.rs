@@ -3578,6 +3578,13 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
             // A closure, a function pointer, a function item and a captured
             // address are concrete types: they hold no parameter and no variable.
             Ty::Closure(_) | Ty::FnPtr(_) | Ty::FnItem(_) | Ty::Ptr(_) => true,
+            // A trait object is concrete for the same reason: its trait, its
+            // erased impl and its auto traits are all written, so `&dyn StdError`
+            // holds no parameter — `vec::IntoIter<&dyn StdError>` is a settled
+            // instantiation whose `Item` is decidable, and reading it as open
+            // refused the iteration of a materialised chain of trait objects
+            // (anyhow's `Error::chain().skip(1)`).
+            Ty::Dyn { .. } | Ty::DynPointee { .. } => true,
             // The builtin containers are concrete types too: `String` holds no
             // parameter, and a `Vec<u8>`'s element is written at the head. They
             // were "open" here, so `fn g<T: Copy>(x: T)` given a `String` skipped
