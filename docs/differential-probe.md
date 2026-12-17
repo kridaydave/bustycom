@@ -376,9 +376,9 @@ Two of them are green now, and their shared cause was an array's element handlin
 | `match v.first() { Some(ref n) => … }` | `BUSTY002`, a `ref` of a temporary's payload | still refuses |
 | `vec![vec![..]].iter().flat_map(..)` (a chain over a temporary) | `BUSTY002`, chain over a temporary sequence | still refuses — now `flat_map` on a `Vec` that is not a place |
 | `[[1, 2], [3, 4]]` (an array whose element is an array) | `BUSTY002`, element kinds it does not lay out | still refuses |
-| `iter_mut()` (the chain hands `&T`) | `BUSTY002`, no `&mut T` item | still refuses |
+| `iter_mut()` (the chain hands `&T`) | `BUSTY002`, no `&mut T` item | **agrees in a `for` head** since `#1244`; the chain spelling still refuses |
 
-The four that remain are each a type-level unit, not a spot fix, and none of their
+The three that remain are each a type-level unit, not a spot fix, and none of their
 messages says what to write instead — they say what the build does not do:
 
 - **an array whose element is an array** needs an `ElemTy` variant for it. `ElemTy` is
@@ -391,7 +391,10 @@ messages says what to write instead — they say what the build does not do:
   the repair is a MIR storage-lifetime change, and getting it wrong is a use-after-free,
   which is worse than the refusal. Bind the temporary first (`let o = v.first(); match o
   { Some(ref n) => … }`) and it compiles today.
-- **`iter_mut()`** needs a `&mut T` chain item; the chain hands `&T` only.
+- **`iter_mut()` in a chain** needs a `&mut T` chain item; the chain hands `&T` only.
+  `for x in v.iter_mut()` and `for x in &mut v` no longer wait for it: `#1244` lowers
+  that walk as the sequence's own elements by address, which is the shape a write
+  reaches. The refusal now says "in a chain" and names the loop that works.
 - **`flat_map` over a temporary sequence** is the adaptor-value shape; the open `#1208`
   (`Map`/`Cloned`/`Flatten` as values) is where it belongs, not here.
 
