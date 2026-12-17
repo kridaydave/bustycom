@@ -3046,6 +3046,30 @@ impl Builder<'_> {
                 self.assign(sink, Rvalue::CharPush { base: place, value });
                 Ok(Operand::Unit)
             }
+            // `words[0].push_str(t)`: the same push through the element's address,
+            // bounds-checked as a read's is. The place is the one `receiver_place`
+            // builds for an indexed receiver — the address dereferenced — so the
+            // bytes are appended where the element sits and the sequence keeps the
+            // one owner it had. Reading the element out and putting a copy back
+            // would give its buffer two owners for the length of the statement.
+            TExprKind::StringPushAtIndex { base, index, value, ch } => {
+                let base = self.place(base);
+                // The receiver's index is evaluated before the pushed value, as
+                // rustc evaluates a method's receiver before its arguments.
+                let index = self.lower_expr(index)?;
+                let Some(elem) = ElemTy::inline_of(Ty::String) else { return Err(()) };
+                let address = self.temp(Ty::PrimRef { elem, mutable: true });
+                self.assign(address, Rvalue::ElementRef { base, index });
+                let place = Place { local: address, projections: vec![Projection::Deref] };
+                let value = self.lower_expr(value)?;
+                let sink = self.temp(Ty::Unit);
+                let pushed = match ch {
+                    false => Rvalue::StrPush { base: place, value },
+                    true => Rvalue::CharPush { base: place, value },
+                };
+                self.assign(sink, pushed);
+                Ok(Operand::Unit)
+            }
             TExprKind::StringInsert { base, at, value } => {
                 let place = self.place(base);
                 let at = self.lower_expr(at)?;
