@@ -6,7 +6,7 @@
 //! (`RUSTC_META_VERSION`). That lock is why the reader is its own crate: it is the
 //! only place in the tree where a rustc upgrade is a code change.
 //!
-//! Our own image is a line-oriented text format, `BUSTYMETA9`, because the one
+//! Our own image is a line-oriented text format, `BUSTYMETA10`, because the one
 //! thing a metadata reader has to be is readable when it goes wrong: a crate that
 //! cannot read its dependency says which record it stopped at, and a byte dump
 //! says nothing. It carries the public surface a dependent crate can name — the
@@ -43,6 +43,14 @@ pub const RUSTC_META_VERSION: &str = "1.99.0";
 
 /// Our image's magic, version included: a v1 image and a v2 image are different
 /// formats, and a reader that guessed would decode one as the other.
+///
+/// `BUSTYMETA10` is the first whose `trait` record carries the declaration's
+/// **parameters**: one entry per parameter after `Self`, in the order written,
+/// each either the default type it declares or nothing. A `BUSTYMETA9` record
+/// carries no parameters, so a dependent reads every foreign trait as taking
+/// none — `dep::Into<'de, Error>` was `E0107` "trait takes 0 generic arguments".
+/// A default the writer cannot spell is recorded as no default, which makes a use
+/// that omits that argument an `E0107` rather than a silently different type.
 ///
 /// `BUSTYMETA9` is the first whose `trait` record carries the declaration's
 /// *shape* rather than only its method names: the methods it provides a body for,
@@ -83,7 +91,7 @@ pub const RUSTC_META_VERSION: &str = "1.99.0";
 /// not what that image says. So a v3 image is refused by name ([`MetaError::Version`])
 /// and the driver turns that into "rebuild the dependency": the dependency is
 /// recompiled, and its new image carries the bodies.
-pub const MAGIC: &str = "BUSTYMETA9";
+pub const MAGIC: &str = "BUSTYMETA10";
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum MetaError {
@@ -569,6 +577,13 @@ pub struct MetaOpaque {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MetaTrait {
     pub path: String,
+    /// The declaration's parameters after `Self`, in the order written: `None`
+    /// for one that declares no default, `Some(ty)` for one that does. The count
+    /// is what an `E0107` is asked about and the default position is what says
+    /// which are optional — `trait IntoDeserializer<'de, E = Error>` takes two
+    /// and may be written with one. A lifetime is an entry like any other: it
+    /// occupies an argument position, and declares no default.
+    pub params: Vec<Option<MetaTy>>,
     pub methods: Vec<String>,
     /// The subset of `methods` the declaration gives a body: an impl of this
     /// trait may leave each one out, and a call through the impl runs the body.
@@ -902,10 +917,26 @@ pub fn write_meta(index: &MetaIndex) -> Vec<u8> {
     for trait_item in &index.traits {
         out.push_str("trait\t");
         out.push_str(&trait_item.path);
+        // The parameters, before the names a dependent judges an `impl` by:
+        // `-` is one that declares no default, and the rest are the default's
+        // own spelling, so a use that omits the argument gets the type rustc
+        // would have substituted.
+        out.push('\t');
+        out.push_str(
+            &trait_item
+                .params
+                .iter()
+                .map(|param| match param {
+                    None => "-".to_owned(),
+                    Some(ty) => ty.encode(),
+                })
+                .collect::<Vec<String>>()
+                .join("|"),
+        );
         // `name|name`: a method name is an identifier, so `|` cannot appear in
         // one. An empty list is written as an empty field, not as a trailing one.
-        // Four fields: the methods, the provided subset of them, the associated
-        // types, and whether the declaration was read whole.
+        // Five fields after the parameters: the methods, the provided subset of
+        // them, the associated types, and whether the declaration was read whole.
         out.push('\t');
         out.push_str(&trait_item.methods.join("|"));
         out.push('\t');
@@ -1089,6 +1120,16 @@ pub fn read_meta(bytes: &[u8]) -> Result<MetaIndex, MetaError> {
                     "" => Vec::new(),
                     text => text.split('|').map(str::to_owned).collect(),
                 };
+                let params = match parts.next().unwrap_or("") {
+                    "" => Vec::new(),
+                    text => text
+                        .split('|')
+                        .map(|param| match param {
+                            "-" => Ok(None),
+                            ty => MetaTy::decode(ty).map(Some).ok_or(MetaError::Record(line.to_owned())),
+                        })
+                        .collect::<Result<Vec<Option<MetaTy>>, MetaError>>()?,
+                };
                 let methods = list(parts.next());
                 let provided = list(parts.next());
                 let assoc_types = list(parts.next());
@@ -1097,7 +1138,7 @@ pub fn read_meta(bytes: &[u8]) -> Result<MetaIndex, MetaError> {
                     "partial" => false,
                     _ => return Err(MetaError::Record(line.to_owned())),
                 };
-                index.traits.push(MetaTrait { path: path.to_owned(), methods, provided, assoc_types, whole });
+                index.traits.push(MetaTrait { path: path.to_owned(), params, methods, provided, assoc_types, whole });
             }
             Some("withheld") => {
                 let path = parts.next().ok_or_else(|| MetaError::Record(line.to_owned()))?;
@@ -1476,12 +1517,22 @@ mod tests {
         index.modules.push(MetaModule { path: "a::b".to_owned() });
         index.traits.push(MetaTrait {
             path: "Named".to_owned(),
+            // A lifetime, an undefaulted type and a defaulted one: the three
+            // states a parameter's entry has to round-trip.
+            params: vec![None, None, Some(MetaTy::Adt("geo::Point".to_owned()))],
             methods: vec!["name".to_owned(), "title".to_owned()],
             provided: vec!["title".to_owned()],
             assoc_types: vec!["Item".to_owned()],
             whole: true,
         });
-        index.traits.push(MetaTrait { path: "de::Reader".to_owned(), methods: Vec::new(), provided: Vec::new(), assoc_types: Vec::new(), whole: false });
+        index.traits.push(MetaTrait {
+            path: "de::Reader".to_owned(),
+            params: Vec::new(),
+            methods: Vec::new(),
+            provided: Vec::new(),
+            assoc_types: Vec::new(),
+            whole: false,
+        });
         index.opaque.push(MetaOpaque { path: "id".to_owned(), shape: MetaShape::Generic });
         index.opaque.push(MetaOpaque { path: "Holder".to_owned(), shape: MetaShape::Unspellable });
         index.opaque.push(MetaOpaque { path: "Id".to_owned(), shape: MetaShape::TypeAlias });

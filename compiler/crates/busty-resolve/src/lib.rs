@@ -8546,6 +8546,38 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
                     provided: trait_item.provided.clone(),
                 })),
             });
+            // The parameters the declaration writes, so a use of it is held to
+            // rustc's arity: `Self` holds position 0 of every trait's list, and
+            // the rest are carried in order — a lifetime too, because it occupies
+            // an argument position. A default the image spells is the type a use
+            // that omits that argument gets, which is what `E0107` is asked
+            // about: `trait IntoDeserializer<'de, E = Error>` may be written with
+            // one argument and `trait Serializer` with none.
+            if !trait_item.params.is_empty() {
+                let placeholder = |name: String, default: Option<Ty>| GenericParam {
+                    name,
+                    bounds: Vec::new(),
+                    markers: Vec::new(),
+                    call: None,
+                    assoc: Vec::new(),
+                    applied: Vec::new(),
+                    higher_ranked: Vec::new(),
+                    subject: Vec::new(),
+                    is_const: false,
+                    const_ty: None,
+                    default,
+                    span: Span::DUMMY,
+                };
+                let mut params = Vec::with_capacity(trait_item.params.len() + 1);
+                params.push(placeholder("Self".to_owned(), None));
+                for (at, default) in trait_item.params.iter().enumerate() {
+                    let default = default
+                        .as_ref()
+                        .and_then(|ty| resolve_meta_ty(store, ty, &adts, &mut opaques));
+                    params.push(placeholder(format!("P{at}"), default));
+                }
+                res.push_params(def, params);
+            }
             for method in &trait_item.methods {
                 res.foreign_methods.push((def, method.clone(), krate.name.clone()));
             }
