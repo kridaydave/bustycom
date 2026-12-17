@@ -1,15 +1,16 @@
-// kind = "refuse"
-// code = "BUSTY002"
+// kind = "pass"
 // stdout = "[n ][7][ done]\n"
 // exit = 0
 //
 // `write!` into a sink whose type carries a generic parameter — anyhow's
-// `Indented<'_, D> where D: Write` reaches `write!(self.inner, …)` this way. rustc
-// writes the pieces through the bound; this build's call names a body that
-// monomorphisation never instantiates, so the program type-checked and then failed
-// to *link* (`undefined reference to busty_<crate>_<n>`). Refused by name now, with
-// the mono/trait lane owning the fix. A concrete sink runs
-// (`conformance/corpus/fmt/write_to_sink.rs`).
+// `Indented<'_, D> where D: Write` reaches `write!(self.inner, …)` this way.
+// The sink here was a struct literal's, so its argument was still the inference
+// variable that settled it (`Wrap<?0>` on the interned row after `?0` was
+// `String`), and the lookup against that open row found no impl at all; reading
+// the sink through its variables first is what answers the bound. The decorator,
+// its own `write_str` and the pieces are the sink's own, so the bracket lands
+// where rustc puts it and the tally `[n ][7][ done]` is the same three calls.
+// A concrete sink runs in `conformance/corpus/fmt/write_to_sink.rs`.
 // ---
 use core::fmt::{self, Write};
 
