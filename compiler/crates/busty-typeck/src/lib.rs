@@ -4059,6 +4059,13 @@ struct Checker<'a> {
     /// there. Without the split, `let a = r; let b = r;` compiled into two live
     /// `&mut` naming one place.
     reborrow_read: bool,
+    /// The span of the expression a `let`'s annotation is checking, while that
+    /// expression is the one being checked: a `let` annotation is a deref-coercion
+    /// site, so the type error at that one node is [`Self::coerce_let`]'s to
+    /// report rather than [`Self::expect`]'s to refuse. Every sub-expression has
+    /// a span of its own, so this never loosens a position inside the
+    /// initialiser.
+    let_init_span: Option<Span>,
     /// The signature a call's `Fn(..)` bound gives the argument being checked.
     /// The parameter's own type is still an open variable at that point, so the
     /// bound is the only place a generic function named as the argument can read
@@ -4817,6 +4824,7 @@ impl<'a> Checker<'a> {
             bound_failure: None,
             no_move: false,
             reborrow_read: false,
+            let_init_span: None,
             fn_item_hint: None,
             param_reads: Vec::new(),
             suppress_borrow_note: false,
@@ -6617,10 +6625,43 @@ impl<'a> Checker<'a> {
                 match self.unify(ty, expected) {
                     Some(_) if diverges && open => Ok(Ty::Never),
                     Some(ty) => Ok(self.representative(ty)),
+                    // The one node a `let`'s annotation is checking: the
+                    // annotation is a deref-coercion site, and the chain
+                    // [`Self::coerce_let`] walks is longer than the one step every
+                    // other position takes, so the type error is that site's to
+                    // report and not this one's.
+                    None if self.let_annotation_checks(span, ty) => Ok(self.representative(ty)),
                     None => self.mismatch(span, expected, ty),
                 }
             }
         }
+    }
+
+    /// Whether the type error at `span` is one a `let` annotation's coercion
+    /// decides: true for the initialiser's own node, where the value is a
+    /// reference spelling [`Self::coerce_let`] can walk a chain from. A binding
+    /// whose initialiser is not a reference — an owned `Vec` written where `&[T]`
+    /// is wanted — is refused here, as it is in rustc.
+    fn let_annotation_checks(&self, span: Span, ty: Ty) -> bool {
+        // Not while a call's candidates are being tried: a candidate is rejected
+        // by the argument's type not fitting its parameter, and an unify failure
+        // kept open here would leave every `from` that names the type applicable
+        // (`OsString::from("alpha")` then answers `E0034` instead of the impl the
+        // argument selects). The position's coercion happens after resolution.
+        if self.probing_candidates || self.let_init_span != Some(span) {
+            return false;
+        }
+        matches!(
+            self.representative(ty),
+            Ty::Str
+                | Ty::StrMut
+                | Ty::Slice { .. }
+                | Ty::Dyn { .. }
+                | Ty::Ref { .. }
+                | Ty::RefTo { .. }
+                | Ty::AppRef { .. }
+                | Ty::PrimRef { .. }
+        )
     }
 
     /// Whether a value of `have` may stand where `want` is expected by lending
@@ -9121,13 +9162,13 @@ self.is_place(base)
                     });
                     return Ok(TStmt::Let { local: (self.locals.len() - 1) as LocalId, init: None });
                 };
-                let init = self.check_expr(init, declared)?;
+                let init = self.check_let_initializer(init, declared)?;
                 // A `let` that writes a type is a coercion site: `let r: &mut str =
                 // &mut s` holds a `&mut str`, not the `&mut String` the initializer
                 // had. rustc reads the annotation as the binding's type, and so does
                 // this — the value is converted rather than stored as it was written.
                 let init = match declared {
-                    Some(want) => self.coerce(stmt.span, want, init)?,
+                    Some(want) => self.coerce_let(stmt.span, want, init)?,
                     None => init,
                 };
                 let ty = match declared {
@@ -9216,9 +9257,9 @@ self.is_place(base)
                 };
                 let wildcard = matches!(pattern, PatTree::Wild);
                 let before = self.move_flags();
-                let init = self.check_expr(init, declared)?;
+                let init = self.check_let_initializer(init, declared)?;
                 let init = match declared {
-                    Some(want) => self.coerce(stmt.span, want, init)?,
+                    Some(want) => self.coerce_let(stmt.span, want, init)?,
                     None => init,
                 };
                 if wildcard {
@@ -14967,6 +15008,180 @@ self.is_place(base)
     /// this one question, so the shape has one name rather than three.
     fn unsizes_a_box(&self, want: Ty, have: Ty) -> bool {
         matches!(self.representative(want), Ty::BoxSlice { .. }) && matches!(self.representative(have), Ty::Box(_))
+    }
+
+    /// The initialiser of a `let` whose annotation is the position being checked:
+    /// [`Self::expect`] keeps this one node's type open for the chain
+    /// [`Self::coerce_let`] walks, and every sub-expression is checked as usual.
+    fn check_let_initializer(&mut self, expr: &ExprTree, declared: Option<Ty>) -> Result<TExpr, ()> {
+        let saved = self.let_init_span;
+        self.let_init_span = declared.map(|_| expr.span);
+        let answer = self.check_expr(expr, declared);
+        self.let_init_span = saved;
+        answer
+    }
+
+    /// rustc's deref coercion at a `let` annotation.
+    ///
+    /// [`Self::coerce`] answers the one-step shapes — `&String` where `&str` is
+    /// written, `&Vec<T>` where `&[T]` is, `&C` where `&dyn Trait` is — and
+    /// rustc's rule is the whole dereference chain: `&&String` and `&&&String`
+    /// reach `str` as well, a `Deref` impl the crate declares is a step of the
+    /// same chain, and a `Box` in it is a `*`. This asks `coerce` at each step and
+    /// stops at the first one it answers with the annotated type, so the binding
+    /// holds the reference the annotation wrote rather than the initialiser's.
+    ///
+    /// A step `coerce` cannot take is where the chain ends, and the `coerce` this
+    /// falls back to is what reports it: `&&String` written where `&&str` is
+    /// wanted reaches `&String` and no further — `&str` is not what dereferencing
+    /// a `String` gives — which is rustc's `E0308` too.
+    ///
+    /// Arguments and returns keep the one-step rule: this is the `let` site's
+    /// coercion, and widening those two positions is a separate wall.
+    fn coerce_let(&mut self, span: Span, want: Ty, found: TExpr) -> Result<TExpr, ()> {
+        if let Some(converted) = self.coerce_step(span, want, found.clone()) {
+            return Ok(converted);
+        }
+        if let Some(converted) = self.deref_walk(span, want, found.clone(), 0) {
+            return Ok(converted);
+        }
+        // No step of the chain is the annotated type: `coerce` reports the
+        // refusal, and one that answers the value unchanged has made no
+        // conversion and is reported here as the type error it is.
+        let mark = self.diags.checkpoint();
+        match self.coerce(span, want, found.clone()) {
+            Ok(converted) if self.settled(converted.ty) == self.settled(want) => Ok(converted),
+            Ok(_) => {
+                self.diags.rewind(mark);
+                self.mismatch(span, want, found.ty)
+            }
+            Err(()) => {
+                if self.diags.checkpoint().1 == mark.1 {
+                    self.mismatch(span, want, found.ty)
+                } else {
+                    Err(())
+                }
+            }
+        }
+    }
+
+    /// The `coerce` at one step of [`Self::coerce_let`]'s chain, kept only when it
+    /// answers the annotated type. A `coerce` that answers the value unchanged has
+    /// made no conversion, and one that refuses has not made the program ill-typed
+    /// — the chain has another step to try, and the refusal it would have reported
+    /// is taken back with it.
+    fn coerce_step(&mut self, span: Span, want: Ty, found: TExpr) -> Option<TExpr> {
+        let want = self.settled(want);
+        if self.settled(found.ty) == want {
+            return Some(found);
+        }
+        let mark = self.diags.checkpoint();
+        match self.coerce(span, want, found) {
+            Ok(converted) if self.settled(converted.ty) == want => Some(converted),
+            _ => {
+                self.diags.rewind(mark);
+                None
+            }
+        }
+    }
+
+    /// [`Self::coerce_let`]'s chain, one `*` at a time: rustc autoderefs the
+    /// reference's referent and stops where the annotation's own referent is. The
+    /// storage is what the steps are taken on — `&*a`, `&**a`, … — so each depth
+    /// is the borrow of one more `Deref` projection over the same place.
+    ///
+    /// A step past the first may only be what `Deref` gives: a `Deref` impl of the
+    /// crate's own (a call), a container the text view reads, or the slice a
+    /// vector's `Deref` names. An **unsizing** is not one of them — `&Box<[u8; 2]>`
+    /// is not a `&[u8]` in rustc either, because `[u8; 2]` is reached by a
+    /// dereference and the array-to-slice step is not a `Deref` — so the array's
+    /// slice at a depth is left to the `coerce` that refuses it.
+    fn deref_walk(&mut self, span: Span, want: Ty, found: TExpr, depth: usize) -> Option<TExpr> {
+        if depth >= 8 {
+            return None;
+        }
+        let mut place = match &found.kind {
+            TExprKind::Local(local) => TPlace { local: *local, projections: vec![TProjection::Deref] },
+            TExprKind::Read { place } => {
+                let mut place = place.clone();
+                place.projections.push(TProjection::Deref);
+                place
+            }
+            TExprKind::Borrow { place, .. } => place.clone(),
+            _ => return None,
+        };
+        let mut current = self.referent_of(found.ty, false)?;
+        for _ in 0..8 {
+            // A `Deref` impl of the crate's own is a call: its answer is the
+            // reference one `*` out, and the walk continues from the call.
+            if self.has_user_deref(current, false) {
+                let receiver = TExpr {
+                    ty: self.reference_of(current, false),
+                    span,
+                    kind: TExprKind::Borrow { place: place.clone(), mutable: false },
+                };
+                let (call, _) = self.deref_call(receiver, current, span, false)?;
+                if let Some(converted) = self.coerce_step(span, want, call.clone()) {
+                    return Some(converted);
+                }
+                return self.deref_walk(span, want, call, depth + 1);
+            }
+            current = self.referent_of(current, true)?;
+            place.projections.push(TProjection::Deref);
+            let reference = TExpr {
+                ty: self.reference_of(current, false),
+                span,
+                kind: TExprKind::Borrow { place: place.clone(), mutable: false },
+            };
+            let wanted = self.settled(want);
+            if self.settled(reference.ty) == wanted {
+                return Some(reference);
+            }
+            match self.representative(want) {
+                // The whole text family is a `Deref` chain — `String`, `&String`
+                // and `&&str` each read one `*` closer to the bytes — so the view
+                // is taken at every depth.
+                Ty::Str | Ty::StrMut => {
+                    if let Some(view) = self.text_view(span, reference) {
+                        if let Some(converted) = self.coerce_step(span, want, view) {
+                            return Some(converted);
+                        }
+                    }
+                    let value = TExpr { ty: current, span, kind: TExprKind::Read { place: place.clone() } };
+                    if let Some(view) = self.text_view(span, value) {
+                        if let Some(converted) = self.coerce_step(span, want, view) {
+                            return Some(converted);
+                        }
+                    }
+                }
+                // A vector's `Deref` names the slice one `*` out; an array's
+                // length is not a dereference, so it is not a step here.
+                Ty::Slice { .. } if matches!(self.representative(current), Ty::Vec { .. } | Ty::BoxSlice { .. }) => {
+                    if let Some(converted) = self.coerce_step(span, want, reference) {
+                        return Some(converted);
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
+    /// What one `*` over a reference spelling names: the referent, and with
+    /// `next` the referent one `*` further out. `None` is a type no `Deref` step
+    /// goes past — an unsized referent, a raw pointer rustc does not deref-coerce,
+    /// or a container whose `Deref` is the text view's or the slice's rather than
+    /// a reference this walk can borrow.
+    fn referent_of(&mut self, ty: Ty, next: bool) -> Option<Ty> {
+        match self.representative(ty) {
+            Ty::Str | Ty::StrMut | Ty::Slice { .. } | Ty::Dyn { .. } => None,
+            Ty::Ref { def, mutable: false } => Some(Ty::Adt(def)),
+            Ty::AppRef { app, mutable: false } => Some(Ty::App(app)),
+            Ty::PrimRef { elem, mutable: false } => Some(elem.ty(self.store)),
+            Ty::RefTo { pointee, mutable: false } => self.store.pointee_of(pointee),
+            Ty::Box(id) if next => self.store.pointee_of(id),
+            _ => None,
+        }
     }
 
     fn coerce(&mut self, span: Span, expected: Ty, found: TExpr) -> Result<TExpr, ()> {
@@ -29138,6 +29353,9 @@ self.is_place(base)
             bound_failure: None,
             no_move: false,
             reborrow_read: false,
+            // A closure body is written in the body that holds it, and the node a
+            // `let`'s annotation is checking is not one of its sub-expressions.
+            let_init_span: None,
             fn_item_hint: None,
             param_reads: self.param_reads.clone(),
             created_closures: Vec::new(),
