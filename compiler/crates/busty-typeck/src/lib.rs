@@ -8471,6 +8471,20 @@ self.is_place(base)
         }))
     }
 
+    /// A `TempRef` the ordinary walk handed a `let` initialiser: the value went
+    /// into a slot its **statement** releases. In a call argument that is the right
+    /// life — the temporary dies where the call does — but the binding outlives the
+    /// statement, so the slot becomes the enclosing block's: the same value in the
+    /// same place, released where rustc releases it. A byte literal is not a slot
+    /// at all (its bytes live in read-only data, which outlives every block).
+    fn extend_statement_slot(&self, init: TExpr) -> TExpr {
+        let TExprKind::TempRef { value, mutable } = init.kind else { return init };
+        if byte_blob(&value).is_some() {
+            return TExpr { kind: TExprKind::TempRef { value, mutable }, ..init };
+        }
+        TExpr { kind: TExprKind::TempExtRef { value, shape: TempShape::Whole, mutable }, ..init }
+    }
+
     /// The reference an extended borrow names, when the slot can hold what it
     /// points into whole. A value that is itself a borrow or a view — the `&str`
     /// of `String::from("ab").trim()`, whose words name a buffer the statement
@@ -8988,11 +9002,26 @@ self.is_place(base)
                 };
                 // A borrow of a temporary in the initialiser keeps the temporary
                 // alive as long as the binding — rustc's temporary-lifetime
-                // extension, which the ordinary borrow walk refuses outside a call
-                // argument because that slot ends with the statement.
-                let init = match self.check_extending_borrow(init, declared)? {
-                    Some(extended) => extended,
-                    None => self.check_expr(init, declared)?,
+                // extension. Two things differ from what the ordinary walk answers
+                // here, and nothing else does: a slot the walk widened into a
+                // temporary its statement releases becomes the block's (sound in a
+                // call argument, freed words in a binding), and a shape the walk
+                // refuses is read as written, through the borrow chains the rule
+                // names.
+                let mark = self.diags.checkpoint();
+                let init = match self.check_expr(init, declared) {
+                    Ok(init) => self.extend_statement_slot(init),
+                    Err(()) => {
+                        let refused = self.diags.take_since(mark);
+                        match self.check_extending_borrow(init, declared) {
+                            Ok(Some(extended)) => extended,
+                            _ => {
+                                let _ = self.diags.take_since(mark);
+                                self.diags.replay(refused);
+                                return Err(());
+                            }
+                        }
+                    }
                 };
                 // A `let` that writes a type is a coercion site: `let r: &mut str =
                 // &mut s` holds a `&mut str`, not the `&mut String` the initializer
