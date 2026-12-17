@@ -1877,7 +1877,10 @@ pub fn pattern_layers(ty: Ty, pointees: &[Ty]) -> Vec<ReferenceLayer> {
 /// Whether a pattern may be matched through a `PrimRef` that names this type: a
 /// struct or enum, a tuple, an `Option`, or a scalar.
 fn pattern_pointee_shape(ty: Ty) -> bool {
+    // A reference behind a reference is a value a pattern reads through to what it
+    // names: `&&u8` is two layers of the same question, never a view.
     matches!(ty, Ty::Adt(_) | Ty::Tuple(_) | Ty::Option { .. } | Ty::Bool | Ty::Char | Ty::Int(_) | Ty::Float(_))
+        || ty.is_reference()
 }
 
 fn is_scalar(ty: Ty) -> bool {

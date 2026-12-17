@@ -2506,10 +2506,11 @@ pub enum PatTree {
     /// `0`, `1`, `true`, `false`, `'a'`, `b'a'`, `-1`. Anything else is
     /// [`PatTree::Unsupported`].
     Literal(ExprTree),
-    /// `lo ..= hi` / `lo .. hi`: a literal range, both ends as written. The
-    /// checker reads the two ends as one scalar each and the test is a pair of
-    /// comparisons.
-    Range { lo: Box<PatTree>, hi: Box<PatTree>, inclusive: bool, span: Span },
+    /// `lo ..= hi` / `lo .. hi`: a literal range, both ends as written, and
+    /// `lo ..` / `..= hi` / `.. hi`: the open forms, where the end that is absent
+    /// is the type's own first or last value. The checker reads a written end as
+    /// one scalar each and the test is a pair of comparisons.
+    Range { lo: Option<Box<PatTree>>, hi: Option<Box<PatTree>>, inclusive: bool, span: Span },
     /// `E::A(p, q)` / `P(p, q)`: a variant's or tuple struct's fields, in order.
     /// `rest` is where a `..` stands, counted in fields bound before it — the
     /// pattern may leave out a run of fields anywhere, so `P(a, ..)` and
@@ -4473,8 +4474,12 @@ pub fn rebase_body(body: &mut BodyTree, base: u32) {
             PatTree::Literal(e) => expr(e, base),
             PatTree::Range { lo, hi, span, .. } => {
                 shift(span, base);
-                pat(lo, base);
-                pat(hi, base);
+                if let Some(lo) = lo {
+                    pat(lo, base);
+                }
+                if let Some(hi) = hi {
+                    pat(hi, base);
+                }
             }
             PatTree::Variant { path_span, args, .. } => {
                 shift(path_span, base);
@@ -9050,21 +9055,26 @@ fn pat_tree<S: SpanSource>(pat: &syn::Pat, lines: &S, file: FileId) -> PatTree {
                 },
             }
         }
-        // `lo ..= hi` / `lo .. hi`: both ends are literals here as they are in the
-        // zero-`syn` front end, and a bound that is not one is named.
+        // `lo ..= hi` / `lo .. hi`: the ends are literals here as they are in the
+        // zero-`syn` front end, a bound that is not one is named, and an end that
+        // is absent is the open form.
         syn::Pat::Range(range) => {
             let span = lines.span_of(range.span(), file);
-            let bound = |expr: &Option<Box<syn::Expr>>| -> Option<ExprTree> {
+            let end = |expr: &Option<Box<syn::Expr>>| -> Option<PatTree> {
                 let expr = expr.as_deref()?;
                 let bound_span = lines.span_of(expr.span(), file);
-                literal_pattern_expr(expr, bound_span)
+                Some(match literal_pattern_expr(expr, bound_span) {
+                    Some(literal) => PatTree::Literal(literal),
+                    None => PatTree::Unsupported {
+                        what: "a range pattern whose bound is not a literal".to_owned(),
+                        span: bound_span,
+                    },
+                })
             };
             let inclusive = matches!(range.limits, syn::RangeLimits::Closed(_));
-            match (bound(&range.start), bound(&range.end)) {
-                (Some(lo), Some(hi)) => PatTree::Range { lo: Box::new(PatTree::Literal(lo)), hi: Box::new(PatTree::Literal(hi)), inclusive, span },
-                (None, _) => PatTree::Unsupported { what: "a range pattern with no start bound".to_owned(), span },
-                (_, None) => PatTree::Unsupported { what: "a range pattern with no end bound".to_owned(), span },
-            }
+            let lo = end(&range.start).map(Box::new);
+            let hi = end(&range.end).map(Box::new);
+            PatTree::Range { lo, hi, inclusive, span }
         }
         // `Color::Red` is a path pattern: a unit variant, or a constant this
         // build does not have. It is read as a variant and refused later if it is
@@ -9325,6 +9335,10 @@ fn literal_pattern_lit(lit: &syn::Lit, span: Span) -> Option<ExprTree> {
         syn::Lit::Byte(value) => {
             Some(ExprTree { span, kind: ExprKind::Int { value: (value.value() as i128).into(), suffix: Some(IntTy::U8) } })
         }
+        // A text bound is the checker's `E0029` — a range's ends are scalars — and
+        // it reads as a literal pattern here so that the refusal names the range
+        // rather than the bound.
+        syn::Lit::Str(value) => Some(ExprTree { span, kind: ExprKind::Str(value.value()) }),
         _ => None,
     }
 }
