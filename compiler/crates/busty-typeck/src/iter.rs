@@ -560,7 +560,7 @@ impl<'a> Checker<'a> {
                             // a chain above lowered — is nobody else's either, and handing
                             // it on is what keeps a chain over `&T` items out of a walk it
                             // would have to read a temporary for.
-                            || matches!(receiver.kind, TExprKind::Block(_) | TExprKind::OptionIntoIter { .. })) =>
+                            || matches!(receiver.kind, TExprKind::Block(_) | TExprKind::OptionIntoIter { .. } | TExprKind::VecDrain { .. })) =>
                 {
                     self.iter_no_args(args, span)?;
                     match &receiver.kind {
@@ -572,7 +572,7 @@ impl<'a> Checker<'a> {
                         // local is marked moved where the block is built, so the
                         // buffer travels with the value and no frame releases it
                         // twice.
-                        TExprKind::Block(_) | TExprKind::OptionIntoIter { .. } => {}
+                        TExprKind::Block(_) | TExprKind::OptionIntoIter { .. } | TExprKind::VecDrain { .. } => {}
                         // A sequence with no binding of its own: it is read where it
                         // sits by the ordinary path, which is the answer for an
                         // element that copies. An owning element in that shape keeps

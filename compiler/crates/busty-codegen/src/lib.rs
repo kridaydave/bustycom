@@ -357,6 +357,7 @@ impl<'a> CodegenItem<'a> {
                         continue;
                     }
                     Statement::Dedup { .. } => continue,
+                    Statement::VecDrain { .. } => continue,
                     Statement::ElementMove { from, to, .. } => {
                         if let Operand::FnAddr(def) = from {
                             addressed.push(*def);
@@ -1870,6 +1871,11 @@ impl LlvmBackend {
                         }
                         uses_elem_eq = true;
                     }
+                    Statement::VecDrain { .. } => {
+                        if !needed_libc.contains(&"llvm.memmove") {
+                            needed_libc.push("llvm.memmove");
+                        }
+                    }
                     Statement::ElementMove { .. } => {
                         if !needed_libc.contains(&"llvm.memmove") {
                             needed_libc.push("llvm.memmove");
@@ -1898,6 +1904,7 @@ impl LlvmBackend {
                     | Statement::Truncate { .. }
                     | Statement::Dedup { .. }
                     | Statement::ElementMove { .. }
+                    | Statement::VecDrain { .. }
                     | Statement::ElementDrop { .. }
                     | Statement::SetVecLen { .. } => continue,
                     Statement::Store { .. }
@@ -2988,6 +2995,10 @@ impl LlvmBackend {
                     }
                     Statement::ElementMove { base, from, to, elem } => {
                         emit_vec_element_move(item, base, from, to, *elem, &mut temps, &mut ir)?;
+                        continue;
+                    }
+                    Statement::VecDrain { base, dest, elem } => {
+                        emit_vec_drain(item, base, dest, *elem, &mut temps, &mut ir)?;
                         continue;
                     }
                     Statement::ElementDrop { base, index, elem } => {
@@ -5348,6 +5359,12 @@ fn const_dead_locals(item: &CodegenItem<'_>, assigns: &[Option<&Rvalue>]) -> Vec
                     note_place(base, site, &mut uses);
                     note_operand(from, site, &mut uses);
                     note_operand(to, site, &mut uses);
+                }
+                Statement::VecDrain { base, dest, .. } => {
+                    note_place(base, site, &mut uses);
+                    if let Some(slot) = uses.get_mut(dest.local.0 as usize) {
+                        slot.push(site);
+                    }
                 }
                 Statement::ElementDrop { base, index, .. } => {
                     note_place(base, site, &mut uses);
@@ -10061,6 +10078,51 @@ fn emit_vec_element_move(
     ir.push_str(&format!(
         "  call void @llvm.memmove.p0.p0.i64(ptr {to_at}, ptr {from_at}, i64 {stride}, i1 false)\n"
     ));
+    Ok(())
+}
+
+/// `v.drain(..)`: the whole live run moves into `dest`, in order, and `v`'s length
+/// becomes zero with its buffer still its own — rustc's documented "the capacity of
+/// the vector is unchanged", which a `drain`-then-`push` reuses.
+///
+/// `dest`'s capacity was taken from the length before this statement ran, so the
+/// buffer has room for the run and no growth happens here. The run is contiguous in
+/// both buffers, so the transfer is one copy of its bytes; what makes it a move is
+/// the source's length going to zero, since that is the only word that says an
+/// element is anyone's — a release of the source afterwards walks nothing and frees
+/// the block alone. An element with no bytes moves by its count alone.
+fn emit_vec_drain(
+    item: &CodegenItem<'_>,
+    base: &Place,
+    dest: &Place,
+    elem: ElemTy,
+    temps: &mut TempCounter,
+    ir: &mut String,
+) -> Result<(), String> {
+    let header = vec_header(item, base, temps, ir)?;
+    if header.elem != elem {
+        return Err(format!("a drain in a `Vec<{:?}>` of an element of `{elem:?}`", header.elem));
+    }
+    let element = elem_ty(item, elem);
+    let (pointer, ty) = place_address(item, dest, temps, ir)?;
+    if !matches!(ty, Ty::Vec { .. }) {
+        return Err(format!("a drain into `{}`, which holds no vector", ty.name()));
+    }
+    let (data_slot, len_slot, _) = vec_words_at(&pointer, temps, ir);
+    let stride = ty_shape(item, element).0;
+    if stride != 0 {
+        let data = temps.next();
+        irwrite::load_ty(ir, &data, "ptr", &data_slot);
+        let bytes = temps.next();
+        ir.push_str(&format!("  %{bytes} = mul i64 {}, {stride}\n", header.len));
+        ir.push_str(&format!(
+            "  call void @llvm.memmove.p0.p0.i64(ptr {}, ptr {}, i64 %{bytes}, i1 false)\n",
+            irwrite::ssa(&data),
+            header.data
+        ));
+    }
+    ir.push_str(&format!("  store i64 {}, ptr {len_slot}\n", header.len));
+    ir.push_str(&format!("  store i64 0, ptr {}\n", header.len_slot));
     Ok(())
 }
 
