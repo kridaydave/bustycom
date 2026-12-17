@@ -26850,9 +26850,12 @@ self.is_place(base)
             };
             // A `String` key is bound as the borrowed view of its text, as rustc
             // binds `&String`: the binding owns nothing, so ending a turn cannot
-            // free the buffer the table still holds.
+            // free the buffer the table still holds. A `&String` key is bound the
+            // same way — rustc's `&&String` is a reference this build does not
+            // carry, and the text is the half of it a program reads.
             let key_ty = match self.representative(key) {
                 Ty::Str | Ty::String => Ty::Str,
+                Ty::RefTo { pointee, mutable: false } if self.points_to_a_string(pointee) => Ty::Str,
                 other => match ElemTy::of(self.store, other) {
                     Some(elem) => Ty::PrimRef { elem, mutable: false },
                     None => {
@@ -33446,10 +33449,14 @@ self.is_place(base)
 
     /// The type a lookup hands its key over as. rustc's `get` is generic over the
     /// borrowed key, so `m.get("a")` on a `HashMap<&str, _>` passes a `&str`; here
-    /// a `&str` key is passed as one and every other key by reference.
+    /// a `&str` key is passed as one and every other key by reference. A
+    /// `&String` key is passed as the reference itself — rustc's `Q = String`
+    /// reaches `Borrow` through `&String`, and `m.get("a")` on that key is
+    /// `E0277` there and a type mismatch here rather than a wider lookup.
     fn map_key_arg(&self, key: Ty) -> Option<Ty> {
         match self.representative(key) {
             Ty::Str | Ty::String => Some(Ty::Str),
+            Ty::RefTo { pointee, mutable: false } if self.points_to_a_string(pointee) => Some(key),
             other => ElemTy::inline_of(other).map(|elem| Ty::PrimRef { elem, mutable: false }),
         }
     }
@@ -33885,16 +33892,59 @@ self.is_place(base)
         Some(Ok(TExpr { ty, span, kind: TExprKind::MapNew { key, value } }))
     }
 
-    /// The width a `BTreeMap` key orders by: its size for a scalar, 0 for a
-    /// `&str` (content order), and 0 for a `String` (content order, the same
-    /// words as a `&str` in its map slot).
+    /// The width a `BTreeMap` key is stored in, by the order the table reads it
+    /// with: its size for a scalar, 0 for a `&str` (content order), 0 for a
+    /// `String` (content order, the same words as a `&str` in its map slot), and
+    /// 8 for a `&String`, whose slot is one pointer and whose order is the text
+    /// that pointer names.
     fn btree_key_width(&self, key: Ty) -> Option<usize> {
         match self.representative(key) {
             Ty::Str | Ty::String => Some(0),
+            Ty::RefTo { pointee, mutable: false } if self.points_to_a_string(pointee) => Some(8),
             Ty::Bool => Some(1),
             Ty::Char => Some(4),
             Ty::Int(int) => Some((int.bits() / 8) as usize),
             _ => None,
+        }
+    }
+
+    /// Whether a `RefTo` row's pointee is the built-in `String`: the one text
+    /// type whose reference the table reads through. A `&str` is already a key
+    /// under `Ty::Str`, so the borrowed text key the table grows beyond it is
+    /// the borrow of the owner, which orders by the same content.
+    fn points_to_a_string(&self, pointee: u32) -> bool {
+        matches!(self.store.pointee_of(pointee).map(|ty| self.representative(ty)), Some(Ty::String))
+    }
+
+    /// The sentence a key this table cannot order is refused with: one for a
+    /// map's key and a set's element alike, so the three callers cannot drift.
+    ///
+    /// The list is the set of orders the table reads off a key's *shape* — never
+    /// off an `Ord` implementation, which is not a bound the checker can
+    /// instantiate. A text key's borrowed form is the one it reads through,
+    /// because `&str` was always a reference to text; a reference to anything
+    /// else waits on an order this build does not define for the value it points
+    /// at, and a path's is named because rustc's is a path's — by component,
+    /// where `a//b` and `a/b` compare equal — so a text order read through the
+    /// pointer would be a wrong table rather than a missing one.
+    fn btree_key_refusal(&self, container: &str, key: Ty) -> String {
+        let key_text = self.shown(key);
+        let behind = match self.representative(key) {
+            Ty::Ref { def, mutable: false } => Some(Ty::Adt(def)),
+            Ty::RefTo { pointee, .. } => self.store.pointee_of(pointee),
+            _ => None,
+        };
+        let Some(pointee) = behind.map(|ty| self.representative(ty)) else {
+            return format!(
+                "{container}`{key_text}` (this build orders an integer, a `bool`, a `char`, a `&str`, a `String` or a `&String`; an `Ord` implementation is not a bound it can check)"
+            );
+        };
+        let pointee_text = self.shown(pointee);
+        let path_shaped = matches!(pointee, Ty::Adt(def) if self.store.prelude.is_some_and(|prelude| def == prelude.path || def == prelude.path_buf));
+        if path_shaped {
+            format!("{container}`{key_text}` (a reference orders as the text it points at, and a `{pointee_text}` has none here: rustc's path order is by component — `a//b` compares equal to `a/b` — so a text order read through the pointer would be a wrong table rather than a missing one)")
+        } else {
+            format!("{container}`{key_text}` (a reference orders as the text it points at, and a `{pointee_text}` is not a text key: the only order this build reads through a reference is a `String`'s)")
         }
     }
 
@@ -33945,7 +33995,7 @@ self.is_place(base)
             }
         };
         if self.btree_key_width(key).is_none() {
-            refusal(self.diags, span, &format!("a `BTreeMap` keyed by `{}` (this build orders an integer, a `bool`, a `char`, a `&str` or a `String`; an `Ord` implementation is not a bound it can check)", self.shown(key)));
+            refusal(self.diags, span, &self.btree_key_refusal("a `BTreeMap` keyed by ", key));
             return Some(Err(()));
         }
         if ElemTy::of(self.store, self.representative(value)).is_none() {
@@ -34004,7 +34054,7 @@ self.is_place(base)
             return Some(Err(()));
         };
         if self.btree_key_width(elem).is_none() {
-            refusal(self.diags, span, &format!("a `BTreeSet` of `{}` (this build orders an integer, a `bool`, a `char`, a `&str` or a `String`; an `Ord` implementation is not a bound it can check)", self.shown(elem)));
+            refusal(self.diags, span, &self.btree_key_refusal("a `BTreeSet` of ", elem));
             return Some(Err(()));
         }
         // The map's block at value width 0: the table is the same one, and a
@@ -34303,7 +34353,7 @@ self.is_place(base)
             }
         };
         if self.btree_key_width(key).is_none() {
-            refusal(self.diags, span, &format!("a `BTreeMap` keyed by `{}` (this build orders an integer, a `bool`, a `char`, a `&str` or a `String`; an `Ord` implementation is not a bound it can check)", self.shown(key)));
+            refusal(self.diags, span, &self.btree_key_refusal("a `BTreeMap` keyed by ", key));
             return Some(Err(()));
         }
         let arity = |expected: usize, checker: &mut Self| -> bool {
@@ -34479,7 +34529,7 @@ self.is_place(base)
             return Some(Err(()));
         };
         if self.btree_key_width(elem).is_none() {
-            refusal(self.diags, span, &format!("a `BTreeSet` of `{}` (this build orders an integer, a `bool`, a `char`, a `&str` or a `String`; an `Ord` implementation is not a bound it can check)", self.shown(elem)));
+            refusal(self.diags, span, &self.btree_key_refusal("a `BTreeSet` of ", elem));
             return Some(Err(()));
         }
         let arity = |expected: usize, checker: &mut Self| -> bool {

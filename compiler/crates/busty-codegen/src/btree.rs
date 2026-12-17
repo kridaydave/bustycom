@@ -3,16 +3,18 @@
 //! The table itself is in `std_runtime.c`: a sorted array, ordered by the
 //! key's bytes for a scalar width (with the sign bit flipped for a signed
 //! key, which is what makes the byte order the value order) and by content
-//! for a `&str`/`String` key. What this module decides is what the runtime
-//! cannot: how wide a key and a value are here, which entry point an
-//! operation is, and the shape of the answer — an `Option<&V>`, an
+//! for a `&str`/`String` key or a `&String` one. What this module decides is
+//! what the runtime cannot: how wide a key and a value are here, which entry
+//! point an operation is, and the shape of the answer — an `Option<&V>`, an
 //! `Option<V>`, a reference, an entry value.
 //!
 //! A lookup takes the key by the value the checker checked: for a scalar key
 //! that is `&K` (the same shape the hash table's `key_address` reads), and
 //! for a text key it is a `&str` borrowed from the `String` — the checker
 //! hands lookups a `&str` there, and the runtime hashes and compares the
-//! content the same way.
+//! content the same way. A `&String` key is looked up by the reference itself,
+//! which is the one word the table stores for it: every key address for that
+//! shape is a slot holding the pointer, and the comparator steps it.
 
 use busty_mir::{Local, Operand, Place};
 use crate::hashmap::store_option_value;
@@ -69,21 +71,34 @@ fn map_parts(item: &CodegenItem<'_>, ty: Ty) -> Result<(Ty, Ty), String> {
 
 /// Whether the table owns the buffer each key's words point at.
 ///
-/// The checker admits exactly five key types — an integer, a `bool`, a `char`, a
-/// `&str` and a `String` (`btree_key_width`) — and of those only `String` owns a
-/// buffer: a `&str` borrows what someone else owns and a scalar holds nothing.
-/// So this is total over the keys that can reach it, and a `String` nested in a
-/// struct cannot, because a struct is refused as a key.
+/// The checker admits exactly six key types — an integer, a `bool`, a `char`, a
+/// `&str`, a `String` and a `&String` (`btree_key_width`) — and of those only
+/// `String` owns a buffer: a `&str` borrows what someone else owns, a `&String`
+/// borrows the whole string, and a scalar holds nothing. So this is total over
+/// the keys that can reach it, and a `String` nested in a struct cannot, because
+/// a struct is refused as a key.
 fn key_is_owned(key: Ty) -> bool {
     key == Ty::String
 }
 
+/// The runtime's `kind` for a text key stored behind one pointer — a `&String`,
+/// whose slot is the address the comparator reads the text through.
+const TEXT_REF_KIND: u64 = 0x40;
+
+/// Whether a `RefTo` row's pointee is the built-in `String`: the one text type
+/// whose reference the table reads through.
+fn points_to_a_string(item: &CodegenItem<'_>, pointee: u32) -> bool {
+    matches!(item.pointees.get(pointee as usize), Some(Ty::String))
+}
+
 /// Widths for the runtime: the key's slot width (its layout size; a `&str`
-/// key's two words) and its `kind` code — 0 for a text key, the scalar width
+/// key's two words, a `&String` key's one) and its `kind` code — 0 for a text
+/// key, `TEXT_REF_KIND` for text behind one pointer, the scalar width
 /// otherwise, with the top bit set for a signed key.
-fn key_shape(key: Ty) -> Result<(u64, u64), String> {
+fn key_shape(item: &CodegenItem<'_>, key: Ty) -> Result<(u64, u64), String> {
     match key {
         Ty::Str | Ty::String => Ok((16, 0)),
+        Ty::RefTo { pointee, mutable: false } if points_to_a_string(item, pointee) => Ok((8, TEXT_REF_KIND)),
         Ty::Bool => Ok((1, 1)),
         Ty::Char => Ok((4, 4)),
         Ty::Int(int) => {
@@ -92,7 +107,7 @@ fn key_shape(key: Ty) -> Result<(u64, u64), String> {
             Ok((width, kind))
         }
         other => Err(format!(
-            "a map keyed by `{}`: the type checker admits an integer, a `bool`, a `char`, a `&str` or a `String`",
+            "a map keyed by `{}`: the type checker admits an integer, a `bool`, a `char`, a `&str`, a `String` or a `&String`",
             other.name()
         )),
     }
@@ -217,7 +232,7 @@ pub fn emit(
         None => return Err(format!("{intrinsic:?}, whose map place did not arrive")),
     };
     let (key_ty, value_ty) = map_parts(item, map_ty)?;
-    let (ksize, kind) = key_shape(key_ty)?;
+    let (ksize, kind) = key_shape(item, key_ty)?;
     let vsize = size_of(item, value_ty) as u64;
     let store_result = |ir: &mut String, ty: &str, value: &str| {
         ir.push_str(&format!("  store {ty} {value}, ptr %l{}\n", dest.0));
@@ -361,11 +376,23 @@ pub fn emit(
             ir.push_str(&format!("  %{at} = call ptr @{symbol}(ptr noundef %{block}, i64 {index})\n"));
             // The loop binds a reference: the address the runtime answers is
             // the borrow itself for a scalar key or value, and a loaded
-            // value for a text key — the loop's binding type says which.
+            // value for a text key — the loop's binding type says which. A
+            // `&String` key's slot holds the address of the text, so the two
+            // words are read through it: the binding is the same `&str` view a
+            // `String` key's is, and rustc's `&&String` is the reference this
+            // build does not carry.
+            let through_pointer = matches!(intrinsic, Intrinsic::BTreeKeyAt) && kind == TEXT_REF_KIND;
             match dest_ty {
                 Ty::Str => {
+                    let base = if through_pointer {
+                        let pointed = temps.next();
+                        ir.push_str(&format!("  %{pointed} = load ptr, ptr %{at}\n"));
+                        pointed
+                    } else {
+                        at
+                    };
                     let loaded = temps.next();
-                    ir.push_str(&format!("  %{loaded} = load {{ ptr, i64 }}, ptr %{at}\n"));
+                    ir.push_str(&format!("  %{loaded} = load {{ ptr, i64 }}, ptr %{base}\n"));
                     store_result(ir, "{ ptr, i64 }", &format!("%{loaded}"));
                 }
                 Ty::String => {
