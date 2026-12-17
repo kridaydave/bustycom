@@ -450,6 +450,18 @@ def judged(changes, publisher=False, master_push=False):
                             "save it: GitHub computes mergeability without running custom merge drivers" % PROMOTED)
             continue
         if path in MASTER_ONLY:
+            # The floor's writer is a script in this tree, so a branch that changes that
+            # script may carry the rung it derives — the documented "a generated file moves
+            # with its generator" case, and the only shape in which a branch is allowed to
+            # move this file. It is not a licence for a number: `published_problems` then
+            # asks whether every carried rung is the one `--raise-floors` derives for this
+            # tree, so a hand-written value is refused where a derived one is not.
+            #
+            # The other two are measurements (`scripts/conformance.py --write`,
+            # `scripts/derive_publish.py`) whose artifact is a compiler run no branch makes,
+            # and the scoreboard and its two floors stay refused here for that reason.
+            if path == CORPUS_FLOOR and MASTER_ONLY[path].split()[0] in changes:
+                continue
             problems.append("%s is written on master, by %s from its own run's artifact: a branch that changes it "
                             "is a branch every other open branch conflicts with, and its numbers are a measurement "
                             "this branch did not take. Change the corpus; the push job re-derives it after the "
@@ -558,6 +570,19 @@ def _region_problem(root, path, expected, block_of, label):
     return None
 
 
+def carries_the_floor(changes):
+    """Whether this change set moves the corpus floor beside the script that derives it.
+
+    The one shape a branch may carry `compiler/corpus/floor.tsv` in: `judged` allows the
+    file only when the floor's own writer moves with it, and both the arm that reads the
+    counts and the check that the carried rung is the derived one ask this same question,
+    so `floor_context` and `published_problems` cannot answer it differently.
+    """
+    if not changes:
+        return False
+    return CORPUS_FLOOR in changes and MASTER_ONLY[CORPUS_FLOOR].split()[0] in changes
+
+
 def floor_context(changes, master_push=False):
     """Which arm of the floor comparison a change set needs, if any.
 
@@ -575,6 +600,12 @@ def floor_context(changes, master_push=False):
     if master_push and changes and set(changes) <= PUBLISHED:
         return "publisher"
     if any(str(path).startswith(CORPUS_SOURCES) for path in changes):
+        return "branch"
+    # A branch carrying the floor beside its own writer is asking a question about the
+    # floor: its rungs have to be the ones this tree derives. That is the one change set
+    # that moves a floored file without moving a counted one, and before this arm it asked
+    # nothing (the counts were never read for it).
+    if carries_the_floor(changes):
         return "branch"
     return None
 
@@ -812,19 +843,39 @@ def published_problems(root=ROOT, publisher=False, floor_only=False, changes=Non
     #
     # A fall is accounted for the same way in the branch context: a branch may spend only
     # the retirement entries its own change set introduces.
+    carried = carries_the_floor(changes)
     for key, count in sorted(counts.items()):
         retired = landed_retirements(root) if key == "min_refusals" else 0
-        if writer_input:
+        if writer_input or carried:
             derived = raised_floor(values[key], count, retired) if key in values else count
             if derived != count:
-                problems.append("%s states `%s` %d and this tree holds %d: --raise-floors derives %d for it, so "
-                                "this is a fall the record does not account for — the writer raises a rung and "
-                                "lowers one only by what `%s` records"
-                                % (CORPUS_FLOOR, key, values[key], count, derived, RETIRED))
+                if carried and not writer_input:
+                    problems.append("%s states `%s` %d and this tree holds %d: a rung carried by a branch has to be "
+                                    "the one --raise-floors derives for the tree it lands on, and that is %d — the "
+                                    "licence to carry this file is for the file, never for a number"
+                                    % (CORPUS_FLOOR, key, values[key], count, derived))
+                else:
+                    problems.append("%s states `%s` %d and this tree holds %d: --raise-floors derives %d for it, so "
+                                    "this is a fall the record does not account for — the writer raises a rung and "
+                                    "lowers one only by what `%s` records"
+                                    % (CORPUS_FLOOR, key, values[key], count, derived, RETIRED))
             continue
         if key not in values:
             problems.append("%s does not state `%s`, so a corpus holding %d can shrink past it"
                             % (CORPUS_FLOOR, key, count))
+        elif publisher and values[key] > count:
+            # The other direction, and the one that reds the fleet: a rung above the count
+            # is a trunk that fails its own corpus test (`every_refusal_carries_its_code_
+            # and_names_what_it_met` asserts `rows >= min_refusals`), and a landing that
+            # carries one was measured on a tree other than the one it lands on. #1223
+            # raised `min_refusals` to 268 from a `capy/derive` fork that held 268 while
+            # the trunk had retired a row, and every compiler lane was red until the rung
+            # was corrected. The writer's `raised_floor` can heal such a rung from the
+            # retirement record; this arm is what keeps a *landing* from writing one.
+            problems.append("%s states `%s` %d and the tree this landing lands on holds %d: a rung above the "
+                            "count is a trunk that cannot pass its own corpus, so this measurement was taken on a "
+                            "tree that held more than this one — re-measure it here, and let --raise-floors write "
+                            "the rung it derives" % (CORPUS_FLOOR, key, values[key], count))
         elif publisher and values[key] < count:
             problems.append("%s states `%s` %d and the corpus holds %d: that is not what --raise-floors derives "
                             "from the tree this landing measured" % (CORPUS_FLOOR, key, values[key], count))
@@ -1578,6 +1629,13 @@ def mutate():
          {"compiler/corpus/floor.tsv": {"base_text": "min_programs\t51\n", "head_text": "min_programs\t51\nmin_refusals\t3\n"}}),
         ("a corpus floor raised by a branch", True,
          {"compiler/corpus/floor.tsv": {"base_text": "min_programs\t51\n", "head_text": "min_programs\t52\n"}}),
+        # The one shape in which a branch may move the floor: beside the script that
+        # derives it. The rungs themselves are then checked against that script on the
+        # tree (`published_problems`), so the licence bought here is for the file, never
+        # for a number.
+        ("the corpus floor carried beside the script that derives it", False,
+         {"compiler/corpus/floor.tsv": {"base_text": "min_programs\t51\n", "head_text": "min_programs\t52\n"},
+          "scripts/check_derived.py": {"base_text": "x", "head_text": "y"}}),
         ("a case added and nothing else", False,
          {"conformance/corpus/slice/new.rs": {"base_text": None, "head_text": "fn main() {}"}}),
         ("a refusal row appended", False,

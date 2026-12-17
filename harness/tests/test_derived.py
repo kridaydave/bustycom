@@ -3367,5 +3367,137 @@ class LaneOrderTest(unittest.TestCase):
                          "lane is not a red, so the coverage loss is silent")
 
 
+class CorpusRungAboveTheTreeTest(unittest.TestCase):
+    """A rung above the count is a trunk that fails its own corpus, and a landing may not write one.
+
+    On 17 Dec 2026 the publisher measured `min_refusals` on `capy/derive`, a branch forked
+    while the corpus held 268 refusals, and landed the rung after another landing had
+    retired one (#1228's `float_method_sqrt`, recorded in `retirements.tsv`). The trunk
+    then held 267 rows against a rung of 268, `every_refusal_carries_its_code_and_names_
+    what_it_met` asserts `rows >= min_refusals`, and every compiler lane in the fleet was
+    red — for arithmetic, not for behaviour.
+
+    `raised_floor` heals such a rung from the retirement record (#1322). This class is the
+    other half: a landing that carries one is refused where it lands, so the writer heals a
+    rung already on master and nothing introduces a new one.
+    """
+
+    def stage(self, refusals, floor, retired=True):
+        self.dir = tempfile.mkdtemp(prefix="rung-")
+        self.addCleanup(shutil.rmtree, self.dir, True)
+        ours = os.path.join(self.dir, "compiler/corpus/refusals/kept.rs")
+        theirs = os.path.join(self.dir, "compiler/corpus/src/bin/kept.rs")
+        os.makedirs(os.path.dirname(ours))
+        os.makedirs(os.path.dirname(theirs))
+        for path in (ours, theirs):
+            with open(path, "w") as f:
+                f.write("fn main() {}\n")
+        body = {
+            "refusals.tsv": "kept\tBUSTY002\t`kept`\n",
+            "retirements.tsv": ("compiler/corpus/refusals/gone.rs\tcompiler/corpus/src/bin/kept.rs\n"
+                                if retired else ""),
+            "promotions.tsv": "",
+            "floor.tsv": "min_programs\t1\nmin_refusals\t%d\nmin_rustc_rows\t0\n" % floor,
+        }
+        for name, text in body.items():
+            with open(os.path.join(self.dir, "compiler/corpus", name), "w") as f:
+                f.write(text)
+        return self.dir
+
+    def test_a_publisher_landing_may_not_carry_a_rung_above_the_tree(self):
+        root = self.stage(refusals=1, floor=2)
+        problems = check_derived.published_problems(root, publisher=True, floor_only=True, changes=[])
+        self.assertTrue(any("a rung above the count is a trunk that cannot pass its own corpus" in problem
+                            for problem in problems), problems)
+
+    def test_a_tree_whose_rung_is_its_count_is_quiet(self):
+        root = self.stage(refusals=1, floor=1)
+        self.assertEqual(check_derived.published_problems(root, publisher=True, floor_only=True, changes=[]), [])
+
+    def test_the_writer_heals_an_overshoot_the_record_covers(self):
+        root = self.stage(refusals=1, floor=2)
+        _, changed = check_derived.raise_corpus_floors(root)
+        self.assertTrue(changed, "the writer saw a rung it could not pass and wrote nothing")
+        with open(os.path.join(root, "compiler/corpus/floor.tsv")) as f:
+            self.assertIn("min_refusals\t1", f.read())
+
+    def test_the_writer_leaves_a_fall_the_record_does_not_cover(self):
+        root = self.stage(refusals=1, floor=2, retired=False)
+        _, changed = check_derived.raise_corpus_floors(root)
+        self.assertFalse(changed, "a fall the record does not cover was taken silently")
+        with open(os.path.join(root, "compiler/corpus/floor.tsv")) as f:
+            self.assertIn("min_refusals\t2", f.read())
+
+    def test_a_rung_above_the_count_heals_from_the_record(self):
+        """#1223's shape: a one-row overshoot against a record holding thirty retirements."""
+        self.assertEqual(check_derived.raised_floor(268, 267, 30), 267)
+
+    def test_a_rung_above_the_count_with_no_recorded_retirements_stays(self):
+        self.assertEqual(check_derived.raised_floor(268, 267, 0), 268)
+
+    def test_a_rung_rises_to_the_count(self):
+        self.assertEqual(check_derived.raised_floor(266, 267, 0), 267)
+
+
+class CarriedFloorTest(unittest.TestCase):
+    """The one change set in which a branch may move `compiler/corpus/floor.tsv`.
+
+    Master's floor said `min_refusals 268` over a corpus of 267, and the only writer of
+    that line is `scripts/check_derived.py --raise-floors` on master — while the cut that
+    runs it refused, because master's own compiler lane was red on the rung and produced no
+    record. That is a closed cycle, and the break is a branch that changes the floor's
+    *writer* and carries the rung it derives, which is the documented "a generated file
+    moves with its generator" case. The licence is for the file and never for a number, so
+    the rung has to be what `--raise-floors` derives for the tree it lands on.
+    """
+
+    def stage(self, floor, programmes=1, refusals=1):
+        self.dir = tempfile.mkdtemp(prefix="carried-")
+        self.addCleanup(shutil.rmtree, self.dir, True)
+        for relative in ("compiler/corpus/src/bin/kept.rs", "compiler/corpus/refusals/kept.rs"):
+            path = os.path.join(self.dir, relative)
+            os.makedirs(os.path.dirname(path))
+            with open(path, "w") as f:
+                f.write("fn main() {}\n")
+        body = {
+            "refusals.tsv": "kept\tBUSTY002\t`kept`\n",
+            "retirements.tsv": "",
+            "promotions.tsv": "",
+            "floor.tsv": "min_programs\t%d\nmin_refusals\t%d\nmin_rustc_rows\t0\n" % (programmes, floor),
+        }
+        for name, text in body.items():
+            with open(os.path.join(self.dir, "compiler/corpus", name), "w") as f:
+                f.write(text)
+        return self.dir
+
+    def test_the_floor_may_move_beside_the_script_that_derives_it(self):
+        changes = {"compiler/corpus/floor.tsv": {"base_text": "a\n", "head_text": "b\n"},
+                   "scripts/check_derived.py": {"base_text": "x", "head_text": "y"}}
+        self.assertEqual(check_derived.judged(changes), [])
+
+    def test_the_floor_alone_is_still_refused(self):
+        changes = {"compiler/corpus/floor.tsv": {"base_text": "a\n", "head_text": "b\n"}}
+        problems = check_derived.judged(changes)
+        self.assertTrue(any("is written on master" in problem for problem in problems), problems)
+
+    def test_a_carried_rung_that_is_not_the_derived_one_is_refused(self):
+        """The licence buys the file, not the number: 2 where the tree derives 1 is refused."""
+        root = self.stage(floor=2)
+        problems = check_derived.published_problems(
+            root, publisher=False, floor_only=True,
+            changes={"compiler/corpus/floor.tsv": {"base_text": "a\n", "head_text": "b\n"},
+                     "scripts/check_derived.py": {"base_text": "x", "head_text": "y"}})
+        self.assertTrue(any("has to be the one --raise-floors derives" in problem for problem in problems),
+                        problems)
+
+    def test_a_carried_rung_that_is_the_derived_one_is_quiet(self):
+        root = self.stage(floor=1)
+        problems = check_derived.published_problems(
+            root, publisher=False, floor_only=True,
+            changes={"compiler/corpus/floor.tsv": {"base_text": "a\n", "head_text": "b\n"},
+                     "scripts/check_derived.py": {"base_text": "x", "head_text": "y"}})
+        self.assertEqual(problems, [])
+
+
 if __name__ == "__main__":
     unittest.main()
