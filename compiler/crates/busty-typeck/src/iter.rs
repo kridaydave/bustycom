@@ -501,11 +501,29 @@ impl<'a> Checker<'a> {
         // refuses. `into_iter()` is the same kind of name in the other direction:
         // it is rustc's `E0507`, and a borrowed walk would hand `&T` where rustc
         // refuses the program.
-        if name == "iter" {
+        // The sequence's own names take the same door: `first`, `last`,
+        // `as_slice` and `to_vec` are declared on `[T]`, reached through the same
+        // `Deref`, and the view they read is the same place. They are borrows
+        // (and one copy), so a handle a program holds answers them exactly where
+        // `iter` does; a receiver the expression *builds* still has no place and
+        // falls through to the refusal that names that.
+        if args.is_empty() && written.is_empty() && matches!(name, "iter" | "first" | "last" | "as_slice" | "to_vec") {
             if let Some((place, target)) = self.behind_smart_pointer(&receiver) {
                 if matches!(self.representative(target), Ty::Slice { .. } | Ty::Array { .. } | Ty::Vec { .. }) {
-                    let value = TExpr { ty: target, span, kind: TExprKind::Read { place } };
-                    return self.iter_value_call(value, name, written, args, span, expected);
+                    let value = TExpr { ty: target, span, kind: TExprKind::Read { place: place.clone() } };
+                    if name == "iter" {
+                        return self.iter_value_call(value, name, written, args, span, expected);
+                    }
+                    // A `Vec`'s four are answered from its own three words, the
+                    // same call the vector's dispatch makes on a receiver written
+                    // as one (`whole_sequence_call`); the element type is the row's.
+                    let answered = match self.representative(target) {
+                        Ty::Vec { elem } => Some(self.whole_sequence_call(name, place, elem, target, span)?),
+                        _ => self.slice_sequence_call(name, value, span)?,
+                    };
+                    if let Some(answered) = answered {
+                        return Ok(Some(answered));
+                    }
                 }
             }
         }
@@ -1107,18 +1125,58 @@ match name.as_str() {
     /// (`Rc::new(vec![…]).iter()`) has no place: the view would borrow a value
     /// whose only owner dies with the statement, which is why rustc refuses the
     /// same shape at a `for` head.
+    ///
+    /// Every layer between the receiver and the sequence is peeled: a written
+    /// reference (`&Rc<Vec<T>>`, which names the handle), a `Box` (whose level is
+    /// the read alone, and whose `[T]` is a `BoxSlice` rather than a `Box`), and
+    /// the standard library's counted pointers. `Rc<Box<Vec<T>>>` is a handle
+    /// around a box, and the walk is `(**self.inner)`, so the levels compose
+    /// exactly as the box steps of the method lookup do.
     fn behind_smart_pointer(&self, value: &TExpr) -> Option<(TPlace, Ty)> {
-        let (word, target) = self.smart_pointer_word(self.representative(value.ty))?;
         let mut place = match &value.kind {
             TExprKind::Local(local) => place(*local),
             TExprKind::Read { place } => place.clone(),
             _ => return None,
         };
-        let (def, _) = self.decompose(self.representative(value.ty))?;
-        let slot = self.layout_index(def, 0, word)?;
-        place.projections.push(TProjection::Field(slot));
-        place.projections.push(TProjection::Deref);
-        Some((place, target))
+        let mut ty = self.representative(value.ty);
+        // A receiver that already *is* the sequence answers nothing here: the
+        // caller's own dispatch is the one that reads it, and naming the same
+        // place back would be the recursion this door exists to feed.
+        let mut peeled = 0usize;
+        for _ in 0..3 {
+            match ty {
+                Ty::Slice { .. } | Ty::Vec { .. } | Ty::Array { .. } if peeled > 0 => return Some((place, ty)),
+                Ty::Slice { .. } | Ty::Vec { .. } | Ty::Array { .. } => return None,
+                // A boxed slice is its pair of words behind the box, so its level
+                // is the read and the sequence is the slice those words name.
+                Ty::BoxSlice { elem } => {
+                    place.projections.push(TProjection::Deref);
+                    peeled += 1;
+                    return Some((place, Ty::Slice { elem, mutable: false, raw: false }));
+                }
+                _ => {}
+            }
+            if let Some(pointee) = self.reference_pointee(ty) {
+                place.projections.push(TProjection::Deref);
+                peeled += 1;
+                ty = self.representative(pointee);
+                continue;
+            }
+            if let Ty::Box(id) = ty {
+                ty = self.representative(self.store.pointee_of(id)?);
+                place.projections.push(TProjection::Deref);
+                peeled += 1;
+                continue;
+            }
+            let (word, target) = self.smart_pointer_word(ty)?;
+            let (def, _) = self.decompose(ty)?;
+            let slot = self.layout_index(def, 0, word)?;
+            place.projections.push(TProjection::Field(slot));
+            place.projections.push(TProjection::Deref);
+            peeled += 1;
+            ty = self.representative(target);
+        }
+        None
     }
 
     /// A vector as a source: borrowed through a slice, so a chain never takes the
