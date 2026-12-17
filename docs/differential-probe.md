@@ -52,7 +52,7 @@ Each one is here because a defect of exactly that shape shipped.
 | --- | --- | --- |
 | **stdout** | the exact bytes each program prints | `"abc".chars().collect::<String>()` printing `['a','b','c']` where rustc prints `abc` (#1151) — a plausible-looking wrong answer |
 | **exit** | the status, or the signal that ended the program | a program that prints the right first line and then segfaults is a defect; #1134's `trim`, #1146's assignment and #1138's double free were all that shape |
-| **stderr** | the first *non-blank* line of the run's own stderr | a panic on the way out. The first line is skipped over blanks because a Rust panic writes `\nthread 'main' panicked at …`: the literally first line of a program that printed correct output and then aborted is the empty string, which agrees with a clean run |
+| **stderr** | the first *non-blank* line of the run's own stderr, with the panic frame's thread id masked | a panic on the way out. The first line is skipped over blanks because a Rust panic writes `\nthread 'main' (<tid>) panicked at …`: the literally first line of a program that printed correct output and then aborted is the empty string, which agrees with a clean run. The id is the process's, so no two runs print the same bytes and the mask is what lets a frame's place be compared |
 | **memory** | `definitely lost` blocks and valgrind's `ERROR SUMMARY`, per arm | #1138's double free printed correct text before aborting. Text alone called it a pass |
 
 The memory rule compares the two arms' *lost blocks* and *error counts*, never their
