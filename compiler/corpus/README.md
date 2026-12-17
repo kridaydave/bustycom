@@ -790,9 +790,23 @@ because they are runtime behaviour this layer deliberately does not implement:
   convention held by review, not a gate; `p31_index_panic` and
   `conformance/corpus/arrays/{index,range}_panic.rs` compare what the rigs can
   compare.
-- **A failed assert carries no operand values.** A failed `assert_eq!` here writes
-  `assertion \`left == right\` failed` to stderr, where rustc writes the same line
-  and then the two operands under it (`left: 2`, `right: 3`). An assert's message is
+- **A failed assert writes rustc's text.** `assert_eq!` and `assert_ne!` write
+  rustc's three lines — ``assertion `left == right` failed``, `  left: <Debug>`,
+  ` right: <Debug>`, with rustc's own two-space and one-space labels — for an
+  integer, a `&str`, a `String`, an `Option`, a `Vec` and a struct with a derived
+  `Debug`. A message the caller wrote joins the first line after `: `; that is
+  `assert_eq!`'s form and not `assert!`'s, whose message replaces the line the way
+  rustc's `panic!` does. Both operands are compared through references, as rustc's
+  expansion compares them, so each is evaluated once and neither is moved.
+  `compiler/crates/busty-driver/tests/assert_values.rs` compares the whole of stderr
+  with only the thread id masked, on the native encoder and the `BUSTY_BACKEND=llvm`
+  text arm; no corpus rig can, because they compare stdout and the exit status.
+  Two differences remain, neither of them in the corpus: `assert!(cond)` with no
+  message writes `assertion failed` where rustc appends the condition's own text,
+  and a panic raised inside the spliced `core` names `<core>:<line>:<col>` where
+  rustc names the library file that text came from — the marker is honest about a
+  splice, and a panic in a file the build read names that file, as rustc does.
+  An assert's message is
   a *format string with arguments*, as rustc's is: `assert!(cond, "bad {}", code)`
   and `debug_assert!(len >= n, "length {}, at least {}", len, n)` write the formatted
   text through the same sink `println!` uses and then exit 101, so

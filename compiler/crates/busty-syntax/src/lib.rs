@@ -13191,9 +13191,12 @@ const PRELUDE_MACROS: &[&str] = &[
 /// lowers rather than as source text, so nothing has to be parsed twice.
 ///
 /// The diverging macros carry a message. rustc formats its operands into the panic
-/// text; this build's panics are static strings, so an `assert_eq!` here reports
-/// *what* failed and not the two values, a difference `compiler/corpus/README.md`
-/// names rather than one a reader discovers.
+/// text, and so does this: `assert_eq!(a, b)` writes rustc's three lines — the
+/// assertion, `  left: <a:?>`, ` right: <b:?>` — and a message the caller wrote
+/// joins the first of them after `: `. Both operands are bound to references
+/// first, as rustc's expansion binds them, so each is evaluated once and neither is
+/// moved; a literal and a borrow are the two operands read where they are written
+/// instead, which [`type_is_a_literal`] explains.
 #[cfg(feature = "syn-frontend")]
 /// Whether a message this build carries as static text holds a brace.
 ///
@@ -13560,41 +13563,24 @@ fn builtin_prelude_macro(
                 refuse(diags, format!("`{name}!` needs at least a condition"));
                 return None;
             };
-            let (failing, failed_as) = match name {
-                "assert" | "debug_assert" => {
-                    let condition = ExprTree { span, kind: ExprKind::Unary(UnOp::Not, Box::new(tree(first))) };
-                    (condition, "assertion failed")
-                }
-                _ => {
-                    let Some(second) = written.next() else {
-                        refuse(diags, format!("`{name}!` needs two operands"));
-                        return None;
-                    };
-                    let op = match name {
-                        "assert_eq" | "debug_assert_eq" => BinOp::Ne,
-                        _ => BinOp::Eq,
-                    };
-                    let condition =
-                        ExprTree { span, kind: ExprKind::Binary(op, Box::new(tree(first)), Box::new(tree(second))) };
-                    let failed_as = match op {
-                        BinOp::Ne => "assertion `left == right` failed",
-                        _ => "assertion `left != right` failed",
-                    };
-                    (condition, failed_as)
-                }
-            };
+            let compares = !matches!(name, "assert" | "debug_assert");
+            let second = if compares { written.next() } else { None };
+            if compares && second.is_none() {
+                refuse(diags, format!("`{name}!` needs two operands"));
+                return None;
+            }
             // The optional message is a *format string*, as it is in rustc: a
             // message with no placeholder carries its text and one that names
             // placeholders carries their values, which the panic sink formats the
             // way `panic!("…{}…", x)` does. `debug_assert!(V::BYTES <= 32, "vector
             // is {} bytes", n)` is the shape this exists for.
             let arguments: Vec<&syn::Expr> = written.collect();
-            let failed = match arguments.as_slice() {
-                [] => ExprTree { span, kind: ExprKind::Panic { message: failed_as.to_owned() } },
+            let (message_pieces, message_specs) = match arguments.as_slice() {
+                [] => (Vec::new(), Vec::new()),
                 [syn::Expr::Lit(syn::ExprLit { lit: syn::Lit::Str(text), .. })]
                     if !brace_in_static_message(&text.value()) =>
                 {
-                    ExprTree { span, kind: ExprKind::Panic { message: text.value() } }
+                    (vec![FmtPiece::Lit(text.value())], Vec::new())
                 }
                 [syn::Expr::Lit(syn::ExprLit { lit: syn::Lit::Str(text), .. }), values @ ..] => {
                     let format = text.value();
@@ -13602,7 +13588,7 @@ fn builtin_prelude_macro(
                     let Some((pieces, specs)) = format_pieces(&format, &values, name, from_expansion, span, diags) else {
                         return None;
                     };
-                    ExprTree { span, kind: ExprKind::Fmt(Box::new(FmtExpr { target: FmtTarget::Panic, pieces, specs })) }
+                    (pieces, specs)
                 }
                 _ => {
                     refuse(
@@ -13612,29 +13598,94 @@ fn builtin_prelude_macro(
                     return None;
                 }
             };
-            let assert = ExprKind::If(Box::new(IfExpr {
-                cond: Box::new(failing),
-                then: BodyTree {
-                    stmts: vec![StmtTree { span, form: StmtForm::Expr(failed) }],
-                    tail: None,
-                },
-                otherwise: None,
-            }));
+            // `assert!`'s own line is `assertion failed`, and a message replaces it:
+            // rustc expands `assert!(cond, "msg")` to `panic!("msg")`, whose argument
+            // is the whole of the text.
+            let Some(second) = second else {
+                let condition = ExprTree { span, kind: ExprKind::Unary(UnOp::Not, Box::new(tree(first))) };
+                let failed = if message_pieces.is_empty() {
+                    ExprTree { span, kind: ExprKind::Panic { message: "assertion failed".to_owned() } }
+                } else {
+                    ExprTree {
+                        span,
+                        kind: ExprKind::Fmt(Box::new(FmtExpr {
+                            target: FmtTarget::Panic,
+                            pieces: message_pieces,
+                            specs: message_specs,
+                        })),
+                    }
+                };
+                let assert = assert_if(span, condition, failed);
+                return Some(debug_assert_off(span, assert, name, debug_assertions));
+            };
+            let op = match name {
+                "assert_eq" | "debug_assert_eq" => BinOp::Ne,
+                _ => BinOp::Eq,
+            };
+            let head = match op {
+                BinOp::Ne => "assertion `left == right` failed",
+                _ => "assertion `left != right` failed",
+            };
+            // rustc's `assert_eq!` compares *references* to its two operands and
+            // prints both through those, so each operand is evaluated once, neither
+            // is moved, and the values written are the ones the comparison saw.
+            // These two bindings are that expansion, and the two value lines are
+            // rustc's own — `  left: ` with two spaces and ` right: ` with one —
+            // with a message the caller wrote appended to the first line.
+            //
+            // Two operands are compared and printed where they are written instead,
+            // because binding them changes what the program says. One whose type is
+            // still an unsolved literal: `&4` fixes the literal at the `&`, and the
+            // comparison against a typed operand then refuses `assert_eq!(v.len(),
+            // 2)`, which rustc accepts. And a borrow — `assert_eq!(&v[..], &w[..])`
+            // is compared as the program wrote it, where `&&v[..]` would be a borrow
+            // of a temporary. Both cost a second look at something with no side
+            // effect and no move in it, and nothing else.
+            let mut stmts: Vec<StmtTree> = Vec::new();
+            let mut operand = |value: ExprTree, binding: &str, stmts: &mut Vec<StmtTree>| match type_is_a_literal(&value)
+                || matches!(value.kind, ExprKind::Ref { .. })
+            {
+                true => (value.clone(), value),
+                false => {
+                    stmts.push(bind_reference(binding, value, span));
+                    let read = local_path(binding, span);
+                    (deref_of(read.clone()), read)
+                }
+            };
+            let (left_compared, left_written) = operand(tree(first), ASSERT_LEFT, &mut stmts);
+            let (right_compared, right_written) = operand(tree(second), ASSERT_RIGHT, &mut stmts);
+            let mut pieces = vec![FmtPiece::Lit(head.to_owned())];
+            let mut specs = Vec::new();
+            if !message_pieces.is_empty() {
+                pieces.push(FmtPiece::Lit(": ".to_owned()));
+                pieces.extend(message_pieces);
+                specs.extend(message_specs);
+            }
+            for (label, written) in [(ASSERT_LEFT_LABEL, left_written), (ASSERT_RIGHT_LABEL, right_written)] {
+                pieces.push(FmtPiece::Lit(label.to_owned()));
+                pieces.push(FmtPiece::Arg { expr: written, debug: true });
+                specs.push(FmtSpec { kind: FmtKind::Debug, debug: true, ..FmtSpec::default() });
+            }
+            let failed = ExprTree {
+                span,
+                kind: ExprKind::Fmt(Box::new(FmtExpr { target: FmtTarget::Panic, pieces, specs })),
+            };
+            let condition = ExprTree {
+                span,
+                kind: ExprKind::Binary(op, Box::new(left_compared), Box::new(right_compared)),
+            };
+            let assert = ExprTree {
+                span,
+                kind: ExprKind::Block(Box::new(BodyTree {
+                    stmts,
+                    tail: Some(Box::new(assert_if(span, condition, failed))),
+                })),
+            };
             // `debug_assert!` and its two siblings are compiled out under
             // `-C debug-assertions=off`, as rustc's are: the check stays written
             // out (so its condition and its message are still checked, which rustc
             // does too) under a condition this build knows is false.
-            if name.starts_with("debug_assert") && !debug_assertions {
-                return Some(ExprKind::If(Box::new(IfExpr {
-                    cond: Box::new(ExprTree { span, kind: ExprKind::Bool(false) }),
-                    then: BodyTree {
-                        stmts: vec![StmtTree { span, form: StmtForm::Expr(ExprTree { span, kind: assert }) }],
-                        tail: None,
-                    },
-                    otherwise: None,
-                })));
-            }
-            Some(assert)
+            return Some(debug_assert_off(span, assert, name, debug_assertions));
         }
     }
 }
@@ -13648,6 +13699,119 @@ fn kind_name(kind: &ExprKind) -> String {
         ExprKind::NotAValue => "an assignment to a non-place".to_owned(),
         _ => "this expression".to_owned(),
     }
+}
+
+/// What an `assert_eq!` calls the two operands it bound: rustc's expansion names
+/// them `left_val` and `right_val` in its own syntax context, and this build has
+/// no contexts, so the names are ones a program does not write.
+#[cfg(feature = "syn-frontend")]
+const ASSERT_LEFT: &str = "__busty_assert_left";
+#[cfg(feature = "syn-frontend")]
+const ASSERT_RIGHT: &str = "__busty_assert_right";
+
+/// The text before each operand's value: rustc's own two lines, `  left: ` with two
+/// spaces and ` right: ` with one, so the columns line up under the `l` and `r` of
+/// `left == right`.
+#[cfg(feature = "syn-frontend")]
+const ASSERT_LEFT_LABEL: &str = "\n  left: ";
+#[cfg(feature = "syn-frontend")]
+const ASSERT_RIGHT_LABEL: &str = "\n right: ";
+
+/// A name the expansion itself bound, read back as the place it is.
+#[cfg(feature = "syn-frontend")]
+fn local_path(name: &str, span: Span) -> ExprTree {
+    ExprTree { span, kind: ExprKind::Path(Box::new(PathExpr { segments: vec![name.to_owned()], type_args: Vec::new(), span })) }
+}
+
+/// `*place`: the value a name the expansion bound to a reference points at. The
+/// comparison reads the operands through it, the way rustc's `*left_val ==
+/// *right_val` does, so a program's own `PartialEq` is the one that decides.
+#[cfg(feature = "syn-frontend")]
+fn deref_of(place: ExprTree) -> ExprTree {
+    ExprTree { span: place.span, kind: ExprKind::Unary(UnOp::Deref, Box::new(place)) }
+}
+
+/// Whether an expression's own type is still an unsolved integer or float literal —
+/// `4`, `-2`, `2 + 2`, `if c { 1 } else { 2 }` — which only the comparison it takes
+/// part in settles.
+///
+/// This build fixes such a literal where it is written: a reference to it is
+/// `&i32`, so `assert_eq!(v.len(), 2)` compared through two bindings would refuse
+/// the `usize` against an `i32`, a program rustc accepts. An operand like this is
+/// therefore compared where it is written, which is where rustc's own expansion
+/// sees it too.
+#[cfg(feature = "syn-frontend")]
+fn type_is_a_literal(expr: &ExprTree) -> bool {
+    match &expr.kind {
+        ExprKind::Int { suffix: None, .. } | ExprKind::Float { suffix: None, .. } => true,
+        ExprKind::Unary(UnOp::Neg, inner) => type_is_a_literal(inner),
+        ExprKind::Binary(op, left, right) => {
+            matches!(
+                op,
+                BinOp::Add
+                    | BinOp::Sub
+                    | BinOp::Mul
+                    | BinOp::Div
+                    | BinOp::Rem
+                    | BinOp::BitAnd
+                    | BinOp::BitOr
+                    | BinOp::BitXor
+                    | BinOp::Shl
+                    | BinOp::Shr
+            ) && type_is_a_literal(left)
+                && type_is_a_literal(right)
+        }
+        ExprKind::If(payload) => {
+            payload.then.tail.as_deref().is_some_and(type_is_a_literal)
+                && payload.otherwise.as_deref().is_some_and(type_is_a_literal)
+        }
+        ExprKind::Block(body) => body.tail.as_deref().is_some_and(type_is_a_literal),
+        _ => false,
+    }
+}
+
+/// `let <name> = &<value>;`, the binding rustc's `assert_eq!` makes of an operand.
+#[cfg(feature = "syn-frontend")]
+fn bind_reference(name: &str, value: ExprTree, span: Span) -> StmtTree {
+    let reference = ExprTree { span, kind: ExprKind::Ref { mutable: false, inner: Box::new(value) } };
+    StmtTree {
+        span,
+        form: StmtForm::Let(Box::new(LetStmt { name: name.to_owned(), name_span: span, mutable: false, ty: None, init: Some(reference) })),
+    }
+}
+
+/// `if !condition { failed }`, the shape every assert's failure takes.
+#[cfg(feature = "syn-frontend")]
+fn assert_if(span: Span, condition: ExprTree, failed: ExprTree) -> ExprTree {
+    ExprTree {
+        span,
+        kind: ExprKind::If(Box::new(IfExpr {
+            cond: Box::new(condition),
+            then: BodyTree {
+                stmts: vec![StmtTree { span, form: StmtForm::Expr(failed) }],
+                tail: None,
+            },
+            otherwise: None,
+        })),
+    }
+}
+
+/// `debug_assert*` under `-C debug-assertions=off`: the check stays written out —
+/// so its condition and its message are still checked, which rustc does too — under
+/// a condition this build knows is false.
+#[cfg(feature = "syn-frontend")]
+fn debug_assert_off(span: Span, assert: ExprTree, name: &str, debug_assertions: bool) -> ExprKind {
+    if !name.starts_with("debug_assert") || debug_assertions {
+        return assert.kind;
+    }
+    ExprKind::If(Box::new(IfExpr {
+        cond: Box::new(ExprTree { span, kind: ExprKind::Bool(false) }),
+        then: BodyTree {
+            stmts: vec![StmtTree { span, form: StmtForm::Expr(assert) }],
+            tail: None,
+        },
+        otherwise: None,
+    }))
 }
 
 #[cfg(all(test, feature = "syn-frontend"))]
