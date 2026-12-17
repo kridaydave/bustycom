@@ -82,7 +82,12 @@ pub(crate) fn ty(out: &mut String, item: &CodegenItem<'_>, ty: Ty) {
                 out.push_str(" }");
             }
         }
-        Ty::FnPtr(_) | Ty::FnItem(_) | Ty::Ptr(_) | Ty::Box(_) => out.push_str("ptr"),
+        // A smart pointer's own word is the block's address, except where the
+        // pointee has no size: `Arc<dyn Trait>` holds that address beside the
+        // table the coercion chose, the same two words `size_of`'s own `Ty::Ptr`
+        // arm measures at 16.
+        Ty::Ptr(row) => out.push_str(fat_pointee(item, row).then_some("{ ptr, ptr }").unwrap_or("ptr")),
+        Ty::FnPtr(_) | Ty::FnItem(_) | Ty::Box(_) => out.push_str("ptr"),
         Ty::RefTo { .. } => out.push_str("ptr"),
         // The raw pointer beside it: `*const CStr` is the same pair.
         Ty::RawPtr { .. } => out.push_str(fat_ref(item, ty).then_some("{ ptr, i64 }").unwrap_or("ptr")),
@@ -164,6 +169,12 @@ pub(crate) fn fat_ref(item: &CodegenItem<'_>, ty: Ty) -> bool {
         Ty::RawPtr { elem, .. } => elem.inline().is_some_and(|pointee| busty_store::no_size(pointee, item.layouts)),
         _ => false,
     }
+}
+
+/// Whether a smart pointer's pointee is one of the two with no size — an object
+/// or a `str` — which is the pair of words [`busty_store::size_of`] gives it.
+pub(crate) fn fat_pointee(item: &CodegenItem<'_>, row: u32) -> bool {
+    matches!(item.pointees.get(row as usize).copied(), Some(Ty::DynPointee { .. } | Ty::StrPointee))
 }
 
 /// Whether `ty` has no LLVM type at all — `llvm()` answers `void` for it.

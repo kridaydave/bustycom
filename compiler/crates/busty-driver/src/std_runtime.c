@@ -1787,6 +1787,13 @@ __attribute__((noreturn)) void busty_catch_longjmp(busty_catch *record) {
  * what makes a borrowed text key the same table entry as the text itself. */
 #define BUSTY_BTREE_TEXT_REF 0x40
 
+/* A key of this crate's own type: the table orders it by calling `cmp`, the
+ * method the key's `#[derive(Ord)]` wrote, instead of reading the key's bytes.
+ * The comparator answers -1, 0 or 1 from the key's own `<` and `==` — the walk
+ * `Ord::cmp` makes — and its signature is `long (*)(const void *, const void *)`,
+ * `long` because the compiler's `i64` is this build's LP64 machine word. */
+#define BUSTY_BTREE_USER 0x100
+
 /* A `BTreeMap`, as a sorted array: `kind` is the key's scalar width in bytes
  * (`BTreeMap` over a `bool`/`char`/integer key), `BUSTY_BTREE_TEXT` for a
  * `&str` or `String` key, whose content orders it, or `BUSTY_BTREE_TEXT_REF`
@@ -1817,6 +1824,9 @@ typedef struct {
      * `&String` key borrows the whole string, and a scalar key holds nothing, so
      * all three are created with this clear. */
     int owned;
+    /* The comparator a `BUSTY_BTREE_USER` table orders by, and NULL for every
+     * table whose keys this build compares itself. */
+    long (*cmp)(const void *, const void *);
     unsigned char *keys;
     unsigned char *vals;
 } busty_btree;
@@ -1872,6 +1882,10 @@ static int busty_btree_cmp_scalar(const unsigned char *a, const unsigned char *b
 }
 
 static int busty_btree_cmp(const busty_btree *m, const unsigned char *a, const unsigned char *b) {
+    if (m->kind == BUSTY_BTREE_USER) {
+        long order = m->cmp(a, b);
+        return order < 0 ? -1 : (order > 0 ? 1 : 0);
+    }
     int through_a_pointer = m->kind == BUSTY_BTREE_TEXT_REF;
     if (m->kind == BUSTY_BTREE_TEXT || through_a_pointer) {
         const unsigned char *ta = a;
@@ -1932,7 +1946,17 @@ static size_t busty_btree_at(const busty_btree *m, const void *key, int *found) 
     return lo;
 }
 
+void *busty_btree_new_with_cmp(size_t ksize, size_t vsize, size_t kind, long owned, void *cmp);
+
 void *busty_btree_new(size_t ksize, size_t vsize, size_t kind, long owned) {
+    return busty_btree_new_with_cmp(ksize, vsize, kind, owned, NULL);
+}
+
+/* The same block, ordered by a comparator the caller owns. The two entry points
+ * are separate rather than one five-argument function so that an object compiled
+ * before a user-typed key existed — its call site has four arguments — keeps
+ * calling the shape it was compiled against. */
+void *busty_btree_new_with_cmp(size_t ksize, size_t vsize, size_t kind, long owned, void *cmp) {
     busty_btree *m = (busty_btree *)busty_std_alloc(sizeof(busty_btree));
     m->len = 0;
     m->cap = 0;
@@ -1940,6 +1964,7 @@ void *busty_btree_new(size_t ksize, size_t vsize, size_t kind, long owned) {
     m->vsize = vsize;
     m->kind = kind;
     m->owned = owned != 0;
+    m->cmp = (long (*)(const void *, const void *))cmp;
     m->keys = NULL;
     m->vals = NULL;
     return m;

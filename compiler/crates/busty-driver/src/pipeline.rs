@@ -6739,6 +6739,10 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
                 builders: true,
                 scalar_rows: true,
                 text: true,
+                // The expander this compiler generates into the crate names the
+                // surface (`crate::__busty_proc_macro_crate::TokenStream`), so a
+                // proc-macro build cannot lack it however little its own text says.
+                proc_macro: true,
                 ..wants
             },
             false => wants,
@@ -7321,6 +7325,24 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
     let mut instances_seen = 0usize;
     let mut codegen_instances_seen = resolution.instances.len();
     let mut intrinsics_index: busty_codegen::ByDef<String> = intrinsics.iter().cloned().collect();
+    // The three functions a proc-macro build exports for its loader. Their symbol is
+    // their own name rather than this crate's mangling, because a loader reads them
+    // out of the dynamic symbol table by the names in `crate::prelude` — a mangled
+    // name is a def id, and a def id is not something outside the crate can know.
+    // Nothing in the crate calls any of them, so no call site has to agree.
+    let proc_macro_exports: Vec<(busty_store::DefId, &str)> = match proc_macro_build {
+        true => [
+            crate::prelude::PROC_MACRO_PUT_SYMBOL,
+            crate::prelude::PROC_MACRO_EXPAND_SYMBOL,
+            crate::prelude::PROC_MACRO_ANSWER_SYMBOL,
+        ]
+        .iter()
+        .filter_map(|name| {
+            resolution.lookup_value(&s.store, busty_resolve::CRATE_ROOT, name).map(|def| (def, *name))
+        })
+        .collect(),
+        false => Vec::new(),
+    };
     // Only the `ByDef` indexes live here, seeded straight from the resolver's
     // tables: the `Vec` twins (`builtin_adts`, `instance_args`, `drops`) were
     // read by nobody once the indexes existed, and at `tier:100k` scale they
@@ -7717,7 +7739,10 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
         let instance_args = &resolution.instances;
         let symbol = match resolution.main == Some(job.instance) {
             true => "main".to_owned(),
-            false => busty_codegen::item_symbol(&prefix, job.instance),
+            false => match proc_macro_exports.iter().find(|(def, _)| *def == job.instance) {
+                Some((_, name)) => (*name).to_owned(),
+                None => busty_codegen::item_symbol(&prefix, job.instance),
+            },
         };
         let codegen_item = CodegenItem {
             def: job.instance,
@@ -9675,21 +9700,37 @@ fn collect_tests(items: &[ItemTree], prefix: &mut Vec<String>, out: &mut Vec<(St
 /// The table lives in the crate as a string literal a `pub fn` reads, because a
 /// `static` is emitted only when something reaches it: a literal nothing reads is
 /// a table the loader would scan for and not find.
+///
+/// ## The expander a loader calls
+///
+/// The table says *what* this crate declares; a loader also has to be able to ask
+/// for an expansion, and a `bustc` dylib speaks no `proc_macro` bridge. So this
+/// also writes the two functions `busty-macro-host` calls by name
+/// (`crate::prelude::{PROC_MACRO_EXPAND_SYMBOL, PROC_MACRO_ANSWER_SYMBOL}`): one
+/// takes the derive's name and the item's tokens as `(pointer, length)` pairs,
+/// dispatches on the name to the function that expands it, and leaves the answer
+/// in a static buffer; the other hands that buffer back one byte at a time. The
+/// signatures are all `usize` because `extern "C"` functions are refused by this
+/// build, so the ABI is this compiler's own and is stated rather than inherited.
+///
+/// One `pub` wrapper per derive goes into that derive's own module, because a
+/// `#[proc_macro_derive]` function is private as often as not and a root-level
+/// dispatcher could not name it. That is the same crossing the test harness makes.
 fn append_proc_macro_registration(s: &mut Session, items: &mut Vec<ItemTree>, inv: &Invocation) -> bool {
     if !inv.crate_types.iter().any(|kind| matches!(kind, crate::cli::CrateType::ProcMacro)) {
         return true;
     }
-    let mut declared: Vec<(String, Vec<String>)> = Vec::new();
-    collect_proc_macro_derives(items, &mut declared);
+    let mut declared: Vec<ProcMacroDecl> = Vec::new();
+    collect_proc_macro_derives(items, &mut Vec::new(), &mut declared);
     if declared.is_empty() {
         return true;
     }
     let mut table = String::from(crate::prelude::PROC_MACRO_DECLS_MARKER);
     table.push('\n');
-    for (name, helpers) in &declared {
-        table.push_str(name);
+    for decl in &declared {
+        table.push_str(&decl.name);
         table.push_str("|derive|");
-        table.push_str(&helpers.join(","));
+        table.push_str(&decl.helpers.join(","));
         table.push('\n');
     }
     table.push_str(crate::prelude::PROC_MACRO_DECLS_END);
@@ -9705,13 +9746,14 @@ fn append_proc_macro_registration(s: &mut Session, items: &mut Vec<ItemTree>, in
             other => escaped.push(other),
         }
     }
-    let source = format!(
+    let mut source = format!(
         "/// The declaration table this crate's loader reads (see `busty-macro-host`).\n\
          /// `index` is a byte offset; the answer is that byte, so the table is emitted\n\
          /// whether or not a loader ever asks.\n\
          pub fn __busty_proc_macro_decls(index: usize) -> usize {{\n    \
              crate::__busty_proc_macro_crate::table_byte(\"{escaped}\".as_bytes(), index)\n}}\n"
     );
+    source.push_str(&proc_macro_expander_source(&declared));
     let Some(file) = s.sources.add("<proc-macro-registration>".to_owned(), source.clone()) else {
         s.diags.error(Code::UNSUPPORTED, Span::DUMMY, "more than 65,535 source files");
         return false;
@@ -9721,7 +9763,158 @@ fn append_proc_macro_registration(s: &mut Session, items: &mut Vec<ItemTree>, in
     busty_syntax::census::resume();
     let Some(parsed) = parsed else { return false };
     items.extend(parsed.items);
+    // The wrappers go into the module each derive lives in, after the crate root
+    // has its dispatcher: a wrapper is `pub`, so the dispatcher's call is legal
+    // across the privacy boundary the derive's own module draws.
+    for (index, decl) in declared.iter().enumerate() {
+        let source = format!(
+            "pub fn busty_proc_macro_invoke_{index}(input: crate::__busty_proc_macro_crate::TokenStream) \
+             -> crate::__busty_proc_macro_crate::TokenStream {{\n    {}(input)\n}}\n",
+            decl.function
+        );
+        let Some(file) = s.sources.add(format!("<proc-macro-invoke-{index}>"), source.clone()) else {
+            s.diags.error(Code::UNSUPPORTED, Span::DUMMY, "more than 65,535 source files");
+            return false;
+        };
+        busty_syntax::census::pause();
+        let parsed = s.frontend.parse_file(file, &source, &mut s.diags);
+        busty_syntax::census::resume();
+        let Some(parsed) = parsed else { return false };
+        if !insert_items(items, &decl.module, parsed.items) {
+            s.diags.error(
+                Code::NOT_BUILT,
+                Span::DUMMY,
+                format!("the module of the derive `{}` was not found", decl.name),
+            );
+            return false;
+        }
+    }
     true
+}
+
+/// The crate-root half of a proc-macro build's expander: the request and answer
+/// buffers, the three functions a loader calls, and the dispatcher that calls one
+/// wrapper per declared derive.
+///
+/// The request arrives a byte at a time ([`PROC_MACRO_PUT_SYMBOL`]) rather than as
+/// a pointer: this build hands no pointer to a caller, and a buffer inside the
+/// dylib is one allocator's memory on both ends of the call. The answer leaves the
+/// same way, through [`PROC_MACRO_ANSWER_SYMBOL`].
+fn proc_macro_expander_source(declared: &[ProcMacroDecl]) -> String {
+    let capacity = crate::prelude::PROC_MACRO_ANSWER_CAPACITY;
+    let mut source = format!(
+        "/// The pending request: the derive's name followed by the item's tokens. A\n\
+         /// `static` because the loader writes it a byte at a time and nothing here\n\
+         /// hands it a pointer into the caller's memory.\n\
+         static mut BUSTY_PROC_MACRO_REQUEST: [u8; {capacity}] = [0; {capacity}];\n\
+         \n\
+         /// The last expansion's output. Read back the same way, a byte a call.\n\
+         static mut BUSTY_PROC_MACRO_ANSWER: [u8; {capacity}] = [0; {capacity}];\n\
+         \n\
+         /// Store one byte of the pending request at `index`\n\
+         /// (`crate::prelude::PROC_MACRO_PUT_SYMBOL`); `0` past the buffer.\n\
+         pub fn busty_proc_macro_put_v1(index: usize, byte: usize) -> usize {{\n    \
+             unsafe {{\n        \
+                 if index < {capacity} {{\n            \
+                     BUSTY_PROC_MACRO_REQUEST[index] = byte as u8;\n            \
+                     return 1;\n        \
+                 }}\n    \
+             }}\n    \
+             0\n\
+         }}\n\
+         \n\
+         /// The byte at `index` of the last expansion's answer, or `0` past its end\n\
+         /// (`crate::prelude::PROC_MACRO_ANSWER_SYMBOL`).\n\
+         pub fn busty_proc_macro_answer_v1(index: usize) -> usize {{\n    \
+             unsafe {{\n        \
+                 if index < {capacity} {{\n            \
+                     BUSTY_PROC_MACRO_ANSWER[index] as usize\n        \
+                 }} else {{\n            \
+                     0\n        \
+                 }}\n    \
+             }}\n\
+         }}\n\
+         \n\
+         /// Copy `text` into the answer buffer and answer its length, or the\n\
+         /// too-large sentinel when it does not fit.\n\
+         fn busty_proc_macro_stow(text: &String) -> usize {{\n    \
+             let bytes = text.as_bytes();\n    \
+             unsafe {{\n        \
+                 if bytes.len() >= {capacity} {{\n            \
+                     return {too_large};\n        \
+                 }}\n        \
+                 let mut i = 0;\n        \
+                 while i < bytes.len() {{\n            \
+                     BUSTY_PROC_MACRO_ANSWER[i] = bytes[i];\n            \
+                     i += 1;\n        \
+                 }}\n    \
+             }}\n    \
+             bytes.len()\n\
+         }}\n\
+         \n\
+         /// Whether the request's name is the one a dispatcher arm is for.\n\
+         fn busty_proc_macro_named(name_len: usize, wanted: &[u8]) -> bool {{\n    \
+             if name_len != wanted.len() {{\n        \
+                 return false;\n    \
+             }}\n    \
+             let mut i = 0;\n    \
+             while i < name_len {{\n        \
+                 if unsafe {{ BUSTY_PROC_MACRO_REQUEST[i] }} != wanted[i] {{\n            \
+                     return false;\n        \
+                 }}\n        \
+                 i += 1;\n    \
+             }}\n    \
+             true\n\
+         }}\n\
+         \n\
+         /// Expand one derive of this crate (`crate::prelude::PROC_MACRO_EXPAND_SYMBOL`):\n\
+         /// the request holds the name's `name_len` bytes first, then the item's\n\
+         /// `input_len` bytes. The answer is the length of the output token text, or\n\
+         /// one of the sentinels in `crate::prelude`. Every position is `usize`\n\
+         /// because this build refuses `extern \"C\"` functions.\n\
+         pub fn busty_proc_macro_expand_v1(name_len: usize, input_len: usize) -> usize {{\n    \
+             let bytes: &[u8] = unsafe {{ &BUSTY_PROC_MACRO_REQUEST[name_len..name_len + input_len] }};\n    \
+             let text = match core::str::from_utf8(bytes) {{\n        \
+                 Ok(text) => text,\n        \
+                 Err(_) => return {bad_input},\n    \
+             }};\n    \
+             let stream = match crate::__busty_proc_macro_crate::TokenStream::from_str_checked(text) {{\n        \
+                 Ok(stream) => stream,\n        \
+                 Err(_) => return {bad_input},\n    \
+             }};\n",
+        too_large = crate::prelude::PROC_MACRO_TOO_LARGE,
+        bad_input = crate::prelude::PROC_MACRO_BAD_INPUT,
+    );
+    for (index, decl) in declared.iter().enumerate() {
+        // The wrapper is in the derive's own module, so the call is written with the
+        // same path the wrapper was inserted at.
+        let mut invoke = String::from("crate");
+        for segment in &decl.module {
+            invoke.push_str("::");
+            invoke.push_str(segment);
+        }
+        invoke.push_str(&format!("::busty_proc_macro_invoke_{index}"));
+        source.push_str(&format!(
+            "    if busty_proc_macro_named(name_len, b\"{}\") {{\n        \
+                 let answer = format!(\"{{}}\", {invoke}(stream));\n        \
+                 return busty_proc_macro_stow(&answer);\n    \
+             }}\n",
+            decl.name
+        ));
+    }
+    source.push_str(&format!("    {}\n}}\n", crate::prelude::PROC_MACRO_NO_SUCH_MACRO));
+    source
+}
+
+/// One `#[proc_macro_derive]` a crate declares: the name it is invoked by, its
+/// helper attributes, and where the function that expands it lives.
+struct ProcMacroDecl {
+    name: String,
+    helpers: Vec<String>,
+    /// The module path to the function, empty at the crate root.
+    module: Vec<String>,
+    /// The expanding function's own name, which the wrapper in its module calls.
+    function: String,
 }
 
 /// Every `#[proc_macro_derive(Name, attributes(…))]` a crate declares, in item
@@ -9729,7 +9922,7 @@ fn append_proc_macro_registration(s: &mut Session, items: &mut Vec<ItemTree>, in
 /// (`busty_resolve::proc_macro_derive_spec`), and a malformed one is skipped here
 /// because [`busty_resolve`] reports it when the item is registered: a diagnostic
 /// written twice for one mistake is a mistake reported twice.
-fn collect_proc_macro_derives(items: &[ItemTree], out: &mut Vec<(String, Vec<String>)>) {
+fn collect_proc_macro_derives(items: &[ItemTree], prefix: &mut Vec<String>, out: &mut Vec<ProcMacroDecl>) {
     for item in items {
         match &item.data {
             ItemData::Fn(function) => {
@@ -9737,14 +9930,23 @@ fn collect_proc_macro_derives(items: &[ItemTree], out: &mut Vec<(String, Vec<Str
                     if attr.path != "proc_macro_derive" {
                         continue;
                     }
-                    if let Ok(spec) = busty_resolve::proc_macro_derive_spec(attr) {
-                        out.push(spec);
+                    if let Ok((name, helpers)) = busty_resolve::proc_macro_derive_spec(attr) {
+                        out.push(ProcMacroDecl {
+                            name,
+                            helpers,
+                            module: prefix.clone(),
+                            function: function.name.clone(),
+                        });
                     }
                 }
             }
-            ItemData::Mod(module) => if let Some(inner) = &module.items {
-                collect_proc_macro_derives(inner, out)
-            },
+            ItemData::Mod(module) => {
+                if let Some(inner) = &module.items {
+                    prefix.push(module.name.clone());
+                    collect_proc_macro_derives(inner, prefix, out);
+                    prefix.pop();
+                }
+            }
             _ => {}
         }
     }

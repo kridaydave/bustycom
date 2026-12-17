@@ -966,14 +966,15 @@ pub use crate::std::result::Result;
 pub struct PoisonError {
 code: i32,
 }
-pub struct Arc<T> {
+pub struct Arc<T: ?Sized> {
 p: __ptr<T>,
 }
 // The word is the block's address and the value is that block's first
 // field, so the target of the dereference is the pointer's own pointee.
-// `T` is sized here: this build has no `?Sized` relaxation to write, so
-// `Arc<str>` and `Arc<[u8]>` are types it cannot name.
-impl<T> core::ops::Deref for Arc<T> {
+// The handle is `?Sized` because the pointee may be a trait object:
+// `Arc<dyn Speak>` holds its block's address beside the table the coercion
+// chose, and the deref reads the value through that pair.
+impl<T: ?Sized> core::ops::Deref for Arc<T> {
 type Target = T;
 fn deref(&self) -> &T {
 &*self.p
@@ -2096,13 +2097,14 @@ pub mod rc {
 /// builtin reading of the bare name would make the signature and the
 /// constructor two different types.
 pub use crate::std::option::Option as UpgradeResult;
-pub struct Rc<T> {
+pub struct Rc<T: ?Sized> {
 p: __ptr<T>,
 }
 // The word is the block's address and the value is that block's first
 // field, so the target of the dereference is the pointer's own pointee —
-// the same arrangement `Arc` has.
-impl<T> core::ops::Deref for Rc<T> {
+// the same arrangement `Arc` has, and `?Sized` for the same reason: the
+// pointee may be a trait object.
+impl<T: ?Sized> core::ops::Deref for Rc<T> {
 type Target = T;
 fn deref(&self) -> &T {
 &*self.p
@@ -7328,6 +7330,47 @@ pub fn names_proc_macro<'a>(texts: impl Iterator<Item = &'a str>) -> bool {
 pub const PROC_MACRO_DECLS_MARKER: &str = "__busty_proc_macro_decls_v1__";
 pub const PROC_MACRO_DECLS_END: &str = ".end";
 
+/// The three symbols a `bustc`-built proc-macro dylib exports for a loader, and the
+/// words an expansion answers with.
+///
+/// The declaration table above says *what* the crate declares; these are *how* one
+/// is expanded. A `bustc` dylib speaks no `proc_macro` bridge — that is rustc's own
+/// client ABI — so the compiler generates an expander into every proc-macro crate it
+/// builds and the host calls that by name:
+///
+/// - [`PROC_MACRO_PUT_SYMBOL`], `fn(usize, usize) -> usize`: store one byte of the
+///   pending request, a byte at a time, in a buffer inside the dylib. The request is
+///   the derive's name followed by the item's tokens.
+/// - [`PROC_MACRO_EXPAND_SYMBOL`], `fn(usize, usize) -> usize`: expand the derive
+///   named by the request's first `usize` bytes over the `usize` bytes after it,
+///   answering the length of the output token text or one of the sentinels below.
+/// - [`PROC_MACRO_ANSWER_SYMBOL`], `fn(usize) -> usize`: the byte at an index of
+///   that output, `0` past its end.
+///
+/// Every argument is a `usize` because this build refuses `extern "C"` functions:
+/// the ABI is this compiler's own, scalar-only by construction and documented here
+/// rather than inherited from a header. Bytes cross one `usize` at a time in both
+/// directions rather than as a pointer, because a pointer handed to the loader would
+/// be memory two allocators disagree about, and this build hands none out.
+/// `busty-macro-host` holds the same spellings, and a test holds the two equal.
+pub const PROC_MACRO_PUT_SYMBOL: &str = "busty_proc_macro_put_v1";
+pub const PROC_MACRO_EXPAND_SYMBOL: &str = "busty_proc_macro_expand_v1";
+pub const PROC_MACRO_ANSWER_SYMBOL: &str = "busty_proc_macro_answer_v1";
+/// The answer's length when the crate declares no derive by the name it was asked
+/// for. The host has already filtered on the declaration table, so this is the
+/// dylib and the table disagreeing.
+pub const PROC_MACRO_NO_SUCH_MACRO: usize = usize::MAX;
+/// The answer's length when the item's tokens do not lex, so the derive was never
+/// called. The compiler produced those tokens, so this is a compiler bug answered
+/// as a refusal rather than a panic.
+pub const PROC_MACRO_BAD_INPUT: usize = usize::MAX - 1;
+/// The answer's length when the expansion is longer than the answer buffer.
+pub const PROC_MACRO_TOO_LARGE: usize = usize::MAX - 2;
+/// The request and answer buffers' capacity, and the largest expansion this build
+/// carries back. One less than 65,536 because an array with more elements than that
+/// has no layout in this backend.
+pub const PROC_MACRO_ANSWER_CAPACITY: usize = 65535;
+
 /// The `proc_macro` surface a crate is spliced with.
 ///
 /// A proc-macro build **is** the macro: its functions run inside an expansion, so
@@ -9598,7 +9641,7 @@ mod tests {
         let without = source(&[]);
         assert!(!without.contains("fn __busty_weak_upgrade"), "`rc` was spliced for a crate that names nothing");
         let with = source(&["rc"]);
-        assert!(with.contains("pub struct Rc<T>"), "`rc` is in the demand list but its text did not splice");
+        assert!(with.contains("pub struct Rc<T: ?Sized>"), "`rc` is in the demand list but its text did not splice");
         assert!(with.contains("pub struct Weak<T>"), "`rc` spliced without `Weak`");
         assert!(with.len() > without.len());
     }

@@ -328,17 +328,55 @@ a `bustc` dylib exports no such symbol and could not, because the bridge is rust
 own client ABI. So a `bustc`-built dylib loads, and `macros()` lists its derives with
 their helper attributes.
 
-**Expansion is not wired yet, and the refusal says so.** `expand_derive` answers
-`host/bustc-abi` for a `bustc`-built crate: calling the crate's expander needs an
-entry point the loader can name, and the generated one is emitted `internal` under a
-def-id symbol — there is no exported-name channel for it yet. Two walls stand behind
-that one: `extern "C"` functions are refused by this build, so the entry point's ABI
-has to be scalar-only and documented. The buffer is not a wall any more:
-`core::slice::from_raw_parts` is built, so a caller's bytes are a slice the callee
-can read rather than a length walked by pointer arithmetic. The surface itself is exercised inside the dylib today: the derive's body
-typechecks against real token trees and would read its own input, which is what
-`compiler/crates/busty-driver/tests/proc_macro_crate.rs` builds and what the crate
-`compiler/slice/derive` will be built with once the call path exists.
+**Expansion runs through three entry points the compiler generates into the dylib.**
+The table says what the crate declares; a loader also has to be able to ask for an
+expansion, and rustc's channel for that — a declaration symbol whose entries speak
+the bridge's client ABI — is the one thing a `bustc` dylib cannot carry. So the
+registration writes three `pub fn`s, each exported under its own name rather than
+under this crate's mangling (`crate::prelude::PROC_MACRO_{PUT,EXPAND,ANSWER}_SYMBOL`,
+and a test holds the two spellings equal):
+
+| symbol | signature | what it does |
+|---|---|---|
+| `busty_proc_macro_put_v1` | `fn(usize, usize) -> usize` | store one byte of the pending request at an index — the derive's name first, then the item's tokens |
+| `busty_proc_macro_expand_v1` | `fn(usize, usize) -> usize` | expand the derive named by the request's first `usize` bytes over the `usize` bytes after it; answer the length of the output token text, or a sentinel |
+| `busty_proc_macro_answer_v1` | `fn(usize) -> usize` | the byte at an index of that output, `0` past its end |
+
+Every argument is a `usize`, because `extern "C"` functions are refused by this
+build: the ABI is this compiler's own, scalar-only by construction, and documented
+here rather than inherited from a header. Bytes cross one call at a time in both
+directions instead of as a pointer, so every buffer stays on one allocator's side of
+the boundary — the request and answer buffers are two `static mut` arrays inside the
+dylib (65,535 bytes each: one less than the largest array this backend gives a
+layout, and `from_raw_parts` is not needed on this path at all). A dispatcher at the
+crate root reads the name, calls a `pub` wrapper generated into that derive's own
+module — a `#[proc_macro_derive]` function is private as often as not — and stows the
+answer with `Display`, which is the same text a client would send back over the
+bridge.
+
+Three answers are not a length: `usize::MAX` the table and the dylib disagree about
+the name (`host/no-such-macro`), `usize::MAX - 1` the item's tokens do not lex
+(`host/bad-input`), and `usize::MAX - 2` the expansion is longer than the buffer this
+build carries (`host/answer-too-large`). A request longer than the buffer is the same
+refusal from the writing side. An artifact that carries the table and no expander was
+built before this landing: `host/bustc-abi` names the missing symbol and says only a
+rebuild gives one.
+
+**What the four failure modes do on this path.** A derive that panics, or returns
+tokens that do not parse, or returns an item this compiler cannot compile, reaches the
+same coded refusals the bridge path does: `BUSTY004` with `host/host-exited` when the
+panic aborts the host process, `BUSTY004` naming the derive and crate when the tokens
+are not items, `BUSTY002` when the item is one the compiler cannot lower. The panic is
+the interesting one: the dylib carries this compiler's own panic machinery, which
+aborts rather than unwinds — so nothing on either side can catch it, and the process
+transport is the whole protection. In process mode the compiler reads
+`host/host-exited`; a caller that loads such a dylib in-process (the tests and the
+measurement do) dies with it. `compiler/crates/busty-driver/tests/proc_macro_crate.rs`
+pins the expansion end to end, the loader's own view of it, and the two symbol
+tables' agreement; the corpus case `proc_macro/derive_crate_dependency` is the whole
+path with no artifact built by hand — cargo compiles the dependency through `RUSTC`,
+this compiler expands it, and the program prints the name its derive read off the
+item's own tokens.
 
 ## What the next thread builds on
 
@@ -365,8 +403,15 @@ typechecks against real token trees and would read its own input, which is what
 - **The consumer fixture is `compiler/slice/derive`.** Adding a derive means adding a
   `#[proc_macro_derive]` there and a case in `tests/proc_macro_derive.rs`; the
   compiler itself does not change.
-- **Cargo cannot build the dylib with `bustc` yet.** A proc-macro crate compiles
-  with rustc, and this build invokes the consumer with rustc's `--extern
-  name=<dylib>` shape. A `cargo build` whose dependency *is* a proc-macro crate is the
-  next thing the transition needs, and it is the proc-macro compilation path, not the
-  host.
+- **Cargo builds the dylib with `bustc`, and expands it.** `-C prefer-dynamic` and
+  the bare `--extern proc_macro` are read, so a dependency declared `proc-macro =
+  true` compiles through `RUSTC` like any other crate, and the artifact it produces
+  is then handed back as `--extern name=<dylib>` for the consumer — the case
+  `proc_macro/derive_crate_dependency` is the whole path. The rig builds
+  `busty-macro-host` beside the compiler when it is missing rather than reading its
+  absence as a compiler refusal, because the gate's build step produces `bustc` alone.
+- **Two things this path does not do yet.** An attribute or function-like macro is
+  still refused by kind at its declaration, and an expansion is bounded by the
+  65,535-byte answer buffer rather than by any statement about what a macro may
+  produce. A derive that needs a span's source text still meets the same refusals the
+  bridge path has.

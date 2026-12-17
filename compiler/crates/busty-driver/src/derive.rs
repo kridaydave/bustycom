@@ -184,6 +184,7 @@ pub fn expand(shape: &Shape, derives: &[Derive]) -> Result<String, (Builtin, Ref
             }
         }
     }
+    let key = order_key(shape, &requested);
     let mut source = String::new();
     for builtin in requested {
         // One impl per derive name, in the order the source wrote them: a
@@ -203,7 +204,30 @@ pub fn expand(shape: &Shape, derives: &[Derive]) -> Result<String, (Builtin, Ref
         .map_err(|refusal| (builtin, refusal))?;
         source.push_str(&written);
     }
+    source.push_str(&key);
     Ok(source)
+}
+
+/// `impl S { fn busty_key_cmp(&self, other: &S) -> i64 }` — `-1`, `0` or `1` —
+/// when the source asked for the three derives it is written from: the order is
+/// `PartialOrd`'s and `PartialEq`'s, and a type that derives one without the
+/// other has no order to lend a table.
+///
+/// A generic type writes none: the impl's parameters would have to carry bounds
+/// this shim does not name, and a table keyed by `Wrap<T>` is refused by name
+/// instead.
+fn order_key(shape: &Shape, requested: &[Builtin]) -> String {
+    let ordered = requested.contains(&Builtin::Ord)
+        && requested.contains(&Builtin::PartialOrd)
+        && requested.contains(&Builtin::PartialEq);
+    if !ordered || !shape.generics().params.is_empty() {
+        return String::new();
+    }
+    let name = shape.name();
+    let key = busty_store::KEY_CMP;
+    format!(
+        "impl {name} {{\n    fn {key}(&self, other: &{name}) -> i64 {{\n        if self < other {{ -1 }} else {{ if self == other {{ 0 }} else {{ 1 }} }}\n    }}\n}}\n"
+    )
 }
 
 /// The impl header's generic parameters, and the type written after `for`.

@@ -316,6 +316,12 @@ impl<'a> CodegenItem<'a> {
         for block in &self.mir.blocks {
             for statement in &block.statements {
                 let rvalue = match statement {
+                    // A table created over a key of this crate's own type holds the
+                    // comparator its derive wrote, which the runtime calls.
+                    Statement::Assign(_, Rvalue::BTreeNew { cmp: Some(cmp), .. }) => {
+                        addressed.push(*cmp);
+                        continue;
+                    }
                     Statement::Assign(_, rvalue) => rvalue,
                     Statement::Store { value, .. }
                     | Statement::StoreIndex { value, .. }
@@ -323,6 +329,14 @@ impl<'a> CodegenItem<'a> {
                         if let Operand::FnAddr(def) = value {
                             addressed.push(*def);
                         }
+                        continue;
+                    }
+                    // A sort over a type of this crate calls the comparator its
+                    // derive wrote, and the call is the module's own text rather
+                    // than a `Callee` — so the address it names is taken here,
+                    // where every other address this module names is collected.
+                    Statement::VecSort { cmp: Some(cmp), .. } => {
+                        addressed.push(*cmp);
                         continue;
                     }
                     Statement::VecExtend { .. } | Statement::VecSort { .. } => continue,
@@ -917,6 +931,9 @@ impl Glues {
 fn release_can_panic(item: &CodegenItem<'_>, ty: Ty, seen: &mut Vec<DefId>) -> bool {
     match ty {
         Ty::Dyn { owned: true, .. } => true,
+        // A counted payload's destructor is the table's dropper, a `Drop::drop`
+        // this crate did not write: the ask is the object's own.
+        Ty::DynPointee { .. } => true,
         // The element's glue runs inside the loop, so an element whose own release
         // can panic can interrupt this one. A `Vec` element is never a `Vec`
         // itself: a vector of vectors is refused.
@@ -984,15 +1001,35 @@ pub fn vtable_symbol(prefix: &str, row: u32) -> String {
     format!("{prefix}.vtable_{row}")
 }
 
-/// How far into a table the first method sits: slot 0 is the dropper, so a method
-/// the resolver numbers from zero is one higher in the table. It is written once
+/// How far into a table the first method sits: slot 0 is the dropper, slot 1 the
+/// concrete type's size and slot 2 the value's own destructor — the facts rustc's
+/// `DynMetadata` keeps at the front of its table, beside the one a counted handle
+/// needs and a box does not: a drop that does not free. A method the resolver
+/// numbers from zero is therefore three higher in the table. It is written once
 /// here because the table's layout, the dispatch and the drop path all read it.
-pub const VTABLE_METHOD_OFFSET: u64 = 1;
+pub const VTABLE_METHOD_OFFSET: u64 = 3;
 
 /// The dropper a vtable's slot 0 names: it runs the concrete type's glue and then
 /// releases the allocation the object owns.
 pub fn vtable_drop_symbol(prefix: &str, row: u32) -> String {
     format!("{prefix}.vtdrop_{row}")
+}
+
+/// The word a vtable's slot 1 names: the concrete type's size, which is the one
+/// fact about a trait object's payload its handle cannot name. A counted handle
+/// counts from it — `Arc<dyn Trait>`'s counts sit at the concrete value's size
+/// rounded up, and the handle that releases the block never sees that type.
+/// rustc keeps the same fact in the same place, its `DynMetadata`'s second word.
+pub fn vtable_size_symbol(prefix: &str, row: u32) -> String {
+    format!("{prefix}.vsize_{row}")
+}
+
+/// The word a vtable's slot 2 names: the concrete type's destructor and nothing
+/// else. Slot 0's dropper also frees the object's block, which is what a `Box<dyn
+/// Trait>` wants; a counted handle's block is not the object's to free, because
+/// its two counts live in it and the last weak handle frees it.
+pub fn vtable_drop_value_symbol(prefix: &str, row: u32) -> String {
+    format!("{prefix}.vtdropval_{row}")
 }
 
 /// The linker symbol for a def, preferring the dependency's own spelling for a
@@ -2541,7 +2578,12 @@ impl LlvmBackend {
             let Some(table) = item.vtables.get(row as usize) else {
                 return Err(format!("a trait object naming vtable {row}, which is not declared"));
             };
-            let mut entries = vec![format!("ptr @{}", vtable_drop_symbol(item.prefix, row))];
+            let size_at = vtable_size_symbol(item.prefix, row);
+            let mut entries = vec![
+                format!("ptr @{}", vtable_drop_symbol(item.prefix, row)),
+                format!("ptr @{size_at}"),
+                format!("ptr @{}", vtable_drop_value_symbol(item.prefix, row)),
+            ];
             for method in &table.methods {
                 entries.push(format!("ptr @{}", symbol_of_with(item.prefix, item.externs, *method)));
             }
@@ -2571,6 +2613,27 @@ impl LlvmBackend {
             ir.push_str(&slots);
             ir.push_str(&body);
             ir.push_str("  ret void\n}\n\n");
+            // The value's own destructor, without the block: a counted handle's
+            // payload goes at the last strong count and the block at the last weak
+            // one, so the two are separate code and the table names both.
+            ir.push_str(&format!(
+                "define internal void @{}(ptr noundef %p) {{\n",
+                vtable_drop_value_symbol(item.prefix, row)
+            ));
+            let mut value_temps = TempCounter { next: 0, scratch: Vec::new(), stem: "w" };
+            let mut value_body = String::new();
+            if needs_glue(item, table.concrete) {
+                emit_drop(item, table.concrete, "%p".to_owned(), &mut value_temps, &mut value_body, &mut glues)?;
+            }
+            ir.push_str("entry:\n");
+            let value_slots = value_temps.take_scratch();
+            ir.push_str(&value_slots);
+            ir.push_str(&value_body);
+            ir.push_str("  ret void\n}\n\n");
+            ir.push_str(&format!(
+                "@{size_at} = private constant i64 {}\n",
+                size_of(item, table.concrete)
+            ));
             ir.push_str(&format!(
                 "@{} = private constant [{} x ptr] [{}]\n\n",
                 vtable_symbol(item.prefix, row),
@@ -3102,8 +3165,8 @@ impl LlvmBackend {
                         ir.push_str(&format!("  store i64 {written}, ptr {}\n", header.len_slot));
                         continue;
                     }
-                    Statement::VecSort { base, elem } => {
-                        emit_vec_sort(item, base, *elem, &mut temps, &mut ir)?;
+                    Statement::VecSort { base, elem, cmp } => {
+                        emit_vec_sort(item, base, *elem, *cmp, &mut temps, &mut ir)?;
                         continue;
                     }
                     // `v.clear()` releases the live elements and keeps the buffer:
@@ -3680,8 +3743,9 @@ impl LlvmBackend {
                         }
                         let _ = (llvm_ty, cast_to);
                     }
-                    Rvalue::BTreeNew { .. } => {
-                        btree::emit(item, Intrinsic::BTreeNew, None, &[], *dest, dest_ty, &mut temps, &mut ir)?;
+                    Rvalue::BTreeNew { cmp, .. } => {
+                        let args: Vec<Operand> = cmp.iter().map(|cmp| Operand::FnAddr(*cmp)).collect();
+                        btree::emit(item, Intrinsic::BTreeNew, None, &args, *dest, dest_ty, &mut temps, &mut ir)?;
                     }
                     Rvalue::BTreeInsert { map, key, value } => {
                         btree::emit(item, Intrinsic::BTreeInsert, Some(map), &[key.clone(), value.clone()], *dest, dest_ty, &mut temps, &mut ir)?;
@@ -6052,6 +6116,63 @@ fn refcount_offsets(item: &CodegenItem<'_>, value: Ty) -> (u64, u64) {
     (strong_at, strong_at + 8)
 }
 
+/// Where one block's two counts sit, as `getelementptr` index operands: two
+/// literals for a value the module can measure, and two registers for a trait
+/// object's — the one payload whose size its handle's own type cannot name.
+///
+/// A block is `{ value, strong, weak }` with the counts at the value's size
+/// rounded up to eight, which is the layout `__busty_arc_new` wrote at the
+/// *concrete* type. `Arc<dyn Speak>` never names that type again, so the size is
+/// read from the table the handle carries, where slot 1 keeps it — the word
+/// rustc's own `DynMetadata` keeps the same fact in.
+fn count_offsets(
+    item: &CodegenItem<'_>,
+    value_ty: Ty,
+    pointer: &str,
+    temps: &mut TempCounter,
+    ir: &mut String,
+) -> (String, String) {
+    if matches!(value_ty, Ty::DynPointee { .. }) {
+        let size = table_slot(pointer, 1, temps, ir);
+        let stored = temps.next();
+        irwrite::load_ty(ir, &stored, "i64", &irwrite::ssa(&size));
+        let rounded = temps.next();
+        ir.push_str(&format!("  %{rounded} = add i64 %{stored}, 7\n"));
+        let count_at = temps.next();
+        ir.push_str(&format!("  %{count_at} = and i64 %{rounded}, -8\n"));
+        let weak_at = temps.next();
+        ir.push_str(&format!("  %{weak_at} = add i64 %{count_at}, 8\n"));
+        return (irwrite::ssa(&count_at), irwrite::ssa(&weak_at));
+    }
+    let (strong_at, weak_at) = refcount_offsets(item, value_ty);
+    (strong_at.to_string(), weak_at.to_string())
+}
+
+/// The word at `slot` of the table a handle carries, loaded as `ptr`: the table
+/// sits beside the handle's block address, so `pointer` is the handle's own
+/// address. Slot 0 is the dropper, slot 1 the size, slot 2 the value's destructor.
+fn table_slot(pointer: &str, slot: u64, temps: &mut TempCounter, ir: &mut String) -> String {
+    let at = temps.next();
+    ir.push_str(&format!("  %{at} = getelementptr i8, ptr {pointer}, i64 8\n"));
+    let table = temps.next();
+    irwrite::load_ty(ir, &table, "ptr", &irwrite::ssa(&at));
+    let entry = temps.next();
+    ir.push_str(&format!("  %{entry} = getelementptr ptr, ptr %{table}, i64 {slot}\n"));
+    let value = temps.next();
+    irwrite::load_ty(ir, &value, "ptr", &irwrite::ssa(&entry));
+    value
+}
+
+/// The object a counted handle's block holds, released through the table the
+/// handle's second word names: slot 2 is the concrete type's destructor, and it
+/// takes the block's own address — the address rustc hands an `Arc<dyn Trait>`'s
+/// value. Slot 0 is the dropper that frees the block too, and the block here is
+/// the counts', freed at the last weak handle and not before.
+fn emit_counted_object_release(pointer: &str, block: &str, temps: &mut TempCounter, ir: &mut String) {
+    let dropper = table_slot(pointer, 2, temps, ir);
+    ir.push_str(&format!("  call void {}(ptr noundef {block})\n", irwrite::ssa(&dropper)));
+}
+
 /// The instructions that take one count off a block, run the value's glue when
 /// the strong count reached zero, and free the block when the weak count did.
 ///
@@ -6067,10 +6188,14 @@ fn emit_refcount_release(
     glues: &mut Glues,
     plan: Option<&GluePlan>,
 ) -> Result<(), String> {
-    let (strong_at, weak_at) = refcount_offsets(item, value_ty);
     let block = temps.next();
     irwrite::load_ty(ir, &block, "ptr", &pointer);
     if kind == busty_store::BuiltinKind::Weak {
+        // A `Weak` is `impl<T>` for a sized `T`, so its block's value is one the
+        // module measures and the offset is a literal — there is no table to read
+        // one from, which is also why a `Weak::new`'s null block is safe to test
+        // before anything is loaded.
+        let weak_at = refcount_offsets(item, value_ty).1;
         // A `Weak::new` block is null and owns no count.
         let none = temps.label();
         let dec = temps.label();
@@ -6100,6 +6225,7 @@ fn emit_refcount_release(
         ir.push_str(&format!("{done}:\n"));
         return Ok(());
     }
+    let (strong_at, weak_at) = count_offsets(item, value_ty, pointer, temps, ir);
     let slot = temps.next();
     let previous = temps.next();
     let next = temps.next();
@@ -6124,6 +6250,10 @@ fn emit_refcount_release(
         let data = temps.next();
         irwrite::load_ty(ir, &data, "ptr", &irwrite::ssa(&block));
         ir.push_str(&format!("  call void @free(ptr noundef %{data})\n"));
+    } else if matches!(value_ty, Ty::DynPointee { .. }) {
+        // An object's payload: the concrete type, and so its destructor, is only
+        // in the table this handle carries.
+        emit_counted_object_release(pointer, &irwrite::ssa(&block), temps, ir);
     } else if needs_glue(item, value_ty) {
         // A payload with no bytes still owes its destructor, at the block's own
         // address: that is the address rustc hands `Rc<Guard>` and `Arc<Guard>`.
@@ -6168,7 +6298,7 @@ fn emit_arc_release(
     glues: &mut Glues,
     plan: Option<&GluePlan>,
 ) -> Result<(), String> {
-    let count_at = allocation_count_offset(item, value_ty);
+    let (count_at, weak_at) = count_offsets(item, value_ty, pointer, temps, ir);
     let block = temps.next();
     irwrite::load_ty(ir, &block, "ptr", &pointer);
     let slot = temps.next();
@@ -6190,6 +6320,10 @@ fn emit_arc_release(
         let data = temps.next();
         irwrite::load_ty(ir, &data, "ptr", &irwrite::ssa(&block));
         ir.push_str(&format!("  call void @free(ptr noundef %{data})\n"));
+    } else if matches!(value_ty, Ty::DynPointee { .. }) {
+        // An object's payload: the concrete type, and so its destructor, is only
+        // in the table this handle carries.
+        emit_counted_object_release(pointer, &irwrite::ssa(&block), temps, ir);
     } else if needs_glue(item, value_ty) {
         // A payload with no bytes still owes its destructor, at the block's own
         // address: that is the address rustc hands `Rc<Guard>` and `Arc<Guard>`.
@@ -6201,7 +6335,6 @@ fn emit_arc_release(
     // walker can never free a block this path already gave back — the payload above
     // is the one step that can panic between the two, and it is why they are two
     // entries rather than one.
-    let (_, weak_at) = refcount_offsets(item, value_ty);
     let weak_slot = temps.next();
     let weak_previous = temps.next();
     let weak_last = temps.next();
@@ -8299,6 +8432,9 @@ fn needs_glue(item: &CodegenItem<'_>, ty: Ty) -> bool {
         // slot: the site does not know the concrete type, so the question "is there
         // anything to do" is answered by the table and not here.
         Ty::Dyn { owned: true, .. } => true,
+        // The same question for a counted handle's payload, which is the object
+        // the handle's second word names a table for.
+        Ty::DynPointee { .. } => true,
         // An array releases every element that owns something, and a `String`
         // element owns the buffer its first word names.
         Ty::Array { elem, len } => len > 0 && sequence_element_glue(item, elem_ty(item, elem)),
@@ -8599,6 +8735,16 @@ pub(crate) fn emit_drop(
             ir.push_str(&format!("  br label %{done}\n{done}:\n"));
         }
         Ty::Dyn { owned: false, .. } => {}
+        // A trait object's value has no address of its own: the pair it sits in
+        // names the block, and the release is the counted handle's, which reads the
+        // concrete type's destructor out of the table it carries. A caller that
+        // hands one here is asking for a release this build cannot make, and saying
+        // so is better than emitting nothing and calling the value released.
+        Ty::DynPointee { .. } => {
+            return Err("a value of a trait object's own type has no release of its own: \
+the counted handle that holds the block releases it through the table"
+                .to_owned());
+        }
         // An `Option` releases its payload only where the tag says it holds one:
         // `None`'s payload slot holds nothing, and dropping it would release
         // whatever the slot happens to contain.
@@ -8879,10 +9025,10 @@ enum RecordRelease {
     /// not take the block with it — rustc frees the block of an `Arc` whose value
     /// panicked, which is what makes the leak a leak and not the price of a panic.
     ///
-    /// Every counted handle has the weak word — `Rc` and `Arc` are one block shape
-    /// — so `weak_at` is always a place and the tail is always the same three
-    /// instructions.
-    HandleTail { weak_at: u64 },
+    /// The payload's type is carried because the two counts' places are read from
+    /// it: a measured value's are literals, and a trait object's are computed from
+    /// the size in its table at run time (see [`count_offsets`]).
+    HandleTail { value: Ty },
 }
 
 /// One field a shape's release gives up, at the place the record names it.
@@ -8899,10 +9045,12 @@ struct GlueField {
 
 impl GlueField {
     /// The type the release is of, for the questions answered at compile time.
+    /// The handle's tail answers its payload's, because the payload is what can
+    /// panic before the block goes.
     fn ty(&self) -> Ty {
         match self.release {
             RecordRelease::Value(ty) => ty,
-            RecordRelease::HandleTail { .. } => Ty::Unit,
+            RecordRelease::HandleTail { value } => value,
         }
     }
 }
@@ -8973,12 +9121,16 @@ fn shape_fields(item: &CodegenItem<'_>, shape: GlueShape) -> Result<Vec<GlueFiel
             ) =>
         {
             let value_ty = item.builtin_row(def).and_then(|row| row.args.first().copied()).unwrap_or(Ty::Unit);
-            let weak_at = refcount_offsets(item, value_ty).1;
             let mut fields = Vec::new();
-            if !matches!(value_ty, Ty::String) && needs_glue(item, value_ty) {
+            // A `String`'s text and an object's value are released by the handle's
+            // own arm — one `free`, and a call through the table — so neither is a
+            // field this record names. The object has no entry at all on purpose:
+            // its dropper is the table's, and the block's entry below is what still
+            // frees it when that dropper panics.
+            if !matches!(value_ty, Ty::String | Ty::DynPointee { .. }) && needs_glue(item, value_ty) {
                 fields.push(GlueField { variant: 0, slot: None, release: RecordRelease::Value(value_ty) });
             }
-            fields.push(GlueField { variant: 0, slot: None, release: RecordRelease::HandleTail { weak_at } });
+            fields.push(GlueField { variant: 0, slot: None, release: RecordRelease::HandleTail { value: value_ty } });
             fields
         }
         // A union's release is its own `Drop::drop` and nothing else: no field is
@@ -9576,7 +9728,8 @@ fn emit_record_release(
         // the block when it was the last. A block freed twice is memory corruption,
         // so the entry's flag — cleared before this runs — is what makes the normal
         // path and this one exclusive.
-        RecordRelease::HandleTail { weak_at } => {
+        RecordRelease::HandleTail { value } => {
+            let (_, weak_at) = count_offsets(item, value, &address, temps, ir);
             let block = temps.next();
             irwrite::load_ty(ir, &block, "ptr", &address);
             let slot = temps.next();
@@ -10602,6 +10755,7 @@ fn emit_vec_sort(
     item: &CodegenItem<'_>,
     base: &Place,
     elem: ElemTy,
+    cmp: Option<busty_store::DefId>,
     temps: &mut TempCounter,
     ir: &mut String,
 ) -> Result<(), String> {
@@ -10651,21 +10805,32 @@ fn emit_vec_sort(
     let b_val = temps.next();
     ir.push_str(&format!("  %{b_val} = load {}, ptr %{b_at}\n", item.llvm(elem_ty)));
     let gt = temps.next();
-    match elem {
-        ElemTy::Float(_) => {
-            ir.push_str(&format!("  %{gt} = fcmp ogt {} %{}, %{}\n", item.llvm(elem_ty), a_val, b_val));
-        }
-        ElemTy::Bool => {
-            ir.push_str(&format!("  %{gt} = icmp ugt i1 %{}, %{}\n", a_val, b_val));
-        }
-        ElemTy::Int(int) if int.signed() => {
-            ir.push_str(&format!("  %{gt} = icmp sgt {} %{}, %{}\n", item.llvm(elem_ty), a_val, b_val));
-        }
-        ElemTy::Char => {
-            ir.push_str(&format!("  %{gt} = icmp ugt i32 %{}, %{}\n", a_val, b_val));
-        }
-        _ => {
-            ir.push_str(&format!("  %{gt} = icmp ugt {} %{}, %{}\n", item.llvm(elem_ty), a_val, b_val));
+    if let Some(callee) = cmp {
+        // A type of this crate orders through the comparator its derive wrote:
+        // `-1`, `0` or `1` from the type's own `<` and `==`, which is the walk
+        // `Ord::cmp` makes. The two element slots are handed over by address —
+        // the values loaded above are what a scalar comparison reads.
+        let symbol = item.symbol_at(callee);
+        let order = temps.next();
+        ir.push_str(&format!("  %{order} = call i64 @{symbol}(ptr %{a_at}, ptr %{b_at})\n"));
+        ir.push_str(&format!("  %{gt} = icmp sgt i64 %{order}, 0\n"));
+    } else {
+        match elem {
+            ElemTy::Float(_) => {
+                ir.push_str(&format!("  %{gt} = fcmp ogt {} %{}, %{}\n", item.llvm(elem_ty), a_val, b_val));
+            }
+            ElemTy::Bool => {
+                ir.push_str(&format!("  %{gt} = icmp ugt i1 %{}, %{}\n", a_val, b_val));
+            }
+            ElemTy::Int(int) if int.signed() => {
+                ir.push_str(&format!("  %{gt} = icmp sgt {} %{}, %{}\n", item.llvm(elem_ty), a_val, b_val));
+            }
+            ElemTy::Char => {
+                ir.push_str(&format!("  %{gt} = icmp ugt i32 %{}, %{}\n", a_val, b_val));
+            }
+            _ => {
+                ir.push_str(&format!("  %{gt} = icmp ugt {} %{}, %{}\n", item.llvm(elem_ty), a_val, b_val));
+            }
         }
     }
     let swap_lbl = temps.next();
@@ -12313,6 +12478,14 @@ fn place_address(
                     let Some(target) = item.pointees.get(pointee as usize).copied() else {
                         return Err(format!("a dereference of pointee {pointee}, which is not declared"));
                     };
+                    // A smart pointer whose pointee is an object is the retype the
+                    // `Ty::Dyn` arm above is: `Arc<dyn Trait>`'s two words are the
+                    // object's address and its table, so `*arc` names the object
+                    // itself. Loading one word here reads the table as an address.
+                    if matches!(target, Ty::DynPointee { .. } | Ty::StrPointee) {
+                        ty = target;
+                        continue;
+                    }
                     let temp = temps.next();
                     irwrite::load_ptr(ir, &temp, &pointer);
                     pointer = irwrite::ssa(&temp);
@@ -16343,9 +16516,13 @@ mod tests {
     }
 
     /// A trait object's two words, and the table they point at. The slot a
-    /// dispatch reads is the checker's zero-based method number plus one, because
-    /// slot 0 is the dropper — the fact this test exists for: reading slot 0 for
-    /// the first method calls the concrete type's `free` instead of its method.
+    /// dispatch reads is the checker's zero-based method number plus the table's
+    /// prologue — the fact this test exists for: reading a prologue slot for the
+    /// first method calls the concrete type's `free`, its size word or its
+    /// destructor instead of the method. The prologue is the dropper (slot 0, which
+    /// frees the block a `Box<dyn Trait>` owns), the concrete type's size (slot 1,
+    /// which a counted handle counts from) and the value's destructor without the
+    /// free (slot 2, which a counted handle runs at its last strong count).
     #[test]
     fn a_dispatch_reads_a_slot_past_the_dropper_and_a_build_names_its_table() {
         let backend = backend();
@@ -16398,12 +16575,19 @@ mod tests {
             "the object is built from the value and the address of a table: {text}"
         );
         assert!(
-            text.contains("@busty_.vtable_0 = private constant [3 x ptr] [ptr @busty_.vtdrop_0, ptr @busty__42, ptr @busty__43]"),
-            "the table holds the dropper and then the methods, in the resolver's order: {text}"
+            text.contains("@busty_.vsize_0 = private constant i64 8"),
+            "the table carries the concrete type's size, which a counted handle counts from: {text}"
         );
         assert!(
-            text.contains("getelementptr ptr, ptr %t4, i64 1"),
-            "the first method is slot 1, past the dropper: {text}"
+            text.contains(
+                "@busty_.vtable_0 = private constant [5 x ptr] [ptr @busty_.vtdrop_0, ptr @busty_.vsize_0, \
+ptr @busty_.vtdropval_0, ptr @busty__42, ptr @busty__43]"
+            ),
+            "the table holds the prologue and then the methods, in the resolver's order: {text}"
+        );
+        assert!(
+            text.contains("getelementptr ptr, ptr %t4, i64 3"),
+            "the first method is slot 3, past the prologue: {text}"
         );
         assert!(
             !text.contains("getelementptr ptr, ptr %t4, i64 0"),
