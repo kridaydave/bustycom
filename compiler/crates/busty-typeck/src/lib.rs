@@ -17304,51 +17304,82 @@ self.is_place(base)
         }
     }
 
-    /// The place an array's bytes live in, walking the indirections the receiver's
-    /// own value carries before the array is reached: `a` for a local array, `(*r)`
-    /// for a `&[T; N]` receiver that a place holds, and the field a projection
-    /// names. `None` is a value with no storage of its own — an array literal, a
-    /// call's answer — which the caller materialises into a slot instead.
+    /// The place an array's bytes live in, walking the indirections its own value
+    /// carries before the array is reached: `a` for a local array, `(*r)` for a
+    /// `&[T; N]` receiver a place holds, and the field a projection names. `None`
+    /// is a value whose bytes no place names — an array literal, a call's answer,
+    /// an indexed element — which the caller either materialises into a slot or
+    /// refuses by name.
     ///
     /// This is MIR's `receiver_place` for the one shape that has to be read as a
     /// *pair*: the borrow a method call takes is one word, while the slice view of
     /// an array is two, so the address and length come from the array's own bytes.
     fn array_view_place(&self, receiver: &TExpr) -> Option<TPlace> {
-        let mut place = match &receiver.kind {
-            TExprKind::Local(local) => TPlace { local: *local, projections: Vec::new() },
-            TExprKind::Read { place } => place.clone(),
-            TExprKind::Borrow { place, .. } => place.clone(),
+        let (place, ty) = self.value_place(receiver)?;
+        let mut place = place;
+        let mut ty = self.representative(ty);
+        loop {
+            match ty {
+                Ty::Array { .. } => return Some(place),
+                other => ty = self.pointee_ty(other)?,
+            }
+            place.projections.push(TProjection::Deref);
+        }
+    }
+
+    /// The place an expression's own value lives in, with the type it has there: a
+    /// local, a read, a field of one, a dereferenced value, and the pointee a
+    /// borrow names — whose place is the borrowed bytes themselves.
+    fn value_place(&self, expr: &TExpr) -> Option<(TPlace, Ty)> {
+        match &expr.kind {
+            TExprKind::Local(local) => Some((TPlace { local: *local, projections: Vec::new() }, expr.ty)),
+            TExprKind::Read { place } => Some((place.clone(), expr.ty)),
+            TExprKind::Borrow { place, .. } => Some((place.clone(), self.pointee_ty(expr.ty)?)),
             TExprKind::ReadField { base, deref, index } => {
-                let mut place = self.array_view_place(base)?;
+                let (mut place, _) = self.value_place(base)?;
                 if *deref {
                     place.projections.push(TProjection::Deref);
                 }
                 place.projections.push(TProjection::Field(*index));
-                place
+                Some((place, expr.ty))
             }
             TExprKind::DerefRead { base } => {
-                let mut place = self.array_view_place(base)?;
+                let (mut place, _) = self.value_place(base)?;
                 place.projections.push(TProjection::Deref);
-                place
+                Some((place, expr.ty))
             }
-            _ => return None,
-        };
-        // One `Deref` per indirection the value's own type names above the array:
-        // a `&[T; N]` receiver (or a box of one) holds an address, and the pair is
-        // built from the bytes at it.
-        let mut ty = self.representative(receiver.ty);
-        loop {
-            match ty {
-                Ty::Array { .. } => return Some(place),
-                Ty::Ref { def, .. } => ty = Ty::Adt(def),
-                Ty::AppRef { app, .. } => ty = Ty::App(app),
-                Ty::PrimRef { elem, .. } => ty = elem.ty(self.store),
-                Ty::RefTo { pointee, .. } => ty = self.store.pointee_of(pointee)?,
-                Ty::Box(id) => ty = self.store.pointee_of(id)?,
-                Ty::Ptr(id) => ty = self.store.pointee_of(id)?,
-                _ => return None,
-            }
-            place.projections.push(TProjection::Deref);
+            _ => None,
+        }
+    }
+
+    /// Whether an expression's value names storage rather than a value this
+    /// statement built: the shapes MIR reads out of a place instead of making. A
+    /// materialising slot for one of these *copies* it rather than moving it, which
+    /// for an element that owns a buffer would be a second owner.
+    fn is_stored(expr: &TExpr) -> bool {
+        matches!(
+            expr.kind,
+            TExprKind::Local(_)
+                | TExprKind::Read { .. }
+                | TExprKind::ReadField { .. }
+                | TExprKind::DerefRead { .. }
+                | TExprKind::BoxTake { .. }
+                | TExprKind::Index { .. }
+                | TExprKind::IndexTemporary { .. }
+        )
+    }
+
+    /// The type one indirection in from `ty` — the pointee of any one-word or
+    /// two-word reference this build spells. `None` is a type with no indirection,
+    /// which is where a walk over a place stops.
+    fn pointee_ty(&self, ty: Ty) -> Option<Ty> {
+        match self.representative(ty) {
+            Ty::Ref { def, .. } => Some(Ty::Adt(def)),
+            Ty::AppRef { app, .. } => Some(Ty::App(app)),
+            Ty::PrimRef { elem, .. } => Some(elem.ty(self.store)),
+            Ty::RefTo { pointee, .. } | Ty::Ptr(pointee) => self.store.pointee_of(pointee),
+            Ty::Box(id) => self.store.pointee_of(id),
+            _ => None,
         }
     }
 
@@ -24690,15 +24721,16 @@ self.is_place(base)
                 let view = Ty::Slice { elem, mutable, raw: false };
                 let built = match self.array_view_place(&receiver_expr) {
                     Some(place) => TExpr { ty: view, span, kind: TExprKind::MakeSlice { place, mutable, elem, len } },
-                    // A value with no storage of its own — an array literal, a
-                    // call's answer — is materialised into a slot, exactly where a
-                    // written `&arr` gets one.
-                    None if matches!(self.representative(receiver_expr.ty), Ty::Array { .. }) => {
+                    // A value this statement built — an array literal, a call's
+                    // answer — is materialised into a slot the statement owns,
+                    // exactly where a written `&arr` gets one, and the pair is made
+                    // from that slot.
+                    None if !Self::is_stored(&receiver_expr) => {
                         TExpr { ty: view, span, kind: TExprKind::TempRef { value: Box::new(receiver_expr), mutable } }
                     }
-                    // A reference to the array that no place holds: the pair would
-                    // have to be read out of a slot this statement does not own, and
-                    // a copy of the array is a move rustc refuses behind `&`.
+                    // The remaining shape is an array read out of storage no place
+                    // this build can name, and materialising one would copy elements
+                    // that own a buffer into a second owner.
                     None => {
                         refusal(
                             self.diags,
