@@ -1072,7 +1072,7 @@ impl Builder<'_, '_> {
                                     .llvm_index(0, *index, self.item.layouts, self.item.tuples, self.item.pointees)
                                     .ok_or_else(|| format!("def {def} has no field {index}"))?,
                             };
-                            let field_ty = layout.field_ty(member, self.item.layouts, self.item.tuples, self.item.pointees).unwrap_or(Ty::Int(busty_store::IntTy::I32));
+                            let field_ty = crate::shape(layout.field_ty(member, self.item.layouts, self.item.tuples, self.item.pointees).unwrap_or(Ty::Int(busty_store::IntTy::I32)));
                             let temp = self.temps.new();
                             self.emit(Instr::Gep {
                                 dest: temp.clone(),
