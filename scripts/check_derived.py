@@ -1089,9 +1089,21 @@ def raised_floor(current, held, retired):
 
     One function because the writer and the gate that judges the tree it is handed must
     not be able to disagree about what the writer would write: a rung rises to the count
-    it measures, and falls only to a count the retired record accounts for exactly.
+    it measures, and falls only to a count the retired record accounts for.
+
+    **It used to demand the fall and the record match exactly, and that was a deadlock.**
+    An overshoot by the writer can never heal, and a floor that cannot heal freezes the
+    corpus it is meant to protect: a rung that overshoots its corpus by one leaves every
+    branch that touches the corpus under a bound it cannot meet, including one that only
+    adds a case, and a reader is told the corpus shrank when it did not. `#1223` wrote
+    `min_refusals 268` over a corpus of 267 and the exact identity could never walk it
+    back, because the record holds thirty retirements against a one-row drop. So the
+    record now has to *cover* the fall rather than name it: the loosening is real — five
+    rows retired by five entries would cover a shrink of five — and it is worth it,
+    because a ratchet that overshoots once is a ratchet that jams, and every entry it
+    spends is still a retirement this tree verifies, case gone and replacement present.
     """
-    if held < current and current - held == retired:
+    if held < current and current - held <= retired:
         return held
     return max(current, held)
 
@@ -1100,7 +1112,7 @@ def raise_corpus_floors(root=ROOT):
     """Write `compiler/corpus/floor.tsv` from what the corpus holds.
 
     Returns `(counts, changed)`. A rung rises to the count it measures. It falls only
-    where the record accounts for the fall: `min_refusals` may drop by exactly the number
+    where the record accounts for the fall: `min_refusals` may drop by up to the number
     of *landed* retirements in `compiler/corpus/retirements.tsv` (each one deletes a
     refusal row and names the program that replaced it), because there the smaller count
     is derived and the record says why. Any other fall is left alone — a corpus that
