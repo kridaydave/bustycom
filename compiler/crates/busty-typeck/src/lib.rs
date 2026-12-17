@@ -992,6 +992,9 @@ pub enum TExprKind {
     /// a wider `char`, or one computed at run time — is refused where the method
     /// is resolved, because the walk compares one byte per step.
     StrSplit { value: Box<TExpr>, sep: Box<TExpr> },
+    /// `text.lines()`: the line iterator `str::Lines` is, holding the text and a
+    /// byte cursor. Its `next` is the `LinesNext` intrinsic.
+    StrLines { value: Box<TExpr> },
     /// `s.split(pred)`: the iterator whose `next` answers the segments
     /// between chars `pred` accepts. The predicate arrives as a function
     /// pointer, so a closure that captured its environment is refused where
@@ -2957,6 +2960,7 @@ fn shift_expr(expr: &mut TExpr) {
             shift_expr(value);
             shift_expr(pred);
         }
+        TExprKind::StrLines { value } => shift_expr(value),
         TExprKind::StrParse { value, .. }
         | TExprKind::TryOption { operand: value }
         | TExprKind::Ok { value }
@@ -8360,6 +8364,19 @@ impl<'a> Checker<'a> {
             span,
             kind: TExprKind::StrSplit { value: Box::new(receiver), sep: Box::new(sep) },
         })
+    }
+
+    /// `text.lines()`: the prelude's `Lines`, holding the walked text and a byte
+    /// cursor. rustc's `Lines` is an `Iterator` over the `'\n'`-terminated
+    /// segments, which this build has no protocol for, so the value carries the
+    /// cursor and its `next` is the intrinsic.
+    fn str_lines(&mut self, receiver: TExpr, span: Span) -> Result<TExpr, ()> {
+        let Some(prelude) = self.store.prelude else { return Err(()) };
+        let value = match self.representative(receiver.ty) {
+            Ty::StrMut => TExpr { ty: Ty::Str, ..receiver },
+            _ => receiver,
+        };
+        Ok(TExpr { ty: Ty::Adt(prelude.lines), span, kind: TExprKind::StrLines { value: Box::new(value) } })
     }
 
     /// The pattern a `str` method's `P: Pattern` position names as a *predicate*
@@ -20085,12 +20102,16 @@ self.is_place(base)
         // this the chain at the receiver settles its open literal on the fallback
         // first, and a program rustc runs is refused with types it never had.
         // A shipped text iterator's item is already fixed — `bytes()` yields `u8`,
-        // `chars()` a `char`, `char_indices()` the pair, `escape_debug()` a `char` —
-        // so `collect`'s element has nothing to settle down there. Pushing the
-        // collection's own type into the constructor is the mismatch
-        // `expected Vec<u8>, found Bytes`.
+        // `chars()` a `char`, `char_indices()` the pair, `escape_debug()` a `char`,
+        // `split(c)` a `&str` — so `collect`'s element has nothing to settle down
+        // there. Pushing the collection's own type into the constructor is the
+        // mismatch `expected Vec<u8>, found Bytes` (and `expected Vec<&str>, found
+        // Split` for the segment iterator).
         let text_iterator_receiver = matches!(&receiver.kind, ExprKind::MethodCall(payload)
-            if matches!(payload.name.as_str(), "bytes" | "chars" | "char_indices" | "escape_debug"));
+            if matches!(
+                payload.name.as_str(),
+                "bytes" | "chars" | "char_indices" | "escape_debug" | "split" | "split_by" | "lines"
+            ));
         // `collect::<T>()`'s written target is the same demand as the position's,
         // read before the receiver for the same reason: the chain at the receiver
         // materialises into the collection this call named.
@@ -20248,7 +20269,7 @@ self.is_place(base)
         // for exactly that reason.
         if matches!(name, "get" | "get_unchecked" | "get_mut" | "get_unchecked_mut")
             && args.len() == 1
-            && matches!(base_ty, Ty::Slice { .. } | Ty::Array { .. } | Ty::Vec { .. })
+            && matches!(base_ty, Ty::Slice { .. } | Ty::Array { .. } | Ty::Vec { .. } | Ty::String | Ty::Str)
         {
             let checked = matches!(name, "get" | "get_mut");
             let mutable = matches!(name, "get_mut" | "get_unchecked_mut");
@@ -20270,7 +20291,20 @@ self.is_place(base)
                         );
                         return Err(());
                     }
-                    let sub = self.checked_range_get(receiver, &args[0], span)?;
+                    // A `String` answers through the `&str` view `Deref` hands
+                    // `str::get`: the buffer's two words, checked against the
+                    // range, are the same `Option<&str>` a `&str` receiver's is.
+                    let view = match base_ty {
+                        Ty::String => {
+                            let Some(place) = self.receiver_place(&receiver_expr) else {
+                                refusal(self.diags, span, "`get` on a `String` that is not a place (the view would outlive the string)");
+                                return Err(());
+                            };
+                            Some(TExpr { ty: Ty::Str, span, kind: TExprKind::StringView { base: place, bytes: false } })
+                        }
+                        _ => None,
+                    };
+                    let sub = self.checked_range_get(receiver, &args[0], span, view)?;
                     let ty = self.expect(span, sub.ty, expected)?;
                     return Ok(TExpr { ty, ..sub });
                 }
@@ -21708,8 +21742,14 @@ self.is_place(base)
                 if let ("split", 1) = (name, args.len()) {
                     return self.str_split(receiver_expr, &args[0], span);
                 }
+                if let ("lines", 0) = (name, args.len()) {
+                    return self.str_lines(receiver_expr, span);
+                }
                 if let ("replace", 2) = (name, args.len()) {
-                    let from = self.str_arg(&args[0], span)?;
+                    // rustc's `replace<P: Pattern>(&self, from: P, to: &str)`: the
+                    // matched side is a `char` as often as a `&str`, and a `char`
+                    // is the pattern its own encoding spells.
+                    let from = self.pattern_arg(&args[0], span)?;
                     let to = self.str_arg(&args[1], span)?;
                     return Ok(TExpr {
                         ty: Ty::String,
@@ -22062,6 +22102,10 @@ self.is_place(base)
                         };
                         let value = TExpr { ty: Ty::String, span: receiver_expr.span, kind: TExprKind::Read { place } };
                         return Ok(TExpr { ty: usize_ty, span, kind: TExprKind::Capacity(Box::new(value)) });
+                    }
+                    ("lines", 0) => {
+                        let view = str_view(receiver_expr);
+                        return self.str_lines(view, span);
                     }
                     ("split", 1) => {
                         let Some(place) = view_of(&receiver_expr) else {
@@ -25964,40 +26008,66 @@ self.is_place(base)
     /// bounds (`start <= end && end <= len`) where `strip_prefix`'s is a byte test. The
     /// range ends are evaluated **once**, here, and the trees are reused: asking
     /// `check_slice_range` for the subslice afterwards would evaluate them a second time.
-    fn checked_range_get(&mut self, base: &ExprTree, index: &ExprTree, span: Span) -> Result<TExpr, ()> {
+    fn checked_range_get(
+        &mut self,
+        base: &ExprTree,
+        index: &ExprTree,
+        span: Span,
+        text_view: Option<TExpr>,
+    ) -> Result<TExpr, ()> {
         let ExprKind::Range { start, end, inclusive } = &index.kind else {
             unreachable!("checked_range_get is called on a range index only")
         };
-        let (place, elem, sequence) = self.check_index_base(base, span)?;
-        // The payload an `Option` of a slice view holds: the two words `strip_prefix`
-        // and `strip_suffix` already answer. A slice of any other element has no
-        // element type here, which is a refusal by name rather than a mislabelled
-        // payload.
-        let payload = match (sequence, elem) {
-            (Ty::Str, _) => ElemTy::Str,
-            (_, ElemTy::Int(IntTy::U8)) => ElemTy::Bytes,
-            (other, _) => {
-                refusal(
-                    self.diags,
+        let usize_ty = Ty::Int(IntTy::Usize);
+        let length_of = |value: TExpr| TExpr { ty: usize_ty, span, kind: TExprKind::Len(Box::new(value)) };
+        // A `String` receiver arrives as the `&str` view `Deref` hands it, and a
+        // `&str` receiver is the text itself: both answer `Option<&str>` with the
+        // range taken of the two words. rustc's `str` takes a range and nothing
+        // else, so a receiver this build refuses to index still has this path —
+        // which is why the text is asked about before the slice question.
+        let text = match text_view {
+            Some(view) => Some(view),
+            None => self.probe_rolled_back(|checker| {
+                if !checker.is_place(base) {
+                    return None;
+                }
+                let (place, ty) = checker.read_through_reference(base).ok()?;
+                matches!(checker.representative(ty), Ty::Str)
+                    .then(|| TExpr { ty: Ty::Str, span, kind: TExprKind::Read { place } })
+            }),
+        };
+        let (payload, view_ty, len, sequence) = match text {
+            Some(text) => (ElemTy::Str, Ty::Str, length_of(text.clone()), text),
+            None => {
+                let (place, elem, sequence) = self.check_index_base(base, span)?;
+                // The payload an `Option` of a slice view holds: the two words
+                // `strip_prefix` and `strip_suffix` already answer. A slice of any
+                // other element has no element type here, which is a refusal by name
+                // rather than a mislabelled payload.
+                let payload = match elem {
+                    ElemTy::Int(IntTy::U8) => ElemTy::Bytes,
+                    _ => {
+                        refusal(
+                            self.diags,
+                            span,
+                            &format!("a `get` with a range on a slice of `{}`: this build answers `Option<&[u8]>` and `Option<&str>`", self.shown(sequence)),
+                        );
+                        return Err(());
+                    }
+                };
+                // The view the subslice is: a slice of the same element. The
+                // *sequence* may be an array or a vector, whose own type is not two
+                // words, so the subslice's type is never the sequence's.
+                let view_ty = Ty::Slice { elem, mutable: false, raw: false };
+                let len = TExpr {
+                    ty: usize_ty,
                     span,
-                    &format!("a `get` with a range on a slice of `{}`: this build answers `Option<&[u8]>` and `Option<&str>`", self.shown(other)),
-                );
-                return Err(());
+                    kind: TExprKind::Len(Box::new(TExpr { ty: sequence, span, kind: TExprKind::Read { place: place.clone() } })),
+                };
+                (payload, view_ty, len, TExpr { ty: sequence, span, kind: TExprKind::Read { place } })
             }
         };
-        // The view the subslice is: a slice of the same element, or the text. The
-        // *sequence* may be an array or a vector, whose own type is not two words, so
-        // the subslice's type is never the sequence's.
-        let view_ty = match sequence {
-            Ty::Str => Ty::Str,
-            _ => Ty::Slice { elem, mutable: false, raw: false },
-        };
-        let usize_ty = Ty::Int(IntTy::Usize);
-        let len = TExpr {
-            ty: usize_ty,
-            span,
-            kind: TExprKind::Len(Box::new(TExpr { ty: sequence, span, kind: TExprKind::Read { place: place.clone() } })),
-        };
+        let elem = ElemTy::Int(IntTy::U8);
         let start_expr = match start {
             Some(start) => self.check_expr(start, Some(usize_ty))?,
             None => TExpr { ty: usize_ty, span, kind: TExprKind::Int(0) },
@@ -26035,10 +26105,28 @@ self.is_place(base)
             ),
         };
         let option_ty = Ty::Option { elem: payload };
-        let sub = TExpr {
-            ty: view_ty,
-            span,
-            kind: TExprKind::SliceRange { base: place, start: Some(Box::new(start_expr)), end: Some(Box::new(end_expr)), inclusive: false, elem },
+        let sub = match sequence.kind {
+            // A text view is two words with no place behind them, so the range is
+            // taken of the view exactly as `cow[..]` takes one.
+            TExprKind::StringView { .. } | TExprKind::StrViewOf { .. } => TExpr {
+                ty: view_ty,
+                span,
+                kind: TExprKind::CowSliceRange {
+                    view: Box::new(sequence),
+                    start: Some(Box::new(start_expr)),
+                    end: Some(Box::new(end_expr)),
+                    inclusive: false,
+                },
+            },
+            TExprKind::Read { place } => TExpr {
+                ty: view_ty,
+                span,
+                kind: TExprKind::SliceRange { base: place, start: Some(Box::new(start_expr)), end: Some(Box::new(end_expr)), inclusive: false, elem },
+            },
+            _ => {
+                refusal(self.diags, span, "a `get` with a range on a value that is not a place");
+                return Err(());
+            }
         };
         let then = TBlock {
             stmts: Vec::new(),
@@ -26170,6 +26258,32 @@ self.is_place(base)
             });
         }
         let (place, ty) = self.read_through_reference(base)?;
+        // `s[..]` and `s[1..3]` over an owned `String`: rustc slices the buffer
+        // the header names, through `Deref<Target = str>`, so the range is taken
+        // of that view — the same two words narrowed — exactly as a `Cow`'s is
+        // above. The range's bottom is a run-time check the emitter makes, and a
+        // `&mut str` slice stays refused.
+        if matches!(self.representative(ty), Ty::String) {
+            if mutable {
+                refusal(self.diags, span, "slicing `&mut str` by range");
+                return Err(());
+            }
+            let view = TExpr { ty: Ty::Str, span, kind: TExprKind::StringView { base: place, bytes: false } };
+            let usize_ty = Ty::Int(IntTy::Usize);
+            let start = match start {
+                Some(start) => Some(Box::new(self.check_expr(start, Some(usize_ty))?)),
+                None => None,
+            };
+            let end = match end {
+                Some(end) => Some(Box::new(self.check_expr(end, Some(usize_ty))?)),
+                None => None,
+            };
+            return Ok(TExpr {
+                ty: Ty::Str,
+                span,
+                kind: TExprKind::CowSliceRange { view: Box::new(view), start, end, inclusive: *inclusive },
+            });
+        }
         let is_str = matches!(self.representative(ty), Ty::Str);
         let elem = match self.representative(ty) {
             Ty::Array { elem, .. } | Ty::Slice { elem, .. } | Ty::Vec { elem } => elem,
@@ -30989,7 +31103,7 @@ self.is_place(base)
                 // binding and the buffer goes back to the allocator when the loop
                 // ends. Reading `v` here is what moves it, so a later use of it is
                 // rustc's E0382.
-                } else if matches!(self.representative(slice.ty), Ty::Adt(def) if Some(def) == self.store.prelude.map(|p| p.split) || Some(def) == self.store.prelude.map(|p| p.split_by)) {
+                } else if matches!(self.representative(slice.ty), Ty::Adt(def) if Some(def) == self.store.prelude.map(|p| p.split) || Some(def) == self.store.prelude.map(|p| p.split_by) || Some(def) == self.store.prelude.map(|p| p.lines)) {
                     let var = self.open_loop_binding(binding, Ty::Str, span, false);
                     TExprKind::ForSplit { label: None, var, split: Box::new(slice), body: TBlock { stmts: Vec::new(), tail: None, ty: Ty::Unit, diverges: false } }
                 } else if let Ty::Vec { elem } = self.representative(slice.ty) {
@@ -44913,6 +45027,7 @@ impl Finalize<'_> {
             | TExprKind::CowSliceRange { view: inner, .. }
             | TExprKind::StrSplit { value: inner, .. }
             | TExprKind::StrSplitBy { value: inner, .. }
+            | TExprKind::StrLines { value: inner }
             | TExprKind::Some(inner) => self.value_sourced(inner, depth + 1),
             // The `&mut str` `encode_utf8` answers borrows the *buffer* the call
             // was handed, so what the caller owns is what the borrow is made of:
@@ -45389,6 +45504,7 @@ impl Finalize<'_> {
                 self.expr(value, false);
                 self.expr(pred, false);
             }
+            TExprKind::StrLines { value } => self.expr(value, false),
             // `"12".parse()` with nothing naming the width is rustc's E0284, not a
             // silent `i32`: `FromStr`'s parameter has no fallback there, and a
             // fallback here would compile a program rustc refuses.

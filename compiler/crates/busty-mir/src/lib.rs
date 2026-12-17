@@ -4870,6 +4870,16 @@ impl Builder<'_> {
                 Ok(Operand::Copy(dest))
             }
             TExprKind::VecChain { first, second } => self.lower_vec_chain(expr, first, second),
+            // `text.lines()`: the walked text and a cursor at 0, the pair
+            // `Lines::next` steps through the `'\n'`-terminated segments.
+            TExprKind::StrLines { value } => {
+                let text = self.lower_expr(value)?;
+                let text = self.materialise(text, value.ty);
+                let dest = self.temp(expr.ty);
+                let at = Operand::Int(0, Ty::Int(IntTy::Usize));
+                self.assign(dest, Rvalue::Aggregate { variant: None, fields: vec![Operand::Copy(text), at] });
+                Ok(Operand::Copy(dest))
+            }
             TExprKind::StrSplit { value, sep } => {
                 let text = self.lower_expr(value)?;
                 let separator = self.lower_expr(sep)?;
@@ -6926,6 +6936,7 @@ impl Builder<'_> {
         // one separator byte.
         let intrinsic = match self.store.prelude {
             Some(prelude) if prelude.split_by == split_def => Intrinsic::SplitPredNext,
+            Some(prelude) if prelude.lines == split_def => Intrinsic::LinesNext,
             _ => Intrinsic::SplitNext,
         };
         self.assign(

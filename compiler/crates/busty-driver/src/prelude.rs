@@ -3573,6 +3573,22 @@ pub fn next(&mut self) -> Option<&'static str> {
 loop {}
 }
 }
+/// The lines of a string: `'\n'`-terminated segments, a trailing `'\r'`
+/// dropped from each, and nothing after a final separator. rustc's
+/// `Lines` is an `Iterator`; this build has no iterator protocol, so
+/// the method a caller uses is its own.
+pub struct Lines {
+text: &'static str,
+at: usize,
+}
+impl Lines {
+/// The next line, or `None` once the text is walked. A cursor past the
+/// end, or one sitting just after a final separator, answers `None`
+/// rather than the empty segment `Split` would.
+pub fn next(&mut self) -> Option<&'static str> {
+loop {}
+}
+}
 /// The segments of a string between chars a predicate accepts, in
 /// order, with the empty string where two separators are adjacent.
 /// The predicate is a plain function pointer — a closure that
@@ -7176,6 +7192,7 @@ pub const TEXT_NAMES: &[&str] = &[
     "Bytes",
     "Split",
     "SplitBy",
+    "Lines",
     "CharsCount",
     "from_str",
     "from_utf8",
@@ -9079,6 +9096,7 @@ pub fn classify(
     };
     let split = item(str_mod, "Split", true);
     let split_by = item(str_mod, "SplitBy", true);
+    let lines = item(str_mod, "Lines", true);
     let parse_error = item(str_mod, "ParseIntError", true);
     // A float `parse` answers this error on the text it cannot read, and the
     // two bodies that do the conversion, in `FloatTy::parse_slot`'s order. The
@@ -9313,6 +9331,7 @@ pub fn classify(
     let routines = [
         (split, "next", Intrinsic::SplitNext),
         (split_by, "next", Intrinsic::SplitPredNext),
+        (lines, "next", Intrinsic::LinesNext),
         (command, "new", Intrinsic::CommandNew),
         (command, "arg", Intrinsic::CommandArg),
         (command, "args", Intrinsic::CommandArgs),
@@ -9411,6 +9430,7 @@ pub fn classify(
         utf8_error,
         split,
         split_by,
+        lines,
         iter_once,
         parse_error,
         parse_float_error,

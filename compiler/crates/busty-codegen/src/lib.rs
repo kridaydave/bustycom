@@ -4819,6 +4819,7 @@ impl LlvmBackend {
                                 | Intrinsic::ArgsOs
                                 | Intrinsic::SplitNext
                                 | Intrinsic::SplitPredNext
+                                | Intrinsic::LinesNext
                                 | Intrinsic::StrEq
                                 | Intrinsic::StrCmp
                                 | Intrinsic::StrParseInt

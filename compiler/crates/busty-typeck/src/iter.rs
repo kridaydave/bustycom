@@ -57,8 +57,8 @@ const SOURCES: [&str; 2] = ["iter", "into_iter"];
 const ADAPTERS: [&str; 12] =
     ["map", "flat_map", "filter", "take", "skip", "rev", "enumerate", "zip", "cloned", "copied", "fuse", "flatten"];
 /// The calls that end a sequence with a value.
-const CONSUMERS: [&str; 12] = [
-    "collect", "count", "sum", "product", "for_each", "last", "next", "find", "fold", "any", "all", "position",
+const CONSUMERS: [&str; 13] = [
+    "collect", "count", "sum", "for_each", "last", "next", "nth", "find", "fold", "any", "all", "position", "product",
 ];
 
 /// Where a chain's elements come from.
@@ -1150,6 +1150,15 @@ match name.as_str() {
             Some(ElemTy::Char)
         } else if builtins.char_indices == Some(def) {
             Some(ElemTy::Tuple(self.store.intern_tuple(&[Ty::Int(IntTy::Usize), Ty::Char])))
+        } else if self
+            .store
+            .prelude
+            .is_some_and(|prelude| prelude.split == def || prelude.split_by == def || prelude.lines == def)
+        {
+            // `text.split(c)`'s own `next` answers `Option<&str>`, so a chain over
+            // one — `s.split(',').collect::<Vec<&str>>()`, `.count()`, `.map(..)` —
+            // walks the segments its cursor hands out.
+            Some(ElemTy::Str)
         } else {
             None
         }
@@ -2108,6 +2117,16 @@ match name.as_str() {
                         });
                     }
                 }
+                self.chain_block(chain, Ask::Next, span, expected)
+            }
+            // `nth(n)`: rustc's `Iterator::nth` consumes the iterator up to the
+            // n-th item and answers it, which is exactly the chain `skip(n).next()`
+            // — the two steps this build already lowers, so nothing new reaches
+            // MIR or either backend.
+            "nth" => {
+                let n = self.check_expr(&args[0], Some(usize_ty()))?;
+                let n = self.coerce(span, usize_ty(), n)?;
+                chain.steps.push(Step::Skip(n));
                 self.chain_block(chain, Ask::Next, span, expected)
             }
             "fold" => {
