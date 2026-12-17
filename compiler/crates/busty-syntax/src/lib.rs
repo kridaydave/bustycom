@@ -2264,6 +2264,11 @@ pub enum FmtTarget {
     Stderr,
     /// `format!`: an in-memory buffer, returned as a `String`.
     Buffer,
+    /// `format_args!`: the same buffer, wrapped as `core::fmt::Arguments` — with
+    /// the one fact the buffer does not carry, whether a `Display` impl answered
+    /// `Err` while it was being filled, which `fmt::write` answers as its
+    /// `Result`.
+    Args,
     /// `panic!`: a fresh stderr sink, then exit(101).
     Panic,
     /// `write!` / `writeln!`: an existing `&mut Formatter`.
@@ -2810,6 +2815,12 @@ pub trait Expand {
     /// the body that declared them. The caller owns the source map, so it registers
     /// the text under the id after the walk ([`Expand::read_files`]).
     fn set_file_base(&mut self, _base: Option<u16>) {}
+
+    /// Name the file a `FileId` stands for, so an invocation whose answer is a
+    /// source position — `line!()` — can read the file it sits in. An engine
+    /// that is never told refuses that invocation by name rather than answering
+    /// a position it does not know.
+    fn set_file_path(&mut self, _file: busty_span::FileId, _path: &std::path::Path) {}
 
     /// The files this walk read on its own, in the order their ids were minted:
     /// the name a diagnostic quotes and the text the id stands for.
@@ -9501,6 +9512,11 @@ pub struct BuiltinExpansion {
     /// *that* file, as rustc reads it; a body/expression expanded later finds its
     /// file here rather than trusting the process's working directory.
     file_dirs: std::collections::HashMap<busty_span::FileId, std::path::PathBuf>,
+    /// The path each real file's `FileId` stands for, by id: `line!()`'s answer
+    /// is the position of its own invocation in that file, and the text is read
+    /// from there rather than held here — a line index for every crate file is
+    /// resident bytes the peak would carry for one rare invocation.
+    file_paths: std::collections::HashMap<busty_span::FileId, std::path::PathBuf>,
     /// The same path as the stamp hands it out, shared by every item in it. A
     /// stamp's `modules` is behind a count, so the walk keeps one copy per module
     /// rather than one per item; it is refreshed whenever `module` changes, which
@@ -10963,6 +10979,7 @@ impl BuiltinExpansion {
                     *from_expansion,
                     expr.span,
                     self.span_dir(expr.span),
+                    self.file_paths.get(&expr.span.file).map(std::path::PathBuf::as_path),
                     diags,
                 ) {
                     Some(kind) => keep(kind),
@@ -12037,6 +12054,10 @@ impl Expand for BuiltinExpansion {
         self.file_base = base;
     }
 
+    fn set_file_path(&mut self, file: busty_span::FileId, path: &std::path::Path) {
+        self.file_paths.insert(file, path.to_path_buf());
+    }
+
     fn read_files(&mut self) -> Vec<(String, String, Vec<String>)> {
         std::mem::take(&mut self.read_files)
     }
@@ -12112,6 +12133,7 @@ fn expand_macro(
     from_expansion: bool,
     span: Span,
     dir: Option<&std::path::Path>,
+    source_path: Option<&std::path::Path>,
     diags: &mut Diags,
 ) -> Option<ExprKind> {
     let dotted = path.join("::");
@@ -12383,6 +12405,24 @@ fn expand_macro(
             format!("`{dotted}!` is not defined where this build can see it: a `macro_rules!` written inside a body is not registered here"),
         );
     };
+    // `line!()`: the line its own invocation sits on, which is the position the
+    // span already carries — rustc answers a `u32` and a program that prints it
+    // compares the number. The file is read here rather than indexed: a line table
+    // for every crate file is resident bytes the peak would carry for one rare
+    // invocation, and the file is the one the compiler has just read.
+    if name == "line" && args.is_empty() && format.is_none() {
+        let Some(path) = source_path.map(std::path::Path::to_path_buf) else {
+            refuse(diags, "`line!` in a file this build did not read from disk (a spliced fragment), where its own position is not a number the program would see under rustc".to_owned());
+            return None;
+        };
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            refuse(diags, format!("`line!` whose file `{}` could not be read back", path.display()));
+            return None;
+        };
+        let at = (span.lo as usize).min(text.len());
+        let line = text.as_bytes()[..at].iter().filter(|byte| **byte == b'\n').count() as i128 + 1;
+        return Some(ExprKind::Int { value: IntValue::from_i128(line), suffix: Some(IntTy::U32) });
+    }
     // Where each macro writes. `panic!` writes to stderr and then exits 101, the
     // status rustc's panic leaves behind; the newline is the one `println!`,
     // `writeln!`, `eprintln!` and `panic!` carry and the others do not.
@@ -12394,9 +12434,10 @@ fn expand_macro(
         "format" => (FmtTarget::Buffer, false),
         // `format_args!` is `format!`'s text wrapped in the type every `write!`
         // and `Display` impl carries: the buffer is taken exactly as `format!` takes
-        // it, and the call below wraps it. The formatting is eager here, and the
-        // value owns its text — the corpus README names both.
-        "format_args" => (FmtTarget::Buffer, false),
+        // it, and the target differs only in the value that is built from it. The
+        // formatting is eager here, and the value owns its text — the corpus README
+        // names both.
+        "format_args" => (FmtTarget::Args, false),
         "panic" => (FmtTarget::Panic, true),
         "write" | "writeln" => {
             let Some(writer) = first else {
@@ -12437,23 +12478,7 @@ fn expand_macro(
     if newline {
         pieces.push(FmtPiece::Lit("\n".to_owned()));
     }
-    let built = ExprKind::Fmt(Box::new(FmtExpr { target, pieces, specs }));
-    if name == "format_args" {
-        // The buffer `format!` produces, wrapped in the type `Display` and
-        // `write!` read: `core::fmt::Arguments::new(format!(…))`.
-        return Some(ExprKind::Call(Box::new(CallExpr {
-            callee: vec![
-                "core".to_owned(),
-                "fmt".to_owned(),
-                "Arguments".to_owned(),
-                "new".to_owned(),
-            ],
-            callee_span: span,
-            type_args: Vec::new(),
-            args: vec![ExprTree { span, kind: built }],
-        })));
-    }
-    Some(built)
+    Some(ExprKind::Fmt(Box::new(FmtExpr { target, pieces, specs })))
 }
 
 /// What a compile-time literal macro folded to.

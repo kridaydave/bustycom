@@ -357,6 +357,7 @@ impl<'a> CodegenItem<'a> {
                         continue;
                     }
                     Statement::Dedup { .. } => continue,
+                    Statement::VecDrain { .. } => continue,
                     Statement::ElementMove { from, to, .. } => {
                         if let Operand::FnAddr(def) = from {
                             addressed.push(*def);
@@ -406,6 +407,8 @@ impl<'a> CodegenItem<'a> {
                             Callee::Ptr(operand) | Callee::Closure(operand) => all.push(operand),
                             Callee::Println(_)
                             | Callee::Panic(_)
+                            | Callee::PanicFrame
+                            | Callee::PanicNote
                             | Callee::Func(_)
                             | Callee::Intrinsic(_)
                             | Callee::Vtable { .. } => {}
@@ -427,6 +430,7 @@ impl<'a> CodegenItem<'a> {
                     Rvalue::StrCharStep { at, .. } => vec![at],
                     Rvalue::StringFrom(operand) | Rvalue::StrPush { value: operand, .. } | Rvalue::CharPush { value: operand, .. } => vec![operand],
                     Rvalue::StrInsert { at, value, .. } => vec![at, value],
+                    Rvalue::StrRemove { at, .. } => vec![at],
                     Rvalue::UnwrapOr { value, default } => vec![value, default],
                     Rvalue::IntMethod { value, arg, arg2, .. } => match (arg, arg2) {
                         (Some(arg), Some(arg2)) => vec![value, arg, arg2],
@@ -573,8 +577,13 @@ impl<'a> CodegenItem<'a> {
     fn collect_adts_into(&self, ty: Ty, order: &mut Vec<DefId>, seen: &mut Vec<DefId>) {
         // A captured address's pointee is named by the module too: it is a struct
         // the environment field points at. So is a box's: every field read
-        // through it is a `getelementptr` into a type this module declares.
-        if let Ty::Ptr(pointee) | Ty::Box(pointee) = ty {
+        // through it is a `getelementptr` into a type this module declares. And so
+        // is a written `&T`'s: a body whose only sight of `S` is a `&&S`
+        // parameter has no local of `S` at all, and the walk that reads
+        // `(**p).b` names `%adtS` in its `getelementptr` all the same — a module
+        // that leaves the type out gives every index a stride of zero, so every
+        // field read answers the first one.
+        if let Ty::Ptr(pointee) | Ty::Box(pointee) | Ty::RefTo { pointee, .. } = ty {
             if let Some(target) = self.pointees.get(pointee as usize).copied() {
                 self.collect_adts_into(target, order, seen);
             }
@@ -601,16 +610,21 @@ impl<'a> CodegenItem<'a> {
             // one never names `T` any other way, and a module without `%adtT`
             // is a `getelementptr` whose stride the encoder reads as zero — every
             // index addressed the first element.
+            //
+            // The element is a type in its own right, not only an adt: a tuple
+            // element's members are written into the module inline, and the adt
+            // they hold is named nowhere else either — `(*t).0.b` on a
+            // `t: &(S, u8)` is such a read.
             Ty::Array { elem, .. }
             | Ty::Slice { elem, .. }
             | Ty::Vec { elem }
             | Ty::Option { elem }
             | Ty::BoxSlice { elem }
             | Ty::OptRef { elem, .. }
-            | Ty::PrimRef { elem, .. } => match elem.adt() {
-                Some(def) => Ty::Adt(def),
-                None => return,
-            },
+            | Ty::PrimRef { elem, .. } => {
+                self.collect_adts_into(elem_ty(self, elem), order, seen);
+                return;
+            }
             other => other,
         };
         let Ty::Adt(def) = ty else { return };
@@ -1729,6 +1743,7 @@ impl LlvmBackend {
         // A panic writes its message to stderr and exits 101: `fputs`, so a message
         // carrying a `%` is printed rather than read as a format.
         let mut needs_panic_message = false;
+        let mut needs_panic_frame = false;
         // The kernel calls this module's bodies make, by libc name.
         let mut needed_libc: Vec<&'static str> = Vec::new();
         // A `bool` printed with `{}` becomes `%s` of one of two constants, so the
@@ -1768,7 +1783,17 @@ impl LlvmBackend {
         });
         let used_str_test = item.mir.blocks.iter().any(|block| block.statements.iter().any(|s| matches!(s, Statement::Assign(_, Rvalue::StrTest { .. }))));
         let uses_char_decode = item.mir.blocks.iter().any(|block| {
-            block.statements.iter().any(|statement| matches!(statement, Statement::Assign(_, Rvalue::StrCharStep { .. })))
+            block.statements.iter().any(|statement| {
+                match statement {
+                    Statement::Assign(_, Rvalue::StrCharStep { .. }) => true,
+                    // A closure-pattern text test decodes its first scalar, and
+                    // `String::remove` the scalar it takes out, with the same
+                    // runtime routine the walk does.
+                    Statement::Assign(_, Rvalue::StrTest { kind: 3, .. }) => true,
+                    Statement::Assign(_, Rvalue::StrRemove { .. }) => true,
+                    _ => false,
+                }
+            })
         });
         // A `String` that is made or appended to needs the allocator and the byte
         // copy; a `push(char)` also needs the UTF-8 encoder.
@@ -1871,6 +1896,11 @@ impl LlvmBackend {
                         }
                         uses_elem_eq = true;
                     }
+                    Statement::VecDrain { .. } => {
+                        if !needed_libc.contains(&"llvm.memmove") {
+                            needed_libc.push("llvm.memmove");
+                        }
+                    }
                     Statement::ElementMove { .. } => {
                         if !needed_libc.contains(&"llvm.memmove") {
                             needed_libc.push("llvm.memmove");
@@ -1899,6 +1929,7 @@ impl LlvmBackend {
                     | Statement::Truncate { .. }
                     | Statement::Dedup { .. }
                     | Statement::ElementMove { .. }
+                    | Statement::VecDrain { .. }
                     | Statement::ElementDrop { .. }
                     | Statement::SetVecLen { .. } => continue,
                     Statement::Store { .. }
@@ -1938,6 +1969,11 @@ impl LlvmBackend {
                     if !needed_libc.contains(&"llvm.memmove") {
                         needed_libc.push("llvm.memmove");
                     }
+                }
+                // `remove` moves the tail back over the scalar it took out, and
+                // frees nothing, so it declares the overlapping copy alone.
+                if matches!(rvalue, Rvalue::StrRemove { .. }) && !needed_libc.contains(&"llvm.memmove") {
+                    needed_libc.push("llvm.memmove");
                 }
                 // A wide aggregate value is copied with `memmove` in this module
                 // rather than loaded whole (`copies_as_bytes`), and both places that
@@ -2013,7 +2049,11 @@ impl LlvmBackend {
                 let Rvalue::Call { callee, .. } = rvalue else { continue };
                 match callee {
                     Callee::Println(_) => needs_printf = true,
+                    // A panic's frame and the note after its message are the
+                    // runtime's, and both shapes of panic write them: the plain
+                    // message here, and the sink a formatted one fills.
                     Callee::Panic(_) => needs_panic_message = true,
+                    Callee::PanicFrame | Callee::PanicNote => needs_panic_frame = true,
                     Callee::Intrinsic(intrinsic) => {
                         for name in os::declarations(*intrinsic) {
                             if !needed_libc.contains(name) {
@@ -2191,14 +2231,6 @@ impl LlvmBackend {
                     declares.push_str(declaration);
                 }
             }
-        }
-        if needs_panic_message {
-            // A byte writer that does not read a `%` in the message as a
-            // specifier. `@stderr` and `@exit` are declared once, below, for the
-            // runtime checks and for a panic alike: a function that both
-            // bounds-checks and asserts must not declare either of them twice,
-            // because a duplicate declaration is a module `llc` refuses.
-            declares.push_str("declare i32 @fputs(ptr noundef, ptr noundef)\n");
         }
         // The runtime checks an index and a subslice need: which panic functions
         // this module's bodies can reach, and their definitions. They are internal
@@ -2516,19 +2548,20 @@ impl LlvmBackend {
         // to the module because every item is its own module here, and a program
         // that never indexes emits none of them.
         let panics = panic_kinds(item);
-        if !panics.is_empty() || needs_panic_message {
-            // `exit` itself is declared once above, as a libc call this body makes
-            // or by the formatter's runtime — the walker's only use of it.
+        // A panic writes its bytes with `fputs` — which does not read a `%` in the
+        // message as a specifier — or, for the checked kinds, with `fprintf`.
+        // `@stderr` and `@exit` are declared once here for the runtime checks and
+        // for a panic alike: a function that both bounds-checks and asserts must
+        // not declare either of them twice, because a duplicate declaration is a
+        // module `llc` refuses.
+        if !panics.is_empty() || needs_panic_message || needs_panic_frame {
             ir.push_str("@stderr = external global ptr\n");
+            ir.push_str("declare i32 @fprintf(ptr, ...)\n");
+            ir.push_str("declare i32 @fputs(ptr noundef, ptr noundef)\n");
+            ir.push_str("declare i32 @getpid()\n");
+            ir.push_str(PANIC_FRAME_RUNTIME);
         }
         if !panics.is_empty() {
-            ir.push_str("declare i32 @fprintf(ptr, ...)\n");
-            // The wide clamp panic writes its pieces with `fputs`, which the panic
-            // message above already declares: a second declaration of it in one
-            // module is what `clang` refuses as a redefinition.
-            if !needs_panic_message && panics.iter().any(|name| *name == "clamp_wide") {
-                ir.push_str("declare i32 @fputs(ptr noundef, ptr noundef)\n");
-            }
             for name in &panics {
                 ir.push_str(&panic_helper(name));
             }
@@ -2801,7 +2834,13 @@ impl LlvmBackend {
             ir.push('b');
             irwrite::dec(&mut ir, index as u64);
             ir.push_str(":\n");
-            for statement in &block.statements {
+            for (at, statement) in block.statements.iter().enumerate() {
+                // The place a check on this statement reports, when it is one that
+                // can end the process: the frame a reader sees names it. ` ` reads
+                // as an empty place in a frame, which a check with no recorded site
+                // only reaches from a body no lowering produced.
+                let site = panic_place(item, index as u32, at as u32);
+                let site = site.as_deref().unwrap_or("null");
                 let (dest, rvalue) = match statement {
                     Statement::Assign(dest, rvalue) => (dest, rvalue),
                     Statement::Store { place, value } => {
@@ -2893,7 +2932,7 @@ impl LlvmBackend {
                         continue;
                     }
                     Statement::StoreIndex { base, index, value } => {
-                        let (pointer, element_ty) = checked_element(item, base, index, &mut temps, &mut ir)?;
+                        let (pointer, element_ty) = checked_element(item, base, index, &mut temps, &mut ir, site)?;
                         // The element the store overwrites is released first, as
                         // an assignment to a local releases what it held. An
                         // element is released by the owner of the slot, so a
@@ -2914,7 +2953,7 @@ impl LlvmBackend {
                         continue;
                     }
                     Statement::Push { base, value } => {
-                        emit_push(item, base, value, &mut temps, &mut ir)?;
+                        emit_push(item, base, value, &mut temps, &mut ir, site)?;
                         continue;
                     }
                     // `v.reserve(n)`: the length plus the ask, grown by the policy
@@ -2941,14 +2980,14 @@ impl LlvmBackend {
                         irwrite::load_ty(ir, &len, "i64", &len_slot);
                         let asked = temps.next();
                         ir.push_str(&format!("  %{asked} = add i64 %{len}, {written}\n"));
-                        emit_vec_ensure(item, base, &irwrite::ssa(&asked), elem, &mut temps, &mut ir)?;
+                        emit_vec_ensure(item, base, &irwrite::ssa(&asked), elem, &mut temps, &mut ir, site)?;
                         continue;
                     }
                     // `v.swap(i, j)`: two bounds-checked element addresses and the
                     // element's own bytes moved through a temporary.
                     Statement::Swap { base, i, j } => {
-                        let (left, element_ty) = checked_element(item, base, i, &mut temps, &mut ir)?;
-                        let (right, _) = checked_element(item, base, j, &mut temps, &mut ir)?;
+                        let (left, element_ty) = checked_element(item, base, i, &mut temps, &mut ir, site)?;
+                        let (right, _) = checked_element(item, base, j, &mut temps, &mut ir, site)?;
                         // An element of no bytes has nothing to move and both
                         // addresses are the same one (the stride is zero), so the
                         // two bounds checks above are all of this statement. Its
@@ -2972,11 +3011,11 @@ impl LlvmBackend {
                         continue;
                     }
                     Statement::VecExtend { base, other } => {
-                        emit_vec_extend(item, base, other, &mut temps, &mut ir)?;
+                        emit_vec_extend(item, base, other, &mut temps, &mut ir, site)?;
                         continue;
                     }
                     Statement::Insert { base, index, value, elem } => {
-                        emit_vec_insert(item, base, index, value, *elem, &mut temps, &mut ir)?;
+                        emit_vec_insert(item, base, index, value, *elem, &mut temps, &mut ir, site)?;
                         continue;
                     }
                     Statement::Truncate { base, len, elem, from } => {
@@ -2989,6 +3028,10 @@ impl LlvmBackend {
                     }
                     Statement::ElementMove { base, from, to, elem } => {
                         emit_vec_element_move(item, base, from, to, *elem, &mut temps, &mut ir)?;
+                        continue;
+                    }
+                    Statement::VecDrain { base, dest, elem } => {
+                        emit_vec_drain(item, base, dest, *elem, &mut temps, &mut ir)?;
                         continue;
                     }
                     Statement::ElementDrop { base, index, elem } => {
@@ -3518,7 +3561,7 @@ impl LlvmBackend {
                         emit_str_ascii_case(item, *dest, base, *upper, &mut temps, &mut ir)?;
                     }
                     Rvalue::StrRepeat { base, count } => {
-                        emit_str_repeat(item, *dest, base, count, &mut temps, &mut ir)?;
+                        emit_str_repeat(item, *dest, base, count, &mut temps, &mut ir, site)?;
                     }
                     Rvalue::StrFind { base, pat } => {
                         emit_str_find(item, *dest, base, pat, dest_ty, &mut temps, &mut ir)?;
@@ -3641,7 +3684,10 @@ impl LlvmBackend {
                         emit_char_push(item, base, value, &mut temps, &mut ir)?;
                     }
                     Rvalue::StrInsert { base, at, value } => {
-                        emit_str_insert(item, base, at, value, &mut temps, &mut ir)?;
+                        emit_str_insert(item, base, at, value, &mut temps, &mut ir, site)?;
+                    }
+                    Rvalue::StrRemove { base, at } => {
+                        emit_str_remove(item, *dest, base, at, &mut temps, &mut ir)?;
                     }
                     // `as_str()` / `as_bytes()`: the buffer and its length are the
                     // two words a `&str` already is, so this is a load of each.
@@ -3680,7 +3726,7 @@ impl LlvmBackend {
                         let (cap_value, _) = value_of(item, cap, &mut temps, &mut ir)?;
                         let (_, len_slot, cap_slot, ptr_slot) =
                             vec_words(item, &Place { local: *dest, projections: Vec::new() }, &mut temps, &mut ir)?;
-                        let bytes = allocation_bytes(item, &cap_value, *elem, &mut temps, &mut ir);
+                        let bytes = allocation_bytes(item, &cap_value, *elem, &mut temps, &mut ir, site);
                         let pointer = temps.next();
                         ir.push_str(&format!("  %{pointer} = call ptr @malloc(i64 noundef {bytes})\n"));
                         checked_allocation(&irwrite::ssa(&pointer), &mut temps, &mut ir);
@@ -3885,7 +3931,11 @@ impl LlvmBackend {
                         ir.push_str(&format!("  %{fits} = icmp ult i64 {at}, {}\n", header.len));
                         let (inside, outside) = (temps.next(), temps.next());
                         ir.push_str(&format!("  br i1 %{fits}, label %{inside}, label %{outside}\n"));
-                        ir.push_str(&format!("{outside}:\n  call void @busty_panic_index(i64 {}, i64 {at})\n  unreachable\n", header.len));
+                        ir.push_str(&format!(
+                            "{outside}:\n  call void @busty_panic_index(i64 {}, i64 {at}, ptr {})\n  unreachable\n",
+                            header.len,
+                            site
+                        ));
                         ir.push_str(&format!("{inside}:\n"));
                         let element = elem_ty(item, *elem);
                         // An element of no bytes is taken out by the length alone:
@@ -4132,14 +4182,16 @@ impl LlvmBackend {
                         ir.push_str(&format!("  %{started} = icmp ule i64 {start_value}, {len}\n"));
                         ir.push_str(&format!("  br i1 %{started}, label %{started}.in, label %{started}.out\n"));
                         ir.push_str(&format!(
-                            "{started}.out:\n  call void @busty_panic_slice_start(i64 {start_value}, i64 {len})\n  unreachable\n"
+                            "{started}.out:\n  call void @busty_panic_slice_start(i64 {start_value}, i64 {len}, ptr {})\n  unreachable\n",
+                            site
                         ));
                         ir.push_str(&format!("{started}.in:\n"));
                         let inside = temps.next();
                         ir.push_str(&format!("  %{inside} = icmp {inside_op} i64 {written_end}, {len}\n"));
                         ir.push_str(&format!("  br i1 %{inside}, label %{inside}.in, label %{inside}.out\n"));
                         ir.push_str(&format!(
-                            "{inside}.out:\n  call void @busty_panic_slice_end(i64 {written_end}, i64 {len})\n  unreachable\n"
+                            "{inside}.out:\n  call void @busty_panic_slice_end(i64 {written_end}, i64 {len}, ptr {})\n  unreachable\n",
+                            site
                         ));
                         ir.push_str(&format!("{inside}.in:\n"));
                         let end_value = match inclusive {
@@ -4154,7 +4206,8 @@ impl LlvmBackend {
                         ir.push_str(&format!("  %{ordered} = icmp ule i64 {start_value}, {end_value}\n"));
                         ir.push_str(&format!("  br i1 %{ordered}, label %{ordered}.in, label %{ordered}.out\n"));
                         ir.push_str(&format!(
-                            "{ordered}.out:\n  call void @busty_panic_slice_order(i64 {start_value}, i64 {end_value})\n  unreachable\n"
+                            "{ordered}.out:\n  call void @busty_panic_slice_order(i64 {start_value}, i64 {end_value}, ptr {})\n  unreachable\n",
+                            site
                         ));
                         ir.push_str(&format!("{ordered}.in:\n"));
                         let at = temps.next();
@@ -4175,13 +4228,13 @@ impl LlvmBackend {
                         ir.push_str(&format!("  store {{ ptr, i64 }} %{done}, ptr %l{}\n", dest.0));
                     }
                     Rvalue::ElementRef { base, index } => {
-                        let (element, _) = checked_element(item, base, index, &mut temps, &mut ir)?;
+                        let (element, _) = checked_element(item, base, index, &mut temps, &mut ir, site)?;
                         ir.push_str(&format!("  store ptr {element}, ptr %l{}\n", dest.0));
                     }
                     // `v[i].len()` on a sequence of vectors: the element's second
                     // word, read through the address the bounds check made.
                     Rvalue::ElementLen { base, index } => {
-                        let (element, elem_ty) = checked_element(item, base, index, &mut temps, &mut ir)?;
+                        let (element, elem_ty) = checked_element(item, base, index, &mut temps, &mut ir, site)?;
                         let slot = temps.next();
                         ir.push_str(&format!(
                             "  %{slot} = getelementptr inbounds {}, ptr {element}, i32 0, i32 1\n",
@@ -4192,7 +4245,7 @@ impl LlvmBackend {
                         ir.push_str(&format!("  store i64 %{len}, ptr %l{}\n", dest.0));
                     }
                     Rvalue::Index { base, index } => {
-                        let (element, elem) = checked_element(item, base, index, &mut temps, &mut ir)?;
+                        let (element, elem) = checked_element(item, base, index, &mut temps, &mut ir, site)?;
                         if !irwrite::is_void(item, elem) {
                             let loaded = temps.next();
                             ir.push_str(&format!("  %{loaded} = load {}, ptr {element}\n", item.value_llvm(elem)));
@@ -4297,7 +4350,7 @@ impl LlvmBackend {
                     }
                     Rvalue::IntMethod { op, value, arg, arg2 } => {
                         let (value, ty) = value_of(item, value, &mut temps, &mut ir)?;
-                        let rendered = int_method(item, &mut temps, &mut ir, *op, &value, ty, dest_ty, arg.as_ref(), arg2.as_ref())?;
+                        let rendered = int_method(item, &mut temps, &mut ir, *op, &value, ty, dest_ty, arg.as_ref(), arg2.as_ref(), site)?;
                         irwrite::spill(&mut ir, item, dest_ty, &rendered, dest.0);
                     }
                     Rvalue::PtrOffset { value, count } => {
@@ -4599,13 +4652,20 @@ impl LlvmBackend {
                     Rvalue::Call { callee, args } => {
                         let mut rendered = Vec::with_capacity(args.len());
                         match callee {
-                            // The message is static text: the body's string table
-                            // holds it, and `fputs` writes it to stderr byte for
-                            // byte before the process ends with rustc's status.
+                            // rustc's three parts, in its order: the frame naming
+                            // the place, the message the body's string table holds
+                            // — written byte for byte, so a `%` in it is not read
+                            // as a specifier — and the backtrace note. The block's
+                            // own terminator is the `unreachable` the MIR put after
+                            // this statement.
                             Callee::Panic(index) => {
                                 let message = temps.next();
                                 let errors = temps.next();
                                 let written = temps.next();
+                                ir.push_str(&format!(
+                                    "  call void @busty_panic_frame(ptr {})\n",
+                                    site
+                                ));
                                 ir.push_str(&format!(
                                     "  %{message} = getelementptr inbounds i8, ptr {}, i64 0\n",
                                     literal_label(item, *index)?
@@ -4614,10 +4674,19 @@ impl LlvmBackend {
                                 ir.push_str(&format!(
                                     "  %{written} = call i32 @fputs(ptr noundef %{message}, ptr noundef %{errors})\n"
                                 ));
-                                // The block's own terminator is the `unreachable`
-                                // the MIR put after this statement.
+                                ir.push_str("  call void @busty_panic_note()\n");
                                 ir.push_str("  call void @busty_unwind()\n");
                             }
+                            // A message this build formats into a sink is written
+                            // when the sink flushes, so the frame is its own
+                            // statement before that and the note its own after it.
+                            Callee::PanicFrame => {
+                                ir.push_str(&format!(
+                                    "  call void @busty_panic_frame(ptr {})\n",
+                                    site
+                                ));
+                            }
+                            Callee::PanicNote => ir.push_str("  call void @busty_panic_note()\n"),
                             Callee::Println(_) => {
                                 let mut pointer = None;
                                 for arg in args {
@@ -4912,6 +4981,18 @@ impl LlvmBackend {
                                     Intrinsic::Flush => {
                                         let (value, _) = value_of(item, &args[0], &mut temps, &mut ir)?;
                                         ir.push_str(&format!("  call void @busty_fmt_flush(ptr {value})\n"));
+                                    }
+                                    Intrinsic::Fail => {
+                                        let (value, _) = value_of(item, &args[0], &mut temps, &mut ir)?;
+                                        ir.push_str(&format!("  call void @busty_fmt_fail(ptr {value})\n"));
+                                    }
+                                    Intrinsic::Failed => {
+                                        let (value, _) = value_of(item, &args[0], &mut temps, &mut ir)?;
+                                        let temp = temps.next();
+                                        ir.push_str(&format!("  %{temp} = call i1 @busty_fmt_failed(ptr {value})\n"));
+                                        if !irwrite::is_void(item, dest_ty) {
+                                            ir.push_str(&format!("  store i1 %{temp}, ptr %l{}\n", dest.0));
+                                        }
                                     }
                                     Intrinsic::Close => {
                                         let (value, _) = value_of(item, &args[0], &mut temps, &mut ir)?;
@@ -5353,6 +5434,12 @@ fn const_dead_locals(item: &CodegenItem<'_>, assigns: &[Option<&Rvalue>]) -> Vec
                     note_operand(from, site, &mut uses);
                     note_operand(to, site, &mut uses);
                 }
+                Statement::VecDrain { base, dest, .. } => {
+                    note_place(base, site, &mut uses);
+                    if let Some(slot) = uses.get_mut(dest.local.0 as usize) {
+                        slot.push(site);
+                    }
+                }
                 Statement::ElementDrop { base, index, .. } => {
                     note_place(base, site, &mut uses);
                     note_operand(index, site, &mut uses);
@@ -5564,6 +5651,10 @@ fn scan_rvalue_uses(rvalue: &Rvalue, site: u32, uses: &mut Vec<Vec<u32>>) -> boo
             note_place(base, site, uses);
             note(at, site, uses);
             note(value, site, uses);
+        }
+        Rvalue::StrRemove { base, at } => {
+            note_place(base, site, uses);
+            note(at, site, uses);
         }
         Rvalue::VecWithCapacity { cap, .. } => note(cap, site, uses),
         Rvalue::OptionTag { value, .. } | Rvalue::OptionPayload(value) => note_place(value, site, uses),
@@ -9345,6 +9436,7 @@ fn checked_element(
     index: &Operand,
     temps: &mut TempCounter,
     ir: &mut String,
+    at: &str,
 ) -> Result<(String, Ty), String> {
     let (index_value, _) = value_of(item, index, temps, ir)?;
     let (data, len, elem) = sequence_parts(item, base, temps, ir)?;
@@ -9369,6 +9461,8 @@ fn checked_element(
     ir.push_str(&len);
     ir.push_str(", i64 ");
     ir.push_str(&index_value);
+    ir.push_str(", ptr ");
+    ir.push_str(at);
     ir.push_str(")\n  unreachable\n");
     ir.push_str(&ok);
     ir.push_str(".in:\n");
@@ -9708,6 +9802,7 @@ fn emit_vec_ensure(
     elem: ElemTy,
     temps: &mut TempCounter,
     ir: &mut String,
+    at: &str,
 ) -> Result<(), String> {
     // An element with no bytes has no buffer to grow: every element address is the
     // buffer's own (the stride is zero) and the length is the count, so `push`
@@ -9737,7 +9832,7 @@ fn emit_vec_ensure(
     ir.push_str(&format!("  %{short} = icmp ult i64 %{floored}, {needed}\n"));
     let want = temps.next();
     ir.push_str(&format!("  %{want} = select i1 %{short}, i64 {needed}, i64 %{floored}\n"));
-    let bytes = allocation_bytes(item, &irwrite::ssa(&want), elem, temps, ir);
+    let bytes = allocation_bytes(item, &irwrite::ssa(&want), elem, temps, ir, at);
     let old = temps.next();
     irwrite::load_ty(ir, &old, "ptr", &ptr_slot);
     let buffer = temps.next();
@@ -9756,6 +9851,7 @@ fn emit_push(
     value: &Operand,
     temps: &mut TempCounter,
     ir: &mut String,
+    place: &str,
 ) -> Result<(), String> {
     let (written, ty) = value_of(item, value, temps, ir)?;
     // The element is the *vector's*, never the value's: a container element is
@@ -9784,7 +9880,7 @@ fn emit_push(
     irwrite::load_ty(ir, &len, "i64", &len_slot);
     let needed = temps.next();
     ir.push_str(&format!("  %{needed} = add i64 %{len}, 1\n"));
-    emit_vec_ensure(item, base, &irwrite::ssa(&needed), vec_elem, temps, ir)?;
+    emit_vec_ensure(item, base, &irwrite::ssa(&needed), vec_elem, temps, ir, place)?;
     let (_, _, _, ptr_slot) = vec_words(item, base, temps, ir)?;
     let data = temps.next();
     irwrite::load_ty(ir, &data, "ptr", &ptr_slot);
@@ -9909,6 +10005,7 @@ fn emit_vec_insert(
     elem: ElemTy,
     temps: &mut TempCounter,
     ir: &mut String,
+    place: &str,
 ) -> Result<(), String> {
     let (at, _) = value_of(item, index, temps, ir)?;
     let header = vec_header(item, base, temps, ir)?;
@@ -9927,7 +10024,7 @@ fn emit_vec_insert(
     ir.push_str(&format!("  %{fits} = icmp ule i64 {at}, {}\n", header.len));
     let (inside, outside) = (temps.next(), temps.next());
     ir.push_str(&format!("  br i1 %{fits}, label %{inside}, label %{outside}\n"));
-    ir.push_str(&format!("{outside}:\n  call void @busty_panic_index(i64 {}, i64 {at})\n  unreachable\n", header.len));
+    ir.push_str(&format!("{outside}:\n  call void @busty_panic_index(i64 {}, i64 {at}, ptr {place})\n  unreachable\n", header.len));
     ir.push_str(&format!("{inside}:\n"));
     let needed = temps.next();
     ir.push_str(&format!("  %{needed} = add i64 {}, 1\n", header.len));
@@ -9939,7 +10036,7 @@ fn emit_vec_insert(
         ir.push_str(&format!("  store i64 %{needed}, ptr {}\n", header.len_slot));
         return Ok(());
     }
-    emit_vec_ensure(item, base, &irwrite::ssa(&needed), elem, temps, ir)?;
+    emit_vec_ensure(item, base, &irwrite::ssa(&needed), elem, temps, ir, place)?;
     // The growth may have moved the buffer, so its address is read after it.
     let data = temps.next();
     ir.push_str(&format!("  %{data} = load ptr, ptr {}\n", header.data_slot));
@@ -10072,6 +10169,51 @@ fn emit_vec_element_move(
     Ok(())
 }
 
+/// `v.drain(..)`: the whole live run moves into `dest`, in order, and `v`'s length
+/// becomes zero with its buffer still its own — rustc's documented "the capacity of
+/// the vector is unchanged", which a `drain`-then-`push` reuses.
+///
+/// `dest`'s capacity was taken from the length before this statement ran, so the
+/// buffer has room for the run and no growth happens here. The run is contiguous in
+/// both buffers, so the transfer is one copy of its bytes; what makes it a move is
+/// the source's length going to zero, since that is the only word that says an
+/// element is anyone's — a release of the source afterwards walks nothing and frees
+/// the block alone. An element with no bytes moves by its count alone.
+fn emit_vec_drain(
+    item: &CodegenItem<'_>,
+    base: &Place,
+    dest: &Place,
+    elem: ElemTy,
+    temps: &mut TempCounter,
+    ir: &mut String,
+) -> Result<(), String> {
+    let header = vec_header(item, base, temps, ir)?;
+    if header.elem != elem {
+        return Err(format!("a drain in a `Vec<{:?}>` of an element of `{elem:?}`", header.elem));
+    }
+    let element = elem_ty(item, elem);
+    let (pointer, ty) = place_address(item, dest, temps, ir)?;
+    if !matches!(ty, Ty::Vec { .. }) {
+        return Err(format!("a drain into `{}`, which holds no vector", ty.name()));
+    }
+    let (data_slot, len_slot, _) = vec_words_at(&pointer, temps, ir);
+    let stride = ty_shape(item, element).0;
+    if stride != 0 {
+        let data = temps.next();
+        irwrite::load_ty(ir, &data, "ptr", &data_slot);
+        let bytes = temps.next();
+        ir.push_str(&format!("  %{bytes} = mul i64 {}, {stride}\n", header.len));
+        ir.push_str(&format!(
+            "  call void @llvm.memmove.p0.p0.i64(ptr {}, ptr {}, i64 %{bytes}, i1 false)\n",
+            irwrite::ssa(&data),
+            header.data
+        ));
+    }
+    ir.push_str(&format!("  store i64 {}, ptr {len_slot}\n", header.len));
+    ir.push_str(&format!("  store i64 0, ptr {}\n", header.len_slot));
+    Ok(())
+}
+
 /// One element's glue, run where it stands. Its bytes stay in the buffer, which is
 /// what `retain` and `dedup` leave behind: only the length says how much of it is
 /// anyone's.
@@ -10105,6 +10247,7 @@ fn emit_vec_extend(
     other: &Place,
     temps: &mut TempCounter,
     ir: &mut String,
+    at: &str,
 ) -> Result<(), String> {
     let elem_ty = {
         let (_, ty) = place_address(item, base, temps, ir)?;
@@ -10186,7 +10329,7 @@ fn emit_vec_extend(
     ir.push_str(&format!("  %{smallest} = icmp ult i64 %{doubled}, {min}\n"));
     let want = temps.next();
     ir.push_str(&format!("  %{want} = select i1 %{smallest}, i64 {min}, i64 %{doubled}\n"));
-    let bytes = allocation_bytes(item, &irwrite::ssa(&want), elem, temps, ir);
+    let bytes = allocation_bytes(item, &irwrite::ssa(&want), elem, temps, ir, at);
     let old = temps.next();
     irwrite::load_ty(ir, &old, "ptr", &ptr_slot);
     let buffer = temps.next();
@@ -10465,6 +10608,7 @@ fn emit_str_repeat(
     count: &Operand,
     temps: &mut TempCounter,
     ir: &mut String,
+    at: &str,
 ) -> Result<(), String> {
     let (text_data, text_len, text_ty) = sequence_parts_of_value(item, base, temps, ir)?;
     if !is_text(text_ty) {
@@ -10490,7 +10634,7 @@ fn emit_str_repeat(
     ir.push_str(&format!("  %{over} = and i1 %{beyond}, %{nonempty}\n"));
     let (refuse, inside) = (temps.next(), temps.next());
     ir.push_str(&format!("  br i1 %{over}, label %{refuse}, label %{inside}\n"));
-    ir.push_str(&format!("{refuse}:\n  call void @busty_panic_capacity()\n  unreachable\n"));
+    ir.push_str(&format!("{refuse}:\n  call void @busty_panic_capacity(ptr {at})\n  unreachable\n"));
     ir.push_str(&format!("{inside}:\n"));
     let len_slot = temps.slot("i64");
     let cap_slot = temps.slot("i64");
@@ -10641,6 +10785,38 @@ fn emit_str_test(
     ir: &mut String,
 ) -> Result<(), String> {
     let (text_data, text_len, text_ty) = sequence_parts_of_value(item, base, temps, ir)?;
+    // The mode a closure pattern asks for: whether the first scalar satisfies
+    // the predicate, which is `str::starts_with`'s answer for a `FnMut(char) ->
+    // bool` pattern. The pattern word is that function's own address rather
+    // than text, so it is read before the two-word sequence the text modes
+    // compare against.
+    if kind == 3 {
+        let is_text = |ty: Ty| matches!(ty, Ty::Str | Ty::StrMut | Ty::String);
+        if !is_text(text_ty) {
+            return Err(format!("a text test on a `{}`", text_ty.name()));
+        }
+        let (pred, _) = value_of(item, pat, temps, ir)?;
+        let empty = temps.label();
+        let head = temps.label();
+        let join = temps.label();
+        let none = temps.next();
+        ir.push_str(&format!("  %{none} = icmp eq i64 {text_len}, 0\n"));
+        ir.push_str(&format!("  br i1 %{none}, label %{empty}, label %{head}\n"));
+        ir.push_str(&format!("{empty}:\n"));
+        ir.push_str(&format!("  store i1 false, ptr %l{}\n", dest.0));
+        ir.push_str(&format!("  br label %{join}\n"));
+        ir.push_str(&format!("{head}:\n"));
+        let decoded = temps.next();
+        ir.push_str(&format!("  %{decoded} = call {{ i32, i64 }} @busty_utf8_decode(ptr noundef {text_data}, i64 0, i64 {text_len})\n"));
+        let scalar = temps.next();
+        ir.push_str(&format!("  %{scalar} = extractvalue {{ i32, i64 }} %{decoded}, 0\n"));
+        let hit = temps.next();
+        ir.push_str(&format!("  %{hit} = call i1 {pred}(i32 %{scalar})\n"));
+        ir.push_str(&format!("  store i1 %{hit}, ptr %l{}\n", dest.0));
+        ir.push_str(&format!("  br label %{join}\n"));
+        ir.push_str(&format!("{join}:\n"));
+        return Ok(());
+    }
     // A byte slice is the same two words a `&str` is, and the kernel reads
     // bytes either way: `&[u8]`'s `starts_with` is the string test. Text in both
     // spellings is the same question (`is_text`), so a `&mut str` tests too.
@@ -11429,6 +11605,78 @@ fn emit_char_push(
     Ok(())
 }
 
+/// `s.remove(at)`: the scalar that starts at `at` taken out, the bytes after it
+/// moved back over it, and the length shortened by that scalar's width. rustc's
+/// `String::remove` panics on an offset past the end — its own message says the
+/// char cannot be removed from the end of a string — and on one inside a scalar,
+/// which is the char-boundary check `insert` already makes.
+fn emit_str_remove(
+    item: &CodegenItem<'_>,
+    dest: Local,
+    base: &Place,
+    at: &Operand,
+    temps: &mut TempCounter,
+    ir: &mut String,
+) -> Result<(), String> {
+    let (_, len_slot, _cap_slot, ptr_slot) = vec_words(item, base, temps, ir)?;
+    let (index, index_ty) = value_of(item, at, temps, ir)?;
+    if index_ty != Ty::Int(IntTy::Usize) {
+        return Err(format!("a remove offset of `{}`", index_ty.name()));
+    }
+    let len = temps.next();
+    irwrite::load_ty(ir, &len, "i64", &len_slot);
+    let past = temps.next();
+    ir.push_str(&format!("  %{past} = icmp uge i64 {index}, %{len}\n"));
+    let (far, near) = (temps.next(), temps.next());
+    ir.push_str(&format!("  br i1 %{past}, label %{far}, label %{near}\n"));
+    ir.push_str(&format!("{far}:\n  call void @busty_panic_remove_end()\n  unreachable\n"));
+    ir.push_str(&format!("{near}:\n"));
+    let empty = temps.next();
+    ir.push_str(&format!("  %{empty} = icmp eq i64 {index}, 0\n"));
+    let (inside_bb, fits) = (temps.next(), temps.next());
+    ir.push_str(&format!("  br i1 %{empty}, label %{fits}, label %{inside_bb}\n"));
+    ir.push_str(&format!("{inside_bb}:\n"));
+    let first = temps.next();
+    irwrite::load_ty(ir, &first, "ptr", &ptr_slot);
+    let here = temps.next();
+    ir.push_str(&format!("  %{here} = getelementptr inbounds i8, ptr %{first}, i64 {index}\n"));
+    let byte = temps.next();
+    ir.push_str(&format!("  %{byte} = load i8, ptr %{here}\n"));
+    let top = temps.next();
+    ir.push_str(&format!("  %{top} = and i8 %{byte}, -64\n"));
+    let continuation = temps.next();
+    ir.push_str(&format!("  %{continuation} = icmp eq i8 %{top}, -128\n"));
+    let (refuse, checked) = (temps.next(), temps.next());
+    ir.push_str(&format!("  br i1 %{continuation}, label %{refuse}, label %{checked}\n"));
+    ir.push_str(&format!("{refuse}:\n  call void @busty_panic_insert()\n  unreachable\n"));
+    ir.push_str(&format!("{checked}:\n  br label %{fits}\n"));
+    ir.push_str(&format!("{fits}:\n"));
+    let data = temps.next();
+    irwrite::load_ty(ir, &data, "ptr", &ptr_slot);
+    // The scalar's own width is the distance to the offset the decode answers, so
+    // a last-scalar removal moves nothing and needs no second boundary test.
+    let decoded = temps.next();
+    ir.push_str(&format!("  %{decoded} = call {{ i32, i64 }} @busty_utf8_decode(ptr noundef %{data}, i64 {index}, i64 %{len})\n"));
+    let code = temps.next();
+    ir.push_str(&format!("  %{code} = extractvalue {{ i32, i64 }} %{decoded}, 0\n"));
+    let next_at = temps.next();
+    ir.push_str(&format!("  %{next_at} = extractvalue {{ i32, i64 }} %{decoded}, 1\n"));
+    let width = temps.next();
+    ir.push_str(&format!("  %{width} = sub i64 %{next_at}, {index}\n"));
+    let source = temps.next();
+    ir.push_str(&format!("  %{source} = getelementptr inbounds i8, ptr %{data}, i64 %{next_at}\n"));
+    let target = temps.next();
+    ir.push_str(&format!("  %{target} = getelementptr inbounds i8, ptr %{data}, i64 {index}\n"));
+    let tail = temps.next();
+    ir.push_str(&format!("  %{tail} = sub i64 %{len}, %{next_at}\n"));
+    ir.push_str(&format!("  call void @llvm.memmove.p0.p0.i64(ptr %{target}, ptr %{source}, i64 %{tail}, i1 false)\n"));
+    let after = temps.next();
+    ir.push_str(&format!("  %{after} = sub i64 %{len}, %{width}\n"));
+    ir.push_str(&format!("  store i64 %{after}, ptr {len_slot}\n"));
+    ir.push_str(&format!("  store i32 %{code}, ptr %l{}\n", dest.0));
+    Ok(())
+}
+
 /// `s.insert(at, c)`: the bytes from `at` moved right by the scalar's width and
 /// the scalar encoded into the hole. rustc's `String::insert` is
 /// `assert!(self.is_char_boundary(idx))` and then that move, and an
@@ -11441,6 +11689,7 @@ fn emit_str_insert(
     value: &Operand,
     temps: &mut TempCounter,
     ir: &mut String,
+    place: &str,
 ) -> Result<(), String> {
     let (_, len_slot, cap_slot, ptr_slot) = vec_words(item, base, temps, ir)?;
     let (code, ty) = value_of(item, value, temps, ir)?;
@@ -11457,7 +11706,7 @@ fn emit_str_insert(
     ir.push_str(&format!("  %{past} = icmp ugt i64 {index}, %{len}\n"));
     let (far, near) = (temps.next(), temps.next());
     ir.push_str(&format!("  br i1 %{past}, label %{far}, label %{near}\n"));
-    ir.push_str(&format!("{far}:\n  call void @busty_panic_insert()\n  unreachable\n"));
+    ir.push_str(&format!("{far}:\n  call void @busty_panic_insert(ptr {place})\n  unreachable\n"));
     ir.push_str(&format!("{near}:\n"));
     let empty = temps.next();
     ir.push_str(&format!("  %{empty} = icmp eq i64 {index}, 0\n"));
@@ -11481,7 +11730,7 @@ fn emit_str_insert(
     let continuation = temps.next();
     ir.push_str(&format!("  %{continuation} = icmp eq i8 %{top}, -128\n"));
     ir.push_str(&format!("  br i1 %{continuation}, label %{refuse}, label %{fits}\n"));
-    ir.push_str(&format!("{refuse}:\n  call void @busty_panic_insert()\n  unreachable\n"));
+    ir.push_str(&format!("{refuse}:\n  call void @busty_panic_insert(ptr {place})\n  unreachable\n"));
     ir.push_str(&format!("{fits}:\n"));
     // The scalar's width, ahead of the encoding: one byte below 0x80, two below
     // 0x800, three below 0x10000, four above. The hole has to be this wide before
@@ -11628,6 +11877,7 @@ fn allocation_bytes(
     elem: ElemTy,
     temps: &mut TempCounter,
     ir: &mut String,
+    at: &str,
 ) -> String {
     let size = elem_bytes(item, elem).max(1);
     let limit = (i64::MAX as u64) / size;
@@ -11635,7 +11885,7 @@ fn allocation_bytes(
     ir.push_str(&format!("  %{over} = icmp ugt i64 {count}, {limit}\n"));
     let (out, inside) = (temps.next(), temps.next());
     ir.push_str(&format!("  br i1 %{over}, label %{out}, label %{inside}\n"));
-    ir.push_str(&format!("{out}:\n  call void @busty_panic_capacity()\n  unreachable\n"));
+    ir.push_str(&format!("{out}:\n  call void @busty_panic_capacity(ptr {at})\n  unreachable\n"));
     ir.push_str(&format!("{inside}:\n"));
     let bytes = temps.next();
     ir.push_str(&format!("  %{bytes} = mul i64 {count}, {size}\n"));
@@ -12410,8 +12660,12 @@ fn reads_remainder(op: IntMethod) -> bool {
 /// reports `kind` — one of the messages `panic_helper` defines — and `unreachable`.
 /// The continuation is the block after it, so the instructions that follow run on
 /// the path the check allowed.
-fn ir_guard(ir: &mut String, temps: &mut TempCounter, cond: &str, kind: &str, args: &str) {
+fn ir_guard(ir: &mut String, temps: &mut TempCounter, cond: &str, kind: &str, args: &str, at: &str) {
     let id = temps.next();
+    let args = match args.is_empty() {
+        true => format!("ptr {at}"),
+        false => format!("{args}, ptr {at}"),
+    };
     ir.push_str(&format!("  br i1 {cond}, label %{id}.bad, label %{id}.ok\n"));
     ir.push_str(&format!("{id}.bad:\n  call void @busty_panic_{kind}({args})\n  unreachable\n"));
     ir.push_str(&format!("{id}.ok:\n"));
@@ -12553,11 +12807,12 @@ fn emit_div(
     remainder: bool,
     panic_overflow: bool,
     panic_zero: bool,
+    at: &str,
 ) -> (String, String) {
     let signed = int.signed();
     let zero = ir_test(ir, temps, false, "eq", llvm_ty, divisor, "0");
     if panic_zero {
-        ir_guard(ir, temps, &zero, if remainder { "rem" } else { "div" }, "i64 0, i64 0");
+        ir_guard(ir, temps, &zero, if remainder { "rem" } else { "div" }, "i64 0, i64 0", at);
     }
     let over = match signed {
         true => {
@@ -12578,7 +12833,7 @@ fn emit_div(
     let mut safe = divisor.to_owned();
     if let Some(over) = &over {
         if panic_overflow {
-            ir_guard(ir, temps, over, if remainder { "rem_overflow" } else { "div_overflow" }, "i64 0, i64 0");
+            ir_guard(ir, temps, over, if remainder { "rem_overflow" } else { "div_overflow" }, "i64 0, i64 0", at);
         } else {
             safe = ir_pick(ir, temps, llvm_ty, over, "1", &safe);
         }
@@ -12690,6 +12945,7 @@ fn int_method(
     dest: Ty,
     arg: Option<&Operand>,
     arg2: Option<&Operand>,
+    at: &str,
 ) -> Result<String, String> {
     // The receiver names the width, except for the byte-order conversions spelled
     // as associated functions (`u32::from_le_bytes`), where the answer's own type
@@ -13050,12 +13306,12 @@ fn int_method(
             // that is not the one written.
             if bits > 64 {
                 let signed = if int.signed() { 1 } else { 0 };
-                ir_guard(ir, temps, &inverted, "clamp_wide", &format!("i1 {signed}, i128 {low}, i128 {high}"));
+                ir_guard(ir, temps, &inverted, "clamp_wide", &format!("i1 {signed}, i128 {low}, i128 {high}"), at);
             } else {
                 let shown_low = as_i64(ir, temps, bits, int.signed(), &low);
                 let shown_high = as_i64(ir, temps, bits, int.signed(), &high);
                 let kind = if int.signed() { "clamp" } else { "clamp_unsigned" };
-                ir_guard(ir, temps, &inverted, kind, &format!("i64 {shown_low}, i64 {shown_high}"));
+                ir_guard(ir, temps, &inverted, kind, &format!("i64 {shown_low}, i64 {shown_high}"), at);
             }
             let below = ir_test(ir, temps, int.signed(), "lt", &llvm_ty, value, &low);
             let floor = ir_pick(ir, temps, &llvm_ty, &below, &low, value);
@@ -13187,18 +13443,18 @@ fn int_method(
                 // division's. The euclidean remainder needs only itself.
                 true => match remainder {
                     true => {
-                        let (rem, flag) = emit_div(temps, ir, &llvm_ty, int, value, &divisor, true, panic_overflow, !checked);
+                        let (rem, flag) = emit_div(temps, ir, &llvm_ty, int, value, &divisor, true, panic_overflow, !checked, at);
                         let adjusted = euclid_adjust(temps, ir, &llvm_ty, int.signed(), &divisor, None, &rem);
                         (adjusted, flag)
                     }
                     false => {
-                        let (quotient, flag) = emit_div(temps, ir, &llvm_ty, int, value, &divisor, false, panic_overflow, !checked);
-                        let (rem, _) = emit_div(temps, ir, &llvm_ty, int, value, &divisor, true, panic_overflow, !checked);
+                        let (quotient, flag) = emit_div(temps, ir, &llvm_ty, int, value, &divisor, false, panic_overflow, !checked, at);
+                        let (rem, _) = emit_div(temps, ir, &llvm_ty, int, value, &divisor, true, panic_overflow, !checked, at);
                         let adjusted = euclid_adjust(temps, ir, &llvm_ty, int.signed(), &divisor, Some(&quotient), &rem);
                         (adjusted, flag)
                     }
                 },
-                false => emit_div(temps, ir, &llvm_ty, int, value, &divisor, remainder, panic_overflow, !checked),
+                false => emit_div(temps, ir, &llvm_ty, int, value, &divisor, remainder, panic_overflow, !checked, at),
             };
             match op {
                 IntMethod::CheckedRem | IntMethod::CheckedDivEuclid | IntMethod::CheckedRemEuclid => {
@@ -14153,7 +14409,7 @@ fn first_lines(text: &str, count: usize) -> String {
 fn fmt_runtime(used: &[Intrinsic], wide_int: bool) -> String {
     let has = |id: Intrinsic| used.contains(&id);
     let mut out = String::new();
-    out.push_str("%fmt.sink = type { i64, ptr, i64, i64 }\n");
+    out.push_str("%fmt.sink = type { i64, ptr, i64, i64, i64 }\n");
     // `malloc` and `realloc` are declared with the rest of the allocator family by
     // the module that needs them; declaring them again here was a redefinition.
     out.push_str("declare i64 @write(i32, ptr, i64)\n");
@@ -14243,6 +14499,12 @@ fn fmt_runtime(used: &[Intrinsic], wide_int: bool) -> String {
     }
     if has(Intrinsic::Close) {
         out.push_str(FMT_CLOSE);
+    }
+    if has(Intrinsic::Fail) {
+        out.push_str(FMT_FAIL);
+    }
+    if has(Intrinsic::Failed) {
+        out.push_str(FMT_FAILED);
     }
     if has(Intrinsic::Append) || has(Intrinsic::WriteStr) {
         out.push_str(FMT_APPEND);
@@ -14457,10 +14719,22 @@ four:
 }
 "#;
 
+/// The one place bytes enter a sink. It is also the one place a failed formatter
+/// stops them: rustc's `Arguments` hands each piece to the sink and branches on
+/// the answer, so a `Display` body that answered `Err` leaves the text before it
+/// and nothing after. Here the pieces are already formatted, so the sink keeps
+/// the word and this leaf reads it.
 const FMT_APPEND_RAW: &str = r#"define internal void @busty_fmt_append_raw(ptr %f, ptr %data, i64 %len) {
 entry:
   %h = load i64, ptr %f
   %sink = inttoptr i64 %h to ptr
+  %fp = getelementptr inbounds %fmt.sink, ptr %sink, i64 0, i32 4
+  %failed = load i64, ptr %fp
+  %stalled = icmp ne i64 %failed, 0
+  br i1 %stalled, label %stop, label %live
+stop:
+  ret void
+live:
   %lenp = getelementptr inbounds %fmt.sink, ptr %sink, i64 0, i32 2
   %old = load i64, ptr %lenp
   %new = add i64 %old, %len
@@ -14490,7 +14764,7 @@ append:
 
 const FMT_OPEN: &str = r#"define internal i64 @busty_fmt_open(i64 %kind) {
 entry:
-  %sink = call ptr @malloc(i64 32)
+  %sink = call ptr @malloc(i64 40)
   %kindp = getelementptr inbounds %fmt.sink, ptr %sink, i64 0, i32 0
   store i64 %kind, ptr %kindp
   %bufp = getelementptr inbounds %fmt.sink, ptr %sink, i64 0, i32 1
@@ -14499,8 +14773,36 @@ entry:
   store i64 0, ptr %lenp
   %capp = getelementptr inbounds %fmt.sink, ptr %sink, i64 0, i32 3
   store i64 0, ptr %capp
+  %failedp = getelementptr inbounds %fmt.sink, ptr %sink, i64 0, i32 4
+  store i64 0, ptr %failedp
   %h = ptrtoint ptr %sink to i64
   ret i64 %h
+}
+"#;
+
+/// An argument's own `fmt` body answered `Err`: the sink takes no further bytes
+/// and `format_args!`'s value carries the word to `Write::write_fmt`, which is
+/// the `Err` rustc's adapter answers from the piece that failed.
+const FMT_FAIL: &str = r#"define internal void @busty_fmt_fail(ptr %f) {
+entry:
+  %h = load i64, ptr %f
+  %sink = inttoptr i64 %h to ptr
+  %failedp = getelementptr inbounds %fmt.sink, ptr %sink, i64 0, i32 4
+  store i64 1, ptr %failedp
+  ret void
+}
+"#;
+
+/// Whether a `Display`/`Debug` body answered `Err` at this sink: the flag
+/// `core::fmt::Arguments` carries.
+const FMT_FAILED: &str = r#"define internal i1 @busty_fmt_failed(ptr %f) {
+entry:
+  %h = load i64, ptr %f
+  %sink = inttoptr i64 %h to ptr
+  %failedp = getelementptr inbounds %fmt.sink, ptr %sink, i64 0, i32 4
+  %v = load i64, ptr %failedp
+  %failed = icmp ne i64 %v, 0
+  ret i1 %failed
 }
 "#;
 
@@ -14960,6 +15262,45 @@ again:
 }
 "#;
 
+/// The place a body's run-time check reports: the label of the read-only array
+/// holding `<file>:<line>:<col>`, which is the site `(block, statement)` names.
+/// A statement no check guards, or a body built without them, has none.
+fn panic_place(item: &CodegenItem<'_>, block: u32, stmt: u32) -> Option<String> {
+    if item.mir.panics.is_empty() {
+        return None;
+    }
+    let site = item.mir.panics.iter().find(|site| site.block == block && site.stmt == stmt)?;
+    literal_label(item, site.place?).ok()
+}
+
+/// The frame a panic writes before its message, and the line it writes after it.
+///
+/// rustc 1.99's shape is `thread 'main' (<tid>) panicked at <file>:<line>:<col>:`
+/// on a line of its own, then the message, then the backtrace note. The id is
+/// the thread's, and the main thread's is the process id: one `getpid`. The place
+/// is the caller's — a constant this module holds, because where a check sits in
+/// the source is lowering's answer and nothing at run time knows it.
+pub(crate) const PANIC_FRAME_RUNTIME: &str = r#"@.busty.panic.frame = private unnamed_addr constant [37 x i8] c"\0Athread 'main' (%d) panicked at %s:\0A\00"
+@.busty.panic.note = private unnamed_addr constant [80 x i8] c"\0Anote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\0A\00"
+
+define linkonce_odr void @busty_panic_frame(ptr %at) {
+entry:
+  %err = load ptr, ptr @stderr
+  %pid = call i32 @getpid()
+  %fmt = getelementptr inbounds [37 x i8], ptr @.busty.panic.frame, i64 0, i64 0
+  %placed = call i32 (ptr, ...) @fprintf(ptr %err, ptr %fmt, i32 %pid, ptr %at)
+  ret void
+}
+
+define linkonce_odr void @busty_panic_note() {
+entry:
+  %err = load ptr, ptr @stderr
+  %note = getelementptr inbounds [80 x i8], ptr @.busty.panic.note, i64 0, i64 0
+  %written = call i32 @fputs(ptr noundef %note, ptr noundef %err)
+  ret void
+}
+"#;
+
 /// The cleanup a `catch_unwind` checkpoint's record carries. The walker runs
 /// it like any frame cleanup when a panic unwinds through the record: it
 /// resets the chain to the record's predecessor (every frame between the
@@ -15021,6 +15362,13 @@ pub(crate) fn panic_kinds(item: &CodegenItem<'_>) -> Vec<&'static str> {
                     panics.push("insert");
                     panics.push("capacity");
                 }
+                // `s.remove(at)`: an offset past the end and one inside a scalar
+                // are rustc's two run-time refusals, and the char-boundary
+                // message is the one `insert` already prints.
+                Statement::Assign(_, Rvalue::StrRemove { .. }) => {
+                    panics.push("insert");
+                    panics.push("remove_end");
+                }
                 Statement::Assign(_, Rvalue::SliceRange { .. }) => {
                     panics.push("start");
                     panics.push("end");
@@ -15062,28 +15410,29 @@ pub(crate) fn panic_helper(kind: &str) -> String {
     // A capacity this build cannot represent is rustc's `capacity overflow` panic
     // and its exit status, with no count to print. `encode_utf8` on a buffer too
     // short is the same shape: a fixed message and no value worth printing.
-    if kind == "capacity" || kind == "encode" || kind == "insert" {
+    if kind == "capacity" || kind == "encode" || kind == "insert" || kind == "remove_end" {
         let message = match kind {
             "capacity" => "capacity overflow",
             "insert" => "assertion failed: self.is_char_boundary(idx)",
+            "remove_end" => "cannot remove a char from the end of a string",
             _ => "encode_utf8: buffer too small",
         };
         let symbol = match kind {
             "capacity" => "busty_panic_capacity",
             "insert" => "busty_panic_insert",
+            "remove_end" => "busty_panic_remove_end",
             _ => "busty_panic_encode",
         };
-        let text = format!(
-            "thread 'main' panicked at '{message}'\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n"
-        );
-        let escaped = escape_c_string(&text);
-        let bytes = text.len() + 1;
+        let escaped = escape_c_string(message);
+        let bytes = message.len() + 1;
         return format!(
             "@.busty.{symbol} = private unnamed_addr constant [{bytes} x i8] c\"{escaped}\"\n\
-             define internal void @{symbol}() {{\n  \
+             define internal void @{symbol}(ptr %at) {{\n  \
+             call void @busty_panic_frame(ptr %at)\n  \
              %err = load ptr, ptr @stderr\n  \
              %fmt = getelementptr inbounds [{bytes} x i8], ptr @.busty.{symbol}, i64 0, i64 0\n  \
              %printed = call i32 (ptr, ...) @fprintf(ptr %err, ptr %fmt)\n  \
+             call void @busty_panic_note()\n  \
              call void @busty_unwind()\n  \
              unreachable\n\
              }}\n"
@@ -15103,13 +15452,9 @@ pub(crate) fn panic_helper(kind: &str) -> String {
             )
         };
         let mut out = String::new();
-        out.push_str(&piece(".busty.clamp_wide.head", "thread 'main' panicked at 'min > max. min = "));
+        out.push_str(&piece(".busty.clamp_wide.head", "min > max. min = "));
         out.push_str(&piece(".busty.clamp_wide.mid", ", max = "));
         out.push_str(&piece(".busty.clamp_wide.minus", "-"));
-        out.push_str(&piece(
-            ".busty.clamp_wide.tail",
-            "'\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n",
-        ));
         out.push_str(
             r#"define internal void @busty_panic_put_bytes(ptr %text) {
 entry:
@@ -15158,8 +15503,9 @@ plain:
   ret void
 }
 
-define internal void @busty_panic_clamp_wide(i1 %signed, i128 %min, i128 %max) {
+define internal void @busty_panic_clamp_wide(i1 %signed, i128 %min, i128 %max, ptr %at) {
 entry:
+  call void @busty_panic_frame(ptr %at)
   call void @busty_panic_put_bytes(ptr @.busty.clamp_wide.head)
   br i1 %signed, label %smin, label %umin
 smin:
@@ -15178,7 +15524,7 @@ umax:
   call void @busty_panic_put_uint128(i128 %max)
   br label %tail
 tail:
-  call void @busty_panic_put_bytes(ptr @.busty.clamp_wide.tail)
+  call void @busty_panic_note()
   call void @busty_unwind()
   unreachable
 }
@@ -15198,17 +15544,16 @@ tail:
         "end" => ("busty_panic_slice_end", "range end index %lu out of range for slice of length %lu"),
         _ => ("busty_panic_slice_order", "slice index starts at %lu but ends at %lu"),
     };
-    let text = format!(
-        "thread 'main' panicked at '{message}'\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n"
-    );
-    let escaped = escape_c_string(&text);
-    let bytes = text.len() + 1;
+    let escaped = escape_c_string(message);
+    let bytes = message.len() + 1;
     format!(
         "@.busty.{symbol} = private unnamed_addr constant [{bytes} x i8] c\"{escaped}\"\n\
-         define internal void @{symbol}(i64 %first, i64 %second) {{\n  \
+         define internal void @{symbol}(i64 %first, i64 %second, ptr %at) {{\n  \
+         call void @busty_panic_frame(ptr %at)\n  \
          %err = load ptr, ptr @stderr\n  \
          %fmt = getelementptr inbounds [{bytes} x i8], ptr @.busty.{symbol}, i64 0, i64 0\n  \
          %printed = call i32 (ptr, ...) @fprintf(ptr %err, ptr %fmt, i64 %first, i64 %second)\n  \
+         call void @busty_panic_note()\n  \
          call void @busty_unwind()\n  \
          unreachable\n\
          }}\n"
@@ -15292,6 +15637,7 @@ mod tests {
             consts: Vec::new(),
             globals: Vec::new(),
             unwind: Vec::new(),
+            panics: Vec::new(),
         };
         let mut block = BasicBlock::default();
         block.statements.push(Statement::Assign(Local(0), Rvalue::VecNew { elem }));
@@ -15379,6 +15725,7 @@ mod tests {
             consts: Vec::new(),
             globals: Vec::new(),
             unwind: Vec::new(),
+            panics: Vec::new(),
         };
         let mut block = BasicBlock::default();
         block.statements.push(Statement::Assign(
@@ -15454,6 +15801,7 @@ mod tests {
             consts: Vec::new(),
             globals: Vec::new(),
             unwind: Vec::new(),
+            panics: Vec::new(),
         };
         let mut block = BasicBlock::default();
         block.statements.push(Statement::Assign(
@@ -15527,6 +15875,7 @@ mod tests {
             consts: Vec::new(),
             globals: Vec::new(),
             unwind: Vec::new(),
+            panics: Vec::new(),
         };
         let mut block = BasicBlock::default();
         block.statements.push(Statement::Assign(

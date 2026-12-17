@@ -52,7 +52,7 @@ Each one is here because a defect of exactly that shape shipped.
 | --- | --- | --- |
 | **stdout** | the exact bytes each program prints | `"abc".chars().collect::<String>()` printing `['a','b','c']` where rustc prints `abc` (#1151) — a plausible-looking wrong answer |
 | **exit** | the status, or the signal that ended the program | a program that prints the right first line and then segfaults is a defect; #1134's `trim`, #1146's assignment and #1138's double free were all that shape |
-| **stderr** | the first *non-blank* line of the run's own stderr | a panic on the way out. The first line is skipped over blanks because a Rust panic writes `\nthread 'main' panicked at …`: the literally first line of a program that printed correct output and then aborted is the empty string, which agrees with a clean run |
+| **stderr** | the first *non-blank* line of the run's own stderr, with the panic frame's thread id masked | a panic on the way out. The first line is skipped over blanks because a Rust panic writes `\nthread 'main' (<tid>) panicked at …`: the literally first line of a program that printed correct output and then aborted is the empty string, which agrees with a clean run. The id is the process's, so no two runs print the same bytes and the mask is what lets a frame's place be compared |
 | **memory** | `definitely lost` blocks and valgrind's `ERROR SUMMARY`, per arm | #1138's double free printed correct text before aborting. Text alone called it a pass |
 
 The memory rule compares the two arms' *lost blocks* and *error counts*, never their
@@ -109,23 +109,23 @@ run does not mean anything until it is fixed.
 
 ## 4. The corpus: root seeds and groups
 
-Eighty-four small programs in `compiler/probe/`, one file each, each one a shape
+Eighty-eight small programs in `compiler/probe/`, one file each, each one a shape
 somebody writes. Adding a case is adding a file; there is nothing to register and no
 count to edit. [§8](#8-adding-a-program-and-adding-a-group) has the rules and
 [§9](#9-the-sweep-of-16-dec-77-programs-what-they-found) what the first sweep found.
 
-The twenty-two at the root were written one at a time when something needed proving. The
+The twenty-four at the root were written one at a time when something needed proving. The
 rest live one directory per area a user is in when they hit the shape, and a program in
 a group is named `<group>/<file>` in every report row:
 
 | group | programs | the surface it sweeps |
 | --- | --- | --- |
-| `collections/` | 7 | `Vec`, `String`, `BTreeMap`, `HashMap`, `collect` targets, `retain`, `drain`, `get_mut`, a `Vec<String>`, a `&[u8]` slice literal |
+| `collections/` | 8 | `Vec`, `String`, `BTreeMap`, `HashMap`, `collect` targets, `retain`, `drain`, `get_mut`, a `Vec<String>`, a `&[u8]` slice literal, a byte `Cow` |
 | `iteration/` | 10 | adaptor chains, an iterator reused and one dropped mid-way, `enumerate`, `zip`, `flat_map`, `sum`/`product`, an array by value in a `for` loop, and that array of a `Copy` enum |
 | `patterns/` | 8 | `@`, `ref`, `ref mut`, or-patterns, ranges, guards, tuple/struct/slice patterns, unused bindings, arm order |
 | `derives/` | 6 | `Clone`/`Debug`/`PartialEq`/`Ord`/`Hash`/`Default` over scalars, containers, generics, tuples, enum payloads |
 | `ownership/` | 7 | partial moves, reborrows, `mem::{swap, replace, take}`, destructor and field drop order |
-| `text/` | 8 | escapes, `char_indices`, `split`, `lines`, format widths and precision, `Display` vs `Debug`, char-boundary slicing, a `Cow` against text, a field through autoderef inside a format argument |
+| `text/` | 9 | escapes, `char_indices`, `split`, `lines`, format widths and precision, `Display` vs `Debug`, char-boundary slicing, a `Cow` against text, a field through autoderef inside a format argument |
 | `numbers/` | 6 | integer bounds, wrapping/checked/saturating, float formatting and comparison, casts, shifts |
 | `errors/` | 4 | `?` in an `Option` function and a `Result` function, `map_err`, `From`, a custom error enum |
 | `pointers/` | 6 | reference-to-pointer coercion, `slice::from_raw_parts`, `ptr::read`/`write`, a struct two references deep |

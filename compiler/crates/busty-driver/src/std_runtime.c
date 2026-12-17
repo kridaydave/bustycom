@@ -1778,9 +1778,20 @@ __attribute__((noreturn)) void busty_catch_longjmp(busty_catch *record) {
 
 /* ------------------------------------------------------------------- BTreeMap */
 
+/* The key shape a `&str` and a `String` key are stored in: two words of text,
+ * compared by content. */
+#define BUSTY_BTREE_TEXT 0
+/* The key shape a `&String` key is stored in: one word, the address of the
+ * `String`, and the content compared is the one that address names. It is the
+ * same order as `BUSTY_BTREE_TEXT` read one pointer further along, which is
+ * what makes a borrowed text key the same table entry as the text itself. */
+#define BUSTY_BTREE_TEXT_REF 0x40
+
 /* A `BTreeMap`, as a sorted array: `kind` is the key's scalar width in bytes
- * (`BTreeMap` over a `bool`/`char`/integer key) or 0 for a `&str` key, whose
- * content orders it. A scalar width is compared byte by byte, highest byte
+ * (`BTreeMap` over a `bool`/`char`/integer key), `BUSTY_BTREE_TEXT` for a
+ * `&str` or `String` key, whose content orders it, or `BUSTY_BTREE_TEXT_REF`
+ * for a `&String` key, whose slot is the pointer the content is read through.
+ * A scalar width is compared byte by byte, highest byte
  * first, because the host is little-endian and a key's low byte decides least:
  * `memcmp` reads the low byte first and calls 256 less than 1, which ordered
  * every unsigned key wider than a byte — and every `char` — by its remainder.
@@ -1788,9 +1799,11 @@ __attribute__((noreturn)) void busty_catch_longjmp(busty_catch *record) {
  * (`kind` is width, or width | 0x80 for a signed key), and the walk flips the
  * sign bit of that highest byte, which is the byte order of a two's-complement
  * value read big-endian: the negative keys sort below the positive ones. A
- * `&str` orders by its bytes, then by length, which is rustc's `str` order. A
- * `BTreeSet` is this table at `vsize == 0`: there is no value column, `key_at`
- * is the whole iteration, and every value-column touch below is skipped. */
+ * `&str` orders by its bytes, then by length, which is rustc's `str` order, and
+ * a `&String` orders by the same bytes read through the one pointer its slot
+ * holds. A `BTreeSet` is this table at `vsize == 0`: there is no value column,
+ * `key_at` is the whole iteration, and every value-column touch below is
+ * skipped. */
 typedef struct {
     size_t len;
     size_t cap;
@@ -1800,8 +1813,9 @@ typedef struct {
     /* 1 when each key's slot begins with a buffer the table owns — a `String`
      * key. The table then gives each key's buffer back the moment it stops
      * holding that key: an insert that finds the key present, a remove, a
-     * clear, and its own free. A `&str` key borrows what someone else owns and
-     * a scalar key holds nothing, so both are created with this clear. */
+     * clear, and its own free. A `&str` key borrows what someone else owns, a
+     * `&String` key borrows the whole string, and a scalar key holds nothing, so
+     * all three are created with this clear. */
     int owned;
     unsigned char *keys;
     unsigned char *vals;
@@ -1858,17 +1872,32 @@ static int busty_btree_cmp_scalar(const unsigned char *a, const unsigned char *b
 }
 
 static int busty_btree_cmp(const busty_btree *m, const unsigned char *a, const unsigned char *b) {
-    if (m->kind == 0) {
-        const char *pa = NULL;
-        const char *pb = NULL;
+    int through_a_pointer = m->kind == BUSTY_BTREE_TEXT_REF;
+    if (m->kind == BUSTY_BTREE_TEXT || through_a_pointer) {
+        const unsigned char *ta = a;
+        const unsigned char *tb = b;
+        if (through_a_pointer) {
+            /* The slot holds the address of the `String`, and the text is that
+             * `String`'s own first two words. A key that was never stored — the
+             * probe a lookup passes — is the same shape, so both sides step the
+             * one pointer. */
+            const unsigned char *pa = NULL;
+            const unsigned char *pb = NULL;
+            memcpy(&pa, a, sizeof pa);
+            memcpy(&pb, b, sizeof pb);
+            ta = pa;
+            tb = pb;
+        }
+        const char *sta = NULL;
+        const char *stb = NULL;
         size_t la = 0;
         size_t lb = 0;
-        memcpy(&pa, a, sizeof pa);
-        memcpy(&la, (const unsigned char *)a + sizeof pa, sizeof la);
-        memcpy(&pb, b, sizeof pb);
-        memcpy(&lb, (const unsigned char *)b + sizeof pb, sizeof lb);
+        memcpy(&sta, ta, sizeof sta);
+        memcpy(&la, ta + sizeof sta, sizeof la);
+        memcpy(&stb, tb, sizeof stb);
+        memcpy(&lb, tb + sizeof stb, sizeof lb);
         size_t n = la < lb ? la : lb;
-        int c = n == 0 ? 0 : memcmp(pa, pb, n);
+        int c = n == 0 ? 0 : memcmp(sta, stb, n);
         if (c != 0) {
             return c;
         }

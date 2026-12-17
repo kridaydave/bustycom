@@ -1240,6 +1240,46 @@ fn box_shaped(ty: Ty) -> bool {
     matches!(ty, Ty::Box(_) | Ty::BoxUnsized(_) | Ty::BoxStr | Ty::BoxSlice { .. } | Ty::Dyn { owned: true, .. })
 }
 
+/// Whether a blanket impl written with self type `written` can answer a call on
+/// `reached`.
+///
+/// A blanket impl reaches the call site by name, never through a head, so without
+/// this question every one of its trait's blanket impls is a candidate for every
+/// call of that member. That is right for a bare parameter (`impl<T> Borrow<T> for
+/// T` answers a receiver of any type) and wrong for a container template: an impl
+/// of `Vec<T>` cannot answer a `FlatMap`, and counting it as though it could made
+/// a bare template name (`FlatMap::default`, with one impl of its own) report two.
+fn blanket_reaches(written: Ty, reached: Ty) -> bool {
+    let Some(written) = open_container(written) else { return true };
+    match container_kind(reached) {
+        Some(reached) => reached == written,
+        // A receiver whose own head is open — a generic body's `T`, a variable
+        // still being settled — may be instantiated as anything, so it keeps every
+        // candidate and `candidate_fits` decides.
+        None => open_head(reached),
+    }
+}
+
+/// The container a blanket impl's self type is, when it is a container whose
+/// element is the impl's own parameter: the one shape that reaches only its own
+/// instantiations. A bare parameter answers `None` here and reaches everything.
+fn open_container(ty: Ty) -> Option<u8> {
+    match ty {
+        Ty::Vec { elem } if elem.is_open() => Some(1),
+        Ty::Option { elem } if elem.is_open() => Some(2),
+        _ => None,
+    }
+}
+
+/// Which container a type is, for the one question that has to tell them apart.
+fn container_kind(ty: Ty) -> Option<u8> {
+    match ty {
+        Ty::Vec { .. } => Some(1),
+        Ty::Option { .. } => Some(2),
+        _ => None,
+    }
+}
+
 impl std::ops::Deref for Methods {
     type Target = [Method];
 
@@ -2455,6 +2495,26 @@ impl Resolution {
     /// settled before a caller's body reads it.
     pub fn opaque_of(&self, def: DefId) -> Option<u32> {
         self.opaques.iter().position(|info| info.owner == def).map(|id| id as u32)
+    }
+
+    /// The type an opaque `impl Trait` return type stands for, or the type itself
+    /// when it is not one: `impl Trait` is opaque to naming, not to the bounds it
+    /// was written with, so a question about its bounds is a question about the
+    /// type behind it.
+    pub fn opaque_resolved(&self, ty: Ty) -> Ty {
+        match ty {
+            Ty::Opaque(id) => self.opaques.get(id as usize).and_then(|info| info.settled).unwrap_or(ty),
+            _ => ty,
+        }
+    }
+
+    /// Whether a generic parameter is one an `impl Trait` position minted. It is
+    /// the caller's to fill from the argument and never a turbofish's to name,
+    /// so rustc counts none of them — `f::<i32>(1)` on `fn f(x: impl Display)` is
+    /// `E0107`, "takes 0 generic arguments" — and it is only ever named
+    /// internally, by the alias the syntax front end gives it.
+    pub fn is_anonymous_param(param: &GenericParam) -> bool {
+        param.name.starts_with("impl Trait#")
     }
 
     /// Whether any opaque return type is still waiting for its declaring
@@ -3994,7 +4054,13 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
         // A blanket impl has no head to be filed under, so a call on a concrete
         // receiver reaches its methods here or nowhere: `impl<T> Borrow<T> for T`
         // answers `String::borrow` only because this list is asked by name.
-        found.extend(self.methods.blanket_named(name).cloned());
+        //
+        // Only the ones whose self type can be this receiver, though. A blanket
+        // impl over a container template is not an impl every type reaches —
+        // `impl<T> Default for Vec<T>` cannot answer a call on `FlatMap` — and
+        // offering it as one made a bare template name (`FlatMap::default`) read
+        // as two impls when the crate declares exactly one.
+        found.extend(self.methods.blanket_named(name).filter(|method| blanket_reaches(method.self_ty, recv)).cloned());
         // A box's own impl — `impl<T> Trait for Box<T>`, serde's `Serialize for
         // Box<T>` — is filed under the pointee row the block wrote, and a call's
         // receiver names another row (`Box<i64>` is not `Box<{type parameter}>`),
@@ -4050,7 +4116,9 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
             // IntoIterator` desugars to that call. A crate that declares its *own*
             // `trait IntoIterator` is a different def outside the floor and is not in
             // scope until it is imported, exactly as before.
-            if prelude_trait_name(&declared.name) && self.is_floor(self.module_of(trait_def)) {
+            if prelude_trait_name(&declared.name)
+                && (self.is_floor(self.module_of(trait_def)) || self.in_alloc_crate(store, self.module_of(trait_def)))
+            {
                 return true;
             }
         }
@@ -4064,6 +4132,24 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
                 return true;
             }
             module = row.parent.and_then(|parent| self.modules.get(parent));
+        }
+        false
+    }
+
+    /// Whether `module` is the shipped `alloc` surface — `__busty_alloc_crate` — or
+    /// sits inside it. That fragment is spliced for a crate that names something it
+    /// holds and is reached through the `std` re-exports, so `mark_floor` never
+    /// walks it: a prelude trait declared there (`ToOwned`, `ToString`) would
+    /// otherwise need an import rustc does not, while the same trait declared in
+    /// `core` or `std` needs none.
+    fn in_alloc_crate(&self, store: &Store, module: ModuleId) -> bool {
+        let Some(root) = self.child_module(store, CRATE_ROOT, "__busty_alloc_crate") else { return false };
+        let mut at = Some(module);
+        while let Some(id) = at {
+            if id == root {
+                return true;
+            }
+            at = self.module(id).parent;
         }
         false
     }
@@ -4301,6 +4387,35 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
             };
             let inst: Vec<Ty> = binds.into_iter().map(|bind| bind.unwrap_or(Ty::Unit)).collect();
             return Some((method.def, inst));
+        }
+        None
+    }
+
+    /// The method `name` of `trait_def` on `ty` whose impl header wrote `want` as
+    /// the trait's own arguments, with the instantiation to call it at.
+    ///
+    /// A `where` clause on one of a body's type parameters names one instantiation
+    /// — `B: Borrow<str>` — and rustc's probe prefers that candidate over every
+    /// impl. Where two impls of one trait are both candidates for a receiver
+    /// (`impl Borrow<str> for String` beside the blanket `impl<T> Borrow<T> for T`)
+    /// this is what picks between them.
+    pub fn method_at_trait_args(&self, store: &Store, ty: Ty, trait_def: DefId, name: &str, want: &[Ty]) -> Option<(Method, Vec<Ty>)> {
+        let ty = ty_matched(self, ty);
+        for header in self.impls_of(trait_def) {
+            if header.trait_args().len() != want.len() {
+                continue;
+            }
+            let Some(mut binds) = self.header_binds(header, ty) else { continue };
+            if !self.trait_args_match(store, header.trait_args(), want, &mut binds, &[]) {
+                continue;
+            }
+            let Some(method) = self.methods.iter().find(|method| {
+                method.trait_def == Some(trait_def) && method.name == name && method.impl_def == header.def
+            }) else {
+                continue;
+            };
+            let inst: Vec<Ty> = binds.into_iter().map(|bind| bind.unwrap_or(Ty::Unit)).collect();
+            return Some((method.clone(), inst));
         }
         None
     }
@@ -4986,6 +5101,33 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
                 "From" if args.len() == 1 && matches!(ty, Ty::String) && matches!(settled(args[0]), Ty::Str) => {
                     return true;
                 }
+                // `T: TryFrom<U>` is two of rustc's impls: the blanket over `From`
+                // (every lossless conversion is a `TryFrom` whose `Error` is
+                // `Infallible`), and the integer matrix's narrowing pairs, which
+                // no crate writes and the floor does not spell. Reading them here
+                // is what lets a bound a crate writes at a parameter —
+                // clap_builder's `RangedI64ValueParser<T: TryFrom<i64>>` — be
+                // checked at the instantiation that settles `T`.
+                "TryFrom" if args.len() == 1 => {
+                    if !self.closed_under(ty, subst) || !self.closed_under(settled(args[0]), subst) {
+                        return true;
+                    }
+                    if self.try_from_holds(store, settled(args[0]), ty, own, subst) {
+                        return true;
+                    }
+                }
+                // `U: TryInto<T>` is the blanket read backwards, exactly as `Into`
+                // above is `From` read backwards: rustc has one impl,
+                // `impl<T, U> TryInto<U> for T where U: TryFrom<T>`, so the answer
+                // is the `TryFrom` question with the sides swapped.
+                "TryInto" if args.len() == 1 => {
+                    if !self.closed_under(ty, subst) || !self.closed_under(settled(args[0]), subst) {
+                        return true;
+                    }
+                    if self.try_from_holds(store, ty, settled(args[0]), own, subst) {
+                        return true;
+                    }
+                }
                 "AsRef" if args.len() == 1 => {
                     if !self.closed_under(ty, subst) || !self.closed_under(settled(args[0]), subst) {
                         return true;
@@ -5006,6 +5148,23 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
             }
         }
         self.impls_answer(store, ty, trait_def, args, own, subst)
+    }
+
+    /// Whether `source: TryFrom<>` answers `target: TryFrom<source>` — rustc's
+    /// blanket `impl<T, U> TryFrom<U> for T where U: Into<T>` (every lossless
+    /// conversion is a `TryFrom` whose `Error` is `Infallible`), the reflexive
+    /// pair, and the integer matrix's fallible pairs, which no crate writes and
+    /// the floor does not spell. Read by both conversion arms, because
+    /// `U: TryInto<T>` is this question with the sides swapped: rustc writes one
+    /// `impl<T, U> TryInto<U> for T where U: TryFrom<T>` and nothing else.
+    fn try_from_holds(&self, store: &Store, source: Ty, target: Ty, own: &[GenericParam], subst: &[Ty]) -> bool {
+        if source == target || numeric_from(source, target) || numeric_try_from(source, target) {
+            return true;
+        }
+        // A conversion this build's own types already spell as a `From`
+        // (`&str: Into<String>`) reaches the blanket through the `Into` arm.
+        self.builtin_trait_def("Into")
+            .is_some_and(|into_def| self.implements_args(store, source, into_def, &[target], own, subst))
     }
 
     /// The impl rows of this crate against one question: does a header whose self
@@ -5979,6 +6138,11 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
     pub fn broken_bounds(&self, store: &Store, template: DefId, args: &[Ty]) -> Vec<(Ty, DefId, Vec<Ty>)> {
         let mut broken = Vec::new();
         for (param, arg) in self.params(template).iter().zip(args.iter()) {
+            // An argument that is a caller's opaque return type answers a bound
+            // with the type behind it: `impl Trait` is opaque to naming, not to
+            // the bounds it was written with, and `fn take<T: Clone>(x: T)` called
+            // with an `impl Clone` value takes it.
+            let arg = &self.opaque_resolved(*arg);
             if !self.is_closed(*arg) {
                 continue;
             }
@@ -6148,6 +6312,11 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
         for param in params {
             for predicate in &param.subject {
                 let Some(subject) = self.subst_ty(store, predicate.ty, args) else { continue };
+                // An argument that is a caller's opaque return type answers the
+                // bound with the type behind it: `impl Trait` is opaque to naming,
+                // not to the bounds it was written with, and the caller of
+                // `fn take<T: Clone>(x: T)` holding `impl Clone` satisfies it.
+                let subject = self.opaque_resolved(subject);
                 if !subject_settled(self, subject) {
                     continue;
                 }
@@ -11636,6 +11805,12 @@ pub fn register(
     for (def, tree, module) in &traits {
         register_trait(store, &mut res, *module, *def, tree, diags);
     }
+    // `module_of` binary-searches `places`, and every impl below reads its own
+    // module through it: the vector is sorted here so a registration pass that
+    // appends an older def cannot leave the impl headers reading a module off a
+    // mis-sorted vector, which is what a provided body's place did while the
+    // trait pass was the only writer of those rows.
+    sort_places(&mut res);
 
     // 7. The impls: each one's self type, the defs lowering wrote for its methods,
     //    and the signature a call through the type is checked against.
@@ -13446,13 +13621,27 @@ fn apply_bound(
                 let scope = Scope::plain(all, self_ty);
                 let mut concrete = Vec::with_capacity(args.len().max(expected));
                 let mut read = true;
-                for arg in args {
+                // The positions the declaration relaxed with `?Sized`, read the
+                // same way an `impl` header reads them: `B: Borrow<str>` is the
+                // unsized pointee, not the `&str` view the same word names
+                // elsewhere, and a bound that recorded the view asked
+                // `String: Borrow<&str>` of the only impl that answers it.
+                let relaxed: Vec<bool> = res
+                    .params(def)
+                    .iter()
+                    .skip(1)
+                    .map(|param| param.markers.iter().any(|marker| marker == "?Sized"))
+                    .collect();
+                for (index, arg) in args.iter().enumerate() {
                     // A bare `str` as a bound argument (`T: AsRef<str>`) is the
-                    // `&str` view this build spells `Ty::Str`: unsized as a
-                    // value, nameable as an argument, exactly as rustc allows
-                    // the type argument.
+                    // trait's own argument: the pointee where the declaration
+                    // relaxed it with `?Sized`, and the `&str` view this build
+                    // spells `Ty::Str` where it did not.
                     if matches!(arg, TySrc::Str) {
-                        concrete.push(Ty::Str);
+                        concrete.push(match relaxed.get(index).copied().unwrap_or(false) {
+                            true => Ty::StrPointee,
+                            false => Ty::Str,
+                        });
                         continue;
                     }
                     let what = format!("a type argument of the bound `{name}`");
@@ -17688,6 +17877,18 @@ fn numeric_from(from: Ty, to: Ty) -> bool {
         (Ty::Float(FloatTy::F32), Ty::Float(FloatTy::F64)) => true,
         _ => false,
     }
+}
+
+/// Whether rustc implements `TryFrom<from> for to` for two primitive types that
+/// `From` does not convert: the library writes one `TryFrom` impl for *every*
+/// integer pair, the narrowing and signedness-crossing ones included
+/// (`impl TryFrom<i64> for i32`, `impl TryFrom<i64> for u64`), each with
+/// `Error = TryFromIntError`. Nothing else narrows: rustc writes no `TryFrom`
+/// impl for a float, and `bool`'s only conversion is the lossless `From`. The
+/// `char` pairs exist but only partly, so they are left to the arms above and
+/// below rather than claimed here.
+fn numeric_try_from(from: Ty, to: Ty) -> bool {
+    matches!((from, to), (Ty::Int(_), Ty::Int(_)))
 }
 
 fn primitive_operator(stem: &str, ty: Ty) -> bool {
