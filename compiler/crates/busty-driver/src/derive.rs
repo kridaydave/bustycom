@@ -1931,7 +1931,7 @@ fn hash_value(
                     lines.push(format!("{pad}let mut {index}: usize = 0;"));
                     lines.push(format!("{pad}while {index} < {value}.len() {{"));
                     lines.push(format!("{pad}    let {item} = &{value}[{index}];"));
-                    lines.push(format!("{pad}    {item}.as_str().hash(state);"));
+                    lines.push(format!("{pad}    {item}.as_str().hash(&mut *state);"));
                     lines.push(format!("{pad}    {index} = {index} + 1;"));
                     lines.push(format!("{pad}}}"));
                 } else {
@@ -1977,7 +1977,7 @@ fn hash_value(
             // while the reference's own method call reaches the pointee's
             // `Hash` by autoderef — rustc's `Hash for &A` forwarding.
             if matches!(&**of, TySrc::Named(_) | TySrc::Path(_) | TySrc::App { .. }) && !is_string(of) && !is_vec(of) {
-                lines.push(format!("{pad}{value}.hash(state);"));
+                lines.push(format!("{pad}{value}.hash(&mut *state);"));
                 return Ok(());
             }
             return hash_value(holder, of, &format!("(*{value})"), lines, depth, names);
@@ -1989,16 +1989,26 @@ fn hash_value(
             describe(ty)
         ))
     };
+    // A named type applied to arguments — serde_json's `Map<String, Value>` in a
+    // `Value`'s variant — is a leaf like any named type: the source names the
+    // type and its own `Hash` impl mixes it, which is the call rustc's derive
+    // makes for a field of any type. The containers above are the types this
+    // build steps into; everything else is the field's own impl's question.
+    //
     // Each leaf mixes through its own `Hash`: a `u8` writes one byte and a `u64`
     // eight, a `bool` one, a `char` four, a `&str` its bytes and then `0xff` —
     // the bytes rustc's derive writes, so a printed hash is the same number under
-    // both compilers.
+    // both compilers. The sink is handed on as `&mut *state`, rustc's own
+    // reborrow: a call that moved the impl's `state` instead left the next field
+    // reading a moved value (`E0382 borrow of moved value: state`), which is the
+    // field after a table's hash.
     let leaf = matches!(ty, TySrc::Int(_) | TySrc::Char | TySrc::Bool | TySrc::Named(_) | TySrc::Path(_))
+        || matches!(ty, TySrc::App { .. })
         || matches!(ty, TySrc::Ref { of, .. } if matches!(**of, TySrc::Str))
         || is_string(ty);
     if !leaf {
         return Err(unsupported());
     }
-    lines.push(format!("{pad}{value}.hash(state);"));
+    lines.push(format!("{pad}{value}.hash(&mut *state);"));
     Ok(())
 }

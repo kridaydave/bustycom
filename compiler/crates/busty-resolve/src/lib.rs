@@ -5649,6 +5649,26 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
                 }
             }
         }
+        if bound_args.is_empty() && self.trait_of(bound).is_some_and(|decl| decl.name == "Hash") {
+            // A sorted table's `Hash` is its key's and its value's — rustc's
+            // `impl<K: Hash, V: Hash> Hash for BTreeMap<K, V>`, which no prelude
+            // impl row here can spell. A sequence's and a tuple's are refused here
+            // on purpose: the arms that would answer them are reachable, and a
+            // `Vec<u64>` hashed behind one printed rustc's number and then died in
+            // its destructor (`double free detected in tcache 2`), so accepting the
+            // bound would trade a refusal for a crash.
+            match self.head(arg) {
+                Ty::Adt(def) if matches!(self.builtin_kind(def), Some((busty_store::BuiltinKind::BTreeMap, _))) => {
+                    if let Some(params) = self.inst_args(arg) {
+                        if let (Some(&key), Some(&entry)) = (params.first(), params.get(1)) {
+                            return self.bound_holds_args(store, key, bound, &[], subst)
+                                && self.bound_holds_args(store, entry, bound, &[], subst);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
         // A projection over a parameter is answered by the declaration of the trait
         // it projects from, when that declaration constrains the name: `Self::Error:
         // Error` inside `trait SeqAccess<'de>`, and `A::Error: Error` for an `A`
