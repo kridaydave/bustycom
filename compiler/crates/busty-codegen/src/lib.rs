@@ -529,7 +529,7 @@ impl<'a> CodegenItem<'a> {
         // method returns a `fmt::Result` names that enum here and nowhere else.
         for row in used_vtables(self) {
             let Some(table) = self.vtables.get(row as usize) else { continue };
-            self.collect_adts(Ty::Adt(table.concrete), &mut order);
+            self.collect_adts(table.concrete, &mut order);
             for method in &table.methods {
                 let Some(sig) = self.sig(*method) else { continue };
                 for ty in &sig.params {
@@ -1604,7 +1604,8 @@ impl LlvmBackend {
     /// context: it exists between the call and the assembler, and nothing of it
     /// survives the object.
     pub(crate) fn module_text_for_native_into(&self, item: &CodegenItem<'_>, ir: &mut String) -> Result<(), String> {
-        self.module_text_into(item, ir)
+        self.module_text_into(item, ir)?;
+        Ok(())
     }
     pub(crate) fn module_text(&self, item: &CodegenItem<'_>) -> Result<String, String> {
         let mut ir = String::new();
@@ -2306,8 +2307,12 @@ impl LlvmBackend {
             // body names it: an object built and passed away is dropped elsewhere.
             for row in &vtables {
                 let Some(table) = item.vtables.get(*row as usize) else { continue };
-                if !defs.contains(&table.concrete) && needs_glue(item, Ty::Adt(table.concrete)) {
-                    defs.push(table.concrete);
+                // The entries of a builtin's table are ordinary free functions, so
+                // the dropper is all a builtin's table asks of this list — and only
+                // a struct or an enum has a glue row to name here.
+                let Ty::Adt(def) = table.concrete else { continue };
+                if !defs.contains(&def) && needs_glue(item, table.concrete) {
+                    defs.push(def);
                 }
             }
             defs
@@ -2518,8 +2523,8 @@ impl LlvmBackend {
             let mut body = String::new();
             // A type whose fields own nothing has no glue function to call; the
             // allocation is still the object's to release.
-            if needs_glue(item, Ty::Adt(table.concrete)) {
-                emit_drop(item, Ty::Adt(table.concrete), "%p".to_owned(), &mut drop_temps, &mut body, &mut glues)?;
+            if needs_glue(item, table.concrete) {
+                emit_drop(item, table.concrete, "%p".to_owned(), &mut drop_temps, &mut body, &mut glues)?;
             }
             // A payload with no bytes was never allocated: `Box::new` stores the
             // alignment word as the object's address, so slot 0 is handed that word
@@ -2528,7 +2533,7 @@ impl LlvmBackend {
             // `free` of it is the one way this goes wrong loudly. The frame's own
             // box release skips the same case; this is the only other code that
             // knows the concrete type and so the only other place that can ask.
-            if zero_sized_align(item, Ty::Adt(table.concrete)).is_none() {
+            if zero_sized_align(item, table.concrete).is_none() {
                 body.push_str("  call void @free(ptr %p)\n");
             }
             ir.push_str("entry:\n");
@@ -16102,7 +16107,7 @@ mod tests {
         ));
         let sigs: busty_resolve::Table<FnSig> = [(42, FnSig { unsafety: false, params: Vec::new(), ret: Ty::Int(IntTy::I64) }), (43, FnSig { unsafety: false, params: Vec::new(), ret: Ty::Int(IntTy::I64) })].into_iter().collect();
         let fn_ptrs = vec![FnSig { unsafety: false, params: Vec::new(), ret: Ty::Int(IntTy::I64) }];
-        let vtables = vec![busty_store::VTableRow { trait_def: 5, concrete: 9, methods: vec![42, 43] }];
+        let vtables = vec![busty_store::VTableRow { trait_def: 5, concrete: Ty::Adt(9), methods: vec![42, 43] }];
         use busty_store::VariantLayout;
         let layouts: busty_resolve::Table<AdtLayout> = [(9, AdtLayout { has_tag: false, union: false, variants: vec![VariantLayout { first: 0, fields: vec![Ty::Int(IntTy::I64)], tag: 0 }], reorder: true, align: 0, no_size: false })].into_iter().collect();
         let drops: ByDef<DefId> = [(9, 44)].into_iter().collect();

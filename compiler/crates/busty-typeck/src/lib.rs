@@ -6660,6 +6660,22 @@ impl<'a> Checker<'a> {
         }
     }
 
+    /// The borrow a place makes where a position named a type: `expect`'s one
+    /// unification, except where the position wants a trait object. A
+    /// `&mut String` does not unify with `&mut dyn Write` — it *coerces* to it,
+    /// and the table the coercion builds is keyed by the pointee — so that
+    /// position is answered by `coerce` rather than refused as a mismatch.
+    fn expect_borrow(&mut self, span: Span, borrowed: Ty, place: TPlace, mutable: bool, expected: Option<Ty>) -> Result<TExpr, ()> {
+        let value = TExpr { ty: borrowed, span, kind: TExprKind::Borrow { place, mutable } };
+        match expected {
+            Some(want) if matches!(self.representative(want), Ty::Dyn { .. }) => self.coerce(span, want, value),
+            _ => {
+                let ty = self.expect(span, borrowed, expected)?;
+                Ok(TExpr { ty, ..value })
+            }
+        }
+    }
+
     fn expect(&mut self, span: Span, ty: Ty, expected: Option<Ty>) -> Result<Ty, ()> {
         match expected {
             // An opaque return type stays the caller's view of it. Resolving it
@@ -16057,6 +16073,24 @@ self.is_place(base)
             ) if !want_owned && (!want_mut || got_mut) => {
                 self.unsize(found, trait_def, Ty::Adt(concrete), expected, span)
             }
+            // A borrow of a type that is named but is not an `Adt`: `&mut String`
+            // where `&mut dyn Write` is wanted is the spelling every crate builds
+            // text with, and the pointee's own type is what the table is for.
+            (
+                Ty::Dyn { def: trait_def, mutable: want_mut, owned: want_owned, .. },
+                Ty::RefTo { pointee, mutable: got_mut },
+            ) if !want_owned && (!want_mut || got_mut) => {
+                let Some(concrete) = self.store.pointee_of(pointee) else { return Ok(found) };
+                self.unsize(found, trait_def, concrete, expected, span)
+            }
+            // `&0` where `&dyn Trait` is wanted: a primitive behind a borrow, whose
+            // table is the same shape a struct's is.
+            (
+                Ty::Dyn { def: trait_def, mutable: want_mut, owned: want_owned, .. },
+                Ty::PrimRef { elem, mutable: got_mut },
+            ) if !want_owned && (!want_mut || got_mut) => {
+                self.unsize(found, trait_def, elem.ty(self.store), expected, span)
+            }
             (Ty::Dyn { def: trait_def, owned: true, .. }, Ty::Box(id)) => {
                 let Some(concrete) = self.store.pointee_of(id) else { return Ok(found) };
                 self.unsize(found, trait_def, concrete, expected, span)
@@ -16098,14 +16132,20 @@ self.is_place(base)
             return Err(());
         }
         let concrete = self.representative(concrete);
-        let Ty::Adt(def) = concrete else {
-            refusal(
-                self.diags,
+        // A type this build gives no table has no object to make: an open
+        // parameter or an instantiation that never settled is not a type a table
+        // can name, and rustc's own answer for it is E0277 rather than a shape
+        // this backend cannot lay out.
+        if !has_table(concrete) {
+            let trait_name = self.res.trait_name(self.store, trait_def);
+            let ty_name = self.shown(concrete);
+            self.diags.error(
+                Code::TRAIT_NOT_IMPLEMENTED,
                 span,
-                &format!("a `{}` as a trait object (only a struct or an enum this crate declares has a vtable here)", self.shown(concrete)),
+                format!("the trait bound `{ty_name}: {trait_name}` is not satisfied: `{ty_name}` needs an `impl {trait_name}` before it can be a `dyn {trait_name}`"),
             );
             return Err(());
-        };
+        }
         if !self.res.implements(self.store, concrete, trait_def) {
             let trait_name = self.res.trait_name(self.store, trait_def);
             let ty_name = self.shown(concrete);
@@ -16134,7 +16174,7 @@ self.is_place(base)
                 return Err(());
             }
         }
-        let _ = def;
+        let _ = concrete;
         Ok(TExpr { ty: expected, kind: TExprKind::MakeDyn { value: Box::new(found), trait_def, vtable: NO_VTABLE }, span })
     }
 
@@ -40111,8 +40151,7 @@ self.function_item_of(segments)
                             self.check_place_can_write(&place, inner.span, false)?;
                         }
                         let borrowed = Ty::RefTo { pointee: self.store.intern_pointee(referent), mutable: *mutable };
-                        let ty = self.expect(span, borrowed, expected)?;
-                        return Ok(TExpr { ty, span, kind: TExprKind::Borrow { place, mutable: *mutable } });
+                        return self.expect_borrow(span, borrowed, place, *mutable, expected);
                     }
                     // `&s` on a `String` is rustc's `&String` — a reference to the
                     // string, not its `&str` view. The view is a choice the
@@ -40125,8 +40164,7 @@ self.function_item_of(segments)
                             self.check_place_can_write(&place, inner.span, false)?;
                         }
                         let borrowed = Ty::RefTo { pointee: self.store.intern_pointee(referent), mutable: *mutable };
-                        let ty = self.expect(span, borrowed, expected)?;
-                        return Ok(TExpr { ty, span, kind: TExprKind::Borrow { place, mutable: *mutable } });
+                        return self.expect_borrow(span, borrowed, place, *mutable, expected);
                     }
                     // `&boxed` on a `Box<[T]>` is a reference to the box — one word
                     // over the pair it holds, exactly as `&String` is one word over
@@ -40139,8 +40177,7 @@ self.function_item_of(segments)
                             self.check_place_can_write(&place, inner.span, false)?;
                         }
                         let borrowed = Ty::RefTo { pointee: self.store.intern_pointee(referent), mutable: *mutable };
-                        let ty = self.expect(span, borrowed, expected)?;
-                        return Ok(TExpr { ty, span, kind: TExprKind::Borrow { place, mutable: *mutable } });
+                        return self.expect_borrow(span, borrowed, place, *mutable, expected);
                     }
                     // `&boxed` on a `Box<T>` is a reference to the box: one word over
                     // the address it holds, which is the row `&mut a` for a box
@@ -40153,8 +40190,7 @@ self.function_item_of(segments)
                             self.check_place_can_write(&place, inner.span, false)?;
                         }
                         let borrowed = Ty::RefTo { pointee: self.store.intern_pointee(referent), mutable: *mutable };
-                        let ty = self.expect(span, borrowed, expected)?;
-                        return Ok(TExpr { ty, span, kind: TExprKind::Borrow { place, mutable: *mutable } });
+                        return self.expect_borrow(span, borrowed, place, *mutable, expected);
                     }
                     // A place whose instantiation is still open: the borrow's type
                     // is settled when the body is finalised and the arguments are
@@ -41545,7 +41581,16 @@ self.function_item_of(segments)
                             let (place, ty) = self.check_place(writer)?;
                             let rep = self.representative(ty);
                             match rep {
-                                Ty::Ref { mutable: true, .. } | Ty::RefTo { mutable: true, .. } | Ty::ParamRef { mutable: true, .. } => {
+                                // A `&mut dyn Trait` local already *is* the borrow:
+                                // its pair is the object and its table, so the sink
+                                // is a read of it. Borrowing it again would hand the
+                                // dispatch the address of the pair instead of the
+                                // pair, and the context pointer would be the one
+                                // word the borrow wrote.
+                                Ty::Ref { mutable: true, .. }
+                                | Ty::RefTo { mutable: true, .. }
+                                | Ty::ParamRef { mutable: true, .. }
+                                | Ty::Dyn { mutable: true, owned: false, .. } => {
                                     TExpr { ty: rep, span, kind: TExprKind::Read { place } }
                                 }
                                 _ => {
@@ -41560,6 +41605,58 @@ self.function_item_of(segments)
                             self.representative(writer.ty),
                             Ty::Ref { def, mutable: true } if def == formatter
                         );
+                        // A sink that is already a trait object writes through its
+                        // table: `write!` is `write_fmt` in rustc, and that method's
+                        // provided body hands the text to the object's own
+                        // `write_str` and answers the object's own `Result` — which
+                        // is the whole of the `Err` path a refusing sink has. The
+                        // call is one dyn dispatch, the shape `v.write_fmt(args)`
+                        // already lowers to.
+                        if let Ty::Dyn { def: object, mutable: true, owned: false, .. } = self.representative(writer.ty) {
+                            let Some(arguments) = builtins.arguments else {
+                                refusal(self.diags, span, "a formatting macro, and this crate was built without its `core::fmt` floor");
+                                return Err(());
+                            };
+                            let Some((slot, declaring, index)) = self.res.vtable_slot(object, "write_fmt") else {
+                                refusal(self.diags, span, "`write!` into a trait object whose table has no `write_fmt` slot");
+                                return Err(());
+                            };
+                            let Some(method) = self.res.trait_method(declaring, index).cloned() else {
+                                refusal(self.diags, span, "`write!` into a trait object whose `write_fmt` has no declaration");
+                                return Err(());
+                            };
+                            let declared = FnSig { unsafety: false, params: method.params.clone(), ret: method.ret };
+                            let sig = self.store.intern_fn_ptr(declared);
+                            let text = TExpr {
+                                ty: Ty::Adt(arguments),
+                                span,
+                                kind: TExprKind::Fmt { target: TFmtTarget::Args { formatter: Ty::Adt(formatter) }, parts },
+                            };
+                            // The argument stands where the declaration's own
+                            // parameter stands, exactly as a written argument does
+                            // — the type the call is made at is the declaration's,
+                            // not this expression's reading of it.
+                            let text = match method.params.first().copied() {
+                                Some(param) => self.coerce(span, param, text)?,
+                                None => text,
+                            };
+                            // The receiver is the binding itself, not a read of its
+                            // place: the pair is the two words the dispatch passes
+                            // as its first argument, and a plain local is exactly
+                            // what `lower_dyn_receiver` reads them from. A read of
+                            // the same place lowers to its address.
+                            let receiver = match writer.kind {
+                                TExprKind::Read { place } if place.projections.is_empty() => {
+                                    TExpr { ty: writer.ty, span: writer.span, kind: TExprKind::Local(place.local) }
+                                }
+                                _ => writer,
+                            };
+                            return Ok(TExpr {
+                                ty: method.ret,
+                                span,
+                                kind: TExprKind::DynCall { receiver: Box::new(receiver), trait_def: object, slot, sig, args: vec![text] },
+                            });
+                        }
                         // `write!` is `write_fmt` in rustc, and that is a call on
                         // `core::fmt::Write`: a `&mut Formatter` is one sink of
                         // that trait, and a crate's own `Write` impl is the other.
@@ -41693,8 +41790,17 @@ self.function_item_of(segments)
                 }
             }
         }
+        let value = TExpr { ty, span, kind };
+        // A position that wants a trait object is answered by the coercion, not by
+        // unification: no `&T` unifies with `&dyn Trait`, and the table the object
+        // carries is keyed by the borrow's pointee (`&mut String` is the spelling
+        // every crate builds text with). Every other position keeps the one
+        // unification `expect` performs.
+        if let Some(want) = expected.filter(|want| matches!(self.representative(*want), Ty::Dyn { .. })) {
+            return self.coerce(span, want, value);
+        }
         let ty = self.expect(span, ty, expected)?;
-        Ok(TExpr { ty, span, kind })
+        Ok(TExpr { ty, ..value })
     }
 }
 
@@ -41875,6 +41981,20 @@ fn finalize_body(
     ctx.ok
 }
 
+/// The types a table can be built over: a value type whose head an `impl` is
+/// looked up by. An open parameter, an instantiation still unresolved, a bare
+/// unsized head and a reference (whose `Trait` impls come from a blanket impl
+/// this build has no table for) are not.
+fn has_table(concrete: Ty) -> bool {
+    match concrete {
+        Ty::Param(_) | Ty::GenVar(_) | Ty::App(_) | Ty::Assoc(_) | Ty::Opaque(_) => false,
+        Ty::StrPointee | Ty::DynPointee { .. } | Ty::Never | Ty::Unit | Ty::Const(_) | Ty::ConstParam(_) => false,
+        Ty::Ref { .. } | Ty::RefTo { .. } | Ty::PrimRef { .. } | Ty::AppRef { .. } | Ty::ParamRef { .. }
+        | Ty::GenRef { .. } | Ty::AssocRef { .. } | Ty::Ptr(_) | Ty::RawPtr { .. } | Ty::OptRef { .. } => false,
+        _ => true,
+    }
+}
+
 struct Finalize<'a> {
     vars: &'a [VarCell],
     /// The generic arguments each call site left open, and where it left them.
@@ -41962,15 +42082,15 @@ impl Finalize<'_> {
     /// and this is the second half of it, where the type is known.
     fn build_vtable(&mut self, trait_def: DefId, concrete: Ty, span: Span) -> u32 {
         let concrete = self.resolve(concrete);
-        let Ty::Adt(def) = concrete else {
+        if !has_table(concrete) {
             refusal(
                 self.diags,
                 span,
-                &format!("a trait object over `{}` (only a struct or an enum this crate declares has a vtable here)", self.res.ty_name(concrete)),
+                &format!("a trait object over `{}` (this build has no vtable for that type)", self.res.ty_name(concrete)),
             );
             self.ok = false;
             return NO_VTABLE;
-        };
+        }
         let mut methods = Vec::new();
         for (declaring, index) in self.res.vtable_methods(trait_def) {
             let Some(method) = self.res.trait_method(declaring, index).cloned() else { continue };
@@ -41999,7 +42119,7 @@ impl Finalize<'_> {
             };
             methods.push(method_def);
         }
-        self.store.intern_vtable(busty_store::VTableRow { trait_def, concrete: def, methods })
+        self.store.intern_vtable(busty_store::VTableRow { trait_def, concrete, methods })
     }
 
     /// One `BUSTY002` for an instance too large to lay out, at the line that wrote
@@ -43057,8 +43177,9 @@ impl Finalize<'_> {
             TExprKind::MakeDyn { value, trait_def, vtable } => {
                 self.expr(value, false);
                 let concrete = match value.ty {
-                    Ty::Box(id) => self.store.pointee_of(id).unwrap_or(Ty::Unit),
+                    Ty::Box(id) | Ty::RefTo { pointee: id, .. } | Ty::Ptr(id) => self.store.pointee_of(id).unwrap_or(Ty::Unit),
                     Ty::Ref { def, .. } => Ty::Adt(def),
+                    Ty::PrimRef { elem, .. } | Ty::RawPtr { elem, .. } => elem.ty(self.store),
                     other => other,
                 };
                 *vtable = self.build_vtable(*trait_def, concrete, expr.span);
