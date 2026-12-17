@@ -67,10 +67,10 @@ fn main() {
 }
 "#;
 
-fn compile(dir: &Path) -> PathBuf {
-    let source = dir.join("main.rs");
-    std::fs::write(&source, PROGRAM).expect("the program is written out");
-    let binary = dir.join("main");
+fn compile(dir: &Path, name: &str, program: &str) -> PathBuf {
+    let source = dir.join(format!("{name}.rs"));
+    std::fs::write(&source, program).expect("the program is written out");
+    let binary = dir.join(name);
     let built = Command::new(env!("CARGO_BIN_EXE_bustc"))
         .arg(&source)
         .arg("-o")
@@ -95,7 +95,7 @@ fn summary<'a>(text: &'a str, label: &str) -> &'a str {
 #[test]
 fn a_cow_gives_back_its_owned_buffer_and_leaves_the_borrowed_one() {
     let dir = scratch("leak");
-    let binary = compile(&dir);
+    let binary = compile(&dir, "main", PROGRAM);
     let ran = Command::new("valgrind")
         .arg("--leak-check=full")
         .arg("--error-exitcode=99")
@@ -166,6 +166,91 @@ fn a_cow_gives_back_its_owned_buffer_and_leaves_the_borrowed_one() {
     );
     assert!(
         stdout.trim_end().ends_with("total:8010"),
+        "the program's byte total is wrong: {}",
+        stdout.trim_end().rsplit('\n').next().unwrap_or("")
+    );
+}
+
+/// `Cow::Owned` of a `Vec<u8>` into a `Cow<[u8]>`: the byte `Cow`'s owned half is
+/// a vector the program moved in, so its buffer is freed exactly once — a copy of
+/// the two words rather than of the buffer would free one allocation twice, and a
+/// buffer released with the wrong length would leave its tail behind. stdout says
+/// nothing about either, and this is the same allocator accounting the text half
+/// above is held to.
+const BYTE_PROGRAM: &str = r#"
+use std::borrow::Cow;
+
+fn emit_owned(tag: i64) -> i64 {
+    let mut source: Vec<u8> = Vec::new();
+    source.push(1u8);
+    source.push(2u8);
+    source.push(3u8);
+    let o: Cow<[u8]> = Cow::Owned(source);
+    let want: &[u8] = &[1u8, 2u8, 3u8];
+    println!("{}:{}", tag, o == want);
+    let copy = o.clone();
+    println!("{}c:{}", tag, copy == want);
+    println!("{}e:{}", tag, o == copy);
+    3
+}
+
+fn main() {
+    let mut total = 0;
+    let mut i = 0;
+    while i < 200 {
+        let held: &[u8] = b"static-bytes";
+        let b: Cow<[u8]> = Cow::Borrowed(held);
+        println!("b:{}", b == held);
+        total = total + emit_owned(i);
+        i = i + 1;
+    }
+    let kept_bytes: &[u8] = b"kept";
+    let kept: Cow<[u8]> = Cow::Owned(Vec::from(&kept_bytes[..]));
+    println!("first:{}", kept == kept_bytes);
+    println!("second:{}", kept == kept_bytes);
+    println!("total:{}", total);
+}
+"#;
+
+#[test]
+fn a_cow_of_bytes_gives_back_its_owned_buffer() {
+    let dir = scratch("bytes-leak");
+    let binary = compile(&dir, "bytes", BYTE_PROGRAM);
+    let ran = Command::new("valgrind")
+        .arg("--leak-check=full")
+        .arg("--error-exitcode=99")
+        .arg(&binary)
+        .output()
+        .expect("valgrind runs: this test reads the allocator's own accounting");
+    let report = String::from_utf8_lossy(&ran.stderr).into_owned();
+    assert_eq!(
+        ran.status.code(),
+        Some(0),
+        "valgrind reported a leak or an invalid access in the byte `Cow`:\n{report}"
+    );
+    let usage = summary(&report, "total heap usage:");
+    let count = |after: &str| -> u64 {
+        usage
+            .split(after)
+            .next()
+            .map(|rest| rest.trim_end_matches(',').replace(',', ""))
+            .and_then(|count| count.rsplit(' ').next().and_then(|last| last.parse().ok()))
+            .unwrap_or_else(|| panic!("no `{after}` count in `{usage}`"))
+    };
+    let allocations = count(" allocs,");
+    let frees = count(" frees,");
+    assert_eq!(allocations, frees, "every owned byte buffer is freed once: {usage}");
+    assert!(
+        summary(&report, "in use at exit:").contains("0 bytes in 0 blocks"),
+        "nothing may be in use at exit: {}",
+        summary(&report, "in use at exit:")
+    );
+    let stdout = String::from_utf8_lossy(&ran.stdout).into_owned();
+    for row in ["b:true", "0:true", "0c:true", "0e:true", "first:true", "second:true"] {
+        assert!(stdout.contains(row), "the byte `Cow` prints `{row}`: {}", &stdout[..stdout.len().min(240)]);
+    }
+    assert!(
+        stdout.trim_end().ends_with("total:600"),
         "the program's byte total is wrong: {}",
         stdout.trim_end().rsplit('\n').next().unwrap_or("")
     );

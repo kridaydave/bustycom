@@ -568,6 +568,26 @@ pub enum Result {
 Ok(()),
 Err(Error),
 }
+/// rustc's `fmt::Result` is `Result<(), fmt::Error>` — the language's own
+/// `Result` at one instantiation — so the whole of `Result`'s surface answers on
+/// it. This build's is a *nominal* type of its own (so an `io::Result` can never
+/// satisfy it, which is the point), and these are the two questions a caller asks
+/// of it without matching: `anyhow`'s `ensure` renders a value and branches on
+/// `fmt::write(…).is_ok()`.
+impl Result {
+pub fn is_ok(&self) -> bool {
+match self {
+Result::Ok(()) => true,
+Result::Err(_) => false,
+}
+}
+pub fn is_err(&self) -> bool {
+match self {
+Result::Ok(()) => false,
+Result::Err(_) => true,
+}
+}
+}
 /// `core::fmt::Error`: rustc's unit struct, the value `fmt::Result`'s `Err`
 /// carries and the one a program writes as `fmt::Error`. It was declared
 /// here with a `code` field no program and no part of the runtime read,
@@ -592,15 +612,23 @@ pub handle: i64,
 /// refuses it: the divergence is named in `compiler/corpus/README.md`.
 pub struct Arguments<'a> {
 pub text: String,
+/// rustc formats each `Argument` where the sink takes it, so a `Display`
+/// impl that answers `Err` stops the write at that piece. This one is
+/// formatted before it exists, so what it can carry is the *word* that one
+/// did: the text up to the failure, and `true` here. `Write::write_fmt`
+/// hands the text over and answers `Err`, which is the `Result` a crate's
+/// `fmt::write(&mut sink, format_args!(…))` answers when a value refuses
+/// to render.
+pub failed: bool,
 }
 impl<'a> Clone for Arguments<'a> {
 fn clone(&self) -> Arguments<'a> {
-Arguments { text: String::from(self.text.as_str()) }
+Arguments { text: String::from(self.text.as_str()), failed: self.failed }
 }
 }
 impl<'a> Arguments<'a> {
 pub fn new(text: String) -> Arguments<'a> {
-Arguments { text }
+Arguments { text, failed: false }
 }
 }
 impl<'a> Display for Arguments<'a> {
@@ -1235,7 +1263,19 @@ text.push(c);
 self.write_str(text.as_str())
 }
 fn write_fmt(&mut self, args: Arguments<'_>) -> Result {
-self.write_str(args.text.as_str())
+// The sink's own answer, then the arguments': a value whose `Display` body
+// answered `Err` while the text was built leaves the write unfinished, and
+// rustc's adapter answers that from the piece that refused.
+// The paths are the whole `crate::core::fmt::…` spelling because a provided
+// body is checked with the crate root in scope, not this module (`Result::`
+// there answers `the crate root`'s).
+let refused = args.failed;
+let sink = self.write_str(args.text.as_str());
+if refused {
+crate::core::fmt::Result::Err(crate::core::fmt::Error)
+} else {
+sink
+}
 }
 }
 /// `impl Write for String`: rustc's sink for text built up in memory, and
@@ -1253,6 +1293,16 @@ fn write_char(&mut self, c: char) -> Result {
 self.push(c);
 Result::Ok(())
 }
+}
+/// rustc's `fmt::write`: hand one whole `Arguments` to a sink.
+///
+/// rustc's `Arguments` borrows the pieces of the call and formats them as the
+/// sink takes them; this build's already holds the text `format_args!` wrote,
+/// so the call is one `write_str` and answers the sink's own `Result`. A sink
+/// that refuses the text — `anyhow`'s `Buf` answers `Err` for a value too wide
+/// for it — refuses the write, which is what the call exists for.
+pub fn write(output: &mut dyn Write, args: Arguments<'_>) -> Result {
+output.write_fmt(args)
 }
 impl Formatter {
 pub fn open(kind: i64) -> Formatter {
@@ -3107,15 +3157,13 @@ const CORE_EXACT_SIZE_ITER: &str = r#"/// `core::iter::ExactSizeIterator`: the i
 /// answers `len` by counting its linked chain or handing it to the buffered
 /// vector's own, which is what makes it the crate that names this trait.
 ///
-/// rustc provides `len`'s body (`self.size_hint().0`), and so does this build:
-/// `clap_builder` writes `impl ExactSizeIterator for Values<T> {}` with no `len`
-/// at all, which is a program rustc accepts and a required method would refuse.
-/// an impl may still write its own — `anyhow`'s `Chain` does — and overriding a
-/// provided method is what every other provided member here already allows.
+/// `len` carries rustc's own body, `self.size_hint().0`: an impl may omit it,
+/// which is what clap_builder's `impl ExactSizeIterator for ValuesRef<'_, T> {}`
+/// does, and anyhow writes it out, which overrides the same method. Both compile
+/// under both compilers.
 pub trait ExactSizeIterator: Iterator {
 fn len(&self) -> usize {
-let hint = self.size_hint();
-hint.0
+self.size_hint().0
 }
 }
 "#;
@@ -3684,6 +3732,8 @@ impl Default for f64 { fn default() -> f64 { 0.0 } }
 impl Default for bool { fn default() -> bool { false } }
 impl Default for char { fn default() -> char { '\0' } }
 impl Default for String { fn default() -> String { String::new() } }
+impl<T> Default for Vec<T> { fn default() -> Vec<T> { Vec::new() } }
+impl<T> Default for Option<T> { fn default() -> Option<T> { None } }
 impl crate::core::hash::Hash for i8 { fn hash<H: crate::core::hash::Hasher>(&self, state: &mut H) { state.write_i8(*self); } }
 impl crate::core::hash::Hash for i16 { fn hash<H: crate::core::hash::Hasher>(&self, state: &mut H) { state.write_i16(*self); } }
 impl crate::core::hash::Hash for i32 { fn hash<H: crate::core::hash::Hasher>(&self, state: &mut H) { state.write_i32(*self); } }
@@ -4077,6 +4127,13 @@ __busty_size_of_val(value)
 pub fn align_of<T>() -> usize {
 __busty_align_of::<T>()
 }
+/// `mem::align_of_val`: the alignment of the value's own type. This build's
+/// `&T` is always a reference to a *sized* type, so the pointee is the type
+/// being asked about and the answer is `align_of` of it — the same stand-in
+/// `size_of_val` uses, and rustc's answer on every sized type.
+pub fn align_of_val<T>(value: &T) -> usize {
+__busty_align_of_val(value)
+}
 /// `mem::transmute`: a value's bytes read back as a type of the same
 /// width. It converts nothing — the bit pattern is the answer's — which
 /// is why it is the one way a crate reaches a register type this build
@@ -4198,6 +4255,9 @@ fn __busty_size_of_val<T>(value: &T) -> usize {
 loop {}
 }
 fn __busty_align_of<T>() -> usize {
+loop {}
+}
+fn __busty_align_of_val<T>(value: &T) -> usize {
 loop {}
 }
 fn __busty_transmute<T, U>(value: T) -> U {
@@ -4858,18 +4918,18 @@ fn clone_into(&self, target: &mut String) {
 *target = String::from(self);
 }
 }
-/// `impl ToOwned for String`: rustc's answer is `Self`, and the value it
-/// writes is this build's `String` copy — which is what a `String` already
-/// is, one owned buffer. It stays in this module rather than in a block of
-/// its own: the demand closure reads calls, and `self.clone()` is a method
-/// call on a named receiver, so this body no longer turns the scalar rows on
-/// for a crate that cannot reach it.
-impl ToOwned for String {
-type Owned = String;
-fn to_owned(&self) -> String {
+/// `impl<T: Clone> ToOwned for T`: rustc's blanket impl, and the only one for
+/// sized types — `impl ToOwned for String` would overlap it. It is what makes
+/// `x.to_owned()` on any `Clone` value answer the value's own type: a `&u8`
+/// owns a `u8`, a `&String` owns a `String`, and a `&T` in a body bounded by
+/// `T: Clone` owns whatever the instantiation supplied. The body is the clone
+/// this build already lowers for every type it clones.
+impl<T: Clone> ToOwned for T {
+type Owned = T;
+fn to_owned(&self) -> T {
 self.clone()
 }
-fn clone_into(&self, target: &mut String) {
+fn clone_into(&self, target: &mut T) {
 *target = self.clone();
 }
 }
@@ -5952,6 +6012,19 @@ impl Session {
                 .sum::<u64>()
     }
 
+    /// Fill in the place every run-time check reports. MIR records where a check
+    /// sits, and this phase holds the file names and the line map: a panic's frame
+    /// names `<file>:<line>:<col>`, which is a thing only the driver can spell.
+    pub fn resolve_panic_sites(&self, mir: &mut busty_mir::MirBody) {
+        for index in 0..mir.panics.len() {
+            let at = self.locate(mir.panics[index].at);
+            let text = format!("{}:{}:{}", at.file_name, at.line_start, at.column_start);
+            let place = mir.literals.len() as u32;
+            mir.literals.push(busty_mir::Literal::text(&text));
+            mir.panics[index].place = Some(place);
+        }
+    }
+
     /// A span as a file name and a 1-based line and column pair.
     pub fn locate(&self, span: Span) -> busty_diag::Located {
         let Some(file) = self.sources.get(span.file) else {
@@ -6539,6 +6612,12 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
     // span per file — so the walk mints the file's id against the source map's
     // length and the text is registered under it here, before anything reads a
     // span into it.
+    // `line!()`'s answer is a position in the file the invocation sits in, so the
+    // engine is told which path each real file's id stands for: it reads the text
+    // back when the invocation needs the number, and never indexes the crate.
+    if let Some(path) = input_path.as_deref() {
+        s.expansion.set_file_path(file, path);
+    }
     s.expansion.set_file_base(Some(s.sources.len().min(usize::from(u16::MAX)) as u16));
     s.expansion.expand_file(&mut parsed.items, &mut s.diags);
     s.expansion.set_file_base(None);
@@ -7201,6 +7280,7 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
         if !busty_mir::borrow_check(&mut mir, &mut s.diags) {
             return finish(s, inv, input_path.as_deref());
         }
+        s.resolve_panic_sites(&mut mir);
         if position == 0 {
             s.stamps.stamp(Phase::BorrowCheck, &s.store, &s.preludes());
         }
@@ -7220,6 +7300,7 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
             if !busty_mir::borrow_check(&mut closure_mir, &mut s.diags) {
                 return finish(s, inv, input_path.as_deref());
             }
+            s.resolve_panic_sites(&mut closure_mir);
             closure_bodies.push((closure, closure_mir));
         }
         // Every instantiation this body asked for is a def of its own, and one whose
@@ -10875,6 +10956,11 @@ fn load_module_at(s: &mut Session, tree: &mut busty_syntax::ModTree, span: Span,
         return None;
     };
     s.crate_files.push(file);
+    // `line!()` answers a position in the file its invocation sits in, so the
+    // engine is told where each file's id points and reads the text back when a
+    // caller asks. A line index for every file is resident bytes the peak would
+    // carry for one rare invocation; the file itself is already in page cache.
+    s.expansion.set_file_path(file, &path);
     let text = s.sources.get(file).map(|f| f.src.clone()).unwrap_or_default();
     let before_parse = crate::accounting::live();
     let parsed_now = s.frontend.parse_file(file, &text, &mut s.diags);

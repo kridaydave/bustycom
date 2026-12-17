@@ -340,6 +340,10 @@ impl Code {
     pub const TRAIT_NOT_FOUND: Code = Code("E0405");
     /// An applied type whose argument count is not the declaration's.
     pub const GENERIC_ARGS: Code = Code("E0107");
+    /// Type arguments written on something that is not a generic item: rustc's
+    /// `type arguments are not allowed on local variable`, for `let f = 3;` then
+    /// `f::<u8>` read, borrowed or called.
+    pub const TYPE_ARGS_ON_A_LOCAL: Code = Code("E0109");
     /// `Self` written where there is no impl or trait to resolve it against.
     pub const SELF_OUTSIDE_IMPL: Code = Code("E0411");
     /// An `impl` that does not provide every item its trait declares.
@@ -375,6 +379,12 @@ impl Code {
     /// A `Self::A`/`T::A` where more than one trait of the self type's bounds
     /// declares `A`, so the name does not decide which one is meant.
     pub const ASSOC_TYPE_AMBIGUOUS: Code = Code("E0221");
+    /// `<S as Trait>::missing`: a qualified path whose trait is in scope and does
+    /// not declare the item the path names. rustc's E0576, which is about the
+    /// trait — the type may well have a function of that name through another
+    /// trait, and reporting the item as missing *from the type* names a different
+    /// question.
+    pub const NAME_NOT_IN_TRAIT: Code = Code("E0576");
     /// `<T as A>::B::C::D`: a second type in the tail of a qualified path. rustc
     /// reads one segment after the associated type as the item the path reads,
     /// and names a further one `E0223` — the hop needs the trait that declares it
@@ -393,6 +403,11 @@ impl Code {
     pub const MULTIPLE_APPLICABLE: Code = Code("E0034");
     /// A generic argument nothing determines.
     pub const TYPE_ANNOTATION_NEEDED: Code = Code("E0282");
+    /// A generic function read as a value where nothing names the instantiation:
+    /// rustc's E0283, "cannot infer type of the type parameter `T` declared on the
+    /// function `f`". Distinct from the E0282 above, which is a binding with no
+    /// type at all: this one has a function and names the parameter it cannot fill.
+    pub const CANNOT_INFER_FN_PARAM: Code = Code("E0283");
     /// A type that must be known at one point and nothing settles: rustc's
     /// E0284, which is what `"12".parse()` with no expectation answers.
     pub const TYPE_MUST_BE_KNOWN: Code = Code("E0284");
@@ -452,6 +467,11 @@ impl Code {
     /// borrow checker, so the one shape it knows is the one it emits code for that
     /// cannot survive: a vector written while a slice of its buffer is being read.
     pub const BORROW_CONFLICT: Code = Code("E0502");
+    /// A second mutable borrow of a value one live `&mut` walk already holds:
+    /// rustc's E0499, "cannot borrow `v` as mutable more than once at a time". The
+    /// shape is the one a loop's exclusive borrow reaches — `for x in &mut v { v.push(…) }`
+    /// — where the shared walk's `push` is [`Self::BORROW_CONFLICT`].
+    pub const BORROW_TWICE: Code = Code("E0499");
     /// A value used after it was moved into something else.
     pub const USE_OF_MOVED: Code = Code("E0382");
     /// A binding read before any assignment could have put a value in it: the

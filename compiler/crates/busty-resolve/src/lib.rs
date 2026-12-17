@@ -1241,6 +1241,46 @@ fn box_shaped(ty: Ty) -> bool {
     matches!(ty, Ty::Box(_) | Ty::BoxUnsized(_) | Ty::BoxStr | Ty::BoxSlice { .. } | Ty::Dyn { owned: true, .. })
 }
 
+/// Whether a blanket impl written with self type `written` can answer a call on
+/// `reached`.
+///
+/// A blanket impl reaches the call site by name, never through a head, so without
+/// this question every one of its trait's blanket impls is a candidate for every
+/// call of that member. That is right for a bare parameter (`impl<T> Borrow<T> for
+/// T` answers a receiver of any type) and wrong for a container template: an impl
+/// of `Vec<T>` cannot answer a `FlatMap`, and counting it as though it could made
+/// a bare template name (`FlatMap::default`, with one impl of its own) report two.
+fn blanket_reaches(written: Ty, reached: Ty) -> bool {
+    let Some(written) = open_container(written) else { return true };
+    match container_kind(reached) {
+        Some(reached) => reached == written,
+        // A receiver whose own head is open — a generic body's `T`, a variable
+        // still being settled — may be instantiated as anything, so it keeps every
+        // candidate and `candidate_fits` decides.
+        None => open_head(reached),
+    }
+}
+
+/// The container a blanket impl's self type is, when it is a container whose
+/// element is the impl's own parameter: the one shape that reaches only its own
+/// instantiations. A bare parameter answers `None` here and reaches everything.
+fn open_container(ty: Ty) -> Option<u8> {
+    match ty {
+        Ty::Vec { elem } if elem.is_open() => Some(1),
+        Ty::Option { elem } if elem.is_open() => Some(2),
+        _ => None,
+    }
+}
+
+/// Which container a type is, for the one question that has to tell them apart.
+fn container_kind(ty: Ty) -> Option<u8> {
+    match ty {
+        Ty::Vec { .. } => Some(1),
+        Ty::Option { .. } => Some(2),
+        _ => None,
+    }
+}
+
 impl std::ops::Deref for Methods {
     type Target = [Method];
 
@@ -2217,6 +2257,20 @@ impl Resolution {
         self.binding(store, module, name, Namespace::Value).map(|entry| entry.def)
     }
 
+    /// The def of a free function rustc's prelude puts in every module's scope,
+    /// by the bare name a program writes: `drop`, `size_of`, `size_of_val`,
+    /// `align_of`, `align_of_val`. `None` for every other name — `forget` and
+    /// `swap` are `core::mem`'s and reachable only through a path, which is
+    /// rustc's answer for them too.
+    ///
+    /// A prelude name is the lowest-priority binding in rustc and this mirrors
+    /// that: a caller asks this *after* the body's blocks, the body's items and
+    /// the module, so a `fn drop` of the crate's own, a `use` of another `drop`
+    /// and a local of the name all shadow it.
+    pub fn prelude_value(&self, name: &str) -> Option<DefId> {
+        self.builtins.prelude_values.iter().find(|(declared, _)| *declared == name).map(|(_, def)| *def)
+    }
+
     /// The block an expansion declared this item in, when one did: the scope its
     /// name belongs to, and the only place it belongs.
     pub fn block_of(&self, def: DefId) -> Option<(FileId, u32)> {
@@ -2456,6 +2510,26 @@ impl Resolution {
     /// settled before a caller's body reads it.
     pub fn opaque_of(&self, def: DefId) -> Option<u32> {
         self.opaques.iter().position(|info| info.owner == def).map(|id| id as u32)
+    }
+
+    /// The type an opaque `impl Trait` return type stands for, or the type itself
+    /// when it is not one: `impl Trait` is opaque to naming, not to the bounds it
+    /// was written with, so a question about its bounds is a question about the
+    /// type behind it.
+    pub fn opaque_resolved(&self, ty: Ty) -> Ty {
+        match ty {
+            Ty::Opaque(id) => self.opaques.get(id as usize).and_then(|info| info.settled).unwrap_or(ty),
+            _ => ty,
+        }
+    }
+
+    /// Whether a generic parameter is one an `impl Trait` position minted. It is
+    /// the caller's to fill from the argument and never a turbofish's to name,
+    /// so rustc counts none of them — `f::<i32>(1)` on `fn f(x: impl Display)` is
+    /// `E0107`, "takes 0 generic arguments" — and it is only ever named
+    /// internally, by the alias the syntax front end gives it.
+    pub fn is_anonymous_param(param: &GenericParam) -> bool {
+        param.name.starts_with("impl Trait#")
     }
 
     /// Whether any opaque return type is still waiting for its declaring
@@ -4005,7 +4079,13 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
         // A blanket impl has no head to be filed under, so a call on a concrete
         // receiver reaches its methods here or nowhere: `impl<T> Borrow<T> for T`
         // answers `String::borrow` only because this list is asked by name.
-        found.extend(self.methods.blanket_named(name).cloned());
+        //
+        // Only the ones whose self type can be this receiver, though. A blanket
+        // impl over a container template is not an impl every type reaches —
+        // `impl<T> Default for Vec<T>` cannot answer a call on `FlatMap` — and
+        // offering it as one made a bare template name (`FlatMap::default`) read
+        // as two impls when the crate declares exactly one.
+        found.extend(self.methods.blanket_named(name).filter(|method| blanket_reaches(method.self_ty, recv)).cloned());
         // A box's own impl — `impl<T> Trait for Box<T>`, serde's `Serialize for
         // Box<T>` — is filed under the pointee row the block wrote, and a call's
         // receiver names another row (`Box<i64>` is not `Box<{type parameter}>`),
@@ -4061,7 +4141,9 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
             // IntoIterator` desugars to that call. A crate that declares its *own*
             // `trait IntoIterator` is a different def outside the floor and is not in
             // scope until it is imported, exactly as before.
-            if prelude_trait_name(&declared.name) && self.is_floor(self.module_of(trait_def)) {
+            if prelude_trait_name(&declared.name)
+                && (self.is_floor(self.module_of(trait_def)) || self.in_alloc_crate(store, self.module_of(trait_def)))
+            {
                 return true;
             }
         }
@@ -4075,6 +4157,24 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
                 return true;
             }
             module = row.parent.and_then(|parent| self.modules.get(parent));
+        }
+        false
+    }
+
+    /// Whether `module` is the shipped `alloc` surface — `__busty_alloc_crate` — or
+    /// sits inside it. That fragment is spliced for a crate that names something it
+    /// holds and is reached through the `std` re-exports, so `mark_floor` never
+    /// walks it: a prelude trait declared there (`ToOwned`, `ToString`) would
+    /// otherwise need an import rustc does not, while the same trait declared in
+    /// `core` or `std` needs none.
+    fn in_alloc_crate(&self, store: &Store, module: ModuleId) -> bool {
+        let Some(root) = self.child_module(store, CRATE_ROOT, "__busty_alloc_crate") else { return false };
+        let mut at = Some(module);
+        while let Some(id) = at {
+            if id == root {
+                return true;
+            }
+            at = self.module(id).parent;
         }
         false
     }
@@ -4312,6 +4412,35 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
             };
             let inst: Vec<Ty> = binds.into_iter().map(|bind| bind.unwrap_or(Ty::Unit)).collect();
             return Some((method.def, inst));
+        }
+        None
+    }
+
+    /// The method `name` of `trait_def` on `ty` whose impl header wrote `want` as
+    /// the trait's own arguments, with the instantiation to call it at.
+    ///
+    /// A `where` clause on one of a body's type parameters names one instantiation
+    /// — `B: Borrow<str>` — and rustc's probe prefers that candidate over every
+    /// impl. Where two impls of one trait are both candidates for a receiver
+    /// (`impl Borrow<str> for String` beside the blanket `impl<T> Borrow<T> for T`)
+    /// this is what picks between them.
+    pub fn method_at_trait_args(&self, store: &Store, ty: Ty, trait_def: DefId, name: &str, want: &[Ty]) -> Option<(Method, Vec<Ty>)> {
+        let ty = ty_matched(self, ty);
+        for header in self.impls_of(trait_def) {
+            if header.trait_args().len() != want.len() {
+                continue;
+            }
+            let Some(mut binds) = self.header_binds(header, ty) else { continue };
+            if !self.trait_args_match(store, header.trait_args(), want, &mut binds, &[]) {
+                continue;
+            }
+            let Some(method) = self.methods.iter().find(|method| {
+                method.trait_def == Some(trait_def) && method.name == name && method.impl_def == header.def
+            }) else {
+                continue;
+            };
+            let inst: Vec<Ty> = binds.into_iter().map(|bind| bind.unwrap_or(Ty::Unit)).collect();
+            return Some((method.clone(), inst));
         }
         None
     }
@@ -4997,6 +5126,33 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
                 "From" if args.len() == 1 && matches!(ty, Ty::String) && matches!(settled(args[0]), Ty::Str) => {
                     return true;
                 }
+                // `T: TryFrom<U>` is two of rustc's impls: the blanket over `From`
+                // (every lossless conversion is a `TryFrom` whose `Error` is
+                // `Infallible`), and the integer matrix's narrowing pairs, which
+                // no crate writes and the floor does not spell. Reading them here
+                // is what lets a bound a crate writes at a parameter —
+                // clap_builder's `RangedI64ValueParser<T: TryFrom<i64>>` — be
+                // checked at the instantiation that settles `T`.
+                "TryFrom" if args.len() == 1 => {
+                    if !self.closed_under(ty, subst) || !self.closed_under(settled(args[0]), subst) {
+                        return true;
+                    }
+                    if self.try_from_holds(store, settled(args[0]), ty, own, subst) {
+                        return true;
+                    }
+                }
+                // `U: TryInto<T>` is the blanket read backwards, exactly as `Into`
+                // above is `From` read backwards: rustc has one impl,
+                // `impl<T, U> TryInto<U> for T where U: TryFrom<T>`, so the answer
+                // is the `TryFrom` question with the sides swapped.
+                "TryInto" if args.len() == 1 => {
+                    if !self.closed_under(ty, subst) || !self.closed_under(settled(args[0]), subst) {
+                        return true;
+                    }
+                    if self.try_from_holds(store, ty, settled(args[0]), own, subst) {
+                        return true;
+                    }
+                }
                 "AsRef" if args.len() == 1 => {
                     if !self.closed_under(ty, subst) || !self.closed_under(settled(args[0]), subst) {
                         return true;
@@ -5017,6 +5173,23 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
             }
         }
         self.impls_answer(store, ty, trait_def, args, own, subst)
+    }
+
+    /// Whether `source: TryFrom<>` answers `target: TryFrom<source>` — rustc's
+    /// blanket `impl<T, U> TryFrom<U> for T where U: Into<T>` (every lossless
+    /// conversion is a `TryFrom` whose `Error` is `Infallible`), the reflexive
+    /// pair, and the integer matrix's fallible pairs, which no crate writes and
+    /// the floor does not spell. Read by both conversion arms, because
+    /// `U: TryInto<T>` is this question with the sides swapped: rustc writes one
+    /// `impl<T, U> TryInto<U> for T where U: TryFrom<T>` and nothing else.
+    fn try_from_holds(&self, store: &Store, source: Ty, target: Ty, own: &[GenericParam], subst: &[Ty]) -> bool {
+        if source == target || numeric_from(source, target) || numeric_try_from(source, target) {
+            return true;
+        }
+        // A conversion this build's own types already spell as a `From`
+        // (`&str: Into<String>`) reaches the blanket through the `Into` arm.
+        self.builtin_trait_def("Into")
+            .is_some_and(|into_def| self.implements_args(store, source, into_def, &[target], own, subst))
     }
 
     /// The impl rows of this crate against one question: does a header whose self
@@ -5990,6 +6163,11 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
     pub fn broken_bounds(&self, store: &Store, template: DefId, args: &[Ty]) -> Vec<(Ty, DefId, Vec<Ty>)> {
         let mut broken = Vec::new();
         for (param, arg) in self.params(template).iter().zip(args.iter()) {
+            // An argument that is a caller's opaque return type answers a bound
+            // with the type behind it: `impl Trait` is opaque to naming, not to
+            // the bounds it was written with, and `fn take<T: Clone>(x: T)` called
+            // with an `impl Clone` value takes it.
+            let arg = &self.opaque_resolved(*arg);
             if !self.is_closed(*arg) {
                 continue;
             }
@@ -6159,6 +6337,11 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
         for param in params {
             for predicate in &param.subject {
                 let Some(subject) = self.subst_ty(store, predicate.ty, args) else { continue };
+                // An argument that is a caller's opaque return type answers the
+                // bound with the type behind it: `impl Trait` is opaque to naming,
+                // not to the bounds it was written with, and the caller of
+                // `fn take<T: Clone>(x: T)` holding `impl Clone` satisfies it.
+                let subject = self.opaque_resolved(subject);
                 if !subject_settled(self, subject) {
                     continue;
                 }
@@ -7479,6 +7662,16 @@ fn register_items<'a>(
             // declaration is walked even when it has parameters: what a parameter
             // constrains is decided there and in `register_trait`, not here.
             (ItemData::Trait(t), _) => {
+                // A method the declaration gave a body is a def of its own, laid
+                // out immediately after the trait's row exactly as an impl's
+                // methods follow the impl's (`count_methods`). Its body is written
+                // in the trait's module, so that is where its names resolve from
+                // and where a method call inside it asks whether the trait is in
+                // scope: `Self::Mask`'s `MoveMask::has_non_zero` is in scope
+                // because the declaration that wrote the body is.
+                for method in 1..=t.methods.iter().filter(|method| method.has_default).count() as DefId {
+                    res.places.push((def + method, module));
+                }
                 let params: Vec<String> = t.generics.params.iter().map(|p| p.name.clone()).collect();
                 if !judge_attrs(&t.attrs, Shape::Trait { params: &params }, item.span, &t.name, res, diags) {
                 } else if let Some(text) = &t.generics.unsupported {
@@ -7713,11 +7906,23 @@ fn bind_extern_crates(
         // is not a crate at all, so it is not a target: `extern crate std` in a
         // crate with a `mod std` still means the shipped one, and an `extern crate`
         // naming a crate nothing passed is rustc's `E0463`.
-        let standing = res.floor_root(krate).or_else(|| {
-            res.child(store, CRATE_ROOT, bind)
-                .map(|child| child.module)
-                .filter(|module| res.module(*module).def.is_none())
-        });
+        // The name the item binds may differ from the crate's: `extern crate
+        // serde_core as serde;` binds `serde`, and the `--extern` crate is still
+        // registered at the root under its own name. Either spelling of the same
+        // root answers here; `bind` first, because a `--extern other=file` renames
+        // the crate and that is the name in scope.
+        let standing = res
+            .floor_root(krate)
+            .or_else(|| {
+                res.child(store, CRATE_ROOT, bind)
+                    .map(|child| child.module)
+                    .filter(|module| res.module(*module).def.is_none())
+            })
+            .or_else(|| {
+                res.child(store, CRATE_ROOT, krate)
+                    .map(|child| child.module)
+                    .filter(|module| res.module(*module).def.is_none())
+            });
         if let Some(target) = standing {
             res.modules.modules[*module as usize].children.push(Child {
                 name: store.intern_str(bind),
@@ -9837,7 +10042,7 @@ pub fn builtin_path_name(name: &str) -> Option<&'static str> {
 }
 
 fn builtin_type_import(res: &Resolution, module: ModuleId, last: &str) -> bool {
-    builtin_carried_by(res, module, last)
+    builtin_carried_by(res, module, last).is_some()
 }
 
 /// Whether `module` is the module rustc declares `name` in: `Vec` in `vec`, `Box`
@@ -9848,17 +10053,17 @@ fn builtin_type_import(res: &Resolution, module: ModuleId, last: &str) -> bool {
 /// the module to — and every one of them names the same builtin. A crate's own
 /// module of the same name is not a root this compiler ships, so it does not
 /// answer here and its `Vec` stays the crate's own type.
-fn builtin_carried_by(res: &Resolution, module: ModuleId, name: &str) -> bool {
+fn builtin_carried_by(res: &Resolution, module: ModuleId, name: &str) -> Option<&'static str> {
     let module_name = res.module_name(module);
-    let Some((root, tail)) = module_name.split_once("::") else { return false };
+    let Some((root, tail)) = module_name.split_once("::") else { return None };
     if root != "std" && root != "alloc" {
-        return false;
+        return None;
     }
     match name {
-        "Vec" => tail == "vec",
-        "Box" => tail == "boxed",
-        "String" => tail == "string",
-        _ => false,
+        "Vec" if tail == "vec" => Some("Vec"),
+        "Box" if tail == "boxed" => Some("Box"),
+        "String" if tail == "string" => Some("String"),
+        _ => None,
     }
 }
 
@@ -9881,11 +10086,7 @@ pub fn builtin_type_path(res: &Resolution, store: &Store, from: ModuleId, segmen
     let (start, consumed) = res.start(store, from, segments, false, Span::DUMMY).ok()?;
     let (last, prefix) = segments[consumed.min(segments.len())..].split_last()?;
     let module = res.walk_modules(store, start, prefix, from).ok()?;
-    builtin_carried_by(res, module, last).then(|| match last.as_str() {
-        "Vec" => "Vec",
-        "Box" => "Box",
-        _ => "String",
-    })
+    builtin_carried_by(res, module, last)
 }
 
 /// The builtin collection type a written *type* names, in any spelling: the
@@ -11472,7 +11673,7 @@ pub fn register(
         let mut resolved_any = false;
         for (def, item, module) in remaining {
             let params = res.params(def).to_vec();
-            let scope = Scope::plain(&params, None);
+            let scope = Scope::plain(&params, declaration_self_ty(def, &params));
             let mut scratch = Diags::new();
             // A field that instantiates the type being declared is a type that
             // contains itself with no indirection: the instantiation has to be
@@ -11563,7 +11764,7 @@ pub fn register(
     let mut still_deferred: Vec<(DefId, &PendingItem, ModuleId)> = Vec::with_capacity(deferred.len());
     for (def, item, module) in deferred {
         let params = res.params(def).to_vec();
-        let scope = Scope::plain(&params, None);
+        let scope = Scope::plain(&params, declaration_self_ty(def, &params));
         let mut scratch = Diags::new();
         res.building.push(def);
         let resolved = resolve_adt(store, &mut res, module, item, &scope, &mut scratch);
@@ -11637,6 +11838,12 @@ pub fn register(
     for (def, tree, module) in &traits {
         register_trait(store, &mut res, *module, *def, tree, diags);
     }
+    // `module_of` binary-searches `places`, and every impl below reads its own
+    // module through it: the vector is sorted here so a registration pass that
+    // appends an older def cannot leave the impl headers reading a module off a
+    // mis-sorted vector, which is what a provided body's place did while the
+    // trait pass was the only writer of those rows.
+    sort_places(&mut res);
 
     // 7. The impls: each one's self type, the defs lowering wrote for its methods,
     //    and the signature a call through the type is checked against.
@@ -11685,7 +11892,7 @@ pub fn register(
     let mut waiting: Vec<(DefId, &PendingItem, ModuleId)> = Vec::new();
     for (def, item, module) in deferred {
         let params = res.params(def).to_vec();
-        let scope = Scope::plain(&params, None);
+        let scope = Scope::plain(&params, declaration_self_ty(def, &params));
         let mut scratch = Diags::new();
         res.building.push(def);
         let resolved = resolve_adt(store, &mut res, module, item, &scope, &mut scratch);
@@ -11823,7 +12030,7 @@ pub fn register(
     //     defect that stopped it.
     for (def, item, module) in waiting {
         let params = res.params(def).to_vec();
-        let scope = Scope::plain(&params, None);
+        let scope = Scope::plain(&params, declaration_self_ty(def, &params));
         let mut scratch = Diags::new();
         res.building.push(def);
         let resolved = resolve_adt(store, &mut res, module, item, &scope, &mut scratch);
@@ -13344,6 +13551,11 @@ fn apply_bound(
                 let bare = name.rsplit("::").next().unwrap_or(name.as_str());
                 bounds.push(ensure_builtin_trait(store, res, bare));
             }
+            // A prelude trait this build carries no materialised row for — `TryFrom`
+            // and `TryInto` — names a trait rustc's prelude puts in every crate's
+            // scope, so it is not a misspelling; and no call is judged by it, for the
+            // reason the applied form states.
+            None if prelude_trait_name(name.rsplit("::").next().unwrap_or(name.as_str())) => {}
             None => {
                 // The parameter is still registered, with the bounds that
                 // resolved: losing it would turn one mistake into a second
@@ -13384,11 +13596,27 @@ fn apply_bound(
         BoundTree::Assoc { name, bindings } => match bound_trait(store, res, module, name) {
             // As in the bare-trait arm: a prelude trait named with a binding
             // (`T: Iterator<Item = u8>` shape) materialises its row first.
+            // A prelude trait this build carries no materialised row for —
+            // `TryFrom`, whose bound a call is not judged by — still names a trait
+            // rustc's prelude puts in every crate's scope, so the row is made here
+            // and the bound resolves rather than reading as a misspelling.
             None if materialisable_builtin_bound(name) => {
                 let bare = name.rsplit("::").next().unwrap_or(name.as_str());
                 ensure_builtin_trait(store, res, bare);
                 return apply_bound(store, res, module, all, self_ty, self_trait, subject, span, bound, bounds, markers, call, assoc, applied, higher_ranked, diags);
             }
+            // `TryFrom` and `TryInto` are in rustc's prelude and this build carries
+            // their rows without materialising them: the name resolves — a
+            // `T: TryFrom<i64>` parameter is a legal declaration — and no call is
+            // judged by the bound, because there is no impl row here to judge it
+            // against and refusing would refuse a program rustc compiles.
+            None if prelude_trait_name(name.rsplit("::").next().unwrap_or(name.as_str())) => {}
+            // ^ `TryFrom`/`TryInto`: rustc's prelude names them and this build
+            // carries their rows without materialising them, so a `T: TryFrom<i64>`
+            // parameter is a legal declaration and no call is judged by the bound —
+            // there is no impl row here to judge it against, and refusing would
+            // refuse a program rustc compiles. The one thing the bound enables is
+            // `try_into()`, which refuses by name on its own.
             Some(def) => {
                 // `T: Foo<Item = u8>` under `trait Foo<A>` binds an associated type
                 // of an instantiation the bound never picked: rustc's E0107, from
@@ -13433,11 +13661,27 @@ fn apply_bound(
             // bound is: the materialised row carries the parameters, the
             // arguments are resolved below, and `bounds_hold` asks the
             // question with them.
+            // A prelude trait this build carries no materialised row for —
+            // `TryFrom`, whose bound a call is not judged by — still names a trait
+            // rustc's prelude puts in every crate's scope, so the row is made here
+            // and the bound resolves rather than reading as a misspelling.
             None if materialisable_builtin_bound(name) => {
                 let bare = name.rsplit("::").next().unwrap_or(name.as_str());
                 ensure_builtin_trait(store, res, bare);
                 return apply_bound(store, res, module, all, self_ty, self_trait, subject, span, bound, bounds, markers, call, assoc, applied, higher_ranked, diags);
             }
+            // `TryFrom` and `TryInto` are in rustc's prelude and this build carries
+            // their rows without materialising them: the name resolves — a
+            // `T: TryFrom<i64>` parameter is a legal declaration — and no call is
+            // judged by the bound, because there is no impl row here to judge it
+            // against and refusing would refuse a program rustc compiles.
+            None if prelude_trait_name(name.rsplit("::").next().unwrap_or(name.as_str())) => {}
+            // ^ `TryFrom`/`TryInto`: rustc's prelude names them and this build
+            // carries their rows without materialising them, so a `T: TryFrom<i64>`
+            // parameter is a legal declaration and no call is judged by the bound —
+            // there is no impl row here to judge it against, and refusing would
+            // refuse a program rustc compiles. The one thing the bound enables is
+            // `try_into()`, which refuses by name on its own.
             Some(def) => {
                 // `T: Foo<u8>` under `trait Foo<A, B>` wrote one argument where two
                 // are required: rustc's E0107. Registration continues without this
@@ -13450,13 +13694,27 @@ fn apply_bound(
                 let scope = Scope::plain(all, self_ty);
                 let mut concrete = Vec::with_capacity(args.len().max(expected));
                 let mut read = true;
-                for arg in args {
+                // The positions the declaration relaxed with `?Sized`, read the
+                // same way an `impl` header reads them: `B: Borrow<str>` is the
+                // unsized pointee, not the `&str` view the same word names
+                // elsewhere, and a bound that recorded the view asked
+                // `String: Borrow<&str>` of the only impl that answers it.
+                let relaxed: Vec<bool> = res
+                    .params(def)
+                    .iter()
+                    .skip(1)
+                    .map(|param| param.markers.iter().any(|marker| marker == "?Sized"))
+                    .collect();
+                for (index, arg) in args.iter().enumerate() {
                     // A bare `str` as a bound argument (`T: AsRef<str>`) is the
-                    // `&str` view this build spells `Ty::Str`: unsized as a
-                    // value, nameable as an argument, exactly as rustc allows
-                    // the type argument.
+                    // trait's own argument: the pointee where the declaration
+                    // relaxed it with `?Sized`, and the `&str` view this build
+                    // spells `Ty::Str` where it did not.
                     if matches!(arg, TySrc::Str) {
-                        concrete.push(Ty::Str);
+                        concrete.push(match relaxed.get(index).copied().unwrap_or(false) {
+                            true => Ty::StrPointee,
+                            false => Ty::Str,
+                        });
                         continue;
                     }
                     let what = format!("a type argument of the bound `{name}`");
@@ -13564,9 +13822,15 @@ fn where_bounds(
             // the shape this build folds. A name that is not one is a type written
             // outright (`where u8: Show`), and is read as the type it names below.
             WhereTarget::Param(name) => params.iter().position(|param| &param.name == name),
-            // `where Self: Sized` is a predicate about the implementing type, and
+            // `where Self: 'a` is a promise about what the implementing type may
+            // borrow, and this build tracks no lifetimes: the clause is erased, as
+            // the same bound on a parameter is (`T: 'a`). A trait bound on `Self`
+            // (`where Self: Sized`) is a predicate about the implementing type and
             // an impl's bound on its own `Self` is not a parameter of this build.
             WhereTarget::SelfType => {
+                if bounds.iter().all(|bound| matches!(bound, BoundTree::Lifetime(_) | BoundTree::Static)) {
+                    continue;
+                }
                 refusal(diags, *span, "a `where` clause on `Self` (`where Self: …`)");
                 return None;
             }
@@ -16392,7 +16656,7 @@ fn retry_adt_fields<'a, 'p>(
     let mut moved = false;
     for (def, item, module) in pending {
         let params = res.params(def).to_vec();
-        let scope = Scope::plain(&params, None);
+        let scope = Scope::plain(&params, declaration_self_ty(def, &params));
         let mut scratch = Diags::new();
         res.building.push(def);
         let resolved = resolve_adt(store, res, module, item, &scope, &mut scratch);
@@ -16516,6 +16780,21 @@ fn adt_field_groups<'a>(item: &'a PendingItem<'a>) -> Vec<(Option<&'a str>, &'a 
         PendingItem::Struct(s) | PendingItem::Union(s) => vec![(None, s.fields.as_slice())],
         PendingItem::Enum(e) => e.variants.iter().map(|variant| (Some(variant.name.as_str()), variant.fields.as_slice())).collect(),
         _ => Vec::new(),
+    }
+}
+
+/// What `Self` names inside a declaration's own field types: the type being
+/// declared. `struct Command { subcommands: Vec<Self> }` is rustc's own shape
+/// (clap_builder writes it), and a field is resolved in the declaration's scope,
+/// which had no `Self` at all. Only a declaration with no type parameters answers
+/// it: for a generic one `Self` is the *instantiation*, and the template standing
+/// in for it would be a different type downstream — a parameter there keeps the
+/// refusal rather than guessing.
+fn declaration_self_ty(def: DefId, params: &[GenericParam]) -> Option<Ty> {
+    if params.is_empty() {
+        Some(Ty::Adt(def))
+    } else {
+        None
     }
 }
 
@@ -17725,6 +18004,18 @@ fn numeric_from(from: Ty, to: Ty) -> bool {
     }
 }
 
+/// Whether rustc implements `TryFrom<from> for to` for two primitive types that
+/// `From` does not convert: the library writes one `TryFrom` impl for *every*
+/// integer pair, the narrowing and signedness-crossing ones included
+/// (`impl TryFrom<i64> for i32`, `impl TryFrom<i64> for u64`), each with
+/// `Error = TryFromIntError`. Nothing else narrows: rustc writes no `TryFrom`
+/// impl for a float, and `bool`'s only conversion is the lossless `From`. The
+/// `char` pairs exist but only partly, so they are left to the arms above and
+/// below rather than claimed here.
+fn numeric_try_from(from: Ty, to: Ty) -> bool {
+    matches!((from, to), (Ty::Int(_), Ty::Int(_)))
+}
+
 fn primitive_operator(stem: &str, ty: Ty) -> bool {
     let signed = match ty {
         Ty::Int(int) => int.signed(),
@@ -18844,6 +19135,14 @@ fn register_impl(
         // header being argument-less is exactly the state coherence has to tell
         // apart from an impl that wrote none.
         let materialised = res.trait_of(def).is_some_and(|decl| decl.builtin);
+        // The header's own trait arguments are lowered in a scope where `Self` is
+        // the type the block is for: `impl IntoResettable<Self> for char` names
+        // `char`, which is what rustc's `Self` means there. The block's parameter
+        // scope was built before that type was read, so it carries the owner and
+        // the blocks and this one adds `Self`.
+        let mut header_scope = Scope::plain(&params, Some(self_ty));
+        header_scope.owner = scope.owner;
+        header_scope.blocks = scope.blocks.clone();
         if materialised {
             let mut scratch = Diags::new();
             let mut resolved: Vec<Ty> = Vec::with_capacity(tree.trait_args.len());
@@ -18854,7 +19153,7 @@ fn register_impl(
                 let read = if matches!(arg, TySrc::Str) {
                     Some(Ty::Str)
                 } else {
-                    ty_of(store, res, module, arg, &scope, "a type argument of the trait in an `impl` header", tree.self_ty_span, &mut scratch)
+                    ty_of(store, res, module, arg, &header_scope, "a type argument of the trait in an `impl` header", tree.self_ty_span, &mut scratch)
                 };
                 match read {
                     Some(ty) => resolved.push(ty),
@@ -18912,7 +19211,7 @@ fn register_impl(
                 let what = format!("a type argument of the trait `{name}` in an `impl` header");
                 let read = match arg {
                     TySrc::Str if relaxed.get(index).copied().unwrap_or(false) => Some(Ty::StrPointee),
-                    _ => ty_of(store, res, module, arg, &scope, &what, tree.self_ty_span, diags),
+                    _ => ty_of(store, res, module, arg, &header_scope, &what, tree.self_ty_span, diags),
                 };
                 match read {
                     Some(ty) => trait_args.push(ty),

@@ -1093,7 +1093,7 @@ impl ConstArgExpr {
         let span = Span::DUMMY;
         let kind = match self {
             ConstArgExpr::Int(value) => ExprKind::Int { value: IntValue::from_i128(*value), suffix: None },
-            ConstArgExpr::Path(segments) => ExprKind::Path(Box::new(PathExpr { segments: segments.clone(), span })),
+            ConstArgExpr::Path(segments) => ExprKind::Path(Box::new(PathExpr { segments: segments.clone(), type_args: Vec::new(), span })),
             ConstArgExpr::Unary(op, inner) => ExprKind::Unary(*op, Box::new(inner.expr_tree())),
             ConstArgExpr::Binary(op, left, right) => {
                 ExprKind::Binary(*op, Box::new(left.expr_tree()), Box::new(right.expr_tree()))
@@ -2028,10 +2028,16 @@ pub enum ExprKind {
 // lives, not what it means — and `size_of::<ExprTree>()` is pinned by a test in
 // `census.rs`.
 
-/// [`ExprKind::Path`]: the segments of a path, and the span the whole path covers.
+/// [`ExprKind::Path`]: the segments of a path, the span the whole path covers,
+/// and — for `f::<T>` in value position — the type arguments its last segment
+/// was written with.
 #[derive(Clone, Debug)]
 pub struct PathExpr {
     pub segments: Vec<String>,
+    /// The turbofish's types: `object_drop::<BoxedError>` is the instantiation
+    /// this path stands for, and one address per instantiation is what a value
+    /// position needs. Empty for a path written with no type arguments.
+    pub type_args: Vec<TySrc>,
     pub span: Span,
 }
 
@@ -2258,6 +2264,11 @@ pub enum FmtTarget {
     Stderr,
     /// `format!`: an in-memory buffer, returned as a `String`.
     Buffer,
+    /// `format_args!`: the same buffer, wrapped as `core::fmt::Arguments` — with
+    /// the one fact the buffer does not carry, whether a `Display` impl answered
+    /// `Err` while it was being filled, which `fmt::write` answers as its
+    /// `Result`.
+    Args,
     /// `panic!`: a fresh stderr sink, then exit(101).
     Panic,
     /// `write!` / `writeln!`: an existing `&mut Formatter`.
@@ -2804,6 +2815,12 @@ pub trait Expand {
     /// the body that declared them. The caller owns the source map, so it registers
     /// the text under the id after the walk ([`Expand::read_files`]).
     fn set_file_base(&mut self, _base: Option<u16>) {}
+
+    /// Name the file a `FileId` stands for, so an invocation whose answer is a
+    /// source position — `line!()` — can read the file it sits in. An engine
+    /// that is never told refuses that invocation by name rather than answering
+    /// a position it does not know.
+    fn set_file_path(&mut self, _file: busty_span::FileId, _path: &std::path::Path) {}
 
     /// The files this walk read on its own, in the order their ids were minted:
     /// the name a diagnostic quotes and the text the id stands for.
@@ -7170,12 +7187,14 @@ fn qualified_path_src(path: &syn::ExprPath, cfg: Option<&CfgSet>) -> Option<(TyS
     // `position` is how many leading segments name the trait, so everything after
     // it is the tail the path walks.
     let position = qself.position;
-    let lifetime_only = |segment: &syn::PathSegment| match &segment.arguments {
-        syn::PathArguments::None => true,
-        syn::PathArguments::AngleBracketed(args) => args.args.iter().all(|arg| matches!(arg, syn::GenericArgument::Lifetime(_))),
-        syn::PathArguments::Parenthesized(_) => false,
-    };
-    if segments.iter().take(position).any(|segment| !lifetime_only(segment)) {
+    // The trait a qualified path names may write its own generic arguments —
+    // `<i32 as TryFrom<i64>>::try_from(value)` is how clap_builder's value parser
+    // converts — and this layer carries a trait by *name*, the spelling
+    // `trait_path` has everywhere else and the one the fast front end produces, so
+    // the arguments are read and not carried. What has no name here is `Fn(A) -> B`
+    // sugar, whose argument list is a signature rather than a name.
+    let nameable = |segment: &syn::PathSegment| !matches!(segment.arguments, syn::PathArguments::Parenthesized(_));
+    if segments.iter().take(position).any(|segment| !nameable(segment)) {
         return None;
     }
     let mut items = Vec::new();
@@ -7234,7 +7253,7 @@ fn len_expr(expr: &syn::Expr, cfg: Option<&CfgSet>) -> Option<ExprTree> {
             if path.path.segments.iter().any(|segment| !matches!(segment.arguments, syn::PathArguments::None)) {
                 return None;
             }
-            ExprKind::Path(Box::new(PathExpr { segments, span }))
+            ExprKind::Path(Box::new(PathExpr { segments, type_args: Vec::new(), span }))
         }
         syn::Expr::Unary(unary) => {
             let op = match unary.op {
@@ -8235,18 +8254,45 @@ fn expr_tree_at<S: SpanSource>(expr: &syn::Expr, lines: &S, file: FileId) -> Exp
             other => ExprKind::Unsupported(format!("the literal `{}`", other.to_token_stream())),
         },
         syn::Expr::Path(path) if path.qself.is_none() => {
-            for segment in path.path.segments.iter() {
-                if !matches!(segment.arguments, syn::PathArguments::None) {
-                    return ExprTree {
-                        span,
-                        kind: ExprKind::Unsupported(format!("the path `{}`", quote::quote!(#path))),
-                    };
+            // `f::<T>` with no call names one instantiation, and the fast parser
+            // reads the same arguments the same way: lifetimes are dropped, a const
+            // argument folds, and arguments on an earlier segment stay refused.
+            // Anything this front end cannot read is refused here rather than read
+            // past, because `syn` is the reference tree the differential test
+            // compares the fast parser against.
+            let mut type_args: Vec<TySrc> = Vec::new();
+            let last = path.path.segments.len().saturating_sub(1);
+            for (position, segment) in path.path.segments.iter().enumerate() {
+                match &segment.arguments {
+                    syn::PathArguments::None => {}
+                    syn::PathArguments::AngleBracketed(written) if position == last => {
+                        for arg in &written.args {
+                            match arg {
+                                syn::GenericArgument::Lifetime(_) => {}
+                                _ => match generic_arg_src(arg, cfg) {
+                                    Some(src) => type_args.push(src),
+                                    None => {
+                                        return ExprTree {
+                                            span,
+                                            kind: ExprKind::Unsupported(format!("the path `{}`", quote::quote!(#path))),
+                                        }
+                                    }
+                                },
+                            }
+                        }
+                    }
+                    _ => {
+                        return ExprTree {
+                            span,
+                            kind: ExprKind::Unsupported(format!("the path `{}`", quote::quote!(#path))),
+                        }
+                    }
                 }
             }
             let segments = path_segments(&path.path);
             match segments.is_empty() {
                 true => ExprKind::Unsupported(format!("the path `{}`", quote::quote!(#path))),
-                false => ExprKind::Path(Box::new(PathExpr { segments, span })),
+                false => ExprKind::Path(Box::new(PathExpr { segments, type_args, span })),
             }
         }
         // `<T as Trait>::N`: an associated constant read through a trait, or a
@@ -9468,6 +9514,11 @@ pub struct BuiltinExpansion {
     /// *that* file, as rustc reads it; a body/expression expanded later finds its
     /// file here rather than trusting the process's working directory.
     file_dirs: std::collections::HashMap<busty_span::FileId, std::path::PathBuf>,
+    /// The path each real file's `FileId` stands for, by id: `line!()`'s answer
+    /// is the position of its own invocation in that file, and the text is read
+    /// from there rather than held here — a line index for every crate file is
+    /// resident bytes the peak would carry for one rare invocation.
+    file_paths: std::collections::HashMap<busty_span::FileId, std::path::PathBuf>,
     /// The same path as the stamp hands it out, shared by every item in it. A
     /// stamp's `modules` is behind a count, so the walk keeps one copy per module
     /// rather than one per item; it is refreshed whenever `module` changes, which
@@ -9564,6 +9615,12 @@ pub struct BuiltinExpansion {
     /// is resolved in the defining crate's macro namespace, which is what rustc's
     /// hygiene gives it, so that crate's exported macros answer it.
     origin: Option<String>,
+    /// The `extern crate name as bind;` renames this crate writes: the name each
+    /// one binds and the crate it names. A `use bind::mac;` reaches the crate's
+    /// `#[macro_export]` macro under the alias — `serde_json` writes
+    /// `extern crate serde_core as serde;` and then `use serde::forward_to_deserialize_any;`,
+    /// which is a path to a macro nothing in this crate wrote.
+    crate_aliases: Vec<(String, String)>,
 }
 
 /// One name a `use` item brings into scope: the name it binds, the path as
@@ -9972,6 +10029,37 @@ impl BuiltinExpansion {
         }
     }
 
+    /// Record every `extern crate name as bind;` the crate writes, by the name it
+    /// binds and the crate it names, before the walk.
+    ///
+    /// An `extern crate` is crate-root scope for the module it is written in and a
+    /// `use` resolves its first segment through it, so the rename has to be known
+    /// wherever a `use` is bound — including in a module file the walk reads later
+    /// than the rename. Only a rename is recorded: `extern crate serde_core;`
+    /// binds the crate's own name, which is what `foreign` is already keyed by.
+    fn register_crate_aliases(&mut self, items: &[ItemTree]) {
+        for item in items {
+            match item.kind {
+                ItemKind::ExternCrate => {
+                    let ItemData::ExternCrate { krate, bind } = &item.data else { continue };
+                    if bind != krate
+                        && !self.crate_aliases.iter().any(|(bound, _)| bound == bind)
+                    {
+                        self.crate_aliases.push((bind.clone(), krate.clone()));
+                    }
+                }
+                ItemKind::Mod => {
+                    if let ItemData::Mod(tree) = &item.data {
+                        if let Some(nested) = &tree.items {
+                            self.register_crate_aliases(nested);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
     /// Bind the macros a module's `use` declarations ask a dependency for.
     ///
     /// A `use dep::name;` is how a dependent reaches a macro another crate
@@ -10001,7 +10089,13 @@ impl BuiltinExpansion {
     fn imported_leaves(&mut self, leaves: &[UseLeaf], bound: &mut Vec<(String, macro_rules::Definition)>) {
         for leaf in leaves {
             let Some(first) = leaf.segments.first() else { continue };
-            let Some((krate, macros)) = self.foreign.iter().find(|(krate, _)| krate == first) else { continue };
+            let krate_name = self
+                .crate_aliases
+                .iter()
+                .find(|(bound, _)| bound == first)
+                .map(|(_, krate)| krate.clone())
+                .unwrap_or_else(|| first.clone());
+            let Some((krate, macros)) = self.foreign.iter().find(|(krate, _)| *krate == krate_name) else { continue };
             let rest = &leaf.segments[1..];
             if leaf.glob {
                 if rest.is_empty() {
@@ -10402,8 +10496,16 @@ impl BuiltinExpansion {
         if tree.macro_items.is_empty() {
             return;
         }
-        let mut queue: std::collections::VecDeque<ImplMacroTree> = tree.macro_items.drain(..).collect();
-        while let Some(invocation) = queue.pop_front() {
+        let entry_origin = self.origin.clone();
+        let mut queue: std::collections::VecDeque<(ImplMacroTree, Option<String>)> =
+            tree.macro_items.drain(..).map(|invocation| (invocation, entry_origin.clone())).collect();
+        while let Some((invocation, origin)) = queue.pop_front() {
+            // The origin the invocation expands under is settled before its
+            // definition is looked up, because the lookup itself resolves in that
+            // crate's macro namespace: an imported macro's arm naming a second
+            // exported macro of its own by bare name is written in the defining
+            // crate, and so is the call this turn is expanding.
+            let caller_origin = std::mem::replace(&mut self.origin, origin);
             let Some(definition) = self.definition(&invocation.name, invocation.span).cloned() else {
                 // The invocation's place in the walk decides which definitions it
                 // can see, so a macro defined below the block is not in scope —
@@ -10415,9 +10517,6 @@ impl BuiltinExpansion {
             else {
                 continue;
             };
-            // The block this macro writes is written in the defining crate, so a
-            // macro call in it resolves there.
-            let caller_origin = std::mem::replace(&mut self.origin, definition.origin().map(str::to_owned));
             // Parsed under the expansion count for the same reason an item-level
             // expansion is: an inline format argument in a body the macro wrote is
             // written in the macro's context, not the caller's.
@@ -10442,12 +10541,14 @@ impl BuiltinExpansion {
             tree.assoc_types.extend(read.assoc_types);
             tree.other_items += read.other_items;
             // An arm that writes another invocation at item position expands in
-            // turn, in the order the expansion wrote it.
+            // turn, in the order the expansion wrote it — under the defining
+            // crate, which is where that invocation was written.
             for nested in read.macro_items {
-                queue.push_back(nested);
+                queue.push_back((nested, definition.origin().map(str::to_owned)));
             }
             self.origin = caller_origin;
         }
+        self.origin = entry_origin;
     }
 
     /// The tokens of an item-level `include!` this build splices, or `None` when
@@ -10930,6 +11031,7 @@ impl BuiltinExpansion {
                     *from_expansion,
                     expr.span,
                     self.span_dir(expr.span),
+                    self.file_paths.get(&expr.span.file).map(std::path::PathBuf::as_path),
                     diags,
                 ) {
                     Some(kind) => keep(kind),
@@ -11964,6 +12066,7 @@ impl Expand for BuiltinExpansion {
         let root = self.root.take();
         self.register_root_exports(items);
         self.register_module_macros(items, &[]);
+        self.register_crate_aliases(items);
         // The crate root is not a module: `include!` and `mod name;` both resolve in
         // its own directory, so the two are the same here.
         self.expand_items(items, diags, 0, root.as_deref(), root.as_deref());
@@ -12002,6 +12105,10 @@ impl Expand for BuiltinExpansion {
 
     fn set_file_base(&mut self, base: Option<u16>) {
         self.file_base = base;
+    }
+
+    fn set_file_path(&mut self, file: busty_span::FileId, path: &std::path::Path) {
+        self.file_paths.insert(file, path.to_path_buf());
     }
 
     fn read_files(&mut self) -> Vec<(String, String, Vec<String>)> {
@@ -12079,6 +12186,7 @@ fn expand_macro(
     from_expansion: bool,
     span: Span,
     dir: Option<&std::path::Path>,
+    source_path: Option<&std::path::Path>,
     diags: &mut Diags,
 ) -> Option<ExprKind> {
     let dotted = path.join("::");
@@ -12350,6 +12458,24 @@ fn expand_macro(
             format!("`{dotted}!` is not defined where this build can see it: a `macro_rules!` written inside a body is not registered here"),
         );
     };
+    // `line!()`: the line its own invocation sits on, which is the position the
+    // span already carries — rustc answers a `u32` and a program that prints it
+    // compares the number. The file is read here rather than indexed: a line table
+    // for every crate file is resident bytes the peak would carry for one rare
+    // invocation, and the file is the one the compiler has just read.
+    if name == "line" && args.is_empty() && format.is_none() {
+        let Some(path) = source_path.map(std::path::Path::to_path_buf) else {
+            refuse(diags, "`line!` in a file this build did not read from disk (a spliced fragment), where its own position is not a number the program would see under rustc".to_owned());
+            return None;
+        };
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            refuse(diags, format!("`line!` whose file `{}` could not be read back", path.display()));
+            return None;
+        };
+        let at = (span.lo as usize).min(text.len());
+        let line = text.as_bytes()[..at].iter().filter(|byte| **byte == b'\n').count() as i128 + 1;
+        return Some(ExprKind::Int { value: IntValue::from_i128(line), suffix: Some(IntTy::U32) });
+    }
     // Where each macro writes. `panic!` writes to stderr and then exits 101, the
     // status rustc's panic leaves behind; the newline is the one `println!`,
     // `writeln!`, `eprintln!` and `panic!` carry and the others do not.
@@ -12361,9 +12487,10 @@ fn expand_macro(
         "format" => (FmtTarget::Buffer, false),
         // `format_args!` is `format!`'s text wrapped in the type every `write!`
         // and `Display` impl carries: the buffer is taken exactly as `format!` takes
-        // it, and the call below wraps it. The formatting is eager here, and the
-        // value owns its text — the corpus README names both.
-        "format_args" => (FmtTarget::Buffer, false),
+        // it, and the target differs only in the value that is built from it. The
+        // formatting is eager here, and the value owns its text — the corpus README
+        // names both.
+        "format_args" => (FmtTarget::Args, false),
         "panic" => (FmtTarget::Panic, true),
         "write" | "writeln" => {
             let Some(writer) = first else {
@@ -12404,23 +12531,7 @@ fn expand_macro(
     if newline {
         pieces.push(FmtPiece::Lit("\n".to_owned()));
     }
-    let built = ExprKind::Fmt(Box::new(FmtExpr { target, pieces, specs }));
-    if name == "format_args" {
-        // The buffer `format!` produces, wrapped in the type `Display` and
-        // `write!` read: `core::fmt::Arguments::new(format!(…))`.
-        return Some(ExprKind::Call(Box::new(CallExpr {
-            callee: vec![
-                "core".to_owned(),
-                "fmt".to_owned(),
-                "Arguments".to_owned(),
-                "new".to_owned(),
-            ],
-            callee_span: span,
-            type_args: Vec::new(),
-            args: vec![ExprTree { span, kind: built }],
-        })));
-    }
-    Some(built)
+    Some(ExprKind::Fmt(Box::new(FmtExpr { target, pieces, specs })))
 }
 
 /// What a compile-time literal macro folded to.
@@ -12775,7 +12886,7 @@ fn format_pieces(
                         }
                         ExprTree {
                             span,
-                            kind: ExprKind::Path(Box::new(PathExpr { segments: vec![name.to_owned()], span })),
+                            kind: ExprKind::Path(Box::new(PathExpr { segments: vec![name.to_owned()], type_args: Vec::new(), span })),
                         }
                     }
                     None => {
@@ -15788,7 +15899,7 @@ pub(crate) fn indexed_compound_assign(base: ExprTree, index: ExprTree, op: BinOp
     let name = format!("$index{}", span.lo);
     let bound = || ExprTree {
         span,
-        kind: ExprKind::Path(Box::new(PathExpr { segments: vec![name.clone()], span })),
+        kind: ExprKind::Path(Box::new(PathExpr { segments: vec![name.clone()], type_args: Vec::new(), span })),
     };
     let read = ExprTree {
         span,

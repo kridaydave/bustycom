@@ -1,0 +1,13 @@
+[package]
+name = "item_macro_through_crate_alias"
+version = "0.0.0"
+edition = "2024"
+
+[[bin]]
+name = "item_macro_through_crate_alias"
+path = "main.rs"
+
+[dependencies]
+speaker = { path = "speaker" }
+
+[workspace]

@@ -54,11 +54,11 @@ use crate::{refusal, Checker, LocalDecl, LocalId, Lookup, TBlock, TExpr, TExprKi
 /// The calls that name a sequence: the sources.
 const SOURCES: [&str; 2] = ["iter", "into_iter"];
 /// The calls that transform a sequence into another one.
-const ADAPTERS: [&str; 11] =
-    ["map", "filter", "take", "skip", "rev", "enumerate", "zip", "cloned", "copied", "fuse", "flatten"];
+const ADAPTERS: [&str; 12] =
+    ["map", "flat_map", "filter", "take", "skip", "rev", "enumerate", "zip", "cloned", "copied", "fuse", "flatten"];
 /// The calls that end a sequence with a value.
-const CONSUMERS: [&str; 11] = [
-    "collect", "count", "sum", "for_each", "last", "next", "find", "fold", "any", "all", "position",
+const CONSUMERS: [&str; 12] = [
+    "collect", "count", "sum", "product", "for_each", "last", "next", "find", "fold", "any", "all", "position",
 ];
 
 /// Where a chain's elements come from.
@@ -136,6 +136,12 @@ enum Step {
     /// address; `cloned` is which of the two names the step was written with, since
     /// rustc gives the two adapters a type each.
     Copied { to: ElemTy, cloned: bool },
+    /// `flat_map`: each item is turned into a sequence by the closure and the
+    /// chain walks that sequence's elements. The closure's answer is
+    /// materialised where it is called — this build's chain is a sequence, not a
+    /// cursor — and the vector those elements were gathered into is what the rest
+    /// of the chain walks, exactly as `rev` walks its reversal.
+    FlatMap { f: TExpr, inner: ElemTy },
     /// `flatten`: the item is itself a sequence, and the step hands that sequence's
     /// elements. `to` is the element the step hands on — `T` for an owned inner
     /// sequence (`vec::IntoIter<Vec<T>>`), `&T` for a borrowed one (`&Vec<T>`,
@@ -203,6 +209,7 @@ impl Chain {
                 Step::Flatten { to } => *to,
                 Step::Enumerate { tuple } => ElemTy::Tuple(*tuple),
                 Step::Zip { tuple, .. } => ElemTy::Tuple(*tuple),
+                Step::FlatMap { inner, .. } => *inner,
                 _ => *elems.last().unwrap_or(&self.item),
             };
             elems.push(next);
@@ -219,6 +226,8 @@ enum Ask {
     Count,
     /// Add it.
     Sum,
+    /// Multiply it.
+    Product,
     /// Call this closure with it.
     ForEach(TExpr),
     /// Remember the last one.
@@ -255,6 +264,8 @@ enum Prepared {
     Zip { vec: LocalId, elem: ElemTy, index: LocalId },
     /// `cloned`/`copied`: the item read through, into the element it hands on.
     Copied { to: ElemTy },
+    /// `flat_map`: the closure and the element each of its sequences holds.
+    FlatMap { f: LocalId, f_ty: Ty, inner: ElemTy },
     /// `flatten`: the element the step hands on. The step is a nested loop over the
     /// inner sequence, so it is where the chain materialises: everything before it
     /// is collected into a vector of the inner sequences and the rest of the chain
@@ -273,6 +284,8 @@ enum Terminal {
     CollectString { out: LocalId },
     Count { n: LocalId },
     Sum { acc: LocalId },
+    /// `product`: the accumulator `sum` carries, multiplied into instead.
+    Product { acc: LocalId },
     ForEach { f: LocalId, f_ty: Ty },
     Last { r: LocalId },
     Next { r: LocalId },
@@ -315,17 +328,15 @@ impl<'a> Checker<'a> {
         span: Span,
         expected: Option<Ty>,
     ) -> Result<Option<TExpr>, ()> {
-        let ExprKind::Range { start, end, inclusive } = &receiver.kind else { return Ok(None) };
+        let ExprKind::Range { .. } = &receiver.kind else { return Ok(None) };
         if !is_iter_name(name) {
             return Ok(None);
         }
-        let (Some(start), Some(end)) = (start, end) else {
-            refusal(self.diags, span, "an iterator over a range with no start or no end");
-            return Err(());
+        let Some(mut source) = self.range_source(receiver, span)? else {
+            return Ok(None);
         };
-        let start = self.check_expr(start, None)?;
-        let end = self.check_expr(end, Some(self.representative(start.ty)))?;
-        let mut var_ty = self.representative(start.ty);
+        let Source::Range { start, elem, .. } = &mut source else { unreachable!("a range source is a range") };
+        let var_ty = self.representative(start.ty);
         // `into_iter` materialises the range into a vector of its element
         // type, and an open integer variable does not name one: the value
         // path refuses the range by name rather than letting
@@ -340,24 +351,10 @@ impl<'a> Checker<'a> {
         // as an open `Vec<{integer}>` and was answered with `BUSTY001`, the code
         // that means the compiler broke, on a program rustc runs.
         if name == "rev" && matches!(var_ty, Ty::IntVar(_)) && self.unify(var_ty, Ty::Int(IntTy::I32)).is_some() {
-            var_ty = Ty::Int(IntTy::I32);
+            *elem = ElemTy::Int(IntTy::I32);
         }
-        if !matches!(var_ty, Ty::Int(_) | Ty::IntVar(_)) {
-            refusal(self.diags, span, &format!("an iterator over a range of `{}`", self.shown(var_ty)));
-            return Err(());
-        }
-        let Some(elem) = ElemTy::of(self.store, var_ty) else {
-            refusal(self.diags, span, &format!("an iterator over a range of `{}`", self.shown(var_ty)));
-            return Err(());
-        };
-        let end = self.coerce(span, start.ty, end)?;
-        let chain = Chain {
-            source: Source::Range { start, end, inclusive: *inclusive, elem },
-            item: elem,
-            steps: Vec::new(),
-            prelude: Vec::new(),
-            bound: None,
-        };
+        let elem = *elem;
+        let chain = Chain { source, item: elem, steps: Vec::new(), prelude: Vec::new(), bound: None };
         self.apply_iter(name, chain, written, args, span, expected).map(Some)
     }
 
@@ -486,11 +483,13 @@ impl<'a> Checker<'a> {
         span: Span,
         expected: Option<Ty>,
     ) -> Result<Option<TExpr>, ()> {
-        // Two adapters on a sequence are refused by name rather than answered
-        // wrongly: the item of a chain is a copy, so a write through `iter_mut` would
-        // not reach the sequence, and `enumerate`'s item is a pair this build has no
-        // type for. A method of the same name on the program's own type is not one
-        // of these, which is why the refusal asks what the receiver is first.
+        // `iter_mut` on a sequence is refused by name rather than answered wrongly:
+        // the item of a chain is a copy, so a write through one would not reach the
+        // sequence. A `for` loop over the same call is a different walk — the
+        // sequence's own elements by address — and `check_for` lowers it before this
+        // point, so what arrives here is the chain spelling. A method of the same
+        // name on the program's own type is not one of these, which is why the
+        // refusal asks what the receiver is first.
         let sequence = matches!(
             self.representative(receiver.ty),
             Ty::Slice { .. } | Ty::Array { .. } | Ty::Vec { .. }
@@ -517,6 +516,19 @@ impl<'a> Checker<'a> {
         if name == "into_iter" {
             if let Some(value) = self.vec_into_iter_value(receiver.clone(), expected, span)? {
                 return Ok(Some(value));
+            }
+        }
+        // A range held in a binding (`let s = 1..5; s.sum()`): rustc's `Range<T>`
+        // is an `Iterator`, so every adapter and consumer answers on it as it does
+        // on the range written at the receiver. `iter` and `iter_mut` are not
+        // `Iterator` names and `next` advances a binding, which a walk over two
+        // read endpoints cannot, so those three stay with the lookup below — which
+        // is what rustc reports for the first two.
+        if name != "iter" && name != "next" && (name == "into_iter" || is_adapter(name) || is_consumer(name)) {
+            if let Some(source) = self.range_value_source(&receiver, span)? {
+                let item = self.item_of(&source, span)?;
+                let chain = Chain { source, item, steps: Vec::new(), prelude: Vec::new(), bound: None };
+                return self.apply_iter(name, chain, written, args, span, expected).map(Some);
             }
         }
         let mut prelude = Vec::new();
@@ -572,7 +584,7 @@ impl<'a> Checker<'a> {
                             // a chain above lowered — is nobody else's either, and handing
                             // it on is what keeps a chain over `&T` items out of a walk it
                             // would have to read a temporary for.
-                            || matches!(receiver.kind, TExprKind::Block(_) | TExprKind::OptionIntoIter { .. })) =>
+                            || matches!(receiver.kind, TExprKind::Block(_) | TExprKind::OptionIntoIter { .. } | TExprKind::VecDrain { .. })) =>
                 {
                     self.iter_no_args(args, span)?;
                     match &receiver.kind {
@@ -584,7 +596,7 @@ impl<'a> Checker<'a> {
                         // local is marked moved where the block is built, so the
                         // buffer travels with the value and no frame releases it
                         // twice.
-                        TExprKind::Block(_) | TExprKind::OptionIntoIter { .. } => {}
+                        TExprKind::Block(_) | TExprKind::OptionIntoIter { .. } | TExprKind::VecDrain { .. } => {}
                         // A sequence with no binding of its own: it is read where it
                         // sits by the ordinary path, which is the answer for an
                         // element that copies. An owning element in that shape keeps
@@ -940,6 +952,64 @@ match name.as_str() {
         }
     }
 
+    /// A `Range<T>` held in a binding as a chain's source: `let s = 1..5; s.sum()`.
+    ///
+    /// rustc's `Range<T>` is an `Iterator`, and this build already walks one
+    /// written at the receiver (`(1..5).sum()`) and one in a `for`'s `in`
+    /// position. In all three the value is the struct of two fields it is, so a
+    /// binding is read from its own fields, by name and in the walk's order: a
+    /// layout's order is not the source's. Reading the *place* rather than a copy
+    /// of it is what makes the walk see the endpoints the binding actually holds,
+    /// `let start = 1; let s = start..4;` included.
+    ///
+    /// Only a place answers. A range this expression builds is
+    /// [`Self::range_chain_call`]'s, above, and one reached through a field or an
+    /// element has no binding for a consumer to spend.
+    fn range_value_source(&mut self, value: &TExpr, span: Span) -> Result<Option<Source>, ()> {
+        let Some((def, args)) = self.res.decompose(self.representative(value.ty)) else { return Ok(None) };
+        if args.len() != 1 || self.res.adt_name(def) != Some("Range") || !self.res.is_floor(self.res.module_of(def)) {
+            return Ok(None);
+        }
+        let read = match &value.kind {
+            TExprKind::Local(local) => place(*local),
+            TExprKind::Read { place: read } if read.projections.is_empty() => read.clone(),
+            _ => return Ok(None),
+        };
+        let fields = self
+            .res
+            .adt(def)
+            .and_then(|adt| adt.variants.first())
+            .map(|variant| variant.fields.clone())
+            .unwrap_or_default();
+        let index = |name: &str| fields.iter().position(|field| field.name.as_deref() == Some(name)).map(|at| at as u32);
+        let (Some(start_field), Some(end_field)) = (index("start"), index("end")) else { return Ok(None) };
+        let element = args[0];
+        // A range walks only its own integer bounds — rustc's `Step` is what makes
+        // `Range<f64>` refuse as an iterator — so the binding is held to the same
+        // sentence the range written at a receiver is.
+        if !matches!(self.representative(element), Ty::Int(_) | Ty::IntVar(_)) {
+            refusal(self.diags, span, &format!("an iterator over a range of `{}`", self.shown(element)));
+            return Err(());
+        }
+        let Some(elem) = ElemTy::of(self.store, self.representative(element)) else {
+            refusal(self.diags, span, &format!("an iterator over a range of `{}`", self.shown(element)));
+            return Err(());
+        };
+        let elem_ty = elem.ty(self.store);
+        let field = |index: u32| TExpr {
+            ty: elem_ty,
+            span,
+            kind: TExprKind::Read {
+                place: TPlace { local: read.local, projections: [read.projections.clone(), vec![TProjection::Field(index)]].concat() },
+            },
+        };
+        // rustc's `Range` is not `Copy`, and every `Iterator` call takes `self` by
+        // value: the binding is spent, so a second use is rustc's E0382 rather
+        // than a second walk over endpoints the first call already answered.
+        self.move_out(read.local, span)?;
+        Ok(Some(Source::Range { start: field(start_field), end: field(end_field), inclusive: false, elem }))
+    }
+
     /// A vector as a source: borrowed through a slice, so a chain never takes the
     /// vector away from the name it was written on — or, for `into_iter` on a name,
     /// moved into the loop that owns its buffer.
@@ -1192,6 +1262,25 @@ match name.as_str() {
             return Err(());
         }
         match name {
+            // `flat_map(f)`: `f` answers a sequence for each item and the chain
+            // walks its elements — rustc's `map` then `flatten`. An item here is a
+            // value, not a cursor, so each sequence the closure answers is
+            // materialised where it is called and the rest of the chain walks the
+            // vector they were extended into; `run` is where that boundary sits.
+            "flat_map" => {
+                let want = FnSig { unsafety: false, params: vec![item], ret: self.fresh_generic(span) };
+                let (f, ret) = self.iter_closure(&args[0], &want, None, span)?;
+                let Some(inner) = self.sequence_elem(ret) else {
+                    refusal(
+                        self.diags,
+                        span,
+                        &format!("a `flat_map` whose closure answers `{}`, which is not a sequence (this build walks the vector a chain materialises)", self.shown(ret)),
+                    );
+                    return Err(());
+                };
+                chain.steps.push(Step::FlatMap { f, inner });
+                Ok(())
+            }
             "map" => {
                 // `v.iter().map(|x| x.into()).collect::<Vec<T>>()`: the only thing
                 // that says what `into` converts to is the collection, so the
@@ -1283,18 +1372,24 @@ match name.as_str() {
                 // the closure never received. `find`, a few arms down, declares the
                 // same thing.
                 //
-                // An item that is *already* a reference keeps its own type. rustc
-                // declares `&&Item` there, and a parameter of that type cannot read
-                // a field yet: this build's field place walk reads one reference
-                // layer, so `filter(|a| a.required)` over a slice of structs would
-                // be `E0609` on the `&&Arg` — the shape
-                // `expr/iter_chain_borrowed_element.rs` carries. That is its own
-                // unit (it moves `find` too, which declares `&Item` unconditionally);
-                // until it lands, a reference item keeps the declaration it has.
+                // An item that is *already* an address takes one more layer, as
+                // rustc declares `&&Item`: `|x| **x % 2 == 1` over an `iter()`'s
+                // `&i32` is the same two dereferences it is under rustc. That holds
+                // for an address the chain carries as a *value* in a slot — a
+                // scalar's, which is `Ty::PrimRef`.
+                //
+                // An address of an aggregate is the element's own storage (#815),
+                // and there is no slot holding that address for a `&&Item` to point
+                // at: declaring one hands the predicate the address as though it
+                // were the value, and `filter(|a| a.required)` then keeps nothing
+                // where rustc keeps one. That shape keeps the declaration it has
+                // until the chain lowers a second layer for itself.
                 let item = chain.elem();
-                let param = match item.ty(self.store).is_reference() {
-                    true => item.ty(self.store),
-                    false => reference_to(self.store, item, false),
+                let item_ty = item.ty(self.store);
+                let param = match item_ty {
+                    Ty::PrimRef { .. } => reference_to(self.store, item, false),
+                    other if other.is_reference() => other,
+                    _ => reference_to(self.store, item, false),
                 };
                 let want = FnSig { unsafety: false, params: vec![param], ret: Ty::Bool };
                 let (f, _) = self.iter_closure(&args[0], &want, None, span)?;
@@ -1347,9 +1442,31 @@ match name.as_str() {
                 chain
             }
             None => {
-                let value = self.check_expr(expr, None)?;
+                // Three other sequences reach a `zip`: a range written where the
+                // second side is wanted (`…zip(1..=6)`), an iterator value
+                // (`…zip(s.chars())`, a `slice::Iter` a name holds), and a
+                // sequence value, which rustc takes through `IntoIterator` — by
+                // value, so a vector written here moves rather than being read
+                // through a borrow it would hand `&T` from.
+                if let Some(source) = self.range_source(expr, span)? {
+                    let item = self.item_of(&source, span)?;
+                    return self.zip_with(Chain { source, item, steps: Vec::new(), prelude: Vec::new(), bound: None }, span, item);
+                }
+                let value = if self.is_place(expr) {
+                    // A name is read as its place, not moved by the argument read:
+                    // the sequence below decides whether this `zip` takes the
+                    // buffer over (`move_out`) or borrows it.
+                    let (place, ty) = self.check_place(expr)?;
+                    TExpr { ty, span: expr.span, kind: TExprKind::Read { place } }
+                } else {
+                    self.check_expr(expr, None)?
+                };
                 let mut own = Vec::new();
-                match self.sequence_source(&mut own, value, false, span)? {
+                let source = match self.cursor_source(&value) {
+                    Some(source) => Some(source),
+                    None => self.sequence_source(&mut own, value, true, span)?,
+                };
+                match source {
                     Some(source) => {
                         let item = self.item_of(&source, span)?;
                         Chain { source, item, steps: Vec::new(), prelude: own, bound: None }
@@ -1362,11 +1479,52 @@ match name.as_str() {
             }
         };
         let elem = chain.elem();
+        self.zip_with(chain, span, elem)
+    }
+
+    /// The pair a `zip` builds from a checked second sequence: the sequence
+    /// materialised, and the name rustc gives it.
+    fn zip_with(&mut self, chain: Chain, span: Span, elem: ElemTy) -> Result<(TExpr, ElemTy, Option<String>), ()> {
         // A sequence value reaches `zip` through `IntoIterator`, which is the
         // `into_iter` spelling for every source this file has.
         let second = self.chain_iterator_type(&chain);
         let vec = self.chain_block(chain, Ask::Collect, span, Some(Ty::Vec { elem }))?;
         Ok((vec, elem, second))
+    }
+
+    /// An iterator *value* as a source: `s.chars()` and the two walks a program
+    /// can name as types hand the items their own `next()` answers, exactly as
+    /// the receiver of an adapter over a bound iterator does.
+    fn cursor_source(&mut self, value: &TExpr) -> Option<Source> {
+        let Ty::Adt(def) = self.representative(value.ty) else { return None };
+        let elem = match self.text_iterator_elem(def) {
+            Some(elem) => Some(elem),
+            None => self.named_walk_elem(value.ty),
+        }?;
+        Some(Source::Cursor { value: value.clone(), def, elem })
+    }
+
+    /// A range written as a value — `1..=6` — as a source: the bounds checked
+    /// exactly as a `for` over the same range checks them.
+    fn range_source(&mut self, expr: &ExprTree, span: Span) -> Result<Option<Source>, ()> {
+        let ExprKind::Range { start, end, inclusive } = &expr.kind else { return Ok(None) };
+        let (Some(start), Some(end)) = (start, end) else {
+            refusal(self.diags, span, "an iterator over a range with no start or no end");
+            return Err(());
+        };
+        let start = self.check_expr(start, None)?;
+        let end = self.check_expr(end, Some(self.representative(start.ty)))?;
+        let var_ty = self.representative(start.ty);
+        if !matches!(var_ty, Ty::Int(_) | Ty::IntVar(_)) {
+            refusal(self.diags, span, &format!("an iterator over a range of `{}`", self.shown(var_ty)));
+            return Err(());
+        }
+        let Some(elem) = ElemTy::of(self.store, var_ty) else {
+            refusal(self.diags, span, &format!("an iterator over a range of `{}`", self.shown(var_ty)));
+            return Err(());
+        };
+        let end = self.coerce(span, start.ty, end)?;
+        Ok(Some(Source::Range { start, end, inclusive: *inclusive, elem }))
     }
 
     /// The inner sequence a `flatten` reads, as `(the row holding its Ty::Vec,
@@ -1466,8 +1624,16 @@ match name.as_str() {
             return Ok((closure, ret));
         }
         // A name, a function item or a function pointer: its own signature is what
-        // the call is checked against.
-        let value = self.check_expr(arg, None)?;
+        // the call is checked against. A generic function named here is one
+        // instantiation — the step's own signature says which, exactly as a
+        // parameter's `Fn(..)` bound does at a call.
+        let saved_hint = self.fn_item_hint.take();
+        if self.names_generic_fn(arg) {
+            self.fn_item_hint = Some(want.clone());
+        }
+        let value = self.check_expr(arg, None);
+        self.fn_item_hint = saved_hint;
+        let value = value?;
         let Some(sig) = self.callable_sig(value.ty) else {
             self.diags.error(
                 Code::NOT_CALLABLE,
@@ -1624,10 +1790,14 @@ match name.as_str() {
         expected: Option<Ty>,
         span: Span,
     ) -> Result<(), ()> {
-        // The one position that hands a chain a collection without demanding one:
-        // the receiver of `collect`, which this build checks with the type the call
-        // builds so the item settles. rustc's receiver there is the iterator.
-        if self.collect_receiver {
+        // Two positions hand a chain a collection without demanding one: the
+        // receiver of `collect`, which this build checks with the type the call
+        // builds so the item settles (rustc's receiver there is the iterator), and
+        // the value of an assignment, which is checked with the type of the place
+        // it writes — for an iterator binding that type is the `Vec` this build
+        // materialised the chain into, so the demand came from here and not from
+        // the program.
+        if self.collect_receiver || self.assign_place {
             return Ok(());
         }
         let Some(want) = expected else { return Ok(()) };
@@ -1668,6 +1838,7 @@ match name.as_str() {
                 Step::Skip(_) => format!("Skip<{spelled}>"),
                 Step::Enumerate { .. } => format!("Enumerate<{spelled}>"),
                 Step::Zip { second, .. } => format!("Zip<{spelled}, {}>", second.as_deref()?),
+                Step::FlatMap { .. } => format!("FlatMap<{spelled}, {{closure@...}}>"),
                 Step::Copied { cloned: true, .. } => format!("Cloned<{spelled}>"),
                 Step::Copied { cloned: false, .. } => format!("Copied<{spelled}>"),
                 Step::Flatten { .. } => format!("Flatten<{spelled}>"),
@@ -1676,6 +1847,16 @@ match name.as_str() {
             };
         }
         Some(spelled)
+    }
+
+    /// The element of the sequence a `flat_map` closure answered: the vector a
+    /// chain materialises, or a slice or array a program holds. `None` for
+    /// anything else, which the step refuses by name.
+    fn sequence_elem(&mut self, ty: Ty) -> Option<ElemTy> {
+        match self.representative(ty) {
+            Ty::Vec { elem } | Ty::Slice { elem, .. } | Ty::Array { elem, .. } => Some(elem),
+            _ => None,
+        }
     }
 
     /// The type rustc answers for the iterator a source call makes, without the
@@ -1775,6 +1956,25 @@ match name.as_str() {
                 }
 
                 self.chain_block(chain, Ask::Sum, span, expected)
+            }
+            "product" => {
+                self.iter_no_args(args, span)?;
+                // `product` is `sum`'s sibling: rustc's `Product<&i64> for i64`
+                // multiplies the number behind the item, and the answer is the
+                // number's own type. The seed is `1`, which is where the two
+                // reductions part company — a caller that multiplied from zero
+                // would answer zero for every sequence.
+                let multiplied = self.behind(chain.elem());
+                if !self.representative(multiplied.ty(self.store)).is_numeric() {
+                    refusal(
+                        self.diags,
+                        span,
+                        &format!("a `product` of `{}`: this build multiplies numbers and has no `Product` trait", self.shown(multiplied.ty(self.store))),
+                    );
+                    return Err(());
+                }
+
+                self.chain_block(chain, Ask::Product, span, expected)
             }
             "for_each" => {
                 if args.len() != 1 {
@@ -1931,7 +2131,7 @@ match name.as_str() {
             let item = chain.elem().ty(self.store);
             let target = match (want, &ask) {
                 (Ty::Vec { elem }, Ask::Collect) => Some(elem.ty(self.store)),
-                (Ty::Int(_) | Ty::Float(_), Ask::Sum) => Some(want),
+                (Ty::Int(_) | Ty::Float(_), Ask::Sum | Ask::Product) => Some(want),
                 _ => None,
             };
             // `iter().sum::<i64>()` adds the values *behind* the items: rustc's
@@ -1939,7 +2139,7 @@ match name.as_str() {
             // sequence has, so the demand settles the pointee rather than the
             // reference.
             let item = match ask {
-                Ask::Sum => self.behind(chain.elem()).ty(self.store),
+                Ask::Sum | Ask::Product => self.behind(chain.elem()).ty(self.store),
                 _ => item,
             };
             if let Some(target) = target {
@@ -2051,15 +2251,18 @@ match name.as_str() {
                 if let Some(Ty::Vec { elem }) = expected.map(|ty| self.representative(ty)) {
                     let wanted = self.representative(elem.ty(self.store));
                     let item_now = self.representative(item.ty(self.store));
-                    // The bound fails only where the two *cannot* be one type: a
-                    // sequence demanded as `Vec<T>` from a chain over `u32` items is
-                    // a `T` this chain settles, which is what rustc's inference does
-                    // before it checks `FromIterator`. Comparing the spellings alone
-                    // refused an open parameter — a struct field of an adaptor type
-                    // holding a `Bag<T>` — that unifies here.
-                    if self.unify(wanted, item_now).is_some() {
-                        // The item is the collection's element; nothing to refuse.
-                    } else {
+                    // An item still holding an open integer — `(1..=3).zip(1..=6)`
+                    // written into a `Vec<(i32, i32)>` — settles on the
+                    // collection's element, exactly as an open item below does. The
+                    // bound fails only where the two *cannot* be one type: a `Vec<T>`
+                    // demanded of a chain over `u32` items is a `T` this chain
+                    // settles, which is what rustc's inference does before it checks
+                    // `FromIterator`.
+                    let item_now = match self.unify(wanted, item_now) {
+                        Some(joined) => self.representative(joined),
+                        None => item_now,
+                    };
+                    if wanted != item_now {
                         self.diags.error(
                             Code::TRAIT_NOT_IMPLEMENTED,
                             span,
@@ -2116,14 +2319,24 @@ match name.as_str() {
                 block.push(TStmt::Let { local: n, init: Some(int(0, usize_ty(), span)) });
                 (Terminal::Count { n }, usize_ty())
             }
-            Ask::Sum => {
+            Ask::Sum | Ask::Product => {
                 // `iter().sum()` adds the values behind the items: rustc's
                 // `Sum<&i64>` takes the reference and adds the number, and the
                 // answer is the number's own type rather than the reference's.
+                // `product` is the same shape one operator over, seeded at `1`
+                // rather than `0`.
                 let summed = self.behind(item).ty(self.store);
                 let acc = self.mint(summed, true, span);
-                block.push(TStmt::Let { local: acc, init: Some(zero(summed, span)) });
-                (Terminal::Sum { acc }, summed)
+                let seed = match ask {
+                    Ask::Product => one(summed, span),
+                    _ => zero(summed, span),
+                };
+                block.push(TStmt::Let { local: acc, init: Some(seed) });
+                let terminal = match ask {
+                    Ask::Product => Terminal::Product { acc },
+                    _ => Terminal::Sum { acc },
+                };
+                (terminal, summed)
             }
             Ask::ForEach(f) => {
                 let f_ty = f.ty;
@@ -2194,7 +2407,7 @@ match name.as_str() {
                 let result = match terminal {
                     Terminal::Collect { out } | Terminal::CollectString { out } => *out,
                     Terminal::Count { n } => *n,
-                    Terminal::Sum { acc } => *acc,
+                    Terminal::Sum { acc } | Terminal::Product { acc } => *acc,
                     Terminal::Fold { acc, .. } => *acc,
                     Terminal::Last { r } | Terminal::Next { r } | Terminal::Find { r, .. } => *r,
                     Terminal::Any { r, .. } | Terminal::All { r, .. } | Terminal::Position { r, .. } => *r,
@@ -2260,6 +2473,11 @@ match name.as_str() {
                     let index = self.mint(usize_ty(), true, span);
                     block.push(TStmt::Let { local: index, init: Some(int(0, usize_ty(), span)) });
                     Prepared::Zip { vec: local, elem: *elem, index }
+                }
+                Step::FlatMap { f, inner } => {
+                    let local = self.mint(f.ty, true, span);
+                    block.push(TStmt::Let { local, init: Some(f.clone()) });
+                    Prepared::FlatMap { f: local, f_ty: f.ty, inner: *inner }
                 }
                 Step::Flatten { to } => Prepared::Flatten { to: *to },
                 Step::Rev => Prepared::Rev,
@@ -2334,14 +2552,48 @@ match name.as_str() {
         span: Span,
         out: &mut Vec<TStmt>,
     ) -> Result<(), ()> {
-        if let Some(at) = steps.iter().position(|step| matches!(step, Prepared::Rev)) {
+        let boundary = steps.iter().position(|step| matches!(step, Prepared::Rev | Prepared::FlatMap { .. }));
+        if let Some(at) = boundary {
             let here = elems[at];
             let mid = self.mint(Ty::Vec { elem: here }, true, span);
             out.push(TStmt::Let { local: mid, init: Some(vec_new(here, span)) });
             let forward = Terminal::Collect { out: mid };
             self.run(input, &steps[..at], &elems[..=at], here, &forward, span, out)?;
-            let reversed = self.reverse(mid, here, span, out);
-            let next = Input::Vec { local: reversed, elem: here };
+            let next = match &steps[at] {
+                // `rev` reverses the sequence it materialised.
+                Prepared::Rev => Input::Vec { local: self.reverse(mid, here, span, out), elem: here },
+                // `flat_map` gathers every sequence the closure answered into one
+                // vector: the materialised sequence is walked, and each item's
+                // answer is appended to the flat vector — `VecExtend`'s own arm
+                // takes the answer's buffer over and empties it, so an element that
+                // owns storage moves into the flat vector rather than being copied
+                // out of a sequence that still frees it.
+                Prepared::FlatMap { f, f_ty, inner } => {
+                    let flat = self.mint(Ty::Vec { elem: *inner }, true, span);
+                    out.push(TStmt::Let { local: flat, init: Some(vec_new(*inner, span)) });
+                    let var = self.mint(here.ty(self.store), false, span);
+                    let arg = self.closure_item(*f_ty, var, here.ty(self.store), span);
+                    let called = call(read(*f, *f_ty, span), arg, Ty::Vec { elem: *inner }, span);
+                    let body = TBlock {
+                        stmts: vec![TStmt::Expr(TExpr {
+                            ty: Ty::Unit,
+                            span,
+                            kind: TExprKind::VecExtend { base: TPlace { local: flat, projections: Vec::new() }, other: Box::new(called) },
+                        })],
+                        tail: None,
+                        ty: Ty::Unit,
+                        diverges: false,
+                    };
+                    out.push(TStmt::Expr(TExpr {
+                        ty: Ty::Unit,
+                        span,
+                        kind: TExprKind::ForVec { label: None, var, vec: Box::new(read(mid, Ty::Vec { elem: here }, span)), body },
+                    }));
+                    self.locals[mid as usize].moved = true;
+                    Input::Vec { local: flat, elem: *inner }
+                }
+                _ => unreachable!("the boundary is a `rev` or a `flat_map`"),
+            };
             return self.run(next, &steps[at + 1..], &elems[at + 1..], item, terminal, span, out);
         }
         // `flatten` is the other boundary: the item before it is a sequence, so the
@@ -2540,6 +2792,10 @@ match name.as_str() {
                 // A fused chain is the chain: the loop already stops at the end and
                 // never resumes, which is the whole promise `Fuse` makes.
                 Prepared::Fuse => {}
+                // A `flat_map` is a boundary: `run` materialises the chain up to it
+                // and continues over the vector it gathered, so no loop body ever
+                // walks one.
+                Prepared::FlatMap { .. } => unreachable!("a `flat_map` is a materialisation boundary"),
                 Prepared::Copied { to } => {
                     // rustc's `&T` item read through to the `T` behind it.
                     let behind = TExpr { ty: to.ty(self.store), span, kind: TExprKind::Deref(Box::new(read(cur, cur_ty, span))) };
@@ -2629,6 +2885,18 @@ match name.as_str() {
                 };
                 let sum = add(read(*acc, acc_ty, span), summed, span);
                 body.push(assign(*acc, sum, span));
+            }
+            Terminal::Product { acc } => {
+                // The same dereference `sum` makes: rustc's `Product<&i64>` reads
+                // the number behind the address, and multiplying the address
+                // would answer a place in this process's memory.
+                let acc_ty = self.locals[*acc as usize].ty;
+                let multiplied = match cur_ty.is_reference() {
+                    true => TExpr { ty: acc_ty, span, kind: TExprKind::Deref(Box::new(value)) },
+                    false => value,
+                };
+                let product = mul(read(*acc, acc_ty, span), multiplied, span);
+                body.push(assign(*acc, product, span));
             }
             Terminal::ForEach { f, f_ty } => {
                 let arg = self.closure_item(*f_ty, cur, cur_ty, span);
@@ -2910,8 +3178,10 @@ fn names_a_hole(src: &TySrc) -> bool {
     }
 }
 
-/// The one adapter a sequence refuses by name, and why: an item is a copy here, so
-/// `iter_mut`'s write through one would be lost.
+/// The one adapter a sequence refuses by name, and why: inside a chain an item is a
+/// copy, so `iter_mut`'s write through one would be lost. A `for` loop over
+/// `v.iter_mut()` is not this shape — it walks the sequence's own elements and
+/// binds `&mut T`, which `check_for` lowers itself.
 ///
 /// `enumerate` used to be refused beside it, on the reason that its item is a pair
 /// and this build had no tuple type to hold one in. The second clause was untrue —
@@ -2920,7 +3190,7 @@ fn names_a_hole(src: &TySrc) -> bool {
 fn refusing_adapter(name: &str) -> Option<&'static str> {
     Some(match name {
         "iter_mut" => {
-            "`iter_mut`: this build's chain hands `&T` and has no `&mut T` item, so a write through one would not reach the sequence"
+            "`iter_mut` in a chain: this build's chain hands `&T` and has no `&mut T` item, so a write through one would not reach the sequence (a `for` loop over the sequence writes it in place)"
         }
         _ => return None,
     })
@@ -2989,6 +3259,18 @@ fn vec_new(elem: ElemTy, span: Span) -> TExpr {
 fn add(left: TExpr, right: TExpr, span: Span) -> TExpr {
     let ty = left.ty;
     TExpr { ty, span, kind: TExprKind::Binary(BinOp::Add, Box::new(left), Box::new(right)) }
+}
+
+fn one(ty: Ty, span: Span) -> TExpr {
+    match ty {
+        Ty::Float(_) => TExpr { ty, span, kind: TExprKind::Float(1.0) },
+        _ => int(1, ty, span),
+    }
+}
+
+fn mul(left: TExpr, right: TExpr, span: Span) -> TExpr {
+    let ty = left.ty;
+    TExpr { ty, span, kind: TExprKind::Binary(BinOp::Mul, Box::new(left), Box::new(right)) }
 }
 
 fn sub(left: TExpr, right: TExpr, span: Span) -> TExpr {

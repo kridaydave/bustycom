@@ -202,8 +202,16 @@ different surface. None of those is exercised here. The divergences that *are* n
   environment — whether it is the parent's capture, its parameter, or its own local —
   and this build has no place to put a reference into another environment. A closure
   inside a closure that captures nothing of the parent's is ordinary and passes.
-- **A generic function used as a value is refused** (`BUSTY002`): one address cannot
-  stand for every instantiation, and the value has no type arguments to say which.
+- **A generic function read as a value takes the instantiation its position names**
+  (`corpus/items/generic_fn_value.rs`): one address is one instantiation's, so the
+  expected type is what settles the parameters — an annotated `fn(..)` binding, a
+  parameter written as one, and a `map` step whose `FnMut(Item) -> B` bound names it,
+  for the bare and the qualified spelling alike, exactly as rustc reads them there.
+  A position that names none is rustc's `E0283`, `type annotations needed`
+  (`corpus/items/generic_fn_value_unpinned.rs`): rustc defers the decision to a later
+  call and this build settles it at the expression that reads the value, so the two
+  agree on the sentence and on the binding it is reported at, not on the programs
+  that leave the parameter to a call the binding never makes.
 
 ## What the generic layer does not do
 

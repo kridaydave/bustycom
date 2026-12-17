@@ -52,7 +52,7 @@ Each one is here because a defect of exactly that shape shipped.
 | --- | --- | --- |
 | **stdout** | the exact bytes each program prints | `"abc".chars().collect::<String>()` printing `['a','b','c']` where rustc prints `abc` (#1151) — a plausible-looking wrong answer |
 | **exit** | the status, or the signal that ended the program | a program that prints the right first line and then segfaults is a defect; #1134's `trim`, #1146's assignment and #1138's double free were all that shape |
-| **stderr** | the first *non-blank* line of the run's own stderr | a panic on the way out. The first line is skipped over blanks because a Rust panic writes `\nthread 'main' panicked at …`: the literally first line of a program that printed correct output and then aborted is the empty string, which agrees with a clean run |
+| **stderr** | the first *non-blank* line of the run's own stderr, with the panic frame's thread id masked | a panic on the way out. The first line is skipped over blanks because a Rust panic writes `\nthread 'main' (<tid>) panicked at …`: the literally first line of a program that printed correct output and then aborted is the empty string, which agrees with a clean run. The id is the process's, so no two runs print the same bytes and the mask is what lets a frame's place be compared |
 | **memory** | `definitely lost` blocks and valgrind's `ERROR SUMMARY`, per arm | #1138's double free printed correct text before aborting. Text alone called it a pass |
 
 The memory rule compares the two arms' *lost blocks* and *error counts*, never their
@@ -109,23 +109,23 @@ run does not mean anything until it is fixed.
 
 ## 4. The corpus: root seeds and groups
 
-Eighty-four small programs in `compiler/probe/`, one file each, each one a shape
+Eighty-nine small programs in `compiler/probe/`, one file each, each one a shape
 somebody writes. Adding a case is adding a file; there is nothing to register and no
 count to edit. [§8](#8-adding-a-program-and-adding-a-group) has the rules and
 [§9](#9-the-sweep-of-16-dec-77-programs-what-they-found) what the first sweep found.
 
-The twenty-two at the root were written one at a time when something needed proving. The
+The twenty-four at the root were written one at a time when something needed proving. The
 rest live one directory per area a user is in when they hit the shape, and a program in
 a group is named `<group>/<file>` in every report row:
 
 | group | programs | the surface it sweeps |
 | --- | --- | --- |
-| `collections/` | 7 | `Vec`, `String`, `BTreeMap`, `HashMap`, `collect` targets, `retain`, `drain`, `get_mut`, a `Vec<String>`, a `&[u8]` slice literal |
-| `iteration/` | 10 | adaptor chains, an iterator reused and one dropped mid-way, `enumerate`, `zip`, `flat_map`, `sum`/`product`, an array by value in a `for` loop, and that array of a `Copy` enum |
+| `collections/` | 8 | `Vec`, `String`, `BTreeMap`, `HashMap`, `collect` targets, `retain`, `drain`, `get_mut`, a `Vec<String>`, a `&[u8]` slice literal, a byte `Cow` |
+| `iteration/` | 11 | adaptor chains, an iterator reused and one dropped mid-way, `enumerate`, `zip`, `flat_map`, `sum`/`product`, an array by value in a `for` loop, that array of a `Copy` enum, and a range kept in a binding |
 | `patterns/` | 8 | `@`, `ref`, `ref mut`, or-patterns, ranges, guards, tuple/struct/slice patterns, unused bindings, arm order |
 | `derives/` | 6 | `Clone`/`Debug`/`PartialEq`/`Ord`/`Hash`/`Default` over scalars, containers, generics, tuples, enum payloads |
 | `ownership/` | 7 | partial moves, reborrows, `mem::{swap, replace, take}`, destructor and field drop order |
-| `text/` | 8 | escapes, `char_indices`, `split`, `lines`, format widths and precision, `Display` vs `Debug`, char-boundary slicing, a `Cow` against text, a field through autoderef inside a format argument |
+| `text/` | 9 | escapes, `char_indices`, `split`, `lines`, format widths and precision, `Display` vs `Debug`, char-boundary slicing, a `Cow` against text, a field through autoderef inside a format argument |
 | `numbers/` | 6 | integer bounds, wrapping/checked/saturating, float formatting and comparison, casts, shifts |
 | `errors/` | 4 | `?` in an `Option` function and a `Result` function, `map_err`, `From`, a custom error enum |
 | `pointers/` | 6 | reference-to-pointer coercion, `slice::from_raw_parts`, `ptr::read`/`write`, a struct two references deep |
@@ -362,15 +362,42 @@ it is listed under (c).)
 | `std::num::ParseIntError` | `BUSTY002`, names the item and `std::num` |
 | slicing a `String` | `BUSTY002`, names what can be sliced |
 
-### (b) A construct refused by an acknowledged limit, with the repair in the message — 7
+### (b) A construct refused by an acknowledged limit — 7 at the sweep, 4 now
 
-`for n in [1, 5, 9, 12]` (an array by value), `match v.first() { Some(ref n) => … }`
-(a `ref` binding of a temporary's payload), `vec![vec![..]].iter().flat_map(..)` (a
-chain over a temporary sequence), `[[1, 2], [3, 4]]` (an array whose element is an
-array), `&[]` (an empty array literal), `iter_mut()` (the chain hands `&T`).
-Each `BUSTY002` says what to write instead. These are the pack's most useful programs:
-they are how a user finds out, in one line, that the ordinary spelling does not work
-yet.
+At the 16 Dec sweep seven programs refused on a limit rather than a missing name.
+Two of them are green now, and their shared cause was an array's element handling
+(`#1206` for the array-by-value `for`, `#1220` for the empty literal):
+
+| construct | at the sweep | now |
+| --- | --- | --- |
+| `for n in [1, 5, 9, 12]` (an array by value) | `BUSTY002`, names the five things it iterates | **agrees** since `#1206` |
+| `for x in [A, B]` over a derived-`Copy` enum | `BUSTY002`, named the wrong cause | **agrees** since `#1206` |
+| `&[]` (an empty array literal) | `BUSTY002`, element could not be inferred | **agrees** since `#1220` |
+| `match v.first() { Some(ref n) => … }` | `BUSTY002`, a `ref` of a temporary's payload | still refuses |
+| `vec![vec![..]].iter().flat_map(..)` (a chain over a temporary) | `BUSTY002`, chain over a temporary sequence | still refuses — now `flat_map` on a `Vec` that is not a place |
+| `[[1, 2], [3, 4]]` (an array whose element is an array) | `BUSTY002`, element kinds it does not lay out | still refuses |
+| `iter_mut()` (the chain hands `&T`) | `BUSTY002`, no `&mut T` item | **agrees in a `for` head** since `#1244`; the chain spelling still refuses |
+
+The three that remain are each a type-level unit, not a spot fix, and none of their
+messages says what to write instead — they say what the build does not do:
+
+- **an array whose element is an array** needs an `ElemTy` variant for it. `ElemTy` is
+  matched in 479 places across 11 crates (store layout, resolve, typeck, mir, codegen,
+  pipeline), because an element has to stay `Copy` and carry its stride. That is the same
+  shape `ElemTy::Vec` and `ElemTy::Tuple` already took, one nesting level deeper.
+- **`match v.first() { Some(ref n) => … }`** needs the scrutinee temporary's storage to
+  live over the arms. This build releases a statement's temporaries where the statement
+  ends and the arms are inside it, so the refusal is conservative rather than wrong — but
+  the repair is a MIR storage-lifetime change, and getting it wrong is a use-after-free,
+  which is worse than the refusal. Bind the temporary first (`let o = v.first(); match o
+  { Some(ref n) => … }`) and it compiles today.
+- **`iter_mut()` in a chain** needs a `&mut T` chain item; the chain hands `&T` only.
+  `for x in v.iter_mut()` and `for x in &mut v` no longer wait for it: `#1244` lowers
+  that walk as the sequence's own elements by address, which is the shape a write
+  reaches. The refusal now says "in a chain" and names the loop that works.
+- **`flat_map` over a temporary sequence** is the adaptor-value shape; the open `#1208`
+  (`Map`/`Cloned`/`Flatten` as values) is where it belongs, not here.
+
 
 ### (c) A valid program judged by the wrong rule — 10
 
@@ -408,5 +435,35 @@ the control that says so:
 
 Still open, unchanged: `split_whitespace`, `to_uppercase`, `is_alphabetic`, `sort_by`,
 `reverse`, `contains`, `iter().max()`, `*m.entry(k).or_insert(0) += 1`, `grid[1][2]`,
-`loop { break n * 2; }`, `"2.5".parse::<f64>()` (`E0308 expected f64, found i32`),
-`97u8 as char` (`E0605`). `trim_start` and `push_str` now work.
+`loop { break n * 2; }`, `"2.5".parse::<f64>()` (`E0308 expected f64, found i32`).
+`trim_start` and `push_str` now work. `97u8 as char` now agrees (#1207) and is off this
+list.
+
+## 10. The re-test of 17 Dec: what the record still owed
+
+The sweep's prose is a snapshot, and by the next night three of its allowances had
+closed under it. Each was re-run alone on master `0e7c3d5` (`bustc` release md5
+`0321aae7a1eda23f1a465540a0edefe4`, `native`, edition 2021 on both arms), and the
+whole pack re-read beside it:
+
+```
+84 programs, 59 ran under both, 25 diverged (25 build)
+```
+
+So the pack agrees on 59 of 84 and every one of the 25 that differ is a `build` —
+a program rustc compiles and this build refuses. There is no wrong value and no crash
+in it, which is the state the 16 Dec sweep left after #1183 and has held since.
+
+The three allowances the record still carried and no longer owes:
+
+| record | re-test | the landing |
+| --- | --- | --- |
+| §9(b) `for n in [1, 5, 9, 12]` refuses | `1 2 3 4 5 6 5 6 7 8 3`, byte-identical | `#1206` |
+| §9(b) `[[1, 2], [3, 4]]` … the copy-enum array refuses | `true false false true true true true` | `#1206` |
+| §9(b) `&[]` refuses | agrees | `#1220` |
+| § "Still open" `97u8 as char` → `E0605` | `a` | `#1207` |
+
+The four §9(b) limits that genuinely remain are listed above with the unit each needs.
+Nothing in the pack is a wrong answer, so this re-test changes no verdict on the
+compiler: it corrects what the pack says about itself.
+
