@@ -2110,6 +2110,33 @@ void *busty_btree_key_at(void *mp, size_t i) {
     return (void *)(m->keys + i * m->ksize);
 }
 
+/* The key at `i` taken out of the table for a by-value iteration: the bytes go
+ * to `out` and a table that owns its key buffers forgets the one it gave away,
+ * so its own free cannot free it a second time. The slot stays; the walk is an
+ * index into the table and the table's length does not change under it. */
+void busty_btree_take_key(void *mp, size_t i, void *out) {
+    busty_btree *m = (busty_btree *)mp;
+    if (m == NULL || i >= m->len) {
+        return;
+    }
+    unsigned char *slot = m->keys + i * m->ksize;
+    memcpy(out, slot, m->ksize);
+    if (m->owned) {
+        memset(slot, 0, m->ksize);
+    }
+}
+
+/* The value at `i` copied out for a by-value iteration. A value column holds no
+ * buffer (`ELEMENT_ROWS` is a number, a `bool`, a `char`, a `&str`, a tuple or a
+ * struct of those), so the table keeps its bytes and this is a plain copy. */
+void busty_btree_take_val(void *mp, size_t i, void *out) {
+    busty_btree *m = (busty_btree *)mp;
+    if (m == NULL || i >= m->len || m->vsize == 0) {
+        return;
+    }
+    memcpy(out, m->vals + i * m->vsize, m->vsize);
+}
+
 void *busty_btree_val_at(void *mp, size_t i) {
     busty_btree *m = (busty_btree *)mp;
     if (m == NULL || i >= m->len) {
