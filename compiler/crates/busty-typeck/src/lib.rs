@@ -10292,50 +10292,65 @@ self.is_place(base)
     /// name rather than read as the other kind.
     fn arg_of(&mut self, arg: &TySrc, slot: &busty_resolve::GenericParam, owner: &str, span: Span) -> Option<Ty> {
         if slot.is_const {
+            // A bare name at a const slot is the parameter the item declares,
+            // which the scope — not the spelling — says. It is carried as the
+            // projection rather than folded: no instantiation names its value yet.
+            if let TySrc::ConstParam(name) | TySrc::Named(name) = arg {
+                let params = self.res.params(self.param_owner).to_vec();
+                if let Some(index) = params.iter().position(|param| &param.name == name) {
+                    if params[index].is_const {
+                        return Some(Ty::ConstParam(index as u32));
+                    }
+                }
+            }
             let value = match arg {
-                TySrc::Const(value) => Some(Ty::Const(*value)),
+                TySrc::Const(value) => Some(*value),
                 // A constant expression (`enc::<{ u128::MAX_STR_LEN - 16 }>` at
                 // a call): folded against the constants registration read, the
                 // way an array length is. By the time a body is checked every
                 // constant of this crate is read, so a miss is a refusal.
                 TySrc::ConstExpr(expr) => match busty_resolve::array_len_value(self.store, self.res, self.module, &expr.expr_tree()) {
-                    busty_resolve::LenFold::Value(value) => Some(Ty::Const(value)),
-                    busty_resolve::LenFold::Waiting => None,
-                    busty_resolve::LenFold::Refused(_) => None,
+                    busty_resolve::LenFold::Value(value) => Some(value),
+                    busty_resolve::LenFold::Waiting | busty_resolve::LenFold::Refused(_) => None,
                 },
-                // A bare name at a const slot is the parameter the item declares,
-                // which the scope — not the spelling — says.
-                TySrc::ConstParam(name) | TySrc::Named(name) => {
-                    let params = self.res.params(self.param_owner).to_vec();
-                    match params.iter().position(|param| &param.name == name) {
-                        Some(index) if params[index].is_const => Some(Ty::ConstParam(index as u32)),
-                        _ => None,
-                    }
-                }
                 _ => None,
             };
-            if value.is_none() {
-                refusal(
-                    self.diags,
-                    span,
-                    &format!(
-                        "`{}` written where the const parameter `{}` of `{owner}` expects a value",
-                        arg.describe(),
-                        slot.name
+            let Some(value) = value else {
+                match arg {
+                    // A constant expression that did not fold is a value whose
+                    // spelling this build cannot read, not a type at a value's slot.
+                    TySrc::ConstExpr(_) => refusal(
+                        self.diags,
+                        span,
+                        &format!(
+                            "`{}` written where the const parameter `{}` of `{owner}` expects a value",
+                            arg.describe(),
+                            slot.name
+                        ),
                     ),
-                );
+                    // A type — or a name that is not a const parameter — written at
+                    // a value's slot is rustc's `E0747`.
+                    _ => {
+                        self.diags.error(
+                            Code::GENERIC_ARG_KIND,
+                            span,
+                            format!("type provided when a constant was expected: the parameter `{}` of `{owner}` is a value", slot.name),
+                        );
+                    }
+                }
+                return None;
+            };
+            if let Some((code, message)) = busty_resolve::const_arg_mismatch(slot.const_ty, value) {
+                self.diags.error(code, span, format!("{message}: the const parameter `{}` of `{owner}`", slot.name));
+                return None;
             }
-            return value;
+            return Some(Ty::Const(value));
         }
         if matches!(arg, TySrc::Const(_) | TySrc::ConstParam(_) | TySrc::ConstExpr(_)) {
-            refusal(
-                self.diags,
+            self.diags.error(
+                Code::GENERIC_ARG_KIND,
                 span,
-                &format!(
-                    "{} written where the type parameter `{}` of `{owner}` expects a type",
-                    arg.describe(),
-                    slot.name
-                ),
+                format!("constant provided when a type was expected: the parameter `{}` of `{owner}` is a type", slot.name),
             );
             return None;
         }
@@ -41741,7 +41756,10 @@ self.function_item_of(segments)
                     } else if let Some(value) = self.const_param_value(&name) {
                         // `N` as a value: the instantiation's own constant, of the
                         // type the parameter declared (`usize` for a length,
-                        // `u64` for `AArch64Mem<const VALUE: u64>`).
+                        // `u64` for `AArch64Mem<const VALUE: u64>`). A `bool`
+                        // parameter's constant is a `bool` value and a `char`'s a
+                        // scalar — an `Int` kind under those two types would be a
+                        // value of the wrong shape at the type it declared.
                         let declared = self
                             .res
                             .params(self.param_owner)
@@ -41749,7 +41767,12 @@ self.function_item_of(segments)
                             .find(|param| param.name == name && param.is_const)
                             .and_then(|param| param.const_ty)
                             .unwrap_or(Ty::Int(IntTy::Usize));
-                        (declared, TExprKind::Int(value as i128))
+                        let kind = match declared {
+                            Ty::Bool => TExprKind::Bool(value != 0),
+                            Ty::Char => TExprKind::Char(value as u32),
+                            _ => TExprKind::Int(value as i128),
+                        };
+                        (declared, kind)
                     } else if let Some(item) = self
                         .lookup_value(&name)
                         .and_then(|def| self.res.value_item(def))
