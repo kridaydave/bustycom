@@ -128,3 +128,82 @@ fn a_missing_field_is_still_an_e0609() {
     assert!(!built.status.success(), "accepted a field no layer declares:\n{stderr}");
     assert!(stderr.contains("E0609"), "the refusal is not a missing field:\n{stderr}");
 }
+
+/// A two-layer read of a **non-zero** field offset, in **parameter** position, on
+/// both backends — the shape that shipped a silent wrong answer.
+///
+/// Every read in this file's other tests goes through a local, and
+/// `filter_reference_item_deref` reads a field at offset 0: a place whose walk
+/// lost its projections still prints the right bytes in both of those. In
+/// parameter position at `&&T` the item's own module names the struct *only*
+/// through the reference's pointee row, so a module that does not declare `%adtN`
+/// emits a `getelementptr` whose stride the native encoder reads as zero — `pp.b`
+/// and `pp.c` both answered `a` — while the LLVM arm's clang refused the module
+/// outright. The two arms are therefore run one after the other: the text arm is
+/// the loud one, and the native arm is the one that was quiet.
+#[test]
+fn a_parameter_reads_a_non_zero_field_through_two_layers() {
+    let source = r#"
+struct Trip { a: i64, b: i64, c: i64 }
+
+fn b_of(pp: &&Trip) -> i64 { pp.b }
+fn c_of(pp: &&Trip) -> i64 { pp.c }
+fn explicit(pp: &&Trip) -> i64 { let p: &Trip = *pp; p.c }
+
+fn main() {
+    let t = Trip { a: 11, b: 22, c: 33 };
+    let q: &Trip = &t;
+    println!("{} {} {}", b_of(&q), c_of(&q), explicit(&q));
+    println!("{}", b_of(&q) + c_of(&q));
+}
+"#;
+    let expected = "22 33 33\n55\n";
+    assert_eq!(same_as_rustc(source, "parameter-layers"), expected);
+    assert_eq!(with_backend(source, "llvm", "parameter-layers-llvm"), expected, "the LLVM arm's module names the struct too");
+    assert_eq!(with_direct_off(source, "parameter-layers-direct-off"), expected, "the text path beside the direct builder");
+}
+
+/// One program built with `BUSTY_BACKEND` set, run, and its stdout answered.
+fn with_backend(source: &str, backend: &str, name: &str) -> String {
+    let dir = scratch(name);
+    let file = dir.join("main.rs");
+    std::fs::write(&file, source).expect("the program");
+    let out = dir.join("out");
+    std::fs::create_dir_all(&out).expect("an output directory");
+    let built = Command::new(bustc())
+        .env("BUSTY_BACKEND", backend)
+        .args(["--crate-name", "probe", "--edition=2021", "--crate-type", "bin", "--emit=link"])
+        .arg("--out-dir")
+        .arg(&out)
+        .arg(&file)
+        .output()
+        .expect("the compiler runs");
+    let stderr = String::from_utf8_lossy(&built.stderr).into_owned();
+    assert!(built.status.success(), "the {backend} arm refused the program:\n{stderr}");
+    let ran = Command::new(out.join("probe")).output().expect("the program runs");
+    let _ = std::fs::remove_dir_all(&dir);
+    String::from_utf8_lossy(&ran.stdout).into_owned()
+}
+
+/// The same program with the direct builder switched off, so the text path beside
+/// it is measured rather than the one arm that happens to answer.
+fn with_direct_off(source: &str, name: &str) -> String {
+    let dir = scratch(name);
+    let file = dir.join("main.rs");
+    std::fs::write(&file, source).expect("the program");
+    let out = dir.join("out");
+    std::fs::create_dir_all(&out).expect("an output directory");
+    let built = Command::new(bustc())
+        .env("BUSTY_DIRECT", "off")
+        .args(["--crate-name", "probe", "--edition=2021", "--crate-type", "bin", "--emit=link"])
+        .arg("--out-dir")
+        .arg(&out)
+        .arg(&file)
+        .output()
+        .expect("the compiler runs");
+    let stderr = String::from_utf8_lossy(&built.stderr).into_owned();
+    assert!(built.status.success(), "the text path refused the program:\n{stderr}");
+    let ran = Command::new(out.join("probe")).output().expect("the program runs");
+    let _ = std::fs::remove_dir_all(&dir);
+    String::from_utf8_lossy(&ran.stdout).into_owned()
+}
