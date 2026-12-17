@@ -1772,6 +1772,59 @@ impl Builder<'_> {
         Operand::Copy(value)
     }
 
+    /// Note on `refused` whether a sink's own `write_str` answered `Err`.
+    ///
+    /// The `Err` variant is the one the result enum declares, found by name the
+    /// way [`Self::note_fmt_result`] finds it. A sink whose answers this build
+    /// does not model leaves the flag alone, which is the `Ok` the writes were
+    /// assumed to be.
+    fn mark_sink_refused(&mut self, result: Local, ret: Ty, refused: Local) {
+        let Ty::Adt(def) = ret else { return };
+        let Some(err) = self.res.adt(def).and_then(|adt| adt.variants.iter().position(|variant| variant.name == "Err")).map(|tag| tag as u32) else {
+            return;
+        };
+        let tag = self.temp(Ty::Int(IntTy::I32));
+        self.assign(tag, Rvalue::Discriminant(Place { local: result, projections: Vec::new() }));
+        let failed = self.temp(Ty::Bool);
+        self.assign(failed, Rvalue::Binary(BinOp::Eq, Operand::Copy(tag), Operand::Int(i128::from(err), Ty::Int(IntTy::I32))));
+        let set = self.new_block();
+        let join = self.new_block();
+        self.terminate(Terminator::Switch { cond: Operand::Copy(failed), then_bb: set, else_bb: join });
+        self.switch_to(set);
+        self.assign(refused, Rvalue::Use(Operand::Bool(true)));
+        self.terminate(Terminator::Goto(join));
+        self.switch_to(join);
+    }
+
+    /// The `fmt::Result` a sink's pieces answer: `Ok(())` when none refused, and
+    /// the enum's own `Err` variant when one did — the answer rustc's `write!`
+    /// hands back, since `write!` *is* `write_fmt` there.
+    fn fmt_result(&mut self, ty: Ty, refused: Local) -> Operand {
+        let (ok, err) = match ty {
+            Ty::Adt(def) => match self.res.adt(def) {
+                Some(adt) => (
+                    adt.variants.iter().position(|variant| variant.name == "Ok").unwrap_or(0) as u32,
+                    adt.variants.iter().position(|variant| variant.name == "Err").unwrap_or(0) as u32,
+                ),
+                None => (0, 0),
+            },
+            _ => (0, 0),
+        };
+        let value = self.temp(ty);
+        let refused_bb = self.new_block();
+        let ok_bb = self.new_block();
+        let join = self.new_block();
+        self.terminate(Terminator::Switch { cond: Operand::Copy(refused), then_bb: refused_bb, else_bb: ok_bb });
+        self.switch_to(refused_bb);
+        self.assign(value, Rvalue::Aggregate { variant: Some(err), fields: vec![Operand::Unit] });
+        self.terminate(Terminator::Goto(join));
+        self.switch_to(ok_bb);
+        self.assign(value, Rvalue::Aggregate { variant: Some(ok), fields: vec![Operand::Unit] });
+        self.terminate(Terminator::Goto(join));
+        self.switch_to(join);
+        Operand::Copy(value)
+    }
+
     /// A `&mut Formatter` over a sink of this expression's own: `kind` 0 is the
     /// in-memory buffer `format!` takes its text from, 1 stdout and 2 stderr.
     fn open_sink(&mut self, kind: i64, formatter: Ty) -> Result<Operand, ()> {
@@ -1819,6 +1872,13 @@ impl Builder<'_> {
                     Operand::Copy(reference)
                 }
             };
+            // Whether any piece's `write_str` answered `Err`. The pieces are still
+            // written in full — this build's `Arguments` is one string per piece
+            // rather than rustc's piece-at-a-time adapter, which the corpus README
+            // names — but the *answer* is rustc's: a refused sink makes `write!`
+            // `Err`, and a caller that branches on it reads the truth.
+            let refused = self.temp(Ty::Bool);
+            self.assign(refused, Rvalue::Use(Operand::Bool(false)));
             for part in parts {
                 let buffer = self.open_sink(0, *formatter)?;
                 self.lower_parts(buffer, std::slice::from_ref(part), &mut pending)?;
@@ -1831,8 +1891,9 @@ impl Builder<'_> {
                     result,
                     Rvalue::Call { callee: Callee::Func(*write_str), args: vec![sink.clone(), Operand::Copy(view)] },
                 );
+                self.mark_sink_refused(result, expr.ty, refused);
             }
-            let value = self.fmt_ok(expr.ty);
+            let value = self.fmt_result(expr.ty, refused);
             for drop in pending.into_iter().rev() {
                 match drop {
                     PendingDrop::Value(local) => self.emit(Statement::Drop(Place { local, projections: Vec::new() })),
