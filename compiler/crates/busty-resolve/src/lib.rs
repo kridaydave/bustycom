@@ -4014,6 +4014,28 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
         }
     }
 
+    /// The row a settled type names as an element, for a substitution.
+    ///
+    /// [`ElemTy::of`] answers every shape whose row *is* the type; an
+    /// **application** is the one shape whose row is the `instance_def` it was
+    /// instantiated at, which is the row a written `Vec<Pair<i32>>` or
+    /// `*const Pair<i32>` already carries. Without it a parameter bound to an
+    /// application stayed a parameter — `Ref<'a, T>: as_ptr() -> *const T` at
+    /// `T = Wrap<E>` answered `*const {type parameter}`, and anyhow's
+    /// `error.rs` reads a field through exactly that pointer — so the row is
+    /// minted here rather than left as the parameter it was.
+    fn elem_of(&mut self, store: &mut Store, ty: Ty) -> Option<ElemTy> {
+        if let Some(elem) = ElemTy::of(store, ty) {
+            return Some(elem);
+        }
+        let (def, open) = match ty {
+            Ty::App(id) => self.apps.get(id as usize)?.clone(),
+            _ => return None,
+        };
+        let args = open.to_vec();
+        self.instantiate(store, def, &args).map(ElemTy::Adt)
+    }
+
     /// One element of a container, under an instantiation: the same walk
     /// `subst_shape` does for a type, for the containers whose payload is an
     /// [`ElemTy`] rather than a [`Ty`]. An element the shape cannot name — a payload
@@ -4025,7 +4047,7 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
     pub fn subst_elem(&mut self, store: &mut Store, elem: ElemTy, args: &[Ty]) -> ElemTy {
         match elem {
             ElemTy::Param(index) => match args.get(index as usize).copied() {
-                Some(arg) => ElemTy::of(store, arg).unwrap_or(elem),
+                Some(arg) => self.elem_of(store, arg).unwrap_or(elem),
                 None => elem,
             },
             ElemTy::Adt(def) => match self.instance(def).cloned() {
