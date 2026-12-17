@@ -1622,6 +1622,55 @@ p: __ptr<u8>,
 /// property of the module it sits in.
 pub mod btree_map {
 pub use crate::std::collections::BTreeEntry;
+/// The seven walks of the sorted table, as values a program can name, hold in a
+/// field and step — rustc's `btree_map::{Iter, IterMut, IntoIter, Keys, Values,
+/// ValuesMut, IntoValues}`. `serde_json` names every one of them as the field type
+/// of an iterator struct it writes itself, which is the wall these exist for.
+///
+/// Each is the table's block and the two ends of the range the walk covers: `at`
+/// is the next entry from the front and `end` one past the last from the back, so
+/// `next` and `next_back` take from opposite ends of one range and meet in the
+/// middle, exactly the pair rustc's iterators carry. The block is one word the map
+/// owns — the walk borrows it, so no destructor here gives it back, and an owning
+/// walk (`IntoIter`, `IntoValues`) is the one whose table the caller moved in.
+///
+/// `next` is the checker's, not a body here: the entry at an index is the runtime's
+/// (`busty_btree_key_at`/`busty_btree_val_at`), which no prelude body can call.
+pub struct Iter<'a, K, V> {
+map: __ptr<u8>,
+at: usize,
+end: usize,
+}
+pub struct IterMut<'a, K, V> {
+map: __ptr<u8>,
+at: usize,
+end: usize,
+}
+pub struct IntoIter<K, V> {
+map: __ptr<u8>,
+at: usize,
+end: usize,
+}
+pub struct Keys<'a, K, V> {
+map: __ptr<u8>,
+at: usize,
+end: usize,
+}
+pub struct Values<'a, K, V> {
+map: __ptr<u8>,
+at: usize,
+end: usize,
+}
+pub struct ValuesMut<'a, K, V> {
+map: __ptr<u8>,
+at: usize,
+end: usize,
+}
+pub struct IntoValues<K, V> {
+map: __ptr<u8>,
+at: usize,
+end: usize,
+}
 pub struct VacantEntry<K, V> {
 map: __ptr<u8>,
 key: K,

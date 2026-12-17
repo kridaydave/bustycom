@@ -4701,6 +4701,51 @@ impl Builder<'_> {
                 self.assign(unit, Rvalue::BTreeClear(place));
                 Ok(Operand::Unit)
             }
+            // `map.keys()` and its six siblings: the table's block, the front
+            // cursor at zero and the back cursor at the length, which is the range
+            // the walk covers. The three fields are the two cursors' whole state,
+            // so the seven walks are one shape here.
+            TExprKind::BTreeWalkNew { map, map_ty, own } => {
+                // An owning walk (`into_iter`, `into_values`) takes its entries out
+                // of the table but does not take the table: the binding it was built
+                // from still owns it and releases it where its scope ends, and the
+                // slots the walk emptied are the zeros the runtime's take writes, so
+                // that release gives back only what the walk never reached. A second
+                // owner here was a second `free` — the walk's block and the map's are
+                // one block.
+                let _ = own;
+                let block = self.map_block(map, *map_ty);
+                let usize_ty = Ty::Int(IntTy::Usize);
+                let end = self.temp(usize_ty);
+                self.assign(end, Rvalue::Call { callee: Callee::Intrinsic(Intrinsic::BTreeLen), args: vec![block.clone()] });
+                let walk = self.temp(expr.ty);
+                let field = |index: u32| busty_typeck::TPlace { local: walk.0, projections: vec![busty_typeck::TProjection::Field(index)] };
+                let zero = self.temp(usize_ty);
+                self.assign(zero, Rvalue::Use(Operand::Int(0, usize_ty)));
+                let words = [block, Operand::Copy(zero)];
+                for (index, operand) in words.into_iter().enumerate() {
+                    self.emit(Statement::Store { place: self.place(&field(index as u32)), value: operand });
+                }
+                self.emit(Statement::Store { place: self.place(&field(2)), value: Operand::Copy(end) });
+                Ok(Operand::Copy(walk))
+            }
+            // One entry a walk hands out: the key or the value at the cursor's
+            // index, read where the table holds it or taken out of it.
+            TExprKind::BTreeWalkEntry { walk, map_ty, index, column, take } => {
+                let mut map_place = walk.clone();
+                map_place.projections.push(busty_typeck::TProjection::Field(0));
+                let block = self.map_block(&map_place, *map_ty);
+                let index = self.lower_expr(index)?;
+                let intrinsic = match (column, take) {
+                    (busty_typeck::BTreeColumn::Key, false) => Intrinsic::BTreeKeyAt,
+                    (busty_typeck::BTreeColumn::Value, false) => Intrinsic::BTreeValAt,
+                    (busty_typeck::BTreeColumn::Key, true) => Intrinsic::BTreeKeyTake,
+                    (busty_typeck::BTreeColumn::Value, true) => Intrinsic::BTreeValTake,
+                };
+                let dest = self.temp(expr.ty);
+                self.assign(dest, Rvalue::Call { callee: Callee::Intrinsic(intrinsic), args: vec![block, index] });
+                Ok(Operand::Copy(dest))
+            }
             TExprKind::CowView { value } => {
                 // `as_ref` and `{}`'s `Display` borrow the `Cow`: the borrowed
                 // or owned half is read where it lives, not taken over. A bare

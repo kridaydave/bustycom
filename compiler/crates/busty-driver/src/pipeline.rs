@@ -4048,7 +4048,7 @@ pub use crate::std::collections::{BTreeMap, BTreeSet, BinaryHeap, LinkedList, Ve
 /// The iterators are still not built, so a program naming one is refused by
 /// name rather than answered with a type that is not the one it asked for.
 pub mod btree_map {
-pub use crate::std::collections::btree_map::{BTreeEntry, Entry, OccupiedEntry, VacantEntry};
+pub use crate::std::collections::btree_map::{BTreeEntry, Entry, IntoIter, IntoValues, Iter, IterMut, Keys, OccupiedEntry, VacantEntry, Values, ValuesMut};
 }
 }
 "#;
