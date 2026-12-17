@@ -307,17 +307,15 @@ impl<'a> Checker<'a> {
         span: Span,
         expected: Option<Ty>,
     ) -> Result<Option<TExpr>, ()> {
-        let ExprKind::Range { start, end, inclusive } = &receiver.kind else { return Ok(None) };
+        let ExprKind::Range { .. } = &receiver.kind else { return Ok(None) };
         if !is_iter_name(name) {
             return Ok(None);
         }
-        let (Some(start), Some(end)) = (start, end) else {
-            refusal(self.diags, span, "an iterator over a range with no start or no end");
-            return Err(());
+        let Some(mut source) = self.range_source(receiver, span)? else {
+            return Ok(None);
         };
-        let start = self.check_expr(start, None)?;
-        let end = self.check_expr(end, Some(self.representative(start.ty)))?;
-        let mut var_ty = self.representative(start.ty);
+        let Source::Range { start, elem, .. } = &mut source else { unreachable!("a range source is a range") };
+        let var_ty = self.representative(start.ty);
         // `into_iter` materialises the range into a vector of its element
         // type, and an open integer variable does not name one: the value
         // path refuses the range by name rather than letting
@@ -332,24 +330,10 @@ impl<'a> Checker<'a> {
         // as an open `Vec<{integer}>` and was answered with `BUSTY001`, the code
         // that means the compiler broke, on a program rustc runs.
         if name == "rev" && matches!(var_ty, Ty::IntVar(_)) && self.unify(var_ty, Ty::Int(IntTy::I32)).is_some() {
-            var_ty = Ty::Int(IntTy::I32);
+            *elem = ElemTy::Int(IntTy::I32);
         }
-        if !matches!(var_ty, Ty::Int(_) | Ty::IntVar(_)) {
-            refusal(self.diags, span, &format!("an iterator over a range of `{}`", self.shown(var_ty)));
-            return Err(());
-        }
-        let Some(elem) = ElemTy::of(self.store, var_ty) else {
-            refusal(self.diags, span, &format!("an iterator over a range of `{}`", self.shown(var_ty)));
-            return Err(());
-        };
-        let end = self.coerce(span, start.ty, end)?;
-        let chain = Chain {
-            source: Source::Range { start, end, inclusive: *inclusive, elem },
-            item: elem,
-            steps: Vec::new(),
-            prelude: Vec::new(),
-            bound: None,
-        };
+        let elem = *elem;
+        let chain = Chain { source, item: elem, steps: Vec::new(), prelude: Vec::new(), bound: None };
         self.apply_iter(name, chain, written, args, span, expected).map(Some)
     }
 
@@ -1330,9 +1314,31 @@ match name.as_str() {
                 chain
             }
             None => {
-                let value = self.check_expr(expr, None)?;
+                // Three other sequences reach a `zip`: a range written where the
+                // second side is wanted (`…zip(1..=6)`), an iterator value
+                // (`…zip(s.chars())`, a `slice::Iter` a name holds), and a
+                // sequence value, which rustc takes through `IntoIterator` — by
+                // value, so a vector written here moves rather than being read
+                // through a borrow it would hand `&T` from.
+                if let Some(source) = self.range_source(expr, span)? {
+                    let item = self.item_of(&source, span)?;
+                    return self.zip_with(Chain { source, item, steps: Vec::new(), prelude: Vec::new(), bound: None }, span, item);
+                }
+                let value = if self.is_place(expr) {
+                    // A name is read as its place, not moved by the argument read:
+                    // the sequence below decides whether this `zip` takes the
+                    // buffer over (`move_out`) or borrows it.
+                    let (place, ty) = self.check_place(expr)?;
+                    TExpr { ty, span: expr.span, kind: TExprKind::Read { place } }
+                } else {
+                    self.check_expr(expr, None)?
+                };
                 let mut own = Vec::new();
-                match self.sequence_source(&mut own, value, false, span)? {
+                let source = match self.cursor_source(&value) {
+                    Some(source) => Some(source),
+                    None => self.sequence_source(&mut own, value, true, span)?,
+                };
+                match source {
                     Some(source) => {
                         let item = self.item_of(&source, span)?;
                         Chain { source, item, steps: Vec::new(), prelude: own, bound: None }
@@ -1345,11 +1351,52 @@ match name.as_str() {
             }
         };
         let elem = chain.elem();
+        self.zip_with(chain, span, elem)
+    }
+
+    /// The pair a `zip` builds from a checked second sequence: the sequence
+    /// materialised, and the name rustc gives it.
+    fn zip_with(&mut self, chain: Chain, span: Span, elem: ElemTy) -> Result<(TExpr, ElemTy, Option<String>), ()> {
         // A sequence value reaches `zip` through `IntoIterator`, which is the
         // `into_iter` spelling for every source this file has.
         let second = self.chain_iterator_type(&chain);
         let vec = self.chain_block(chain, Ask::Collect, span, Some(Ty::Vec { elem }))?;
         Ok((vec, elem, second))
+    }
+
+    /// An iterator *value* as a source: `s.chars()` and the two walks a program
+    /// can name as types hand the items their own `next()` answers, exactly as
+    /// the receiver of an adapter over a bound iterator does.
+    fn cursor_source(&mut self, value: &TExpr) -> Option<Source> {
+        let Ty::Adt(def) = self.representative(value.ty) else { return None };
+        let elem = match self.text_iterator_elem(def) {
+            Some(elem) => Some(elem),
+            None => self.named_walk_elem(value.ty),
+        }?;
+        Some(Source::Cursor { value: value.clone(), def, elem })
+    }
+
+    /// A range written as a value — `1..=6` — as a source: the bounds checked
+    /// exactly as a `for` over the same range checks them.
+    fn range_source(&mut self, expr: &ExprTree, span: Span) -> Result<Option<Source>, ()> {
+        let ExprKind::Range { start, end, inclusive } = &expr.kind else { return Ok(None) };
+        let (Some(start), Some(end)) = (start, end) else {
+            refusal(self.diags, span, "an iterator over a range with no start or no end");
+            return Err(());
+        };
+        let start = self.check_expr(start, None)?;
+        let end = self.check_expr(end, Some(self.representative(start.ty)))?;
+        let var_ty = self.representative(start.ty);
+        if !matches!(var_ty, Ty::Int(_) | Ty::IntVar(_)) {
+            refusal(self.diags, span, &format!("an iterator over a range of `{}`", self.shown(var_ty)));
+            return Err(());
+        }
+        let Some(elem) = ElemTy::of(self.store, var_ty) else {
+            refusal(self.diags, span, &format!("an iterator over a range of `{}`", self.shown(var_ty)));
+            return Err(());
+        };
+        let end = self.coerce(span, start.ty, end)?;
+        Ok(Some(Source::Range { start, end, inclusive: *inclusive, elem }))
     }
 
     /// A closure — or a name, a function item or a function pointer — checked
@@ -1992,6 +2039,16 @@ match name.as_str() {
                 if let Some(Ty::Vec { elem }) = expected.map(|ty| self.representative(ty)) {
                     let wanted = self.representative(elem.ty(self.store));
                     let item_now = self.representative(item.ty(self.store));
+                    // An item still holding an open integer — `(1..=3).zip(1..=6)`
+                    // written into a `Vec<(i32, i32)>` — settles on the
+                    // collection's element, exactly as an open item below does.
+                    let item_now = match wanted != item_now {
+                        true => match self.unify(item.ty(self.store), elem.ty(self.store)) {
+                            Some(joined) => self.representative(joined),
+                            None => item_now,
+                        },
+                        false => item_now,
+                    };
                     if wanted != item_now {
                         self.diags.error(
                             Code::TRAIT_NOT_IMPLEMENTED,
