@@ -2782,31 +2782,19 @@ fn lower_uitofp(ctx: &mut FnCtx, dest: &str, from: &Ty, val: &Operand, to: &Ty) 
         ctx.asm.call_sym(fname);
         ctx.store_xmm0_to_slot(dest,to); return Ok(());
     }
-    // unsigned <64: if value fits signed (top bit clear for width) cvtsi2sd works; else adjust: v>=2^(w-1): result = (v - 2^(w-1)) as signed + 2^(w-1). Implement generic for w<64:
-    // simpler correct method: convert via f64 arithmetic: if v < 2^63 use cvtsi2sd; else cvtsi2sd of (v>>1) *2 + (v&1). Do that when width==64 or unknown; for w<64 values are <2^63 always (w<=32) except i64/u64.
-    ctx.load_val(val, &Ty::I64); // zero-extended
-    let w = from.bits();
-    if w >= 64 {
-        // branch on sign bit
-        let lsmall=ctx.fresh_label();
-        ctx.asm.test_r64_r64(RAX,RAX);
-        ctx.asm.jcc_label(cc_ns(), &lsmall); // SF=0 -> small (positive)
-        // large: rax = (rax>>1) as f64 *2 + (rax&1)
-        ctx.asm.mov_r64_r64(R11, RAX);
-        ctx.asm.shr_r64_imm(R11,1);
-        ctx.asm.cvtsi2sd(0,R11);
-        // xmm0 *= 2.0 ; add (r11_orig&1) converted: mov rcx,orig; and rcx,1; cvtsi2sd xmm1,rcx; addsd xmm0,xmm1
-        ctx.asm.movsd_xmm_mem(1, Mem::BaseDisp(RBP, ctx.slot(dest))); // placeholder overwritten below (dest slot garbage) -- replaced by proper const load
-        ctx.load_f64_imm_to_xmm(1, 2.0);
-        if matches!(to,Ty::Double) { ctx.asm.mulsd(0,1); } else { ctx.asm.mulss(0,1); }
-        ctx.mov_to_reg(RCX, R11); // r11 currently shifted value! need orig&1 lost. Recompute: we saved shifted in R11, orig lost. Fix by using RCX=orig before shift (see patched version in lower_uitofp_large)
-        return lower_uitofp_large(ctx,dest,from,val,to);
-        #[allow(unreachable_code)] { let _=l1_placeholder(); }
+    // A 64-bit source has no signed conversion that covers it: `cvtsi2sd` reads
+    // the top bit, so every value at or above 2^63 comes out negative. The wide
+    // path halves it, doubles the conversion and adds the bit it dropped — and it
+    // is a branch, so it owns the labels. Emitting half of it here first is what
+    // left `u64 as f64` a `BUSTY001` this encoder reported as `undefined label
+    // main.L101`: the branch was emitted into a label nothing ever defined.
+    if from.bits() >= 64 {
+        return lower_uitofp_large(ctx, dest, from, val, to);
     }
+    ctx.load_val(val, &Ty::I64); // zero-extended
     if matches!(to,Ty::Float) { ctx.asm.cvtsi2ss(0,RAX); } else { ctx.asm.cvtsi2sd(0,RAX); }
     ctx.store_xmm0_to_slot(dest,to); Ok(())
 }
-fn l1_placeholder() {}
 impl FnCtx<'_> {
     pub fn load_f64_imm_to_xmm(&mut self, xmm: u32, f: f64) {
         self.load_imm64(f.to_bits());
@@ -2829,15 +2817,24 @@ fn lower_uitofp_large(ctx: &mut FnCtx, dest: &str, _from: &Ty, val: &Operand, to
     ctx.asm.shr_r64_imm(R11,1);
     ctx.asm.cvtsi2sd(0,R11);
     ctx.load_f64_imm_to_xmm(1, 2.0);
-    if matches!(to,Ty::Double){ctx.asm.mulsd(0,1);}else{ctx.asm.mulss(0,1);}
+    // Doubling in *double* the value just converted, whatever the target is: an
+    // `f32` target narrows once at the end (`cvtsd2ss`) rather than doing its
+    // arithmetic on the double's bytes, which is what made `(1u64 << 63) as f32`
+    // print half the value.
+    ctx.asm.mulsd(0,1);
     ctx.asm.and_r64_imm32(RCX,1);
     ctx.asm.cvtsi2sd(1,RCX);
-    if matches!(to,Ty::Double){ctx.asm.addsd(0,1);}else{ctx.asm.addss(0,1);}
+    ctx.asm.addsd(0,1);
     ctx.asm.jmp_label(&ldone);
     ctx.asm.label(&lsmall);
     ctx.load_val(val, &Ty::I64);
-    if matches!(to,Ty::Float){ctx.asm.cvtsi2ss(0,RAX);}else{ctx.asm.cvtsi2sd(0,RAX);}
+    ctx.asm.cvtsi2sd(0,RAX);
     ctx.asm.label(&ldone);
+    // The wide path is arithmetic in a double — halving, `cvtsi2sd`, doubling —
+    // because that is the only conversion the hardware gives one instruction. An
+    // `f32` target takes the narrowing here: storing the double's bytes into a
+    // float slot would have kept its exponent and printed a value no cast names.
+    if matches!(to, Ty::Float) { ctx.asm.cvtsd2ss(0, 0); }
     ctx.store_xmm0_to_slot(dest,to); Ok(())
 }
 fn lower_fptosi(ctx: &mut FnCtx, dest: &str, from: &Ty, val: &Operand, to: &Ty) -> Result<(),String> {

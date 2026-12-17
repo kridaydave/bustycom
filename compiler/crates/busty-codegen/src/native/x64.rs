@@ -206,6 +206,7 @@ impl Asm {
     pub fn divss(&mut self,d:u32,s:u32){self.sse_op(0xF3,0x5E,false,d,s);}
     pub fn cvtsi2sd(&mut self,d:u32,s:u32){self.sse_op(0xF2,0x2A,true,d,s);}
     pub fn cvtsi2ss(&mut self,d:u32,s:u32){self.sse_op(0xF3,0x2A,true,d,s);}
+    pub fn cvtsd2ss(&mut self,d:u32,s:u32){self.sse_op(0xF2,0x5A,false,d,s);}
     pub fn cvttsd2si(&mut self,d:u32,s:u32){self.sse_op(0xF2,0x2C,true,s,d);}
     pub fn cvttss2si(&mut self,d:u32,s:u32){self.sse_op(0xF3,0x2C,true,s,d);}
     pub fn ucomisd(&mut self,d:u32,s:u32){self.sse_op(0x66,0x2E,false,d,s);}
