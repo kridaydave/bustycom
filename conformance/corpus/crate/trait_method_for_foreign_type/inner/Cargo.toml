@@ -1,0 +1,10 @@
+[package]
+name = "inner"
+version = "0.0.0"
+edition = "2024"
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+leaf = { path = "../leaf" }

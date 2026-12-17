@@ -111,7 +111,14 @@ return. Two differences from a `method` record are deliberate:
 
 - The self type is a token, not a type: `str`, a primitive's own name, `String`,
   `bool`, `char`, or a path the image's `struct` records carry. A `MetaTy` never
-  spells the bare unsized `str` an `impl … for str` names.
+  spells the bare unsized `str` an `impl … for str` names. The path may name
+  **another image's** type: a crate that writes `impl ItsTrait for dep::X` is the
+  authority for the method it defines and `dep` for the type, so the record carries
+  `dep::X` and the dependent resolves it through `dep`'s own image. That is why the
+  images are read in dependency order rather than in cargo's alphabetical one —
+  `quote`'s ten `impl`s for `proc_macro2`'s types are exactly this shape, and they
+  are what blocked `syn`.
+
 - The parameters start *after* the receiver, because the receiver is the self type
   under a kind the record already carries and `&u32` / `&String` are references the
   type grammar has no spelling for. A reader rebuilds the receiver and puts it
