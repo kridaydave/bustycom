@@ -11466,7 +11466,7 @@ pub fn register(
         let mut resolved_any = false;
         for (def, item, module) in remaining {
             let params = res.params(def).to_vec();
-            let scope = Scope::plain(&params, None);
+            let scope = Scope::plain(&params, declaration_self_ty(def, &params));
             let mut scratch = Diags::new();
             // A field that instantiates the type being declared is a type that
             // contains itself with no indirection: the instantiation has to be
@@ -11557,7 +11557,7 @@ pub fn register(
     let mut still_deferred: Vec<(DefId, &PendingItem, ModuleId)> = Vec::with_capacity(deferred.len());
     for (def, item, module) in deferred {
         let params = res.params(def).to_vec();
-        let scope = Scope::plain(&params, None);
+        let scope = Scope::plain(&params, declaration_self_ty(def, &params));
         let mut scratch = Diags::new();
         res.building.push(def);
         let resolved = resolve_adt(store, &mut res, module, item, &scope, &mut scratch);
@@ -11679,7 +11679,7 @@ pub fn register(
     let mut waiting: Vec<(DefId, &PendingItem, ModuleId)> = Vec::new();
     for (def, item, module) in deferred {
         let params = res.params(def).to_vec();
-        let scope = Scope::plain(&params, None);
+        let scope = Scope::plain(&params, declaration_self_ty(def, &params));
         let mut scratch = Diags::new();
         res.building.push(def);
         let resolved = resolve_adt(store, &mut res, module, item, &scope, &mut scratch);
@@ -11817,7 +11817,7 @@ pub fn register(
     //     defect that stopped it.
     for (def, item, module) in waiting {
         let params = res.params(def).to_vec();
-        let scope = Scope::plain(&params, None);
+        let scope = Scope::plain(&params, declaration_self_ty(def, &params));
         let mut scratch = Diags::new();
         res.building.push(def);
         let resolved = resolve_adt(store, &mut res, module, item, &scope, &mut scratch);
@@ -16417,7 +16417,7 @@ fn retry_adt_fields<'a, 'p>(
     let mut moved = false;
     for (def, item, module) in pending {
         let params = res.params(def).to_vec();
-        let scope = Scope::plain(&params, None);
+        let scope = Scope::plain(&params, declaration_self_ty(def, &params));
         let mut scratch = Diags::new();
         res.building.push(def);
         let resolved = resolve_adt(store, res, module, item, &scope, &mut scratch);
@@ -16541,6 +16541,21 @@ fn adt_field_groups<'a>(item: &'a PendingItem<'a>) -> Vec<(Option<&'a str>, &'a 
         PendingItem::Struct(s) | PendingItem::Union(s) => vec![(None, s.fields.as_slice())],
         PendingItem::Enum(e) => e.variants.iter().map(|variant| (Some(variant.name.as_str()), variant.fields.as_slice())).collect(),
         _ => Vec::new(),
+    }
+}
+
+/// What `Self` names inside a declaration's own field types: the type being
+/// declared. `struct Command { subcommands: Vec<Self> }` is rustc's own shape
+/// (clap_builder writes it), and a field is resolved in the declaration's scope,
+/// which had no `Self` at all. Only a declaration with no type parameters answers
+/// it: for a generic one `Self` is the *instantiation*, and the template standing
+/// in for it would be a different type downstream — a parameter there keeps the
+/// refusal rather than guessing.
+fn declaration_self_ty(def: DefId, params: &[GenericParam]) -> Option<Ty> {
+    if params.is_empty() {
+        Some(Ty::Adt(def))
+    } else {
+        None
     }
 }
 
