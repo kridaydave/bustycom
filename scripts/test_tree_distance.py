@@ -18,6 +18,8 @@ The arms are fictions — a `build_arm` that returns canned cargo messages — s
 compiler runs and nothing is written outside a temporary directory.
 """
 
+import contextlib
+import io
 import json
 import os
 import shutil
@@ -71,10 +73,17 @@ class Arguments:
     timeout = 1800
 
 
-class RatioScope(unittest.TestCase):
+class Harness(unittest.TestCase):
+    """Two fictional arms, a stubbed flag probe and a temporary work directory.
+
+    Nothing here runs a compiler: `build_arm` is replaced by canned cargo messages,
+    so the cases below are about what the harness *publishes*, never about a build.
+    """
+
     def setUp(self):
         work = tempfile.TemporaryDirectory(prefix="tree-distance-test-")
         self.addCleanup(work.cleanup)
+        self.work = work.name
         self.saved = {name: getattr(tree_distance, name) for name in
                       ("WORK", "stage_tree", "metadata", "cargo_version", "rustc_version",
                        "git_rev", "flag_surface", "build_arm", "argument_refusals")}
@@ -97,13 +106,18 @@ class RatioScope(unittest.TestCase):
             setattr(tree_distance, name, value)
 
     def measured(self, reference):
-        arms = {"rustc": reference, "bustc": ATTEMPT}
+        return self.measured_with(reference, ATTEMPT)
+
+    def measured_with(self, reference, attempt):
+        arms = {"rustc": reference, "bustc": attempt}
         tree_distance.build_arm = lambda tag, *a, **k: arms["rustc" if str(tag).startswith("rustc")
                                                             else "bustc"]
         result, code = tree_distance.run(Arguments())
         self.assertEqual(code, 0)
         return result
 
+
+class RatioScope(Harness):
     def test_a_reference_killed_mid_tree_publishes_no_tree_ratio(self):
         """A partial reference has a peak, and a peak of part of a tree is not the tree's."""
         reference = arm("rustc", [artifact("id:bar", "bar")], [invocation("bar 1.0.0", 62_000)],
@@ -139,14 +153,6 @@ class RatioScope(unittest.TestCase):
         self.assertEqual(result["ratio"]["crates"], 2)
         self.assertEqual(result["ratio"]["ratio"], 21.43)
 
-    def measured_with(self, reference, attempt):
-        arms = {"rustc": reference, "bustc": attempt}
-        tree_distance.build_arm = lambda tag, *a, **k: arms["rustc" if str(tag).startswith("rustc")
-                                                            else "bustc"]
-        result, code = tree_distance.run(Arguments())
-        self.assertEqual(code, 0)
-        return result
-
     def test_the_refusal_split_tells_a_compilers_wall_from_a_blocked_crate(self):
         """`refused` is this crate's own code; `blocked` is a dependency's refusal.
 
@@ -172,6 +178,55 @@ class RatioScope(unittest.TestCase):
         self.assertEqual(result["summary"]["blocked_behind_refusal"], 1)
         self.assertEqual(result["summary"]["compiled"], 0)
         self.assertEqual(result["summary"]["crates"], 2)
+
+
+REFERENCE = arm("rustc", [artifact("id:bar", "bar"), artifact("id:foo", "foo")],
+                [invocation("bar 1.0.0", 62_000), invocation("foo 1.0.0", 150_000)])
+
+
+class UnpinnedArtifact(Harness):
+    """A run whose binary has no manifest names no commit, anywhere.
+
+    `Arguments.bustc` is this process's own interpreter, so every case here is a run
+    with no `build-manifest.json` beside the binary -- the shape that produced a
+    census quoted as `963af889` from a binary built sixteen hours earlier. The
+    artifact's `master` is the field a reader quotes, so it is null and the reason is
+    beside it; a `--text` run exits non-zero, because that line is what gets pasted
+    into a report as a verdict on a commit.
+    """
+
+    def test_an_unpinned_run_publishes_no_commit(self):
+        result = self.measured(REFERENCE)
+        self.assertIsNone(result["summary"]["sha"])
+        self.assertIsNone(result["master"], "an unpinned run published a commit to quote")
+        self.assertIn("no build manifest", result["master_source"])
+
+    def test_the_text_of_an_unpinned_run_refuses_to_be_a_verdict(self):
+        result = self.measured(REFERENCE)
+        lines = tree_distance.text(result).splitlines()
+        self.assertTrue(lines[1].startswith("UNPINNED:"), lines[1])
+        self.assertIn("must not be quoted", lines[1])
+        self.assertNotIn("0" * 9, lines[1], "an unpinned line named a commit anyway")
+
+    def exit_code(self, result):
+        saved = (tree_distance.run, tree_distance.ARTIFACT, sys.argv)
+        try:
+            tree_distance.run = lambda args: (result, 0)
+            tree_distance.ARTIFACT = os.path.join(self.work, "distance-run.json")
+            sys.argv = ["tree_distance.py", "run", "--text"]
+            with contextlib.redirect_stdout(io.StringIO()):
+                return tree_distance.main()
+        finally:
+            tree_distance.run, tree_distance.ARTIFACT, sys.argv = saved
+
+    def test_a_text_run_that_cannot_pin_its_binary_exits_non_zero(self):
+        self.assertEqual(self.exit_code(self.measured(REFERENCE)), 2)
+
+    def test_a_pinned_text_run_still_exits_zero(self):
+        """The refusal narrows nothing it should not: a pinned run is still exit 0."""
+        result = self.measured(REFERENCE)
+        result["summary"]["sha"] = "a" * 40
+        self.assertEqual(self.exit_code(result), 0)
 
 
 class SummaryLine(unittest.TestCase):
