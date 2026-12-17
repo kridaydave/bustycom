@@ -1475,8 +1475,16 @@ match name.as_str() {
             return Ok((closure, ret));
         }
         // A name, a function item or a function pointer: its own signature is what
-        // the call is checked against.
-        let value = self.check_expr(arg, None)?;
+        // the call is checked against. A generic function named here is one
+        // instantiation — the step's own signature says which, exactly as a
+        // parameter's `Fn(..)` bound does at a call.
+        let saved_hint = self.fn_item_hint.take();
+        if self.names_generic_fn(arg) {
+            self.fn_item_hint = Some(want.clone());
+        }
+        let value = self.check_expr(arg, None);
+        self.fn_item_hint = saved_hint;
+        let value = value?;
         let Some(sig) = self.callable_sig(value.ty) else {
             self.diags.error(
                 Code::NOT_CALLABLE,
