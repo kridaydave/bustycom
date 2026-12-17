@@ -890,6 +890,15 @@ because they are runtime behaviour this layer deliberately does not implement:
   `&mut dyn Write`: the coercion is keyed by the concrete type's `DefId`, so only a
   struct or an enum the crate declares has a table, and `fmt::write(&mut a_string,
   …)` is `E0308` while `anyhow`'s own `Buf` sink is `Ok`.
+  A box forwards its pointee's `Debug` and `Display` through the floor's
+  `impl<T: Debug> Debug for Box<T>` and its `Display` twin, beside the `PartialEq`
+  and `Clone` rows it already carried (`conformance/corpus/fmt/display_fmt_of_a_box.rs`).
+  `Debug::fmt`/`Display::fmt` on a `Box<dyn Error …>` dispatch through the object's
+  table, reading the object out of the box exactly as a method call on it does
+  (`conformance/corpus/fmt/debug_fmt_of_a_boxed_trait_object.rs`); a table carries
+  two `fmt` rows there, one from each supertrait, and the trait the call *names* is
+  the row taken — a name alone picks whichever sits first in vtable order
+  (`conformance/corpus/fmt/display_fmt_of_a_trait_object.rs`).
   `Formatter::debug_struct`, `debug_tuple` and `debug_list` ship with
   `DebugStruct`, `DebugTuple` and `DebugList` (`field`, `entry`, `entries`,
   `finish`) and `Formatter::pad`, so a `Debug` body that fills a builder prints

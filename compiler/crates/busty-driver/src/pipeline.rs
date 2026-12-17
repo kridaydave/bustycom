@@ -1727,6 +1727,22 @@ fn clone(&self) -> Box<T> {
 Box::new((**self).clone())
 }
 }
+/// `impl Debug for Box<T>`: rustc's forwarding render — a box prints as the
+/// value it owns. `anyhow`'s `BoxedError` delegates its own `Debug` through it
+/// (`Debug::fmt(&self.0, f)` on a `Box<dyn Error + Send + Sync>`), which is a
+/// `Self = Box<dyn …>` no row of this build answered.
+impl<T: crate::core::fmt::Debug> crate::core::fmt::Debug for Box<T> {
+fn fmt(&self, f: &mut crate::core::fmt::Formatter) -> crate::core::fmt::Result {
+crate::core::fmt::Debug::fmt(&**self, f)
+}
+}
+/// `impl Display for Box<T>`: the same forwarding for the `Display` side, which
+/// is the one `DisplayError`'s `Display::fmt(&self.0, f)` asks.
+impl<T: crate::core::fmt::Display> crate::core::fmt::Display for Box<T> {
+fn fmt(&self, f: &mut crate::core::fmt::Formatter) -> crate::core::fmt::Result {
+crate::core::fmt::Display::fmt(&**self, f)
+}
+}
 /// `impl Clone for Box<str>`: `str` is not `Clone`, so rustc writes this row by
 /// hand and so does this floor. The copy is a fresh block of the same bytes.
 impl Clone for Box<str> {

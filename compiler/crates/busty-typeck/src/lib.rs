@@ -16085,6 +16085,7 @@ self.is_place(base)
     fn check_dyn_call(
         &mut self,
         trait_def: DefId,
+        written: Option<DefId>,
         mutable: bool,
         owned: bool,
         receiver: TExpr,
@@ -16095,7 +16096,15 @@ self.is_place(base)
         args: &[ExprTree],
         span: Span,
     ) -> Result<TExpr, ()> {
-        let Some((slot, declaring, index)) = self.res.vtable_slot(trait_def, name) else {
+        // `written` is the trait the call named when it is not the object's own —
+        // `Display::fmt` on a `dyn Error`, whose table holds two `fmt` rows, one
+        // from `Debug` and one from `Display`. The name alone picks whichever
+        // comes first in vtable order, which is `Debug`'s; the trait written is
+        // the row rustc calls.
+        let named = written.filter(|written| *written != trait_def).and_then(|written| {
+            self.res.vtable_slot_of(trait_def, written, name).map(|(slot, index)| (slot, written, index))
+        });
+        let Some((slot, declaring, index)) = named.or_else(|| self.res.vtable_slot(trait_def, name)) else {
             let trait_name = self.res.trait_name(self.store, trait_def);
             // A method the trait declares but a trait object does not carry: the
             // declaration restricted it with `where Self: Sized`, so it holds for
@@ -17982,7 +17991,7 @@ self.is_place(base)
                     ExprKind::Path(payload) if payload.segments.len() == 1 => self.lookup_local(&payload.segments[0]),
                     _ => None,
                 };
-                return self.check_dyn_call(trait_def, mutable, owned, receiver_expr, receiver_arg, local, item, callee_span, rest, span);
+                return self.check_dyn_call(trait_def, None, mutable, owned, receiver_expr, receiver_arg, local, item, callee_span, rest, span);
             }
         }
         // This form does no autoref: the declared receiver is already written as
@@ -18030,7 +18039,26 @@ self.is_place(base)
                     ExprKind::Path(payload) if payload.segments.len() == 1 => self.lookup_local(&payload.segments[0]),
                     _ => None,
                 };
-                return self.check_dyn_call(object_def, mutable, owned, receiver_expr, receiver_arg, local, item, callee_span, rest, span);
+                return self.check_dyn_call(object_def, Some(trait_def), mutable, owned, receiver_expr, receiver_arg, local, item, callee_span, rest, span);
+            }
+        }
+        // `Debug::fmt(&self.0, f)` where `self.0: Box<dyn Error + Send + Sync>`:
+        // rustc answers it with the blanket `impl<T: ?Sized + Debug> Debug for
+        // Box<T>`, whose body forwards to the pointee — and the pointee is an
+        // object, whose `fmt` is a slot in its own table. The box layers are read
+        // exactly as a method call on the same value reads them
+        // (`object_behind_boxes`), so `Debug::fmt(&self.0, f)` and `self.0.source()`
+        // reach the object the same way. anyhow's `BoxedError` writes the first at
+        // `src/wrapper.rs:63`.
+        if let Ty::Dyn { def: object_def, mutable: object_mut, owned: true, .. } = self.representative(subject) {
+            if object_def != trait_def && self.res.vtable_slot(object_def, item).is_some() {
+                // The receiver as written is one word — the address of the
+                // object's two words — so the object is read out of it, the
+                // same read a method call on the box makes.
+                let pointee = self.store.intern_pointee(subject);
+                let held = TExpr { ty: Ty::RefTo { pointee, mutable: false }, ..receiver_expr };
+                let object = TExpr { ty: subject, span, kind: TExprKind::DerefRead { base: Box::new(held) } };
+                return self.check_dyn_call(object_def, Some(trait_def), object_mut, true, object, receiver_arg, None, item, callee_span, rest, span);
             }
         }
         // `Display::fmt(&v, f)` and `Debug::fmt(&v, f)` over a value no impl row
@@ -23491,14 +23519,14 @@ self.is_place(base)
                     }
                     _ => (receiver_expr, mutable),
                 };
-                return self.check_dyn_call(trait_def, mutable, owned, receiver_expr, receiver, receiver_local, name, name_span, args, span);
+                return self.check_dyn_call(trait_def, None, mutable, owned, receiver_expr, receiver, receiver_local, name, name_span, args, span);
             }
             // The same table, reached as the *pointee*: a `Deref` whose `Target`
             // is an object type hands back `&dyn`, but a chain that walked to the
             // object itself is looking at the borrowed pair, so the call is the
             // object's own — `&self` methods, no ownership.
             Ty::DynPointee { def: trait_def, .. } => {
-                return self.check_dyn_call(trait_def, false, false, receiver_expr, receiver, receiver_local, name, name_span, args, span);
+                return self.check_dyn_call(trait_def, None, false, false, receiver_expr, receiver, receiver_local, name, name_span, args, span);
             }
             _ => {}
         }
@@ -23670,7 +23698,7 @@ self.is_place(base)
                 // inner block a second time. MIR is what releases a box this
                 // statement made, once the dispatch has returned.
                 let object = self.object_behind_boxes(receiver_expr, base_ty);
-                return self.check_dyn_call(trait_def, mutable, owned, object, receiver, receiver_local, name, name_span, args, span);
+                return self.check_dyn_call(trait_def, None, mutable, owned, object, receiver, receiver_local, name, name_span, args, span);
             }
             match self.applicable_method_of(base_ty, name, span, true, shape) {
                 Lookup::Found(method, inst) => break (method, inst, base_ty),
