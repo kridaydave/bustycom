@@ -17408,6 +17408,11 @@ self.is_place(base)
     /// for: the value is the one `Default` gives them, and it is a literal rather
     /// than a call, so it has no body to run and no side effects to place.
     ///
+    /// `Option` and `Vec` are here because the prelude carries rustc's two rows
+    /// for them (`None`, `Vec::new()`), so the value this answers is the value
+    /// `Default::default()` builds there — the two readings cannot disagree about
+    /// a payload's default.
+    ///
     /// `None` means the type's `Default` is a body this build cannot run — a
     /// user's `impl Default`, an aggregate — and the caller refuses by naming the
     /// type rather than inventing a zero value for it: a struct of the right shape
@@ -17425,6 +17430,8 @@ self.is_place(base)
                 TExprKind::StrToString(Box::new(TExpr { ty: Ty::Str, span, kind: TExprKind::Str(String::new()) })),
             ),
             Ty::Unit => (Ty::Unit, TExprKind::Unit),
+            Ty::Option { elem } => (Ty::Option { elem }, TExprKind::None { elem }),
+            Ty::Vec { elem } => (Ty::Vec { elem }, TExprKind::VecNew { elem, capacity: None }),
             _ => return None,
         };
         Some(TExpr { ty, span, kind })
@@ -19109,7 +19116,7 @@ self.is_place(base)
                         self.diags,
                         span,
                         &format!(
-                            "`unwrap_or_default` on a `Result` whose payload is `{}`: this build has no default value for that type, only for numbers, `bool`, `char`, `()` and text",
+                            "`unwrap_or_default` on a `Result` whose payload is `{}`: this build has no default it can build for that type, and a payload whose `Default` is a body is refused by name",
                             self.shown(ok_ty)
                         ),
                     );
@@ -20024,7 +20031,7 @@ self.is_place(base)
                             self.diags,
                             span,
                             &format!(
-                                "`unwrap_or_default` on an `Option` whose payload is `{}`: this build has no default value for that type, only for numbers, `bool`, `char`, `()` and text",
+                                "`unwrap_or_default` on an `Option` whose payload is `{}`: this build has no default it can build for that type, and a payload whose `Default` is a body is refused by name",
                                 self.shown(elem_ty)
                             ),
                         );
