@@ -3298,9 +3298,25 @@ fn lower_call(ctx: &mut FnCtx, dest: Option<&str>, ret: &Ty, callee: &Callee, ar
             if let Some(d)=dest { ctx.store_rax_to_slot(d,&args[0].0); }
             return Ok(());
         }
-        Callee::Sym(name) if name.starts_with("llvm.fabs.") => {
+        Callee::Sym(name) if name.starts_with("llvm.fabs.") || name.starts_with("llvm.floor.") || name.starts_with("llvm.ceil.") || name.starts_with("llvm.sqrt.") => {
             ctx.load_val(&args[0].1,&args[0].0); // xmm0
-            ctx.asm.call_sym(if name.ends_with(".f32") { "fabsf" } else { "fabs" });
+            // libc's own entry point for the intrinsic. `sqrt` is correctly
+            // rounded in glibc as `sqrtsd`/`sqrtss` is, so the two agree bit for
+            // bit; the rounding functions and the root alike pass a `NaN` and an
+            // infinity through, which is what makes `floor` of a `NaN` a `NaN`.
+            let base = name.split('.').nth(1).unwrap_or("fabs");
+            let wide = !name.ends_with(".f32");
+            let symbol = match (base, wide) {
+                ("floor", false) => "floorf",
+                ("floor", true) => "floor",
+                ("ceil", false) => "ceilf",
+                ("ceil", true) => "ceil",
+                ("sqrt", false) => "sqrtf",
+                ("sqrt", true) => "sqrt",
+                (_, false) => "fabsf",
+                (_, true) => "fabs",
+            };
+            ctx.asm.call_sym(symbol);
             if let Some(d)=dest { ctx.store_xmm0_to_slot(d,&args[0].0); }
             return Ok(());
         }
