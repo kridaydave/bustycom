@@ -19297,16 +19297,16 @@ self.is_place(base)
                 }
             }
         }
-        // `hash` on a tuple, a sequence or an `Option` is built here because no
-        // impl of a trait over those shapes can be declared. A `String` is not in
-        // this list: `core::hash` ships `impl Hash for String`, so a call and a
-        // `K: Hash` bound read the same row.
+        // `hash` on a tuple, a sequence, an `Option` or a `BTreeMap` is built here
+        // because no impl of a trait over those shapes can be declared. A `String`
+        // is not in this list: `core::hash` ships `impl Hash for String`, so a call
+        // and a `K: Hash` bound read the same row.
         if name == "hash"
             && args.len() == 1
-            && matches!(
+            && (matches!(
                 base_ty,
                 Ty::Tuple(_) | Ty::Vec { .. } | Ty::Slice { .. } | Ty::Array { .. } | Ty::Option { .. }
-            )
+            ) || self.hashes_as_a_sorted_table(base_ty))
         {
             let value = receiver_expr.clone();
             let state = self.check_expr(&args[0], None)?;
@@ -22646,6 +22646,7 @@ self.is_place(base)
     /// `.hash(state)` would make, so a crate's hand-written `Hash` is reached
     /// the same way its own call would reach it.
     fn hash_into(&mut self, value: TExpr, state: TExpr, span: Span) -> Result<TExpr, ()> {
+        let state = self.hash_sink(state, span);
         let base = self.hash_base(self.representative(value.ty));
         if base == Ty::String {
             let view = TExpr {
@@ -22761,6 +22762,15 @@ self.is_place(base)
                 });
             }
         }
+        // A `BTreeMap` mixes its length and then every entry in key order, each as
+        // rustc's `(&K, &V)` — which forwards to the key's and the value's own
+        // `Hash`. The order is the table's and not the program's, so two maps
+        // holding the same entries hash equal however they were built.
+        if let Ty::Adt(def) = base {
+            if matches!(self.res.builtin_kind(def), Some((busty_store::BuiltinKind::BTreeMap, _))) {
+                return self.hash_table(def, &value, state, span);
+            }
+        }
         let Lookup::Found(method, inst) = self.applicable_method(base, "hash", span, true) else {
             refusal(self.diags, span, &format!("hashing a `{}`, which has no `Hash` impl in this build", self.shown(base)));
             return Err(());
@@ -22790,10 +22800,118 @@ self.is_place(base)
         })
     }
 
+    /// Whether the type a `hash` call is looked up on is the sorted table, whose
+    /// `Hash` rustc declares as an impl (`write_length_prefix(self.len())`, then
+    /// each entry) and this build builds as a shape, as a sequence's is.
+    fn hashes_as_a_sorted_table(&self, ty: Ty) -> bool {
+        matches!(ty, Ty::Adt(def) if matches!(self.res.builtin_kind(def), Some((busty_store::BuiltinKind::BTreeMap, _))))
+    }
+
+    /// `BTreeMap`'s `Hash`: the length, then every entry in key order as rustc's
+    /// `(&K, &V)` tuple — the key's own bytes and then the value's. The walk is
+    /// the table's, so the insertion order the table does not keep is not felt.
+    fn hash_table(&mut self, def: DefId, value: &TExpr, state: TExpr, span: Span) -> Result<TExpr, ()> {
+        let Some((_, params)) = self.res.builtin_kind(def) else {
+            refusal(self.diags, span, "a `BTreeMap` instantiation with no key or no value");
+            return Err(());
+        };
+        let (Some(&key), Some(&entry)) = (params.first(), params.get(1)) else {
+            refusal(self.diags, span, "a `BTreeMap` instantiation with no key or no value");
+            return Err(());
+        };
+        let (mut place, borrowed) = match &value.kind {
+            TExprKind::Read { place } => (place.clone(), false),
+            TExprKind::Borrow { place, .. } => (place.clone(), true),
+            TExprKind::Local(local) => (TPlace { local: *local, projections: Vec::new() }, false),
+            _ => {
+                refusal(self.diags, span, &format!("hashing a `{}` that is not a place", self.shown(value.ty)));
+                return Err(());
+            }
+        };
+        if !borrowed && matches!(self.representative(value.ty), Ty::Ref { .. }) {
+            place.projections.push(TProjection::Deref);
+        }
+        // The two names a borrowed walk binds, as `for (k, v) in &map` binds them:
+        // a `String` key is the view of its text, and a value is read where the
+        // table holds it.
+        let key_ty = match self.representative(key) {
+            Ty::Str | Ty::String => Ty::Str,
+            Ty::RefTo { pointee, mutable: false } if self.points_to_a_string(pointee) => Ty::Str,
+            other => match ElemTy::of(self.store, other) {
+                Some(elem) => Ty::PrimRef { elem, mutable: false },
+                None => {
+                    refusal(self.diags, span, &format!("hashing a `BTreeMap` keyed by `{}`", self.shown(other)));
+                    return Err(());
+                }
+            },
+        };
+        let entry_ty = match self.representative(entry) {
+            Ty::Adt(def) => Ty::Ref { def, mutable: false },
+            other => match ElemTy::of(self.store, other) {
+                Some(elem) => Ty::PrimRef { elem, mutable: false },
+                None => {
+                    refusal(self.diags, span, &format!("hashing a `BTreeMap` of `{}` values", self.shown(other)));
+                    return Err(());
+                }
+            },
+        };
+        let map_ty = Ty::Adt(def);
+        let borrow = |place: &TPlace| TExpr {
+            ty: map_ty,
+            span,
+            kind: TExprKind::BTreeIter { map: place.clone(), map_ty, index: 0 },
+        };
+        let len = TExpr { ty: Ty::Int(IntTy::Usize), span, kind: TExprKind::BTreeLen(Box::new(borrow(&place))) };
+        let count = self.hash_write(state.clone(), "write_usize", len, span)?;
+        let key_var = self.open_loop_binding(&None, key_ty, span, true);
+        let named = Some(("<hash entry>".to_owned(), span, true));
+        let value_var = self.open_loop_binding(&named, entry_ty, span, true);
+        let mixed_key = self.hash_into(TExpr { ty: key_ty, span, kind: TExprKind::Local(key_var) }, state.clone(), span)?;
+        let mixed_value =
+            self.hash_into(TExpr { ty: entry_ty, span, kind: TExprKind::Local(value_var) }, state, span)?;
+        let body = TBlock { stmts: vec![TStmt::Expr(mixed_key), TStmt::Expr(mixed_value)], tail: None, ty: Ty::Unit, diverges: false };
+        let walk = TExpr {
+            ty: Ty::Unit,
+            span,
+            kind: TExprKind::ForBTree { label: None, key_var, value_var, map: Box::new(borrow(&place)), body },
+        };
+        let tail = TExpr { ty: Ty::Unit, span, kind: TExprKind::Unit };
+        Ok(TExpr {
+            ty: Ty::Unit,
+            span,
+            kind: TExprKind::Block(TBlock {
+                stmts: vec![TStmt::Expr(count), TStmt::Expr(walk)],
+                tail: Some(Box::new(tail)),
+                ty: Ty::Unit,
+                diverges: false,
+            }),
+        })
+    }
+
+    /// The sink as a fresh reborrow. rustc's `Hash::hash` takes `&mut H` and a
+    /// derive hands every call a reborrow of the impl's own `state`, so statements
+    /// after a call — another field's, the next turn of a loop — still hold it.
+    /// Moving the caller's `&mut H` instead made the next use read a moved value
+    /// (`E0382 borrow of moved value: state` on the field after a table).
+    fn hash_sink(&self, state: TExpr, span: Span) -> TExpr {
+        if !matches!(self.representative(state.ty), Ty::Ref { mutable: true, .. } | Ty::RefTo { mutable: true, .. }) {
+            return state;
+        }
+        let place = match &state.kind {
+            TExprKind::Local(local) => TPlace { local: *local, projections: Vec::new() },
+            TExprKind::Read { place } | TExprKind::Move { place } if place.projections.is_empty() => place.clone(),
+            _ => return state,
+        };
+        let mut place = place;
+        place.projections.push(TProjection::Deref);
+        TExpr { ty: state.ty, span, kind: TExprKind::Borrow { place, mutable: true } }
+    }
+
     /// One `Hasher` method a `Hash` impl calls on the sink — `write_usize` for a
     /// sequence's length, `write_isize` for an `Option`'s tag. Both are required
     /// members of the trait, so every crate's own hasher answers them.
     fn hash_write(&mut self, state: TExpr, name: &str, arg: TExpr, span: Span) -> Result<TExpr, ()> {
+        let state = self.hash_sink(state, span);
         let state_ty = state.ty;
         let base = self.hash_base(self.representative(state_ty));
         let Lookup::Found(method, inst) = self.applicable_method(base, name, span, true) else {

@@ -179,3 +179,65 @@ fn a_derived_hash_agrees_with_eq_and_mixes_fields_in_declaration_order() {
         "equal values hash equal, every field is felt, the swap is felt and the tag is part of the hash"
     );
 }
+
+/// A `BTreeMap` field, which is serde_json's `Value` holding `Map<String, Value>`:
+/// the derive hands the table to its own `Hash` — rustc's `impl Hash for
+/// BTreeMap`, the length and then each entry in key order — and the field after it
+/// must still reach the sink. The insertion order is not the table's order, so two
+/// documents built out of the same entries hash equal however they were built.
+const SORTED_TABLE: &str = r#"
+use std::collections::BTreeMap;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+
+#[derive(Hash)]
+struct Doc {
+    fields: BTreeMap<String, u64>,
+    tags: Vec<String>,
+}
+
+fn table(entries: &[(&str, u64)]) -> BTreeMap<String, u64> {
+    let mut map: BTreeMap<String, u64> = BTreeMap::new();
+    let mut at: usize = 0;
+    while at < entries.len() {
+        map.insert(String::from(entries[at].0), entries[at].1);
+        at = at + 1;
+    }
+    map
+}
+
+fn doc_hash(doc: &Doc) -> u64 {
+    let mut state = DefaultHasher::new();
+    doc.hash(&mut state);
+    state.finish()
+}
+
+fn table_hash(map: &BTreeMap<String, u64>) -> u64 {
+    let mut state = DefaultHasher::new();
+    map.hash(&mut state);
+    state.finish()
+}
+
+fn main() {
+    let doc = Doc { fields: table(&[("alpha", 1), ("beta", 2)]), tags: vec![String::from("one")] };
+    let other = Doc { fields: table(&[("beta", 2), ("alpha", 1)]), tags: vec![String::from("one")] };
+    let grown = Doc { fields: table(&[("alpha", 1), ("beta", 2), ("gamma", 3)]), tags: vec![String::from("one")] };
+    let retagged = Doc { fields: table(&[("alpha", 1), ("beta", 2)]), tags: vec![String::from("two")] };
+    println!("{}", doc_hash(&doc) == doc_hash(&other));
+    println!("{}", doc_hash(&doc) == doc_hash(&grown));
+    println!("{}", doc_hash(&doc) == doc_hash(&retagged));
+    println!("{}", table_hash(&table(&[("alpha", 1), ("beta", 2)])) == table_hash(&table(&[("beta", 2), ("alpha", 1)])));
+    println!("{}", table_hash(&table(&[("alpha", 1)])) == table_hash(&table(&[("alpha", 2)])));
+}
+"#;
+
+#[test]
+fn a_sorted_table_field_hashes_in_key_order_and_the_field_after_it_is_felt() {
+    let (status, stdout, stderr) = run(SORTED_TABLE, "sorted-table");
+    assert_eq!(status, Some(0), "the probe compiles and runs; stderr: {stderr}");
+    assert_eq!(
+        stdout,
+        "true\nfalse\nfalse\ntrue\nfalse\n",
+        "a table's hash is its key order and not its insertion order, and the field after it is still mixed"
+    );
+}
