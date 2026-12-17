@@ -17633,7 +17633,20 @@ self.is_place(base)
             ("Debug", "fmt") => true,
             _ => return Ok(None),
         };
-        let printable = matches!(self.representative(subject), Ty::Int(_) | Ty::Bool | Ty::Char | Ty::Float(_) | Ty::Str | Ty::StrMut);
+        // `Debug::fmt(&self.0, f)` with `self.0: Box<dyn Error + Send + Sync>` —
+        // anyhow's `impl Debug for BoxedError` (`src/wrapper.rs:63`), and the shape
+        // every crate that boxes an error writes. rustc reaches alloc's
+        // `impl<T: ?Sized + Debug> Debug for Box<T>`, whose body forwards to the
+        // pointee; the pointee is the object, so the call is the rendering
+        // `{:?}` of `&Box<dyn …>` already writes, through the object's own table.
+        // The bounds beside the trait are not part of the question —
+        // `&Box<dyn Error>` with none refuses identically, and it is the `Box`
+        // layer that refuses — and only the two formatter traits forward here,
+        // because those are the box's impls this build lowers through the
+        // formatting machinery. `Error::source(&self.0)` stays refused, as rustc
+        // refuses it: its `impl<T: Error> Error for Box<T>` wants `T: Sized`.
+        let owning_object = matches!(self.representative(subject), Ty::Dyn { owned: true, .. });
+        let printable = owning_object || matches!(self.representative(subject), Ty::Int(_) | Ty::Bool | Ty::Char | Ty::Float(_) | Ty::Str | Ty::StrMut);
         if rest.len() != 1 || !printable {
             return Ok(None);
         }
@@ -17660,13 +17673,32 @@ self.is_place(base)
                 return Ok(None);
             }
         }
-        // The value is what the written `&` points at: `&v` prints `v`.
-        let lowered = match &receiver.kind {
-            ExprKind::Ref { inner, .. } => (**inner).clone(),
-            _ => receiver.clone(),
+        let (value, printed) = match owning_object {
+            // An owning object formats as the pair its reference points at, and
+            // borrowing it is the whole of the difference: reading the pair out as
+            // a value made the statement release an allocation the box still owned
+            // (`fmt/box_dyn_print_borrowed.rs` printed its line and then freed the
+            // block twice). The borrow note the check takes is the call's own, as
+            // the receiver's was above.
+            true => {
+                let borrows_before = self.borrows.len();
+                let reference = self.check_expr_temp_ok(receiver, None)?;
+                self.borrows.truncate(borrows_before);
+                let printed = borrowed_object(subject);
+                let pair = TExpr { ty: printed, span: receiver.span, kind: TExprKind::Deref(Box::new(reference)) };
+                (pair, printed)
+            }
+            // The value is what the written `&` points at: `&v` prints `v`.
+            false => {
+                let lowered = match &receiver.kind {
+                    ExprKind::Ref { inner, .. } => (**inner).clone(),
+                    _ => receiver.clone(),
+                };
+                let value = self.check_expr(&lowered, Some(subject))?;
+                (value, subject)
+            }
         };
-        let value = self.check_expr(&lowered, Some(subject))?;
-        let parts = self.fmt_parts(value, subject, debug, span)?;
+        let parts = self.fmt_parts(value, printed, debug, span)?;
         Ok(Some(TExpr {
             ty: Ty::Adt(result),
             span,
