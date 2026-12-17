@@ -4650,6 +4650,15 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
                     if let Some(item) = self.container_iter_item(self_ty) {
                         return vec![item];
                     }
+                    // rustc's blanket `impl<I: Iterator> IntoIterator for I` binds
+                    // this item to the iterator's own, so a type whose `Iterator`
+                    // row names one is answered by that row.
+                    if let Some(iterator) = self.traits.iter().find(|decl| decl.name == "Iterator").map(|decl| decl.def) {
+                        let from_row = self.assoc_bindings_at(store, self_ty, Some(iterator), name, args);
+                        if !from_row.is_empty() {
+                            return from_row;
+                        }
+                    }
                 }
                 // An element row carried out of line — a reference landed by a
                 // chain (`Vec<&i64>`), a container of containers — is named by the
@@ -4992,6 +5001,20 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
                 || matches!(ty, Ty::Vec { .. } | Ty::Array { .. })
                 || self.range_iter_item(ty).is_some()
                 || self.shipped_collection(ty))
+        {
+            return true;
+        }
+        // rustc's blanket `impl<I: Iterator> IntoIterator for I`: every iterator is
+        // one. `proc-macro2`'s `TokenStreamIter` implements `Iterator` and its
+        // `Debug` hands a copy to `DebugList::entries`, which asks this of it. The
+        // pin on `Item` is not read here, for the reason the shape test above
+        // does not read it: the item a bound names is checked where it is used.
+        if self.traits.iter().any(|decl| decl.def == trait_def && decl.name == "IntoIterator")
+            && self
+                .traits
+                .iter()
+                .find(|decl| decl.name == "Iterator")
+                .is_some_and(|iterator| self.bound_holds_in_with(store, ty, iterator.def, &[], &[]))
         {
             return true;
         }
