@@ -462,6 +462,10 @@ pub enum BTreeWalk {
     ValuesMut,
     /// `btree_map::IntoValues`: `V`, taken out of the table.
     IntoValues,
+    /// `btree_set::Iter`: `&T`. One parameter where the map's walks carry a key
+    /// and a value, because the set is that table with no value column — the
+    /// walk reads the key at the cursor and nothing else, exactly `Keys`.
+    SetIter,
 }
 
 /// Which column a walk reads.
@@ -23309,7 +23313,7 @@ self.is_place(base)
         if let Some((walk, walk_key, walk_value)) = self.btree_walk_of(receiver_expr.ty) {
             return self.check_btree_walk_method(receiver_expr, walk, walk_key, walk_value, name, args, span);
         }
-        if let Some(checked) = self.check_btreeset_method(receiver_expr.clone(), name, args, span) {
+        if let Some(checked) = self.check_btreeset_method(receiver_expr.clone(), name, args, expected, span) {
             return checked;
         }
         if let Some(checked) = self.check_hashset_method(receiver_expr.clone(), name, args, span) {
@@ -38474,7 +38478,7 @@ self.is_place(base)
                 if let Some(declared) = expected.map(|ty| self.representative(ty)) {
                     if let Some((BTreeWalk::Iter, want_key, want_value)) = self.btree_walk_of(declared) {
                         if want_key == self.representative(key) && want_value == self.representative(value) {
-                            return Some(Ok(self.btree_walk_value("Iter", place, Ty::Adt(def), key, value, false, span)));
+                            return Some(Ok(self.btree_walk_value("Iter", false, place, Ty::Adt(def), key, value, false, span)));
                         }
                     }
                 }
@@ -38511,7 +38515,7 @@ self.is_place(base)
                         }
                     }
                 }
-                Some(Ok(self.btree_walk_value(walk, place, Ty::Adt(def), key, value, own, span)))
+                Some(Ok(self.btree_walk_value(walk, false, place, Ty::Adt(def), key, value, own, span)))
             }
             other => {
                 refusal(self.diags, span, &format!("a `BTreeMap` method this build does not implement (`{other}`)"));
@@ -38520,21 +38524,28 @@ self.is_place(base)
         }
     }
 
-    /// The `btree_map::` walk named `walk`, built over a table that sits at `place`.
-    /// `own` is the owning walks' — `into_iter`/`into_values` — whose table the
-    /// caller gave up.
-    fn btree_walk_value(&mut self, walk: &str, place: TPlace, map_ty: Ty, key: Ty, value: Ty, own: bool, span: Span) -> TExpr {
-        let module = self.res.module_path(self.store, self.module, &["std".to_owned(), "collections".to_owned(), "btree_map".to_owned()], false, span).ok();
+    /// The walk named `walk`, built over a table that sits at `place`. `own` is the
+    /// owning walks' — `into_iter`/`into_values` — whose table the caller gave up.
+    ///
+    /// The walk's module is the table's: `btree_map` for the seven walks with a key
+    /// and a value, `btree_set` for the set's one, whose `Iter` takes the element
+    /// alone — the same struct shape (block, `at`, `end`) and the same `next`.
+    fn btree_walk_value(&mut self, walk: &str, set: bool, place: TPlace, table_ty: Ty, key: Ty, value: Ty, own: bool, span: Span) -> TExpr {
+        let module = self
+            .res
+            .module_path(self.store, self.module, &self.walk_module(set), false, span)
+            .ok();
         let template = module.and_then(|module| self.res.lookup_type(self.store, module, walk));
+        let args: Vec<Ty> = if set { vec![key] } else { vec![key, value] };
         let ty = template
-            .and_then(|template| self.res.instantiate(&mut *self.store, template, &[key, value]))
+            .and_then(|template| self.res.instantiate(&mut *self.store, template, &args))
             .map(Ty::Adt)
             .unwrap_or(Ty::Unit);
-        let _ = (map_ty, own);
+        let _ = (table_ty, own);
         TExpr { ty, span, kind: TExprKind::BTreeWalkNew { map: place } }
     }
 
-    /// The seven `btree_map::` walks this build declares, by the names rustc spells
+    /// The seven `btree_map::` walks and the set's one, by the names rustc spells
     /// them, with the map's key and value. `None` for anything else — the module is
     /// what tells a walk apart from a `HashMap`'s iterator or a crate's own `Iter`.
     fn btree_walk_of(&mut self, ty: Ty) -> Option<(BTreeWalk, Ty, Ty)> {
@@ -38543,7 +38554,18 @@ self.is_place(base)
         // does. The module is what tells a walk apart from a crate's own `Iter` or a
         // hash table's, and it is the nested module's full path.
         let (template, args) = self.res.shape_of(self.representative(ty))?;
-        if self.res.module_name(self.res.module_of(template)) != "std::collections::btree_map" {
+        let module = self.res.module_name(self.res.module_of(template));
+        if module == "std::collections::btree_set" {
+            // One parameter, so one answer: `btree_set::Iter<'a, T>` hands out
+            // `&T`, and the second slot is the same type because a set has no
+            // second column for it to differ from.
+            if self.store.def_name(template)? != "Iter" {
+                return None;
+            }
+            let elem = *args.last()?;
+            return Some((BTreeWalk::SetIter, elem, elem));
+        }
+        if module != "std::collections::btree_map" {
             return None;
         }
         let walk = match self.store.def_name(template)? {
@@ -38586,7 +38608,9 @@ self.is_place(base)
                 let (item, elem) = pair(self.store, key, value);
                 Some((item, Ty::Option { elem }))
             }
-            BTreeWalk::Keys => {
+            // `Keys` and the set's walk are one shape: the key column, by
+            // reference, and an `Option` that is the reference itself.
+            BTreeWalk::Keys | BTreeWalk::SetIter => {
                 let elem = key_elem?;
                 Some((crate::iter::reference_to(self.store, elem, false), Ty::OptRef { elem, mutable: false, raw: false }))
             }
@@ -38638,9 +38662,9 @@ self.is_place(base)
             place.projections.push(TProjection::Field(index));
             TExpr { ty: usize_ty, span, kind: TExprKind::Read { place } }
         };
-        // The map the walk reads is `BTreeMap<K, V>` for this walk's two
-        // parameters, which is what an entry read names its table by.
-        let Some(map_ty) = self.btree_map_of(key, value, span) else { return Err(()) };
+        // The table the walk reads: `BTreeMap<K, V>` for the map's walks, and
+        // `BTreeSet<T>` for the set's, which is what an entry read names it by.
+        let Some(map_ty) = self.btree_table_of(walk, key, value, span) else { return Err(()) };
         if name == "len" || name == "size_hint" {
             // `end - at`: the entries between the two cursors are the ones left.
             let end = field(2);
@@ -38694,7 +38718,7 @@ self.is_place(base)
             kind: TExprKind::BTreeWalkEntry { walk: place.clone(), map_ty, index: Box::new(index.clone()), column, take },
         };
         let item_expr = match walk {
-            BTreeWalk::Keys => entry(item_ty, BTreeColumn::Key),
+            BTreeWalk::Keys | BTreeWalk::SetIter => entry(item_ty, BTreeColumn::Key),
             BTreeWalk::Values | BTreeWalk::ValuesMut | BTreeWalk::IntoValues => entry(item_ty, BTreeColumn::Value),
             BTreeWalk::Iter | BTreeWalk::IterMut | BTreeWalk::IntoIter => {
                 let Ty::Tuple(row) = self.representative(item_ty) else {
@@ -38723,6 +38747,26 @@ self.is_place(base)
 
     /// `BTreeMap<K, V>` for a walk's two parameters: the table a walk reads, which
     /// an entry read names its widths by.
+    /// The module a walk's name lives in: `btree_map` for the seven with a key and
+    /// a value, `btree_set` for the set's one.
+    fn walk_module(&self, set: bool) -> Vec<String> {
+        let module = if set { "btree_set" } else { "btree_map" };
+        ["std", "collections", module].map(str::to_owned).to_vec()
+    }
+
+    /// The table a walk reads, by the walk: a set's is one parameter and a map's
+    /// is two. Both are the prelude's declarations under `std::collections`, and a
+    /// walk of one spells its own table for the entry read it lowers to.
+    fn btree_table_of(&mut self, walk: BTreeWalk, key: Ty, value: Ty, span: Span) -> Option<Ty> {
+        if walk != BTreeWalk::SetIter {
+            return self.btree_map_of(key, value, span);
+        }
+        let collections = self.res.module_path(self.store, self.module, &["std".to_owned(), "collections".to_owned()], false, span).ok()?;
+        let template = self.res.lookup_type(self.store, collections, "BTreeSet")?;
+        let def = self.res.instantiate(&mut *self.store, template, &[key])?;
+        Some(Ty::Adt(def))
+    }
+
     fn btree_map_of(&mut self, key: Ty, value: Ty, span: Span) -> Option<Ty> {
         let collections = self.res.module_path(self.store, self.module, &["std".to_owned(), "collections".to_owned()], false, span).ok()?;
         let template = self.res.lookup_type(self.store, collections, "BTreeMap")?;
@@ -38739,6 +38783,7 @@ self.is_place(base)
         receiver_expr: TExpr,
         name: &str,
         args: &[ExprTree],
+        expected: Option<Ty>,
         span: Span,
     ) -> Option<Result<TExpr, ()>> {
         let base_ty = match &receiver_expr.kind {
@@ -38870,6 +38915,18 @@ self.is_place(base)
             "iter" => {
                 if !arity(0, self) {
                     return Some(Err(()));
+                }
+                // A position that names `btree_set::Iter<T>` gets the walk — the
+                // table, the range and a `next` — which is what `quote` asks for
+                // when it writes one as an associated type's value. Every other
+                // position keeps the borrow a `for` loop walks, the same split
+                // `BTreeMap::iter` makes.
+                if let Some(declared) = expected.map(|ty| self.representative(ty)) {
+                    if let Some((BTreeWalk::SetIter, want_elem, _)) = self.btree_walk_of(declared) {
+                        if want_elem == self.representative(elem) {
+                            return Some(Ok(self.btree_walk_value("Iter", true, place, Ty::Adt(def), elem, elem, false, span)));
+                        }
+                    }
                 }
                 let ty = Ty::Ref { def, mutable: false };
                 Some(Ok(TExpr { ty, span, kind: TExprKind::BTreeSetIter { set: place, set_ty: Ty::Adt(def) } }))
