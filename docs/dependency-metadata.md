@@ -20,7 +20,7 @@ readable when it goes wrong: a build that cannot read a dependency names the
 record it stopped at, and a byte dump names nothing.
 
 ```
-BUSTYMETA10
+BUSTYMETA11
 crate	dep
 fn	origin	busty_dep_<hash>_55		Point
 fn	add	busty_dep_<hash>_58	i64,i64	i64
@@ -57,7 +57,22 @@ Each `fn` record is the path a dependent spells, the **symbol** the dependency
 exported, and the registered signature. Types are one token each (`i64`, `str`,
 `[u8]`, `[mut u8]`, `Vec<T>`, `Option<T>`, `[T;N]`, `&a::B`, `a::B`). `struct` and
 `enum` records carry field names, types and visibility so a dependent can build a
-local def row, layout and field table.
+local def row, layout and field table, and — since `BUSTYMETA11` — the
+declaration's **parameters** between the symbol and the first variant: one field,
+`|`-joined, `-` for a parameter that declares no default and the default's own
+spelling for one that does.
+
+```
+struct	Impossible	busty_dep_<hash>_67	-|-	Impossible{-t=param:0|-e=param:1}
+```
+
+A field whose type is one of those parameters is spelled `param:<position>` rather
+than `opaque:<size>/<align>`, so a dependent's instantiation is that declaration's
+shape and not its parameters' widest: `Impossible<u8, u8>` is two bytes because its
+two fields are its two parameters. The opaque spelling keeps its own job — a field
+whose type the image cannot spell at all — and the parameter list is what an
+`E0107` is answered from, so a dependent writing the wrong number of arguments is
+told the number the declaration declares.
 
 The symbol is in the image because it cannot be derived: it is
 `busty_<artifact stem>_<def>`, and `<def>` belongs to the compilation that produced

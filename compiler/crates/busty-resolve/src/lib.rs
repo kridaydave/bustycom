@@ -8342,6 +8342,34 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
                 res.unit_structs.push(def);
             }
             res.set_adt(def, adt);
+            // The parameters the declaration writes, so a dependent is held to
+            // rustc's arity: `dep::Impossible<u8, Error>` is two arguments because
+            // the library declared two. Each is a position and, where the image
+            // spelled one, the default a use may leave out. What the parameter
+            // *is* inside the library is not in the image — a foreign generic's
+            // members arrive as their layout — so the name here is the position's
+            // own and never a type a dependent could write.
+            if !structure.params.is_empty() {
+                let mut params = Vec::with_capacity(structure.params.len());
+                for (at, default) in structure.params.iter().enumerate() {
+                    let default = default.as_ref().and_then(|ty| resolve_meta_ty(store, ty, &adts, &mut opaques));
+                    params.push(GenericParam {
+                        name: format!("P{at}"),
+                        bounds: Vec::new(),
+                        markers: Vec::new(),
+                        call: None,
+                        assoc: Vec::new(),
+                        applied: Vec::new(),
+                        higher_ranked: Vec::new(),
+                        subject: Vec::new(),
+                        is_const: false,
+                        const_ty: None,
+                        default,
+                        span: Span::DUMMY,
+                    });
+                }
+                res.push_params(def, params);
+            }
         }
         for function in &krate.fns {
             let Some((module_path, name)) = split_item_path(&function.path) else {
@@ -9064,6 +9092,9 @@ fn resolve_meta_ty(
             None => FloatTy::from_name(name).map(Ty::Float),
         },
         MetaTy::Adt(path) => adts.get(path).copied().map(Ty::Adt),
+        // A position in the declaration the record describes: the instance's
+        // argument, resolved where the instance is built.
+        MetaTy::Param(at) => Some(Ty::Param(*at)),
         MetaTy::Ref { path, mutable } => adts.get(path).copied().map(|def| Ty::Ref { def, mutable: *mutable }),
         MetaTy::Slice { elem, mutable } => Some(Ty::Slice { elem: resolve_elem_ty(store, elem, adts, opaques)?, mutable: *mutable }),
         MetaTy::Array { elem, len } => Some(Ty::Array { elem: resolve_elem_ty(store, elem, adts, opaques)?, len: *len }),
