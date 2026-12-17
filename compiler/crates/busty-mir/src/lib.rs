@@ -263,6 +263,10 @@ pub enum Statement {
     /// One element released where it stands: `v.retain`'s other step. Its bytes
     /// stay in the buffer, past whatever length the walk has written.
     ElementDrop { base: Place, index: Operand, elem: ElemTy },
+    /// `v.drain(..)`: every live element moves into `dest`, in order, and `base`'s
+    /// length becomes zero with its buffer still its own. The destination's
+    /// capacity is the source's length, taken before this statement runs.
+    VecDrain { base: Place, dest: Place, elem: ElemTy },
     /// A vector's length written directly: the count a compaction keeps, so a
     /// destructor that panics leaves the vector describing the survivors alone.
     SetVecLen { base: Place, value: Operand },
@@ -790,6 +794,7 @@ pub fn callees(mir: &MirBody) -> Vec<DefId> {
                 Statement::ElementMove { from, to, .. } => vec![from, to],
                 Statement::ElementDrop { index, .. } => vec![index],
                 Statement::SetVecLen { value, .. } => vec![value],
+                Statement::VecDrain { .. } => Vec::new(),
                 Statement::VecExtend { .. } | Statement::VecSort { .. } => Vec::new(),
                 Statement::Clear { .. }
                 | Statement::DropVec { .. }
@@ -2681,6 +2686,25 @@ impl Builder<'_> {
         Ok(Operand::Unit)
     }
 
+    /// `v.drain(..)`: the whole live run of elements moved into a vector of its
+    /// own, and the receiver left empty with its buffer intact — the capacity
+    /// rustc's own `drain` keeps, which a later `push` reuses.
+    ///
+    /// The destination's capacity is taken from the length before any of the run
+    /// moves, so the transfer inside the statement needs no growth and can be one
+    /// copy of the run; what makes it a move is the source's length going to zero,
+    /// which is the only thing that says an element is anyone's. No destructor runs
+    /// between the two, so a panic cannot leave an element owned by both.
+    fn lower_vec_drain(&mut self, base: &TPlace, elem: ElemTy) -> Result<Operand, ()> {
+        let place = self.place(base);
+        let count = self.temp(Ty::Int(IntTy::Usize));
+        self.assign(count, Rvalue::Len(place.clone()));
+        let dest = self.temp(Ty::Vec { elem });
+        self.assign(dest, Rvalue::VecWithCapacity { elem, cap: Operand::Copy(count) });
+        self.emit(Statement::VecDrain { base: place, dest: Place { local: dest, projections: Vec::new() }, elem });
+        Ok(Operand::Copy(dest))
+    }
+
     /// Point a vector's cursor at the first element its release still owns: 0 for
     /// the whole live length, and the count a by-value `for` had taken when the
     /// release is only its untouched tail.
@@ -3366,6 +3390,7 @@ impl Builder<'_> {
                 Ok(Operand::Unit)
             }
             TExprKind::VecRetain { base, predicate, elem } => self.lower_vec_retain(base, predicate, *elem),
+            TExprKind::VecDrain { base, elem } => self.lower_vec_drain(base, *elem),
             TExprKind::OptionTag { value, negated } => {
                 // `w.upgrade().is_some()` reads the tag of a value this statement
                 // built. Everything but the tag is still here, and when the
@@ -8647,6 +8672,7 @@ pub fn borrow_check(mir: &mut MirBody, diags: &mut Diags) -> bool {
                     read.push(base.local);
                     read.extend(operand_local(value));
                 }
+                Statement::VecDrain { base, .. } => read.push(base.local),
             }
             for local in read {
                 if local.0 >= locals {

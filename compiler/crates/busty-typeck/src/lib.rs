@@ -204,9 +204,8 @@ const UNIMPLEMENTED_OPTION_METHODS: [&str; 15] = [
     "copied",
 ];
 
-const UNIMPLEMENTED_VEC_METHODS: [&str; 10] = [
+const UNIMPLEMENTED_VEC_METHODS: [&str; 9] = [
     "resize",
-    "drain",
     "split_off",
     "get_mut",
     "as_mut_slice",
@@ -708,6 +707,11 @@ pub enum TExprKind {
     /// ones it answers `true` for close up behind the walk, and the rest are
     /// released where they stand.
     VecRetain { base: TPlace, predicate: Box<TExpr>, elem: ElemTy },
+    /// `v.drain(..)`: every live element moves out, in order, and the length
+    /// becomes zero with the buffer still the vector's — rustc's documented "the
+    /// capacity of the vector is unchanged". What the call answers is the sequence
+    /// those elements are, read the way a materialised iterator is read.
+    VecDrain { base: TPlace, elem: ElemTy },
     /// `Some(value)`: the tag set and the payload written.
     Some(Box<TExpr>),
     /// `None`: the tag alone. The payload's type is the option's.
@@ -2553,6 +2557,7 @@ fn shift_expr(expr: &mut TExpr) {
             shift_place(base);
             shift_expr(predicate);
         }
+        TExprKind::VecDrain { base, .. } => shift_place(base),
         TExprKind::OptionTag { value, .. } => shift_expr(value),
         TExprKind::OptionOrElse { option, closure } => {
             shift_expr(option);
@@ -3686,7 +3691,7 @@ fn container_method(name: &str, item: &str) -> Option<ContainerReceiver> {
         "Vec" => match item {
             "len" | "is_empty" | "capacity" | "as_slice" => Some(Shared),
             "push" | "pop" | "clear" | "reserve" | "truncate" | "insert" | "remove" | "retain"
-            | "dedup" => Some(Exclusive),
+            | "dedup" | "drain" => Some(Exclusive),
             _ => None,
         },
         "String" => match item {
@@ -19059,7 +19064,7 @@ self.is_place(base)
                 let arity = match name {
                     "push" => 1,
                     "len" | "capacity" | "pop" | "next_back" | "clear" | "is_empty" | "dedup" => 0,
-                    "reserve" | "truncate" | "remove" | "retain" => 1,
+                    "reserve" | "truncate" | "remove" | "retain" | "drain" => 1,
                     "swap" | "insert" => 2,
                     _ => usize::MAX,
                 };
@@ -19262,6 +19267,24 @@ self.is_place(base)
                             span,
                             kind: TExprKind::VecRetain { base: place, predicate: Box::new(predicate), elem },
                         });
+                    }
+                    // `v.drain(..)`: rustc's `drain` takes a range, and the one this
+                    // build lowers names every element — the form that leaves nothing
+                    // behind to shift. A narrower range keeps a tail that has to close
+                    // up behind the hole, which no call reaches yet, so it is refused
+                    // by name rather than drained as if it were the whole vector.
+                    "drain" => {
+                        writer(self)?;
+                        let whole = matches!(&args[0].kind, ExprKind::Range { start: None, end: None, .. });
+                        if !whole {
+                            refusal(
+                                self.diags,
+                                span,
+                                "`drain` of a range narrower than the whole vector (this build lowers `drain(..)`, which hands every element back and empties the vector)",
+                            );
+                            return Err(());
+                        }
+                        return Ok(TExpr { ty: Ty::Vec { elem }, span, kind: TExprKind::VecDrain { base: place, elem } });
                     }
                     "dedup" => {
                         writer(self)?;
@@ -41895,6 +41918,7 @@ impl Finalize<'_> {
             TExprKind::VecTruncate { len, .. } => self.expr(len, false),
             TExprKind::VecDedup { .. } => {}
             TExprKind::VecRetain { predicate, .. } => self.expr(predicate, false),
+            TExprKind::VecDrain { .. } => {}
             TExprKind::DequeNew { capacity, .. } => {
                 if let Some(capacity) = capacity.as_mut() {
                     self.expr(capacity, false);
