@@ -1,0 +1,13 @@
+[package]
+name = "qualified_path_method_crosses"
+version = "0.0.0"
+edition = "2024"
+
+[[bin]]
+name = "qualified_path_method_crosses"
+path = "main.rs"
+
+[dependencies]
+helper = { path = "helper" }
+
+[workspace]
