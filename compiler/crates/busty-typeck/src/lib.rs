@@ -13525,7 +13525,7 @@ self.is_place(base)
             if self.lookup_local(name).is_some() || self.captured_name(name) {
                 let callee_expr = ExprTree {
                     span: callee_span,
-                    kind: ExprKind::Path(Box::new(PathExpr { segments: callee.to_vec(), span: callee_span })),
+                    kind: ExprKind::Path(Box::new(PathExpr { segments: callee.to_vec(), type_args: Vec::new(), span: callee_span })),
                 };
                 // The callee is checked here rather than through `check_expr`, so a
                 // local that is both a value and a type name still calls its value.
@@ -14039,7 +14039,7 @@ self.is_place(base)
                     }
                     let callee_expr = ExprTree {
                         span: callee_span,
-                        kind: ExprKind::Path(Box::new(PathExpr { segments: callee.to_vec(), span: callee_span })),
+                        kind: ExprKind::Path(Box::new(PathExpr { segments: callee.to_vec(), type_args: Vec::new(), span: callee_span })),
                     };
                     return self.check_value_call(&callee_expr, args, span);
                 };
@@ -14221,7 +14221,7 @@ self.is_place(base)
             }
             let callee_expr = ExprTree {
                 span: callee_span,
-                kind: ExprKind::Path(Box::new(PathExpr { segments: vec![callee.to_owned()], span: callee_span })),
+                kind: ExprKind::Path(Box::new(PathExpr { segments: vec![callee.to_owned()], type_args: Vec::new(), span: callee_span })),
             };
             return self.check_value_call(&callee_expr, args, span);
         };
@@ -14433,6 +14433,41 @@ self.is_place(base)
             return Err(());
         }
         Ok(settled)
+    }
+
+    /// `f::<T>` used as a value rather than called: the instantiation the written
+    /// arguments name, as a def of its own.
+    ///
+    /// A function item's address is one address, so a generic function has none
+    /// until its parameters are settled; the turbofish is what settles them here
+    /// and the clone def is what the address belongs to. Every parameter has to be
+    /// written — there are no argument types to infer the rest from, and rustc's
+    /// own E0107 is the answer to a short or long list. A bound the instantiation
+    /// breaks is reported where it is written, as it is at a call. The neighbouring
+    /// [`instantiated_fn_item`] is the road a position with no turbofish takes,
+    /// where the expected type names the parameters instead.
+    fn instantiate_value_item(&mut self, def: DefId, written: &[TySrc], owner: &str, span: Span) -> Option<DefId> {
+        let params = self.res.params(def).to_vec();
+        if written.len() != params.len() {
+            self.diags.error(
+                Code::GENERIC_ARGS,
+                span,
+                format!(
+                    "this function takes {} type argument{} but {} {} supplied",
+                    params.len(),
+                    if params.len() == 1 { "" } else { "s" },
+                    written.len(),
+                    if written.len() == 1 { "was" } else { "were" }
+                ),
+            );
+            return None;
+        }
+        let mut inst: Vec<Ty> = Vec::with_capacity(written.len());
+        for (src, slot) in written.iter().zip(params.iter()) {
+            inst.push(self.arg_of(src, slot, owner, span)?);
+        }
+        let inst: Vec<Ty> = inst.iter().map(|ty| self.settled(*ty)).collect();
+        self.instantiate_checked(def, &inst, span)
     }
 
     /// Whether a call is one of the constructors this build reads itself rather
@@ -26937,7 +26972,7 @@ self.is_place(base)
         let iter_span = iter.span;
         let iter_path = ExprTree {
             span: iter_span,
-            kind: ExprKind::Path(Box::new(PathExpr { segments: vec![iter_name.to_owned()], span: iter_span })),
+            kind: ExprKind::Path(Box::new(PathExpr { segments: vec![iter_name.to_owned()], type_args: Vec::new(), span: iter_span })),
         };
         // The loop's own iterator: the value itself, or — for a `Rev<I>` — the `I` it
         // wraps, which is the one `next_back` is a method of.
@@ -27078,7 +27113,7 @@ self.is_place(base)
         let item_name = "<the item of this for loop>";
         let read = |name: &str| ExprTree {
             span,
-            kind: ExprKind::Path(Box::new(PathExpr { segments: vec![name.to_owned()], span })),
+            kind: ExprKind::Path(Box::new(PathExpr { segments: vec![name.to_owned()], type_args: Vec::new(), span })),
         };
         let next_call = ExprTree {
             span,
@@ -27249,7 +27284,7 @@ self.is_place(base)
         let item = "<the item this extend absorbs>";
         let read_item = ExprTree {
             span,
-            kind: ExprKind::Path(Box::new(PathExpr { segments: vec![item.to_owned()], span })),
+            kind: ExprKind::Path(Box::new(PathExpr { segments: vec![item.to_owned()], type_args: Vec::new(), span })),
         };
         let pushed = ExprTree {
             span,
@@ -28248,7 +28283,7 @@ self.is_place(base)
         let item = "<the item of this for loop>";
         let read = ExprTree {
             span,
-            kind: ExprKind::Path(Box::new(PathExpr { segments: vec![item.to_owned()], span })),
+            kind: ExprKind::Path(Box::new(PathExpr { segments: vec![item.to_owned()], type_args: Vec::new(), span })),
         };
         let destructured = ExprTree {
             span,
@@ -29527,7 +29562,7 @@ self.is_place(base)
             }
             let hidden = ExprTree {
                 span: param.span,
-                kind: ExprKind::Path(Box::new(PathExpr { segments: vec![local_name], span: param.span })),
+                kind: ExprKind::Path(Box::new(PathExpr { segments: vec![local_name], type_args: Vec::new(), span: param.span })),
             };
             let init = match deref {
                 true => ExprTree { span: param.span, kind: ExprKind::Unary(UnOp::Deref, Box::new(hidden)) },
@@ -29945,7 +29980,7 @@ self.is_place(base)
     /// expression a call's `Fn(..)` bound has to instantiate.
     fn names_generic_fn(&mut self, arg: &ExprTree) -> bool {
         let ExprKind::Path(payload) = &arg.kind else { return false };
-        let PathExpr { segments, span } = &**payload;
+        let PathExpr { segments, span, .. } = &**payload;
         let def = match segments.as_slice() {
             [name] => self.lookup_value(name),
             _ => self.try_value_path(segments, *span),
@@ -37696,8 +37731,40 @@ self.function_item_of(segments)
                 (Ty::Tuple(self.store.intern_tuple(&members)), TExprKind::Tuple(checked))
             }
             ExprKind::Path(payload) => {
-                let PathExpr { segments, .. } = &**payload;
+                let PathExpr { segments, type_args, .. } = &**payload;
 {
+                // A turbofish in value position names one instantiation of a
+                // generic function and nothing else: a local, a variant, a constant
+                // and a tuple struct's constructor have no parameters to settle, and
+                // reading the written types as decoration would compile
+                // `let f = 3; f::<u8>` (rustc's E0109) and `None::<u8>` at an
+                // `Option<String>` (its E0308). One rule, ahead of every arm below
+                // that would otherwise answer without it.
+                if !type_args.is_empty() {
+                    let generic = match segments.len() {
+                        1 => {
+                            let name = &segments[0];
+                            self.lookup_local(name).is_none()
+                                && self
+                                    .lookup_value(name)
+                                    .is_some_and(|def| self.res.sig(def).is_some() && !self.res.params(def).is_empty())
+                        }
+                        _ => self
+                            .try_value_path(segments, span)
+                            .is_some_and(|def| self.res.sig(def).is_some() && !self.res.params(def).is_empty()),
+                    };
+                    if !generic {
+                        refusal(
+                            self.diags,
+                            span,
+                            &format!(
+                                "the path `{}::<…>` (type arguments where the name is not a generic function)",
+                                segments.join("::")
+                            ),
+                        );
+                        return Err(());
+                    }
+                }
                 // `None` is the built-in option's other constructor, and its
                 // payload's type is the expected one's.
                 if segments.len() == 1
@@ -37746,9 +37813,16 @@ self.function_item_of(segments)
                             // name. `m::S` and `S` therefore answer the same thing.
                             if self.res.adt(value).is_none() && self.res.sig(value).is_some() {
                                 // `m::helper` as a value: the function itself, or —
-                                // where it is generic — the instantiation the expected
-                                // type names, exactly as the bare spelling reads it.
+                                // where it is generic — the instantiation the written
+                                // turbofish names, or the one the expected type names,
+                                // exactly as the bare spelling reads it.
                                 if !self.res.params(value).is_empty() {
+                                    if !type_args.is_empty() {
+                                        let Some(clone) = self.instantiate_value_item(value, type_args, &written, span) else {
+                                            return Err(());
+                                        };
+                                        return Ok(TExpr { ty: Ty::FnItem(clone), span, kind: TExprKind::FnItem(clone) });
+                                    }
                                     match self.instantiated_fn_item(value, expected, span) {
                                         Ok(Some(clone)) => {
                                             return Ok(TExpr { ty: Ty::FnItem(clone), span, kind: TExprKind::FnItem(clone) });
@@ -38058,32 +38132,30 @@ self.function_item_of(segments)
                             self.res.app(adt_def, inst.clone())
                         };
                         (ty, TExprKind::Struct { def: adt_def, inst, variant: None, fields: Vec::new() })
-                    } else if let Some(def) = self
-                        .lookup_value(&name)
-                        .filter(|def| self.res.sig(*def).is_some())
-                        .filter(|def| self.res.params(*def).is_empty())
-                    {
+                    } else if let Some(def) = self.lookup_value(&name).filter(|def| self.res.sig(*def).is_some()) {
                         // `let f = helper;` — a function item used as a value. Its
                         // type is the function's own and its value is its address.
-                        (Ty::FnItem(def), TExprKind::FnItem(def))
-                    } else if let Some(def) = self
-                        .lookup_value(&name)
-                        .filter(|def| self.res.sig(*def).is_some())
-                    {
-                        // `let f: fn(u32) -> u32 = generic_fn;` — a generic function
-                        // whose instantiation the expected type names. One address
-                        // is one instantiation's, so a position that pins every
-                        // parameter takes that address and a position that pins none
-                        // is rustc's `type annotations needed` rather than a value
-                        // this build invents.
-                        match self.instantiated_fn_item(def, expected, span) {
-                            Ok(Some(clone)) => (Ty::FnItem(clone), TExprKind::FnItem(clone)),
-                            Ok(None) => {
-                                let params = self.params_named(def);
-                                refusal_unpinned(self.diags, span, &name, &params);
-                                return Err(());
+                        // `helper::<T>` names one instantiation of a generic one: the
+                        // written arguments settle every parameter, and that
+                        // instantiation is a def whose address this is. With no
+                        // turbofish the position is what names it, and a position that
+                        // pins none is rustc's `type annotations needed` rather than a
+                        // value this build invents.
+                        if !type_args.is_empty() {
+                            let Some(clone) = self.instantiate_value_item(def, type_args, &name, span) else { return Err(()) };
+                            (Ty::FnItem(clone), TExprKind::FnItem(clone))
+                        } else if self.res.params(def).is_empty() {
+                            (Ty::FnItem(def), TExprKind::FnItem(def))
+                        } else {
+                            match self.instantiated_fn_item(def, expected, span) {
+                                Ok(Some(clone)) => (Ty::FnItem(clone), TExprKind::FnItem(clone)),
+                                Ok(None) => {
+                                    let params = self.params_named(def);
+                                    refusal_unpinned(self.diags, span, &name, &params);
+                                    return Err(());
+                                }
+                                Err(()) => return Err(()),
                             }
-                            Err(()) => return Err(()),
                         }
                     } else if let Some(value) = self.const_param_value(&name) {
                         // `N` as a value: the instantiation's own constant, of the

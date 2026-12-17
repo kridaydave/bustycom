@@ -1536,11 +1536,15 @@ impl<'a> Parser<'a> {
             });
         }
         let span = self.span_from(start);
-        // A path with type arguments but no call is a shape this build refuses.
-        if !last_args.is_empty() || !leading_arg_lists.is_empty() {
+        // `f::<T>` with no call: the written arguments name one instantiation, and
+        // that instantiation is the value — an item's address, or the argument a
+        // call later takes. Arguments on an *earlier* segment (`Vec::<u8>::new`)
+        // name a template on the way to an associated item, which is a different
+        // shape and stays refused.
+        if !leading_arg_lists.is_empty() {
             return Ok(ExprTree { span, kind: ExprKind::Unsupported(format!("the path `{}`", segments.join("::"))) });
         }
-        Ok(ExprTree { span, kind: ExprKind::Path(Box::new(PathExpr { segments, span })) })
+        Ok(ExprTree { span, kind: ExprKind::Path(Box::new(PathExpr { segments, type_args: last_args, span })) })
     }
 
     /// Read a dotted path, collecting per-segment turbofish arguments. Returns the
@@ -2034,7 +2038,7 @@ impl<'a> Parser<'a> {
             } else {
                 let value = ExprTree {
                     span: name_span,
-                    kind: ExprKind::Path(Box::new(PathExpr { segments: vec![field_name_text(&field)], span: name_span })),
+                    kind: ExprKind::Path(Box::new(PathExpr { segments: vec![field_name_text(&field)], type_args: Vec::new(), span: name_span })),
                 };
                 if !gated_out {
                     fields.push((field, value, self.span_from(field_start)));
@@ -2864,7 +2868,7 @@ impl<'a> Parser<'a> {
                     let span = self.span_from(start);
                     return Ok(ArrayLen::Expr(Box::new(ExprTree {
                         span,
-                        kind: ExprKind::Path(Box::new(PathExpr { segments, span })),
+                        kind: ExprKind::Path(Box::new(PathExpr { segments, type_args: Vec::new(), span })),
                     })));
                 }
                 let self_ty = if head == "Self" { TySrc::Named("Self".to_owned()) } else { named_ty(&head) };
