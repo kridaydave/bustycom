@@ -8846,7 +8846,12 @@ fn publish_reexports(
                     // tree. A dependency's own item has no path in that tree, and is
                     // withheld by name — the crate does export it, and dropping it
                     // would leave a dependent with `E0432` for a name rustc resolves.
-                    match shipped_path(res, store, *def) {
+                    // Only the surface the compiler *splices* into every crate is a
+                    // path a dependent is sure to have. An item another crate's image
+                    // put here has a path through that image, which this crate's
+                    // reader cannot walk for a name it does not itself declare.
+                    let spliced = store.defs.get(*def as usize).is_some_and(|row| preludes.contains(&row.file));
+                    match shipped_path(res, store, *def).filter(|_| spliced) {
                         Some(target) => index.reexports.push(busty_meta::MetaReexport { path, target: format!("::{target}") }),
                         None => index.opaque.push(busty_meta::MetaOpaque { path, shape: busty_meta::MetaShape::Foreign }),
                     }

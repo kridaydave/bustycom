@@ -1727,6 +1727,34 @@ fn a_reexport_of_another_crates_item_is_refused_by_name() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A `pub use` of a type the **compiler ships** is one every crate this build
+/// compiles already has: the image carries the absolute path rather than the
+/// declaration, and the dependent walks it in its own tree. serde_core's
+/// `__private::Result` is `pub use crate::lib::result::Result`, re-exported out of
+/// `std::result`, and 147 of serde_json's errors were one return type that named it
+/// through `::serde_core`.
+#[test]
+fn a_reexported_shipped_type_crosses_the_image() {
+    let dir = scratch("reexport-shipped");
+    compile_dependency(
+        &dir,
+        "pub mod private {\n    pub use ::std::result::Result;\n}\n\
+         pub fn half(x: u8) -> u8 { x / 2 }\n",
+    );
+    let (code, stderr) = compile_dependent(
+        &dir,
+        "trait Packed<'a> { type E; }\n\
+         struct N;\n\
+         impl<'a> Packed<'a> for N { type E = u8; }\n\
+         fn seven<'a>(_n: &N) -> ::dep::private::Result<u8, <N as Packed<'a>>::E> { Ok(dep::half(14)) }\n\
+         fn main() { println!(\"{:?}\", seven(&N)); }\n",
+    );
+    assert_eq!(code, Some(0), "a re-exported shipped type is nameable:\n{stderr}");
+    let output = Command::new(dir.join("out").join("app")).output().expect("the program runs");
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "Ok(7)\n", "the value crosses");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A `main` that returns a `Result`: rustc ends such a program through
 /// `impl<E: Debug> Termination for Result<(), E>` — the body runs, and an `Err`
 /// is printed as `Error: {e:?}` on stderr with status 1. Both arms are pinned
