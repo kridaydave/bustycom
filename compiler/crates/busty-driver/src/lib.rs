@@ -105,6 +105,11 @@ pub fn install_ice_hook() {
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         previous(info);
+        // `process::exit` runs no destructors and the release profile aborts a
+        // panic before any could run, so the scratch directory a build was
+        // writing its objects into is taken back by hand: a crash must leave no
+        // object behind for a later link to find.
+        pipeline::discard_object_scratch();
         let _ = std::io::stdout().flush();
         let _ = std::io::stderr().flush();
         std::process::exit(Status::Ice.code());

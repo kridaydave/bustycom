@@ -48,9 +48,10 @@ what makes the arms agree on the one thing this build documents: it wraps on
 overflow and says so at compile time. Without it, every overflowing program
 would diverge on the known gap and hide the unknown ones.
 
-Every program is copied into a scratch directory before it is compiled, because
-`bustc` writes `busty_out.objN/` beside its input -- an artefact gitignored into
-invisibility that makes the next `conformance.py --gate` fail the whole run with
+Every program is copied into a scratch directory before it is compiled. A per-item
+object now goes to a private directory under the temp directory, but a `bustc` old
+enough to write `busty_out.objN/` beside its input leaves an artefact gitignored into
+invisibility, and that makes the next `conformance.py --gate` fail the whole run with
 `cannot be read as UTF-8 source`. The run asserts afterwards that the corpus
 directory gained no such directory.
 
