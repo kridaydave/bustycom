@@ -1200,6 +1200,9 @@ impl<'a> Parser<'a> {
                         Ok(value) => args.push(TySrc::Const(value)),
                         Err(_) => return Err(Refusal { span: expr.span, message: "a constant this build cannot hold".to_owned() }),
                     },
+                    // A `bool` const parameter's argument: `false` is the value zero,
+                    // which is what the slot stands for in the instantiation.
+                    ExprKind::Bool(value) => args.push(TySrc::Const(u64::from(*value))),
                     _ => match const_arg_from_tree(&expr) {
                         Some(folded) => args.push(TySrc::ConstExpr(Box::new(folded))),
                         None => {
@@ -1233,6 +1236,12 @@ impl<'a> Parser<'a> {
         }
         match self.cur().kind {
             Kind::Int => true,
+            // `true` and `false` are identifiers to this lexer and const arguments
+            // to rustc: `syn` classifies a literal as `GenericArgument::Const` by
+            // its leading token, so a bool belongs here and not in the type arm.
+            // Read as a type it was a path named `true`, which refused every
+            // `HasIterator<true>` in `quote`.
+            Kind::Ident => matches!(self.text(self.cur()), "true" | "false"),
             Kind::Punct => matches!(self.text(self.cur()), "-" | "!") && foldable(self, self.pos + 1),
             _ => false,
         }
