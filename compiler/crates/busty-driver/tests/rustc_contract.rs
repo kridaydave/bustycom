@@ -128,18 +128,18 @@ fn hello_compiles_through_cargo_with_rustc_pointing_at_bustc_and_runs() {
     assert_eq!(executed.status.code(), Some(0), "the program exits 0");
     assert_eq!(String::from_utf8_lossy(&executed.stdout), "hello\n", "and prints what it prints");
 
-    // The object cargo's directory holds is this compiler's: rustc names a crate's
-    // CGUs `hello-<hash>.<n>.rcgu.o`, and this build writes one object per item
-    // named after its symbol. Where cargo puts it depends on its version and
-    // profile (`deps/` here, `build/<pkg>/<hash>/out/` on a runner with
-    // CARGO_INCREMENTAL=0), so the search is for the object rather than a path.
-    // Named for the crate's artifact stem, not for the symbol: every bin crate's
-    // entry point is `main`, and two bins in one `--out-dir` would collide. Cargo
-    // adds its own hash and this build adds the item's def, and that number moves
-    // with the prelude's declarations, so the name is matched by its shape.
+    // And cargo's directory is left holding what cargo asked for: this compiler's
+    // per-item objects are its own scratch, written into a directory of its own
+    // under the temp directory and removed when the build ends, so none of them
+    // stays under cargo's `target/`. rustc names a crate's CGUs
+    // `hello-<hash>.<n>.rcgu.o` and keeps them only when asked to; an object named
+    // for this crate's stem appearing here is a compile that stopped at the
+    // artifact and left its scratch behind. Where cargo puts artifacts depends on
+    // its version and profile (`deps/` here, `build/<pkg>/<hash>/out/` on a runner
+    // with CARGO_INCREMENTAL=0), so the search is for the shape, not a path.
     let objects =
         objects_named(&dir.join("target"), &|name: &str| name.starts_with("hello-") && name.ends_with(".o"));
-    assert_eq!(objects.len(), 1, "one object per item, under cargo's target: {objects:?}");
+    assert_eq!(objects, Vec::<PathBuf>::new(), "a build left its object scratch under cargo's target: {objects:?}");
 
     // The stamps: every phase once, in the documented order, each a reading.
     let text = std::fs::read_to_string(&stamp_path).expect("the run wrote its phase stamps");
