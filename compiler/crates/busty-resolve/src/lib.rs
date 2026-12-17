@@ -2806,6 +2806,19 @@ impl Resolution {
             if let Some(reason) = self.extern_reason(module, last) {
                 return Err(PathError { code: Code::UNSUPPORTED, message: reason });
             }
+            // A *module* written where a type is expected is rustc's `E0573`
+            // "expected type, found module `core::u32`", not a name that is not
+            // there: the primitive modules exist as modules and name no type, and a
+            // crate that writes one in a type position asked for something the
+            // module is not. `let x: core::u32 = 5;` is the whole shape.
+            if ns == Namespace::Type {
+                if self.child(store, module, last).is_some() {
+                    return Err(PathError {
+                        code: Code::EXPECTED_TYPE_FOUND_VALUE,
+                        message: format!("expected type, found module `{}`", segments.join("::")),
+                    });
+                }
+            }
             // A name under a module this build ships and has not built is not a
             // name that does not exist: rustc resolves `std::slice::from_raw_parts`
             // and this build refuses it, so `E0425 cannot find value` stated

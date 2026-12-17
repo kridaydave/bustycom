@@ -167,6 +167,13 @@ pub use crate::core::any;
 pub use crate::core::hash;
 pub use crate::core::marker;
 pub use crate::core::iter;
+// `std::usize` / `std::isize` are rustc's re-exports of `core`'s two modules, and
+// those two modules are in the always-spliced floor (`CORE_PRELUDE_AFTER_PTR`), so
+// their re-exports are always here. The other twelve primitives' modules are
+// `CORE_PRIM_MODULES`'s, spliced on demand, and so are their re-exports
+// (`"prim_modules"` at the end of this surface).
+pub use crate::core::usize;
+pub use crate::core::isize;
 // `std::ptr`'s re-export goes in the `"ptr"` fragment's decision with the
 // floor's `CORE_PTR`, for the reason `std::arch`'s does: an always-present
 // `pub use crate::core::ptr;` is an import no crate asked for, and it keeps the
@@ -5915,6 +5922,30 @@ const STD_ARCH: &str = r#"pub use crate::core::arch;
 const STD_PTR: &str = r#"pub use crate::core::ptr;
 "#;
 
+/// `std::u8` … `std::f64`: rustc's `std` carries each primitive's module as a
+/// re-export of `core`'s, so `std::u32::MAX` and `core::u32::MAX` are one constant
+/// at two spellings — which is why this is a `pub use` and not a second copy of the
+/// constants.
+///
+/// Spliced exactly when the floor carries the module it names (`CORE_PRIM_MODULES`,
+/// see [`names_primitive_modules`]): a `pub use` of a module the floor elided is an
+/// import no program wrote, and resolution refuses it. `usize` and `isize` are not
+/// here — their `core` modules are in the always-spliced floor, so their re-exports
+/// are in the always-spliced surface ([`ALWAYS_2`]).
+pub(crate) const STD_PRIM_MODULES: &str = r#"pub use crate::core::u8;
+pub use crate::core::u16;
+pub use crate::core::u32;
+pub use crate::core::u64;
+pub use crate::core::u128;
+pub use crate::core::i8;
+pub use crate::core::i16;
+pub use crate::core::i32;
+pub use crate::core::i64;
+pub use crate::core::i128;
+pub use crate::core::f32;
+pub use crate::core::f64;
+"#;
+
 /// Every module a crate may reach without needing: the `std` modules this build
 /// declares that a program which never names them pays nothing for.
 pub const DEMANDED: [&str; 22] = [
@@ -5929,7 +5960,7 @@ pub const DEMANDED: [&str; 22] = [
 /// ends up: assembling an owned string and adding it copied the surface twice at
 /// once and took the peak *up* by 150 kB, which is the whole point of the split
 /// spent in the wrong direction.
-pub fn splice_text(into: &mut String, demanded: &[&str], with_arch: bool, with_ptr: bool) {
+pub fn splice_text(into: &mut String, demanded: &[&str], with_arch: bool, with_ptr: bool, with_prim_mods: bool) {
     // The whole surface's length, summed from the fragments rather than written
     // down: a hand-maintained byte count of a UTF-8 text goes stale the moment
     // someone adds a declaration (and one did, within the hour, on a merge), and a
@@ -5943,6 +5974,7 @@ pub fn splice_text(into: &mut String, demanded: &[&str], with_arch: bool, with_p
     let total = FRAGMENTS.iter().filter(|(name, _)| wanted(name)).map(|(_, body)| without_comment_lines_len(body)).sum::<usize>()
         + if with_arch { without_comment_lines_len(STD_ARCH) } else { 0 }
         + if with_ptr { without_comment_lines_len(STD_PTR) } else { 0 }
+        + if with_prim_mods { without_comment_lines_len(STD_PRIM_MODULES) } else { 0 }
         + without_comment_lines_len(STD_CLOSE);
     into.reserve(total);
     for (name, body) in FRAGMENTS {
@@ -5956,6 +5988,9 @@ pub fn splice_text(into: &mut String, demanded: &[&str], with_arch: bool, with_p
     if with_ptr {
         push_without_comment_lines(into, STD_PTR);
     }
+    if with_prim_mods {
+        push_without_comment_lines(into, STD_PRIM_MODULES);
+    }
     push_without_comment_lines(into, STD_CLOSE);
 }
 
@@ -5965,7 +6000,7 @@ pub fn splice_text(into: &mut String, demanded: &[&str], with_arch: bool, with_p
 /// the surface without it.
 pub fn source(demanded: &[&str]) -> String {
     let mut text = String::new();
-    splice_text(&mut text, demanded, false, false);
+    splice_text(&mut text, demanded, false, false, false);
     text
 }
 
@@ -6847,6 +6882,32 @@ pub fn names_iter_adaptors<'a>(texts: impl Iterator<Item = &'a str>) -> bool {
             || code_names(text, "Cloned")
             || code_names(text, "Copied")
             || code_names(text, "Flatten")
+    })
+}
+
+/// Whether the crate reaches one of the twelve `core` modules that hold a
+/// primitive's own `MIN` and `MAX` — `core::u32`, `std::u8`, and so on.
+///
+/// The test is the path, not the type's name: every crate writes `u32` in a type
+/// and resolves nothing in the module when it does, so a word scan would splice
+/// twenty-four constants into nearly every compile. A crate reaches the *module*
+/// by writing `core::u32` or `std::u32` — memchr 2.8.3 writes `core::u32::MAX` —
+/// and it is the two-segment prefix that keeps the block, exactly as `Iter` and
+/// `from_raw_parts` keep their modules.
+///
+/// The scan is on the text rather than on words, so a comment that mentions the
+/// path keeps a block the crate does not use: eager in the direction that costs
+/// memory rather than resolution. A crate that writes the module only through a
+/// glob import (`use core::{u8, u16};`) is not seen, and gets the refusal it got
+/// before the block existed — `usize` and `isize` are the two exceptions, whose
+/// modules the floor always carries.
+pub fn names_primitive_modules<'a>(texts: impl Iterator<Item = &'a str>) -> bool {
+    const TYPES: &[&str] =
+        &["u8", "u16", "u32", "u64", "u128", "i8", "i16", "i32", "i64", "i128", "f32", "f64"];
+    texts.into_iter().any(|text| {
+        TYPES.iter().any(|ty| {
+            text.contains(&format!("core::{ty}")) || text.contains(&format!("std::{ty}"))
+        })
     })
 }
 
@@ -8855,6 +8916,7 @@ pub fn splice(
     demanded: Vec<&'static str>,
     with_arch: bool,
     with_ptr: bool,
+    with_prim_mods: bool,
 ) -> Option<(busty_span::FileId, Vec<&'static str>)> {
     // The demand set arrives from the caller: it is computed before the floor is built,
     // because the floor's `core::str` and the surface's `std::str` are one decision and the
@@ -8866,7 +8928,7 @@ pub fn splice(
     let report = std::env::var_os("BUSTY_PRELUDE_REPORT").is_some();
     let t_splice = std::time::Instant::now();
     let Some(held) = sources.get_mut(file) else { return None };
-    splice_text(&mut held.src, &demanded, with_arch, with_ptr);
+    splice_text(&mut held.src, &demanded, with_arch, with_ptr, with_prim_mods);
     let Some(text) = sources.get(file).map(|held| held.src.as_str()) else { return None };
     let ParsedFile { items: mut declared, .. } = match frontend.parse_file(file, text, diags) {
         Some(parsed) => parsed,
@@ -9405,7 +9467,7 @@ mod tests {
     fn the_splice_reserves_exactly_the_text_it_writes() {
         for demanded in [&DEMANDED[..], &DEMANDED[..0], &DEMANDED[..3]] {
             let mut text = String::new();
-            splice_text(&mut text, demanded, false, false);
+            splice_text(&mut text, demanded, false, false, false);
             assert_eq!(text.capacity(), text.len(), "the splice reserved {} bytes for {} of text", text.capacity(), text.len());
         }
     }
