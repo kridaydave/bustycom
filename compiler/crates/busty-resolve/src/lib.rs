@@ -4998,6 +4998,17 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
             return true;
         }
         let ty = ty_matched(self, ty);
+        // An object type implements its own trait and every supertrait it
+        // carries: `dyn Write: Write` is rustc's generated `impl Trait for dyn
+        // Trait`, which no crate writes and this build has no row for. It is what
+        // lets a generic sink (`W: Write + ?Sized`) take a `&mut dyn Write`:
+        // anyhow's `Indented(&mut *boxed)` instantiates `W` with the object, and
+        // the constructor's bound is this question.
+        if let Ty::DynPointee { def: object, .. } = ty {
+            if args.is_empty() && self.implies(object, trait_def) {
+                return true;
+            }
+        }
         // A bare marker bound on a scalar, which is a builtin impl rustc ships and
         // this build has no row for: `&str: Copy`, `u8: Send`, `char: Sized`.
         // `bound_holds_in` answers this for the bounds a *parameter* writes; an

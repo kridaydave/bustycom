@@ -23870,6 +23870,10 @@ self.is_place(base)
                 Ty::AppRef { app, .. } => Some(Ty::App(app)),
                 Ty::Ptr(id) => self.store.pointee_of(id),
                 Ty::RefTo { pointee, .. } => self.store.pointee_of(pointee),
+                // `*boxed` through a trait object names the object: anyhow's
+                // `Indented(&mut *boxed)` borrows the star's place, and the place
+                // walk has to know the two words are the object's own.
+                Ty::Dyn { def, markers, .. } => Some(Ty::DynPointee { def, markers }),
                 _ => None,
             },
             TProjection::Field(index) => {
@@ -32299,6 +32303,13 @@ self.is_place(base)
             // read of it be refused as a move when it holds a buffer rather than
             // reported as a type that cannot be dereferenced at all.
             Ty::PrimRef { elem, .. } => Ok((None, elem.ty(self.store))),
+            // `*boxed` where the box holds an object, and `*w` through a
+            // `&dyn Trait`: the pair of words *is* the object's own reference —
+            // the value's address beside its table's — so the star names the
+            // object and moves no byte, exactly as the star on a boxed slice
+            // does. Anyhow's `Indented(&mut *boxed)` is this shape, and so is
+            // re-borrowing a `&mut dyn` parameter.
+            Ty::Dyn { def, markers, .. } => Ok((None, Ty::DynPointee { def, markers })),
             // `*box` where the box is a boxed string: rustc's `Deref<Target = str>`.
             // The two words are the view's own — an address beside a byte length —
             // so the star is the text place and nothing is loaded first.
@@ -33833,6 +33844,18 @@ self.is_place(base)
                         if let Some(pointee) = self.store.pointees.get(pointee as usize).copied() {
                             ty = pointee;
                         }
+                    }
+                    // A trait object is a reference-shaped type, so the same two
+                    // rules apply: `&mut *w` through a `&mut dyn` needs no `mut` on
+                    // `w` (anyhow's `Quoted(&mut *formatter)`), a `&dyn` is behind a
+                    // `&`, and a `Box<dyn>` writes what its binding allows, exactly
+                    // as `Ty::Box` does.
+                    Ty::Dyn { mutable, owned, def, markers } => {
+                        if !owned {
+                            writable = mutable;
+                            through_shared |= !mutable;
+                        }
+                        ty = Ty::DynPointee { def, markers };
                     }
                     _ => {}
                 },
@@ -41295,6 +41318,12 @@ self.function_item_of(segments)
                         pointee: self.store.intern_pointee(referent),
                         mutable: *mutable,
                     },
+                    // `&mut *boxed` where the box holds an object, and `&mut *w`
+                    // through a `&mut dyn`: the object's two words are its own
+                    // reference, so the borrow is the pair itself — the place the
+                    // star names has no size to point at. Anyhow's
+                    // `Indented(&mut *boxed)` is this shape.
+                    Ty::DynPointee { def, markers } => Ty::Dyn { def, mutable: *mutable, owned: false, markers },
                     // Every other place is the reference `referenced` names — the
                     // one recursive answer a written `&T`, a `&T` substitution and
                     // this borrow share. A place whose own type is a reference

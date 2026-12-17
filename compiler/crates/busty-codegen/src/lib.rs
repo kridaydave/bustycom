@@ -3167,6 +3167,16 @@ impl LlvmBackend {
                             ir.push_str(&format!("  store {{ ptr, i64 }} %{pair}, ptr %l{}\n", dest.0));
                             continue;
                         }
+                        // A trait object's borrow is the pair the place already
+                        // holds: `&mut *boxed` names the box's two words, so the
+                        // reference is those two copied out rather than a pointer
+                        // to them — a pointer to the pair would be a `&&mut dyn`.
+                        if matches!(dest_ty, Ty::Dyn { .. }) {
+                            let pair = temps.next();
+                            ir.push_str(&format!("  %{pair} = load {{ ptr, ptr }}, ptr {pointer}\n"));
+                            ir.push_str(&format!("  store {{ ptr, ptr }} %{pair}, ptr %l{}\n", dest.0));
+                            continue;
+                        }
                         ir.push_str(&format!("  store ptr {pointer}, ptr %l{}\n", dest.0));
                     }
                     Rvalue::Aggregate { variant, fields } => {
@@ -12128,6 +12138,15 @@ fn place_address(
                 // The star on a text view is the same retype: this build's `&str`
                 // is the two words themselves, so the dereference keeps them.
                 if ty == Ty::Str {
+                    continue;
+                }
+                // A trait object is that retype too: the object's address and its
+                // table sit where the box or the reference sits, so `*boxed` names
+                // the object itself and moves no byte. Re-borrowing one
+                // (`&mut *boxed`) is the pair copied out, which is what
+                // `Rvalue::Borrow` below reads.
+                if let Ty::Dyn { def, markers, .. } = ty {
+                    ty = Ty::DynPointee { def, markers };
                     continue;
                 }
                 // A box of a type with no size is the same retype a boxed slice is:
