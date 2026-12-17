@@ -87,6 +87,49 @@ class TheTwoRulesTheWriterClearsTest(unittest.TestCase):
         self.assertFalse(admitted, "a promotion buys a broken row a measurement")
         self.assertEqual(problems, [row])
 
+    def refusal_exemption_problem(self):
+        """`gate_of`'s stale-exemption finding, from the module that refuses with it.
+
+        One case declared `pass`, measured passing, and still carrying the exemption that
+        said this build refuses it: exactly what `#1325`'s `println!()` arm did to
+        `slice/empty_println.rs`. `retire_dead_exemptions` is the writer's step that
+        removes the entry, so the tree is admitted on it.
+        """
+        floor = {"min_cases": 1, "min_passed": 1, "failed_exempt": [],
+                 "refused_exempt": [{"case": "conformance/corpus/x.rs", "code": "BUSTY002",
+                                     "phrase": "`x!` is not implemented", "reason": "waits on the surface"}]}
+        rows = [{"case": "conformance/corpus/x.rs", "kind": "pass", "verdict": "passed"}]
+        reasons = conformance.gate_of(floor, {"cases": 1, "passed": 1, "refused": 0, "failed": 0}, rows)["reasons"]
+        self.assertEqual(len(reasons), 1, reasons)
+        return reasons[0]
+
+    def failure_exemption_problem(self):
+        """The same rule on the other list: a `failed_exempt` whose case no longer fails."""
+        floor = {"min_cases": 1, "min_passed": 1, "refused_exempt": [],
+                 "failed_exempt": [{"case": "conformance/corpus/y.rs", "reason": "waits on a surface"}]}
+        rows = [{"case": "conformance/corpus/y.rs", "kind": "pass", "verdict": "passed"}]
+        reasons = conformance.gate_of(floor, {"cases": 1, "passed": 1, "refused": 0, "failed": 0}, rows)["reasons"]
+        self.assertEqual(len(reasons), 1, reasons)
+        return reasons[0]
+
+    def test_a_dead_refusal_exemption_is_the_writer_s_to_retire(self):
+        problem = self.refusal_exemption_problem()
+        admitted, problems = derive_admit.admit(refused(problem))
+        self.assertTrue(admitted, problems)
+        self.assertEqual(problems, [problem])
+
+    def test_a_dead_failure_exemption_is_the_writer_s_to_retire(self):
+        problem = self.failure_exemption_problem()
+        admitted, problems = derive_admit.admit(refused(problem))
+        self.assertTrue(admitted, problems)
+        self.assertEqual(problems, [problem])
+
+    def test_a_dead_exemption_beside_a_broken_row_is_still_refused(self):
+        row = "conformance/corpus/slice/exit_three.rs failed: stdout differs"
+        admitted, problems = derive_admit.admit(refused(self.refusal_exemption_problem(), row))
+        self.assertFalse(admitted, "a dead exemption buys a broken row a measurement")
+        self.assertEqual(problems, [row])
+
 
 class EverythingElseIsRefusedTest(unittest.TestCase):
 

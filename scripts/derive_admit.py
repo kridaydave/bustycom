@@ -47,11 +47,21 @@ import sys
 
 import conformance
 
-# The prefixes of the two rules `--write` is the answer to: `record_covers_corpus` and
-# `reference_problems`, both in scripts/conformance.py. `harness/tests/test_derive_admit.py`
-# builds each message from that module and requires this file to admit it, so a rule
-# reworded on the other side fails there instead of turning into a silent refusal here.
-MINE = ("the corpus at ", "the reference compiler here is ")
+# The prefixes of the rules `--write` is the answer to: `record_covers_corpus`,
+# `reference_problems` and the two stale-exemption findings, all in scripts/conformance.py.
+# `harness/tests/test_derive_admit.py` builds each message from that module and requires this
+# file to admit it, so a rule reworded on the other side fails there instead of turning into a
+# silent refusal here.
+#
+# A stale exemption is `--write`'s for the same reason the record count is: `gate_of` refuses
+# an entry whose case no longer fails as it was exempted for, and `retire_dead_exemptions` is
+# the writer's own step that removes it beside the `min_passed` raise. Its docstring names the
+# loop this closes — "the landing which makes an exempted case pass reddens the write that
+# would raise the rung over it" — and refusing the tree for it re-formed that loop one rule
+# further along: `#1325`'s `println!()` arm made `slice/empty_println.rs` pass, the entry that
+# exempts it went stale, and no cut could be admitted to retire it.
+MINE = ("the corpus at ", "the reference compiler here is ",
+        "the exemption for ", "the refusal exemption for ")
 
 # The third rule is a sentence with the case's path in front of it, so it is matched on
 # its tail instead of its prefix: a `refuse` row that passes now. `--write` is the answer
