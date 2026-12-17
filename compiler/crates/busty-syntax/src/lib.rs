@@ -12535,12 +12535,23 @@ fn expand_macro(
         refuse(diags, format!("`{name}!` is not a macro this build expands with a leading-expression argument"));
         return None;
     }
-    let Some(format) = format else {
-        refuse(
-            diags,
-            format!("`{name}!` needs a string literal as its format argument in this build, so a call whose format is not one is not expanded"),
-        );
-        return None;
+    // `println!()` and `eprintln!()` write one newline and nothing else. rustc
+    // accepts both with no arguments at all — `println!()` is a program it runs and
+    // prints `"\n"` for — and the empty format is exactly what the newline below
+    // already appends, so the only thing missing was a reading of "no format" as a
+    // refusal. `print!()`, `eprint!()` and `format!()` are refused by rustc on
+    // arity (`requires at least a format string argument`), so they keep the
+    // refusal, and so does a bare `println!(value)` with no literal.
+    let format = match format {
+        Some(format) => format,
+        None if args.is_empty() && matches!(name, "println" | "eprintln") => "",
+        None => {
+            refuse(
+                diags,
+                format!("`{name}!` needs a string literal as its format argument in this build, so a call whose format is not one is not expanded"),
+            );
+            return None;
+        }
     };
     // `puts`/`printf` stop at a NUL, so a format carrying one would print a prefix
     // and drop the rest: the object holds the bytes and the program is still wrong.
