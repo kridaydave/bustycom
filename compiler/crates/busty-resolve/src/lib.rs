@@ -8855,6 +8855,33 @@ fn bind_extern_reexports(store: &mut Store, res: &mut Resolution, root: ModuleId
             {
                 continue;
             }
+            // A path into the compiler's own surface, carried absolute because the
+            // exporting crate re-exported a type it did not declare: every crate
+            // this build compiles has that surface spliced in, so the walk happens
+            // here rather than through the image, and the name binds to this
+            // crate's own row for the item.
+            if item.target.starts_with("::") {
+                let segments = app_name_segments(&item.target);
+                let type_def = res.item_path(store, CRATE_ROOT, &segments, false, Namespace::Type, Span::DUMMY).ok();
+                let value_def = res.item_path(store, CRATE_ROOT, &segments, false, Namespace::Value, Span::DUMMY).ok();
+                for def in type_def.into_iter().chain(value_def) {
+                    let kind = store.defs[def as usize].kind;
+                    let entry = Name {
+                        name: store.intern_str(name),
+                        def,
+                        vis: Vis::Public,
+                        imported: true,
+                        owner: None,
+                    };
+                    if kind == def_kind::FN || kind == def_kind::CONST {
+                        res.modules.modules[target as usize].values.push(entry);
+                    } else {
+                        res.modules.modules[target as usize].types.push(entry);
+                    }
+                    progress = true;
+                }
+                continue;
+            }
             let Some((source_path, source_name)) = split_item_path(&item.target) else { continue };
             let source = ensure_extern_modules(store, res, root, &source_path);
             // A module, a type or a value: whichever the crate itself put there.

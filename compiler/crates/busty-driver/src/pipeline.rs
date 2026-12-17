@@ -8838,12 +8838,18 @@ fn publish_reexports(
                     continue;
                 }
                 if shipped_def(store, preludes, *def) {
-                    // A `pub use` of **another crate's** item (or of the compiler's own
-                    // surface): the def row is foreign, so there is no declaration in
-                    // this crate to publish and no record in this image to point at.
-                    // Withheld by name, because the crate does export it — dropping it
-                    // left a dependent with `E0432` for a name rustc resolves.
-                    index.opaque.push(busty_meta::MetaOpaque { path, shape: busty_meta::MetaShape::Foreign });
+                    // A `pub use` of a **foreign** item: there is no declaration in
+                    // this crate to publish, so the image cannot carry the item. What
+                    // it can carry is a path, when the item is one the compiler
+                    // ships: that surface is spliced into every crate this build
+                    // compiles, so the dependent resolves the same path in its own
+                    // tree. A dependency's own item has no path in that tree, and is
+                    // withheld by name — the crate does export it, and dropping it
+                    // would leave a dependent with `E0432` for a name rustc resolves.
+                    match shipped_path(res, store, *def) {
+                        Some(target) => index.reexports.push(busty_meta::MetaReexport { path, target: format!("::{target}") }),
+                        None => index.opaque.push(busty_meta::MetaOpaque { path, shape: busty_meta::MetaShape::Foreign }),
+                    }
                     continue;
                 }
                 // The path the crate itself knows the item by, when that path is
