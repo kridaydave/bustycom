@@ -109,12 +109,12 @@ run does not mean anything until it is fixed.
 
 ## 4. The corpus: root seeds and groups
 
-Eighty-seven small programs in `compiler/probe/`, one file each, each one a shape
+Eighty-eight small programs in `compiler/probe/`, one file each, each one a shape
 somebody writes. Adding a case is adding a file; there is nothing to register and no
 count to edit. [§8](#8-adding-a-program-and-adding-a-group) has the rules and
 [§9](#9-the-sweep-of-16-dec-77-programs-what-they-found) what the first sweep found.
 
-The twenty-three at the root were written one at a time when something needed proving. The
+The twenty-four at the root were written one at a time when something needed proving. The
 rest live one directory per area a user is in when they hit the shape, and a program in
 a group is named `<group>/<file>` in every report row:
 
