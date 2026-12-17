@@ -1279,18 +1279,24 @@ match name.as_str() {
                 // the closure never received. `find`, a few arms down, declares the
                 // same thing.
                 //
-                // An item that is *already* a reference keeps its own type. rustc
-                // declares `&&Item` there, and a parameter of that type cannot read
-                // a field yet: this build's field place walk reads one reference
-                // layer, so `filter(|a| a.required)` over a slice of structs would
-                // be `E0609` on the `&&Arg` — the shape
-                // `expr/iter_chain_borrowed_element.rs` carries. That is its own
-                // unit (it moves `find` too, which declares `&Item` unconditionally);
-                // until it lands, a reference item keeps the declaration it has.
+                // An item that is *already* an address takes one more layer, as
+                // rustc declares `&&Item`: `|x| **x % 2 == 1` over an `iter()`'s
+                // `&i32` is the same two dereferences it is under rustc. That holds
+                // for an address the chain carries as a *value* in a slot — a
+                // scalar's, which is `Ty::PrimRef`.
+                //
+                // An address of an aggregate is the element's own storage (#815),
+                // and there is no slot holding that address for a `&&Item` to point
+                // at: declaring one hands the predicate the address as though it
+                // were the value, and `filter(|a| a.required)` then keeps nothing
+                // where rustc keeps one. That shape keeps the declaration it has
+                // until the chain lowers a second layer for itself.
                 let item = chain.elem();
-                let param = match item.ty(self.store).is_reference() {
-                    true => item.ty(self.store),
-                    false => reference_to(self.store, item, false),
+                let item_ty = item.ty(self.store);
+                let param = match item_ty {
+                    Ty::PrimRef { .. } => reference_to(self.store, item, false),
+                    other if other.is_reference() => other,
+                    _ => reference_to(self.store, item, false),
                 };
                 let want = FnSig { unsafety: false, params: vec![param], ret: Ty::Bool };
                 let (f, _) = self.iter_closure(&args[0], &want, None, span)?;
@@ -2156,22 +2162,24 @@ match name.as_str() {
                 block.push(TStmt::Let { local: n, init: Some(int(0, usize_ty(), span)) });
                 (Terminal::Count { n }, usize_ty())
             }
-            Ask::Sum => {
+            Ask::Sum | Ask::Product => {
                 // `iter().sum()` adds the values behind the items: rustc's
                 // `Sum<&i64>` takes the reference and adds the number, and the
                 // answer is the number's own type rather than the reference's.
+                // `product` is the same shape one operator over, seeded at `1`
+                // rather than `0`.
                 let summed = self.behind(item).ty(self.store);
                 let acc = self.mint(summed, true, span);
-                block.push(TStmt::Let { local: acc, init: Some(zero(summed, span)) });
-                (Terminal::Sum { acc }, summed)
-            }
-            Ask::Product => {
-                // The same reading of the item for `Product`: the number behind
-                // the reference, seeded with the product's own identity.
-                let multiplied = self.behind(item).ty(self.store);
-                let acc = self.mint(multiplied, true, span);
-                block.push(TStmt::Let { local: acc, init: Some(one(multiplied, span)) });
-                (Terminal::Product { acc }, multiplied)
+                let seed = match ask {
+                    Ask::Product => one(summed, span),
+                    _ => zero(summed, span),
+                };
+                block.push(TStmt::Let { local: acc, init: Some(seed) });
+                let terminal = match ask {
+                    Ask::Product => Terminal::Product { acc },
+                    _ => Terminal::Sum { acc },
+                };
+                (terminal, summed)
             }
             Ask::ForEach(f) => {
                 let f_ty = f.ty;
