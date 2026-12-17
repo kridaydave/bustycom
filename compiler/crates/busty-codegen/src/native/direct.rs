@@ -1108,6 +1108,18 @@ impl Builder<'_, '_> {
             _ => 0,
         };
         let ir_ty = self.ty(lhs_ty);
+        // An integer division or remainder checks its divisor before the machine
+        // sees it, the way the text writer's `emit_div` does: `sdiv`/`srem` by
+        // zero is undefined behaviour, so an unguarded one traps where rustc
+        // panics. `MIN / -1` — which the machine cannot compute either — is the
+        // divisor replaced by 1 and the wrapped answer picked afterwards, since
+        // this build's arithmetic wraps on overflow.
+        if !float && matches!(op, BinOp::Div | BinOp::Rem) {
+            let Ty::Int(int) = lhs_ty else {
+                return Err(format!("an integer division of a `{}`", lhs_ty.name()));
+            };
+            return self.divide(int, &lhs, &rhs, op == BinOp::Rem);
+        }
         let instruction = match op {
             BinOp::Add if float => "fadd",
             BinOp::Sub if float => "fsub",
@@ -1183,6 +1195,83 @@ impl Builder<'_, '_> {
         let temp = self.temps.new();
         self.emit(Instr::BinOp { dest: temp.clone(), op: instruction.into(), ty: ir_ty, a: lhs, b: rhs });
         Ok(Operand::Var(temp))
+    }
+
+    /// One integer division or remainder with the two guards rustc makes before
+    /// it. A zero divisor panics through the helper the text writer defines —
+    /// `busty_panic_div` or `busty_panic_rem`, spliced in by
+    /// [`crate::panic_kinds`] naming the statement — and `MIN / -1` is the
+    /// divisor replaced by 1 so the machine instruction cannot trap, with the
+    /// wrapped `MIN` (or `0` for a remainder) picked afterwards.
+    fn divide(&mut self, int: busty_store::IntTy, lhs: &Operand, rhs: &Operand, remainder: bool) -> Result<Operand, String> {
+        let ir_ty = self.ty(Ty::Int(int));
+        let zero = self.temps.new();
+        self.emit(Instr::ICmp { dest: zero.clone(), pred: "eq".into(), ty: ir_ty.clone(), a: rhs.clone(), b: Operand::Int(0) });
+        self.emit(Instr::Br {
+            cond: Some(Operand::Var(zero.clone())),
+            t: format!("{zero}.bad"),
+            f: Some(format!("{zero}.ok")),
+        });
+        self.split(format!("{zero}.bad"));
+        self.emit(Instr::Call {
+            dest: None,
+            ret: IrTy::Void,
+            callee: super::lower::Callee::Sym(format!("busty_panic_{}", if remainder { "rem" } else { "div" })),
+            // The helper's place argument is a label the text writer resolves from
+            // a body's panic sites. A recorded site is a string literal in the
+            // body, and a body with any literal is outside this builder's family,
+            // so a guard reached here has no place to name: `null` is the empty
+            // one, as it is for a statement the writer has no site for.
+            args: vec![(IrTy::I64, Operand::Int(0)), (IrTy::I64, Operand::Int(0)), (IrTy::Ptr, Operand::Null)],
+            variadic: false,
+        });
+        self.emit(Instr::Unreachable);
+        self.split(format!("{zero}.ok"));
+        let mut divisor = rhs.clone();
+        let mut over = None;
+        if int.signed() {
+            // `divisor + 1 == 0` is the register form of `divisor == -1`, and the
+            // smallest value is the one a negation leaves where it was without
+            // starting from zero: both tests are of computed values against zero,
+            // because a sign-extended register and a masked one do not compare
+            // equal at the narrower widths.
+            let plus_one = self.temps.new();
+            self.emit(Instr::BinOp { dest: plus_one.clone(), op: "add".into(), ty: ir_ty.clone(), a: rhs.clone(), b: Operand::Int(1) });
+            let neg_one = self.temps.new();
+            self.emit(Instr::ICmp { dest: neg_one.clone(), pred: "eq".into(), ty: ir_ty.clone(), a: Operand::Var(plus_one), b: Operand::Int(0) });
+            let negated = self.temps.new();
+            self.emit(Instr::BinOp { dest: negated.clone(), op: "sub".into(), ty: ir_ty.clone(), a: Operand::Int(0), b: lhs.clone() });
+            let drift = self.temps.new();
+            self.emit(Instr::BinOp { dest: drift.clone(), op: "sub".into(), ty: ir_ty.clone(), a: Operand::Var(negated.clone()), b: lhs.clone() });
+            let unchanged = self.temps.new();
+            self.emit(Instr::ICmp { dest: unchanged.clone(), pred: "eq".into(), ty: ir_ty.clone(), a: Operand::Var(drift), b: Operand::Int(0) });
+            let nonzero = self.temps.new();
+            self.emit(Instr::ICmp { dest: nonzero.clone(), pred: "ne".into(), ty: ir_ty.clone(), a: Operand::Var(negated), b: Operand::Int(0) });
+            let lowest = self.temps.new();
+            self.emit(Instr::BinOp { dest: lowest.clone(), op: "and".into(), ty: IrTy::I1, a: Operand::Var(unchanged), b: Operand::Var(nonzero) });
+            let both = self.temps.new();
+            self.emit(Instr::BinOp { dest: both.clone(), op: "and".into(), ty: IrTy::I1, a: Operand::Var(neg_one), b: Operand::Var(lowest) });
+            let safe = self.temps.new();
+            self.emit(Instr::Select { dest: safe.clone(), cond: Operand::Var(both.clone()), ty: ir_ty.clone(), a: Operand::Int(1), b: rhs.clone() });
+            divisor = Operand::Var(safe);
+            over = Some(both);
+        }
+        let answer = self.temps.new();
+        let step = match (remainder, int.signed()) {
+            (false, true) => "sdiv",
+            (false, false) => "udiv",
+            (true, true) => "srem",
+            (true, false) => "urem",
+        };
+        self.emit(Instr::BinOp { dest: answer.clone(), op: step.into(), ty: ir_ty.clone(), a: lhs.clone(), b: divisor });
+        let Some(both) = over else { return Ok(Operand::Var(answer)) };
+        let wrapped = self.temps.new();
+        let extreme = match remainder {
+            true => Operand::Int(0),
+            false => Operand::Int(int.min()),
+        };
+        self.emit(Instr::Select { dest: wrapped.clone(), cond: Operand::Var(both), ty: ir_ty, a: extreme, b: Operand::Var(answer) });
+        Ok(Operand::Var(wrapped))
     }
 
     /// An integer's own method: the arithmetic the text path writes for one of
