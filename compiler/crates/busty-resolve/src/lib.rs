@@ -4870,6 +4870,9 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
         let mut out: Vec<Ty> = Vec::new();
         for (template, params, assoc, trait_args) in headers {
             let Some((_, binding)) = assoc.iter().find(|(declared, _)| declared == name) else { continue };
+            if matches!(template, Ty::Param(_)) && trait_def.is_some_and(|def| self.is_into_iterator_trait(def)) && sequence_into_iter(self_ty) {
+                continue;
+            }
             let mut binds: Vec<Option<Ty>> = vec![None; params.len()];
             if !self.match_template(&store.pointees, template, self_ty, &mut binds) {
                 continue;
@@ -4890,6 +4893,12 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
             }
         }
         out
+    }
+
+    /// Whether this trait is the floor's `IntoIterator`, whose impls the `for` lowering
+    /// owns for the sequence shapes.
+    fn is_into_iterator_trait(&self, trait_def: DefId) -> bool {
+        self.traits.iter().any(|decl| decl.def == trait_def && decl.name == "IntoIterator")
     }
 
     /// Whether this trait declares the associated type `name` itself.
@@ -4954,11 +4963,28 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
                 continue;
             }
             let Some((_, binding)) = header.assoc().iter().find(|(declared, _)| declared == name) else { continue };
+            if matches!(header.self_ty, Ty::Param(_)) && self.is_into_iterator_trait(trait_def) && sequence_into_iter(self_ty) {
+                continue;
+            }
             let mut binds: Vec<Option<Ty>> = vec![None; header.params().len()];
             if !self.match_template(&store.pointees, header.self_ty, self_ty, &mut binds) {
                 continue;
             }
             if !self.trait_args_match(store, &header.trait_args(), args, &mut binds, &[]) {
+                continue;
+            }
+            // A blanket impl asks a bound of its parameter, and a row whose bound
+            // does not hold is not an answer for this instantiation: rustc's
+            // `impl<I: Iterator> IntoIterator for I` binds `IntoIter = I` for the
+            // iterators it reaches and for nothing else, so reading it as the first
+            // row that matched gave `Vec<i64>: IntoIterator → IntoIter = Vec<i64>` —
+            // a type that is no iterator — where the answer is
+            // `alloc::vec::IntoIter<i64>`. Only a *settled* row is refuted: a slot
+            // nothing bound is a parameter the question leaves open, and reading it
+            // as refuted throws away rows that answer (serde_core's
+            // `SeqDs<I, E>` names its item only through a binding).
+            let filled: Vec<Ty> = binds.iter().map(|slot| slot.unwrap_or(Ty::Unit)).collect();
+            if binds.iter().all(|slot| slot.is_some()) && !self.bounds_hold(store, header.params(), &filled) {
                 continue;
             }
             found = Some((binds, *binding));
@@ -6344,11 +6370,35 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
         }
         let arg = self.representative_arg(other);
         if !self.is_closed(arg) {
-            return true;
+            // An argument that is open is not automatically a possible one. A
+            // *bare* parameter may be filled by anything, so it keeps every
+            // candidate; a local type whose own parameter is still open
+            // (`Builder<T>` beside `impl<I: Iterator> IntoIterator for I`) is an
+            // iterator only if the crate writes such an impl, and rustc's overlap
+            // check reads the absence of one as no overlap. Reading it as covered
+            // refused `impl<T> IntoIterator for RcVecBuilder<T>` — proc-macro2's
+            // own impl — as E0119 the moment the blanket impl existed.
+            return match arg {
+                Ty::Param(_) | Ty::GenVar(_) => true,
+                _ => self.param_bounds(mine).into_iter().all(|(bound, bound_args)| self.a_row_could_answer(store, arg, bound, bound_args)),
+            };
         }
         self.param_bounds(mine)
             .into_iter()
             .all(|(bound, bound_args)| self.bound_holds_in(store, arg, bound, bound_args, &[]))
+    }
+
+    /// Whether some impl row of `bound` could be the one an open argument takes:
+    /// the question a blanket impl's overlap asks of a local type whose parameter
+    /// is not settled yet. A row whose own parameters cover the argument's head is
+    /// the possibility rustc's overlap check allows for; no such row is rustc's
+    /// "these two cannot meet".
+    fn a_row_could_answer(&self, store: &Store, arg: Ty, bound: DefId, bound_args: &[Ty]) -> bool {
+        self.impls.iter().any(|row| {
+            row.trait_def == Some(bound)
+                && self.overlaps_direction(store, row.self_ty, row.params(), arg)
+                && self.trait_args_meet(store, &row.trait_args(), row.params(), bound_args, &[])
+        })
     }
 
     fn overlaps_direction(&self, store: &Store, template: Ty, params: &[GenericParam], other: Ty) -> bool {
@@ -7187,6 +7237,17 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
         };
         Some(clone)
     }
+}
+
+/// Whether `ty`'s `IntoIterator` is the `for` lowering's rather than rustc's blanket
+/// impl's: a `Vec` and an array are the sequences this build walks, and its model
+/// makes both `Iterator`s as well (`builtin_iter_item`), so the blanket
+/// `impl<I: Iterator> IntoIterator for I` would reach them and bind
+/// `IntoIter = Vec<i64>` — a value that is no iterator, where the lowering's answer is
+/// `alloc::vec::IntoIter<i64>`. rustc's `Vec` is not an `Iterator` and takes its own
+/// `impl IntoIterator`, so leaving these two shapes to the lowering is what rustc says.
+fn sequence_into_iter(ty: Ty) -> bool {
+    matches!(ty, Ty::Vec { .. } | Ty::Array { .. })
 }
 
 /// One `dyn Trait + …` bound list, as the source wrote it. The refusal that names
@@ -13271,6 +13332,12 @@ pub fn register(
                     // is one the build answers itself (`Iterator`, `Into`,
                     // `Display`), and there is no row to disagree with.
                     None if !res.impls.iter().any(|other| other.trait_def == Some(supertrait.def)) => {}
+                    // The impl's own parameter is the subject and the binding asked
+                    // is that same parameter's projection — `impl<I: Iterator>
+                    // IntoIterator for I` with `IntoIter = I` owes `I:
+                    // Iterator<Item = <I as Iterator>::Item>`. There is no row to
+                    // read because the instantiation is what binds it.
+                    None if projection_identity(store, &res, header.self_ty, supertrait.def, name, *wanted) => {}
                     // Nothing in the crate says what the instantiation binds `name`
                     // to, so the promise is not kept — rustc's E0277 on the bound
                     // rather than a refusal of the surface: the surface is read, the
@@ -13340,7 +13407,22 @@ pub fn register(
                     continue;
                 }
                 for (assoc_name, wanted) in &bound.bindings {
-                    let wanted = res.subst_ty(store, *wanted, &decl_args);
+                    let mut wanted = res.subst_ty(store, *wanted, &decl_args);
+                    // The declaration writes its own names in a bound — `type
+                    // IntoIter: Iterator<Item = Self::Item>` — so substituting this
+                    // header's self type leaves a projection over that type, `<S as
+                    // Trait>::Item`, which is the binding this same header already
+                    // wrote: `Self::Item` *is* `type Item = T` here. Comparing the
+                    // projection itself against the answer refused proc-macro2's
+                    // `impl<T> IntoIterator for RcVecBuilder<T>`, which rustc accepts.
+                    if let Some(Ty::Assoc(id)) = wanted {
+                        let own_carrier = res.projection_row(id).is_some_and(|row| row.trait_def == trait_def && row.self_ty == header.self_ty);
+                        if own_carrier {
+                            if let Some((_, own)) = header.assoc().iter().find(|(written, _)| written == assoc_name) {
+                                wanted = Some(*own);
+                            }
+                        }
+                    }
                     let answered = res
                         .assoc_binding_for(store, *binding, bound.def, &args, assoc_name)
                         .or_else(|| header_binding(&header, bound.def, &args, assoc_name));
@@ -13362,6 +13444,11 @@ pub fn register(
                         // to disagree with — the same tolerance the supertrait
                         // bindings get.
                         (None, _) if !res.impls.iter().any(|other| other.trait_def == Some(bound.def)) => {}
+                        // The subject is the impl's own parameter and the binding is
+                        // that parameter's projection: an identity, as the
+                        // supertrait bindings above accept.
+                        (None, Some(wanted))
+                            if projection_identity(store, &res, *binding, bound.def, assoc_name, wanted) => {}
                         // A bound this build cannot read is refused rather than
                         // accepted: the obligation is an identity, and answering
                         // part of it silently is how a wrong binding ships.
@@ -21412,6 +21499,32 @@ fn obligation_holds_args(store: &Store, res: &Resolution, subject: Ty, bound: De
         }
     }
     res.implements_args(store, subject, bound, args, own, &[])
+}
+
+/// Whether `wanted` is the subject's own projection over `trait_def` — asked of the
+/// subject itself, which is an identity rather than a promise and so has no impl row
+/// to read. rustc's blanket `impl<I: Iterator> IntoIterator for I` binds
+/// `IntoIter = I` and therefore owes `I: Iterator<Item = <I as Iterator>::Item>`: on
+/// an open parameter the answer *is* the projection, and the instantiation is what
+/// settles it. A closed subject keeps the row's answer, and a projection of any other
+/// bearer is a different question.
+fn projection_identity(store: &Store, res: &Resolution, subject: Ty, trait_def: DefId, name: &str, wanted: Ty) -> bool {
+    if !matches!(subject, Ty::Param(_)) {
+        return false;
+    }
+    owns_projection(store, res, subject, trait_def, name, wanted)
+}
+
+/// Whether `wanted` is `<subject as trait_def>::name` — the subject's own projection
+/// over that trait. `trait_def` is the trait the obligation is about; `name` is the
+/// associated type it asks.
+fn owns_projection(store: &Store, res: &Resolution, subject: Ty, trait_def: DefId, name: &str, wanted: Ty) -> bool {
+    let Ty::Assoc(id) = wanted else { return false };
+    res.projection_row(id).is_some_and(|row| {
+        row.trait_def == trait_def
+            && row.self_ty == subject
+            && store.get_str(row.name).is_some_and(|written| written == name)
+    })
 }
 
 /// The binding the asking impl's own header wrote for `trait_def`'s `name`, at

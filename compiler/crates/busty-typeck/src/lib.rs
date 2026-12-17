@@ -18529,6 +18529,16 @@ self.is_place(base)
                 return self.trait_item_call(self_ty, trait_def, item, args, span, callee_span);
             }
         }
+        // `<I as IntoIterator>::into_iter(i)`: the trait declares the member with a
+        // receiver, so this spelling is that method with the receiver written as its
+        // first argument — rustc's rule, and the shape `IntoIterator::into_iter(…)`
+        // already takes. The bare spelling below asks for an *associated function*
+        // of that name, which a method never is, and for a blanket impl
+        // (`impl<I: Iterator> IntoIterator for I`) there is no associated-function
+        // row to find at all.
+        if let Some(Some(_)) = self.res.trait_member_receiver(self.store, trait_def, item) {
+            return self.check_trait_qualified_call(trait_def, item, callee_span, args, None, span).map(Some);
+        }
         let Some(callee) = self.spell_type_path(&payload.self_ty, item) else { return Ok(None) };
         let call = self.check_call(&callee, callee_span, &[], args, None, span)?;
         // The bare spelling picks by name, and a type that also has this name
