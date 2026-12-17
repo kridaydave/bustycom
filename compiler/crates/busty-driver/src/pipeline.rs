@@ -620,15 +620,36 @@ pub text: String,
 /// `fmt::write(&mut sink, format_args!(…))` answers when a value refuses
 /// to render.
 pub failed: bool,
+/// Whether the call that built this value substituted no argument at all —
+/// `format_args!("lit")` rather than `format_args!("{}", x)`. rustc's
+/// `Arguments` keeps the pieces of the call and answers `as_str` from them;
+/// this one has already formatted its text, so the one fact `as_str` needs is
+/// carried beside it.
+pub plain: bool,
+/// The format string itself when `plain`, and `""` otherwise. It points into
+/// the program's own read-only text, which is what lets `as_str` answer a
+/// `&'static str` — `text` could only lend a borrow of itself.
+pub literal: &'static str,
 }
 impl<'a> Clone for Arguments<'a> {
 fn clone(&self) -> Arguments<'a> {
-Arguments { text: String::from(self.text.as_str()), failed: self.failed }
+Arguments { text: String::from(self.text.as_str()), failed: self.failed, plain: self.plain, literal: self.literal }
 }
 }
 impl<'a> Arguments<'a> {
 pub fn new(text: String) -> Arguments<'a> {
-Arguments { text, failed: false }
+Arguments { text, failed: false, plain: false, literal: "" }
+}
+/// rustc's `Arguments::as_str`: the format string when the call substituted no
+/// argument, and `None` when it did. `anyhow!`'s `format_err` reads it to tell
+/// `anyhow!("literal")` — whose message is a `&'static str` — from
+/// `anyhow!("interpolate {var}")`, whose message is a `String`.
+pub fn as_str(&self) -> Option<&'static str> {
+if self.plain {
+Some(self.literal)
+} else {
+None
+}
 }
 }
 impl<'a> Display for Arguments<'a> {
@@ -5166,6 +5187,16 @@ const ALLOC_CRATE_MEMBERS: &str = r#"/// `alloc::fmt`: the formatter surface re-
 /// is where this build declares it. heck's wrappers write through it.
 pub mod fmt {
 pub use crate::core::fmt::{Display, Formatter, Result};
+/// rustc's `alloc::fmt::format`, the function `format!` itself expands to and
+/// the one `anyhow!`'s `format_err` renders an interpolated message with: an
+/// `Arguments` into a `String` of its own. It is declared here rather than in
+/// `core::fmt` because that is where rustc declares it — `core::fmt::format` is
+/// a path rustc refuses. rustc walks the pieces into a fresh `String`; this
+/// build's `Arguments` has already been formatted, so the render is a copy of
+/// the text it holds, which is also what makes the value outlive the call.
+pub fn format(args: crate::core::fmt::Arguments<'_>) -> String {
+String::from(args.text.as_str())
+}
 }
 /// `alloc::borrow`: what heck's case traits are bounded by. `ToOwned`'s
 /// one owned answer this surface needs is text: a `str` owns a `String`,

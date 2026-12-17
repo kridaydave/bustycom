@@ -1944,6 +1944,28 @@ impl Builder<'_> {
             // back; this one has already written, so the sink kept the word and
             // the value carries it to `Write::write_fmt`.
             TFmtTarget::Args { .. } => {
+                // Whether the call substituted no argument — the one question
+                // `Arguments::as_str` answers, and a property of the call the
+                // checker already settled rather than of the value: no piece is an
+                // argument, so the text the sink built *is* the format string. The
+                // literal is placed in this module's read-only data so the accessor
+                // can answer a `&'static str`; the text stays a `String` the value
+                // owns, because `write_fmt` and `format` read it whole.
+                let mut plain_text = String::new();
+                let mut plain = true;
+                for part in parts {
+                    match part {
+                        TFmtPart::Lit(text) => plain_text.push_str(text),
+                        _ => {
+                            plain = false;
+                            break;
+                        }
+                    }
+                }
+                let literal = self.temp(Ty::Str);
+                let index = self.mir.literals.len() as u32;
+                self.mir.literals.push(Literal::text(&plain_text));
+                self.assign(literal, Rvalue::StrLit { index, len: plain_text.len() as u64 });
                 // Read before the buffer is taken: taking it hands the sink's
                 // block to the `String` and frees the sink with it.
                 let failed = self.temp(Ty::Bool);
@@ -1961,7 +1983,12 @@ impl Builder<'_> {
                     value,
                     Rvalue::Aggregate {
                         variant: None,
-                        fields: vec![Operand::Copy(text), Operand::Copy(failed)],
+                        fields: vec![
+                            Operand::Copy(text),
+                            Operand::Copy(failed),
+                            Operand::Bool(plain),
+                            Operand::Copy(literal),
+                        ],
                     },
                 );
                 Operand::Copy(value)
