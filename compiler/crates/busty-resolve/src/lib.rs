@@ -11626,10 +11626,11 @@ pub fn register(
     for (def, tree, module) in &traits {
         register_trait(store, &mut res, *module, *def, tree, diags);
     }
-    // A provided body is placed where its trait was declared, and those defs are
-    // older than the ones the walk has already pushed, so the vector is out of
-    // order: `module_of` binary-searches it, and the impls below read every
-    // impl's module through it.
+    // `module_of` binary-searches `places`, and every impl below reads its own
+    // module through it: the vector is sorted here so a registration pass that
+    // appends an older def cannot leave the impl headers reading a module off a
+    // mis-sorted vector, which is what a provided body's place did while the
+    // trait pass was the only writer of those rows.
     sort_places(&mut res);
 
     // 7. The impls: each one's self type, the defs lowering wrote for its methods,
@@ -18257,10 +18258,6 @@ fn register_trait(
             sig_params.extend(params.iter().copied());
             res.generics.push(body_def, method_params.clone());
             res.sigs.push(body_def, FnSig { unsafety: false, params: sig_params, ret });
-            // The body is written in the trait's module, so a name inside it is
-            // resolved there — a method call on `Self::Mask` reaches the trait
-            // the bound names because that trait is declared beside this one.
-            res.places.push((body_def, module));
             res.provided_bodies.insert(body_def, def);
             Some(body_def)
         } else {
