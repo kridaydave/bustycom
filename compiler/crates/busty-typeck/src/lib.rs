@@ -289,6 +289,18 @@ pub struct CheckedBody {
     pub report: Option<DefId>,
 }
 
+/// What a meeting of two types answers when one of them is an opaque `impl
+/// Trait` return type the current body does not own: the caller's view of the
+/// type its callee hides.
+enum OpaqueMeet {
+    /// Neither side is such an opaque: the ordinary unification decides.
+    NotOpaque,
+    /// They agree — on the opaque itself, or on the open slot that takes it.
+    Agree(Ty),
+    /// They do not, and the mismatch is rustc's E0308.
+    Refuse,
+}
+
 #[derive(Clone, Debug)]
 pub struct LocalDecl {
     pub name: String,
@@ -5605,9 +5617,108 @@ impl<'a> Checker<'a> {
         }
     }
 
+    /// A type with its inference variables followed to the end and an opaque
+    /// `impl Trait` return type left opaque. [`Self::representative`] resolves
+    /// an opaque to the type behind it — a method call and a layout need that —
+    /// but identity does not, so this is the reading that asks only the first
+    /// question.
+    fn identity(&self, ty: Ty) -> Ty {
+        let mut seen = ty;
+        for _ in 0..64 {
+            let next = match seen {
+                Ty::IntVar(index) | Ty::FloatVar(index) => self.vars.get(index as usize).and_then(|cell| cell.bound),
+                Ty::GenVar(index) => self.generic.get(index as usize).and_then(|(bound, _)| *bound),
+                _ => None,
+            };
+            match next {
+                Some(next) => seen = next,
+                None => break,
+            }
+        }
+        seen
+    }
+
+    /// Whether two types agree when one of them is an opaque `impl Trait` return
+    /// type the current body does not own — the caller's view of what its callee
+    /// hides. The views of two declarations are two types, and neither is the
+    /// type behind it, so only the opaque itself or an open variable may meet
+    /// one. The owner's own tail is not this question at all: [`Self::unify`]
+    /// settles the opaque on it.
+    fn opaque_meet(&mut self, a: Ty, b: Ty) -> OpaqueMeet {
+        let (id, other) = match (self.identity(a), self.identity(b)) {
+            (Ty::Opaque(id), other) => (id, other),
+            (other, Ty::Opaque(id)) => (id, other),
+            _ => return OpaqueMeet::NotOpaque,
+        };
+        if self.res.opaques.get(id as usize).map(|info| info.owner) == Some(self.owner) {
+            return OpaqueMeet::NotOpaque;
+        }
+        let opaque = Ty::Opaque(id);
+        match other {
+            Ty::Opaque(same) if same == id => OpaqueMeet::Agree(opaque),
+            // An open slot takes the caller's view of the type, never the
+            // concrete type behind it: `let it = g();` holds `impl Trait`, and
+            // the bound it was written with is what the slot may then call. An
+            // opaque whose owner has not been checked yet has no bound answers to
+            // give, so the slot keeps its variable and the body is checked again
+            // once the owner has settled — the deferral an unsettled opaque has
+            // always had, and the item pass's own order.
+            Ty::GenVar(var) => {
+                if self.opaque_waits_for_its_owner(id) {
+                    return OpaqueMeet::Agree(opaque);
+                }
+                match self.generic.get_mut(var as usize) {
+                    Some(cell) if cell.0.is_none() => {
+                        cell.0 = Some(opaque);
+                        OpaqueMeet::Agree(opaque)
+                    }
+                    _ => OpaqueMeet::NotOpaque,
+                }
+            }
+            Ty::IntVar(var) | Ty::FloatVar(var) => {
+                if self.opaque_waits_for_its_owner(id) {
+                    return OpaqueMeet::Agree(opaque);
+                }
+                match self.vars.get_mut(var as usize) {
+                    Some(cell) if cell.bound.is_none() => {
+                        cell.bound = Some(opaque);
+                        OpaqueMeet::Agree(opaque)
+                    }
+                    _ => OpaqueMeet::NotOpaque,
+                }
+            }
+            Ty::Never => OpaqueMeet::Agree(opaque),
+            _ => OpaqueMeet::Refuse,
+        }
+    }
+
+    /// Whether an opaque return type still has no bound answers, because the body
+    /// that declares it has not been checked. Meeting one is not a failure: the
+    /// open slot keeps its variable and the item pass checks this body again once
+    /// the owner has settled, which is what `opaque_needed` asks for.
+    fn opaque_waits_for_its_owner(&mut self, id: u32) -> bool {
+        let unsettled = self.res.opaques.get(id as usize).is_some_and(|info| info.settled.is_none());
+        if unsettled {
+            self.opaque_needed = true;
+        }
+        unsettled
+    }
+
     /// Unify two types, returning the type they agree on. `None` is a mismatch,
     /// and the caller reports it where it knows what it expected.
     fn unify(&mut self, a: Ty, b: Ty) -> Option<Ty> {
+        // An opaque `impl Trait` return type is a type of its own, and rustc
+        // unifies it with itself, with an open variable, or with its own owner's
+        // tail — never with the concrete type behind it. The question has to be
+        // asked before the resolution below, because that resolution turns the
+        // opaque into that concrete type, which is what let a caller name what
+        // `-> impl Trait` hides (`let v: Vec<i32> = g();`) and what made two
+        // declarations' opaques one type (`if c { a() } else { b() }`).
+        match self.opaque_meet(a, b) {
+            OpaqueMeet::NotOpaque => {}
+            OpaqueMeet::Agree(ty) => return Some(ty),
+            OpaqueMeet::Refuse => return None,
+        }
         let a = self.projection(self.representative(a));
         let a = self.option_assoc(a);
         let b = self.projection(self.representative(b));
@@ -6013,6 +6124,13 @@ impl<'a> Checker<'a> {
     }
 
     fn shown(&self, ty: Ty) -> String {
+        // An opaque `impl Trait` return type reads as what the declaration wrote,
+        // never as the type behind it: that type is the one thing the signature
+        // promises not to name, and printing it would describe a type the caller
+        // does not have.
+        if let Ty::Opaque(id) = self.identity(ty) {
+            return self.opaque_text(id);
+        }
         match self.representative(ty) {
             Ty::IntVar(_) => IntTy::I32.name().to_owned(),
             Ty::FloatVar(_) => "f64".to_owned(),
@@ -6101,7 +6219,17 @@ impl<'a> Checker<'a> {
             refusal(self.diags, span, "a type parameter inferred from a vector, slice or array element");
             return Err(());
         }
-        let message = format!("mismatched types: expected `{}`, found `{}`", self.shown(expected), self.shown(found));
+        let message = match (self.identity(expected), self.identity(found)) {
+            // Two declarations' opaque return types are two types however alike
+            // their bounds read, and rustc names them that way rather than
+            // printing one spelling against itself.
+            (Ty::Opaque(left), Ty::Opaque(right)) if left != right => format!(
+                "mismatched types: expected the opaque type `{}`, found the different opaque type `{}`",
+                self.opaque_text(left),
+                self.opaque_text(right)
+            ),
+            _ => format!("mismatched types: expected `{}`, found `{}`", self.shown(expected), self.shown(found)),
+        };
         self.diags.error(Code::TYPE_MISMATCH, span, message);
         Err(())
     }
@@ -6184,6 +6312,14 @@ impl<'a> Checker<'a> {
                 _ => Ok(self.representative(ty)),
             },
             Some(expected) => {
+                // A `collect`'s receiver is handed the collection that call builds
+                // so the chain written at it settles its item; an opaque receiver
+                // is already an iterator whose item is fixed, and rustc unifies
+                // the collection with that item rather than the other way round
+                // (`h.make().collect()` where `make` answers `impl Iterator`).
+                if self.collect_receiver && matches!(self.identity(ty), Ty::Opaque(_)) {
+                    return Ok(ty);
+                }
                 // A diverging expression keeps `!` where the position has no type of
                 // its own yet — an open slot, which is what a closure that declared
                 // no return type holds — so that slot settles on `!` instead of
@@ -14231,30 +14367,35 @@ self.is_place(base)
         if !written.is_empty() {
             // A turbofish names every parameter itself: rustc's E0107 is the
             // arity, and an instantiation from the source is used as written
-            // rather than inferred from the arguments.
-            if written.len() != params.len() {
+            // rather than inferred from the arguments. An `impl Trait` argument
+            // is a parameter of its own but never one the source can name, so
+            // the arity counted here and the slots filled below are the written
+            // ones; the anonymous slots keep the open variable the argument
+            // settles, exactly as they do with no turbofish at all.
+            let nameable: Vec<usize> = (0..params.len()).filter(|index| !busty_resolve::Resolution::is_anonymous_param(&params[*index])).collect();
+            if written.len() != nameable.len() {
                 self.diags.error(
                     Code::GENERIC_ARGS,
                     span,
                     format!(
                         "this function takes {} type argument{} but {} {} supplied",
-                        params.len(),
-                        if params.len() == 1 { "" } else { "s" },
+                        nameable.len(),
+                        if nameable.len() == 1 { "" } else { "s" },
                         written.len(),
                         if written.len() == 1 { "was" } else { "were" }
                     ),
                 );
                 return Err(());
             }
-            let mut inst = Vec::with_capacity(written.len());
+            let mut inst: Vec<Ty> = params.iter().map(|_| self.fresh_generic(span)).collect();
             // Each written argument is read at the slot the template declared
             // for it, so a const argument (`enc::<{ N - 16 }>`) in a const
             // parameter's slot folds to its value rather than being read as a
             // type and refused.
             let owner = self.store.def_name(def).unwrap_or("this function").to_owned();
-            for (src, slot) in written.iter().zip(params.iter()) {
-                match self.arg_of(src, slot, &owner, span) {
-                    Some(ty) => inst.push(ty),
+            for (src, slot) in written.iter().zip(nameable.iter()) {
+                match self.arg_of(src, &params[*slot], &owner, span) {
+                    Some(ty) => inst[*slot] = ty,
                     None => return Err(()),
                 }
             }
@@ -39325,6 +39466,28 @@ fn finalize_body(
         }
     }
     body.ty = ctx.resolve(body.ty);
+    // An opaque return type this body owns settled to a type written in this
+    // body's own variables, which no caller's body has a row for: resolving it
+    // here is where the fallbacks that make a tail of `41 + 1` an `i32` apply, and
+    // it is the same step the body's own signature and locals go through above.
+    let owned: Vec<u32> = ctx
+        .res
+        .opaques
+        .iter()
+        .enumerate()
+        .filter(|(_, info)| info.owner == body.owner && info.settled.is_some())
+        .map(|(index, _)| index as u32)
+        .collect();
+    for id in owned {
+        let Some(settled) = ctx.res.opaques[id as usize].settled else { continue };
+        let settled = ctx.resolve(settled);
+        ctx.res.opaques[id as usize].settled = Some(settled);
+        if let Some(sig) = ctx.res.sigs.get_mut(body.owner) {
+            if sig.ret == Ty::Opaque(id) {
+                sig.ret = settled;
+            }
+        }
+    }
     ctx.ok
 }
 
@@ -39498,10 +39661,15 @@ impl Finalize<'_> {
         // declaration settled to: opacity was enforced where it matters, at the
         // field access that would have looked inside it, and MIR and codegen read
         // the type this body actually holds.
-        if let Ty::Opaque(id) = ty {
+        // Asked of the type the variables have followed, not of the one written:
+        // a call's argument slot can settle on an opaque (`take(thing())` where
+        // `thing` answers `impl Trait`), and the slot's own spelling is an index
+        // into this body's variables rather than the opaque.
+        if let Ty::Opaque(id) = self.representative(ty) {
             if let Some(settled) = self.res.opaques.get(id as usize).and_then(|info| info.settled) {
                 return self.resolve(settled);
             }
+            return Ty::Opaque(id);
         }
         match self.representative(ty) {
             // An array or a slice whose element the checker left open settles on

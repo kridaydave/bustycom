@@ -2457,6 +2457,26 @@ impl Resolution {
         self.opaques.iter().position(|info| info.owner == def).map(|id| id as u32)
     }
 
+    /// The type an opaque `impl Trait` return type stands for, or the type itself
+    /// when it is not one: `impl Trait` is opaque to naming, not to the bounds it
+    /// was written with, so a question about its bounds is a question about the
+    /// type behind it.
+    pub fn opaque_resolved(&self, ty: Ty) -> Ty {
+        match ty {
+            Ty::Opaque(id) => self.opaques.get(id as usize).and_then(|info| info.settled).unwrap_or(ty),
+            _ => ty,
+        }
+    }
+
+    /// Whether a generic parameter is one an `impl Trait` position minted. It is
+    /// the caller's to fill from the argument and never a turbofish's to name,
+    /// so rustc counts none of them — `f::<i32>(1)` on `fn f(x: impl Display)` is
+    /// `E0107`, "takes 0 generic arguments" — and it is only ever named
+    /// internally, by the alias the syntax front end gives it.
+    pub fn is_anonymous_param(param: &GenericParam) -> bool {
+        param.name.starts_with("impl Trait#")
+    }
+
     /// Whether any opaque return type is still waiting for its declaring
     /// body to be checked. The item pass retries a body that met one rather
     /// than compiling it against a type nobody has named yet.
@@ -5979,6 +5999,11 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
     pub fn broken_bounds(&self, store: &Store, template: DefId, args: &[Ty]) -> Vec<(Ty, DefId, Vec<Ty>)> {
         let mut broken = Vec::new();
         for (param, arg) in self.params(template).iter().zip(args.iter()) {
+            // An argument that is a caller's opaque return type answers a bound
+            // with the type behind it: `impl Trait` is opaque to naming, not to
+            // the bounds it was written with, and `fn take<T: Clone>(x: T)` called
+            // with an `impl Clone` value takes it.
+            let arg = &self.opaque_resolved(*arg);
             if !self.is_closed(*arg) {
                 continue;
             }
@@ -6148,6 +6173,11 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
         for param in params {
             for predicate in &param.subject {
                 let Some(subject) = self.subst_ty(store, predicate.ty, args) else { continue };
+                // An argument that is a caller's opaque return type answers the
+                // bound with the type behind it: `impl Trait` is opaque to naming,
+                // not to the bounds it was written with, and the caller of
+                // `fn take<T: Clone>(x: T)` holding `impl Clone` satisfies it.
+                let subject = self.opaque_resolved(subject);
                 if !subject_settled(self, subject) {
                     continue;
                 }
