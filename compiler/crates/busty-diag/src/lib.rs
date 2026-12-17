@@ -340,6 +340,15 @@ impl Code {
     pub const TRAIT_NOT_FOUND: Code = Code("E0405");
     /// An applied type whose argument count is not the declaration's.
     pub const GENERIC_ARGS: Code = Code("E0107");
+    /// A generic argument in the wrong slot: a type written where the template
+    /// declared a const parameter, or a value where it declared a type. rustc's
+    /// `E0747`, whose two sentences are "type provided when a constant was
+    /// expected" and "constant provided when a type was expected".
+    pub const GENERIC_ARG_KIND: Code = Code("E0747");
+    /// A const argument whose value is not the type its parameter declared —
+    /// `Flag<3>` where the parameter is a `bool`. rustc's `E0308` at the argument,
+    /// which is the `E0308` this build already carries for a mismatched write.
+    pub const CONST_ARG_TYPE: Code = Code("E0308");
     /// Type arguments written on something that is not a generic item: rustc's
     /// `type arguments are not allowed on local variable`, for `let f = 3;` then
     /// `f::<u8>` read, borrowed or called.

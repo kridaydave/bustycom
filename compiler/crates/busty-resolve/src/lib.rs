@@ -15315,8 +15315,11 @@ fn assoc_type_of(
 /// One written argument at the slot the template declared for it: a type where the
 /// parameter is a type, and a value where it is a const parameter. The two slots
 /// are not interchangeable — `Cell<T, 3>` reads `3` as a length and `Cell<3, T>`
-/// as rustc's `E0747` — so a spelling in the wrong slot is refused by name here
-/// rather than carried to a phase that would read it as the other kind.
+/// as a type — so a spelling in the wrong slot is rustc's `E0747` here rather than
+/// carried to a phase that would read it as the other kind. A value that *is* in a
+/// const slot is also checked against the type the parameter declared
+/// ([`const_arg_mismatch`]), or `Flag<3>` on a `const B: bool` compiles at a
+/// layout rustc never produced.
 #[allow(clippy::too_many_arguments)]
 fn arg_of(
     store: &mut Store,
@@ -15331,14 +15334,14 @@ fn arg_of(
     diags: &mut Diags,
 ) -> Option<Ty> {
     if slot.is_const {
-        return match arg {
-            TySrc::Const(value) => Some(Ty::Const(*value)),
+        let value = match arg {
+            TySrc::Const(value) => *value,
             // A constant expression (`enc::<{ u128::MAX_STR_LEN - 16 }>`)
             // folds against the constants this crate declared, exactly as an
             // array length does; a miss waits for the pass that reads them.
             TySrc::ConstExpr(expr) => match array_len_value(store, res, module, &expr.expr_tree()) {
-                LenFold::Value(value) => Some(Ty::Const(value)),
-                LenFold::Waiting => None,
+                LenFold::Value(value) => value,
+                LenFold::Waiting => return None,
                 LenFold::Refused(reason) => {
                     refusal(
                         diags,
@@ -15349,70 +15352,36 @@ fn arg_of(
                             slot.name
                         ),
                     );
-                    None
+                    return None;
                 }
             },
-            // `Cell<T, N>` inside `impl<…, const N: usize>`: the value the
-            // instantiation supplies reaches the argument position it stood in.
             // `Cell<T, N>` inside `impl<…, const N: usize>`: the value the
             // instantiation supplies reaches the argument position it stood in. A
             // bare name reaches here as a `Named` type, because which of the two
             // it is is a fact about the scope.
             TySrc::ConstParam(name) | TySrc::Named(name) => {
                 match scope.params.iter().position(|param| &param.name == name) {
-                    Some(index) if scope.params[index].is_const => Some(Ty::ConstParam(index as u32)),
-                    _ => {
-                        refusal(
-                            diags,
-                            span,
-                            &format!(
-                                "`{name}` is not a const parameter of this item, and the `{}` of `{owner}` is one: {what}",
-                                slot.name
-                            ),
-                        );
-                        None
-                    }
+                    Some(index) if scope.params[index].is_const => return Some(Ty::ConstParam(index as u32)),
+                    // A name that is not this item's const parameter is a type
+                    // written at a value's slot — rustc's `E0747`, "type provided
+                    // when a constant was expected".
+                    _ => return wrong_slot(diags, span, true, what),
                 }
             }
+            // Every other spelling is a type — `Arr<u8>` where `N` is a value.
             other => {
-                refusal(
-                    diags,
-                    span,
-                    &format!(
-                        "`{}` written where the const parameter `{}` of `{owner}` expects a value: {what}",
-                        other.describe(),
-                        slot.name
-                    ),
-                );
-                None
+                let _ = other;
+                return wrong_slot(diags, span, true, what);
             }
         };
+        if let Some((code, message)) = const_arg_mismatch(slot.const_ty, value) {
+            diags.error(code, span, format!("{message}: {what}"));
+            return None;
+        }
+        return Some(Ty::Const(value));
     }
     match arg {
-        TySrc::Const(value) => {
-            refusal(
-                diags,
-                span,
-                &format!("the constant `{value}` written where the type parameter `{}` of `{owner}` expects a type: {what}", slot.name),
-            );
-            None
-        }
-        TySrc::ConstExpr(_) => {
-            refusal(
-                diags,
-                span,
-                &format!("{} written where the type parameter `{}` of `{owner}` expects a type: {what}", arg.describe(), slot.name),
-            );
-            None
-        }
-        TySrc::ConstParam(name) => {
-            refusal(
-                diags,
-                span,
-                &format!("the const parameter `{name}` written where the type parameter `{}` of `{owner}` expects a type: {what}", slot.name),
-            );
-            None
-        }
+        TySrc::Const(_) | TySrc::ConstExpr(_) | TySrc::ConstParam(_) => wrong_slot(diags, span, false, what),
         // `str` is a type without a size. A type parameter promises `Sized` unless
         // it relaxes the bound to `?Sized`, so `str` is a legal argument exactly at
         // a relaxed slot — `Cow<'a, str>`, `Wrapper<str>`, `Box<str>`'s pointee —
@@ -15462,6 +15431,53 @@ fn arg_of(
             }
         }
         other => ty_of(store, res, module, other, scope, what, span, diags),
+    }
+}
+
+/// The `E0747` for a generic argument written at the other kind of slot, in
+/// rustc's own two sentences. `Arr<u8>` where `N` stands for a value is "type
+/// provided when a constant was expected"; `Buf<3>` where `T` stands for a type is
+/// "constant provided when a type was expected". The two slots are not
+/// interchangeable and the reading is by slot, so this is decided here rather than
+/// by a phase that would carry the spelling to a layout it was never written for.
+fn wrong_slot(diags: &mut Diags, span: Span, value_expected: bool, what: &str) -> Option<Ty> {
+    let message = match value_expected {
+        true => "type provided when a constant was expected",
+        false => "constant provided when a type was expected",
+    };
+    diags.error(Code::GENERIC_ARG_KIND, span, format!("{message}: {what}"));
+    None
+}
+
+/// Whether a written constant is a value of the const parameter's declared type.
+///
+/// `Flag<3>` where the parameter is a `bool` is rustc's `E0308` at the argument,
+/// and `Small<300>` where it is a `u8` is its "literal out of range for `u8`".
+/// Neither is a spelling question: the argument is a well-formed value in a
+/// well-formed slot, and it is the value's *type* that does not fit. Read here or
+/// not at all — a `3` carried into a `bool` slot is a program that compiles at a
+/// layout rustc never produced.
+///
+/// `None` when the parameter declared a type this build carries no width for (a
+/// `char`, whose arguments this build does not spell yet) or when the value fits.
+pub fn const_arg_mismatch(declared: Option<Ty>, value: u64) -> Option<(Code, String)> {
+    match declared {
+        Some(Ty::Bool) if value > 1 => Some((Code::CONST_ARG_TYPE, "mismatched types: expected `bool`, found integer".to_owned())),
+        Some(Ty::Int(int)) if !const_value_fits(int, value) => {
+            Some((Code::LITERAL_OUT_OF_RANGE, format!("literal out of range for `{}`: {value}", int.name())))
+        }
+        _ => None,
+    }
+}
+
+/// Whether a written constant (always non-negative here, because a signed value
+/// arrives as a folded expression this build reads as magnitude) is inside
+/// `int`'s width.
+fn const_value_fits(int: IntTy, value: u64) -> bool {
+    let bits = int.bits();
+    match int.signed() {
+        true => bits >= 128 || (value as u128) < (1u128 << (bits - 1)),
+        false => bits >= 128 || (value as u128) < (1u128 << bits),
     }
 }
 
