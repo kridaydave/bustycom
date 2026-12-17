@@ -586,6 +586,11 @@ pub enum TExprKind {
     /// a character boundary; the check is the code generator's, because it is a
     /// run-time one — rustc's `assert!(self.is_char_boundary(idx))`.
     StringInsert { base: TPlace, at: Box<TExpr>, value: Box<TExpr> },
+    /// `s.remove(at)`: the scalar that starts at `at`, with the bytes after it
+    /// moved back over it and the length shortened by that scalar's width. `at`
+    /// must be a character boundary below the length, which is a run-time check
+    /// for the same reason `insert`'s is.
+    StringRemove { base: TPlace, at: Box<TExpr> },
     /// `s.as_str()` / `s.as_bytes()`: the buffer and its length, as the fat
     /// pointer a `&str` or a `&[u8]` is. Nothing is copied.
     StringView { base: TPlace, bytes: bool },
@@ -2505,6 +2510,10 @@ fn shift_expr(expr: &mut TExpr) {
             shift_expr(at);
             shift_expr(value);
         }
+        TExprKind::StringRemove { base, at } => {
+            shift_place(base);
+            shift_expr(at);
+        }
         TExprKind::StringView { base, .. } => shift_place(base),
         TExprKind::StrViewOf { value, .. } => shift_expr(value),
         TExprKind::StringAdd { value, bytes } => {
@@ -3986,6 +3995,15 @@ struct Checker<'a> {
     /// runs, and `nums.iter().copied().enumerate().collect()` reaches this check
     /// too, through the ordinary `collect` surface rather than the chain's.
     collect_receiver: bool,
+    /// Set while the value of an assignment is being checked against the type of
+    /// the place it writes. For an iterator that type is this build's own
+    /// materialisation — a chain is the `Vec` it builds — so the position is not a
+    /// demand the program wrote, and the `Vec`-demanded-of-an-iterator refusal
+    /// stays off: `let mut bytes = s.bytes().enumerate(); bytes =
+    /// s.bytes().enumerate();` writes one iterator value over another, which is a
+    /// program rustc runs. A written `Vec` demand arrives at a `let`'s annotation
+    /// or a call's parameter, where this stays off.
+    assign_place: bool,
     /// How many field reads are currently checking their base because the base is
     /// a place they will project into. An index of a container whose element owns
     /// a buffer is not a value to copy there — rustc projects it in place — and
@@ -4772,6 +4790,7 @@ impl<'a> Checker<'a> {
             stmt_borrows: Vec::new(),
             in_format_arg: false,
             collect_receiver: false,
+            assign_place: false,
             borrow_place: false,
             receiver_borrow: 0,
             place_base: 0,
@@ -16953,10 +16972,22 @@ self.is_place(base)
             self.vars = saved_vars;
             self.locals = saved_locals;
             if ok {
-                fitting.push(method);
+                // A parameter that is still an unresolved variable after the
+                // probe fits whatever was written, so it never names the impl
+                // the call picked: `proc_macro::TokenStream::from(tree)` fits
+                // `impl From<TokenTree>` and equally core's reflexive
+                // `impl<T> From<T> for T`, which rustc reads only when nothing
+                // converts. The concrete fits are the answer when there is one.
+                let concrete = params.iter().all(|param| {
+                    !matches!(self.representative(*param), Ty::GenVar(_) | Ty::IntVar(_) | Ty::FloatVar(_))
+                });
+                fitting.push((method, concrete));
             }
         }
-        fitting
+        match fitting.iter().any(|(_, concrete)| *concrete) {
+            true => fitting.into_iter().filter(|(_, concrete)| *concrete).map(|(method, _)| method).collect(),
+            false => fitting.into_iter().map(|(method, _)| method).collect(),
+        }
     }
 
     /// A type with every variable inside it followed: `Cell<?0>` where `?0` is
@@ -20308,6 +20339,24 @@ self.is_place(base)
                             ty: Ty::Unit,
                             span,
                             kind: TExprKind::StringInsert { base: place, at: Box::new(at), value: Box::new(value) },
+                        });
+                    }
+                    ("remove", 1) => {
+                        // `s.remove(at)`: the scalar at a byte offset taken out,
+                        // the tail moved back over it and the scalar answered.
+                        // rustc refuses an offset past the end and one inside a
+                        // scalar at run time, in the kernel beside `insert`'s.
+                        let place = match view_of(&receiver_expr) {
+                            Some(place) => place,
+                            None => self.check_place(receiver)?.0,
+                        };
+                        self.check_place_can_write(&place, span, false)?;
+                        let at = self.check_expr(&args[0], Some(Ty::Int(IntTy::Usize)))?;
+                        let at = self.coerce(span, Ty::Int(IntTy::Usize), at)?;
+                        return Ok(TExpr {
+                            ty: Ty::Char,
+                            span,
+                            kind: TExprKind::StringRemove { base: place, at: Box::new(at) },
                         });
                     }
                     _ => {}
@@ -29064,6 +29113,7 @@ self.is_place(base)
             stmt_borrows: Vec::new(),
             in_format_arg: false,
             collect_receiver: false,
+            assign_place: false,
             borrow_place: false,
             receiver_borrow: 0,
             place_base: 0,
@@ -32512,6 +32562,16 @@ self.is_place(base)
         // both keep whatever this build answered before the peel, which is a
         // refusal and never a wrong answer. What the chain ends at decides, so
         // `&&u8` peels twice and a `&String` behind one more reference does not.
+        // A variant pattern matched against a reference reads through it, one
+        // layer per turn. rustc's default binding mode binds the payload by
+        // reference, and a tuple element that is a reference takes the same rule
+        // one level down — `match (a, b) { (E::V(x), …) }` over `a: &E`, which is
+        // how proc-macro2's `Span::resolved_at` compares two spans. The peel's
+        // local is the pointee and every binding under it is by reference, so
+        // nothing is moved out of the borrow.
+        if matches!(pattern, PatTree::Variant { .. }) {
+            return Some((self.representative(layer.ty), layer.mutable));
+        }
         match self.representative(layers.last()?.ty) {
             Ty::Int(_) | Ty::Char | Ty::Bool => Some((self.representative(layer.ty), layer.mutable)),
             _ => None,
@@ -39645,7 +39705,14 @@ self.function_item_of(segments)
                                 }
                             }
                         }
-                        let value = self.check_expr(value, Some(place_ty))?;
+                        // The place's own type, not a demand the program wrote: an
+                        // iterator binding holds the `Vec` this build materialised its
+                        // chain into, so `bytes = input.bytes().enumerate();` writes one
+                        // iterator value over another rather than collecting.
+                        let outer = std::mem::replace(&mut self.assign_place, true);
+                        let value = self.check_expr(value, Some(place_ty));
+                        self.assign_place = outer;
+                        let value = value?;
                         // An assignment is a coercion site, and the one conversion
                         // this build makes here is the box's: `a = Box::new([1u8, 2])`
                         // on a `Box<[u8]>` binding writes the two-word pair. Without
@@ -41839,6 +41906,7 @@ impl Finalize<'_> {
                 self.expr(at, false);
                 self.expr(value, false)
             }
+            TExprKind::StringRemove { at, .. } => self.expr(at, false),
             TExprKind::StringAdd { value, bytes } => {
                 self.expr(value, false);
                 self.expr(bytes, false);
