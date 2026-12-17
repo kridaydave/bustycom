@@ -8082,6 +8082,20 @@ fn bind_extern_crates(
         if res.child(store, *module, bind).is_some() {
             continue;
         }
+        // `extern crate self as syn;` names *this* crate: the item binds `name` to
+        // the crate root, so `name::…` is a path the crate already answers — it is
+        // how `syn` reaches its own `token::…` from a macro it expands in itself.
+        // Nothing is stood up and nothing joins the floor: the target is the root
+        // this module tree was built from.
+        if krate == "self" {
+            res.modules.modules[*module as usize].children.push(Child {
+                name: store.intern_str(bind),
+                module: CRATE_ROOT,
+                vis: Vis::Public,
+                imported: true,
+            });
+            continue;
+        }
         // A crate this build has already stood up at the crate root — a spliced
         // `core`/`std`, a `--extern` dependency — needs only the binding: every
         // path in the crate already starts at that root, and the item is what
@@ -9315,6 +9329,10 @@ fn resolve_imports(store: &mut Store, res: &mut Resolution, diags: &mut Diags) {
     // the same fixpoint from both ends: its source may be a re-export, and a module
     // it brings in may be the first segment of another `use`'s path.
     let mut ledger = GlobLedger::default();
+    // Every explicit import that resolved, kept for the namespace pass below: the
+    // path is settled, but the *names* a path reaches are not the same set in every
+    // round.
+    let mut settled: Vec<(ModuleId, Vis, UseLeaf)> = Vec::new();
     loop {
         // A trait the crate implements through a name it imports (`use core::ops::Deref;`,
         // `use core::str::FromStr;`) is not declared in the crate, so the import has to
@@ -9330,6 +9348,7 @@ fn resolve_imports(store: &mut Store, res: &mut Resolution, diags: &mut Diags) {
             match resolve_leaf(res, store, module, &vis, &leaf) {
                 Ok((target, name)) => {
                     bind(store, res, module, &name, target, &vis, leaf.span, diags);
+                    settled.push((module, vis, leaf));
                     progress += 1;
                 }
                 Err(_) => deferred.push((module, vis, leaf)),
@@ -9353,6 +9372,20 @@ fn resolve_imports(store: &mut Store, res: &mut Resolution, diags: &mut Diags) {
         if progress == 0 {
             break;
         }
+    }
+    // A name may gain a namespace after the `use` that reaches it has settled, and
+    // a `use` binds a name in *every* namespace it occupies. `syn`'s `ident` module
+    // is the shape: `pub use proc_macro2::Ident;` binds the type only once the
+    // re-export's own round has run, while `pub fn Ident(marker: TokenMarker)` is
+    // declared — and registered — before the fixpoint starts. A `use` of that
+    // module that ran in the first round bound the function and stopped, so every
+    // `Ident` in the importing crate became "a function in another namespace"
+    // (`E0573`) while rustc binds both. Same path, same leaf: bind what is now
+    // reachable and absent, and say nothing about what is already bound — the
+    // collision cases were decided in the round that made them.
+    for (module, vis, leaf) in &settled {
+        let Ok((target, name)) = resolve_leaf(res, store, *module, vis, leaf) else { continue };
+        bind_absent(store, res, *module, &name, target, vis);
     }
     for (module, vis, leaf) in pending {
         if let Err(error) = resolve_leaf(res, store, module, &vis, &leaf) {
@@ -10778,6 +10811,48 @@ fn bind_item(
                     res.modules.modules[module as usize].values.push(entry);
                 }
             }
+        }
+    }
+}
+
+/// Bind the namespaces of a `use` that an earlier round could not see yet, and
+/// only those: an entry already present under the name in that namespace is the
+/// answer the round that made it gave.
+fn bind_absent(
+    store: &mut Store,
+    res: &mut Resolution,
+    module: ModuleId,
+    name: &str,
+    target: Target,
+    vis: &Vis,
+) {
+    // `use a as _` binds nothing a program can spell, and its synthetic names are
+    // the anonymous pass's own.
+    if name == "_" {
+        return;
+    }
+    let name_id = store.intern_str(name);
+    if let Some(child) = target.module {
+        if res.child(store, module, name).is_none() {
+            res.modules.modules[module as usize].children.push(Child { name: name_id, module: child, vis: vis.clone(), imported: true });
+        }
+    }
+    for def in target.defs {
+        for ns in import_namespaces(res, store, def) {
+            if res.binding(store, module, name, ns).is_some() {
+                continue;
+            }
+            let entry = Name { name: name_id, def, vis: vis.clone(), imported: true, owner: None };
+            if ns == Namespace::Type {
+                res.modules.modules[module as usize].types.push(entry);
+            } else {
+                res.modules.modules[module as usize].values.push(entry);
+            }
+        }
+    }
+    for (def, index) in target.variants {
+        if !res.variant_imported(module, name) {
+            res.variant_imports.push((module, name.to_owned(), def, index));
         }
     }
 }

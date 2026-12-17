@@ -1,0 +1,10 @@
+[package]
+name = "extern_crate_self_names_the_root"
+version = "0.0.0"
+edition = "2021"
+
+[[bin]]
+name = "extern_crate_self_names_the_root"
+path = "main.rs"
+
+[workspace]
