@@ -362,15 +362,39 @@ it is listed under (c).)
 | `std::num::ParseIntError` | `BUSTY002`, names the item and `std::num` |
 | slicing a `String` | `BUSTY002`, names what can be sliced |
 
-### (b) A construct refused by an acknowledged limit, with the repair in the message — 7
+### (b) A construct refused by an acknowledged limit — 7 at the sweep, 4 now
 
-`for n in [1, 5, 9, 12]` (an array by value), `match v.first() { Some(ref n) => … }`
-(a `ref` binding of a temporary's payload), `vec![vec![..]].iter().flat_map(..)` (a
-chain over a temporary sequence), `[[1, 2], [3, 4]]` (an array whose element is an
-array), `&[]` (an empty array literal), `iter_mut()` (the chain hands `&T`).
-Each `BUSTY002` says what to write instead. These are the pack's most useful programs:
-they are how a user finds out, in one line, that the ordinary spelling does not work
-yet.
+At the 16 Dec sweep seven programs refused on a limit rather than a missing name.
+Two of them are green now, and their shared cause was an array's element handling
+(`#1206` for the array-by-value `for`, `#1220` for the empty literal):
+
+| construct | at the sweep | now |
+| --- | --- | --- |
+| `for n in [1, 5, 9, 12]` (an array by value) | `BUSTY002`, names the five things it iterates | **agrees** since `#1206` |
+| `for x in [A, B]` over a derived-`Copy` enum | `BUSTY002`, named the wrong cause | **agrees** since `#1206` |
+| `&[]` (an empty array literal) | `BUSTY002`, element could not be inferred | **agrees** since `#1220` |
+| `match v.first() { Some(ref n) => … }` | `BUSTY002`, a `ref` of a temporary's payload | still refuses |
+| `vec![vec![..]].iter().flat_map(..)` (a chain over a temporary) | `BUSTY002`, chain over a temporary sequence | still refuses — now `flat_map` on a `Vec` that is not a place |
+| `[[1, 2], [3, 4]]` (an array whose element is an array) | `BUSTY002`, element kinds it does not lay out | still refuses |
+| `iter_mut()` (the chain hands `&T`) | `BUSTY002`, no `&mut T` item | still refuses |
+
+The four that remain are each a type-level unit, not a spot fix, and none of their
+messages says what to write instead — they say what the build does not do:
+
+- **an array whose element is an array** needs an `ElemTy` variant for it. `ElemTy` is
+  matched in 479 places across 11 crates (store layout, resolve, typeck, mir, codegen,
+  pipeline), because an element has to stay `Copy` and carry its stride. That is the same
+  shape `ElemTy::Vec` and `ElemTy::Tuple` already took, one nesting level deeper.
+- **`match v.first() { Some(ref n) => … }`** needs the scrutinee temporary's storage to
+  live over the arms. This build releases a statement's temporaries where the statement
+  ends and the arms are inside it, so the refusal is conservative rather than wrong — but
+  the repair is a MIR storage-lifetime change, and getting it wrong is a use-after-free,
+  which is worse than the refusal. Bind the temporary first (`let o = v.first(); match o
+  { Some(ref n) => … }`) and it compiles today.
+- **`iter_mut()`** needs a `&mut T` chain item; the chain hands `&T` only.
+- **`flat_map` over a temporary sequence** is the adaptor-value shape; the open `#1208`
+  (`Map`/`Cloned`/`Flatten` as values) is where it belongs, not here.
+
 
 ### (c) A valid program judged by the wrong rule — 10
 
@@ -408,5 +432,35 @@ the control that says so:
 
 Still open, unchanged: `split_whitespace`, `to_uppercase`, `is_alphabetic`, `sort_by`,
 `reverse`, `contains`, `iter().max()`, `*m.entry(k).or_insert(0) += 1`, `grid[1][2]`,
-`loop { break n * 2; }`, `"2.5".parse::<f64>()` (`E0308 expected f64, found i32`),
-`97u8 as char` (`E0605`). `trim_start` and `push_str` now work.
+`loop { break n * 2; }`, `"2.5".parse::<f64>()` (`E0308 expected f64, found i32`).
+`trim_start` and `push_str` now work. `97u8 as char` now agrees (#1207) and is off this
+list.
+
+## 10. The re-test of 17 Dec: what the record still owed
+
+The sweep's prose is a snapshot, and by the next night three of its allowances had
+closed under it. Each was re-run alone on master `0e7c3d5` (`bustc` release md5
+`0321aae7a1eda23f1a465540a0edefe4`, `native`, edition 2021 on both arms), and the
+whole pack re-read beside it:
+
+```
+84 programs, 59 ran under both, 25 diverged (25 build)
+```
+
+So the pack agrees on 59 of 84 and every one of the 25 that differ is a `build` —
+a program rustc compiles and this build refuses. There is no wrong value and no crash
+in it, which is the state the 16 Dec sweep left after #1183 and has held since.
+
+The three allowances the record still carried and no longer owes:
+
+| record | re-test | the landing |
+| --- | --- | --- |
+| §9(b) `for n in [1, 5, 9, 12]` refuses | `1 2 3 4 5 6 5 6 7 8 3`, byte-identical | `#1206` |
+| §9(b) `[[1, 2], [3, 4]]` … the copy-enum array refuses | `true false false true true true true` | `#1206` |
+| §9(b) `&[]` refuses | agrees | `#1220` |
+| § "Still open" `97u8 as char` → `E0605` | `a` | `#1207` |
+
+The four §9(b) limits that genuinely remain are listed above with the unit each needs.
+Nothing in the pack is a wrong answer, so this re-test changes no verdict on the
+compiler: it corrects what the pack says about itself.
+

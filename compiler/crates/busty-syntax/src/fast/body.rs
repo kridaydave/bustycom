@@ -2613,17 +2613,19 @@ impl<'a> Parser<'a> {
     // ---- types --------------------------------------------------------------
 
     fn ty(&mut self) -> Result<TySrc, Refusal> {
+        // `&&T` is `&(&T)`, which is the tree `syn` gives the spelling: the lexer
+        // reads the joint pair as one token, so this arm opens both layers itself
+        // and hands the inner one on as a lone `&` would. A `mut` written after the
+        // pair is the inner reference's — rustc reads `&&mut T` as a shared
+        // reference over a mutable one, not the other way round.
+        if self.at_punct("&&") {
+            self.bump();
+            let of = self.ref_ty()?;
+            return Ok(TySrc::Ref { mutable: false, of: Box::new(of) });
+        }
         if self.at_punct("&") {
             self.bump();
-            let mutable = self.eat_kw("mut");
-            if self.at_open(Delim::Bracket) {
-                self.bump();
-                let elem = self.ty()?;
-                self.expect_close(Delim::Bracket)?;
-                return Ok(TySrc::Slice { mutable, bare: false, of: Box::new(elem) });
-            }
-            let of = self.ty()?;
-            return Ok(TySrc::Ref { mutable, of: Box::new(of) });
+            return self.ref_ty();
         }
         if self.at_punct("*") {
             self.bump();
@@ -2740,6 +2742,21 @@ impl<'a> Parser<'a> {
             return self.qualified_ty();
         }
         self.path_ty()
+    }
+
+    /// One reference's own spelling, after its `&` has been read: the `mut`, a
+    /// slice's brackets, or the pointee. [`Parser::ty`] enters it once for `&T` and
+    /// once for the second layer of `&&T`, whose `&` shares the first one's token.
+    fn ref_ty(&mut self) -> Result<TySrc, Refusal> {
+        let mutable = self.eat_kw("mut");
+        if self.at_open(Delim::Bracket) {
+            self.bump();
+            let elem = self.ty()?;
+            self.expect_close(Delim::Bracket)?;
+            return Ok(TySrc::Slice { mutable, bare: false, of: Box::new(elem) });
+        }
+        let of = self.ty()?;
+        Ok(TySrc::Ref { mutable, of: Box::new(of) })
     }
 
     fn qualified_ty(&mut self) -> Result<TySrc, Refusal> {
@@ -3498,6 +3515,43 @@ mod tests {
             ("{ match s { S { a: ref mut b } => *b } }", "a", true, Some(true)),
         ] {
             assert_eq!(struct_field(body, field), (mutable, by_ref), "{body}");
+        }
+    }
+
+    /// `&&T` is one lexer token and two references. The tree the spelling names is
+    /// `&(&T)`, and the `mut` that may follow the pair is the *inner* one's:
+    /// rustc reads `&&mut T` as a shared reference over a mutable one. The
+    /// differential test sees the same disagreement, but only where a corpus case
+    /// spells one of these, so the shapes are pinned here.
+    #[test]
+    fn a_doubled_reference_annotation_is_two_references() {
+        use crate::{IntTy, StmtForm, TySrc};
+
+        let reference = |mutable: bool, of: TySrc| TySrc::Ref { mutable, of: Box::new(of) };
+        let annotation = |body: &str| -> Result<TySrc, Refusal> {
+            let tree = parse_body(body, FileId(0), 0)?;
+            let stmt = tree.stmts.first().unwrap_or_else(|| panic!("{body}: no statement"));
+            let StmtForm::Let(statement) = &stmt.form else {
+                panic!("{body}: the first statement must be a let: {stmt:?}")
+            };
+            Ok(statement.ty.clone().expect("the let carries an annotation"))
+        };
+        let i32 = || TySrc::Int(IntTy::I32);
+        let bytes = |mutable: bool| TySrc::Slice { mutable, bare: false, of: Box::new(TySrc::Int(IntTy::U8)) };
+
+        for (body, want) in [
+            ("{ let r: &&i32 = &xr; }", reference(false, reference(false, i32()))),
+            ("{ let r: &&mut i32 = &mut xr; }", reference(false, reference(true, i32()))),
+            ("{ let r: &mut &i32 = &mut xr; }", reference(true, reference(false, i32()))),
+            ("{ let r: &&&i32 = &nn; }", reference(false, reference(false, reference(false, i32())))),
+            ("{ let r: &&str = &s; }", reference(false, reference(false, TySrc::Str))),
+            ("{ let r: &&[u8] = &xs; }", reference(false, bytes(false))),
+            ("{ let r: &&mut [u8] = &mut xs; }", reference(false, bytes(true))),
+        ] {
+            match annotation(body) {
+                Ok(got) => assert_eq!(got, want, "{body}"),
+                Err(refusal) => panic!("{body} must parse: {}", refusal.message),
+            }
         }
     }
 

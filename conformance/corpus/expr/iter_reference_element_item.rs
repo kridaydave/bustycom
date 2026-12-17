@@ -21,29 +21,30 @@
 // `for` head's `s` printed and measured. The last two lines are the value-element
 // control: `Vec<i64>` pairs with `&i64`, not `&&i64`.
 //
-// The doubled layer is written `& &str` because the fast body parser reads `&&` as
-// one token and refuses it in a type: `let s: &&str` is handed to `syn` and never
-// reaches the fast tree, which `every_corpus_body_parses_the_same_both_ways` (in
-// `crates/busty-syntax/tests/fast_body_diff.rs`) holds this file to. That parser
-// gap is its own unit; when it lands, these spellings lose their space.
+// The doubled layer is written `&&str`, the spelling the programs that hit this
+// wall write. It used to be `& &str`: the fast body parser read `&&` as one token
+// and had no arm for it in a type position, so this file's bodies were handed to
+// `syn` and never reached the fast tree `every_corpus_body_parses_the_same_both_ways`
+// (in `crates/busty-syntax/tests/fast_body_diff.rs`) holds them to. That gap is
+// closed, and these spellings are the case that keeps it closed.
 //
 // The refusal direction is `expr/iter_enumerate_reference_item_refused.rs`.
 fn main() {
     let words: Vec<&str> = vec!["a", "bc"];
 
-    let all: Vec<& &str> = words.iter().collect();
+    let all: Vec<&&str> = words.iter().collect();
     println!("{} {:?}", all.len(), all);
 
-    let pairs: Vec<(usize, & &str)> = words.iter().enumerate().collect();
+    let pairs: Vec<(usize, &&str)> = words.iter().enumerate().collect();
     println!("{:?}", pairs);
 
     let copied: Vec<&str> = words.iter().copied().collect();
     println!("{:?}", copied);
 
-    let zipped: Vec<(& &str, & &str)> = words.iter().zip(words.iter()).collect();
+    let zipped: Vec<(&&str, &&str)> = words.iter().zip(words.iter()).collect();
     println!("{} {:?}", zipped.len(), zipped);
 
-    let found: Option<& &str> = words.iter().find(|s| **s == "bc");
+    let found: Option<&&str> = words.iter().find(|s| **s == "bc");
     println!("{:?}", found);
 
     let tagged: Vec<String> = words.iter().enumerate().map(|(i, s)| format!("{}:{}", i, s)).collect();
