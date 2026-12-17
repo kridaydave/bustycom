@@ -17296,7 +17296,59 @@ self.is_place(base)
             TExprKind::Local(local) => Some(step(TPlace { local: *local, projections: Vec::new() })),
             TExprKind::Read { place } => Some(step(place.clone())),
             TExprKind::Borrow { place, .. } => Some(place.clone()),
+            // The slice view of an array (`&arr` where `&[T]` was wanted) names
+            // the array's own bytes: a view built over a place is that place, so a
+            // method that hands out a view of it has something to point at.
+            TExprKind::MakeSlice { place, .. } => Some(place.clone()),
             _ => None,
+        }
+    }
+
+    /// The place an array's bytes live in, walking the indirections the receiver's
+    /// own value carries before the array is reached: `a` for a local array, `(*r)`
+    /// for a `&[T; N]` receiver that a place holds, and the field a projection
+    /// names. `None` is a value with no storage of its own — an array literal, a
+    /// call's answer — which the caller materialises into a slot instead.
+    ///
+    /// This is MIR's `receiver_place` for the one shape that has to be read as a
+    /// *pair*: the borrow a method call takes is one word, while the slice view of
+    /// an array is two, so the address and length come from the array's own bytes.
+    fn array_view_place(&self, receiver: &TExpr) -> Option<TPlace> {
+        let mut place = match &receiver.kind {
+            TExprKind::Local(local) => TPlace { local: *local, projections: Vec::new() },
+            TExprKind::Read { place } => place.clone(),
+            TExprKind::Borrow { place, .. } => place.clone(),
+            TExprKind::ReadField { base, deref, index } => {
+                let mut place = self.array_view_place(base)?;
+                if *deref {
+                    place.projections.push(TProjection::Deref);
+                }
+                place.projections.push(TProjection::Field(*index));
+                place
+            }
+            TExprKind::DerefRead { base } => {
+                let mut place = self.array_view_place(base)?;
+                place.projections.push(TProjection::Deref);
+                place
+            }
+            _ => return None,
+        };
+        // One `Deref` per indirection the value's own type names above the array:
+        // a `&[T; N]` receiver (or a box of one) holds an address, and the pair is
+        // built from the bytes at it.
+        let mut ty = self.representative(receiver.ty);
+        loop {
+            match ty {
+                Ty::Array { .. } => return Some(place),
+                Ty::Ref { def, .. } => ty = Ty::Adt(def),
+                Ty::AppRef { app, .. } => ty = Ty::App(app),
+                Ty::PrimRef { elem, .. } => ty = elem.ty(self.store),
+                Ty::RefTo { pointee, .. } => ty = self.store.pointee_of(pointee)?,
+                Ty::Box(id) => ty = self.store.pointee_of(id)?,
+                Ty::Ptr(id) => ty = self.store.pointee_of(id)?,
+                _ => return None,
+            }
+            place.projections.push(TProjection::Deref);
         }
     }
 
@@ -24607,7 +24659,57 @@ self.is_place(base)
         // arguments are checked against.
         let args_sig = FnSig { unsafety: shape.unsafety, params: shape.params.iter().skip(1).copied().collect(), ret: shape.ret };
         let callee = method.def;
+        // `impl<const N: usize, T> Trait for [T; N]` writes `fn f(&self)`, and
+        // registration spells that receiver as the slice view: `&[T; N]` is the two
+        // words a written `&[T]` is. A call on an array value therefore builds the
+        // pair from the array's place — the `MakeSlice` an `f(&arr)` argument
+        // already gets — rather than borrowing the array thin, which would hand a
+        // two-word parameter a one-word address. The length is the receiver type's
+        // own, which is the value the header's const parameter settled on, and the
+        // element is the callee's.
+        let array_view = match (kind, receiver_ty) {
+            (busty_syntax::ReceiverKind::Ref | busty_syntax::ReceiverKind::MutRef, Ty::Array { elem, len }) => {
+                match shape.params.first().copied().map(|receiver| self.representative(receiver)) {
+                    Some(Ty::Slice { elem: want, raw: false, .. }) => self.unify_elem(elem, want).map(|elem| (elem, len)),
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
         let (receiver_expr, autoref) = match receiver_ty {
+            // The array whose receiver the callee spells as a slice (see
+            // `array_view`): the two words come from the array's own bytes, or from
+            // a temporary that holds them when the receiver is a value this
+            // statement built — the same slot a `let s: &[T] = &[1, 2]` fills.
+            Ty::Array { .. } if array_view.is_some() => {
+                let (elem, len) = array_view.expect("guarded above");
+                let mutable = matches!(kind, busty_syntax::ReceiverKind::MutRef);
+                if let Some(local) = receiver_local {
+                    self.use_place(local, span)?;
+                }
+                let view = Ty::Slice { elem, mutable, raw: false };
+                let built = match self.array_view_place(&receiver_expr) {
+                    Some(place) => TExpr { ty: view, span, kind: TExprKind::MakeSlice { place, mutable, elem, len } },
+                    // A value with no storage of its own — an array literal, a
+                    // call's answer — is materialised into a slot, exactly where a
+                    // written `&arr` gets one.
+                    None if matches!(self.representative(receiver_expr.ty), Ty::Array { .. }) => {
+                        TExpr { ty: view, span, kind: TExprKind::TempRef { value: Box::new(receiver_expr), mutable } }
+                    }
+                    // A reference to the array that no place holds: the pair would
+                    // have to be read out of a slot this statement does not own, and
+                    // a copy of the array is a move rustc refuses behind `&`.
+                    None => {
+                        refusal(
+                            self.diags,
+                            span,
+                            &format!("a `&self` receiver on an array this build has no place for, in the call to `{name}`"),
+                        );
+                        return Err(());
+                    }
+                };
+                (built, Some(mutable))
+            }
             // A reference receiver passes straight through when the method takes
             // one; a by-value method reached through a reference would move the
             // referent out, which rustc refuses (E0507) and this build cannot emit.

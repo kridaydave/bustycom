@@ -20133,24 +20133,15 @@ fn register_impl(
     // is filed as a blanket impl, because no single head covers every length it is
     // written for.
     //
-    // A method that *borrows* `self` is the one shape that does not follow when the
-    // element is also the impl's parameter. This build reads `&array` as the slice
-    // view (`&[u8]`), so a `[A; N]` header with `A` open is met by a *slice*
-    // receiver that carries no length — `N` could never be settled — and the call
-    // reached codegen as an internal error (`BUSTY001`). A concrete element keeps
-    // its borrow (`impl<const N: usize> Mk for [u8; N]` answers `&self`) and a
-    // `self` receiver is a value either way, so what is refused, by name, is the
-    // open element under a reference receiver.
-    if trait_def.is_some() && matches!(self_ty, Ty::ArrayParam { elem, .. } if elem.is_open()) {
-        if let Some(method) = tree.methods.iter().find(|method| matches!(method.receiver, Some(receiver) if receiver.kind != ReceiverKind::Value)) {
-            refusal(
-                diags,
-                method.name_span,
-                "a method that borrows `self` on an impl for an array whose element and length are both parameters (`[T; N]`); a `self` receiver is read here",
-            );
-            return;
-        }
-    }
+    // A method that borrows `self` is the one shape whose receiver this build
+    // spells differently: `&[T; N]` is the two-word slice view here (`&[u8]`), so
+    // the borrow an open-element header's method takes is that view — the
+    // `(ReceiverKind::Ref, Ty::Slice …)` row below, one element further in. It
+    // carries no *length*, and `N` is not settled from the receiver then either:
+    // it is settled before the call, by `match_template_in`'s array arm from the
+    // receiver's own length, and the call itself builds the two words from the
+    // array's place (`typeck`'s method-call receiver, the `MakeSlice` a written
+    // `&arr` already gets).
     // `impl<K> Carrier<K> for u64`: the header's own type arguments, resolved in
     // the block's parameter scope so `K` is the impl's parameter. A trait that
     // takes none is `impl Show<u8> for X` — rustc's `E0107` — and a trait that
@@ -20742,6 +20733,19 @@ fn register_impl(
                     // the header.
                     (ReceiverKind::Ref, Ty::Slice { elem, .. }) => Ty::Slice { elem, mutable: false, raw: false },
                     (ReceiverKind::MutRef, Ty::Slice { elem, .. }) => Ty::Slice { elem, mutable: true, raw: false },
+                    // `impl<const N: usize, T> Trait for [T; N]` with `fn f(&self)`:
+                    // the borrow of an array whose element is open is the slice view
+                    // for the same reason a slice header's is, because this build
+                    // spells `&[T; N]` as that pair. A *concrete* element keeps the
+                    // one-word borrow below: `&[u64; N]` is the address of the
+                    // array, which is what `impl<const N: usize> Mk for [u64; N]`'s
+                    // `&self` already takes and its bodies already read through.
+                    (ReceiverKind::Ref, Ty::ArrayParam { elem, .. }) if elem.is_open() => {
+                        Ty::Slice { elem, mutable: false, raw: false }
+                    }
+                    (ReceiverKind::MutRef, Ty::ArrayParam { elem, .. }) if elem.is_open() => {
+                        Ty::Slice { elem, mutable: true, raw: false }
+                    }
                     // `impl Display for dyn Expected`: a borrow of the object is
                     // the two-word value a `&dyn Trait` parameter already is, so
                     // the receiver is that row and the body's `Expected::fmt(self,
