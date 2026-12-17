@@ -3287,7 +3287,27 @@ fn call_bound_failure(
 
 /// How a type reads in a diagnostic, for the code that has no checker around it:
 /// a closure is named the way rustc names it, a pointer by its own shape.
-fn ty_text(store: &Store, res: &mut Resolution, ty: Ty) -> String {
+/// A function item, named the way rustc names one: the signature it was written
+/// with and the item it came from (`fn item `fn(i64) -> i64 {wide}``). The
+/// `{fn name}` spelling this replaces was a placeholder only a debug read ever
+/// reached, and it appeared in a user-facing `E0308` the moment a function item
+/// in a binding met a `fn`-pointer position.
+fn fn_item_text(store: &Store, res: &Resolution, def: DefId) -> String {
+    let Some(name) = store.def_name(def) else { return "fn item".to_owned() };
+    let Some(sig) = res.sig(def).cloned() else { return format!("fn item `{{{name}}}`") };
+    let mut params: Vec<String> = Vec::with_capacity(sig.params.len());
+    for param in &sig.params {
+        params.push(ty_text(store, res, *param));
+    }
+    let ret = ty_text(store, res, sig.ret);
+    format!(
+        "fn item `{}fn({}) -> {ret} {{{name}}}`",
+        if sig.unsafety { "unsafe " } else { "" },
+        params.join(", ")
+    )
+}
+
+fn ty_text(store: &Store, res: &Resolution, ty: Ty) -> String {
     match ty {
         Ty::Closure(id) => store
             .closures
@@ -3306,10 +3326,7 @@ fn ty_text(store: &Store, res: &mut Resolution, ty: Ty) -> String {
             }
             None => "{function pointer}".to_owned(),
         },
-        Ty::FnItem(def) => match store.def_name(def) {
-            Some(name) => format!("{{fn {name}}}"),
-            None => "{function}".to_owned(),
-        },
+        Ty::FnItem(def) => fn_item_text(store, res, def),
         Ty::Ptr(id) => match store.pointees.get(id as usize) {
             Some(ty) => format!("&{}", ty_text(store, res, *ty)),
             None => "&{temporary}".to_owned(),
@@ -6119,10 +6136,7 @@ impl<'a> Checker<'a> {
                 }
                 None => "{function pointer}".to_owned(),
             },
-            Ty::FnItem(def) => match self.store.def_name(def) {
-                Some(name) => format!("{{fn {name}}}"),
-                None => "{function}".to_owned(),
-            },
+            Ty::FnItem(def) => fn_item_text(self.store, self.res, def),
             Ty::Ptr(id) => match self.store.pointees.get(id as usize) {
                 Some(ty) => format!("&{}", self.ty_text(*ty)),
                 None => "&{temporary}".to_owned(),
