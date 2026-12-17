@@ -4298,6 +4298,13 @@ pub use crate::std::collections::{BTreeMap, BTreeSet, BinaryHeap, LinkedList, Ve
 pub mod btree_map {
 pub use crate::std::collections::btree_map::{BTreeEntry, Entry, IntoIter, IntoValues, Iter, IterMut, Keys, OccupiedEntry, VacantEntry, Values, ValuesMut};
 }
+/// `alloc::collections::btree_set`: the submodule `BTreeSet`'s walk lives in.
+/// `quote` writes `use alloc::collections::btree_set::{self, BTreeSet};`
+/// (`src/runtime.rs:77`) and names `btree_set::Iter<'q, T>` as the `Iter` of its
+/// `RepAsIteratorExt` impl, so the module and its one walk are both owed.
+pub mod btree_set {
+pub use crate::std::collections::btree_set::{BTreeSet, Iter};
+}
 }
 "#;
 

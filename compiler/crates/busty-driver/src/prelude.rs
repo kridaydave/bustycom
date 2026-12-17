@@ -1691,6 +1691,23 @@ Vacant(VacantEntry<K, V>),
 Occupied(OccupiedEntry<K, V>),
 }
 }
+/// `btree_set::Iter`: rustc's walk over a set, one `&T` per step. It is the same
+/// block-and-range value `btree_map::Iter` is, and the table behind it is the
+/// map's at value width 0 — the key at an index *is* the element — so a set of
+/// `T` and a map of `T` to nothing walk one shape.
+///
+/// `quote` names this type as the `Iter` of its `RepAsIteratorExt` impl for
+/// `BTreeSet<T>` (`src/runtime.rs:159`), which is why the module exists at all:
+/// before it, `use alloc::collections::btree_set::{self, BTreeSet};` had no
+/// second half to resolve.
+pub mod btree_set {
+pub use crate::std::collections::BTreeSet;
+pub struct Iter<'a, T> {
+map: __ptr<u8>,
+at: usize,
+end: usize,
+}
+}
 /// `std::collections::LinkedList`: order is the type's definition, so the
 /// model is the structure rustc's is — a doubly linked list whose nodes are
 /// separate allocations, with the head, the tail and the length on the value
@@ -6357,7 +6374,7 @@ pub fn alloc_modules<'a>(texts: impl Iterator<Item = &'a str>) -> AllocModules {
         // the module and the table. A miss here refuses the import with "`alloc`
         // ships as a module and its items are not built yet", which names the
         // wrong module and hides that the mirror was simply not spliced.
-        collections: any(&["BTreeMap", "BTreeSet", "LinkedList", "VecDeque", "BinaryHeap", "collections", "btree_map"]),
+        collections: any(&["BTreeMap", "BTreeSet", "LinkedList", "VecDeque", "BinaryHeap", "collections", "btree_map", "btree_set"]),
         ffi: any(&["CString"]),
     }
 }
