@@ -90,6 +90,9 @@ pub struct Builtins {
     pub fmt: Option<ModuleId>,
     pub formatter: Option<DefId>,
     pub string: Option<DefId>,
+    /// `core::fmt::Arguments`: the value `format_args!` answers and the first
+    /// parameter of `fmt::write`.
+    pub arguments: Option<DefId>,
     /// `core::fmt::Result`.
     pub result: Option<DefId>,
     pub error: Option<DefId>,

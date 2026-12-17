@@ -1552,6 +1552,7 @@ impl Builder<'_> {
                     if let Some(local) = owned_temp {
                         pending.push(PendingDrop::Value(local));
                     }
+                    self.note_fmt_result(formatter, result, *ret);
                 }
                 // A type's own `{}` reaches its `fmt`, which borrows the value: a
                 // binding keeps the value it holds (`rustc` drops it where it was
@@ -1612,10 +1613,48 @@ impl Builder<'_> {
                     };
                     let result = self.temp(*ret);
                     self.assign(result, Rvalue::Call { callee: Callee::Func(*callee), args: vec![reference, formatter] });
+                    self.note_fmt_result(formatter, result, *ret);
                 }
             }
         }
         Ok(())
+    }
+
+    /// Note on `formatter` whether an argument's own `fmt` body answered `Err`.
+    ///
+    /// rustc's formatter hands each `Err` back as the write's own answer and the
+    /// macro's body branches on it, so a `Display` impl that refuses stops the
+    /// text where it refused. This build's leaves answer nothing, so the fact is
+    /// kept at the sink — which takes no further bytes — and read back into the
+    /// `Arguments` that `fmt::write` answers from.
+    ///
+    /// The `Err` arm is the one the enum declares, found by name rather than
+    /// assumed, and a result type that is not an enum with one is a write whose
+    /// failures this build does not model.
+    fn note_fmt_result(&mut self, formatter: Operand, result: Local, ret: Ty) {
+        let Ty::Adt(def) = ret else { return };
+        let Some(err) = self
+            .res
+            .adt(def)
+            .and_then(|adt| adt.variants.iter().position(|variant| variant.name == "Err"))
+            .map(|tag| tag as u32)
+        else {
+            return;
+        };
+        let tag = self.temp(Ty::Int(IntTy::I32));
+        self.assign(tag, Rvalue::Discriminant(Place { local: result, projections: Vec::new() }));
+        let refused = self.temp(Ty::Bool);
+        self.assign(
+            refused,
+            Rvalue::Binary(BinOp::Eq, Operand::Copy(tag), Operand::Int(i128::from(err), Ty::Int(IntTy::I32))),
+        );
+        let stop = self.new_block();
+        let join = self.new_block();
+        self.terminate(Terminator::Switch { cond: Operand::Copy(refused), then_bb: stop, else_bb: join });
+        self.switch_to(stop);
+        self.intrinsic(Intrinsic::Fail, vec![formatter]);
+        self.terminate(Terminator::Goto(join));
+        self.switch_to(join);
     }
 
     /// The value a formatting macro answers when its sink cannot fail: `Ok(())`
@@ -1709,6 +1748,7 @@ impl Builder<'_> {
         let formatter = match target {
             TFmtTarget::Writer(writer) => self.lower_expr(writer)?,
             TFmtTarget::Sink { kind, formatter, .. } => self.open_sink(*kind, *formatter)?,
+            TFmtTarget::Args { formatter } => self.open_sink(0, *formatter)?,
             TFmtTarget::WriteSink { .. } => unreachable!("guarded above"),
         };
         self.lower_parts(formatter, parts, &mut pending)?;
@@ -1717,6 +1757,34 @@ impl Builder<'_> {
             // above cannot fail here, so the value is `Ok(())`.
             TFmtTarget::Writer(_) => self.fmt_ok(expr.ty),
             TFmtTarget::WriteSink { .. } => unreachable!("guarded above"),
+            // `format_args!`: the buffer, and the one word it does not carry —
+            // whether a `Display` body answered `Err` while it was filled. rustc's
+            // `Arguments` reports that through the `Result` its own write hands
+            // back; this one has already written, so the sink kept the word and
+            // the value carries it to `Write::write_fmt`.
+            TFmtTarget::Args { .. } => {
+                // Read before the buffer is taken: taking it hands the sink's
+                // block to the `String` and frees the sink with it.
+                let failed = self.temp(Ty::Bool);
+                self.assign(
+                    failed,
+                    Rvalue::Call { callee: Callee::Intrinsic(Intrinsic::Failed), args: vec![formatter] },
+                );
+                let text = self.temp(Ty::String);
+                self.assign(
+                    text,
+                    Rvalue::Call { callee: Callee::Intrinsic(Intrinsic::TakeString), args: vec![formatter] },
+                );
+                let value = self.temp(expr.ty);
+                self.assign(
+                    value,
+                    Rvalue::Aggregate {
+                        variant: None,
+                        fields: vec![Operand::Copy(text), Operand::Copy(failed)],
+                    },
+                );
+                Operand::Copy(value)
+            }
             // `format!`: the sink's buffer becomes this build's `String`, which is
             // the type rustc's `format!` answers.
             TFmtTarget::Sink { kind: 0, .. } => {

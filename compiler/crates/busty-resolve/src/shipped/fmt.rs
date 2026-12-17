@@ -24,6 +24,7 @@ pub(super) fn locate(store: &Store, res: &Resolution, out: &mut Builtins) {
         out.fmt = Some(fmt);
         out.formatter = res.lookup_type(store, fmt, "Formatter");
         out.string = res.lookup_type(store, fmt, "String");
+        out.arguments = res.lookup_type(store, fmt, "Arguments");
         out.error = res.lookup_type(store, fmt, "Error");
         out.display = res.lookup_type(store, fmt, "Display");
         out.debug = res.lookup_type(store, fmt, "Debug");

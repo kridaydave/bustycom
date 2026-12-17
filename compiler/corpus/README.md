@@ -847,6 +847,26 @@ because they are runtime behaviour this layer deliberately does not implement:
   names a body monomorphisation never instantiates, so the program used to
   type-check and then fail to link
   (`conformance/corpus/fmt/write_to_generic_sink_refused.rs`).
+  `fmt::write(&mut sink, format_args!(…))` — the call `anyhow`'s `ensure!` renders
+  a value through, at `src/ensure.rs:83` of 1.0.100 — hands the whole `Arguments`
+  to the sink as one `write_str` and answers that sink's own `Result`; the bytes
+  are rustc's, width, precision, radix and fill included, and
+  `conformance/corpus/fmt/write_function.rs` pins a successful render, a sink that
+  refuses the text it cannot hold, and a `Display` body that answers `Err` against
+  rustc. The last one is rustc's own adapter state kept on the sink instead of
+  returned piece by piece: a `Display`/`Debug` body that answers `Err` marks the
+  formatter's buffer, nothing after the refusal is written, and
+  `Write::write_fmt` answers `fmt::Result::Err`, so `fmt::write(…).is_ok()` is
+  `false` exactly where rustc's is and the failure is never a panic. One
+  divergence survives it, and it is the eager formatting above: rustc hands
+  `write_fmt` one piece at a time (a literal, then the argument's own writes —
+  for `Debug for str` the opening quote, the body and the closing quote) while this
+  build's `Arguments` is one string, so a sink that refuses *inside* a render keeps
+  fewer bytes than rustc's would. The answer is the same, and a caller that
+  branches on `is_ok` never reads the difference. A `&mut String` is still not a
+  `&mut dyn Write`: the coercion is keyed by the concrete type's `DefId`, so only a
+  struct or an enum the crate declares has a table, and `fmt::write(&mut a_string,
+  …)` is `E0308` while `anyhow`'s own `Buf` sink is `Ok`.
   `Formatter::debug_struct`, `debug_tuple` and `debug_list` ship with
   `DebugStruct`, `DebugTuple` and `DebugList` (`field`, `entry`, `entries`,
   `finish`) and `Formatter::pad`, so a `Debug` body that fills a builder prints

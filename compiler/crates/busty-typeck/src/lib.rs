@@ -1073,6 +1073,10 @@ pub enum TFmtTarget {
     Sink { kind: i64, formatter: Ty, panic: bool },
     /// `&mut Formatter`, already checked.
     Writer(Box<TExpr>),
+    /// `format_args!`: a sink of its own — a buffer like `Sink { kind: 0 }` — whose
+    /// text becomes a `core::fmt::Arguments` together with whether a `Display` body
+    /// answered `Err` while the buffer was filled.
+    Args { formatter: Ty },
     /// `&mut W` where `W: core::fmt::Write` and not a `Formatter`: `write!(w, …)`
     /// over a crate's own sink. Each piece is formatted into a buffer of its own
     /// and handed to the sink's `write_str`, which is the granularity rustc's
@@ -2276,7 +2280,7 @@ fn shift_expr(expr: &mut TExpr) {
             match target {
                 TFmtTarget::Writer(writer) => shift_expr(writer),
                 TFmtTarget::WriteSink { writer, .. } => shift_expr(writer),
-                TFmtTarget::Sink { .. } => {}
+                TFmtTarget::Args { .. } | TFmtTarget::Sink { .. } => {}
             }
             for part in parts.iter_mut() {
                 match part {
@@ -39018,6 +39022,18 @@ self.function_item_of(segments)
                         Ty::String,
                         TFmtTarget::Sink { kind: 0, formatter: Ty::Adt(formatter), panic: false },
                     ),
+                    // `format_args!` answers this build's `core::fmt::Arguments`,
+                    // which is the buffer's text and the one word the buffer cannot
+                    // carry on its own: whether an argument's own `fmt` body
+                    // answered `Err`. `fmt::write` hands that on as its `Result`
+                    // the way rustc's does.
+                    FmtTarget::Args => {
+                        let Some(arguments) = builtins.arguments else {
+                            refusal(self.diags, span, "`format_args!`, and this crate was built without its `core::fmt` floor");
+                            return Err(());
+                        };
+                        (Ty::Adt(arguments), TFmtTarget::Args { formatter: Ty::Adt(formatter) })
+                    }
                     FmtTarget::Writer(writer) => {
                         // A writer the program named is *borrowed*, as rustc
                         // autorefs it for `write_fmt`: checking it as a value
@@ -41194,7 +41210,7 @@ impl Finalize<'_> {
                 match target {
                     TFmtTarget::Writer(writer) => self.expr(writer, false),
                     TFmtTarget::WriteSink { writer, .. } => self.expr(writer, false),
-                    TFmtTarget::Sink { .. } => {}
+                    TFmtTarget::Args { .. } | TFmtTarget::Sink { .. } => {}
                 }
                 for part in parts.iter_mut() {
                     match part {
