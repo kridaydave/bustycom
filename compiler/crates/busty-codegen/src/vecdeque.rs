@@ -226,6 +226,20 @@ pub fn emit(
                 }
             }
         }
+        // A by-value walk loads the element where the ring holds it. Nothing in an
+        // element owns a buffer — the checker admits only bytes — so the copy is
+        // the whole of what the binding takes and the ring's own free overtakes
+        // nothing.
+        Intrinsic::DequeTake => {
+            let (deque_value, _) = value_of(item, &args[0], temps, ir)?;
+            let block = block_of(item, deque_ty, &deque_value, temps, ir)?;
+            let (index, _) = value_of(item, &args[1], temps, ir)?;
+            let at = temps.next();
+            ir.push_str(&format!("  %{at} = call ptr @busty_deque_at(ptr noundef %{block}, i64 {index})\n"));
+            let loaded = temps.next();
+            ir.push_str(&format!("  %{loaded} = load {}, ptr %{at}\n", item.llvm(dest_ty)));
+            store_result(ir, &item.llvm(dest_ty), &format!("%{loaded}"));
+        }
         _ => return Err(format!("{intrinsic:?}, which is not a `VecDeque` operation")),
     }
     Ok(())
