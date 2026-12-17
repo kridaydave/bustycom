@@ -119,6 +119,43 @@ class TheRecordItReadsTest(unittest.TestCase):
         self.assertIn("no conformance record at", problems[0])
         self.assertEqual(self.run_main(os.path.join(self.tree.name, "absent.json")), 2)
 
+    def test_an_absent_record_on_a_tree_the_writer_gated_itself_is_admitted(self):
+        """The loop one step further in: the lane that writes the record never ran.
+
+        `selftest` runs `check_derived.py --check` before the conformance lane, so a
+        master whose floor lags its corpus skips the lane and arrives with no record
+        (run 50042344417). The gate the writer runs itself is then the evidence, and it
+        is the gate's *exit code* that admits -- a tree it refused is still refused.
+        """
+        verdict = os.path.join(self.tree.name, "verdict.txt")
+        absent = os.path.join(self.tree.name, "absent.json")
+        self.assertEqual(derive_admit.main(["--record", absent, "--handed-gate", "0",
+                                            "--verdict-out", verdict]), 0)
+        with open(verdict, encoding="utf-8") as f:
+            self.assertEqual(f.read().strip(), "unrecorded",
+                             "a tree admitted without a record claims the verdict a record gives")
+
+    def test_an_absent_record_on_a_tree_the_writer_refused_is_refused(self):
+        absent = os.path.join(self.tree.name, "absent.json")
+        done = subprocess.run([sys.executable, os.path.join(ROOT, "scripts", "derive_admit.py"),
+                               "--record", absent, "--handed-gate", "2", "--text"],
+                              capture_output=True, text=True)
+        self.assertEqual(done.returncode, 2, done.stdout + done.stderr)
+        self.assertIn("`check_derived.py --writer-input` refused this tree (exit 2)", done.stdout)
+
+    def test_a_record_that_arrived_is_judged_on_the_record_alone(self):
+        """A passing handed-tree gate does not admit a record that names a failing case."""
+        record = self.write(json.dumps(refused("conformance/corpus/x.rs failed")))
+        self.assertEqual(derive_admit.main(["--record", record, "--handed-gate", "0"]), 2)
+
+    def test_an_admitted_record_names_its_ground(self):
+        verdict = os.path.join(self.tree.name, "verdict.txt")
+        record = self.write(json.dumps(refused("the corpus at conformance/corpus holds 2 cases")))
+        self.assertEqual(derive_admit.main(["--record", record, "--handed-gate", "0",
+                                            "--verdict-out", verdict]), 0)
+        with open(verdict, encoding="utf-8") as f:
+            self.assertEqual(f.read().strip(), "failure")
+
     def test_a_record_that_is_not_json_is_refused(self):
         self.assertEqual(self.run_main(self.write("not json")), 2)
 

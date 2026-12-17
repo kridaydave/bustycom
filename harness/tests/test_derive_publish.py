@@ -299,6 +299,18 @@ class PublishTest(unittest.TestCase):
         self.assertNotIn("never concluded", body,
                          "an admitted failure is said to have been cancelled")
 
+    def test_a_tree_admitted_without_its_record_says_which_gate_admitted_it(self):
+        """The conformance lane never ran, so the admitting evidence is the writer's own
+        gate on the tree it was handed — and the body must not claim a record was read."""
+        body = derive_publish.body_of("https://example/run/1", "2a14b1eb5aaaaaaaaaaaaaaaaaaa",
+                                      verdict="unrecorded")
+        self.assertIn("without writing a conformance record", body)
+        self.assertIn("`check_derived.py --writer-input`", body)
+        self.assertIn("**no gate verdict came with these numbers**", body)
+        self.assertNotIn("by reading the lane's own record", body,
+                         "a tree with no record is said to have been admitted on one")
+        self.assertNotIn("whose `selftest` passed", body)
+
     def test_the_row_names_the_path_the_binary_came_by(self):
         """The job summary is where a reader looks first, so the exceptional path is named
         there and not only in the body nobody opens on a green run."""

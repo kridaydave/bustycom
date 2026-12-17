@@ -355,6 +355,13 @@ def body_of(run_url, head, measured=None, built="artifact", verdict="success", p
                       "admitted it for by reading the lane's own record — so **no gate verdict "
                       "came with these numbers**: they describe the tree, and they are what makes "
                       "the record true again, not a certificate that the tree passes.")
+    elif verdict == "unrecorded":
+        provenance = ("The build is that run's artifact, and that run's `selftest` failed without writing a "
+                      "conformance record at all — the lane that writes it never ran, because the step before it "
+                      "is red on the floor and the corpus page this pull request rewrites — so the writer admitted "
+                      "the tree on the gate it ran itself (`check_derived.py --writer-input`, which tolerates "
+                      "exactly those two files), and **no gate verdict came with these numbers**: they describe "
+                      "the tree, they are not a certificate that it passes.")
     elif verdict != "success":
         provenance = ("The build is that run's artifact, but its `selftest` never concluded — "
                       "the run was cancelled — so **no gate verdict came with these numbers**: "

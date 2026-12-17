@@ -173,15 +173,35 @@ jobs:
         # only thing that clears that -- so refusing here is the loop `--writer-input`
         # broke for the floor. `derive_admit.py` admits the tree only if every problem the
         # run's own record holds is one `--write` clears, and names every other one.
+        #
+        # The record is not always there, and the reason it is missing is usually this
+        # same loop one step further in: `selftest` runs `check_derived.py --check` before
+        # the conformance lane, so a master whose floor lags its corpus skips the lane,
+        # arrives here with no record, and was refused for it — run 50042344417, on a
+        # tree whose floor and corpus page lagged by one case. So the gate the writer
+        # runs itself, `--writer-input` (which tolerates exactly those two files because
+        # the next steps write them), is run here first and its exit code handed to the
+        # admit: no record is admitted only on a tree that gate accepted, and a record
+        # that arrived is still judged on the record alone. It reads the tree and needs
+        # no compiler, so the later step runs it again for a few hundred milliseconds.
+        id: admit
         if: steps.source.outputs.verdict == 'failure'
         run: |
           set +e
+          ./scripts/check_derived.py --writer-input --text > handed.txt 2>&1
+          handed=$?
           python3 scripts/derive_admit.py --record "$RUNNER_TEMP/conformance/conformance-run.json" \
-            --text > admit.txt 2>&1
+            --handed-gate "$handed" --verdict-out admit-verdict.txt --text > admit.txt 2>&1
           code=$?
           set -e
+          cat handed.txt
           cat admit.txt
           cat admit.txt >> "$GITHUB_STEP_SUMMARY"
+          # The publisher's sentence about where these numbers came from: a record read
+          # is `failure`, a tree admitted on its own gate is `unrecorded`.
+          if [ -s admit-verdict.txt ]; then
+            echo "verdict=$(cat admit-verdict.txt)" >> "$GITHUB_OUTPUT"
+          fi
           exit "$code"
 
 
@@ -319,7 +339,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           DERIVE_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           BUILT: ${{ steps.artifact.outcome == 'success' && 'artifact' || 'self' }}
-          VERDICT: ${{ steps.source.outputs.verdict }}
+          # The admit step's ground when it ran (`failure` for a record it read,
+          # `unrecorded` for a tree it admitted on its own gate), and the run's own
+          # verdict when it did not. The body's sentence follows this.
+          VERDICT: ${{ steps.admit.outputs.verdict || steps.source.outputs.verdict }}
         run: |
           # This workflow file comes from the default branch at trigger time; the scripts
           # come from the sha being measured, and a tree cut before a flag existed refuses

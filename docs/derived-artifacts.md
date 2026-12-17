@@ -240,11 +240,25 @@ work through, it is every tree there is — a corpus of 1,927 cases against a re
 1,807 rows, and no `chore(derived):` run that could be started. The writer is now
 admitted when every problem in the refusing run's own conformance record is one
 `--write` clears: the count, in either direction, and a record written by a different
-reference rustc. `scripts/derive_admit.py` decides it, an absent or unreadable record
-refuses, and a row that stopped passing, a rung that fell, a shard that disagrees with
+reference rustc. `scripts/derive_admit.py` decides it; an unreadable record refuses, and a
+row that stopped passing, a rung that fell, a shard that disagrees with
 its union are all still refused by name. The two rules are not being relaxed: a
 measurement of a tree that failed a case is what the first of them prevents, and it does
 not change what the corpus says.
+
+**The same loop one step further in, and the instrument that answers it.** The conformance
+lane runs after `check_derived.py --check` in `selftest`, so a master whose floor or corpus
+page lags the corpus never writes a record at all: the failing step skips the lane, the
+lane writes nothing, and `derive` — which could rewrite exactly those two files — was
+refused for the missing record (run 50042344417, on master `cfa27073`, whose floor lagged
+by one case). An absent record is now admitted on the gate the writer runs itself:
+`check_derived.py --writer-input` accepts a tree whose floor rungs and corpus page are
+behind, because the writer's own next steps write them, and refuses every other
+disagreement, so its exit code is the evidence the record cannot supply. A record that
+*arrived* is still judged on the record alone, and the pull request body names which of
+the two grounds admitted it (`--verdict` `failure` against `unrecorded`) because a tree
+admitted without its record is a description of the tree, not a certificate that it
+passes.
 
 The reason the corpus and the record may diverge at all is the one `--writer-input`
 exists for on the other two files: between a landing that adds a case and the next
