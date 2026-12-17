@@ -72,6 +72,7 @@ mod sync;
 pub use arch::{arch_intrinsic_message, arch_missing};
 pub(crate) use arch::{arch_intrinsic, not_built_reason};
 pub(crate) use floor::{mark_floor, mirror_floor_items, push_floor_module, register_floor};
+pub use iter::{adapter_name, adapter_ty};
 
 /// The standard library items this build compiles natively, located by the path
 /// the prelude declares them at. Filled once resolution is complete; every slot is

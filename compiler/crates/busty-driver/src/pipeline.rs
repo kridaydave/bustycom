@@ -3072,11 +3072,14 @@ const CORE_EXACT_SIZE_ITER: &str = r#"/// `core::iter::ExactSizeIterator`: the i
 /// answers `len` by counting its linked chain or handing it to the buffered
 /// vector's own, which is what makes it the crate that names this trait.
 ///
-/// rustc provides `len`'s body (`self.size_hint().0`); this build refuses a
-/// trait method with a body, so an impl writes it — which is what anyhow
-/// writes, so both compilers accept the same source.
+/// `len` carries rustc's own body, `self.size_hint().0`: an impl may omit it,
+/// which is what clap_builder's `impl ExactSizeIterator for ValuesRef<'_, T> {}`
+/// does, and anyhow writes it out, which overrides the same method. Both compile
+/// under both compilers.
 pub trait ExactSizeIterator: Iterator {
-fn len(&self) -> usize;
+fn len(&self) -> usize {
+self.size_hint().0
+}
 }
 "#;
 const CORE_PRELUDE_AFTER_EXACT_SIZE_ITER: &str = r#"/// `core::iter::FusedIterator`: a marker, and only a marker. It promises
