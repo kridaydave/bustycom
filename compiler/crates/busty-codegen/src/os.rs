@@ -1344,11 +1344,7 @@ pub fn emit(
             ir.push_str(&format!("  store i64 %{at}, ptr %{cursor}\n"));
             let scalar_slot = temps.slot("i32");
             let len_slot = temps.slot("i32");
-            let (none, head, tail, decode, two, three, four, one, call, step, found, join) = (
-                temps.label(),
-                temps.label(),
-                temps.label(),
-                temps.label(),
+            let (none, head, tail, decode, call, step, found, join) = (
                 temps.label(),
                 temps.label(),
                 temps.label(),
@@ -1371,66 +1367,7 @@ pub fn emit(
             ir.push_str(&format!("  %{past} = icmp uge i64 %{here}, {text_len}\n"));
             ir.push_str(&format!("  br i1 %{past}, label %{tail}, label %{decode}\n"));
             ir.push_str(&format!("{decode}:\n"));
-            let b0p = temps.next();
-            ir.push_str(&format!("  %{b0p} = getelementptr i8, ptr {text}, i64 %{here}\n"));
-            let b0 = temps.next();
-            ir.push_str(&format!("  %{b0} = load i8, ptr %{b0p}\n"));
-            let b0z = temps.next();
-            ir.push_str(&format!("  %{b0z} = zext i8 %{b0} to i32\n"));
-            let is_one = temps.next();
-            ir.push_str(&format!("  %{is_one} = icmp ult i32 %{b0z}, 128\n"));
-            ir.push_str(&format!("  br i1 %{is_one}, label %{one}, label %{two}\n"));
-            ir.push_str(&format!("{two}:\n"));
-            let is_two = temps.next();
-            ir.push_str(&format!("  %{is_two} = icmp ult i32 %{b0z}, 224\n"));
-            let two_body = temps.label();
-            ir.push_str(&format!("  br i1 %{is_two}, label %{two_body}, label %{three}\n"));
-            ir.push_str(&format!("{three}:\n"));
-            let is_three = temps.next();
-            ir.push_str(&format!("  %{is_three} = icmp ult i32 %{b0z}, 240\n"));
-            let three_body = temps.label();
-            ir.push_str(&format!("  br i1 %{is_three}, label %{three_body}, label %{four}\n"));
-            // The scalar and its byte length are assembled in slots: four
-            // branches reach the call and a phi per branch is the alternative.
-            macro_rules! assemble {
-                ($width:expr, $shift:expr, $bits:expr) => {{
-                let masked = temps.next();
-                ir.push_str(&format!("  %{masked} = and i32 %{b0z}, {}\n", $bits));
-                let mut acc = temps.next();
-                ir.push_str(&format!("  %{acc} = shl i32 %{masked}, {}\n", $shift));
-                for off in 1..$width {
-                    let at = temps.next();
-                    ir.push_str(&format!("  %{at} = add i64 %{here}, {off}\n"));
-                    let ptr = temps.next();
-                    ir.push_str(&format!("  %{ptr} = getelementptr i8, ptr {text}, i64 %{at}\n"));
-                    let raw = temps.next();
-                    ir.push_str(&format!("  %{raw} = load i8, ptr %{ptr}\n"));
-                    let part = temps.next();
-                    ir.push_str(&format!("  %{part} = zext i8 %{raw} to i32\n"));
-                    let part_masked = temps.next();
-                    ir.push_str(&format!("  %{part_masked} = and i32 %{part}, 63\n"));
-                    let part_shifted = temps.next();
-                    let part_shift = ($width - 1 - off as i32) * 6;
-                    ir.push_str(&format!("  %{part_shifted} = shl i32 %{part_masked}, {part_shift}\n"));
-                    let joined = temps.next();
-                    ir.push_str(&format!("  %{joined} = or i32 %{acc}, %{part_shifted}\n"));
-                    acc = joined;
-                }
-                ir.push_str(&format!("  store i32 %{acc}, ptr %{scalar_slot}\n"));
-                ir.push_str(&format!("  store i32 {}, ptr %{}\n", $width, len_slot));
-                ir.push_str(&format!("  br label %{call}\n"));
-                }};
-            }
-            ir.push_str(&format!("{two_body}:\n"));
-            assemble!(2, 6, 31);
-            ir.push_str(&format!("{three_body}:\n"));
-            assemble!(3, 12, 15);
-            ir.push_str(&format!("{four}:\n"));
-            assemble!(4, 18, 7);
-            ir.push_str(&format!("{one}:\n"));
-            ir.push_str(&format!("  store i32 %{b0z}, ptr %{scalar_slot}\n"));
-            ir.push_str(&format!("  store i32 1, ptr %{len_slot}\n"));
-            ir.push_str(&format!("  br label %{call}\n"));
+            emit_utf8_decode(temps, ir, &text, &format!("%{here}"), &scalar_slot, &len_slot, &call);
             ir.push_str(&format!("{call}:\n"));
             let scalar = temps.next();
             ir.push_str(&format!("  %{scalar} = load i32, ptr %{scalar_slot}\n"));
@@ -2060,6 +1997,83 @@ pub fn str_print_args(
         }
     };
     Ok(format!("i32 {width}, ptr {data}"))
+}
+
+/// Decode the `char` at byte offset `here` of the UTF-8 text `text`, which must
+/// be a char boundary and below the text's length: `scalar_slot` receives the
+/// scalar and `len_slot` how many bytes it took, and control goes to
+/// `call_label`. The scalar and its width are assembled in slots because four
+/// branches reach the call — a phi per branch is the alternative.
+///
+/// `text` is an SSA name with its `%`; `here` is an offset operand, so either a
+/// loaded temp (`%12`) or the constant zero.
+pub(crate) fn emit_utf8_decode(
+    temps: &mut TempCounter,
+    ir: &mut String,
+    text: &str,
+    here: &str,
+    scalar_slot: &str,
+    len_slot: &str,
+    call_label: &str,
+) {
+    let b0p = temps.next();
+    ir.push_str(&format!("  %{b0p} = getelementptr i8, ptr {text}, i64 {here}\n"));
+    let b0 = temps.next();
+    ir.push_str(&format!("  %{b0} = load i8, ptr %{b0p}\n"));
+    let b0z = temps.next();
+    ir.push_str(&format!("  %{b0z} = zext i8 %{b0} to i32\n"));
+    let is_one = temps.next();
+    ir.push_str(&format!("  %{is_one} = icmp ult i32 %{b0z}, 128\n"));
+    let (one, two, three, four, two_body, three_body) =
+        (temps.label(), temps.label(), temps.label(), temps.label(), temps.label(), temps.label());
+    ir.push_str(&format!("  br i1 %{is_one}, label %{one}, label %{two}\n"));
+    ir.push_str(&format!("{two}:\n"));
+    let is_two = temps.next();
+    ir.push_str(&format!("  %{is_two} = icmp ult i32 %{b0z}, 224\n"));
+    ir.push_str(&format!("  br i1 %{is_two}, label %{two_body}, label %{three}\n"));
+    ir.push_str(&format!("{three}:\n"));
+    let is_three = temps.next();
+    ir.push_str(&format!("  %{is_three} = icmp ult i32 %{b0z}, 240\n"));
+    ir.push_str(&format!("  br i1 %{is_three}, label %{three_body}, label %{four}\n"));
+    macro_rules! assemble {
+        ($width:expr, $shift:expr, $bits:expr) => {{
+            let masked = temps.next();
+            ir.push_str(&format!("  %{masked} = and i32 %{b0z}, {}\n", $bits));
+            let mut acc = temps.next();
+            ir.push_str(&format!("  %{acc} = shl i32 %{masked}, {}\n", $shift));
+            for off in 1..$width {
+                let at = temps.next();
+                ir.push_str(&format!("  %{at} = add i64 {here}, {off}\n"));
+                let ptr = temps.next();
+                ir.push_str(&format!("  %{ptr} = getelementptr i8, ptr {text}, i64 %{at}\n"));
+                let raw = temps.next();
+                ir.push_str(&format!("  %{raw} = load i8, ptr %{ptr}\n"));
+                let part = temps.next();
+                ir.push_str(&format!("  %{part} = zext i8 %{raw} to i32\n"));
+                let part_masked = temps.next();
+                ir.push_str(&format!("  %{part_masked} = and i32 %{part}, 63\n"));
+                let part_shifted = temps.next();
+                let part_shift = ($width - 1 - off as i32) * 6;
+                ir.push_str(&format!("  %{part_shifted} = shl i32 %{part_masked}, {part_shift}\n"));
+                let joined = temps.next();
+                ir.push_str(&format!("  %{joined} = or i32 %{acc}, %{part_shifted}\n"));
+                acc = joined;
+            }
+            ir.push_str(&format!("  store i32 %{acc}, ptr %{scalar_slot}\n"));
+            ir.push_str(&format!("  store i32 {}, ptr %{len_slot}\n", $width));
+            ir.push_str(&format!("  br label %{call_label}\n"));
+        }};
+    }
+    ir.push_str(&format!("{two_body}:\n"));
+    assemble!(2, 6, 31);
+    ir.push_str(&format!("{three_body}:\n"));
+    assemble!(3, 12, 15);
+    ir.push_str(&format!("{four}:\n"));
+    assemble!(4, 18, 7);
+    ir.push_str(&format!("{one}:\n"));
+    ir.push_str(&format!("  store i32 %{b0z}, ptr %{scalar_slot}\n"));
+    ir.push_str(&format!("  store i32 1, ptr %{len_slot}\n"));
+    ir.push_str(&format!("  br label %{call_label}\n"));
 }
 
 /// The two words of a `&str` or a `&[u8]`: where its bytes start and how many
