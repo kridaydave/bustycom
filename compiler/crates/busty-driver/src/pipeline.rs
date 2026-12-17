@@ -2676,11 +2676,94 @@ a as usize == b as usize
 "#;
 
 /// The floor, from `core::usize` on.
-/// `core::usize` and `core::isize`.
-const CORE_PRELUDE_AFTER_PTR: &str = r#"/// `core::usize` and `core::isize`: the modules rustc re-exports the
+/// `core::usize` and `core::isize`: the modules rustc re-exports the
 /// primitives' constants under, so `use core::usize;` names one.
-pub mod usize {}
-pub mod isize {}
+///
+/// These two are spliced with the floor rather than on demand because they were
+/// already here: a crate that reached either by a glob (`use core::{usize, isize};`)
+/// resolved nothing in them before and resolves nothing in them now, so filling
+/// them costs a name scan nothing and takes no path away from a crate that has one.
+/// The other twelve primitives' modules are [`CORE_PRIM_MODULES`].
+const CORE_PRELUDE_AFTER_PTR: &str = r#"/// `core::usize` and `core::isize`: the modules rustc re-exports the
+/// primitives' constants under, so `use core::usize;` names one. Each carries the
+/// type's own `MIN` and `MAX`, which is the whole of what rustc's `int_module!`
+/// generates — `BITS` is an associated constant of the type and not a name in the
+/// module, which is why `core::usize::BITS` is rustc's `E0425`.
+pub mod usize {
+pub const MIN: usize = usize::MIN;
+pub const MAX: usize = usize::MAX;
+}
+pub mod isize {
+pub const MIN: isize = isize::MIN;
+pub const MAX: isize = isize::MAX;
+}
+"#;
+
+/// `core::u8` … `core::f64`: the primitive modules rustc's `int_module!` and
+/// `float_module!` generate, each holding the type's own `MIN` and `MAX` and
+/// nothing else.
+///
+/// `core::u32::MAX` is the deprecated spelling of `u32::MAX` and a crate writes it
+/// where the type is not the subject: memchr 2.8.3 answers a `usize` that will not
+/// fit a `u32` with `core::u32::MAX`, and refused here with "`core` ships as a
+/// module and `u32` is not built in it yet". Each constant is the type's own
+/// associated constant rather than a literal, so its value is the one the length
+/// and initialiser folders already answer for `u32::MAX` — and the type of each
+/// module's constant is the module's own primitive, as rustc declares it.
+///
+/// Spliced only for a crate that writes one of the paths
+/// ([`crate::prelude::names_primitive_modules`]): the block is 24 constants, and a
+/// crate that names none of the modules resolves nothing in them. `usize` and
+/// `isize` are not here — they are in [`CORE_PRELUDE_AFTER_PTR`], which the floor
+/// always carries.
+const CORE_PRIM_MODULES: &str = r#"pub mod u8 {
+pub const MIN: u8 = u8::MIN;
+pub const MAX: u8 = u8::MAX;
+}
+pub mod u16 {
+pub const MIN: u16 = u16::MIN;
+pub const MAX: u16 = u16::MAX;
+}
+pub mod u32 {
+pub const MIN: u32 = u32::MIN;
+pub const MAX: u32 = u32::MAX;
+}
+pub mod u64 {
+pub const MIN: u64 = u64::MIN;
+pub const MAX: u64 = u64::MAX;
+}
+pub mod u128 {
+pub const MIN: u128 = u128::MIN;
+pub const MAX: u128 = u128::MAX;
+}
+pub mod i8 {
+pub const MIN: i8 = i8::MIN;
+pub const MAX: i8 = i8::MAX;
+}
+pub mod i16 {
+pub const MIN: i16 = i16::MIN;
+pub const MAX: i16 = i16::MAX;
+}
+pub mod i32 {
+pub const MIN: i32 = i32::MIN;
+pub const MAX: i32 = i32::MAX;
+}
+pub mod i64 {
+pub const MIN: i64 = i64::MIN;
+pub const MAX: i64 = i64::MAX;
+}
+pub mod i128 {
+pub const MIN: i128 = i128::MIN;
+pub const MAX: i128 = i128::MAX;
+}
+pub mod f32 {
+pub const MIN: f32 = f32::MIN;
+pub const MAX: f32 = f32::MAX;
+}
+pub mod f64 {
+pub const MIN: f64 = f64::MIN;
+pub const MAX: f64 = f64::MAX;
+}
 "#;
 
 /// `core::hint`: the two functions whose bodies are promises rather than work.
@@ -4695,6 +4778,12 @@ pub(crate) struct Floor {
     /// imports it and by no crate that does not, so it costs a compile nothing
     /// until a program writes the name.
     pub any: bool,
+    /// The primitive modules [`CORE_PRIM_MODULES`] declares — `core::u32` and its
+    /// eleven siblings, each with the type's `MIN` and `MAX`. Named by a crate that
+    /// writes one of those paths and by no crate that does not: a program that
+    /// writes `u32` in a type resolves nothing in the module, so the twenty-four
+    /// constants are parsed only by the crate that asked for the module.
+    pub prim_mods: bool,
 }
 
 impl Floor {
@@ -4735,6 +4824,7 @@ impl Floor {
             alloc: crate::prelude::AllocModules { sync: true, collections: true, ffi: true },
             proc_macro_build: false,
             any: true,
+            prim_mods: true,
         }
     }
 }
@@ -4770,6 +4860,7 @@ fn floor_parts(wants: Floor) -> Vec<(&'static str, &'static str, bool)> {
         ("debug", CORE_DEBUG_IMPLS, wants.builders || wants.debug_format),
         ("box_rows", CORE_BOX_ROWS, wants.box_rows),
         ("iter_adaptors", CORE_ITER_ADAPTORS, wants.iter_adaptors),
+        ("prim_modules", CORE_PRIM_MODULES, wants.prim_mods),
         ("exact_size", CORE_EXACT_SIZE_ITER, wants.exact_size),
         ("slice", CORE_SLICE, wants.slice_iter || wants.slice_parts),
         ("hashers", CORE_HASHERS, wants.hash),
@@ -4830,6 +4921,7 @@ fn splice_floor(wants: Floor) -> String {
             + if wants.text { stripped(CORE_STR) } else { 0 }
             + if wants.ptr { stripped(CORE_PTR) } else { 0 }
             + stripped(CORE_PRELUDE_AFTER_PTR)
+            + if wants.prim_mods { stripped(CORE_PRIM_MODULES) } else { 0 }
             + if wants.hint { stripped(CORE_HINT) } else { 0 }
             + if wants.marker { stripped(CORE_MARKER) } else { 0 }
             + stripped(CORE_PRELUDE_AFTER_MARKER)
@@ -4920,6 +5012,9 @@ fn splice_floor(wants: Floor) -> String {
         crate::prelude::push_without_comment_lines(&mut text, CORE_PTR);
     }
     crate::prelude::push_without_comment_lines(&mut text, CORE_PRELUDE_AFTER_PTR);
+    if wants.prim_mods {
+        crate::prelude::push_without_comment_lines(&mut text, CORE_PRIM_MODULES);
+    }
     if wants.hint {
         crate::prelude::push_without_comment_lines(&mut text, CORE_HINT);
     }
@@ -6528,6 +6623,7 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
                     text: false,
                     exact_size: crate::prelude::names_exact_size(texts.clone()),
                     iter_adaptors: crate::prelude::names_iter_adaptors(texts.clone()),
+                    prim_mods: crate::prelude::names_primitive_modules(texts.clone()),
                     slice_iter: crate::prelude::names_slice_iter(texts.clone()),
                     slice_parts: crate::prelude::names_slice_parts(texts.clone()),
                     char_predicates: crate::prelude::names_char_predicates(texts.clone()),
@@ -6692,7 +6788,16 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
         // census for the same reason the prelude is: the rows are about the crate.
         busty_syntax::census::pause();
         let spliced =
-            crate::prelude::splice(sources, &**frontend, diags, &mut parsed.items, demanded_now, wants.arch, wants.ptr);
+            crate::prelude::splice(
+                sources,
+                &**frontend,
+                diags,
+                &mut parsed.items,
+                demanded_now,
+                wants.arch,
+                wants.ptr,
+                wants.prim_mods,
+            );
         busty_syntax::census::resume();
         match spliced {
             Some((file, asked)) => {
@@ -12553,6 +12658,41 @@ mod tests {
         assert_eq!(quiet, AllocModules::default(), "a crate naming none of them asks for one");
     }
 
+    /// Every primitive module the floor can splice is a module the scan reads, and
+    /// the `std` re-export of each is spliced with it: one decision, so a `pub use`
+    /// of a module the floor elided cannot happen. `usize`/`isize` are named in the
+    /// always-spliced floor text and must not be declared twice — a second `pub mod`
+    /// of one name is `E0428` in the prelude, which every crate would then carry.
+    #[test]
+    fn every_primitive_module_is_one_the_scan_reads_and_std_re_exports() {
+        let declared: Vec<&str> = CORE_PRIM_MODULES
+            .lines()
+            .filter_map(|line| line.trim().strip_prefix("pub mod "))
+            .map(|rest| rest.trim_end_matches(" {"))
+            .collect();
+        assert_eq!(declared.len(), 12, "the twelve primitives rustc's `int_module!` and `float_module!` cover: {declared:?}");
+        for ty in &declared {
+            let path = format!("fn main() {{ let x = core::{ty}::MAX; }}\n");
+            assert!(
+                crate::prelude::names_primitive_modules(std::iter::once(path.as_str())),
+                "the crate writes `core::{ty}` and the scan does not read it"
+            );
+            let std_path = format!("fn main() {{ let x = std::{ty}::MIN; }}\n");
+            assert!(
+                crate::prelude::names_primitive_modules(std::iter::once(std_path.as_str())),
+                "the crate writes `std::{ty}` and the scan does not read it"
+            );
+            assert!(
+                crate::prelude::STD_PRIM_MODULES.contains(&format!("pub use crate::core::{ty};")),
+                "`{ty}` is spliced into `core` and its `std` re-export is not"
+            );
+            assert!(!matches!(*ty, "usize" | "isize"), "`{ty}` is declared by the always-spliced floor text");
+        }
+        // A type's own name is not a demand: every crate writes `u32`, and none of
+        // them asks for the module by doing so.
+        assert!(!crate::prelude::names_primitive_modules(std::iter::once("fn f(x: u32) -> u32 { x }\n")));
+    }
+
     /// The word list is what a program's identifiers are matched against, and a name
     /// this build declares is a name a program may write: the floor's tail — `fmt`,
     /// `borrow::ToOwned` and the rest, spliced after the demand-only `rc` module —
@@ -13895,8 +14035,9 @@ mod tests {
         let file = s.sources.add("probe.rs".to_owned(), source.to_owned()).expect("one source");
         let mut parsed = s.frontend.parse_file(file, source, &mut s.diags).expect("the crate parses");
         let demand = crate::prelude::close_text(crate::prelude::demand(&s.sources, &[file], CORE_PRELUDE), true);
-        let (_, demanded) = crate::prelude::splice(&mut s.sources, &*s.frontend, &mut s.diags, &mut parsed.items, demand, true, true)
-            .expect("the prelude splices");
+        let (_, demanded) =
+            crate::prelude::splice(&mut s.sources, &*s.frontend, &mut s.diags, &mut parsed.items, demand, true, true, true)
+                .expect("the prelude splices");
         lower(s, &mut parsed.items);
         let mut res = busty_resolve::register(
             &mut s.store,

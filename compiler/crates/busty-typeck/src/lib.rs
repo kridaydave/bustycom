@@ -8519,6 +8519,34 @@ impl<'a> Checker<'a> {
         self.assoc_type_on(self_ty, name, span)
     }
 
+    /// The type a value path's qualifier starts from when that qualifier is more
+    /// than one segment long: a generic parameter's own type, or the impl's own for
+    /// `Self`. `None` for every other head, which is a module or a type this crate
+    /// declares and is walked by the path machinery instead.
+    ///
+    /// The head has to be a parameter rather than a name resolved in the module,
+    /// because the segments below it are **associated types** and those have no
+    /// def: `V::Mask` is a type, so `V::Mask::first_offset` is a value read off a
+    /// type and not an item in a module called `V`.
+    fn assoc_path_head(&self, head: &str) -> Option<Ty> {
+        if head == "Self" {
+            return self.self_ty;
+        }
+        self.param_ty(head)
+    }
+
+    /// Walk a run of associated types from `head`: `["Mask"]` on `V` answers the
+    /// type `V::Mask` names. Each hop is [`assoc_type_on`]'s own question, so a name
+    /// no trait binds is rustc's `E0576` at the hop that failed rather than a
+    /// missing module named after the parameter.
+    fn assoc_type_below(&mut self, head: Ty, hops: &[String], span: Span) -> Option<Ty> {
+        let mut current = head;
+        for hop in hops {
+            current = self.assoc_type_on(current, hop, span)?;
+        }
+        Some(current)
+    }
+
     /// The type an associated type names on a **settled** type: the binding some
     /// trait in scope gives that name. A qualified path's tail asks this — the
     /// first item settles the type and the items after it are this type's own —
@@ -40316,6 +40344,14 @@ self.function_item_of(segments)
                     // the body knows: the impl's own type (primitive or not), a
                     // primitive, or a generic parameter the instantiation has
                     // settled. `Point::K` names a type this crate declares.
+                    //
+                    // `V::Mask::first_offset` is one of those with a hop below it:
+                    // the qualifier is a parameter and a run of associated types,
+                    // which names a type (not a def) and is read the way
+                    // `fn take(m: V::Mask)` reads it — memchr's vector code reads a
+                    // mask's method as a value this way. The run is taken when the
+                    // head *is* a parameter or `Self`: any other head is a path the
+                    // module walk or the crate's own types answer below.
                     // `char::is_whitespace` as a *value*: the class predicates are
                     // functions in the floor's demand-spliced `core::char_pred`, so
                     // the path is a function item — which is what
@@ -40332,6 +40368,11 @@ self.function_item_of(segments)
                         self.param_ty(&qualifier[0])
                             .or_else(|| primitive_ty(&qualifier[0]))
                             .or_else(|| self.try_type_path(qualifier, span).map(Ty::Adt))
+                    } else if let Some(head) = self.assoc_path_head(&qualifier[0]) {
+                        match self.assoc_type_below(head, &qualifier[1..], span) {
+                            Some(ty) => Some(ty),
+                            None => return Err(()),
+                        }
                     } else {
                         self.try_type_path(qualifier, span).map(Ty::Adt)
                     };
