@@ -1,19 +1,30 @@
 // kind = "pass"
-// stdout = "720\n24\n2\n1\n55\n"
+// stdout = "720\n12\n1\n24\n384\n17\n"
 // exit = 0
-// ---
-// `product`, the reducing adaptor beside `sum`: a range in `i64`, a borrowed
-// vector in `u32`, a float product, the empty sequence's identity (1), and a
-// `sum` beside them so the two accumulators stay one rule.
 //
-// rustc's `Product<&T>` multiplies the number behind the item exactly as
-// `Sum<&T>` adds it, so the borrowed arms print numbers and not addresses, and
-// the empty chain answers the identity rather than nothing at all.
+// `product` is `sum`'s sibling in rustc's trait: both read the value *behind* an
+// item (the `Product<&i64> for i64` impl a borrowed sequence reaches), and both
+// answer the number's own type. The one place they part is the seed — `sum`
+// starts at `0` and `product` at `1` — so the empty sequence's line here is the
+// whole point: a product seeded at zero answers `0` for every sequence, which is
+// a wrong answer that no diagnostic would show.
+//
+// The rest are the shapes the loop's step has to carry: a float sequence, a `u8`
+// product written back at the element's own width, a `map` in front of the
+// reduction, and the `sum` beside it so the two reductions are read from one file.
+// ---
 fn main() {
-    println!("{}", (1..=6i64).product::<i64>());
-    println!("{}", vec![2u32, 3, 4].iter().product::<u32>());
-    println!("{}", vec![0.5f64, 4.0].iter().product::<f64>());
-    let empty: Vec<i32> = Vec::new();
-    println!("{}", empty.iter().product::<i32>());
-    println!("{}", (1..=10).sum::<i32>());
+    let total: i64 = (1..=6i64).product();
+    println!("{}", total);
+    let scaled: f64 = vec![1.5, 2.0, 4.0].iter().product();
+    println!("{}", scaled);
+    let empty: Vec<i32> = vec![];
+    let identity: i32 = empty.iter().product();
+    println!("{}", identity);
+    let bytes: u8 = [2u8, 3, 4].iter().product();
+    println!("{}", bytes);
+    let mapped: i32 = (1..5).map(|n| n * 2).product();
+    println!("{}", mapped);
+    let summed: i32 = [4, 9, -3, 7].iter().sum();
+    println!("{}", summed);
 }

@@ -273,7 +273,7 @@ enum Terminal {
     CollectString { out: LocalId },
     Count { n: LocalId },
     Sum { acc: LocalId },
-    /// `product`: the same accumulator, stepped by a multiplication.
+    /// `product`: the accumulator `sum` carries, multiplied into instead.
     Product { acc: LocalId },
     ForEach { f: LocalId, f_ty: Ty },
     Last { r: LocalId },
@@ -1797,9 +1797,11 @@ match name.as_str() {
             }
             "product" => {
                 self.iter_no_args(args, span)?;
-                // The same number rule as `sum`, multiplied: rustc reaches
-                // `Product` through the reference the item carries, and this
-                // build multiplies numbers without a trait of its own.
+                // `product` is `sum`'s sibling: rustc's `Product<&i64> for i64`
+                // multiplies the number behind the item, and the answer is the
+                // number's own type. The seed is `1`, which is where the two
+                // reductions part company — a caller that multiplied from zero
+                // would answer zero for every sequence.
                 let multiplied = self.behind(chain.elem());
                 if !self.representative(multiplied.ty(self.store)).is_numeric() {
                     refusal(
@@ -2240,8 +2242,7 @@ match name.as_str() {
                 let result = match terminal {
                     Terminal::Collect { out } | Terminal::CollectString { out } => *out,
                     Terminal::Count { n } => *n,
-                    Terminal::Sum { acc } => *acc,
-                    Terminal::Product { acc } => *acc,
+                    Terminal::Sum { acc } | Terminal::Product { acc } => *acc,
                     Terminal::Fold { acc, .. } => *acc,
                     Terminal::Last { r } | Terminal::Next { r } | Terminal::Find { r, .. } => *r,
                     Terminal::Any { r, .. } | Terminal::All { r, .. } | Terminal::Position { r, .. } => *r,
@@ -2637,6 +2638,9 @@ match name.as_str() {
                 body.push(assign(*acc, sum, span));
             }
             Terminal::Product { acc } => {
+                // The same dereference `sum` makes: rustc's `Product<&i64>` reads
+                // the number behind the address, and multiplying the address
+                // would answer a place in this process's memory.
                 let acc_ty = self.locals[*acc as usize].ty;
                 let multiplied = match cur_ty.is_reference() {
                     true => TExpr { ty: acc_ty, span, kind: TExprKind::Deref(Box::new(value)) },

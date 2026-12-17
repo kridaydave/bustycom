@@ -2457,6 +2457,26 @@ impl Resolution {
         self.opaques.iter().position(|info| info.owner == def).map(|id| id as u32)
     }
 
+    /// The type an opaque `impl Trait` return type stands for, or the type itself
+    /// when it is not one: `impl Trait` is opaque to naming, not to the bounds it
+    /// was written with, so a question about its bounds is a question about the
+    /// type behind it.
+    pub fn opaque_resolved(&self, ty: Ty) -> Ty {
+        match ty {
+            Ty::Opaque(id) => self.opaques.get(id as usize).and_then(|info| info.settled).unwrap_or(ty),
+            _ => ty,
+        }
+    }
+
+    /// Whether a generic parameter is one an `impl Trait` position minted. It is
+    /// the caller's to fill from the argument and never a turbofish's to name,
+    /// so rustc counts none of them — `f::<i32>(1)` on `fn f(x: impl Display)` is
+    /// `E0107`, "takes 0 generic arguments" — and it is only ever named
+    /// internally, by the alias the syntax front end gives it.
+    pub fn is_anonymous_param(param: &GenericParam) -> bool {
+        param.name.starts_with("impl Trait#")
+    }
+
     /// Whether any opaque return type is still waiting for its declaring
     /// body to be checked. The item pass retries a body that met one rather
     /// than compiling it against a type nobody has named yet.
@@ -4986,6 +5006,33 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
                 "From" if args.len() == 1 && matches!(ty, Ty::String) && matches!(settled(args[0]), Ty::Str) => {
                     return true;
                 }
+                // `T: TryFrom<U>` is two of rustc's impls: the blanket over `From`
+                // (every lossless conversion is a `TryFrom` whose `Error` is
+                // `Infallible`), and the integer matrix's narrowing pairs, which
+                // no crate writes and the floor does not spell. Reading them here
+                // is what lets a bound a crate writes at a parameter —
+                // clap_builder's `RangedI64ValueParser<T: TryFrom<i64>>` — be
+                // checked at the instantiation that settles `T`.
+                "TryFrom" if args.len() == 1 => {
+                    if !self.closed_under(ty, subst) || !self.closed_under(settled(args[0]), subst) {
+                        return true;
+                    }
+                    if self.try_from_holds(store, settled(args[0]), ty, own, subst) {
+                        return true;
+                    }
+                }
+                // `U: TryInto<T>` is the blanket read backwards, exactly as `Into`
+                // above is `From` read backwards: rustc has one impl,
+                // `impl<T, U> TryInto<U> for T where U: TryFrom<T>`, so the answer
+                // is the `TryFrom` question with the sides swapped.
+                "TryInto" if args.len() == 1 => {
+                    if !self.closed_under(ty, subst) || !self.closed_under(settled(args[0]), subst) {
+                        return true;
+                    }
+                    if self.try_from_holds(store, ty, settled(args[0]), own, subst) {
+                        return true;
+                    }
+                }
                 "AsRef" if args.len() == 1 => {
                     if !self.closed_under(ty, subst) || !self.closed_under(settled(args[0]), subst) {
                         return true;
@@ -5006,6 +5053,23 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
             }
         }
         self.impls_answer(store, ty, trait_def, args, own, subst)
+    }
+
+    /// Whether `source: TryFrom<>` answers `target: TryFrom<source>` — rustc's
+    /// blanket `impl<T, U> TryFrom<U> for T where U: Into<T>` (every lossless
+    /// conversion is a `TryFrom` whose `Error` is `Infallible`), the reflexive
+    /// pair, and the integer matrix's fallible pairs, which no crate writes and
+    /// the floor does not spell. Read by both conversion arms, because
+    /// `U: TryInto<T>` is this question with the sides swapped: rustc writes one
+    /// `impl<T, U> TryInto<U> for T where U: TryFrom<T>` and nothing else.
+    fn try_from_holds(&self, store: &Store, source: Ty, target: Ty, own: &[GenericParam], subst: &[Ty]) -> bool {
+        if source == target || numeric_from(source, target) || numeric_try_from(source, target) {
+            return true;
+        }
+        // A conversion this build's own types already spell as a `From`
+        // (`&str: Into<String>`) reaches the blanket through the `Into` arm.
+        self.builtin_trait_def("Into")
+            .is_some_and(|into_def| self.implements_args(store, source, into_def, &[target], own, subst))
     }
 
     /// The impl rows of this crate against one question: does a header whose self
@@ -5979,6 +6043,11 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
     pub fn broken_bounds(&self, store: &Store, template: DefId, args: &[Ty]) -> Vec<(Ty, DefId, Vec<Ty>)> {
         let mut broken = Vec::new();
         for (param, arg) in self.params(template).iter().zip(args.iter()) {
+            // An argument that is a caller's opaque return type answers a bound
+            // with the type behind it: `impl Trait` is opaque to naming, not to
+            // the bounds it was written with, and `fn take<T: Clone>(x: T)` called
+            // with an `impl Clone` value takes it.
+            let arg = &self.opaque_resolved(*arg);
             if !self.is_closed(*arg) {
                 continue;
             }
@@ -6148,6 +6217,11 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
         for param in params {
             for predicate in &param.subject {
                 let Some(subject) = self.subst_ty(store, predicate.ty, args) else { continue };
+                // An argument that is a caller's opaque return type answers the
+                // bound with the type behind it: `impl Trait` is opaque to naming,
+                // not to the bounds it was written with, and the caller of
+                // `fn take<T: Clone>(x: T)` holding `impl Clone` satisfies it.
+                let subject = self.opaque_resolved(subject);
                 if !subject_settled(self, subject) {
                     continue;
                 }
@@ -7468,6 +7542,16 @@ fn register_items<'a>(
             // declaration is walked even when it has parameters: what a parameter
             // constrains is decided there and in `register_trait`, not here.
             (ItemData::Trait(t), _) => {
+                // A method the declaration gave a body is a def of its own, laid
+                // out immediately after the trait's row exactly as an impl's
+                // methods follow the impl's (`count_methods`). Its body is written
+                // in the trait's module, so that is where its names resolve from
+                // and where a method call inside it asks whether the trait is in
+                // scope: `Self::Mask`'s `MoveMask::has_non_zero` is in scope
+                // because the declaration that wrote the body is.
+                for method in 1..=t.methods.iter().filter(|method| method.has_default).count() as DefId {
+                    res.places.push((def + method, module));
+                }
                 let params: Vec<String> = t.generics.params.iter().map(|p| p.name.clone()).collect();
                 if !judge_attrs(&t.attrs, Shape::Trait { params: &params }, item.span, &t.name, res, diags) {
                 } else if let Some(text) = &t.generics.unsupported {
@@ -17678,6 +17762,18 @@ fn numeric_from(from: Ty, to: Ty) -> bool {
         (Ty::Float(FloatTy::F32), Ty::Float(FloatTy::F64)) => true,
         _ => false,
     }
+}
+
+/// Whether rustc implements `TryFrom<from> for to` for two primitive types that
+/// `From` does not convert: the library writes one `TryFrom` impl for *every*
+/// integer pair, the narrowing and signedness-crossing ones included
+/// (`impl TryFrom<i64> for i32`, `impl TryFrom<i64> for u64`), each with
+/// `Error = TryFromIntError`. Nothing else narrows: rustc writes no `TryFrom`
+/// impl for a float, and `bool`'s only conversion is the lossless `From`. The
+/// `char` pairs exist but only partly, so they are left to the arms above and
+/// below rather than claimed here.
+fn numeric_try_from(from: Ty, to: Ty) -> bool {
+    matches!((from, to), (Ty::Int(_), Ty::Int(_)))
 }
 
 fn primitive_operator(stem: &str, ty: Ty) -> bool {

@@ -7,8 +7,8 @@ pub(super) const AREA: Area = Area {
     traits: &[
         TraitRow::prelude("From").requires(&["from"]),
         TraitRow::prelude("Into").requires(&["into"]),
-        TraitRow::in_prelude("TryFrom").requires(&["try_from"]),
-        TraitRow::in_prelude("TryInto").requires(&["try_into"]),
+        TraitRow::prelude("TryFrom").requires(&["try_from"]),
+        TraitRow::prelude("TryInto").requires(&["try_into"]),
         TraitRow::prelude("AsRef"),
         TraitRow::prelude("AsMut"),
     ],
