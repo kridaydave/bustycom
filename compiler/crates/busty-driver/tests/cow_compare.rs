@@ -1,22 +1,26 @@
-//! A `Cow<str>` compares with the text it answers, and a `Cow` of anything else
-//! is refused by the construct it is.
+//! A `Cow<str>` compares with the text it answers and a `Cow<[u8]>` with the
+//! bytes it views, and the pairs rustc has no impl for are refused by name.
 //!
-//! `String::from_utf8_lossy(b"hello") == "hello"` refused on both sides —
+//! `String::from_utf8_lossy(b"hello") == "hello"` once refused on both sides —
 //! `a comparison between `Cow<str>` and `&str` (one of them is not text)` — and
 //! with a `String`, a second `Cow` and a temporary, because the text-pair table
 //! had no `Cow` row and the view a text comparison reads had no arm for one.
 //! rustc accepts every one of them: `PartialEq<str> for Cow`, `PartialEq<&str>
 //! for Cow`, `PartialEq<String> for Cow` and the derived `impl PartialEq for
 //! Cow`, with the three reverse impls. The corpus sees the behaviour
-//! (`conformance/corpus/str/cow_compares_with_text.rs`); this test reads the
+//! (`conformance/corpus/str/cow_compares_with_text.rs`,
+//! `conformance/corpus/crate/cow_bytes_compares.rs`); this test reads the
 //! answers, including the rows that must be `0`, so a body that always says yes
 //! fails here.
 //!
 //! The refusals this does not widen are named beside it, because a refusal that
 //! says `Cow` has no `PartialEq` impl at all is a claim about the library and not
-//! true: a `Cow<[u8]>` is refused as the comparison this build does not do, an
-//! ordering as an ordering, and the `std::ffi`/`std::path` pairs with rustc's own
-//! `E0277` sentence, since rustc has no impl for those either.
+//! true: an ordering is refused as an ordering and the `std::ffi`/`std::path`
+//! pairs with rustc's own `E0277` sentence, since rustc has no impl for those
+//! either. The same holds the other way for the byte form: `Cow<[u8]>` with a
+//! `&str`, with `Cow<str>` or with a scalar is `E0277` in rustc too, while a
+//! `Cow<[u8; N]>`, a `Vec<u8>` and a fixed byte array are impls rustc *has*, so
+//! those are refused as this build's own gap and never as a missing library impl.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -86,26 +90,120 @@ fn refused(name: &str, source: &str) -> String {
     stderr
 }
 
+/// `Cow<[u8]> == Cow<[u8]>` both ways round an equality and an inequality, and
+/// `Cow<[u8]> == &[u8]`, over equal, unequal, prefix, empty and offset runs.
+const BYTES: &str = r#"
+use std::borrow::Cow;
+
+fn truth(name: &str, value: bool) {
+    println!("{} {}", name, value as i32);
+}
+
+fn main() {
+    let hi: Cow<[u8]> = Cow::Borrowed(b"hi");
+    let same: Cow<[u8]> = Cow::Borrowed(b"hi");
+    let other: Cow<[u8]> = Cow::Borrowed(b"ho");
+    let prefix: Cow<[u8]> = Cow::Borrowed(b"h");
+    let empty: Cow<[u8]> = Cow::Borrowed(b"");
+    let text: &[u8] = b"hi";
+    let hello = b"hello";
+    let part: Cow<[u8]> = Cow::Borrowed(&hello[1..3]);
+    let el: Cow<[u8]> = Cow::Borrowed(b"el");
+
+    truth("cow_eq_cow", hi == same);
+    truth("cow_eq_other", hi == other);
+    truth("cow_ne_other", hi != other);
+    truth("cow_eq_prefix", hi == prefix);
+    truth("empty_eq_empty", empty == empty);
+    truth("empty_eq_text", empty == text);
+    truth("cow_eq_text", hi == text);
+    truth("cow_ne_text", hi != prefix);
+    truth("part_eq_cow", part == el);
+    truth("clone_eq_cow", hi.clone() == same);
+}
+"#;
+
 #[test]
-fn a_cow_of_bytes_is_refused_as_that_comparison() {
+fn a_cow_of_bytes_compares_with_its_bytes() {
+    let dir = scratch("bytes");
+    let built = build(&dir, "bytes.rs", BYTES);
+    assert!(
+        built.status.success(),
+        "the comparison is accepted: {}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+    let ran = Command::new(dir.join("bytes.rs.out")).output().expect("the program runs");
+    assert_eq!(
+        String::from_utf8_lossy(&ran.stdout),
+        "cow_eq_cow 1\ncow_eq_other 0\ncow_ne_other 1\ncow_eq_prefix 0\nempty_eq_empty 1\nempty_eq_text 0\ncow_eq_text 1\ncow_ne_text 1\npart_eq_cow 1\nclone_eq_cow 1\n",
+        "every row is rustc's answer: {}",
+        String::from_utf8_lossy(&ran.stderr)
+    );
+    assert_eq!(ran.status.code(), Some(0), "the program exited cleanly");
+}
+
+#[test]
+fn a_cow_of_bytes_ordered_is_refused_as_an_ordering() {
     let stderr = refused(
-        "bytes",
+        "bytes-ordering",
         r#"
 use std::borrow::Cow;
 
 fn main() {
-    let a: Cow<[u8]> = Cow::Borrowed(b"hi");
-    let b = a.clone();
-    println!("{}", a == b);
+    let a: Cow<[u8]> = Cow::Borrowed(b"ab");
+    let b: Cow<[u8]> = Cow::Borrowed(b"ac");
+    println!("{}", a < b);
 }
 "#,
     );
     assert!(stderr.contains("error[BUSTY002]"), "the refusal carries its code: {stderr}");
     assert!(
-        stderr.contains("this build compares a `Cow` whose own text is `str`"),
-        "the refusal names the comparison and not a missing library impl: {stderr}"
+        stderr.contains("an ordering comparison between `Cow<[u8]>` and `Cow<[u8]>`"),
+        "the refusal names the ordering and both sides: {stderr}"
     );
-    assert!(!stderr.contains("it has no `PartialEq` impl"), "no claim about the library: {stderr}");
+    assert!(!stderr.contains("`PartialEq` impl"), "no claim about the library: {stderr}");
+}
+
+#[test]
+fn a_cow_of_bytes_against_text_is_rustc_s_e0277() {
+    for (name, source) in [
+        ("bytes-text", "let c: Cow<[u8]> = Cow::Borrowed(b\"hi\");\n    println!(\"{}\", c == \"hi\");"),
+        ("text-reverse", "let c: Cow<[u8]> = Cow::Borrowed(b\"hi\");\n    let b: &[u8] = b\"hi\";\n    println!(\"{}\", b == c);"),
+    ] {
+        let stderr = refused(
+            name,
+            &format!("use std::borrow::Cow;\n\nfn main() {{\n    {source}\n}}\n"),
+        );
+        assert!(stderr.contains("error[E0277]"), "rustc has no impl either: {stderr}");
+        assert!(
+            stderr.contains("the standard library has no `PartialEq` impl for that pair"),
+            "the sentence is rustc's: {stderr}"
+        );
+    }
+}
+
+#[test]
+fn a_cow_of_a_byte_array_is_this_build_s_gap_and_says_so() {
+    let stderr = refused(
+        "bytes-array",
+        r#"
+use std::borrow::Cow;
+
+fn main() {
+    let c: Cow<[u8]> = Cow::Borrowed(b"hi");
+    println!("{}", c == Cow::Borrowed(b"h"));
+}
+"#,
+    );
+    assert!(stderr.contains("error[BUSTY002]"), "a gap of this build, not an error: {stderr}");
+    assert!(
+        stderr.contains("this build compares a `Cow` of bytes with another `Cow` of bytes or with the `&[u8]` it views"),
+        "the refusal names the gap: {stderr}"
+    );
+    assert!(
+        !stderr.contains("the standard library has no `PartialEq` impl"),
+        "rustc has that impl, so the refusal must not claim otherwise: {stderr}"
+    );
 }
 
 #[test]
