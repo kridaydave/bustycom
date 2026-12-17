@@ -28134,16 +28134,34 @@ self.is_place(base)
         if let Some(expected) = expected {
             if expected.params.len() != sig.params.len() {
                 self.diags.error(
-                    Code::TYPE_MISMATCH,
+                    Code::CLOSURE_WRONG_PARAMS,
                     span,
                     format!(
-                        "mismatched types: this closure takes {} parameter{} but `fn` with {} was expected",
+                        "closure is expected to take {} argument{}, but it takes {} argument{}",
+                        expected.params.len(),
+                        if expected.params.len() == 1 { "" } else { "s" },
                         sig.params.len(),
-                        if sig.params.len() == 1 { "" } else { "s" },
-                        expected.params.len()
+                        if sig.params.len() == 1 { "" } else { "s" }
                     ),
                 );
                 return Err(());
+            }
+            // A parameter the source wrote a type for is measured against the
+            // signature the closure is handed: `fn(u8) -> u8` does not take a
+            // `|x: i32|` closure, and admitting it laid the shim out for the
+            // written width while every caller passed the pointer's — `fn(i64) ->
+            // i64` over `|x: i32|` printed a value read out of the wrong half of
+            // the register. A parameter nothing wrote already took its type from
+            // the hint, so it agrees by construction.
+            for (index, param) in params.iter().enumerate() {
+                if param.ty.is_none() {
+                    continue;
+                }
+                let want = expected.params[index];
+                let written = sig.params[index];
+                if self.unify(want, written).is_none() {
+                    self.mismatch(param.span, want, written)?;
+                }
             }
         }
         let declared_ret = match annotated {
