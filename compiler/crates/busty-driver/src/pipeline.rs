@@ -3157,13 +3157,20 @@ const CORE_EXACT_SIZE_ITER: &str = r#"/// `core::iter::ExactSizeIterator`: the i
 /// answers `len` by counting its linked chain or handing it to the buffered
 /// vector's own, which is what makes it the crate that names this trait.
 ///
-/// `len` carries rustc's own body, `self.size_hint().0`: an impl may omit it,
-/// which is what clap_builder's `impl ExactSizeIterator for ValuesRef<'_, T> {}`
-/// does, and anyhow writes it out, which overrides the same method. Both compile
-/// under both compilers.
+/// `len` carries rustc's own body, which is an *assertion* as well as a read:
+/// the trait promises the walk's bounds agree, and an impl whose `size_hint`
+/// leaves the upper bound unsaid is the broken one rustc aborts on. Written out
+/// because this build refuses a trait method with a body in a crate's own source
+/// but splices one here, and because `self.size_hint().0` alone — the first cut —
+/// answered `0` where rustc panics: a program that aborts there printed a number
+/// here, which is the permissive direction. An impl may still omit the method
+/// (clap_builder's `impl ExactSizeIterator for ValuesRef<'_, T> {}` does) and an
+/// impl that writes it overrides it (anyhow's does).
 pub trait ExactSizeIterator: Iterator {
 fn len(&self) -> usize {
-self.size_hint().0
+let (lower, upper) = self.size_hint();
+assert_eq!(upper, Some(lower));
+lower
 }
 }
 "#;
