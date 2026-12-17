@@ -25102,6 +25102,51 @@ self.is_place(base)
                         let ty = self.expect(span, to, expected)?;
                         return Ok(Some(TExpr { ty, ..data }));
                     }
+                    // A `Vec`, a `String` and a borrowed `str` are the same two
+                    // words a slice is — a buffer address and a length — so the
+                    // address of the first byte is that buffer word, read where the
+                    // sequence stands and copied nowhere: `v.as_ptr()` and
+                    // `s.as_str().as_ptr()` answer the pointer rustc's do, and the
+                    // sequence keeps its buffer. `as_mut_ptr` asks for the same word
+                    // and is the one of the two that needs the receiver writable,
+                    // which rustc spells `E0596` on a shared borrow.
+                    Ty::Vec { .. } | Ty::String | Ty::Str | Ty::StrMut => {
+                        if mutable {
+                            self.check_place_can_write(&place, span, false)?;
+                        }
+                        let elem = match ty {
+                            Ty::Vec { elem } => elem,
+                            _ => ElemTy::Int(IntTy::U8),
+                        };
+                        let read = TExpr { ty, span: receiver.span, kind: TExprKind::Read { place } };
+                        let to = Ty::RawPtr { elem, mutable };
+                        let data = TExpr { ty: to, span, kind: TExprKind::SliceDataPtr { value: Box::new(read) } };
+                        let ty = self.expect(span, to, expected)?;
+                        return Ok(Some(TExpr { ty, ..data }));
+                    }
+                    // A reference to a `Vec` or a `String`: `as_ptr`'s own receiver
+                    // is `&self`, so `fn first_byte(s: &String)` is the shape the
+                    // method is declared for, one dereference away from the pair
+                    // the arm above reads.
+                    Ty::RefTo { pointee, .. }
+                        if matches!(
+                            self.store.pointee_of(pointee).map(|held| self.representative(held)),
+                            Some(Ty::Vec { .. }) | Some(Ty::String)
+                        ) =>
+                    {
+                        if mutable {
+                            self.check_place_can_write(&place, span, false)?;
+                        }
+                        let elem = match self.store.pointee_of(pointee).map(|held| self.representative(held)) {
+                            Some(Ty::Vec { elem }) => elem,
+                            _ => ElemTy::Int(IntTy::U8),
+                        };
+                        let read = TExpr { ty, span: receiver.span, kind: TExprKind::Read { place } };
+                        let to = Ty::RawPtr { elem, mutable };
+                        let data = TExpr { ty: to, span, kind: TExprKind::SliceDataPtr { value: Box::new(read) } };
+                        let ty = self.expect(span, to, expected)?;
+                        return Ok(Some(TExpr { ty, ..data }));
+                    }
                     // `MaybeUninit<T>`'s own two: the address of its one field.
                     // A `*const T` over the type parameter is a shape no
                     // signature in the prelude can spell, so the checker reads
@@ -25163,6 +25208,21 @@ self.is_place(base)
                 let to = Ty::RawPtr { elem, mutable };
                 let ty = self.expect(span, to, expected)?;
                 return Ok(Some(TExpr { ty, span, kind: TExprKind::Cast { value: Box::new(value), to } }));
+            }
+            // A reference to a `Vec` or a `String` that is not a place — a call's
+            // answer, `pick().as_ptr()` — names the same buffer word one
+            // dereference away, which is the pair the slice value below reads off
+            // its own fat pointer.
+            let elem = match self.store.pointee_of(pointee).map(|ty| self.representative(ty)) {
+                Some(Ty::Vec { elem }) => Some(elem),
+                Some(Ty::String) => Some(ElemTy::Int(IntTy::U8)),
+                _ => None,
+            };
+            if let Some(elem) = elem {
+                let to = Ty::RawPtr { elem, mutable };
+                let data = TExpr { ty: to, span, kind: TExprKind::SliceDataPtr { value: Box::new(value) } };
+                let ty = self.expect(span, to, expected)?;
+                return Ok(Some(TExpr { ty, ..data }));
             }
         }
         // An array *value* is a temporary with an address of its own: borrow
