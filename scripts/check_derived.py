@@ -797,6 +797,16 @@ def published_problems(root=ROOT, publisher=False, floor_only=False, changes=Non
         elif publisher and values[key] < count:
             problems.append("%s states `%s` %d and the corpus holds %d: that is not what --raise-floors derives "
                             "from the tree this landing measured" % (CORPUS_FLOOR, key, values[key], count))
+        elif publisher and values[key] > count:
+            # The other direction, and the one that reds the fleet: a rung above the count
+            # is a trunk that fails its own corpus test, and a landing that carries one was
+            # measured on a tree other than the one it landed on (#1223 raised
+            # `min_refusals` to 268 from a `capy/derive` fork while another landing had
+            # retired a row, and every compiler lane was red until the rung was corrected).
+            problems.append("%s states `%s` %d and the tree this landing lands on holds %d: a rung above the "
+                            "count is a trunk that cannot pass its own corpus, so this measurement was taken on a "
+                            "tree that held more than this one — re-measure it here, and let --raise-floors write "
+                            "the rung it derives" % (CORPUS_FLOOR, key, values[key], count))
         elif not publisher and count < values[key] - (spendable if key == "min_refusals" else 0):
             granted = ""
             if spendable and key == "min_refusals":
@@ -1089,11 +1099,38 @@ def raised_floor(current, held, retired):
 
     One function because the writer and the gate that judges the tree it is handed must
     not be able to disagree about what the writer would write: a rung rises to the count
-    it measures, and falls only to a count the retired record accounts for exactly.
+    it measures, and a fall is derived when the retired record accounts for it exactly.
+
+    **A rung above the count is not a ratchet, and it falls to the count.** No tree can
+    pass its own gate carrying one: `every_refusal_carries_its_code_and_names_what_it_met`
+    asserts `rows >= min_refusals`, so a rung of 268 over 267 rows is a red compiler lane
+    for the whole fleet, and this writer used to keep it (`max(current, held)`) — there was
+    no number it could see that told the two apart. What happened on 17 Dec: the publisher
+    measured `min_refusals` on `capy/derive`, a branch forked while the corpus held 268
+    refusals, and landed it after another landing had retired one (#1228's
+    `float_method_sqrt`, recorded in `retirements.tsv`); the trunk then held 267 against a
+    rung of 268, and neither this writer nor any gate could bring it down.
+
+    The anti-shrink rule this function also serves is untouched by the clause, because a
+    *shrink* is a count that falls from one landing to the next and a rung that is still
+    at or below the corpus: `current <= held` keeps the rung where it is. A count below the
+    *rung* is the only shape the fall-from-a-stale-measurement can take, and a corpus that
+    genuinely shrank cannot land without a `retirements.tsv` entry — a branch that deletes
+    a case is refused by `published_problems`' branch arm, and the retirement record is what
+    licenses the fall.
     """
-    if held < current and current - held == retired:
+    if held >= current:
         return held
-    return max(current, held)
+    if current - held == retired:
+        return held
+    # A rung above the count that no landing could pass, within what the record names:
+    # this is the stale-measurement shape and not a shrink, because the retirements the
+    # ledger holds are at least as many as the rung's excess. A fall the record does not
+    # cover stays where it is — that one is a corpus that shrank, and this writer does not
+    # take it silently.
+    if current > held and current - retired <= held:
+        return held
+    return current
 
 
 def raise_corpus_floors(root=ROOT):

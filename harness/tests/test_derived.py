@@ -3367,5 +3367,91 @@ class LaneOrderTest(unittest.TestCase):
                          "lane is not a red, so the coverage loss is silent")
 
 
+class CorpusRungTest(unittest.TestCase):
+    """A rung above the count is a trunk that reds itself, and it must come down.
+
+    On 17 Dec 2026 the publisher measured `min_refusals` on `capy/derive`, a branch forked
+    while the corpus held 268 refusals, and landed the rung after another landing had
+    retired one (`#1228`'s `float_method_sqrt`, recorded in `retirements.tsv`). The trunk
+    then held 267 rows against a rung of 268, `every_refusal_carries_its_code_and_names_
+    what_it_met` asserts `rows >= min_refusals`, and every compiler lane in the fleet was
+    red — while neither the writer nor any gate could bring the rung down: the writer kept
+    it (`max(current, held)`) and the publisher's arm only refused the other direction.
+
+    The two rules below are that fix, and they are a pair: the writer repairs a rung the
+    record explains, and a landing may not carry one its own tree does not hold.
+    """
+
+    def test_a_rung_above_the_count_falls_to_it_when_the_record_names_the_excess(self):
+        self.assertEqual(check_derived.raised_floor(268, 267, 5), 267)
+
+    def test_a_rung_above_the_count_with_no_recorded_retirements_stays(self):
+        """`retired` is what licenses the fall: without it this is a shrink, not a typo."""
+        self.assertEqual(check_derived.raised_floor(268, 267, 0), 268)
+
+    def test_a_shrink_the_record_does_not_cover_is_not_taken(self):
+        self.assertEqual(check_derived.raised_floor(267, 260, 5), 267)
+
+    def test_a_shrink_the_record_covers_exactly_is_taken(self):
+        self.assertEqual(check_derived.raised_floor(267, 260, 7), 260)
+
+    def test_a_rung_rises_to_the_count(self):
+        self.assertEqual(check_derived.raised_floor(266, 267, 0), 267)
+
+    def test_a_shrink_inside_the_ratchet_is_left_alone(self):
+        """The rung is already the promise: a count under it is a shrink, and it stays."""
+        self.assertEqual(check_derived.raised_floor(260, 258, 0), 260)
+        self.assertEqual(check_derived.raised_floor(260, 258, 1), 260)
+
+
+class RungAboveTheTreeTest(unittest.TestCase):
+    """The same rule at the two seams that read a tree: the writer and the publisher."""
+
+    def stage(self, refusals, floor):
+        self.dir = tempfile.mkdtemp(prefix="rung-")
+        self.addCleanup(shutil.rmtree, self.dir, True)
+        ours, theirs = (os.path.join(self.dir, p) for p in
+                        ("compiler/corpus/refusals/kept.rs", "compiler/corpus/src/bin/kept.rs"))
+        os.makedirs(os.path.dirname(ours))
+        os.makedirs(os.path.dirname(theirs))
+        for path in (ours, theirs):
+            with open(path, "w") as f:
+                f.write("fn main() {}\n")
+        for name, body in (("refusals.tsv", "kept\tBUSTY002\t`kept`\n"),
+                           ("retirements.tsv", "compiler/corpus/refusals/gone.rs\tcompiler/corpus/src/bin/kept.rs\n"),
+                           ("promotions.tsv", ""),
+                           ("floor.tsv", "min_programs\t1\nmin_refusals\t%d\nmin_rustc_rows\t0\n" % floor)):
+            with open(os.path.join(self.dir, "compiler/corpus", name), "w") as f:
+                f.write(body)
+        return self.dir
+
+    def test_the_writer_brings_a_rung_above_the_count_down(self):
+        root = self.stage(refusals=1, floor=2)
+        _, changed = check_derived.raise_corpus_floors(root)
+        self.assertTrue(changed, "the writer saw a rung it could not pass and wrote nothing")
+        with open(os.path.join(root, "compiler/corpus/floor.tsv")) as f:
+            self.assertIn("min_refusals\t1", f.read())
+
+    def test_the_writer_leaves_a_rung_it_cannot_explain(self):
+        root = self.stage(refusals=1, floor=2)
+        with open(os.path.join(root, "compiler/corpus/retirements.tsv"), "w") as f:
+            f.write("")
+        _, changed = check_derived.raise_corpus_floors(root)
+        self.assertFalse(changed, "a fall the record does not cover was taken silently")
+        with open(os.path.join(root, "compiler/corpus/floor.tsv")) as f:
+            self.assertIn("min_refusals\t2", f.read())
+
+    def test_a_publisher_landing_may_not_carry_a_rung_above_the_tree(self):
+        root = self.stage(refusals=1, floor=2)
+        problems = check_derived.published_problems(root, publisher=True, floor_only=True, changes=[])
+        self.assertTrue(any("a rung above the count is a trunk that cannot pass its own corpus" in p
+                            for p in problems), problems)
+
+    def test_a_tree_whose_rung_is_its_count_is_quiet(self):
+        root = self.stage(refusals=1, floor=1)
+        problems = check_derived.published_problems(root, publisher=True, floor_only=True, changes=[])
+        self.assertEqual(problems, [])
+
+
 if __name__ == "__main__":
     unittest.main()
