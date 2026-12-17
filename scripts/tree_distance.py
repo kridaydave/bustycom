@@ -38,12 +38,16 @@ digest come from the build manifest written beside the binary
 (`scripts/build_manifest.py`), the md5 from the file itself, and the flags from the
 argv cargo actually passed. A binary with no manifest is reported `unpinned` with
 the reason, never as this checkout's HEAD: that is how one night's count moved by
-one and nobody could say which compiler had produced either number.
+one and nobody could say which compiler had produced either number. The artifact's
+`master` is null in that case and `master_source` says why, so nothing in it can be
+quoted as a measurement of a commit.
 
 The ratio is only stated when both arms finish the tree, or over the crates both
 arms compiled; a refused crate has no RSS to compare and the row says so.
 Exit 0 when the harness measured the tree (refusals are data, not failures),
-3 when the attempt hit the budget, 2 on bad input or a broken harness.
+3 when the attempt hit the budget, 2 on bad input or a broken harness -- and 2 on a
+`--text` run whose binary could not be pinned, because that line is the one a person
+pastes into a report as a verdict on a commit.
 """
 
 import argparse
@@ -984,6 +988,11 @@ def run(args):
     checkout = git_rev(ROOT)
     binary["commit"]["checkout"] = checkout
     binary["commit"]["checkout_matches"] = binary["commit"]["sha"] == checkout if binary["commit"]["sha"] else None
+    # The artifact's own `master` field is what a reader quotes, and a binary with no
+    # manifest was built at some commit no file in hand names -- so it is nulled rather
+    # than filled with this checkout's HEAD, which is how a stale binary's walls get
+    # pasted into a report as master's. `master_source` carries the reason.
+    pinned = binary["commit"]["sha"] is not None
 
     result = {
         "tree": {
@@ -1012,7 +1021,9 @@ def run(args):
             "mtime": binary["mtime"],
             "commit": binary["commit"],
         },
-        "master": checkout,
+        "master": checkout if pinned else None,
+        "master_source": "the build manifest beside the binary" if pinned
+                         else "no build manifest beside the binary: this run names no commit",
         "summary": summarise(counted, split, binary["commit"], passed, args.profile, args.jobs, binary["md5"]),
         "counts": counted,
         "refusals": split,
@@ -1049,8 +1060,10 @@ def text(result):
     lines.append(summary["line"])
     if summary["sha"] is None:
         lines.append(
-            "unpinned: %s. The count is comparable only with another run of the same binary."
-            % summary["sha_source"]
+            "UNPINNED: %s. This run names no commit, so the line above is not a verdict on "
+            "this checkout and must not be quoted as one; the count is comparable only with "
+            "another run of the same binary (bustc %s)."
+            % (summary["sha_source"], result["bustc"]["md5"][:8])
         )
     elif result["bustc"]["commit"].get("checkout_matches") is False:
         lines.append(
@@ -1151,6 +1164,11 @@ def main():
     with open(ARTIFACT, "w") as f:
         json.dump(result, f, indent=2)
         f.write("\n")
+    if args.text and code == 0 and result["summary"]["sha"] is None:
+        # A `--text` run is the one a person pastes into a report, so an unpinned one
+        # exits non-zero rather than printing a count beside no commit. The JSON still
+        # writes, with `master` null and the reason in `master_source`.
+        code = 2
     if args.text:
         print(text(result))
     else:

@@ -39,7 +39,10 @@ two censuses incomparable while looking identical:
   hand. A binary with no manifest — or one whose manifest describes another build —
   is reported **`unpinned`** with the reason in `summary.sha_source`; it is never
   labelled with the checkout's HEAD, which is exactly the guess that lets a binary
-  from one worktree publish the sha of another.
+  from one worktree publish the sha of another. The artifact's own `master` field is
+  **null** in that case (`master_source` carries the reason), and a `--text` run exits
+  2: that line is the one a person pastes into a report as a verdict, so it is refused
+  rather than printed beside no commit.
 - **`<flags>`** are the flags cargo passed, taken from the argv cargo actually
   used, not from the probe table beside them: the union of `--cfg` values over the
   crates cargo built (so a lock that resolved a crate with a different feature set
