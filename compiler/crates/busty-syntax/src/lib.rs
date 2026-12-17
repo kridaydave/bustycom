@@ -2359,6 +2359,24 @@ impl FmtSpec {
     /// build printed before it could read a spec, plus the empty `{:}`, which
     /// names nothing at all. The checker asks this to refuse a spec it reads but
     /// cannot print yet, so the two agree on which specs are printable.
+    /// Whether the spec's only flag is `#`: `{:#}` or `{:#?}`, the alternate form
+    /// of a rendering this build already has. It prints the same value as
+    /// `{}`/`{:?}` at the shape the flag selects — a container breaks its elements
+    /// onto indented lines — so nothing about it is refused and nothing about it
+    /// is a width to pad at.
+    pub fn is_alt_only(&self) -> bool {
+        self.width == -1
+            && self.precision == -1
+            && self.fill == b' '
+            && self.align == FmtAlign::None
+            && self.sign == FmtSign::None
+            && self.alt
+            && !self.zero
+            && self.radix == 10
+            && !self.upper
+            && !self.exp
+    }
+
     #[cfg(feature = "syn-frontend")]
     pub fn is_plain(&self) -> bool {
         self.width == -1

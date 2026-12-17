@@ -734,6 +734,22 @@ pub enum Intrinsic {
     /// with a trailing `'\r'` dropped and no segment answered past a final
     /// separator. Appended after `Failed` so no existing id moves.
     LinesNext,
+    /// `Formatter`-internal: whether the argument being written asked for the
+    /// alternate form (`{:#?}`), which is `rustc`'s `Formatter::alternate()`. A
+    /// format argument sets it before its own parts are written and the next one
+    /// sets it again, so the flag a `Debug` body reads is its own placeholder's.
+    /// Appended after `Failed`.
+    Alternate,
+    /// `Formatter`-internal: the same flag, written — `Arguments` owns no spec of
+    /// its own, so the `#` a placeholder carried travels to the sink.
+    SetAlternate,
+    /// `Formatter`-internal: one level of pretty indentation, `+1` entering a
+    /// container the alternate form breaks into lines and `-1` leaving it.
+    PrettyIndent,
+    /// `Formatter`-internal: the line break the alternate form writes — a newline
+    /// and then the sink's indentation, which is where every `{:#?}` byte after a
+    /// newline comes from.
+    PrettyBreak,
 }
 
 impl Intrinsic {
@@ -941,6 +957,13 @@ impl Intrinsic {
             140 => Intrinsic::BTreeValTake,
             141 => Intrinsic::DequeTake,
             144 => Intrinsic::LinesNext,
+            // The alternate form's four, appended after `LinesNext`: every id
+            // before them keeps the position it had, and these are the four nobody
+            // has claimed.
+            145 => Intrinsic::Alternate,
+            146 => Intrinsic::SetAlternate,
+            147 => Intrinsic::PrettyIndent,
+            148 => Intrinsic::PrettyBreak,
             // `101` and `102` are `CellGet` and `CellSet`'s enum positions, and no
             // code maps them: `from_code` answers `None` there, as it did before
             // the spec leaves were appended, because a `Cell` call is lowered from
@@ -965,6 +988,10 @@ impl Intrinsic {
             "write_str_debug" => Intrinsic::WriteStrDebug,
             "write_float" => Intrinsic::WriteFloat,
             "write_float_debug" => Intrinsic::WriteFloatDebug,
+            "alternate" => Intrinsic::Alternate,
+            "set_alternate" => Intrinsic::SetAlternate,
+            "pretty_indent" => Intrinsic::PrettyIndent,
+            "pretty_break" => Intrinsic::PrettyBreak,
             _ => return None,
         })
     }
@@ -1543,6 +1570,12 @@ pub enum ElemTy {
     /// because an element has to stay `Copy`. The layout is the inner option's
     /// own: `{ i1, { i1, T } }`.
     Option(u32),
+    /// `[T; N]` as an element: the row in [`Store::pointees`] that holds its
+    /// `Ty::Array`. A fixed array is `len * size_of(T)` bytes laid in the slot
+    /// itself, so it is a container whose width the row decides rather than a
+    /// pointer — and it is the row, not a payload, for the reason [`ElemTy::Vec`]
+    /// is: an element is `Copy` and an array's element type need not be.
+    Array(u32),
     /// An element the checker has not settled yet: `[0; 4]`'s element is whatever
     /// the first write into it makes it, exactly as rustc infers it. Only the type
     /// checker ever holds one; finalization resolves every one of them before a
@@ -1608,6 +1641,10 @@ impl ElemTy {
             // A nested option's payload is an element as well, and the row that
             // names it is what the layout walk reads: `{ i1, { i1, T } }`.
             Ty::Option { elem } => Some(ElemTy::Option(store.intern_pointee(Ty::Option { elem }))),
+            // A fixed array is an element: `[[i32; 2]; 2]`, `Vec<[i64; 3]>`,
+            // `Option<[u8; 4]>`. Its width is the row's own, and rustc lays one in
+            // a slot like a field of its type.
+            Ty::Array { .. } => Some(ElemTy::Array(store.intern_pointee(ty))),
             // A reference to anything but a struct or an enum is the row that
             // names its pointee: `&u8` is one word, and the element has to stay
             // `Copy`, so the pointee cannot travel inline.
@@ -1714,7 +1751,9 @@ impl ElemTy {
     /// payload it has no `Store` to intern through.
     pub fn inline(self) -> Option<Ty> {
         Some(match self {
-            ElemTy::Vec(_) | ElemTy::Option(_) | ElemTy::RefTo(_) | ElemTy::RawPtr { .. } => return None,
+            ElemTy::Vec(_) | ElemTy::Option(_) | ElemTy::Array(_) | ElemTy::RefTo(_) | ElemTy::RawPtr { .. } => {
+                return None
+            }
             ElemTy::Unit => Ty::Unit,
             ElemTy::Bool => Ty::Bool,
             ElemTy::Char => Ty::Char,
@@ -1747,7 +1786,9 @@ impl ElemTy {
         match self.inline() {
             Some(ty) => ty,
             None => match self {
-                ElemTy::Vec(id) | ElemTy::Option(id) => pointees.get(id as usize).copied().unwrap_or(Ty::Unit),
+                ElemTy::Vec(id) | ElemTy::Option(id) | ElemTy::Array(id) => {
+                    pointees.get(id as usize).copied().unwrap_or(Ty::Unit)
+                }
                 // A reference row and a raw pointer's row are the type itself,
                 // mutable flag and all, so the type this element stands for is the
                 // row verbatim.
@@ -1833,6 +1874,7 @@ impl ElemTy {
             // placeholder `{struct}` and `{tuple}` already are.
             ElemTy::Vec(_) => "{vec}".to_owned(),
             ElemTy::Option(_) => "{option}".to_owned(),
+            ElemTy::Array(_) => "{array}".to_owned(),
             // The reference row and a raw pointer's row are the store's too, and
             // the mood is part of a raw pointer's identity while its pointee is not
             // readable without the table.
@@ -2484,6 +2526,12 @@ pub fn elem_size(elem: ElemTy, layouts: &[(DefId, AdtLayout)], tuples: &[Box<[Ty
                 Some(inner) => size_of(*inner, layouts, tuples, pointees),
                 None => 0,
             },
+            // A fixed array's width is its own type's — `len` elements of the
+            // element's size — which the row it was interned as names.
+            ElemTy::Array(id) => match pointees.get(id as usize) {
+                Some(inner) => size_of(*inner, layouts, tuples, pointees),
+                None => 0,
+            },
             // A raw pointer's width is its own `Ty::RawPtr` — one word, or two
             // for a pointee with no size — so the row is read rather than guessed.
             ElemTy::RawPtr { pointee, .. } => match pointees.get(pointee as usize) {
@@ -2511,6 +2559,10 @@ pub fn elem_align(elem: ElemTy, layouts: &[(DefId, AdtLayout)], tuples: &[Box<[T
         Some(ty) => align_of(ty, layouts, tuples, pointees),
         None => match elem {
             ElemTy::Option(id) => match pointees.get(id as usize) {
+                Some(inner) => align_of(*inner, layouts, tuples, pointees),
+                None => 1,
+            },
+            ElemTy::Array(id) => match pointees.get(id as usize) {
                 Some(inner) => align_of(*inner, layouts, tuples, pointees),
                 None => 1,
             },

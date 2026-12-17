@@ -6886,6 +6886,12 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
                     // reference is to the number the binding named, which is what
                     // `&u8` is everywhere else.
                     other => match ElemTy::of(store, other) {
+                        // A fixed array is an element of a *sequence*, not a
+                        // reference's pointee: `&[u8; N]` has always been the
+                        // pointer row (`RefTo`), which is what the `&mut [T; N]`
+                        // to `&mut [T]` coercion and every diagnostic over one are
+                        // written against.
+                        Some(ElemTy::Array(_)) => Some(Ty::RefTo { pointee: store.intern_pointee(other), mutable }),
                         Some(elem) if !elem.is_open() && !elem.owns_a_block() => Some(Ty::PrimRef { elem, mutable }),
                         // A binding that is not a reference's pointee makes this
                         // instantiation impossible rather than silently wrong.
@@ -7770,7 +7776,9 @@ fn mentions_projection(store: &Store, ty: Ty) -> bool {
             .is_some_and(|parts| parts.iter().any(|part| mentions_projection(store, *part))),
         // A nested option's row holds the option itself, whose own recursion
         // walks its payload.
-        ElemTy::Option(id) => store.pointees.get(id as usize).is_some_and(|inner| mentions_projection(store, *inner)),
+        ElemTy::Option(id) | ElemTy::Array(id) => {
+            store.pointees.get(id as usize).is_some_and(|inner| mentions_projection(store, *inner))
+        }
         _ => false,
     };
     match ty {
@@ -7810,7 +7818,9 @@ fn comparable_shape(store: &Store, res: &Resolution, ty: Ty) -> bool {
         ElemTy::Assoc(_) | ElemTy::Param(_) | ElemTy::GenVar(_) | ElemTy::IntVar(_) | ElemTy::FloatVar(_) => false,
         // A container as an element: its row holds the inner element, which this
         // comparison does not read — the same rule the projection arm takes.
-        ElemTy::Vec(_) => false,
+        // A fixed array is the same shape read the same way: `[T; 3]` against
+        // `[u8; 3]` is `T` against `u8`, and that is a parameter.
+        ElemTy::Vec(_) | ElemTy::Array(_) => false,
         // A reference names its pointee in the row, and is comparable exactly when
         // that is — `&Self::Item` against `&u8` is the same question as
         // `Self::Item` against `u8`.
@@ -17777,6 +17787,9 @@ pub fn referenced(store: &mut Store, arg: Ty, mutable: bool) -> Option<Ty> {
         // those are a pointer to the value, the `RefTo` row below, so a deref
         // reads the value and not the word it happens to start with.
         other => match ElemTy::of(store, other) {
+            // An array is a sequence's element and not a reference's pointee: the
+            // pointer row is what `&[T; N]` has always been.
+            Some(ElemTy::Array(_)) => Ty::RefTo { pointee: store.intern_pointee(other), mutable },
             Some(elem) if !elem.owns_a_block() && !matches!(elem, ElemTy::Str | ElemTy::Bytes) => {
                 Ty::PrimRef { elem, mutable }
             }
@@ -21107,6 +21120,10 @@ fn register_impl(
                     // address of the value, which is what `&0` already is here
                     // ([`Ty::PrimRef`]) and what `*self` reads back through.
                     (ReceiverKind::Ref, other) => match ElemTy::of(store, other) {
+                        // A fixed array is a sequence's element, never a
+                        // reference's: `impl Show for [T; 3]`'s `&self` is the
+                        // pointer row, which is what `self[0]` reads through.
+                        Some(ElemTy::Array(_)) => Ty::RefTo { pointee: store.intern_pointee(other), mutable: false },
                         Some(elem) if !elem.is_open() && !elem.owns_a_block() => Ty::PrimRef { elem, mutable: false },
                         // `impl ToOwned for String`, `impl Mk for Vec<u8>`: the
                         // borrow of a container is the `RefTo` row a written
@@ -21132,6 +21149,7 @@ fn register_impl(
                         }
                     },
                     (ReceiverKind::MutRef, other) => match ElemTy::of(store, other) {
+                        Some(ElemTy::Array(_)) => Ty::RefTo { pointee: store.intern_pointee(other), mutable: true },
                         Some(elem) if !elem.is_open() && !elem.owns_a_block() => Ty::PrimRef { elem, mutable: true },
                         _ if reference_pointee(other) => {
                             Ty::RefTo { pointee: store.intern_pointee(other), mutable: true }

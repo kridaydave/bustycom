@@ -1563,26 +1563,58 @@ fn debug_body(shape: &Shape) -> Result<String, Refusal> {
             for field in &structure.fields {
                 debug_check(shape, &field.ty)?;
             }
+            let pretty = names.next("pretty");
+            lines.push(format!("        let {pretty}: bool = f.alternate();"));
             lines.push(format!("        f.write_str({:?});", structure.name));
             if !structure.fields.is_empty() {
-                let (open, close) = match structure.style {
-                    FieldsStyle::Named => (" { ", " }"),
-                    _ => ("(", ")"),
-                };
-                lines.push(format!("        f.write_str({open:?});"));
+                let named = structure.style == FieldsStyle::Named;
+                lines.push(format!("        f.write_str({:?});", if named { " {" } else { "(" }));
+                if named {
+                    lines.push(format!("        if {pretty} {{"));
+                    lines.push("            f.pretty_indent(1);".to_owned());
+                    lines.push("            f.pretty_break();".to_owned());
+                    lines.push("        } else {".to_owned());
+                    lines.push("            f.write_str(\" \");".to_owned());
+                    lines.push("        }".to_owned());
+                } else {
+                    lines.push(format!("        if {pretty} {{"));
+                    lines.push("            f.pretty_indent(1);".to_owned());
+                    lines.push("            f.pretty_break();".to_owned());
+                    lines.push("        }".to_owned());
+                }
+                let last = structure.fields.len() - 1;
                 for (index, field) in structure.fields.iter().enumerate() {
-                    if index > 0 {
-                        lines.push("        f.write_str(\", \");".to_owned());
-                    }
-                    if structure.style == FieldsStyle::Named {
+                    if named {
                         lines.push(format!("        f.write_str({:?});", format!("{}: ", field.describe())));
                     }
-                    debug_value(shape, &field.ty, &place("self", field), &mut lines, 2, &mut names)?;
+                    debug_value(shape, &field.ty, &place("self", field), &mut lines, 2, &mut names, &pretty)?;
+                    lines.push(format!("        if {pretty} {{"));
+                    lines.push("            f.write_str(\",\");".to_owned());
+                    if index == last {
+                        lines.push("            f.pretty_indent(-1);".to_owned());
+                        lines.push("            f.pretty_break();".to_owned());
+                    } else {
+                        lines.push("            f.pretty_break();".to_owned());
+                    }
+                    lines.push("        } else {".to_owned());
+                    // A named struct's closing brace wants the space the last
+                    // field leaves; a tuple struct's `)` does not.
+                    lines.push(format!(
+                        "            f.write_str({:?});",
+                        match (index == last, named) {
+                            (true, true) => " ",
+                            (true, false) => "",
+                            (false, _) => ", ",
+                        }
+                    ));
+                    lines.push("        }".to_owned());
                 }
-                lines.push(format!("        f.write_str({close:?});"));
+                lines.push(format!("        f.write_str({:?});", if named { "}" } else { ")" }));
             }
         }
         Shape::Enum(enumeration) => {
+            let pretty = names.next("pretty");
+            lines.push(format!("        let {pretty}: bool = f.alternate();"));
             let mut arms = Vec::new();
             for variant in &enumeration.variants {
                 let mut binds = Vec::new();
@@ -1593,21 +1625,52 @@ fn debug_body(shape: &Shape) -> Result<String, Refusal> {
                 let pattern = variant_pattern(&enumeration.name, variant, &binds);
                 let mut arm = vec![format!("                f.write_str({:?});", variant.name)];
                 if !variant.fields.is_empty() {
-                    let (open, close) = match variant.style {
-                        FieldsStyle::Named => (" { ", " }"),
-                        _ => ("(", ")"),
-                    };
-                    arm.push(format!("                f.write_str({open:?});"));
+                    let named = variant.style == FieldsStyle::Named;
+                    arm.push(format!("                f.write_str({:?});", if named { " {" } else { "(" }));
+                    arm.push(format!("                if {pretty} {{"));
+                    arm.push("                    f.pretty_indent(1);".to_owned());
+                    arm.push("                    f.pretty_break();".to_owned());
+                    if named {
+                        arm.push("                } else {".to_owned());
+                        arm.push("                    f.write_str(\" \");".to_owned());
+                    }
+                    arm.push("                }".to_owned());
+                    let last = variant.fields.len() - 1;
                     for (index, field) in variant.fields.iter().enumerate() {
-                        if index > 0 {
-                            arm.push("                f.write_str(\", \");".to_owned());
-                        }
-                        if variant.style == FieldsStyle::Named {
+                        if named {
                             arm.push(format!("                f.write_str({:?});", format!("{}: ", field.describe())));
                         }
-                        debug_value(shape, &field.ty, &format!("v{}", field.index), &mut arm, 4, &mut names)?;
+                        // A container payload walks *into* the value, so a payload
+                        // `match self` bound by reference has to be dereferenced
+                        // first: `v0.iter()` on a `&Vec<T>` asks the reference for
+                        // its element and typeck refuses it ("indexing `&{array}`").
+                        // A scalar keeps the bare binding, whose `{:?}` is the
+                        // reference's own forwarding.
+                        let field_place = match container_of(&field.ty).is_some() {
+                            true => payload_place(&field.ty, &format!("v{}", field.index)),
+                            false => format!("v{}", field.index),
+                        };
+                        debug_value(shape, &field.ty, &field_place, &mut arm, 4, &mut names, &pretty)?;
+                        arm.push(format!("                if {pretty} {{"));
+                        arm.push("                    f.write_str(\",\");".to_owned());
+                        if index == last {
+                            arm.push("                    f.pretty_indent(-1);".to_owned());
+                            arm.push("                    f.pretty_break();".to_owned());
+                        } else {
+                            arm.push("                    f.pretty_break();".to_owned());
+                        }
+                        arm.push("                } else {".to_owned());
+                        arm.push(format!(
+                            "                    f.write_str({:?});",
+                            match (index == last, named) {
+                                (true, true) => " ",
+                                (true, false) => "",
+                                (false, _) => ", ",
+                            }
+                        ));
+                        arm.push("                }".to_owned());
                     }
-                    arm.push(format!("                f.write_str({close:?});"));
+                    arm.push(format!("                f.write_str({:?});", if named { "}" } else { ")" }));
                 }
                 arms.push(format!("            {pattern} => {{\n{}\n            }}", arm.join("\n")));
             }
@@ -1744,6 +1807,7 @@ fn debug_value(
     lines: &mut Vec<String>,
     depth: usize,
     names: &mut Names,
+    pretty: &str,
 ) -> Result<(), Refusal> {
     let pad = " ".repeat(depth * 4);
     match container_of(ty) {
@@ -1751,18 +1815,27 @@ fn debug_value(
             let first = names.next("first");
             let item = names.next("item");
             lines.push(format!("{pad}f.write_str(\"[\");"));
+            lines.push(format!("{pad}if {pretty} {{ f.pretty_indent(1); }}"));
             lines.push(format!("{pad}let mut {first}: bool = true;"));
             lines.push(format!("{pad}for {item} in {place}.iter() {{"));
-            lines.push(format!("{pad}    if {first} {{ {first} = false; }} else {{ f.write_str(\", \"); }}"));
-            debug_value(shape, inner, &item, lines, depth + 1, names)?;
+            lines.push(format!(
+                "{pad}    if {pretty} {{ f.pretty_break(); }} else if !{first} {{ f.write_str(\", \"); }}"
+            ));
+            lines.push(format!("{pad}    {first} = false;"));
+            debug_value(shape, inner, &item, lines, depth + 1, names, pretty)?;
+            lines.push(format!("{pad}    if {pretty} {{ f.write_str(\",\"); }}"));
             lines.push(format!("{pad}}}"));
+            lines.push(format!("{pad}if {pretty} {{ f.pretty_indent(-1); if !{first} {{ f.pretty_break(); }} }}"));
             lines.push(format!("{pad}f.write_str(\"]\");"));
         }
         Some(Container::Array(inner, len)) => {
             lines.push(format!("{pad}f.write_str(\"[\");"));
+            lines.push(format!("{pad}if {pretty} {{ f.pretty_indent(1); }}"));
             for index in 0..len {
                 if index > 0 {
-                    lines.push(format!("{pad}f.write_str(\", \");"));
+                    lines.push(format!("{pad}if {pretty} {{ f.pretty_break(); }} else {{ f.write_str(\", \"); }}"));
+                } else {
+                    lines.push(format!("{pad}if {pretty} {{ f.pretty_break(); }}"));
                 }
                 // An element that is itself a container is borrowed first: the
                 // slot's own place (`self.field[0]`) is what a scalar's `{:?}`
@@ -1773,10 +1846,15 @@ fn debug_value(
                     true => {
                         let borrow = names.next("e");
                         lines.push(format!("{pad}let {borrow} = &{place}[{index}];"));
-                        debug_value(shape, inner, &format!("(*{borrow})"), lines, depth, names)?;
+                        debug_value(shape, inner, &format!("(*{borrow})"), lines, depth, names, pretty)?;
                     }
-                    false => debug_value(shape, inner, &format!("{place}[{index}]"), lines, depth, names)?,
+                    false => debug_value(shape, inner, &format!("{place}[{index}]"), lines, depth, names, pretty)?,
                 }
+                lines.push(format!("{pad}if {pretty} {{ f.write_str(\",\"); }}"));
+            }
+            match len {
+                0 => lines.push(format!("{pad}if {pretty} {{ f.pretty_indent(-1); }}")),
+                _ => lines.push(format!("{pad}if {pretty} {{ f.pretty_indent(-1); f.pretty_break(); }}")),
             }
             lines.push(format!("{pad}f.write_str(\"]\");"));
         }
@@ -1792,7 +1870,11 @@ fn debug_value(
             lines.push(format!("{pad}match {borrowed} {{"));
             lines.push(format!("{pad}    Some({item}) => {{"));
             lines.push(format!("{pad}        f.write_str(\"Some(\");"));
-            debug_value(shape, inner, &item, lines, depth + 2, names)?;
+            lines.push(format!("{pad}        if {pretty} {{ f.pretty_indent(1); f.pretty_break(); }}"));
+            debug_value(shape, inner, &item, lines, depth + 2, names, pretty)?;
+            lines.push(format!(
+                "{pad}        if {pretty} {{ f.write_str(\",\"); f.pretty_indent(-1); f.pretty_break(); }}"
+            ));
             lines.push(format!("{pad}        f.write_str(\")\");"));
             lines.push(format!("{pad}    }}"));
             lines.push(format!("{pad}    None => {{ f.write_str(\"None\"); }}"));
@@ -1804,8 +1886,10 @@ fn debug_value(
             // object pair and `{:?}` already opens it, so a `(*place)` here would ask
             // the pair itself to be dereferenced (`E0614`). clap_builder's
             // `ErrorInner.source` holds this shape behind an `Option`.
-            TySrc::Dyn { .. } => lines.push(format!("{pad}write!(f, \"{{:?}}\", {place});")),
-            _ => debug_value(shape, inner, &format!("(*{place})"), lines, depth, names)?,
+            TySrc::Dyn { .. } => lines.push(format!(
+                "{pad}if {pretty} {{ write!(f, \"{{:#?}}\", {place}); }} else {{ write!(f, \"{{:?}}\", {place}); }}"
+            )),
+            _ => debug_value(shape, inner, &format!("(*{place})"), lines, depth, names, pretty)?,
         },
         None => match ty {
             // An array of non-literal length walks by `iter()`, the vector's
@@ -1820,8 +1904,8 @@ fn debug_value(
                 // The loop hands a reference, so a container element is walked
                 // through its pointee and a scalar element prints the reference.
                 match container_of(elem).is_some() {
-                    true => debug_value(shape, elem, &format!("(*{item})"), lines, depth + 1, names)?,
-                    false => debug_value(shape, elem, &item, lines, depth + 1, names)?,
+                    true => debug_value(shape, elem, &format!("(*{item})"), lines, depth + 1, names, pretty)?,
+                    false => debug_value(shape, elem, &item, lines, depth + 1, names, pretty)?,
                 }
                 lines.push(format!("{pad}}}"));
                 lines.push(format!("{pad}f.write_str(\"]\");"));
@@ -1833,7 +1917,7 @@ fn debug_value(
                 lines.push(format!("{pad}write!(f, \"{{:?}}\", {place});"));
             }
             TySrc::Ref { of, .. } if !matches!(**of, TySrc::Str) => {
-                debug_value(shape, of, &format!("(*{place})"), lines, depth, names)?;
+                debug_value(shape, of, &format!("(*{place})"), lines, depth, names, pretty)?;
             }
             // `PhantomData<T>`'s `{:?}` is `PhantomData<` + the instantiation's
             // `type_name` + `>`: no value is read, because there is none. The
@@ -1846,7 +1930,11 @@ fn debug_value(
                     lines.push(format!("{pad}f.write_str(::core::any::type_name::<{argument}>());"));
                     lines.push(format!("{pad}f.write_str(\">\");"));
                 }
-                None => lines.push(format!("{pad}write!(f, \"{{:?}}\", {place});")),
+                // A named type's own `Debug` under `{:#?}` is the pretty one: rustc
+                // reaches it through the trait, which keeps the flag the parent
+                // argument set. A format string of our own would clear it, so the
+                // leaf asks first and writes the placeholder that matches.
+                None => lines.push(format!("{pad}if {pretty} {{ write!(f, \"{{:#?}}\", {place}); }} else {{ write!(f, \"{{:?}}\", {place}); }}")),
             },
         },
     }

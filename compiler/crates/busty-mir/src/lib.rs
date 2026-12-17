@@ -1534,17 +1534,55 @@ impl Builder<'_> {
                     self.terminate(Terminator::Switch { cond: Operand::Copy(is_ok), then_bb: ok_bb, else_bb: err_bb });
                     self.switch_to(ok_bb);
                     self.append_lit(formatter, "Ok(");
+                    let pretty = self.alternate_here(formatter);
+                    let kind_enter = self.new_block();
+                    let ok_body = self.new_block();
+                    self.terminate(Terminator::Switch { cond: Operand::Copy(pretty), then_bb: kind_enter, else_bb: ok_body });
+                    self.switch_to(kind_enter);
+                    self.pretty_indent(formatter, 1);
+                    self.pretty_break(formatter);
+                    self.terminate(Terminator::Goto(ok_body));
+                    self.switch_to(ok_body);
                     let payload = TExpr { ty: *ok_ty, span: value.span, kind: TExprKind::ReadField { base: Box::new(held_value.clone()), deref: false, index: ok_slot } };
                     let payload_op = self.lower_expr(&payload)?;
                     // A `String` payload borrows here; a numeric one lowers plain.
                     self.write_debug_payload(formatter, payload_op, *ok_ty)?;
+                    let ok_close = self.new_block();
+                    let ok_plain = self.new_block();
+                    self.terminate(Terminator::Switch { cond: Operand::Copy(pretty), then_bb: ok_close, else_bb: ok_plain });
+                    self.switch_to(ok_plain);
+                    self.append_lit(formatter, ")");
+                    self.terminate(Terminator::Goto(join));
+                    self.switch_to(ok_close);
+                    self.append_lit(formatter, ",");
+                    self.pretty_indent(formatter, -1);
+                    self.pretty_break(formatter);
                     self.append_lit(formatter, ")");
                     self.terminate(Terminator::Goto(join));
                     self.switch_to(err_bb);
                     self.append_lit(formatter, "Err(");
+                    let pretty = self.alternate_here(formatter);
+                    let err_enter = self.new_block();
+                    let err_body = self.new_block();
+                    self.terminate(Terminator::Switch { cond: Operand::Copy(pretty), then_bb: err_enter, else_bb: err_body });
+                    self.switch_to(err_enter);
+                    self.pretty_indent(formatter, 1);
+                    self.pretty_break(formatter);
+                    self.terminate(Terminator::Goto(err_body));
+                    self.switch_to(err_body);
                     let payload = TExpr { ty: *err_ty, span: value.span, kind: TExprKind::ReadField { base: Box::new(held_value.clone()), deref: false, index: err_slot } };
                     let payload_op = self.lower_expr(&payload)?;
                     self.write_debug_payload(formatter, payload_op, *err_ty)?;
+                    let err_close = self.new_block();
+                    let err_plain = self.new_block();
+                    self.terminate(Terminator::Switch { cond: Operand::Copy(pretty), then_bb: err_close, else_bb: err_plain });
+                    self.switch_to(err_plain);
+                    self.append_lit(formatter, ")");
+                    self.terminate(Terminator::Goto(join));
+                    self.switch_to(err_close);
+                    self.append_lit(formatter, ",");
+                    self.pretty_indent(formatter, -1);
+                    self.pretty_break(formatter);
                     self.append_lit(formatter, ")");
                     self.terminate(Terminator::Goto(join));
                     self.switch_to(join);
@@ -1583,6 +1621,15 @@ impl Builder<'_> {
                     self.terminate(Terminator::Switch { cond: Operand::Copy(set), then_bb: some_bb, else_bb: none_bb });
                     self.switch_to(some_bb);
                     self.append_lit(formatter, "Some(");
+                    let pretty = self.alternate_here(formatter);
+                    let enter = self.new_block();
+                    let body = self.new_block();
+                    self.terminate(Terminator::Switch { cond: Operand::Copy(pretty), then_bb: enter, else_bb: body });
+                    self.switch_to(enter);
+                    self.pretty_indent(formatter, 1);
+                    self.pretty_break(formatter);
+                    self.terminate(Terminator::Goto(body));
+                    self.switch_to(body);
                     // An `OptRef` is `{ i1, ptr }`: its payload is the address of
                     // the element, so the slot that receives it is a reference's
                     // and the value printed is the one it names. Storing the
@@ -1626,12 +1673,83 @@ impl Builder<'_> {
                             None => self.write_debug_payload(formatter, Operand::Copy(payload), elem.ty(self.store))?,
                         },
                     }
+                    let close = self.new_block();
+                    let plain = self.new_block();
+                    self.terminate(Terminator::Switch { cond: Operand::Copy(pretty), then_bb: close, else_bb: plain });
+                    self.switch_to(plain);
+                    self.append_lit(formatter, ")");
+                    self.terminate(Terminator::Goto(join));
+                    self.switch_to(close);
+                    self.append_lit(formatter, ",");
+                    self.pretty_indent(formatter, -1);
+                    self.pretty_break(formatter);
                     self.append_lit(formatter, ")");
                     self.terminate(Terminator::Goto(join));
                     self.switch_to(none_bb);
                     self.append_lit(formatter, "None");
                     self.terminate(Terminator::Goto(join));
                     self.switch_to(join);
+                }
+                // A tuple's `{:?}` in the alternate form: `(`, then one member per
+                // indented line and a comma after each, which for a one-element
+                // tuple is the comma the plain form writes too.
+                TFmtPart::TupleOpen => {
+                    self.append_lit(formatter, "(");
+                    let pretty = self.new_block();
+                    let plain = self.new_block();
+                    let after = self.new_block();
+                    let on = self.alternate_here(formatter);
+                    self.terminate(Terminator::Switch { cond: Operand::Copy(on), then_bb: pretty, else_bb: plain });
+                    self.switch_to(pretty);
+                    self.pretty_indent(formatter, 1);
+                    self.terminate(Terminator::Goto(after));
+                    self.switch_to(plain);
+                    self.terminate(Terminator::Goto(after));
+                    self.switch_to(after);
+                }
+                TFmtPart::TupleField { first } => {
+                    let pretty = self.new_block();
+                    let plain = self.new_block();
+                    let after = self.new_block();
+                    let on = self.alternate_here(formatter);
+                    self.terminate(Terminator::Switch { cond: Operand::Copy(on), then_bb: pretty, else_bb: plain });
+                    self.switch_to(pretty);
+                    if !*first {
+                        self.append_lit(formatter, ",");
+                    }
+                    self.pretty_break(formatter);
+                    self.terminate(Terminator::Goto(after));
+                    self.switch_to(plain);
+                    if !*first {
+                        self.append_lit(formatter, ", ");
+                    }
+                    self.terminate(Terminator::Goto(after));
+                    self.switch_to(after);
+                }
+                TFmtPart::TupleClose { len } => {
+                    let pretty = self.new_block();
+                    let plain = self.new_block();
+                    let after = self.new_block();
+                    let on = self.alternate_here(formatter);
+                    self.terminate(Terminator::Switch { cond: Operand::Copy(on), then_bb: pretty, else_bb: plain });
+                    self.switch_to(pretty);
+                    self.append_lit(formatter, ",");
+                    self.pretty_indent(formatter, -1);
+                    self.pretty_break(formatter);
+                    self.append_lit(formatter, ")");
+                    self.terminate(Terminator::Goto(after));
+                    self.switch_to(plain);
+                    if *len == 1 {
+                        self.append_lit(formatter, ",");
+                    }
+                    self.append_lit(formatter, ")");
+                    self.terminate(Terminator::Goto(after));
+                    self.switch_to(after);
+                }
+                // The `#` flag of the argument whose parts follow: the sink is
+                // where a container's walk and a derived `Debug` read it.
+                TFmtPart::SetAlt(on) => {
+                    self.intrinsic(Intrinsic::SetAlternate, vec![formatter, Operand::Bool(*on)]);
                 }
                 TFmtPart::Ptr(value) => {
                     let operand = self.lower_expr(value)?;
@@ -1912,6 +2030,12 @@ impl Builder<'_> {
                     Operand::Copy(reference)
                 }
             };
+            // The `#` an argument was written under travels piece by piece: a
+            // `SetAlt` is not a piece of its own — a sink that brackets each call
+            // would see a write of nothing, which rustc never makes — so it sets
+            // the flag for the pieces that follow, on each buffer they are
+            // formatted into.
+            let mut alt = false;
             // Whether any piece's `write_str` answered `Err`. The pieces are still
             // written in full — this build's `Arguments` is one string per piece
             // rather than rustc's piece-at-a-time adapter, which the corpus README
@@ -1920,7 +2044,14 @@ impl Builder<'_> {
             let refused = self.temp(Ty::Bool);
             self.assign(refused, Rvalue::Use(Operand::Bool(false)));
             for part in parts {
+                if let TFmtPart::SetAlt(on) = part {
+                    alt = *on;
+                    continue;
+                }
                 let buffer = self.open_sink(0, *formatter)?;
+                if alt {
+                    self.intrinsic(Intrinsic::SetAlternate, vec![buffer, Operand::Bool(true)]);
+                }
                 self.lower_parts(buffer, std::slice::from_ref(part), &mut pending)?;
                 let text = self.temp(Ty::String);
                 self.assign(text, Rvalue::Call { callee: Callee::Intrinsic(Intrinsic::TakeString), args: vec![buffer] });
@@ -1951,7 +2082,21 @@ impl Builder<'_> {
             TFmtTarget::Args { formatter } => self.open_sink(0, *formatter)?,
             TFmtTarget::WriteSink { .. } => unreachable!("guarded above"),
         };
+        // A `write!` into a formatter is a *nested* format string, and in rustc its
+        // placeholders' flags apply to that write alone: the `Arguments` it builds
+        // is formatted with its own `{:?}`, so an outer `{:#?}` is still the outer
+        // one afterwards. Here the sink is shared, so the flag is saved before the
+        // parts and put back after them — without that, the first field a
+        // hand-written `Debug` body writes through `write!(f, "{:?}", ..)` cleared
+        // the flag and the rest of the struct printed on one line.
+        let alt_saved = match target {
+            TFmtTarget::Writer(_) => Some(self.alternate_here(formatter)),
+            _ => None,
+        };
         self.lower_parts(formatter, parts, &mut pending)?;
+        if let Some(saved) = alt_saved {
+            self.intrinsic(Intrinsic::SetAlternate, vec![formatter, Operand::Copy(saved)]);
+        }
         let result = match target {
             // `write!` is `write_fmt` in rustc and answers `fmt::Result`: the writes
             // above cannot fail here, so the value is `Ok(())`.
@@ -2170,6 +2315,23 @@ impl Builder<'_> {
         self.intrinsic(Intrinsic::Append, vec![formatter, lit]);
     }
 
+    /// Whether this argument asked for the alternate form, in a local the
+    /// printer can branch on. Read once per container: the argument's own flag
+    /// cannot change while its bytes are being written.
+    fn alternate_here(&mut self, formatter: Operand) -> Local {
+        let on = self.temp(Ty::Bool);
+        self.assign(on, Rvalue::Call { callee: Callee::Intrinsic(Intrinsic::Alternate), args: vec![formatter] });
+        on
+    }
+
+    fn pretty_indent(&mut self, formatter: Operand, delta: i64) {
+        self.intrinsic(Intrinsic::PrettyIndent, vec![formatter, Operand::Int(i128::from(delta), Ty::Int(IntTy::I64))]);
+    }
+
+    fn pretty_break(&mut self, formatter: Operand) {
+        self.intrinsic(Intrinsic::PrettyBreak, vec![formatter]);
+    }
+
     fn lit_operand(&mut self, text: &str) -> Operand {
         let index = self.mir.literals.len() as u32;
         self.mir.literals.push(Literal::text(text));
@@ -2192,41 +2354,84 @@ impl Builder<'_> {
     /// does).
     fn write_slice_debug(&mut self, formatter: Operand, place: Place, elem: busty_store::ElemTy) -> Result<(), ()> {
         self.append_lit(formatter, "[");
-
-                    let len = self.temp(Ty::Int(IntTy::Usize));
-                    self.assign(len, Rvalue::Len(place.clone()));
-                    let idx = self.temp(Ty::Int(IntTy::Usize));
-                    self.assign(idx, Rvalue::Use(Operand::Int(0, Ty::Int(IntTy::Usize))));
-                    let join_bb = self.new_block();
-                    let head_bb = self.new_block();
-                    let elem_bb = self.new_block();
-                    let done_bb = self.new_block();
-                    self.terminate(Terminator::Goto(head_bb));
-                    self.switch_to(head_bb);
-                    let has = self.temp(Ty::Bool);
-                    self.assign(has, Rvalue::Binary(BinOp::Lt, Operand::Copy(idx), Operand::Copy(len)));
-                    self.terminate(Terminator::Switch { cond: Operand::Copy(has), then_bb: elem_bb, else_bb: done_bb });
-                    self.switch_to(elem_bb);
-                    let sep_bb = self.new_block();
-                    let write_bb = self.new_block();
-                    let nonfirst = self.temp(Ty::Bool);
-                    self.assign(nonfirst, Rvalue::Binary(BinOp::Gt, Operand::Copy(idx), Operand::Int(0, Ty::Int(IntTy::Usize))));
-                    self.terminate(Terminator::Switch { cond: Operand::Copy(nonfirst), then_bb: sep_bb, else_bb: write_bb });
-                    self.switch_to(sep_bb);
-                    self.append_lit(formatter, ", ");
-                    self.terminate(Terminator::Goto(write_bb));
-                    self.switch_to(write_bb);
-                    let element = self.temp(elem.ty(self.store));
-                    self.assign(element, Rvalue::Index { base: place.clone(), index: Operand::Copy(idx) });
-                    self.write_debug_payload(formatter, Operand::Copy(element), elem.ty(self.store))?;
-                    let next = self.temp(Ty::Int(IntTy::Usize));
-                    self.assign(next, Rvalue::Binary(BinOp::Add, Operand::Copy(idx), Operand::Int(1, Ty::Int(IntTy::Usize))));
-                    self.assign(idx, Rvalue::Use(Operand::Copy(next)));
-                    self.terminate(Terminator::Goto(head_bb));
-                    self.switch_to(done_bb);
-                    self.append_lit(formatter, "]");
-                    self.terminate(Terminator::Goto(join_bb));
-                    self.switch_to(join_bb);
+        let len = self.temp(Ty::Int(IntTy::Usize));
+        self.assign(len, Rvalue::Len(place.clone()));
+        // An empty list is `[]` in both forms: rustc's alternate `DebugList`
+        // writes no break at all when there are no fields, so `{:#?}` of `[]` is
+        // the same two bytes `{:?}` writes.
+        let empty = self.temp(Ty::Bool);
+        self.assign(empty, Rvalue::Binary(BinOp::Eq, Operand::Copy(len), Operand::Int(0, Ty::Int(IntTy::Usize))));
+        let mode_bb = self.new_block();
+        let close_bb = self.new_block();
+        self.terminate(Terminator::Switch { cond: Operand::Copy(empty), then_bb: close_bb, else_bb: mode_bb });
+        self.switch_to(mode_bb);
+        let pretty = self.alternate_here(formatter);
+        let wide_bb = self.new_block();
+        let narrow_bb = self.new_block();
+        self.terminate(Terminator::Switch { cond: Operand::Copy(pretty), then_bb: wide_bb, else_bb: narrow_bb });
+        // The alternate form: one element per line, each followed by a comma, the
+        // closing bracket on a line of its own at the depth the list opened at.
+        self.switch_to(wide_bb);
+        self.pretty_indent(formatter, 1);
+        let idx = self.temp(Ty::Int(IntTy::Usize));
+        self.assign(idx, Rvalue::Use(Operand::Int(0, Ty::Int(IntTy::Usize))));
+        let wide_head = self.new_block();
+        let wide_elem = self.new_block();
+        let wide_done = self.new_block();
+        self.terminate(Terminator::Goto(wide_head));
+        self.switch_to(wide_head);
+        let more = self.temp(Ty::Bool);
+        self.assign(more, Rvalue::Binary(BinOp::Lt, Operand::Copy(idx), Operand::Copy(len)));
+        self.terminate(Terminator::Switch { cond: Operand::Copy(more), then_bb: wide_elem, else_bb: wide_done });
+        self.switch_to(wide_elem);
+        self.pretty_break(formatter);
+        let element = self.temp(elem.ty(self.store));
+        self.assign(element, Rvalue::Index { base: place.clone(), index: Operand::Copy(idx) });
+        self.write_debug_payload(formatter, Operand::Copy(element), elem.ty(self.store))?;
+        self.append_lit(formatter, ",");
+        let next = self.temp(Ty::Int(IntTy::Usize));
+        self.assign(next, Rvalue::Binary(BinOp::Add, Operand::Copy(idx), Operand::Int(1, Ty::Int(IntTy::Usize))));
+        self.assign(idx, Rvalue::Use(Operand::Copy(next)));
+        self.terminate(Terminator::Goto(wide_head));
+        self.switch_to(wide_done);
+        self.pretty_indent(formatter, -1);
+        self.pretty_break(formatter);
+        self.terminate(Terminator::Goto(close_bb));
+        // The plain form: `[a, b, c]`, the separator written between elements.
+        self.switch_to(narrow_bb);
+        let idx = self.temp(Ty::Int(IntTy::Usize));
+        self.assign(idx, Rvalue::Use(Operand::Int(0, Ty::Int(IntTy::Usize))));
+        let head_bb = self.new_block();
+        let elem_bb = self.new_block();
+        let done_bb = self.new_block();
+        self.terminate(Terminator::Goto(head_bb));
+        self.switch_to(head_bb);
+        let has = self.temp(Ty::Bool);
+        self.assign(has, Rvalue::Binary(BinOp::Lt, Operand::Copy(idx), Operand::Copy(len)));
+        self.terminate(Terminator::Switch { cond: Operand::Copy(has), then_bb: elem_bb, else_bb: done_bb });
+        self.switch_to(elem_bb);
+        let sep_bb = self.new_block();
+        let write_bb = self.new_block();
+        let nonfirst = self.temp(Ty::Bool);
+        self.assign(nonfirst, Rvalue::Binary(BinOp::Gt, Operand::Copy(idx), Operand::Int(0, Ty::Int(IntTy::Usize))));
+        self.terminate(Terminator::Switch { cond: Operand::Copy(nonfirst), then_bb: sep_bb, else_bb: write_bb });
+        self.switch_to(sep_bb);
+        self.append_lit(formatter, ", ");
+        self.terminate(Terminator::Goto(write_bb));
+        self.switch_to(write_bb);
+        let element = self.temp(elem.ty(self.store));
+        self.assign(element, Rvalue::Index { base: place.clone(), index: Operand::Copy(idx) });
+        self.write_debug_payload(formatter, Operand::Copy(element), elem.ty(self.store))?;
+        let next = self.temp(Ty::Int(IntTy::Usize));
+        self.assign(next, Rvalue::Binary(BinOp::Add, Operand::Copy(idx), Operand::Int(1, Ty::Int(IntTy::Usize))));
+        self.assign(idx, Rvalue::Use(Operand::Copy(next)));
+        self.terminate(Terminator::Goto(head_bb));
+        self.switch_to(done_bb);
+        self.terminate(Terminator::Goto(close_bb));
+        self.switch_to(close_bb);
+        self.append_lit(formatter, "]");
+        // `close_bb` is both the empty list's block and both loops' exit; it ends
+        // the part, so a statement after it continues in this block.
         Ok(())
     }
 
@@ -2283,6 +2488,12 @@ impl Builder<'_> {
             // pointer has to reach through the container that holds it. There is
             // one address spelling, not a second one per container.
             Ty::FnPtr(_) => self.intrinsic(Intrinsic::WritePtr, vec![formatter, operand]),
+            // A raw pointer is the address it is, written by the same word the
+            // formatter's `Ptr` leaf writes, so `[0x0]` is `{:?}` of a vector of
+            // null pointers exactly as rustc spells it. No arm here meant the
+            // payload printer answered `Err` and a program rustc accepts came back
+            // `BUSTY001`.
+            Ty::RawPtr { .. } => self.intrinsic(Intrinsic::WritePtr, vec![formatter, operand]),
             Ty::Str => self.intrinsic(Intrinsic::WriteStrDebug, vec![formatter, operand]),
             // A payload whose own Debug is a *sequence* — a vector, a slice, an
             // array — prints as the list rustc prints, through the same loop a
@@ -2340,11 +2551,30 @@ impl Builder<'_> {
                 self.terminate(Terminator::Switch { cond: Operand::Copy(set), then_bb: some_bb, else_bb: none_bb });
                 self.switch_to(some_bb);
                 self.append_lit(formatter, "Some(");
+                let pretty = self.alternate_here(formatter);
+                let enter = self.new_block();
+                let body = self.new_block();
+                self.terminate(Terminator::Switch { cond: Operand::Copy(pretty), then_bb: enter, else_bb: body });
+                self.switch_to(enter);
+                self.pretty_indent(formatter, 1);
+                self.pretty_break(formatter);
+                self.terminate(Terminator::Goto(body));
+                self.switch_to(body);
                 let payload_ty = elem.ty(self.store);
                 let payload = self.temp(payload_ty);
                 self.assign(payload, Rvalue::OptionPayload(Place::of(held)));
                 self.set_flag(payload, false);
                 self.write_debug_payload(formatter, Operand::Copy(payload), payload_ty)?;
+                let close = self.new_block();
+                let plain = self.new_block();
+                self.terminate(Terminator::Switch { cond: Operand::Copy(pretty), then_bb: close, else_bb: plain });
+                self.switch_to(plain);
+                self.append_lit(formatter, ")");
+                self.terminate(Terminator::Goto(join));
+                self.switch_to(close);
+                self.append_lit(formatter, ",");
+                self.pretty_indent(formatter, -1);
+                self.pretty_break(formatter);
                 self.append_lit(formatter, ")");
                 self.terminate(Terminator::Goto(join));
                 self.switch_to(none_bb);
@@ -2353,6 +2583,8 @@ impl Builder<'_> {
                 self.switch_to(join);
             }
             Ty::Tuple(index) => {
+                // The members' shapes are joined here, after the two forms part.
+                let join_after = self.new_block();
                 // A tuple payload's Debug: `(a, b, c)` with each element read
                 // out of the value and written by its own shape.
                 //
@@ -2371,20 +2603,57 @@ impl Builder<'_> {
                 let held = self.temp(ty);
                 self.assign(held, Rvalue::Use(operand));
                 self.set_flag(held, false);
+                let pretty = self.alternate_here(formatter);
                 self.append_lit(formatter, "(");
+                // The alternate form is rustc's: one member per indented line and
+                // a comma after each, which for a one-tuple is the comma the plain
+                // form already writes.
+                let enter = self.new_block();
+                let members_bb = self.new_block();
+                self.terminate(Terminator::Switch { cond: Operand::Copy(pretty), then_bb: enter, else_bb: members_bb });
+                self.switch_to(enter);
+                self.pretty_indent(formatter, 1);
+                self.pretty_break(formatter);
+                self.terminate(Terminator::Goto(members_bb));
+                self.switch_to(members_bb);
                 for (at, member) in members.iter().enumerate() {
                     if at > 0 {
+                        let sep = self.new_block();
+                        let plain_sep = self.new_block();
+                        let after = self.new_block();
+                        self.terminate(Terminator::Switch { cond: Operand::Copy(pretty), then_bb: sep, else_bb: plain_sep });
+                        self.switch_to(plain_sep);
                         self.append_lit(formatter, ", ");
+                        self.terminate(Terminator::Goto(after));
+                        self.switch_to(sep);
+                        self.append_lit(formatter, ",");
+                        self.pretty_break(formatter);
+                        self.terminate(Terminator::Goto(after));
+                        self.switch_to(after);
                     }
                     let element = self.temp(*member);
                     self.assign(element, Rvalue::Read(Place { local: held, projections: vec![Projection::Field(at as u32)] }));
                     self.set_flag(element, false);
                     self.write_debug_payload(formatter, Operand::Copy(element), *member)?;
                 }
+                let close = self.new_block();
+                let plain = self.new_block();
+                self.terminate(Terminator::Switch { cond: Operand::Copy(pretty), then_bb: close, else_bb: plain });
+                self.switch_to(plain);
                 if members.len() == 1 {
                     self.append_lit(formatter, ",");
                 }
                 self.append_lit(formatter, ")");
+                self.terminate(Terminator::Goto(join_after));
+                self.switch_to(close);
+                if !members.is_empty() {
+                    self.append_lit(formatter, ",");
+                }
+                self.pretty_indent(formatter, -1);
+                self.pretty_break(formatter);
+                self.append_lit(formatter, ")");
+                self.terminate(Terminator::Goto(join_after));
+                self.switch_to(join_after);
             }
             _ => return Err(()),
         }

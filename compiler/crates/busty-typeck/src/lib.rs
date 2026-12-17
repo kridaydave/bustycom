@@ -1315,6 +1315,23 @@ pub enum TFmtPart {
     /// own `fmt` writes the bytes is dropped, because rustc's user impls and
     /// derives pad only when their body asks and this build's leaves match that.
     Spec { spec: FmtSpec, inner: Box<TFmtPart> },
+    /// The open of a tuple's `{:?}`: `(`, and one level of the alternate form's
+    /// indentation. A tuple's parts are a flat stream of markers and elements, so
+    /// the printer can put each member on its own line without a second walk.
+    TupleOpen,
+    /// One member of that tuple's `{:?}`. `first` is the member's position in the
+    /// tuple the marker belongs to, so nested tuples each count their own members
+    /// without a counter to share.
+    TupleField { first: bool },
+    /// The close: `)`, and the trailing `,` a one-element tuple needs in either
+    /// form.
+    TupleClose { len: usize },
+    /// The alternate form the *next* argument was written under — the `#` of
+    /// `{:#?}` — carried to the sink before that argument's own parts, because a
+    /// container's walk and a derived `Debug` both read it from the formatter they
+    /// write through. Every argument writes one, so a `{:#?}` followed by a `{:?}`
+    /// does not pretty-print the second.
+    SetAlt(bool),
     /// A `char` at a placeholder's flags: its UTF-8 bytes through the string leaf,
     /// which is where rustc's `Display for char` lands. The value is the scalar
     /// itself, so the spec never needs the impl's cooperation. The record's
@@ -2800,7 +2817,8 @@ fn shift_expr(expr: &mut TExpr) {
             }
             for part in parts.iter_mut() {
                 match part {
-                    TFmtPart::Lit(_) => {}
+                    TFmtPart::Lit(_) | TFmtPart::SetAlt(_) | TFmtPart::TupleOpen => {}
+                    TFmtPart::TupleField { .. } | TFmtPart::TupleClose { .. } => {}
                     TFmtPart::Int { expr, .. }
                     | TFmtPart::Bool(expr)
                     | TFmtPart::Str(expr)
@@ -6319,6 +6337,9 @@ impl<'a> Checker<'a> {
                 // reference here points at, and the projection stays for the
                 // finalisation to refuse by name.
                 other => match ElemTy::of(self.store, other) {
+                    // An array binding is a pointer row, not a `PrimRef`: an array
+                    // is a sequence's element and never a reference's pointee.
+                    Some(ElemTy::Array(_)) => Ty::RefTo { pointee: self.store.intern_pointee(other), mutable },
                     Some(elem) if !elem.is_open() && !elem.owns_a_block() => Ty::PrimRef { elem, mutable },
                     _ => ty,
                 },
@@ -12855,6 +12876,14 @@ self.is_place(base)
         if spec.is_plain() {
             return Ok(made);
         }
+        // `{:#?}` and `{:#}` name the same value as `{:?}` and `{}`; the flag is
+        // the sink's (see `TFmtPart::SetAlt`), and a container's walk and a
+        // derived `Debug` read it there to break their fields onto indented
+        // lines. Nothing is wrapped: the parts print exactly as they do without
+        // it, at the shape the flag selects.
+        if spec.is_alt_only() {
+            return Ok(made);
+        }
         if made.len() != 1 {
             refusal(self.diags, span, "a width or precision on a tuple's `{:?}`");
             return Err(());
@@ -12907,6 +12936,101 @@ self.is_place(base)
         };
         made.push(wrapped);
         Ok(made)
+    }
+
+    /// Whether MIR's element printer has a shape for this element, so a
+    /// container's `{:?}` is answered here rather than reaching a lowering that
+    /// has no arm for it — an internal error is the one failure a green build can
+    /// ship. `Vec<*const u8>` and `vec![S { .. }]` with no `Debug` on `S` were
+    /// both `BUSTY001`: the printer has no arm for a pointer payload and no impl
+    /// to call for a struct, and the checker never asked.
+    ///
+    /// The list is [`Lowering::write_debug_payload`]'s arms: a reference (printed
+    /// through its pointee), the scalars, `&str`, `String`, `()`, a tuple, a struct
+    /// or enum with its own `Debug`, and a container walked again. An element the
+    /// checker has not settled (`GenVar`, `Param`, a literal's `IntVar`) is
+    /// admitted: its shape is decided at the instantiation the printer runs at,
+    /// and that is where a missing `Debug` is reported.
+    fn debug_element(&mut self, elem: ElemTy, whole: Ty, span: Span) -> Result<(), ()> {
+        self.object_element_fmt(elem, whole, span)?;
+        if elem.is_open() || matches!(elem, ElemTy::Assoc(_)) {
+            return Ok(());
+        }
+        let ty = elem.ty(self.store);
+        if self.debug_printable(ty, span)? {
+            return Ok(());
+        }
+        let name = self.ty_text(whole);
+        refusal(
+            self.diags,
+            span,
+            &format!("formatting a `{name}` with `Debug` (this build prints a container of numbers, `bool`, `char`, text, tuples, pointers, structs and containers, and `{}` is not one of them)", self.ty_text(ty)),
+        );
+        Err(())
+    }
+
+    /// Whether this build's element printer can write `ty` with `{:?}`.
+    ///
+    /// `Ok(false)` is a shape the printer has no arm for — an element of a kind
+    /// this build does not write, such as an owning object — and the caller
+    /// refuses it by name. A struct whose block has no `Debug` is not that:
+    /// rustc's answer is E0277, so it is written here, naming the type the
+    /// program wrote rather than leaving the lowering to fail silently.
+    fn debug_printable(&mut self, ty: Ty, span: Span) -> Result<bool, ()> {
+        // A reference prints the value behind it, so the question is its pointee's.
+        let behind = match ty {
+            Ty::PrimRef { elem, .. } => Some(elem.ty(self.store)),
+            Ty::RefTo { pointee, .. } => self.store.pointee_of(pointee),
+            Ty::Ref { def, .. } => Some(Ty::Adt(def)),
+            Ty::AppRef { app, .. } => Some(Ty::App(app)),
+            _ => None,
+        };
+        if let Some(behind) = behind {
+            return self.debug_printable(behind, span);
+        }
+        match ty {
+            Ty::Bool
+            | Ty::Int(_)
+            | Ty::Float(_)
+            | Ty::Char
+            | Ty::Str
+            | Ty::String
+            | Ty::Unit
+            | Ty::FnPtr(_)
+            | Ty::RawPtr { .. } => Ok(true),
+            Ty::Adt(def) => {
+                let Some(debug) = self.res.builtins.debug else { return Ok(false) };
+                if self.res.impl_method(Ty::Adt(def), debug, "fmt").is_some() {
+                    return Ok(true);
+                }
+                self.diags.error(
+                    Code::TRAIT_NOT_IMPLEMENTED,
+                    span,
+                    format!(
+                        "`{}` doesn't implement `Debug`: the type needs an `impl Debug` before it can be formatted with {{:?}} in this build",
+                        self.ty_text(Ty::Adt(def))
+                    ),
+                );
+                Err(())
+            }
+            Ty::Tuple(index) => {
+                let members = self.store.tuple_of(index).map(|row| row.to_vec()).unwrap_or_default();
+                for member in members {
+                    if !self.debug_printable(member, span)? {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            }
+            Ty::Vec { elem } | Ty::Slice { elem, .. } | Ty::Array { elem, .. } | Ty::Option { elem } => {
+                self.object_element_fmt(elem, ty, span)?;
+                if elem.is_open() || matches!(elem, ElemTy::Assoc(_)) {
+                    return Ok(true);
+                }
+                self.debug_printable(elem.ty(self.store), span)
+            }
+            _ => Ok(false),
+        }
     }
 
     /// A `{:?}` of a list or an option whose *element* is a `dyn` object.
@@ -13099,25 +13223,27 @@ self.is_place(base)
                 );
                 return Err(());
             }
-            match elem {
-                ElemTy::Int(IntTy::U8) => TFmtPart::SliceDbg { expr: Box::new(arg), elem },
-                other => {
-                    let name = self.ty_text(ty);
-                    let _ = other;
-                    refusal(
-                        self.diags,
-                        arg.span,
-                        &format!("formatting a `{name}` with `Debug` (this build formats `&[u8]`, not every slice)"),
-                    );
-                    return Err(());
-                }
-            }
+            self.debug_element(elem, ty, arg.span)?;
+            TFmtPart::SliceDbg { expr: Box::new(arg), elem }
         }
-        // `&[u8; N]` is the same bytes in a fixed array: rustc's `Debug` prints
-        // the element list, exactly as it does for the slice, so the array and
-        // the slice agree rather than the array being the one that refuses.
-        Ty::Array { elem: ElemTy::Int(IntTy::U8), .. } if debug => {
-            TFmtPart::SliceDbg { expr: Box::new(arg), elem: ElemTy::Int(IntTy::U8) }
+        // `[T; N]` is rustc's element list too — `impl<T: Debug, const N: usize>
+        // Debug for [T; N]` writes what `[T]`'s does — so the array and the slice
+        // are one loop and one shape. Its `{}` is rustc's E0277: `Display` has no
+        // impl for either, and the refusal has to say that rather than that this
+        // build cannot print arrays, which was a sentence about the build where
+        // the answer is a sentence about the program.
+        Ty::Array { elem, .. } => {
+            if !debug {
+                let name = self.ty_text(ty);
+                self.diags.error(
+                    Code::TRAIT_NOT_IMPLEMENTED,
+                    arg.span,
+                    format!("`{name}` doesn't implement `std::fmt::Display`: an array is formatted with `{{:?}}`"),
+                );
+                return Err(());
+            }
+            self.debug_element(elem, ty, arg.span)?;
+            TFmtPart::SliceDbg { expr: Box::new(arg), elem }
         }
         // A `Box<[u8]>` is that same pair once more, owning the block: rustc reaches
         // it through `impl<T: Debug> Debug for Box<T>` and `[T]`'s own impl, so the
@@ -13134,19 +13260,8 @@ self.is_place(base)
                 );
                 return Err(());
             }
-            match elem {
-                ElemTy::Int(IntTy::U8) => TFmtPart::SliceDbg { expr: Box::new(arg), elem },
-                other => {
-                    let name = self.ty_text(ty);
-                    let _ = other;
-                    refusal(
-                        self.diags,
-                        arg.span,
-                        &format!("formatting a `{name}` with `Debug` (this build formats `Box<[u8]>` and `&[u8]`, not every boxed slice)"),
-                    );
-                    return Err(());
-                }
-            }
+            self.debug_element(elem, ty, arg.span)?;
+            TFmtPart::SliceDbg { expr: Box::new(arg), elem }
         }
         // A `&str` is the same two words a `&[u8]` slice is —
         // a pointer and a length — so a formatter writes it
@@ -13280,13 +13395,13 @@ self.is_place(base)
                 }
                 other => other,
             };
-            self.object_element_fmt(elem, ty, arg.span)?;
+            self.debug_element(elem, ty, arg.span)?;
             return Ok(vec![TFmtPart::OptionDbg { expr: Box::new(arg), elem }]);
         }
         // `Vec<T>` Debug: `[a, b, c]` with each element through Debug. Display
         // on a `Vec` has no rustc meaning and falls through to the refusal.
         Ty::Vec { elem } if debug => {
-            self.object_element_fmt(elem, ty, arg.span)?;
+            self.debug_element(elem, ty, arg.span)?;
             return Ok(vec![TFmtPart::VecDbg { expr: Box::new(arg), elem }]);
         }
         Ty::RawPtr { .. } if debug => TFmtPart::Ptr(Box::new(arg)),
@@ -13431,11 +13546,9 @@ self.is_place(base)
     /// and `)`. A one-element tuple keeps its trailing comma, as rustc prints it.
     fn tuple_fmt_parts(&mut self, index: u32, arg: TExpr, span: Span) -> Result<Vec<TFmtPart>, ()> {
         let members = self.store.tuple_of(index).map(|row| row.to_vec()).unwrap_or_default();
-        let mut out = vec![TFmtPart::Lit("(".to_owned())];
+        let mut out = vec![TFmtPart::TupleOpen];
         for (at, member) in members.iter().enumerate() {
-            if at > 0 {
-                out.push(TFmtPart::Lit(", ".to_owned()));
-            }
+            out.push(TFmtPart::TupleField { first: at == 0 });
             // Each element is read out of the tuple value: the base is a value, so
             // the read materialises it into a temporary of its own.
             let element = TExpr {
@@ -13445,10 +13558,7 @@ self.is_place(base)
             };
             out.extend(self.fmt_parts(element, *member, true, span)?);
         }
-        if members.len() == 1 {
-            out.push(TFmtPart::Lit(",".to_owned()));
-        }
-        out.push(TFmtPart::Lit(")".to_owned()));
+        out.push(TFmtPart::TupleClose { len: members.len() });
         Ok(out)
     }
 
@@ -34719,9 +34829,12 @@ self.is_place(base)
                         Ty::Str => Some(Ty::StrMut),
                         // `&Vec<T>`, `&String`, `&Option<T>`: the pointee goes in the
                         // interned table, and a dereference is the row it names.
-                        Ty::Vec { .. } | Ty::String | Ty::Option { .. } | Ty::Box(_) | Ty::BoxSlice { .. } => {
-                            Some(Ty::RefTo { pointee: self.store.intern_pointee(pointee), mutable: true })
-                        }
+                        Ty::Vec { .. }
+                        | Ty::String
+                        | Ty::Option { .. }
+                        | Ty::Box(_)
+                        | Ty::BoxSlice { .. }
+                        | Ty::Array { .. } => Some(Ty::RefTo { pointee: self.store.intern_pointee(pointee), mutable: true }),
                         other => match ElemTy::of(self.store, other) {
                             Some(elem) if !elem.is_open() && !elem.owns_a_block() => {
                                 Some(Ty::PrimRef { elem, mutable: true })
@@ -45292,6 +45405,7 @@ self.function_item_of(segments)
                             };
                             let made = self.fmt_parts(arg, ty, *debug, span)?;
                             let made = self.spec_parts(spec, made, ty, span)?;
+                            parts.push(TFmtPart::SetAlt(spec.alt));
                             parts.extend(made);
                         }
                     }
@@ -46291,6 +46405,7 @@ impl Finalize<'_> {
             (Some(mutable), Ty::Adt(def)) => Ty::Ref { def, mutable },
             (Some(mutable), Ty::App(app)) => Ty::AppRef { app, mutable },
             (Some(mutable), other) => match ElemTy::of(self.store, other) {
+                Some(ElemTy::Array(_)) => Ty::RefTo { pointee: self.store.intern_pointee(other), mutable },
                 Some(elem) if !elem.is_open() && !elem.owns_a_block() => Ty::PrimRef { elem, mutable },
                 _ => other,
             },
@@ -47797,7 +47912,8 @@ impl Finalize<'_> {
                 }
                 for part in parts.iter_mut() {
                     match part {
-                        TFmtPart::Lit(_) => {}
+                        TFmtPart::Lit(_) | TFmtPart::SetAlt(_) | TFmtPart::TupleOpen => {}
+                    TFmtPart::TupleField { .. } | TFmtPart::TupleClose { .. } => {}
                         TFmtPart::Int { expr, .. }
                         | TFmtPart::Bool(expr)
                         | TFmtPart::Str(expr)
