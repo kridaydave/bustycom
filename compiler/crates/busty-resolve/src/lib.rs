@@ -2216,6 +2216,20 @@ impl Resolution {
         self.binding(store, module, name, Namespace::Value).map(|entry| entry.def)
     }
 
+    /// The def of a free function rustc's prelude puts in every module's scope,
+    /// by the bare name a program writes: `drop`, `size_of`, `size_of_val`,
+    /// `align_of`, `align_of_val`. `None` for every other name — `forget` and
+    /// `swap` are `core::mem`'s and reachable only through a path, which is
+    /// rustc's answer for them too.
+    ///
+    /// A prelude name is the lowest-priority binding in rustc and this mirrors
+    /// that: a caller asks this *after* the body's blocks, the body's items and
+    /// the module, so a `fn drop` of the crate's own, a `use` of another `drop`
+    /// and a local of the name all shadow it.
+    pub fn prelude_value(&self, name: &str) -> Option<DefId> {
+        self.builtins.prelude_values.iter().find(|(declared, _)| *declared == name).map(|(_, def)| *def)
+    }
+
     /// The block an expansion declared this item in, when one did: the scope its
     /// name belongs to, and the only place it belongs.
     pub fn block_of(&self, def: DefId) -> Option<(FileId, u32)> {

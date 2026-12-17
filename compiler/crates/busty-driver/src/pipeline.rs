@@ -4037,6 +4037,13 @@ __busty_size_of_val(value)
 pub fn align_of<T>() -> usize {
 __busty_align_of::<T>()
 }
+/// `mem::align_of_val`: the alignment of the value's own type. This build's
+/// `&T` is always a reference to a *sized* type, so the pointee is the type
+/// being asked about and the answer is `align_of` of it — the same stand-in
+/// `size_of_val` uses, and rustc's answer on every sized type.
+pub fn align_of_val<T>(value: &T) -> usize {
+__busty_align_of_val(value)
+}
 /// `mem::transmute`: a value's bytes read back as a type of the same
 /// width. It converts nothing — the bit pattern is the answer's — which
 /// is why it is the one way a crate reaches a register type this build
@@ -4158,6 +4165,9 @@ fn __busty_size_of_val<T>(value: &T) -> usize {
 loop {}
 }
 fn __busty_align_of<T>() -> usize {
+loop {}
+}
+fn __busty_align_of_val<T>(value: &T) -> usize {
 loop {}
 }
 fn __busty_transmute<T, U>(value: T) -> U {
