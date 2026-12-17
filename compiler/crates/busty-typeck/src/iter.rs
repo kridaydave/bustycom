@@ -1960,10 +1960,12 @@ match name.as_str() {
         // Two positions hand a chain a collection without demanding one: the
         // receiver of `collect`, which this build checks with the type the call
         // builds so the item settles (rustc's receiver there is the iterator), and
-        // the value of an assignment, which is checked with the type of the place
-        // it writes — for an iterator binding that type is the `Vec` this build
-        // materialised the chain into, so the demand came from here and not from
-        // the program.
+        // the value of an assignment into a binding that holds a chain's own
+        // materialisation — that binding's type is the `Vec` this build built for
+        // the chain, so the demand came from here and not from the program. Which
+        // bindings those are is `Checker::materialised_locals`'s answer: a binding
+        // over a `vec![…]` or a written annotation holds a real `Vec` and the rule
+        // keeps it.
         if self.collect_receiver || self.assign_place {
             return Ok(());
         }
@@ -2577,7 +2579,13 @@ match name.as_str() {
     /// The block a chain became, with the consumer's answer read out of the loop's
     /// last statement: the local the terminal filled, of the type the chain
     /// answered. A `for_each` fills none, and the block is the unit it is.
-    fn finish_chain(&self, block: Vec<TStmt>, terminal: &Terminal, ty: Ty, span: Span) -> Result<TExpr, ()> {
+    fn finish_chain(&mut self, block: Vec<TStmt>, terminal: &Terminal, ty: Ty, span: Span) -> Result<TExpr, ()> {
+        // A collection this build builds for a chain is the chain's own type under
+        // another name, and the only record of that is here: a `let` over one
+        // marks the binding, an assignment into one is not a demand.
+        if matches!(terminal, Terminal::Collect { .. }) {
+            self.materialised = Some(span);
+        }
         let tail = match ty {
             Ty::Unit => None,
             _ => {
