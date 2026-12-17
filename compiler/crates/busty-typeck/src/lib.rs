@@ -511,6 +511,20 @@ pub enum TExprKind {
     IndexTemporary { base: Box<TExpr>, index: Box<TExpr>, deref: bool },
     /// `base[index] = value`: the same bounds check, then the write.
     IndexAssign { base: TPlace, index: Box<TExpr>, value: Box<TExpr> },
+    /// `first`/`last` on a sequence the statement built as a **value** —
+    /// `bytes.as_slice().first()` — rather than as a place. The view takes a
+    /// temporary place for the statement, the same slot `IndexTemporary` gives its
+    /// base, and the read is the checked element read `get` already answers. `last`
+    /// indexes the length minus one, which wraps to `usize::MAX` on an empty
+    /// sequence and misses the bound as rustc's `checked_sub` does.
+    ///
+    /// The receiver is a slice value — a pair of words naming storage something
+    /// else owns — so copying the pair into the slot copies a *view* and never
+    /// makes a second owner of a buffer. That is the split bare `base[index]`
+    /// already takes for an `Index` output that owns no buffer (#1201). A receiver
+    /// that owns its elements (a `Vec`, a `String`, an array) is refused by name in
+    /// the checker, because the answer would borrow the slot the statement frees.
+    SliceGetTemporary { base: Box<TExpr>, last: bool },
     /// `arr.len()` / `slice.len()`: the length as a `usize`, of the receiver's
     /// place or of a temporary holding it.
     Len(Box<TExpr>),
@@ -2195,6 +2209,7 @@ fn shift_expr(expr: &mut TExpr) {
             shift_expr(base);
             shift_expr(index);
         }
+        TExprKind::SliceGetTemporary { base, .. } => shift_expr(base),
         TExprKind::StringViewTemporary { value, .. } => shift_expr(value),
         TExprKind::Binary(_, left, right) => {
             shift_expr(left);
@@ -25436,6 +25451,18 @@ self.is_place(base)
             return self.copied_sequence(elem, view, span).map(Some);
         }
         let Some((place, start, end, inclusive, elem)) = self.slice_parts_of(&receiver_expr) else {
+            // A receiver that is a value rather than a place — `bytes.as_slice()`,
+            // `"ab".as_bytes()` — is a slice's own pair of words, and that pair is
+            // Copy: the read copies the view into a slot for the statement and
+            // answers the element where it sits, the same split `base[i]` takes for
+            // an `Index` output that owns no buffer (#1201). `proc-macro2`'s
+            // `Literal::byte_string` writes `bytes.as_slice().first()`.
+            if matches!(sequence, Ty::Slice { .. }) && matches!(name, "first" | "last") {
+                return self.temporary_element_call(name, receiver_expr, elem, span).map(Some);
+            }
+            // A sequence that owns its elements — a `Vec`, a `String`, an array —
+            // is refused by name: its slot holds the buffer itself, so the answer
+            // would borrow storage the statement frees, which is rustc's E0716.
             refusal(
                 self.diags,
                 span,
@@ -25502,32 +25529,7 @@ self.is_place(base)
         span: Span,
     ) -> Result<TExpr, ()> {
         let usize_ty = Ty::Int(IntTy::Usize);
-        let held = self.representative(elem.ty(self.store));
-        let referenceable = match held {
-            Ty::Adt(def) => self.res.layout(def).is_some_and(|layout| !layout.is_zst()),
-            Ty::App(_) => true,
-            // An element the checker has not settled is a hole, not a shape it can
-            // judge: the answer is `Option<&?0>`, the pointer to a slot whose width
-            // the element settles at the constraining use, and a body that never
-            // settles it is E0282 at the vector. Refusing here would name the
-            // reference before the element exists.
-            _ if elem.is_open() => true,
-            other => match ElemTy::of(self.store, other) {
-                Some(elem) => !elem.is_open() && !elem.owns_a_block(),
-                None => false,
-            },
-        };
-        if !referenceable {
-            refusal(
-                self.diags,
-                span,
-                &format!(
-                    "`{name}` on a sequence of `{}` (the answer is a reference, and this build builds a reference to a number, a `bool`, a `char`, `&str`, a tuple, a struct or an enum)",
-                    self.shown(held)
-                ),
-            );
-            return Err(());
-        }
+        self.referenceable_element(name, elem, span)?;
         let one = || TExpr { ty: usize_ty, span, kind: TExprKind::Int(1) };
         let bounded = start.is_some() || end.is_some();
         let from = || match &start {
@@ -25597,6 +25599,52 @@ self.is_place(base)
             ty: option_ty,
             span,
             kind: TExprKind::If { cond: Box::new(cond), then, otherwise: Some(Box::new(TExpr { ty: option_ty, span, kind: TExprKind::Block(otherwise) })) },
+        })
+    }
+
+    /// Whether `first`/`last` can hand out a reference to an element of `elem`:
+    /// a reference is built to a number, a `bool`, a `char`, `&str`, a tuple, a
+    /// struct or an enum, and to nothing that owns a block of its own.
+    fn referenceable_element(&mut self, name: &str, elem: ElemTy, span: Span) -> Result<(), ()> {
+        let held = self.representative(elem.ty(self.store));
+        let referenceable = match held {
+            Ty::Adt(def) => self.res.layout(def).is_some_and(|layout| !layout.is_zst()),
+            Ty::App(_) => true,
+            // An element the checker has not settled is a hole, not a shape it can
+            // judge: the answer is `Option<&?0>`, the pointer to a slot whose width
+            // the element settles at the constraining use, and a body that never
+            // settles it is E0282 at the vector. Refusing here would name the
+            // reference before the element exists.
+            _ if elem.is_open() => true,
+            other => match ElemTy::of(self.store, other) {
+                Some(elem) => !elem.is_open() && !elem.owns_a_block(),
+                None => false,
+            },
+        };
+        if referenceable {
+            return Ok(());
+        }
+        refusal(
+            self.diags,
+            span,
+            &format!(
+                "`{name}` on a sequence of `{}` (the answer is a reference, and this build builds a reference to a number, a `bool`, a `char`, `&str`, a tuple, a struct or an enum)",
+                self.shown(held)
+            ),
+        );
+        Err(())
+    }
+
+    /// `first`/`last` on a sequence whose pair of words the statement built: the
+    /// view is copied into a temporary place and the read is the checked element
+    /// read `get` answers, one lowering for either end — the statement's slot is
+    /// made once, so a call in the receiver runs once.
+    fn temporary_element_call(&mut self, name: &str, receiver_expr: TExpr, elem: ElemTy, span: Span) -> Result<TExpr, ()> {
+        self.referenceable_element(name, elem, span)?;
+        Ok(TExpr {
+            ty: Ty::OptRef { elem, mutable: false, raw: false },
+            span,
+            kind: TExprKind::SliceGetTemporary { base: Box::new(receiver_expr), last: name == "last" },
         })
     }
 
@@ -40213,6 +40261,7 @@ impl Finalize<'_> {
                 self.expr(base, false);
                 self.expr(index, false);
             }
+            TExprKind::SliceGetTemporary { base, .. } => self.expr(base, false),
             TExprKind::StringViewTemporary { value, .. } => self.expr(value, false),
             TExprKind::Discriminant { value } => self.expr(value, false),
             TExprKind::Try { operand, convert, .. } => {

@@ -3719,6 +3719,32 @@ impl Builder<'_> {
                 self.assign(temp, Rvalue::ElementGet { base: place, index, checked: *checked });
                 Ok(Operand::Copy(temp))
             }
+            // `bytes.as_slice().first()`: the base is a value — a slice's pair of
+            // words — so it takes a temporary place for the statement, the slot
+            // `Len` materialises its receiver into, and the read is the checked
+            // element read `get` answers. `last`'s index is the length minus one,
+            // which wraps to `usize::MAX` on an empty sequence and misses the
+            // bound exactly as rustc's `checked_sub` does. The slot holds a view
+            // and owns no buffer, so nothing is registered for release.
+            TExprKind::SliceGetTemporary { base, last } => {
+                let value = self.lower_expr(base)?;
+                let held = self.temp(base.ty);
+                self.assign(held, Rvalue::Use(value));
+                let place = Place { local: held, projections: Vec::new() };
+                let usize_ty = Ty::Int(IntTy::Usize);
+                let index = if *last {
+                    let len = self.temp(usize_ty);
+                    self.assign(len, Rvalue::Len(place.clone()));
+                    let at = self.temp(usize_ty);
+                    self.assign(at, Rvalue::Binary(BinOp::Sub, Operand::Copy(len), Operand::Int(1, usize_ty)));
+                    Operand::Copy(at)
+                } else {
+                    Operand::Int(0, usize_ty)
+                };
+                let temp = self.temp(expr.ty);
+                self.assign(temp, Rvalue::ElementGet { base: place, index, checked: true });
+                Ok(Operand::Copy(temp))
+            }
             TExprKind::SliceDataPtr { value } => {
                 let value = self.lower_expr(value)?;
                 let temp = self.temp(expr.ty);
