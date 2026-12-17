@@ -6498,13 +6498,35 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
                 // call reports no method for `{type parameter}` at an instantiation
                 // that settled it.
                 //
-                // A reference to a *container* is deliberately not substituted
-                // here. Its element stays open in the body, which is what keeps a
-                // read that moves an element out of it (`v[0]` where `v: &Vec<T>`)
-                // rustc's `E0507` instead of a copy this build would emit for an
-                // element it cannot know is `Copy` — the refusal
-                // `index_move_out_of_open_element` pins.
-                Some(row @ (Ty::Array { elem: ElemTy::Param(_), .. } | Ty::Box(_) | Ty::Param(_) | Ty::Option { elem: ElemTy::Param(_) })) => {
+                // A reference to a container whose element is a parameter
+                // substitutes with it, exactly as the slice and array arms below
+                // do: `fn at<T: Copy>(v: &Vec<T>) -> T { v[0] }` is a program rustc
+                // runs, and an element left open in the body reached the checker as
+                // a `Ty::Param` that nothing was left to resolve — `v[0]` answered
+                // "reading an element whose type is the body's own parameter" and
+                // `*v.get(0).unwrap()` was an `E0308` naming a type the program
+                // never wrote.
+                //
+                // The refusal such an open element was standing in for is the
+                // element read that moves out of a borrow (`v[0]` where `v: &Vec<T>`
+                // and `T` owns a buffer), and that read has its own test: the index
+                // arm asks whether the element owns a read value and answers
+                // rustc's `E0507` naming the sequence. Keeping the element open
+                // could not answer that question — it refused every element type at
+                // once, `T: Copy` included — and it hid the shapes a settled element
+                // answers correctly: the same four programs above, and every
+                // `get`/`first` read as a reference, whose pointee codegen has to
+                // size. A settle at the read alone is not enough either: the
+                // sequence's own type is what `ElementGet` takes the element width
+                // from, so an expression settled beside an open place computes an
+                // address of stride zero.
+                Some(
+                    row @ (Ty::Array { elem: ElemTy::Param(_), .. }
+                    | Ty::Vec { elem: ElemTy::Param(_) }
+                    | Ty::Box(_)
+                    | Ty::Param(_)
+                    | Ty::Option { elem: ElemTy::Param(_) }),
+                ) => {
                     let mapped = self.subst_ty(store, row, args)?;
                     Some(Ty::RefTo { pointee: store.intern_pointee(mapped), mutable })
                 }

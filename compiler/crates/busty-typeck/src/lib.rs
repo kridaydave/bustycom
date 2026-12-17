@@ -26042,6 +26042,38 @@ self.is_place(base)
         self.declared_params.get(index).copied()
     }
 
+    /// The template's own element of a sequence read through a reference, when the
+    /// place read is one of this body's parameters: `fn take<T>(v: &Vec<T>)` answers
+    /// `Some(0)` for a read on `v`.
+    ///
+    /// The element settles with the instantiation, so a question about the body's
+    /// own words — `v[0]` moves out of a borrow unless the element is `Copy` —
+    /// cannot be asked of the settled type: `take::<u8>` would answer a copy where
+    /// rustc answers `E0507` at every instantiation. The declaration the parameter
+    /// was written with is where the parameter is still `ElemTy::Param`, and it is
+    /// already carried for exactly this kind of question (`declared_param_ty`).
+    ///
+    /// Only the direct spelling is answered: a field of a generic struct settles its
+    /// own element at the instantiation, and a place reached through one is not this
+    /// body's parameter.
+    fn written_open_element(&self, base: &ExprTree) -> Option<u32> {
+        let ExprKind::Path(payload) = &base.kind else { return None };
+        let [name] = payload.segments.as_slice() else { return None };
+        let declared = self.declared_param_ty(self.lookup_local(name)?)?;
+        let sequence = match self.representative(declared) {
+            Ty::RefTo { pointee, .. } => self.store.pointee_of(pointee).map(|inner| self.representative(inner))?,
+            other => other,
+        };
+        let elem = match sequence {
+            Ty::Array { elem, .. } | Ty::Slice { elem, .. } | Ty::Vec { elem } => elem,
+            _ => return None,
+        };
+        match elem {
+            ElemTy::Param(index) => Some(index),
+            _ => None,
+        }
+    }
+
     /// The parameter a receiver is computed from, when it is one: a bare name, or
     /// the left operand of a chain of number operators, whose result is that
     /// operand's own type. `None` for anything else — a field, an index, a call —
@@ -40761,6 +40793,9 @@ self.function_item_of(segments)
                 if !self.is_place(base) {
                     return self.check_index_of_temporary(base, index, span);
                 }
+                // The place below shadows this with the projection it walks; the
+                // declaration a read of it is judged by is the expression's own.
+                let base_expr = base;
                 // The builtin index first — an array, a slice, a vector, a box of
                 // one — and the crate's own `Index` impl only where that refusal
                 // stands: the sequence walk's own words are kept for the case that
@@ -40782,7 +40817,16 @@ self.function_item_of(segments)
                 // the read below, which would copy a value whose size and owner it
                 // cannot know and report the mismatch as a type error naming the
                 // parameter the program never wrote.
-                let open_element = matches!(elem, ElemTy::Param(index) if !self.param_copies(index));
+                //
+                // The element of `&Vec<T>` settles with the instantiation, so the
+                // settled `u8` cannot answer a question about the body's own words:
+                // rustc checks a generic body once, and `fn take<T>(v: &Vec<T>) -> T
+                // { v[0] }` is `E0507` at every instantiation, `u8` included. The
+                // declaration the parameter was written with is what the rule is
+                // about — `&Vec<T>` reads as `ElemTy::Param(0)` there, and its bound
+                // is the template's.
+                let written_open = self.written_open_element(base_expr);
+                let open_element = written_open.is_some_and(|index| !self.param_copies(index));
                 // An index reads *through* the sequence, so an element that owns
                 // an allocation is not this read's to take: rustc refuses it, with
                 // E0507 for a vector or a slice and E0508 for an array, and this
@@ -40819,6 +40863,22 @@ self.function_item_of(segments)
                         kind: TExprKind::IndexRef { base, index: Box::new(index), mutable: false },
                     });
                 }
+                // A value read out of a borrowed sequence, where the body's own
+                // declaration of that element is not `Copy`: rustc's `E0507`,
+                // whatever the instantiation holds. A parameter that *does* declare
+                // `Copy` reads by copy below, which is the read rustc makes.
+                if open_element && self.place_base == 0 {
+                    self.diags.error(
+                        Code::MOVE_OUT_OF_REF,
+                        span,
+                        format!("cannot move out of index of `{}`", self.shown(self.fmt_subject(sequence))),
+                    );
+                    return Err(());
+                }
+                // What the settle above does not reach — a sequence whose element no
+                // instantiation named — is still a binder here, and a value read out
+                // of a slot of that type has no codegen path: refused by name rather
+                // than copied with a size nothing has fixed.
                 if let ElemTy::Param(binder) = elem {
                     if self.place_base == 0 {
                         if !self.param_copies(binder) {
@@ -40829,12 +40889,6 @@ self.function_item_of(segments)
                             );
                             return Err(());
                         }
-                        // The parameter declares `Copy`, so rustc reads the element
-                        // by copy and runs: a codegen path for an element read out
-                        // of a slot whose own type is a binder is what this build
-                        // does not have, so the shape is refused by name rather
-                        // than reported as a type error against a type the program
-                        // never wrote.
                         refusal(
                             self.diags,
                             span,
