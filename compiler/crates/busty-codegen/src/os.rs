@@ -46,6 +46,8 @@ pub fn declarations(intrinsic: Intrinsic) -> &'static [&'static str] {
         | Intrinsic::Append
         | Intrinsic::Flush
         | Intrinsic::Close
+        | Intrinsic::Fail
+        | Intrinsic::Failed
         | Intrinsic::WriteStr
         | Intrinsic::WriteInt
         | Intrinsic::WriteUint
@@ -294,6 +296,8 @@ pub fn emit(
         | Intrinsic::Append
         | Intrinsic::Flush
         | Intrinsic::Close
+        | Intrinsic::Fail
+        | Intrinsic::Failed
         | Intrinsic::WriteStr
         | Intrinsic::WriteInt
         | Intrinsic::WriteUint

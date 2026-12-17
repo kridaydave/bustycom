@@ -568,6 +568,26 @@ pub enum Result {
 Ok(()),
 Err(Error),
 }
+/// rustc's `fmt::Result` is `Result<(), fmt::Error>` — the language's own
+/// `Result` at one instantiation — so the whole of `Result`'s surface answers on
+/// it. This build's is a *nominal* type of its own (so an `io::Result` can never
+/// satisfy it, which is the point), and these are the two questions a caller asks
+/// of it without matching: `anyhow`'s `ensure` renders a value and branches on
+/// `fmt::write(…).is_ok()`.
+impl Result {
+pub fn is_ok(&self) -> bool {
+match self {
+Result::Ok(()) => true,
+Result::Err(_) => false,
+}
+}
+pub fn is_err(&self) -> bool {
+match self {
+Result::Ok(()) => false,
+Result::Err(_) => true,
+}
+}
+}
 /// `core::fmt::Error`: rustc's unit struct, the value `fmt::Result`'s `Err`
 /// carries and the one a program writes as `fmt::Error`. It was declared
 /// here with a `code` field no program and no part of the runtime read,
@@ -592,15 +612,23 @@ pub handle: i64,
 /// refuses it: the divergence is named in `compiler/corpus/README.md`.
 pub struct Arguments<'a> {
 pub text: String,
+/// rustc formats each `Argument` where the sink takes it, so a `Display`
+/// impl that answers `Err` stops the write at that piece. This one is
+/// formatted before it exists, so what it can carry is the *word* that one
+/// did: the text up to the failure, and `true` here. `Write::write_fmt`
+/// hands the text over and answers `Err`, which is the `Result` a crate's
+/// `fmt::write(&mut sink, format_args!(…))` answers when a value refuses
+/// to render.
+pub failed: bool,
 }
 impl<'a> Clone for Arguments<'a> {
 fn clone(&self) -> Arguments<'a> {
-Arguments { text: String::from(self.text.as_str()) }
+Arguments { text: String::from(self.text.as_str()), failed: self.failed }
 }
 }
 impl<'a> Arguments<'a> {
 pub fn new(text: String) -> Arguments<'a> {
-Arguments { text }
+Arguments { text, failed: false }
 }
 }
 impl<'a> Display for Arguments<'a> {
@@ -1235,7 +1263,19 @@ text.push(c);
 self.write_str(text.as_str())
 }
 fn write_fmt(&mut self, args: Arguments<'_>) -> Result {
-self.write_str(args.text.as_str())
+// The sink's own answer, then the arguments': a value whose `Display` body
+// answered `Err` while the text was built leaves the write unfinished, and
+// rustc's adapter answers that from the piece that refused.
+// The paths are the whole `crate::core::fmt::…` spelling because a provided
+// body is checked with the crate root in scope, not this module (`Result::`
+// there answers `the crate root`'s).
+let refused = args.failed;
+let sink = self.write_str(args.text.as_str());
+if refused {
+crate::core::fmt::Result::Err(crate::core::fmt::Error)
+} else {
+sink
+}
 }
 }
 /// `impl Write for String`: rustc's sink for text built up in memory, and
@@ -1253,6 +1293,16 @@ fn write_char(&mut self, c: char) -> Result {
 self.push(c);
 Result::Ok(())
 }
+}
+/// rustc's `fmt::write`: hand one whole `Arguments` to a sink.
+///
+/// rustc's `Arguments` borrows the pieces of the call and formats them as the
+/// sink takes them; this build's already holds the text `format_args!` wrote,
+/// so the call is one `write_str` and answers the sink's own `Result`. A sink
+/// that refuses the text — `anyhow`'s `Buf` answers `Err` for a value too wide
+/// for it — refuses the write, which is what the call exists for.
+pub fn write(output: &mut dyn Write, args: Arguments<'_>) -> Result {
+output.write_fmt(args)
 }
 impl Formatter {
 pub fn open(kind: i64) -> Formatter {
