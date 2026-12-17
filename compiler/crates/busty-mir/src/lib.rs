@@ -942,6 +942,32 @@ pub fn build(store: &Store, res: &Resolution, checked: &CheckedBody, body: BodyI
     let temp_releases = builder.temp_releases.clone();
     let release_cursors = builder.release_cursors.clone();
     let mut mir = builder.mir;
+    // A release cursor starts at "nothing has left this vector" on every path,
+    // not only on the paths that reach the release: a panic before the release's
+    // own store runs walks the frame, and a cursor read from whatever the frame
+    // held would free the elements from an index nobody chose. Zero is the whole
+    // vector, which is the answer for a walk that never took an element — and the
+    // cursor is a temporary of this body, so the entry block is where every path
+    // through it starts.
+    let usize_ty = Ty::Int(IntTy::Usize);
+    for (offset, (_, cursor)) in release_cursors.iter().enumerate() {
+        mir.blocks[0].statements.insert(
+            offset,
+            Statement::Assign(*cursor, Rvalue::Use(Operand::Int(0, usize_ty))),
+        );
+    }
+    // A panic site is a statement's *index*, so the stores just spliced in front of
+    // the entry block move every site that block holds. The rows are the reader's
+    // `file:line:col`, and one left pointing at its old index names the statement
+    // that now sits there instead — or nothing at all.
+    if !release_cursors.is_empty() {
+        let spliced = release_cursors.len() as u32;
+        for site in &mut mir.panics {
+            if site.block == 0 {
+                site.stmt += spliced;
+            }
+        }
+    }
     // A `main` returning `Result<(), E>` hands that value to the report that ends
     // the program — rustc's `Termination` — so every path out of the body leaves
     // through it, the explicit `return`s and the `?`s as well as the end. The
@@ -3114,6 +3140,13 @@ impl Builder<'_> {
                 let right = self.lower_expr(right)?;
                 let temp = self.temp(expr.ty);
                 self.assign(temp, Rvalue::Binary(*op, left, right));
+                // An integer division or remainder is checked at run time, and the
+                // frame rustc writes names the expression that failed: rustc points
+                // at the binary expression's own start, so that is the span
+                // recorded. A float division is `fdiv` and is never a check.
+                if matches!(op, BinOp::Div | BinOp::Rem) && matches!(expr.ty, Ty::Int(_)) {
+                    self.panics_at(expr.span);
+                }
                 Ok(Operand::Copy(temp))
             }
             TExprKind::Call { callee, args, .. } => {
@@ -8928,6 +8961,41 @@ mod tests {
             refusals > 0,
             "every candidate receiver lowers now, so this fixture exercises nothing: give it a shape the lowerer still refuses"
         );
+    }
+
+    /// A vector binding's release cursor starts at "nothing has left this vector"
+    /// on *every* path through the body, not only on the path that reaches the
+    /// release. The entry block writes that zero before anything else runs, so a
+    /// panic earlier in the body walks a cursor that was never advanced rather
+    /// than whatever the slot held — a garbage index frees the elements from the
+    /// wrong place, and a second free of the buffer is the shape it takes.
+    #[test]
+    fn a_release_cursor_starts_at_zero_on_every_path() {
+        let (store, res) = empty_crate();
+        let elem = ElemTy::Int(IntTy::I64);
+        let vec_ty = Ty::Vec { elem };
+        let binding = TStmt::Let {
+            local: 0,
+            init: Some(TExpr { ty: vec_ty, span: Span::DUMMY, kind: TExprKind::VecNew { elem, capacity: None } }),
+        };
+        let mut checked = body_with(Some(binding), Ty::Unit);
+        // The binding's declared type is what makes its release a vector's, and the
+        // fixture's receiver is a unit: the local is rewritten rather than the
+        // whole body.
+        checked.locals[0] = local("v", vec_ty);
+        let mut diags = Diags::new();
+        let mir = build(&store, &res, &checked, checked.body, &mut diags).expect("a vector binding lowers");
+        assert_eq!(diags.errors(), 0, "{:?}", diags.items());
+        let cursors: Vec<Local> = mir.unwind.iter().filter_map(|entry| entry.from).collect();
+        assert!(!cursors.is_empty(), "the vector binding has a release, so its cursor is in the plan: {:#?}", mir.unwind);
+        for cursor in cursors {
+            let first = mir.blocks.first().and_then(|block| block.statements.first());
+            let zeroed = match first {
+                Some(Statement::Assign(local, Rvalue::Use(Operand::Int(0, _)))) => *local == cursor,
+                _ => false,
+            };
+            assert!(zeroed, "the entry block starts the cursor at zero, and here it starts with {first:?}");
+        }
     }
 
     /// The same body without the statement lowers: the refusal above is the
