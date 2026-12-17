@@ -316,6 +316,12 @@ impl<'a> CodegenItem<'a> {
         for block in &self.mir.blocks {
             for statement in &block.statements {
                 let rvalue = match statement {
+                    // A table created over a key of this crate's own type holds the
+                    // comparator its derive wrote, which the runtime calls.
+                    Statement::Assign(_, Rvalue::BTreeNew { cmp: Some(cmp), .. }) => {
+                        addressed.push(*cmp);
+                        continue;
+                    }
                     Statement::Assign(_, rvalue) => rvalue,
                     Statement::Store { value, .. }
                     | Statement::StoreIndex { value, .. }
@@ -323,6 +329,14 @@ impl<'a> CodegenItem<'a> {
                         if let Operand::FnAddr(def) = value {
                             addressed.push(*def);
                         }
+                        continue;
+                    }
+                    // A sort over a type of this crate calls the comparator its
+                    // derive wrote, and the call is the module's own text rather
+                    // than a `Callee` — so the address it names is taken here,
+                    // where every other address this module names is collected.
+                    Statement::VecSort { cmp: Some(cmp), .. } => {
+                        addressed.push(*cmp);
                         continue;
                     }
                     Statement::VecExtend { .. } | Statement::VecSort { .. } => continue,
@@ -3102,8 +3116,8 @@ impl LlvmBackend {
                         ir.push_str(&format!("  store i64 {written}, ptr {}\n", header.len_slot));
                         continue;
                     }
-                    Statement::VecSort { base, elem } => {
-                        emit_vec_sort(item, base, *elem, &mut temps, &mut ir)?;
+                    Statement::VecSort { base, elem, cmp } => {
+                        emit_vec_sort(item, base, *elem, *cmp, &mut temps, &mut ir)?;
                         continue;
                     }
                     // `v.clear()` releases the live elements and keeps the buffer:
@@ -3680,8 +3694,9 @@ impl LlvmBackend {
                         }
                         let _ = (llvm_ty, cast_to);
                     }
-                    Rvalue::BTreeNew { .. } => {
-                        btree::emit(item, Intrinsic::BTreeNew, None, &[], *dest, dest_ty, &mut temps, &mut ir)?;
+                    Rvalue::BTreeNew { cmp, .. } => {
+                        let args: Vec<Operand> = cmp.iter().map(|cmp| Operand::FnAddr(*cmp)).collect();
+                        btree::emit(item, Intrinsic::BTreeNew, None, &args, *dest, dest_ty, &mut temps, &mut ir)?;
                     }
                     Rvalue::BTreeInsert { map, key, value } => {
                         btree::emit(item, Intrinsic::BTreeInsert, Some(map), &[key.clone(), value.clone()], *dest, dest_ty, &mut temps, &mut ir)?;
@@ -10602,6 +10617,7 @@ fn emit_vec_sort(
     item: &CodegenItem<'_>,
     base: &Place,
     elem: ElemTy,
+    cmp: Option<busty_store::DefId>,
     temps: &mut TempCounter,
     ir: &mut String,
 ) -> Result<(), String> {
@@ -10651,21 +10667,32 @@ fn emit_vec_sort(
     let b_val = temps.next();
     ir.push_str(&format!("  %{b_val} = load {}, ptr %{b_at}\n", item.llvm(elem_ty)));
     let gt = temps.next();
-    match elem {
-        ElemTy::Float(_) => {
-            ir.push_str(&format!("  %{gt} = fcmp ogt {} %{}, %{}\n", item.llvm(elem_ty), a_val, b_val));
-        }
-        ElemTy::Bool => {
-            ir.push_str(&format!("  %{gt} = icmp ugt i1 %{}, %{}\n", a_val, b_val));
-        }
-        ElemTy::Int(int) if int.signed() => {
-            ir.push_str(&format!("  %{gt} = icmp sgt {} %{}, %{}\n", item.llvm(elem_ty), a_val, b_val));
-        }
-        ElemTy::Char => {
-            ir.push_str(&format!("  %{gt} = icmp ugt i32 %{}, %{}\n", a_val, b_val));
-        }
-        _ => {
-            ir.push_str(&format!("  %{gt} = icmp ugt {} %{}, %{}\n", item.llvm(elem_ty), a_val, b_val));
+    if let Some(callee) = cmp {
+        // A type of this crate orders through the comparator its derive wrote:
+        // `-1`, `0` or `1` from the type's own `<` and `==`, which is the walk
+        // `Ord::cmp` makes. The two element slots are handed over by address —
+        // the values loaded above are what a scalar comparison reads.
+        let symbol = item.symbol_at(callee);
+        let order = temps.next();
+        ir.push_str(&format!("  %{order} = call i64 @{symbol}(ptr %{a_at}, ptr %{b_at})\n"));
+        ir.push_str(&format!("  %{gt} = icmp sgt i64 %{order}, 0\n"));
+    } else {
+        match elem {
+            ElemTy::Float(_) => {
+                ir.push_str(&format!("  %{gt} = fcmp ogt {} %{}, %{}\n", item.llvm(elem_ty), a_val, b_val));
+            }
+            ElemTy::Bool => {
+                ir.push_str(&format!("  %{gt} = icmp ugt i1 %{}, %{}\n", a_val, b_val));
+            }
+            ElemTy::Int(int) if int.signed() => {
+                ir.push_str(&format!("  %{gt} = icmp sgt {} %{}, %{}\n", item.llvm(elem_ty), a_val, b_val));
+            }
+            ElemTy::Char => {
+                ir.push_str(&format!("  %{gt} = icmp ugt i32 %{}, %{}\n", a_val, b_val));
+            }
+            _ => {
+                ir.push_str(&format!("  %{gt} = icmp ugt {} %{}, %{}\n", item.llvm(elem_ty), a_val, b_val));
+            }
         }
     }
     let swap_lbl = temps.next();

@@ -227,8 +227,9 @@ pub enum Statement {
     StoreIndex { base: Place, index: Operand, value: Operand },
     /// `v.extend(o)`: every element of `o` pushed onto `v` in order.
     VecExtend { base: Place, other: Place },
-    /// `v.sort()`: the live elements bubble-sorted in place.
-    VecSort { base: Place, elem: ElemTy },
+    /// `v.sort()`: the live elements bubble-sorted in place, by the primitive's
+    /// order or by the comparator `cmp` names.
+    VecSort { base: Place, elem: ElemTy, cmp: Option<DefId> },
     /// `v.push(x)`: the value goes at the length, and the buffer is grown first
     /// when the length has caught the capacity. The growth policy is codegen's,
     /// because it is the one place that knows the element's size.
@@ -521,8 +522,9 @@ pub enum Rvalue {
     CowIntoOwned(Operand),
     /// `s.to_string()` on a `&str`: a copy of the text as a `String`.
     StrToString(Operand),
-    /// `BTreeMap::new()`: the runtime's block, keyed and valued at these widths.
-    BTreeNew { key: Ty, value: Ty },
+    /// `BTreeMap::new()`: the runtime's block, keyed and valued at these widths,
+    /// with `cmp` the comparator a key of this crate's own type orders through.
+    BTreeNew { key: Ty, value: Ty, cmp: Option<DefId> },
     /// `m.insert(k, v)`: the replaced value, or `None` when the key was new.
     BTreeInsert { map: Place, key: Operand, value: Operand },
     /// `m.get(k)` / `m.get_mut(k)`: an `Option` over the stored value's address.
@@ -4543,8 +4545,8 @@ impl Builder<'_> {
                 self.panics_at(expr.span);
                 Ok(Operand::Unit)
             }
-            TExprKind::VecSort { base, elem } => {
-                self.emit(Statement::VecSort { base: self.place(base), elem: *elem });
+            TExprKind::VecSort { base, elem, cmp } => {
+                self.emit(Statement::VecSort { base: self.place(base), elem: *elem, cmp: *cmp });
                 Ok(Operand::Unit)
             }
             TExprKind::ResultMap { value, f } => self.lower_result_map(expr, value, f, false),
@@ -4644,9 +4646,9 @@ impl Builder<'_> {
                 Ok(Operand::Copy(dest))
             }
             TExprKind::CatchUnwind { f, ok, err } => self.lower_catch_unwind(expr, f, *ok, *err),
-            TExprKind::BTreeNew { key, value } => {
+            TExprKind::BTreeNew { key, value, cmp } => {
                 let dest = self.temp(expr.ty);
-                self.assign(dest, Rvalue::BTreeNew { key: *key, value: *value });
+                self.assign(dest, Rvalue::BTreeNew { key: *key, value: *value, cmp: *cmp });
                 Ok(Operand::Copy(dest))
             }
             TExprKind::BTreeInsert { map, key, value, .. } => {
