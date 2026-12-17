@@ -1188,6 +1188,14 @@ match name.as_str() {
     /// be something a slot can carry; one that is not is refused by name rather
     /// than read as a missing method, because rustc resolves that call.
     fn declared_iterator_elem(&mut self, ty: Ty, name: &str, span: Span) -> Result<Option<ElemTy>, ()> {
+        // `rev` is not this path's. `rev_call`, below the adapter surface, builds
+        // the `Rev<I>` value whose walk is the iterator's own `next_back` — the
+        // order a set is reversed in — where a materialised forward walk would
+        // print the elements in the sequence's order and claim the sequence was
+        // reversed (`corpus/expr/iter_user_rev_back`).
+        if name == "rev" {
+            return Ok(None);
+        }
         let Some(iterator) = self.iterator_trait() else { return Ok(None) };
         if self.res.impl_method(ty, iterator, "next").is_none() {
             return Ok(None);
