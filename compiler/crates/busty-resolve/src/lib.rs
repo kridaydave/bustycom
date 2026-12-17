@@ -14534,6 +14534,16 @@ fn apply_bound(
                     .skip(1)
                     .map(|param| param.markers.iter().any(|marker| marker == "?Sized"))
                     .collect();
+                // The trait's own const parameters, by position: a bound written
+                // over one is `B: CheckHasIterator<true>`, and its argument is a
+                // value in a value slot — `ty_of` refuses a constant by name
+                // because a constant is not a type.
+                let value_slots: Vec<Option<GenericParam>> = res
+                    .params(def)
+                    .iter()
+                    .skip(1)
+                    .map(|param| param.is_const.then(|| param.clone()))
+                    .collect();
                 for (index, arg) in args.iter().enumerate() {
                     // A bare `str` as a bound argument (`T: AsRef<str>`) is the
                     // trait's own argument: the pointee where the declaration
@@ -14547,7 +14557,11 @@ fn apply_bound(
                         continue;
                     }
                     let what = format!("a type argument of the bound `{name}`");
-                    match ty_of(store, res, module, arg, &scope, &what, span, diags) {
+                    let read_arg = match value_slots.get(index).and_then(|slot| slot.as_ref()) {
+                        Some(slot) => arg_of(store, res, module, arg, slot, name, &scope, &what, span, diags),
+                        None => ty_of(store, res, module, arg, &scope, &what, span, diags),
+                    };
+                    match read_arg {
                         Some(ty) => concrete.push(ty),
                         None => read = false,
                     }
@@ -20061,11 +20075,25 @@ fn register_impl(
                 .skip(1)
                 .map(|param| param.markers.iter().any(|marker| marker == "?Sized"))
                 .collect();
+            // The trait's own const parameters, by argument position: an argument
+            // at a value slot is a value — `impl CheckHasIterator<true> for C` is
+            // the shape `quote` writes — and `ty_of` refuses one by name because a
+            // constant is not a type. Read through `arg_of`, which is the function
+            // that knows a slot's kind, so the argument is judged by where it lands.
+            let value_slots: Vec<Option<GenericParam>> = res
+                .params(def)
+                .iter()
+                .skip(1)
+                .map(|param| param.is_const.then(|| param.clone()))
+                .collect();
             for (index, arg) in tree.trait_args.iter().enumerate() {
                 let what = format!("a type argument of the trait `{name}` in an `impl` header");
                 let read = match arg {
                     TySrc::Str if relaxed.get(index).copied().unwrap_or(false) => Some(Ty::StrPointee),
-                    _ => ty_of(store, res, module, arg, &header_scope, &what, tree.self_ty_span, diags),
+                    _ => match value_slots.get(index).and_then(|slot| slot.as_ref()) {
+                        Some(slot) => arg_of(store, res, module, arg, slot, &name, &header_scope, &what, tree.self_ty_span, diags),
+                        None => ty_of(store, res, module, arg, &header_scope, &what, tree.self_ty_span, diags),
+                    },
                 };
                 match read {
                     Some(ty) => trait_args.push(ty),
