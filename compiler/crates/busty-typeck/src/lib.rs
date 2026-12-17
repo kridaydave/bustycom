@@ -3518,6 +3518,28 @@ fn refusal(diags: &mut Diags, span: Span, what: &str) {
     diags.error(Code::UNSUPPORTED, span, format!("{what} is not implemented in this build"));
 }
 
+/// A generic function read as a value where nothing names the instantiation. rustc
+/// defers the decision to a later use and answers `cannot infer type of the type
+/// parameter` (E0283) when none comes; this build settles every use at the
+/// expression that reads it, so the sentence is rustc's and the parameter it names
+/// is the one nothing pinned.
+fn refusal_unpinned(diags: &mut Diags, span: Span, name: &str, params: &[String]) {
+    let subject = match params {
+        [one] => format!("type of the type parameter `{one}`"),
+        many => {
+            let list: Vec<String> = many.iter().map(|param| format!("`{param}`")).collect();
+            format!("type of the type parameters {}", list.join(", "))
+        }
+    };
+    diags.error(
+        Code::CANNOT_INFER_FN_PARAM,
+        span,
+        format!(
+            "type annotations needed: cannot infer {subject} declared on the function `{name}`, which is read here as a value — one address is one instantiation's, so the expected type has to name it"
+        ),
+    );
+}
+
 /// The `core::fmt` trait a spec's type character names, as `rustc` spells it in a
 /// diagnostic: `{:x}` of an `f64` is `the trait bound `f64: LowerHex` is not
 /// satisfied`.
@@ -3982,6 +4004,11 @@ struct Checker<'a> {
     /// there. Without the split, `let a = r; let b = r;` compiled into two live
     /// `&mut` naming one place.
     reborrow_read: bool,
+    /// The signature a call's `Fn(..)` bound gives the argument being checked.
+    /// The parameter's own type is still an open variable at that point, so the
+    /// bound is the only place a generic function named as the argument can read
+    /// the instantiation it stands for: `map(twice)` is `twice::<Item>`.
+    fn_item_hint: Option<FnSig>,
     /// Every read of a by-value type parameter that declares no `Copy`, as the
     /// binding it reads and the span it is read at. The span is what keeps one
     /// occurrence counted once: a single read is walked more than once by this
@@ -4734,6 +4761,7 @@ impl<'a> Checker<'a> {
             bound_failure: None,
             no_move: false,
             reborrow_read: false,
+            fn_item_hint: None,
             param_reads: Vec::new(),
             suppress_borrow_note: false,
             guard_bindings: Vec::new(),
@@ -14525,7 +14553,21 @@ self.is_place(base)
                         Err(()) => Err(()),
                     }
                 }
-                _ => self.check_expr(arg, Some(param)),
+                _ => {
+                    // A generic function named as the argument stands for one
+                    // instantiation, and a parameter written with an `Fn(..)` bound
+                    // is what names it: `map(twice)` is `twice::<Item>`. The
+                    // parameter's own type is still an open variable here, so the
+                    // bound's signature is the only place that instantiation can be
+                    // read from.
+                    let saved_hint = self.fn_item_hint.take();
+                    if let (Some(hint), true) = (hints.get(index).and_then(|hint| hint.as_ref()), self.names_generic_fn(arg)) {
+                        self.fn_item_hint = Some(hint.clone());
+                    }
+                    let answer = self.check_expr(arg, Some(param));
+                    self.fn_item_hint = saved_hint;
+                    answer
+                }
             };
             self.temp_ref_ok = saved;
             self.reborrow_read = saved_reborrow;
@@ -28664,6 +28706,7 @@ self.is_place(base)
             bound_failure: None,
             no_move: false,
             reborrow_read: false,
+            fn_item_hint: None,
             param_reads: self.param_reads.clone(),
             created_closures: Vec::new(),
             expanding_consts: Vec::new(),
@@ -29141,6 +29184,80 @@ self.is_place(base)
         self.pointer_admits_item(want, *def, span)?;
         let inner = TExpr { ty: item.ty, span, ..item };
         Ok(TExpr { ty: want, span, kind: TExprKind::CoerceFnPtr(Box::new(inner)) })
+    }
+
+    /// A generic function's item where the position names the instantiation:
+    /// `let f: fn(u32) -> u32 = generic_fn` and `apply(generic_fn, 3)` settle
+    /// every parameter from the signature the expected type has, exactly as rustc
+    /// reads one there. `None` when nothing in the position pins them — the caller
+    /// reports that as rustc's `type annotations needed` rather than taking one
+    /// instantiation's address for every `T`.
+    fn instantiated_fn_item(&mut self, def: DefId, expected: Option<Ty>, span: Span) -> Result<Option<DefId>, ()> {
+        let params = self.res.params(def).to_vec();
+        let Some(sig) = self.res.sig(def).cloned() else { return Ok(None) };
+        let inst: Vec<Ty> = params.iter().map(|_| self.fresh_generic(span)).collect();
+        let mut shape = FnSig {
+            unsafety: sig.unsafety,
+            params: sig.params.iter().map(|param| self.res.subst_shape(&mut *self.store, *param, &inst)).collect(),
+            ret: self.res.subst_shape(&mut *self.store, sig.ret, &inst),
+        };
+        let Some(pin) = expected.and_then(|ty| self.expected_sig(ty)).or_else(|| self.fn_item_hint.clone()) else {
+            return Ok(None);
+        };
+        let same = pin.params.len() == shape.params.len()
+            && shape.params.iter().zip(pin.params.iter()).all(|(got, want)| self.unify(*got, *want).is_some())
+            && self.unify(shape.ret, pin.ret).is_some();
+        if !same {
+            let name = self.store.def_name(def).unwrap_or("this function").to_owned();
+            self.fn_item_mismatch(&pin, &shape, &name, span);
+            return Err(());
+        }
+        let settled: Vec<Ty> = inst.iter().map(|ty| self.settled(*ty)).collect();
+        if settled
+            .iter()
+            .any(|ty| matches!(self.representative(*ty), Ty::GenVar(_) | Ty::IntVar(_) | Ty::FloatVar(_)))
+        {
+            return Ok(None);
+        }
+        match self.instantiate_checked(def, &settled, span) {
+            Some(clone) => Ok(Some(clone)),
+            None => Err(()),
+        }
+    }
+
+    /// The names a generic function declares, for a diagnostic that has to say
+    /// which parameter nothing settled.
+    fn params_named(&self, def: DefId) -> Vec<String> {
+        self.res.params(def).iter().map(|param| param.name.clone()).collect()
+    }
+
+    /// Whether an argument is written as the name of a generic function, the one
+    /// expression a call's `Fn(..)` bound has to instantiate.
+    fn names_generic_fn(&mut self, arg: &ExprTree) -> bool {
+        let ExprKind::Path(payload) = &arg.kind else { return false };
+        let PathExpr { segments, span } = &**payload;
+        let def = match segments.as_slice() {
+            [name] => self.lookup_value(name),
+            _ => self.try_value_path(segments, *span),
+        };
+        def.is_some_and(|def| self.res.sig(def).is_some() && !self.res.params(def).is_empty())
+    }
+
+    /// The sentence a generic function's item gets where the position's signature
+    /// is not the one it declares: rustc's E0308, worded as the same mismatch a
+    /// non-generic item's address is refused with.
+    fn fn_item_mismatch(&mut self, pin: &FnSig, shape: &FnSig, name: &str, span: Span) {
+        let spell = |sig: &FnSig, checker: &mut Self| -> String {
+            let params: Vec<String> = sig.params.iter().map(|ty| checker.ty_text(*ty)).collect();
+            format!("fn({}) -> {}", params.join(", "), checker.ty_text(sig.ret))
+        };
+        let wanted = spell(pin, self);
+        let declared = spell(shape, self);
+        self.diags.error(
+            Code::TYPE_MISMATCH,
+            span,
+            format!("mismatched types: expected fn pointer `{wanted}`, found the function `{name}` with `{declared}`"),
+        );
     }
 
     /// The signature an expression of this type must have to be usable as a
@@ -36786,12 +36903,21 @@ self.function_item_of(segments)
                             // item is a function pointer, which this build refuses by
                             // name. `m::S` and `S` therefore answer the same thing.
                             if self.res.adt(value).is_none() && self.res.sig(value).is_some() {
-                                // `m::helper` as a value: the function itself, unless it
-                                // is generic — one address cannot stand for every
-                                // instantiation.
+                                // `m::helper` as a value: the function itself, or —
+                                // where it is generic — the instantiation the expected
+                                // type names, exactly as the bare spelling reads it.
                                 if !self.res.params(value).is_empty() {
-                                    refusal(self.diags, span, &format!("a generic function used as a value (`{}`)", segments.join("::")));
-                                    return Err(());
+                                    match self.instantiated_fn_item(value, expected, span) {
+                                        Ok(Some(clone)) => {
+                                            return Ok(TExpr { ty: Ty::FnItem(clone), span, kind: TExprKind::FnItem(clone) });
+                                        }
+                                        Ok(None) => {
+                                            let params = self.params_named(value);
+                                            refusal_unpinned(self.diags, span, &segments.join("::"), &params);
+                                            return Err(());
+                                        }
+                                        Err(()) => return Err(()),
+                                    }
                                 }
                                 return Ok(TExpr { ty: Ty::FnItem(value), span, kind: TExprKind::FnItem(value) });
                             }
@@ -37093,22 +37219,30 @@ self.function_item_of(segments)
                     } else if let Some(def) = self
                         .lookup_value(&name)
                         .filter(|def| self.res.sig(*def).is_some())
-                        .filter(|def| {
-                            let generic = !self.res.params(*def).is_empty();
-                            if generic {
-                                refusal(
-                                    self.diags,
-                                    span,
-                                    &format!("a generic function used as a value (`{name}`)"),
-                                );
-                                self.suppressed = true;
-                            }
-                            !generic
-                        })
+                        .filter(|def| self.res.params(*def).is_empty())
                     {
                         // `let f = helper;` — a function item used as a value. Its
                         // type is the function's own and its value is its address.
                         (Ty::FnItem(def), TExprKind::FnItem(def))
+                    } else if let Some(def) = self
+                        .lookup_value(&name)
+                        .filter(|def| self.res.sig(*def).is_some())
+                    {
+                        // `let f: fn(u32) -> u32 = generic_fn;` — a generic function
+                        // whose instantiation the expected type names. One address
+                        // is one instantiation's, so a position that pins every
+                        // parameter takes that address and a position that pins none
+                        // is rustc's `type annotations needed` rather than a value
+                        // this build invents.
+                        match self.instantiated_fn_item(def, expected, span) {
+                            Ok(Some(clone)) => (Ty::FnItem(clone), TExprKind::FnItem(clone)),
+                            Ok(None) => {
+                                let params = self.params_named(def);
+                                refusal_unpinned(self.diags, span, &name, &params);
+                                return Err(());
+                            }
+                            Err(()) => return Err(()),
+                        }
                     } else if let Some(value) = self.const_param_value(&name) {
                         // `N` as a value: the instantiation's own constant, of the
                         // type the parameter declared (`usize` for a length,
