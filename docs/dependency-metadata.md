@@ -137,7 +137,12 @@ not have. Signatures stay out, so a call through a binding the dependent *writes
 still the local impl's, and a call into the dependency's own impl through a generic
 method stays refused by name. A `reexport` record is a path a `pub use` created, with the path the crate
 itself knows the item by — a dependent may spell either, and the writer emits one
-only when the thing it names is carried. A `macro` record is a `#[macro_export]`
+only when the thing it names is carried. A `reexport` whose target starts with `::`
+names an item the **compiler ships**: the image cannot carry that declaration, but
+every crate this build compiles is spliced with the same surface, so the record
+carries the absolute path and the dependent walks it in its own tree. That is what
+makes a dependency's `pub use std::result::Result` nameable through the crate that
+re-exported it — serde_core's `__private::Result` is exactly that spelling. A `macro` record is a `#[macro_export]`
 name and nothing else, because a macro's tokens are not a type or an item.
 
 A `withheld` record is the opposite of a carried item: a public name the crate
