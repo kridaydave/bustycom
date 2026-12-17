@@ -566,6 +566,11 @@ pub enum TExprKind {
     /// buffer first when it is full. The same three words a `Vec` is.
     StringPushStr { base: TPlace, value: Box<TExpr> },
     StringPushChar { base: TPlace, value: Box<TExpr> },
+    /// `words[0].push_str(t)` / `words[0].push(c)`: the same two words appended
+    /// where the element sits. An indexed element is not a place this build
+    /// projects into, so the three words are reached through the element's own
+    /// address — bounds-checked as a read is — rather than through a place.
+    StringPushAtIndex { base: TPlace, index: Box<TExpr>, value: Box<TExpr>, ch: bool },
     /// `s.insert(at, c)`: the bytes from `at` moved right by the scalar's width
     /// and the scalar encoded into the hole. `at` is a byte offset that must be
     /// a character boundary; the check is the code generator's, because it is a
@@ -2435,6 +2440,11 @@ fn shift_expr(expr: &mut TExpr) {
         TExprKind::StringFrom(inner) | TExprKind::StringWithCapacity(inner) | TExprKind::OsStrFromBytes { bytes: inner, .. } => shift_expr(inner),
         TExprKind::StringPushStr { base, value } | TExprKind::StringPushChar { base, value } => {
             shift_place(base);
+            shift_expr(value);
+        }
+        TExprKind::StringPushAtIndex { base, index, value, .. } => {
+            shift_place(base);
+            shift_expr(index);
             shift_expr(value);
         }
         TExprKind::StringInsert { base, at, value } => {
@@ -19864,36 +19874,37 @@ self.is_place(base)
                         // writes through the reference, whose mutability the place
                         // walk reads from the `Deref` projection rather than from the
                         // binding.
+                        let ch = name == "push";
+                        // `words[0].push_str(..)` takes its receiver by `&mut`, and
+                        // an indexed element is not a place this build projects into
+                        // — the index carries a bounds check, which a projection
+                        // cannot. It is the same three words written where the
+                        // element sits, reached through the element's address.
+                        if view_of(&receiver_expr).is_none() {
+                            if let ExprKind::Index { base, index } = &receiver.kind {
+                                let (base, index) = self.indexed_write_base(base, index, span)?;
+                                let value = self.string_push_value(ch, &args[0], span)?;
+                                return Ok(TExpr {
+                                    ty: Ty::Unit,
+                                    span,
+                                    kind: TExprKind::StringPushAtIndex {
+                                        base,
+                                        index: Box::new(index),
+                                        value: Box::new(value),
+                                        ch,
+                                    },
+                                });
+                            }
+                        }
                         let place = match view_of(&receiver_expr) {
                             Some(place) => place,
                             None => self.check_place(receiver)?.0,
                         };
                         self.check_place_can_write(&place, span, false)?;
-                        let pushed = match name {
-                            "push_str" => {
-                                let value = self.str_arg(&args[0], span)?;
-                                if self.representative(value.ty) != Ty::Str {
-                                    self.diags.error(
-                                        Code::TYPE_MISMATCH,
-                                        span,
-                                        format!("mismatched types: expected `&str`, found `{}`", self.shown(value.ty)),
-                                    );
-                                    return Err(());
-                                }
-                                TExprKind::StringPushStr { base: place, value: Box::new(value) }
-                            }
-                            _ => {
-                                let value = self.check_expr(&args[0], Some(Ty::Char))?;
-                                if self.representative(value.ty) != Ty::Char {
-                                    self.diags.error(
-                                        Code::TYPE_MISMATCH,
-                                        span,
-                                        format!("mismatched types: expected `char`, found `{}`", self.shown(value.ty)),
-                                    );
-                                    return Err(());
-                                }
-                                TExprKind::StringPushChar { base: place, value: Box::new(value) }
-                            }
+                        let value = self.string_push_value(ch, &args[0], span)?;
+                        let pushed = match ch {
+                            false => TExprKind::StringPushStr { base: place, value: Box::new(value) },
+                            true => TExprKind::StringPushChar { base: place, value: Box::new(value) },
                         };
                         return Ok(TExpr { ty: Ty::Unit, span, kind: pushed });
                     }
@@ -22802,6 +22813,46 @@ self.is_place(base)
         Ok(TExpr { ty: output, span, kind: TExprKind::Deref(Box::new(call)) })
     }
 
+    /// The sequence place and the `usize` index a write through an index names —
+    /// `words[0]` in `words[0].push_str(..)`. The place has to be writable: rustc
+    /// reports a `&mut` borrow of a frozen binding as `E0596`, which is the
+    /// `writing: false` form of the check.
+    fn indexed_write_base(&mut self, base: &ExprTree, index: &ExprTree, span: Span) -> Result<(TPlace, TExpr), ()> {
+        let (place, _, _) = self.check_index_base(base, span)?;
+        self.check_place_can_write(&place, span, false)?;
+        let index_ty = Ty::Int(IntTy::Usize);
+        let index = self.check_expr(index, Some(index_ty))?;
+        let index = self.coerce(span, index_ty, index)?;
+        Ok((place, index))
+    }
+
+    /// The argument of `s.push_str(t)` / `s.push(c)`: the text of a `&str`, or one
+    /// scalar, refused with rustc's own mismatch when it is neither.
+    fn string_push_value(&mut self, ch: bool, arg: &ExprTree, span: Span) -> Result<TExpr, ()> {
+        if ch {
+            let value = self.check_expr(arg, Some(Ty::Char))?;
+            if self.representative(value.ty) != Ty::Char {
+                self.diags.error(
+                    Code::TYPE_MISMATCH,
+                    span,
+                    format!("mismatched types: expected `char`, found `{}`", self.shown(value.ty)),
+                );
+                return Err(());
+            }
+            return Ok(value);
+        }
+        let value = self.str_arg(arg, span)?;
+        if self.representative(value.ty) != Ty::Str {
+            self.diags.error(
+                Code::TYPE_MISMATCH,
+                span,
+                format!("mismatched types: expected `&str`, found `{}`", self.shown(value.ty)),
+            );
+            return Err(());
+        }
+        Ok(value)
+    }
+
     /// The place an index reads and the element type it produces.
     fn check_index_base(&mut self, base: &ExprTree, span: Span) -> Result<(TPlace, ElemTy, Ty), ()> {
         if !self.is_place(base) {
@@ -25145,6 +25196,34 @@ self.is_place(base)
                         let ty = self.expect(span, to, expected)?;
                         return Ok(Some(TExpr { ty, ..data }));
                     }
+                    // `&str` is the same two words a slice is — a pointer to the
+                    // bytes and their count — so `s.as_ptr()` is the data word,
+                    // which is rustc's answer byte for byte. `str::as_mut_ptr`
+                    // reaches the same word: the pointer is not the write.
+                    Ty::Str | Ty::StrMut => {
+                        let read = TExpr { ty, span: receiver.span, kind: TExprKind::Read { place } };
+                        let to = Ty::RawPtr { elem: ElemTy::Int(IntTy::U8), mutable };
+                        let data = TExpr { ty: to, span, kind: TExprKind::SliceDataPtr { value: Box::new(read) } };
+                        let ty = self.expect(span, to, expected)?;
+                        return Ok(Some(TExpr { ty, ..data }));
+                    }
+                    // A vector's buffer is the first of its three words, and a
+                    // `String`'s is the same word over `u8`: `v.as_ptr()` is the
+                    // data word of the pair a slice's fat pointer holds.
+                    Ty::Vec { elem } => {
+                        let read = TExpr { ty, span: receiver.span, kind: TExprKind::Read { place } };
+                        let to = Ty::RawPtr { elem, mutable };
+                        let data = TExpr { ty: to, span, kind: TExprKind::SliceDataPtr { value: Box::new(read) } };
+                        let ty = self.expect(span, to, expected)?;
+                        return Ok(Some(TExpr { ty, ..data }));
+                    }
+                    Ty::String => {
+                        let read = TExpr { ty, span: receiver.span, kind: TExprKind::Read { place } };
+                        let to = Ty::RawPtr { elem: ElemTy::Int(IntTy::U8), mutable };
+                        let data = TExpr { ty: to, span, kind: TExprKind::SliceDataPtr { value: Box::new(read) } };
+                        let ty = self.expect(span, to, expected)?;
+                        return Ok(Some(TExpr { ty, ..data }));
+                    }
                     // `MaybeUninit<T>`'s own two: the address of its one field.
                     // A `*const T` over the type parameter is a shape no
                     // signature in the prelude can spell, so the checker reads
@@ -25193,6 +25272,21 @@ self.is_place(base)
         }
         let value = self.check_expr(receiver, None)?;
         if let Ty::Slice { elem, .. } = self.representative(value.ty) {
+            let to = Ty::RawPtr { elem, mutable };
+            let data = TExpr { ty: to, span, kind: TExprKind::SliceDataPtr { value: Box::new(value) } };
+            let ty = self.expect(span, to, expected)?;
+            return Ok(Some(TExpr { ty, ..data }));
+        }
+        // A `&str`, a `Vec<T>` or a `String` that is not a place is a pair or a
+        // triple this expression already computed — a call's answer, a string
+        // literal — and its buffer is the same word the place arm reads.
+        let sequence = match self.representative(value.ty) {
+            Ty::Str | Ty::StrMut => Some(ElemTy::Int(IntTy::U8)),
+            Ty::Vec { elem } => Some(elem),
+            Ty::String => Some(ElemTy::Int(IntTy::U8)),
+            _ => None,
+        };
+        if let Some(elem) = sequence {
             let to = Ty::RawPtr { elem, mutable };
             let data = TExpr { ty: to, span, kind: TExprKind::SliceDataPtr { value: Box::new(value) } };
             let ty = self.expect(span, to, expected)?;
@@ -40806,6 +40900,10 @@ impl Finalize<'_> {
             TExprKind::StringWithCapacity(inner) => self.expr(inner, false),
             TExprKind::OsStrFromBytes { bytes, .. } => self.expr(bytes, false),
             TExprKind::StringPushStr { value, .. } | TExprKind::StringPushChar { value, .. } => {
+                self.expr(value, false)
+            }
+            TExprKind::StringPushAtIndex { index, value, .. } => {
+                self.expr(index, false);
                 self.expr(value, false)
             }
             TExprKind::StringInsert { at, value, .. } => {
