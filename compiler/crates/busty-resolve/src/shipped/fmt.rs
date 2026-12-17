@@ -47,4 +47,34 @@ pub(super) fn locate(store: &Store, res: &Resolution, out: &mut Builtins) {
     out.char_width_utf8 = value(store, res, &["core", "char_pred", "len_utf8"]);
     out.char_width_utf16 = value(store, res, &["core", "char_pred", "len_utf16"]);
     out.char_digit = value(store, res, &["core", "char_pred", "to_digit"]);
+    // The class predicates, by rustc's own names. `value` answers `None` for a
+    // crate whose demand never spliced `core::char_pred`, which is the same
+    // answer a name the build does not carry gets.
+    for name in CHAR_PREDICATES {
+        if let Some(def) = value(store, res, &["core", "char_pred", name]) {
+            out.char_preds.push((name, def));
+        }
+    }
 }
+
+/// The `char` class predicates the floor declares in `core::char_pred`, in
+/// rustc's spelling. A name here is a function item a program can call or
+/// carry, which is what `s.contains(char::is_whitespace)` reads.
+const CHAR_PREDICATES: [&str; 16] = [
+    "is_whitespace",
+    "is_control",
+    "is_alphanumeric",
+    "is_lowercase",
+    "is_uppercase",
+    "is_ascii",
+    "is_ascii_digit",
+    "is_ascii_alphabetic",
+    "is_ascii_alphanumeric",
+    "is_ascii_lowercase",
+    "is_ascii_uppercase",
+    "is_ascii_whitespace",
+    "is_ascii_control",
+    "is_ascii_punctuation",
+    "is_ascii_hexdigit",
+    "is_ascii_graphic",
+];
