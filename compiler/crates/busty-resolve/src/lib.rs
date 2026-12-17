@@ -3005,24 +3005,45 @@ impl Resolution {
         if let Some((receiver, _, _)) = trait_member_signature(store, self, &decl, item) {
             return Some(receiver);
         }
-        if !self.foreign_member_required(trait_def, item) {
-            return None;
-        }
-        self.methods
-            .iter()
-            .find(|method| method.trait_def == Some(trait_def) && method.name == item)
-            .map(|method| method.receiver)
+        self.foreign_member_row(trait_def, item).map(|method| method.receiver)
     }
 
-    /// Whether a dependency's declaration of `trait_def` *requires* `item`: it
-    /// writes the name and provides no body for it, so the call that runs is an
-    /// impl's and that impl's row is what a dependent reaches. A member the
-    /// declaration gives a body is the declaration's own, and a call to one is
-    /// still refused by name — the same stated limit as its missing signature.
-    pub fn foreign_member_required(&self, trait_def: DefId, item: &str) -> bool {
+    /// The carried `impl` row that answers for `item`, when `trait_def` is a
+    /// dependency's declaration. A member the declaration *requires* is answered by
+    /// any impl the image carries; one it gives a body to is answered only by an
+    /// impl that writes its own — an overriding row — because a default's body is
+    /// the declaration's and this image carries no symbol for one.
+    fn foreign_member_row(&self, trait_def: DefId, item: &str) -> Option<&Method> {
+        if !self.foreign_member_declared(trait_def, item) {
+            return None;
+        }
+        let provided = self
+            .trait_of(trait_def)
+            .and_then(|decl| decl.foreign_members.as_ref())
+            .is_some_and(|members| members.provided.iter().any(|name| name == item));
+        self.methods.iter().find(|method| {
+            method.trait_def == Some(trait_def)
+                && method.name == item
+                && !(provided && method.provided.is_some())
+        })
+    }
+
+    /// Whether a dependency's declaration of `trait_def` writes `item`, required or
+    /// provided: the name exists in the trait, and a refusal that says otherwise is
+    /// a claim about the wrong thing.
+    pub fn foreign_member_declared(&self, trait_def: DefId, item: &str) -> bool {
         let Some(decl) = self.trait_of(trait_def) else { return false };
         let Some(members) = decl.foreign_members.as_ref() else { return false };
-        members.methods.iter().any(|name| name == item) && !members.provided.iter().any(|name| name == item)
+        members.methods.iter().any(|name| name == item)
+    }
+
+    /// Whether some carried `impl` gives `item` a body a dependent can call: an
+    /// impl of a required member, or the override of a provided one. A provided
+    /// member no impl overrides has none — its body is the declaration's, and the
+    /// image carries no symbol for it — so `Trait::method(…)` over one is refused
+    /// by that limit rather than as a name that does not exist.
+    pub fn foreign_member_carried(&self, trait_def: DefId, item: &str) -> bool {
+        self.foreign_member_row(trait_def, item).is_some()
     }
 
     /// What a subject yields under `IntoIterator`, for the shapes this build's `for`
