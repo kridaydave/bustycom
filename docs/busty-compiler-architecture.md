@@ -481,14 +481,21 @@ What that requires, minimally:
 - **naming**: `lib{name}{extra}.rlib`, `lib{name}{extra}.rmeta`, the bare binary,
   and the `.d` beside them — with `-C extra-filename` applied, or cargo looks for a
   file nobody wrote;
-- **`--extern name=path`**: decoded lazily, per touched image;
+- **`--extern name=path`**: decoded lazily, per touched image. `--extern
+  proc_macro`, which cargo writes with no path at all for a `--crate-type
+  proc-macro` build, names the one sysroot crate this build splices into the crate
+  that declares it, so it names no file and is read as already present;
 - **diagnostics**: `--error-format=json` with `code.code`, `level`, `spans` and
   `rendered`, because cargo classifies on the code and never on prose;
 - **`--cfg` and `--check-cfg`**: `--cfg` feeds `cfg!` and `#[cfg]` evaluation;
   `--check-cfg` is accepted (we emit no unexpected-cfg lint);
 - **`-C`**: `opt-level`, `debuginfo`, `codegen-units`, `debug-assertions`,
   `overflow-checks`, `panic`, `metadata`, `extra-filename`, `linker`,
-  `link-arg`, `target-feature`/`target-cpu` (recorded, applied by LLVM);
+  `link-arg`, `target-feature`/`target-cpu` (recorded, applied by LLVM), and
+  `prefer-dynamic` — the one flag rustc takes with no value, which cargo writes
+  that way for every `proc-macro` crate and which this build reads as a link
+  preference it has nothing to apply: there is no dylib of the runtime to prefer,
+  so the artifact is the static link, which is rustc's own fallback for the flag;
 - **`-L`, `-l`**: dependency paths and native libraries, from build scripts;
 - **`--print`**: `file-names` and `cfg`;
 - **build scripts**: cargo compiles them with the same `RUSTC` and runs the
