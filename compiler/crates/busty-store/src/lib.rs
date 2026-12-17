@@ -720,6 +720,16 @@ pub enum Intrinsic {
     /// in the ring owns nothing, so the ring's own free overtakes no buffer.
     /// Appended after `BTreeValTake`.
     DequeTake,
+    /// `Formatter`-internal: note that an argument's own `Display`/`Debug` body
+    /// answered `Err`, so the sink takes no further bytes and `format_args!`'s
+    /// value reports the failure. rustc's formatter carries the same fact as the
+    /// `Err` each write hands back; here the writes are leaves that answer
+    /// nothing, so the sink is where the word lives.
+    Fail,
+    /// `Formatter`-internal: whether a `Display`/`Debug` body has answered `Err`
+    /// at this formatter — the flag `Arguments` carries and `Write::write_fmt`
+    /// answers with `Result::Err`.
+    Failed,
 }
 
 impl Intrinsic {

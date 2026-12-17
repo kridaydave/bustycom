@@ -2258,6 +2258,11 @@ pub enum FmtTarget {
     Stderr,
     /// `format!`: an in-memory buffer, returned as a `String`.
     Buffer,
+    /// `format_args!`: the same buffer, wrapped as `core::fmt::Arguments` — with
+    /// the one fact the buffer does not carry, whether a `Display` impl answered
+    /// `Err` while it was being filled, which `fmt::write` answers as its
+    /// `Result`.
+    Args,
     /// `panic!`: a fresh stderr sink, then exit(101).
     Panic,
     /// `write!` / `writeln!`: an existing `&mut Formatter`.
@@ -12361,9 +12366,10 @@ fn expand_macro(
         "format" => (FmtTarget::Buffer, false),
         // `format_args!` is `format!`'s text wrapped in the type every `write!`
         // and `Display` impl carries: the buffer is taken exactly as `format!` takes
-        // it, and the call below wraps it. The formatting is eager here, and the
-        // value owns its text — the corpus README names both.
-        "format_args" => (FmtTarget::Buffer, false),
+        // it, and the target differs only in the value that is built from it. The
+        // formatting is eager here, and the value owns its text — the corpus README
+        // names both.
+        "format_args" => (FmtTarget::Args, false),
         "panic" => (FmtTarget::Panic, true),
         "write" | "writeln" => {
             let Some(writer) = first else {
@@ -12404,23 +12410,7 @@ fn expand_macro(
     if newline {
         pieces.push(FmtPiece::Lit("\n".to_owned()));
     }
-    let built = ExprKind::Fmt(Box::new(FmtExpr { target, pieces, specs }));
-    if name == "format_args" {
-        // The buffer `format!` produces, wrapped in the type `Display` and
-        // `write!` read: `core::fmt::Arguments::new(format!(…))`.
-        return Some(ExprKind::Call(Box::new(CallExpr {
-            callee: vec![
-                "core".to_owned(),
-                "fmt".to_owned(),
-                "Arguments".to_owned(),
-                "new".to_owned(),
-            ],
-            callee_span: span,
-            type_args: Vec::new(),
-            args: vec![ExprTree { span, kind: built }],
-        })));
-    }
-    Some(built)
+    Some(ExprKind::Fmt(Box::new(FmtExpr { target, pieces, specs })))
 }
 
 /// What a compile-time literal macro folded to.
