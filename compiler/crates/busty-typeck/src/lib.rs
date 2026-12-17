@@ -8953,10 +8953,8 @@ impl<'a> Checker<'a> {
             ExprKind::Unary(UnOp::Deref, inner) => self.is_place(inner),
             // A name this body does not declare but the body around it does is a
             // capture, and a capture is a place: `p.x` inside a closure reads a
-            // field rather than moving the whole struct. A path writing type
-            // arguments names a function item's instantiation, which is a value
-            // and not a place.
-            ExprKind::Path(payload) if payload.segments.len() == 1 && payload.type_args.is_empty() => {
+            // field rather than moving the whole struct.
+            ExprKind::Path(payload) if payload.segments.len() == 1 => {
                 let segments = &payload.segments;
                 self.lookup_local(&segments[0]).is_some() || self.captured_name(&segments[0])
             }
@@ -14995,7 +14993,9 @@ self.is_place(base)
             return Ok(());
         }
         let name = segments.last().cloned().unwrap_or_default();
-        if segments.len() == 1 && self.lookup_local(&name).is_some() {
+        // A closure body reads a name of the body around it as a capture, and a
+        // capture is a local: `let c = || &f::<u8>;` is the same E0109.
+        if segments.len() == 1 && (self.lookup_local(&name).is_some() || self.captured_name(&name)) {
             self.diags.error(
                 Code::TYPE_ARGS_ON_A_LOCAL,
                 span,
