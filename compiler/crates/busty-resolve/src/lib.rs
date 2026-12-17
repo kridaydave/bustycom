@@ -8155,6 +8155,33 @@ fn bind_extern_crates(
 /// A type the image names but this pass cannot represent is a refusal with the
 /// record quoted: compiling against half an image would resolve a call the
 /// dependency's API does not have.
+/// A signature the image published and this pass cannot spell — `proc-macro2`'s
+/// `Span::unwrap` over `proc_macro::Span`, or `Ident::cmp` over
+/// `core::cmp::Ordering` in a dependent that never wrote `cmp` and so never
+/// demanded the floor fragment that carries it.
+///
+/// The item is **withheld**, which is the policy the writer already applies to a
+/// signature it cannot write, and a dependent that *names* it is refused by name
+/// through the withheld table rather than bound to nothing. Refusing the whole
+/// dependent here instead let one unspellable name in a dependency stop a crate that
+/// never calls it: five of them stopped `quote` at its import line.
+fn withhold_unspellable(
+    diags: &mut Diags,
+    withheld: &mut Vec<(String, busty_meta::MetaShape)>,
+    krate: &str,
+    path: String,
+    spelled: String,
+) {
+    diags.push(busty_diag::Diagnostic::warning(
+        Some(Code::UNSUPPORTED),
+        Span::DUMMY,
+        format!(
+            "`{krate}` exports `{path}`, whose signature names `{spelled}`, a type this build cannot spell here: the item is withheld, and a dependent that names it is refused by name"
+        ),
+    ));
+    withheld.push((path, busty_meta::MetaShape::Unspellable));
+}
+
 fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, diags: &mut Diags) {
     for (addressed_as, krate) in &externs.crates {
         // The name the dependent spells. `--extern other=libdep.rlib` renames the
@@ -8315,6 +8342,12 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
         // layout; the defs those make are registered once these loops are done,
         // because registering one borrows the resolver this walk is reading.
         let mut opaques = Opaques::default();
+        // The signatures this pass cannot spell. The writer's own policy for one it
+        // cannot *write* is to withhold the item and warn; the reader mirrors that
+        // here instead of refusing the whole dependent, because a dependent that
+        // never names the item is a program rustc compiles. `quote` stopped at its
+        // import line on five such names in `proc-macro2` alone.
+        let mut unspellable: Vec<(String, busty_meta::MetaShape)> = Vec::new();
         for structure in &krate.structs {
             let Some(def) = adts.get(&structure.path).copied() else { continue };
             let mut variants: Vec<VariantDef> = Vec::new();
@@ -8431,15 +8464,12 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
             }
             let ret = resolve_meta_ty(store, &function.ret, &adts, &mut opaques);
             if failed.is_some() || ret.is_none() {
-                diags.error(
-                    Code::UNSUPPORTED,
-                    Span::DUMMY,
-                    format!(
-                        "the metadata of `{}` gives `{}` a signature this build cannot represent: `{}`",
-                        krate.name,
-                        function.path,
-                        failed.unwrap_or_else(|| function.ret.encode())
-                    ),
+                withhold_unspellable(
+                    diags,
+                    &mut unspellable,
+                    &krate.name,
+                    function.path.clone(),
+                    failed.unwrap_or_else(|| function.ret.encode()),
                 );
                 continue;
             }
@@ -8465,13 +8495,12 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
         // exists does not — a statement about this build, not about the program.
         for method in &krate.methods {
             let Some(adt) = adts.get(&method.ty).copied() else {
-                diags.error(
-                    Code::UNSUPPORTED,
-                    Span::DUMMY,
-                    format!(
-                        "the metadata of `{}` gives a method to `{}`, which its own struct records do not carry",
-                        krate.name, method.ty
-                    ),
+                withhold_unspellable(
+                    diags,
+                    &mut unspellable,
+                    &krate.name,
+                    format!("{}::{}", method.ty, method.name),
+                    method.ty.clone(),
                 );
                 continue;
             };
@@ -8488,16 +8517,12 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
             }
             let ret = resolve_meta_ty(store, &method.ret, &adts, &mut opaques);
             if failed.is_some() || ret.is_none() {
-                diags.error(
-                    Code::UNSUPPORTED,
-                    Span::DUMMY,
-                    format!(
-                        "the metadata of `{}` gives `{}::{}` a signature this build cannot represent: `{}`",
-                        krate.name,
-                        method.ty,
-                        method.name,
-                        failed.unwrap_or_else(|| method.ret.encode())
-                    ),
+                withhold_unspellable(
+                    diags,
+                    &mut unspellable,
+                    &krate.name,
+                    format!("{}::{}", method.ty, method.name),
+                    failed.unwrap_or_else(|| method.ret.encode()),
                 );
                 continue;
             }
@@ -8714,13 +8739,12 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
         // trait's impl of it) exactly where this crate's own `impl` would put it.
         for constant in &krate.assoc_consts {
             let Some(self_ty) = extern_self_ty(&constant.ty, &adts) else {
-                diags.error(
-                    Code::UNSUPPORTED,
-                    Span::DUMMY,
-                    format!(
-                        "the metadata of `{}` gives a constant to `{}`, which its own records do not carry",
-                        krate.name, constant.ty
-                    ),
+                withhold_unspellable(
+                    diags,
+                    &mut unspellable,
+                    &krate.name,
+                    format!("{}::{}", constant.ty, constant.name),
+                    constant.ty.clone(),
                 );
                 continue;
             };
@@ -8786,13 +8810,12 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
         }
         for method in &krate.trait_methods {
             let Some(self_ty) = extern_self_ty(&method.self_ty, &adts) else {
-                diags.error(
-                    Code::UNSUPPORTED,
-                    Span::DUMMY,
-                    format!(
-                        "the metadata of `{}` gives a method to `{}`, which its own records do not carry",
-                        krate.name, method.self_ty
-                    ),
+                withhold_unspellable(
+                    diags,
+                    &mut unspellable,
+                    &krate.name,
+                    format!("{}::{}", method.self_ty, method.name),
+                    method.self_ty.clone(),
                 );
                 continue;
             };
@@ -8820,16 +8843,12 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
             }
             let ret = resolve_meta_ty(store, &method.ret, &adts, &mut opaques);
             if failed.is_some() || ret.is_none() {
-                diags.error(
-                    Code::UNSUPPORTED,
-                    Span::DUMMY,
-                    format!(
-                        "the metadata of `{}` gives `{}::{}` a signature this build cannot represent: `{}`",
-                        krate.name,
-                        method.self_ty,
-                        method.name,
-                        failed.unwrap_or_else(|| method.ret.encode())
-                    ),
+                withhold_unspellable(
+                    diags,
+                    &mut unspellable,
+                    &krate.name,
+                    format!("{}::{}", method.self_ty, method.name),
+                    failed.unwrap_or_else(|| method.ret.encode()),
                 );
                 continue;
             }
@@ -8897,7 +8916,7 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
         res.extern_images.push(ExternImage {
             krate: krate.name.clone(),
             root,
-            withheld: krate.opaque.iter().map(|item| (item.path.clone(), item.shape)).collect(),
+            withheld: krate.opaque.iter().map(|item| (item.path.clone(), item.shape)).chain(unspellable).collect(),
             macros: krate.macros.iter().map(|mac| (mac.name.clone(), !mac.body.is_empty())).collect(),
         });
     }
