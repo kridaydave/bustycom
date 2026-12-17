@@ -35,13 +35,23 @@ struct Doc {
     tags: Vec<String>,
 }
 
-fn table(entries: &[(&str, u64)]) -> BTreeMap<String, u64> {
+fn ab() -> BTreeMap<String, u64> {
     let mut map: BTreeMap<String, u64> = BTreeMap::new();
-    let mut at: usize = 0;
-    while at < entries.len() {
-        map.insert(String::from(entries[at].0), entries[at].1);
-        at = at + 1;
-    }
+    map.insert(String::from("alpha"), 1);
+    map.insert(String::from("beta"), 2);
+    map
+}
+
+fn ba() -> BTreeMap<String, u64> {
+    let mut map: BTreeMap<String, u64> = BTreeMap::new();
+    map.insert(String::from("beta"), 2);
+    map.insert(String::from("alpha"), 1);
+    map
+}
+
+fn abc() -> BTreeMap<String, u64> {
+    let mut map = ab();
+    map.insert(String::from("gamma"), 3);
     map
 }
 
@@ -58,16 +68,13 @@ fn doc_hash(doc: &Doc) -> u64 {
 }
 
 fn main() {
-    let forward = table(&[("alpha", 1), ("beta", 2)]);
-    let backward = table(&[("beta", 2), ("alpha", 1)]);
-    println!("{}", map_hash(&forward));
-    println!("{}", map_hash(&backward));
-    println!("{}", map_hash(&forward) == map_hash(&backward));
-
-    let doc = Doc { fields: table(&[("alpha", 1), ("beta", 2)]), tags: vec![String::from("one")] };
-    let other = Doc { fields: table(&[("beta", 2), ("alpha", 1)]), tags: vec![String::from("one")] };
-    let longer = Doc { fields: table(&[("alpha", 1), ("beta", 2), ("gamma", 3)]), tags: vec![String::from("one")] };
-    let retagged = Doc { fields: table(&[("alpha", 1), ("beta", 2)]), tags: vec![String::from("two")] };
+    let doc = Doc { fields: ab(), tags: vec![String::from("one")] };
+    let other = Doc { fields: ba(), tags: vec![String::from("one")] };
+    let longer = Doc { fields: abc(), tags: vec![String::from("one")] };
+    let retagged = Doc { fields: ab(), tags: vec![String::from("two")] };
+    println!("{}", map_hash(&ab()));
+    println!("{}", map_hash(&ba()));
+    println!("{}", map_hash(&ab()) == map_hash(&ba()));
     println!("{}", doc_hash(&doc));
     println!("{}", doc_hash(&doc) == doc_hash(&other));
     println!("{}", doc_hash(&doc) == doc_hash(&longer));
