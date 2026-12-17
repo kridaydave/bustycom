@@ -357,6 +357,7 @@ impl<'a> CodegenItem<'a> {
                         continue;
                     }
                     Statement::Dedup { .. } => continue,
+                    Statement::VecDrain { .. } => continue,
                     Statement::ElementMove { from, to, .. } => {
                         if let Operand::FnAddr(def) = from {
                             addressed.push(*def);
@@ -1874,6 +1875,11 @@ impl LlvmBackend {
                         }
                         uses_elem_eq = true;
                     }
+                    Statement::VecDrain { .. } => {
+                        if !needed_libc.contains(&"llvm.memmove") {
+                            needed_libc.push("llvm.memmove");
+                        }
+                    }
                     Statement::ElementMove { .. } => {
                         if !needed_libc.contains(&"llvm.memmove") {
                             needed_libc.push("llvm.memmove");
@@ -1902,6 +1908,7 @@ impl LlvmBackend {
                     | Statement::Truncate { .. }
                     | Statement::Dedup { .. }
                     | Statement::ElementMove { .. }
+                    | Statement::VecDrain { .. }
                     | Statement::ElementDrop { .. }
                     | Statement::SetVecLen { .. } => continue,
                     Statement::Store { .. }
@@ -2995,6 +3002,10 @@ impl LlvmBackend {
                     }
                     Statement::ElementMove { base, from, to, elem } => {
                         emit_vec_element_move(item, base, from, to, *elem, &mut temps, &mut ir)?;
+                        continue;
+                    }
+                    Statement::VecDrain { base, dest, elem } => {
+                        emit_vec_drain(item, base, dest, *elem, &mut temps, &mut ir)?;
                         continue;
                     }
                     Statement::ElementDrop { base, index, elem } => {
@@ -4942,6 +4953,18 @@ impl LlvmBackend {
                                         let (value, _) = value_of(item, &args[0], &mut temps, &mut ir)?;
                                         ir.push_str(&format!("  call void @busty_fmt_flush(ptr {value})\n"));
                                     }
+                                    Intrinsic::Fail => {
+                                        let (value, _) = value_of(item, &args[0], &mut temps, &mut ir)?;
+                                        ir.push_str(&format!("  call void @busty_fmt_fail(ptr {value})\n"));
+                                    }
+                                    Intrinsic::Failed => {
+                                        let (value, _) = value_of(item, &args[0], &mut temps, &mut ir)?;
+                                        let temp = temps.next();
+                                        ir.push_str(&format!("  %{temp} = call i1 @busty_fmt_failed(ptr {value})\n"));
+                                        if !irwrite::is_void(item, dest_ty) {
+                                            ir.push_str(&format!("  store i1 %{temp}, ptr %l{}\n", dest.0));
+                                        }
+                                    }
                                     Intrinsic::Close => {
                                         let (value, _) = value_of(item, &args[0], &mut temps, &mut ir)?;
                                         ir.push_str(&format!("  call void @busty_fmt_close(ptr {value})\n"));
@@ -5381,6 +5404,12 @@ fn const_dead_locals(item: &CodegenItem<'_>, assigns: &[Option<&Rvalue>]) -> Vec
                     note_place(base, site, &mut uses);
                     note_operand(from, site, &mut uses);
                     note_operand(to, site, &mut uses);
+                }
+                Statement::VecDrain { base, dest, .. } => {
+                    note_place(base, site, &mut uses);
+                    if let Some(slot) = uses.get_mut(dest.local.0 as usize) {
+                        slot.push(site);
+                    }
                 }
                 Statement::ElementDrop { base, index, .. } => {
                     note_place(base, site, &mut uses);
@@ -10107,6 +10136,51 @@ fn emit_vec_element_move(
     Ok(())
 }
 
+/// `v.drain(..)`: the whole live run moves into `dest`, in order, and `v`'s length
+/// becomes zero with its buffer still its own — rustc's documented "the capacity of
+/// the vector is unchanged", which a `drain`-then-`push` reuses.
+///
+/// `dest`'s capacity was taken from the length before this statement ran, so the
+/// buffer has room for the run and no growth happens here. The run is contiguous in
+/// both buffers, so the transfer is one copy of its bytes; what makes it a move is
+/// the source's length going to zero, since that is the only word that says an
+/// element is anyone's — a release of the source afterwards walks nothing and frees
+/// the block alone. An element with no bytes moves by its count alone.
+fn emit_vec_drain(
+    item: &CodegenItem<'_>,
+    base: &Place,
+    dest: &Place,
+    elem: ElemTy,
+    temps: &mut TempCounter,
+    ir: &mut String,
+) -> Result<(), String> {
+    let header = vec_header(item, base, temps, ir)?;
+    if header.elem != elem {
+        return Err(format!("a drain in a `Vec<{:?}>` of an element of `{elem:?}`", header.elem));
+    }
+    let element = elem_ty(item, elem);
+    let (pointer, ty) = place_address(item, dest, temps, ir)?;
+    if !matches!(ty, Ty::Vec { .. }) {
+        return Err(format!("a drain into `{}`, which holds no vector", ty.name()));
+    }
+    let (data_slot, len_slot, _) = vec_words_at(&pointer, temps, ir);
+    let stride = ty_shape(item, element).0;
+    if stride != 0 {
+        let data = temps.next();
+        irwrite::load_ty(ir, &data, "ptr", &data_slot);
+        let bytes = temps.next();
+        ir.push_str(&format!("  %{bytes} = mul i64 {}, {stride}\n", header.len));
+        ir.push_str(&format!(
+            "  call void @llvm.memmove.p0.p0.i64(ptr {}, ptr {}, i64 %{bytes}, i1 false)\n",
+            irwrite::ssa(&data),
+            header.data
+        ));
+    }
+    ir.push_str(&format!("  store i64 {}, ptr {len_slot}\n", header.len));
+    ir.push_str(&format!("  store i64 0, ptr {}\n", header.len_slot));
+    Ok(())
+}
+
 /// One element's glue, run where it stands. Its bytes stay in the buffer, which is
 /// what `retain` and `dedup` leave behind: only the length says how much of it is
 /// anyone's.
@@ -14198,7 +14272,7 @@ fn first_lines(text: &str, count: usize) -> String {
 fn fmt_runtime(used: &[Intrinsic], wide_int: bool) -> String {
     let has = |id: Intrinsic| used.contains(&id);
     let mut out = String::new();
-    out.push_str("%fmt.sink = type { i64, ptr, i64, i64 }\n");
+    out.push_str("%fmt.sink = type { i64, ptr, i64, i64, i64 }\n");
     // `malloc` and `realloc` are declared with the rest of the allocator family by
     // the module that needs them; declaring them again here was a redefinition.
     out.push_str("declare i64 @write(i32, ptr, i64)\n");
@@ -14288,6 +14362,12 @@ fn fmt_runtime(used: &[Intrinsic], wide_int: bool) -> String {
     }
     if has(Intrinsic::Close) {
         out.push_str(FMT_CLOSE);
+    }
+    if has(Intrinsic::Fail) {
+        out.push_str(FMT_FAIL);
+    }
+    if has(Intrinsic::Failed) {
+        out.push_str(FMT_FAILED);
     }
     if has(Intrinsic::Append) || has(Intrinsic::WriteStr) {
         out.push_str(FMT_APPEND);
@@ -14502,10 +14582,22 @@ four:
 }
 "#;
 
+/// The one place bytes enter a sink. It is also the one place a failed formatter
+/// stops them: rustc's `Arguments` hands each piece to the sink and branches on
+/// the answer, so a `Display` body that answered `Err` leaves the text before it
+/// and nothing after. Here the pieces are already formatted, so the sink keeps
+/// the word and this leaf reads it.
 const FMT_APPEND_RAW: &str = r#"define internal void @busty_fmt_append_raw(ptr %f, ptr %data, i64 %len) {
 entry:
   %h = load i64, ptr %f
   %sink = inttoptr i64 %h to ptr
+  %fp = getelementptr inbounds %fmt.sink, ptr %sink, i64 0, i32 4
+  %failed = load i64, ptr %fp
+  %stalled = icmp ne i64 %failed, 0
+  br i1 %stalled, label %stop, label %live
+stop:
+  ret void
+live:
   %lenp = getelementptr inbounds %fmt.sink, ptr %sink, i64 0, i32 2
   %old = load i64, ptr %lenp
   %new = add i64 %old, %len
@@ -14535,7 +14627,7 @@ append:
 
 const FMT_OPEN: &str = r#"define internal i64 @busty_fmt_open(i64 %kind) {
 entry:
-  %sink = call ptr @malloc(i64 32)
+  %sink = call ptr @malloc(i64 40)
   %kindp = getelementptr inbounds %fmt.sink, ptr %sink, i64 0, i32 0
   store i64 %kind, ptr %kindp
   %bufp = getelementptr inbounds %fmt.sink, ptr %sink, i64 0, i32 1
@@ -14544,8 +14636,36 @@ entry:
   store i64 0, ptr %lenp
   %capp = getelementptr inbounds %fmt.sink, ptr %sink, i64 0, i32 3
   store i64 0, ptr %capp
+  %failedp = getelementptr inbounds %fmt.sink, ptr %sink, i64 0, i32 4
+  store i64 0, ptr %failedp
   %h = ptrtoint ptr %sink to i64
   ret i64 %h
+}
+"#;
+
+/// An argument's own `fmt` body answered `Err`: the sink takes no further bytes
+/// and `format_args!`'s value carries the word to `Write::write_fmt`, which is
+/// the `Err` rustc's adapter answers from the piece that failed.
+const FMT_FAIL: &str = r#"define internal void @busty_fmt_fail(ptr %f) {
+entry:
+  %h = load i64, ptr %f
+  %sink = inttoptr i64 %h to ptr
+  %failedp = getelementptr inbounds %fmt.sink, ptr %sink, i64 0, i32 4
+  store i64 1, ptr %failedp
+  ret void
+}
+"#;
+
+/// Whether a `Display`/`Debug` body answered `Err` at this sink: the flag
+/// `core::fmt::Arguments` carries.
+const FMT_FAILED: &str = r#"define internal i1 @busty_fmt_failed(ptr %f) {
+entry:
+  %h = load i64, ptr %f
+  %sink = inttoptr i64 %h to ptr
+  %failedp = getelementptr inbounds %fmt.sink, ptr %sink, i64 0, i32 4
+  %v = load i64, ptr %failedp
+  %failed = icmp ne i64 %v, 0
+  ret i1 %failed
 }
 "#;
 

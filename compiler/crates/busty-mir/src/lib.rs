@@ -263,6 +263,10 @@ pub enum Statement {
     /// One element released where it stands: `v.retain`'s other step. Its bytes
     /// stay in the buffer, past whatever length the walk has written.
     ElementDrop { base: Place, index: Operand, elem: ElemTy },
+    /// `v.drain(..)`: every live element moves into `dest`, in order, and `base`'s
+    /// length becomes zero with its buffer still its own. The destination's
+    /// capacity is the source's length, taken before this statement runs.
+    VecDrain { base: Place, dest: Place, elem: ElemTy },
     /// A vector's length written directly: the count a compaction keeps, so a
     /// destructor that panics leaves the vector describing the survivors alone.
     SetVecLen { base: Place, value: Operand },
@@ -790,6 +794,7 @@ pub fn callees(mir: &MirBody) -> Vec<DefId> {
                 Statement::ElementMove { from, to, .. } => vec![from, to],
                 Statement::ElementDrop { index, .. } => vec![index],
                 Statement::SetVecLen { value, .. } => vec![value],
+                Statement::VecDrain { .. } => Vec::new(),
                 Statement::VecExtend { .. } | Statement::VecSort { .. } => Vec::new(),
                 Statement::Clear { .. }
                 | Statement::DropVec { .. }
@@ -1615,6 +1620,7 @@ impl Builder<'_> {
                     if let Some(local) = owned_temp {
                         pending.push(PendingDrop::Value(local));
                     }
+                    self.note_fmt_result(formatter, result, *ret);
                 }
                 // A type's own `{}` reaches its `fmt`, which borrows the value: a
                 // binding keeps the value it holds (`rustc` drops it where it was
@@ -1675,10 +1681,48 @@ impl Builder<'_> {
                     };
                     let result = self.temp(*ret);
                     self.assign(result, Rvalue::Call { callee: Callee::Func(*callee), args: vec![reference, formatter] });
+                    self.note_fmt_result(formatter, result, *ret);
                 }
             }
         }
         Ok(())
+    }
+
+    /// Note on `formatter` whether an argument's own `fmt` body answered `Err`.
+    ///
+    /// rustc's formatter hands each `Err` back as the write's own answer and the
+    /// macro's body branches on it, so a `Display` impl that refuses stops the
+    /// text where it refused. This build's leaves answer nothing, so the fact is
+    /// kept at the sink — which takes no further bytes — and read back into the
+    /// `Arguments` that `fmt::write` answers from.
+    ///
+    /// The `Err` arm is the one the enum declares, found by name rather than
+    /// assumed, and a result type that is not an enum with one is a write whose
+    /// failures this build does not model.
+    fn note_fmt_result(&mut self, formatter: Operand, result: Local, ret: Ty) {
+        let Ty::Adt(def) = ret else { return };
+        let Some(err) = self
+            .res
+            .adt(def)
+            .and_then(|adt| adt.variants.iter().position(|variant| variant.name == "Err"))
+            .map(|tag| tag as u32)
+        else {
+            return;
+        };
+        let tag = self.temp(Ty::Int(IntTy::I32));
+        self.assign(tag, Rvalue::Discriminant(Place { local: result, projections: Vec::new() }));
+        let refused = self.temp(Ty::Bool);
+        self.assign(
+            refused,
+            Rvalue::Binary(BinOp::Eq, Operand::Copy(tag), Operand::Int(i128::from(err), Ty::Int(IntTy::I32))),
+        );
+        let stop = self.new_block();
+        let join = self.new_block();
+        self.terminate(Terminator::Switch { cond: Operand::Copy(refused), then_bb: stop, else_bb: join });
+        self.switch_to(stop);
+        self.intrinsic(Intrinsic::Fail, vec![formatter]);
+        self.terminate(Terminator::Goto(join));
+        self.switch_to(join);
     }
 
     /// The value a formatting macro answers when its sink cannot fail: `Ok(())`
@@ -1772,6 +1816,7 @@ impl Builder<'_> {
         let formatter = match target {
             TFmtTarget::Writer(writer) => self.lower_expr(writer)?,
             TFmtTarget::Sink { kind, formatter, .. } => self.open_sink(*kind, *formatter)?,
+            TFmtTarget::Args { formatter } => self.open_sink(0, *formatter)?,
             TFmtTarget::WriteSink { .. } => unreachable!("guarded above"),
         };
         self.lower_parts(formatter, parts, &mut pending)?;
@@ -1780,6 +1825,34 @@ impl Builder<'_> {
             // above cannot fail here, so the value is `Ok(())`.
             TFmtTarget::Writer(_) => self.fmt_ok(expr.ty),
             TFmtTarget::WriteSink { .. } => unreachable!("guarded above"),
+            // `format_args!`: the buffer, and the one word it does not carry —
+            // whether a `Display` body answered `Err` while it was filled. rustc's
+            // `Arguments` reports that through the `Result` its own write hands
+            // back; this one has already written, so the sink kept the word and
+            // the value carries it to `Write::write_fmt`.
+            TFmtTarget::Args { .. } => {
+                // Read before the buffer is taken: taking it hands the sink's
+                // block to the `String` and frees the sink with it.
+                let failed = self.temp(Ty::Bool);
+                self.assign(
+                    failed,
+                    Rvalue::Call { callee: Callee::Intrinsic(Intrinsic::Failed), args: vec![formatter] },
+                );
+                let text = self.temp(Ty::String);
+                self.assign(
+                    text,
+                    Rvalue::Call { callee: Callee::Intrinsic(Intrinsic::TakeString), args: vec![formatter] },
+                );
+                let value = self.temp(expr.ty);
+                self.assign(
+                    value,
+                    Rvalue::Aggregate {
+                        variant: None,
+                        fields: vec![Operand::Copy(text), Operand::Copy(failed)],
+                    },
+                );
+                Operand::Copy(value)
+            }
             // `format!`: the sink's buffer becomes this build's `String`, which is
             // the type rustc's `format!` answers.
             TFmtTarget::Sink { kind: 0, .. } => {
@@ -2306,10 +2379,15 @@ impl Builder<'_> {
                         let place_shaped = busty_typeck::is_place_read(init);
                         if !place_shaped {
                             let value = self.lower_expr(init)?;
-                            if owns_something(self.store, init.ty) {
+                            // A `Vec` or a `String` owns a buffer rather than
+                            // glue, so dropping it is its own statement: rustc
+                            // releases `let _ = vec![D];`'s element here, at the
+                            // end of the statement, and a bare `Drop` of a buffer
+                            // frees nothing at all.
+                            if releases_on_drop(self.store, init.ty) {
                                 let temp = self.temp(init.ty);
                                 self.assign(temp, Rvalue::Use(value));
-                                self.emit(Statement::Drop(Place { local: temp, projections: Vec::new() }));
+                                self.defer_temp_drop(temp);
                             }
                         }
                         self.flush_temps_since(temps);
@@ -2390,11 +2468,19 @@ impl Builder<'_> {
                     // A value in statement position is a temporary, and a
                     // temporary of a type that owns something is dropped at the
                     // end of its statement: `Box::new(p);` frees the allocation
-                    // before the next statement runs.
-                    if owns_something(self.store, expr.ty) {
+                    // before the next statement runs, and `vec![D];` releases the
+                    // elements it built. A buffer is released by its own
+                    // statement and not by glue, so the drop has to go through
+                    // the scope's own path rather than a bare `Drop`.
+                    //
+                    // A place *read* is a copy of words storage still owns, so
+                    // it is not this statement's to release: the place, or the
+                    // temporary the read came out of, drops them.
+                    let place_shaped = matches!(expr.kind, TExprKind::Read { .. } | TExprKind::BoxTake { .. });
+                    if releases_on_drop(self.store, expr.ty) && !place_shaped {
                         let temp = self.temp(expr.ty);
                         self.assign(temp, Rvalue::Use(value));
-                        self.emit(Statement::Drop(Place { local: temp, projections: Vec::new() }));
+                        self.defer_temp_drop(temp);
                     }
                 }
                 // A nested item: its definition was hoisted to the module and
@@ -2598,6 +2684,25 @@ impl Builder<'_> {
         self.switch_to(done);
         self.emit(Statement::SetVecLen { base: place, value: Operand::Copy(kept) });
         Ok(Operand::Unit)
+    }
+
+    /// `v.drain(..)`: the whole live run of elements moved into a vector of its
+    /// own, and the receiver left empty with its buffer intact — the capacity
+    /// rustc's own `drain` keeps, which a later `push` reuses.
+    ///
+    /// The destination's capacity is taken from the length before any of the run
+    /// moves, so the transfer inside the statement needs no growth and can be one
+    /// copy of the run; what makes it a move is the source's length going to zero,
+    /// which is the only thing that says an element is anyone's. No destructor runs
+    /// between the two, so a panic cannot leave an element owned by both.
+    fn lower_vec_drain(&mut self, base: &TPlace, elem: ElemTy) -> Result<Operand, ()> {
+        let place = self.place(base);
+        let count = self.temp(Ty::Int(IntTy::Usize));
+        self.assign(count, Rvalue::Len(place.clone()));
+        let dest = self.temp(Ty::Vec { elem });
+        self.assign(dest, Rvalue::VecWithCapacity { elem, cap: Operand::Copy(count) });
+        self.emit(Statement::VecDrain { base: place, dest: Place { local: dest, projections: Vec::new() }, elem });
+        Ok(Operand::Copy(dest))
     }
 
     /// Point a vector's cursor at the first element its release still owns: 0 for
@@ -3285,6 +3390,7 @@ impl Builder<'_> {
                 Ok(Operand::Unit)
             }
             TExprKind::VecRetain { base, predicate, elem } => self.lower_vec_retain(base, predicate, *elem),
+            TExprKind::VecDrain { base, elem } => self.lower_vec_drain(base, *elem),
             TExprKind::OptionTag { value, negated } => {
                 // `w.upgrade().is_some()` reads the tag of a value this statement
                 // built. Everything but the tag is still here, and when the
@@ -8566,6 +8672,7 @@ pub fn borrow_check(mir: &mut MirBody, diags: &mut Diags) -> bool {
                     read.push(base.local);
                     read.extend(operand_local(value));
                 }
+                Statement::VecDrain { base, .. } => read.push(base.local),
             }
             for local in read {
                 if local.0 >= locals {
