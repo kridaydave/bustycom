@@ -1480,6 +1480,17 @@ pub struct Resolution {
     /// beside `AsRef<dyn Error + Send + Sync>` was `E0119`. Empty for every crate
     /// that writes no such argument.
     pub open_impl_args: Vec<(DefId, Vec<String>)>,
+    /// The trait-argument positions an `impl` header wrote as a bare `str`, by
+    /// the impl's def.
+    ///
+    /// This build spells a bare `str` as the `&str` view (`Ty::Str`), the same
+    /// type an explicit `&str` argument is, so `impl PartialEq<str> for Value`
+    /// and `impl PartialEq<&str> for Value` read as one header's arguments and
+    /// coherence called rustc's two legal impls `E0119`. rustc tells them apart —
+    /// the first is the unsized pointee a `?Sized` slot admits — and the written
+    /// spelling is the only record here of which one the header meant. Empty for
+    /// every crate that writes no bare `str` argument.
+    pub bare_str_impl_args: Vec<(DefId, Vec<usize>)>,
     /// Where each impl sits in `impls`, by the trait it implements: the query
     /// `ty: Trait` reads only the impls of that trait, where it used to match
     /// its way down every impl in the crate.
@@ -6044,17 +6055,43 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
                     None => false,
                 },
             },
-            Ty::ParamRef { index, mutable } => match actual {
-                Ty::Ref { def, mutable: mutability } if mutability == mutable => match binds.get_mut(index as usize) {
+            // `&T` written in a *template* — `impl<T> Sealed for &T` — meets any
+            // reference shape and binds `T` to what is behind one layer of it: the
+            // pointee for `&Pair`, the scalar for `&i64`, the parameter itself for
+            // `&P`. Only a `Ty::Ref` actual was read here, and every other
+            // reference is a different variant — `&i64` is a `PrimRef`, `&P` a
+            // `ParamRef`, a borrowed object a `Dyn` — so a blanket impl over a
+            // reference answered nothing about any of them: `impl<T> Show for &T`
+            // never met `&i64: Show`, and serde_json's `impl<T> Sealed for &T` left
+            // `impl<T> Index for &T` owing a bound the crate had written. The
+            // mutability still has to agree, because `&T` and `&mut T` are two
+            // impls rustc keeps apart.
+            Ty::ParamRef { index, mutable } => {
+                let pointee = match actual {
+                    Ty::Ref { def, mutable: theirs } if theirs == mutable => Ty::Adt(def),
+                    Ty::AppRef { app, mutable: theirs } if theirs == mutable => Ty::App(app),
+                    Ty::ParamRef { index: theirs, mutable: theirs_m } if theirs_m == mutable => Ty::Param(theirs),
+                    Ty::RefTo { pointee, mutable: theirs } if theirs == mutable => match pointees.get(pointee as usize) {
+                        Some(ty) => *ty,
+                        None => return false,
+                    },
+                    Ty::PrimRef { elem, mutable: theirs } if theirs == mutable => elem.ty_in(pointees),
+                    // `&str` is this build's two-word text value, so the pointee a
+                    // written `&T` binds there is the unsized `str` itself.
+                    Ty::Str if !mutable => Ty::StrPointee,
+                    Ty::StrMut if mutable => Ty::StrPointee,
+                    Ty::Dyn { def, owned: false, markers, .. } if !mutable => Ty::DynPointee { def, markers },
+                    _ => return false,
+                };
+                match binds.get_mut(index as usize) {
                     Some(slot @ None) => {
-                        *slot = Some(Ty::Adt(def));
+                        *slot = Some(pointee);
                         true
                     }
-                    Some(Some(bound)) => *bound == Ty::Adt(def),
+                    Some(Some(bound)) => *bound == pointee,
                     None => false,
-                },
-                _ => false,
-            },
+                }
+            }
             Ty::Adt(def) => match (self.shape(Ty::Adt(def)), self.shape(actual)) {
                 (Some((ours, our_args)), Some((theirs, their_args))) => {
                     ours == theirs
@@ -6154,6 +6191,21 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
     /// rendered in the order written: `None` when every argument was read.
     pub fn written_open_args(&self, def: DefId) -> Option<&[String]> {
         self.open_impl_args.iter().find(|(impl_def, _)| *impl_def == def).map(|(_, args)| args.as_slice())
+    }
+
+    /// Whether two impls wrote two different types at one argument position that
+    /// this build spells one way, which is every position where both wrote
+    /// `Ty::Str`: a bare `str` argument and an explicit `&str` are the same `Ty`
+    /// here (the first is the unsized pointee, the second the view), and rustc
+    /// keeps `impl PartialEq<str> for Value` apart from `impl PartialEq<&str> for
+    /// Value` while coherence saw one header's arguments twice.
+    pub fn bare_str_disagrees(&self, one: DefId, one_args: &[Ty], other: DefId, other_args: &[Ty]) -> bool {
+        let wrote = |def: DefId, index: usize| {
+            self.bare_str_impl_args.iter().find(|(impl_def, _)| *impl_def == def).is_some_and(|(_, at)| at.contains(&index))
+        };
+        one_args.iter().zip(other_args).enumerate().any(|(index, (left, right))| {
+            *left == Ty::Str && *right == Ty::Str && wrote(one, index) != wrote(other, index)
+        })
     }
 
     /// Whether two impls of one trait can name the same type arguments. A
@@ -7303,6 +7355,12 @@ impl Footprint for Resolution {
                 .open_impl_args
                 .iter()
                 .map(|(_, args)| args.iter().map(|arg| arg.len() as u64).sum::<u64>())
+                .sum::<u64>()
+            + busty_span::vec_capacity_bytes(&self.bare_str_impl_args)
+            + self
+                .bare_str_impl_args
+                .iter()
+                .map(|(_, at)| at.capacity() as u64 * std::mem::size_of::<usize>() as u64)
                 .sum::<u64>()
             + busty_span::vec_capacity_bytes(&self.consts)
             + busty_span::vec_capacity_bytes(&self.statics)
@@ -11802,6 +11860,7 @@ pub fn register(
         instance_params: HashMap::new(),
         instantiated_from: HashMap::new(),
         open_impl_args: Vec::new(),
+        bare_str_impl_args: Vec::new(),
         apps: Vec::new(),
         app_by_def: HashMap::new(),
         clones: HashMap::new(),
@@ -16343,6 +16402,16 @@ fn ty_of(
                     return Some(Ty::Param(index as u32));
                 }
             }
+            // `alloc::string::String` written as a path: `String` is a builtin this
+            // build models with no declaration in the module that carries it, so
+            // the walk below reports the name missing in `alloc::string` — the very
+            // module rustc declares it in. The `use` spelling is answered by
+            // `builtin_type_import` and an applied path (`alloc::vec::Vec<u8>`) by
+            // the `TySrc::App` arm; a bare path is the third spelling and had no
+            // reader, which is serde_json's `impl Sealed for alloc::string::String`.
+            if segments.len() > 1 && builtin_type_path(res, store, module, segments) == Some("String") {
+                return Some(Ty::String);
+            }
             // A name the enclosing body declares answers first: `fn mk() -> P`
             // written beside `struct P` inside one function names that `P`, and no
             // other item's signature may.
@@ -19706,11 +19775,14 @@ fn register_impl(
         if materialised {
             let mut scratch = Diags::new();
             let mut resolved: Vec<Ty> = Vec::with_capacity(tree.trait_args.len());
+            let mut bare_str: Vec<usize> = Vec::new();
             let mut complete = true;
-            for arg in &tree.trait_args {
+            for (index, arg) in tree.trait_args.iter().enumerate() {
                 // `impl AsRef<str> for X`: the bare `str` argument is the
-                // `&str` view, as in a bound.
+                // `&str` view, as in a bound. Which spelling the header wrote is
+                // kept for coherence, because the two are one `Ty` here.
                 let read = if matches!(arg, TySrc::Str) {
+                    bare_str.push(index);
                     Some(Ty::Str)
                 } else {
                     ty_of(store, res, module, arg, &header_scope, "a type argument of the trait in an `impl` header", tree.self_ty_span, &mut scratch)
@@ -19719,6 +19791,9 @@ fn register_impl(
                     Some(ty) => resolved.push(ty),
                     None => complete = false,
                 }
+            }
+            if !bare_str.is_empty() {
+                res.bare_str_impl_args.push((impl_def, bare_str));
             }
             if !complete {
                 let written: Vec<String> = tree.trait_args.iter().map(|arg| arg.describe()).collect();
@@ -21496,6 +21571,11 @@ fn check_coherence(store: &Store, res: &Resolution, diags: &mut Diags) {
             // *arguments* can be one type too: `impl Extend<u8> for S` and
             // `impl Extend<i64> for S` are two legal impls in rustc.
             if !res.trait_args_meet(store, &one.trait_args(), &one.params(), &other.trait_args(), &other.params()) {
+                continue;
+            }
+            // ... and an argument they both wrote as `Ty::Str` is still two types
+            // when one wrote the bare `str` and the other the `&str` view.
+            if res.bare_str_disagrees(one.def, &one.trait_args(), other.def, &other.trait_args()) {
                 continue;
             }
             // ... and the arguments are read at the instantiation the two self

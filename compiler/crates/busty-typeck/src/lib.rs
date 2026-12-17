@@ -10577,20 +10577,33 @@ self.is_place(base)
                 }
                 self.assoc_binding_in(base, trait_def, name, span)
             }
-            TySrc::Path(segments) => match self.type_path_of(segments, span) {
-                Some(def) => {
-                    if self.store.defs.get(def as usize).map(|row| row.kind) == Some(busty_store::def_kind::ALIAS) {
-                        let name = segments.join("::");
-                        return self.expand_alias(def, &[], &name, span);
-                    }
-                    // A path to a generic struct with no argument list takes the
-                    // declaration's defaults, exactly as the bare name does.
-                    if !self.res.params(def).is_empty() {
-                        return self.bare_application(def, &segments.join("::"), span);
-                    }
-                    Some(Ty::Adt(def))
+            TySrc::Path(segments) => {
+                // `alloc::string::String` written as a path names the prelude's own
+                // heap string, which this build models as a builtin with no
+                // declaration inside `alloc::string` — the module rustc declares it
+                // in. Signature positions read that spelling in `ty_of`'s path arm;
+                // a body's annotation is read here, and left it to the walk, which
+                // reported the name missing in the module that carries it.
+                if segments.len() > 1
+                    && busty_resolve::builtin_type_path(self.res, self.store, self.module, segments) == Some("String")
+                {
+                    return Some(Ty::String);
                 }
-                None => None,
+                match self.type_path_of(segments, span) {
+                    Some(def) => {
+                        if self.store.defs.get(def as usize).map(|row| row.kind) == Some(busty_store::def_kind::ALIAS) {
+                            let name = segments.join("::");
+                            return self.expand_alias(def, &[], &name, span);
+                        }
+                        // A path to a generic struct with no argument list takes the
+                        // declaration's defaults, exactly as the bare name does.
+                        if !self.res.params(def).is_empty() {
+                            return self.bare_application(def, &segments.join("::"), span);
+                        }
+                        Some(Ty::Adt(def))
+                    }
+                    None => None,
+                }
             },
             TySrc::Named(name) => {
                 // A parameter of the item this body belongs to stands for the
