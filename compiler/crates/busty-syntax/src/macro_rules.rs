@@ -810,12 +810,29 @@ fn match_from(
                 // One brace group, and only one: a `{}` group is where a `block`
                 // begins and ends, so there is no other length to try.
                 Fragment::Block => vec![pos + 1],
-                // A visibility is tried longest first — rustc reads `pub(crate)` as
-                // one `vis` and never backtracks — and the empty match comes last,
-                // which is the private item's visibility.
+                // A visibility is matched the way rustc parses it: once, longest
+                // first, and none of it is given back. `pub(crate)` is one `vis`, so
+                // a matcher that expects the `(crate)` to be a ty after a `pub` gets
+                // nothing — that is an invocation rustc refuses and this build must
+                // refuse with it. A sequence whose next token begins no visibility
+                // gets the empty one, and only when there is a token there at all:
+                // rustc answers an empty invocation with "unexpected end of macro
+                // invocation".
                 Fragment::Vis => {
-                    let mut ends = candidate_ends(rest, tokens, pos, follow.clone());
-                    ends.push(pos);
+                    let mut ends = Vec::new();
+                    for end in [pos + 2, pos + 1] {
+                        if end <= tokens.len() && is_visibility(&tokens[pos..end]) {
+                            ends.push(end);
+                            break;
+                        }
+                    }
+                    if ends.is_empty() && pos < tokens.len() {
+                        let starts_a_visibility =
+                            matches!(tokens.get(pos), Some(TokenTree::Ident(word)) if word == "pub");
+                        if !starts_a_visibility {
+                            ends.push(pos);
+                        }
+                    }
                     ends
                 }
                 _ => candidate_ends(rest, tokens, pos, follow.clone()),
