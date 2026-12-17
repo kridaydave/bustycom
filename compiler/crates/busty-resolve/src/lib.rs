@@ -8784,6 +8784,50 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
                 span: Span::DUMMY,
             });
         }
+        // The trait impls, before the methods that hang off them: an obligation —
+        // `A: Into<B>`, `It: Iterator<Item = u8>`, `TokenStream: FromStr` — is
+        // answered from an impl row, and a method row answers only a call that has
+        // already selected one. The arguments the header wrote are part of the row
+        // because `impl From<A> for B` must not answer `B: From<C>`, and the
+        // bindings are part of it because a projection (`Item`, `Err`) reads them.
+        let mut impl_defs: Vec<Option<DefId>> = Vec::with_capacity(krate.trait_impls.len());
+        for (at, item) in krate.trait_impls.iter().enumerate() {
+            let resolved = (|| {
+                let self_ty = extern_self_ty(&item.self_ty, &adts)?;
+                let (_, trait_def) = extern_trait_def(store, res, root, &item.trait_path)?;
+                let mut trait_args = Vec::with_capacity(item.trait_args.len());
+                for arg in &item.trait_args {
+                    trait_args.push(resolve_meta_ty(store, arg, &adts, &mut opaques)?);
+                }
+                let mut assoc = Vec::with_capacity(item.assoc.len());
+                for (name, ty) in &item.assoc {
+                    assoc.push((name.clone(), resolve_meta_ty(store, ty, &adts, &mut opaques)?));
+                }
+                Some((self_ty, trait_def, trait_args, assoc))
+            })();
+            // An impl record whose self type or trait the image does not name is
+            // not carried, and the methods that hang off it are still answerable
+            // by trait and self type. This is the shape a withheld type leaves
+            // behind, and it is the answer the image gave before these records
+            // existed: a dependent asking the obligation is refused, never handed
+            // an impl whose bodies it cannot run.
+            let Some((self_ty, trait_def, trait_args, assoc)) = resolved else {
+                impl_defs.push(None);
+                continue;
+            };
+            let def = push_extern_def(store, &format!("{}#{}#{at}", item.trait_path, item.self_ty), def_kind::IMPL);
+            res.push_impl(ImplHeader {
+                def,
+                trait_def: Some(trait_def),
+                trait_lifetime_specific: None,
+                self_ty,
+                span: Span::DUMMY,
+                unsized_self: None,
+                lists: impl_lists(Vec::new(), trait_args, assoc, Vec::new()),
+                derived: false,
+            });
+            impl_defs.push(Some(def));
+        }
         for method in &krate.trait_methods {
             let Some(self_ty) = extern_self_ty(&method.self_ty, &adts) else {
                 diags.error(
@@ -8872,9 +8916,14 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
             let sig = FnSig { unsafety: false, params, ret };
             res.sigs.push(def, sig.clone());
             res.extern_symbols.push((def, method.symbol.clone()));
+            // Hung off the impl it came from, when the image carried one: a
+            // projection or a vtable reaches the body through the impl it
+            // selected (`impl_method_args` asks by `header.def`), which is the
+            // same wiring a local impl has.
+            let impl_def = method.impl_ix.and_then(|ix| impl_defs.get(ix).copied().flatten()).unwrap_or(def);
             res.push_method(Method {
                 self_ty,
-                impl_def: def,
+                impl_def,
                 self_def: def,
                 vis: Vis::Public,
                 at: trait_module,
@@ -12811,6 +12860,24 @@ fn copy_impls_are_plain(store: &Store, res: &mut Resolution, diags: &mut Diags) 
         let Some(trait_def) = header.trait_def else { continue };
         let Some(decl) = res.trait_of(trait_def) else { continue };
         if !decl.builtin || decl.name != "Copy" {
+            continue;
+        }
+        // An impl this crate did not write: one carried out of a dependency's
+        // image. Two things are true of it and they go opposite ways. Its fields
+        // are the *dependency's* private layout, which this crate reads only as a
+        // size and an alignment, so walking them here refuses E0204 on a field the
+        // dependency itself already checked — `memchr`'s `impl Copy for Finder`
+        // refusing csv-core on `__busty_opaque_40_8`. And the *fact* it states is
+        // this crate's to keep: a foreign `impl Copy` is what makes that type
+        // copyable in a dependent, and `copies` is where `is_copy` reads it. So the
+        // walk is skipped and the marker is recorded — the guard was right about
+        // what it must not do and wrong about what it must still say.
+        if store.defs.get(header.def as usize).is_none_or(|row| row.file == FileId::DUMMY) {
+            if let Ty::Adt(def) = res.head(header.self_ty) {
+                if res.adt(def).is_some() {
+                    res.copies.insert(def);
+                }
+            }
             continue;
         }
         // A type with no size has no values to copy: rustc's E0206, and this is

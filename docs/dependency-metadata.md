@@ -20,14 +20,16 @@ readable when it goes wrong: a build that cannot read a dependency names the
 record it stopped at, and a byte dump names nothing.
 
 ```
-BUSTYMETA11
+BUSTYMETA12
 crate	dep
 fn	origin	busty_dep_<hash>_55		Point
 fn	add	busty_dep_<hash>_58	i64,i64	i64
 method	Point	new	busty_dep_<hash>_61	-		Point
 method	Point	norm1	busty_dep_<hash>_62	&self	&Point	i64
-trait-method	Named	Point	title	busty_dep_<hash>_63	&self	String
-trait-method	ToKebabCase	str	to_kebab_case	busty_dep_<hash>_64	&self	String
+trait-impl	Named	Point		Item=String
+trait-method	0	Named	Point	title	busty_dep_<hash>_63	&self	String
+trait-impl	ToKebabCase	str		
+trait-method	1	ToKebabCase	str	to_kebab_case	busty_dep_<hash>_64	&self	String
 struct	Slot	busty_dep_<hash>_65	Slot{-bytes=opaque:24/1}
 link	libleaf-1a2b3c4d.rlib
 struct	Point	busty_dep_<hash>_66	Point{+x=i64|+y=i64}
@@ -103,11 +105,11 @@ that declares type parameters of its own, or sits in an `impl` that does — the
 image carries no generics — and one whose signature names a type the image cannot
 spell.
 
-A `trait-method` record is the other half: one method of an `impl` of a trait the
-crate publishes, which is what makes `impl ToKebabCase for str` in a dependency
-answerable. Its fields are the trait's public path, the **self type**, the name,
-the symbol, the receiver, the parameters written after the receiver, and the
-return. Two differences from a `method` record are deliberate:
+A `trait-method` record is one method of an `impl` of a trait the crate publishes,
+which is what makes `impl ToKebabCase for str` in a dependency answerable. Its
+fields are the index of the `trait-impl` record it belongs to (`-` when the image
+did not carry one), the trait's public path, the **self type**, the name, the
+symbol, the receiver, the parameters written after the receiver, and the return. Two differences from a `method` record are deliberate:
 
 - The self type is a token, not a type: `str`, a primitive's own name, `String`,
   `bool`, `char`, or a path the image's `struct` records carry. A `MetaTy` never
@@ -259,25 +261,40 @@ and the dependent's formatter and the dependency's compiled `fmt` agree on the
 pointer they share. That agreement is what the row asserts against rustc's own
 output, not merely that the call compiles.
 
-One seam is worth stating because it is where a carried impl is *not* an impl. A
-dependency's impl is carried as **method rows**, and the block itself is in the other
-crate; so the dispatch that answers "which body runs for `ty: Trait`" reads the rows
-when no local `impl` header answers — which is the path `{:?}` and `{}` take.
+A dependency's impl crosses as a **`trait-impl` record** — the trait, the arguments
+the header wrote after its name, the type it is for, and the associated types the
+block binds — with its methods beside it as `trait-method` rows that name the impl
+record they belong to by index:
 
-An **operator** selects its impl by the *right operand* (`impl PartialEq<B> for A`
-answers `a == b` only for `B = b`), and a carried row wrote no trait argument. So a
-row is carried only when the argument its impl wrote is its own self type — which is
-the common case, because a trait's declared argument defaults to `Self`: `impl Add for
-Q` is `Add<Q>`, and the rule the row then obeys is "both sides are the same type",
-exactly rustc's rule for that impl. An impl that wrote another argument
-(`impl PartialEq<i64> for F`) is **not** carried, and a comparison through it is a
-false refusal — never a wrong answer, which is what a row that lost the argument would
-give by running a different body than rustc.
+    trait-impl	core::convert::From	B	A	
+    trait-method	0	core::convert::From	B	from	<symbol>	-	A	B
+    trait-impl	core::iter::Iterator	CounterIter		Item=u8
+    trait-method	1	core::iter::Iterator	CounterIter	next	<symbol>	&mut self		Option<u8>
 
-Carrying those is a **trait-argument field on the record**: the writer would spell the
-argument with `MetaTy`, the reader would resolve it, and the operand rule would compare
-heads against it instead of against the self type. It is priced and not done, because
-what it buys is `PartialEq<Other>`-shaped impls only.
+The impl record is the row an **obligation** is answered from, and a method row is not
+one: `A: Into<B>`, `It: Iterator`, `Counter: IntoIterator`, `S: Copy` are all questions
+about an impl, and until `BUSTYMETA12` this image carried none — so a dependent's
+`s.fmt(f)` worked and `a.into()` was `E0599 no method named into`, `for v in counter`
+was `E0277 the associated type Item has no binding`, and a foreign `Copy` type used
+twice was `E0382 use of moved value`. Every impl whose trait arguments were not its own
+self type was dropped outright, which is every `impl From<A> for B` in the language.
+
+The trait arguments are not decoration. An **operator** selects its impl by the *right
+operand* (`impl PartialEq<B> for A` answers `a == b` only for `B = b`) and a conversion
+selects by the source type (`impl From<A> for B` answers `B: From<A>` and not
+`B: From<C>`), so a row that lost them would run a different body than rustc. `assoc`
+is the binding a projection reads (`type Item = u8`, `type Err = ()`), and it is what
+makes a `for` loop's element type or a `?` conversion's error type nameable.
+
+The block's own `params` are not carried: an impl that declares parameters is a body a
+dependent's instantiation would have to be produced from, which this image does not do,
+so such an impl is not written at all. A `trait-impl` row whose self type or trait the
+image does not name is likewise absent — a retained method row is still answerable by
+trait and self type, and an obligation through it is refused rather than answered with
+a body this crate cannot run.
+
+An impl's **method** rows hang off the impl record, so a projection or a vtable reaches
+the body through the impl it selected — the same wiring a local `impl` has.
 
 A signature naming a *container* of a shipped type is still withheld, for the same
 reason a container of a type-parameter is.
