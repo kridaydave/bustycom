@@ -7468,6 +7468,16 @@ fn register_items<'a>(
             // declaration is walked even when it has parameters: what a parameter
             // constrains is decided there and in `register_trait`, not here.
             (ItemData::Trait(t), _) => {
+                // A method the declaration gave a body is a def of its own, laid
+                // out immediately after the trait's row exactly as an impl's
+                // methods follow the impl's (`count_methods`). Its body is written
+                // in the trait's module, so that is where its names resolve from
+                // and where a method call inside it asks whether the trait is in
+                // scope: `Self::Mask`'s `MoveMask::has_non_zero` is in scope
+                // because the declaration that wrote the body is.
+                for method in 1..=t.methods.iter().filter(|method| method.has_default).count() as DefId {
+                    res.places.push((def + method, module));
+                }
                 let params: Vec<String> = t.generics.params.iter().map(|p| p.name.clone()).collect();
                 if !judge_attrs(&t.attrs, Shape::Trait { params: &params }, item.span, &t.name, res, diags) {
                 } else if let Some(text) = &t.generics.unsupported {

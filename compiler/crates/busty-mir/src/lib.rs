@@ -484,6 +484,11 @@ pub enum Rvalue {
     /// `s.starts_with(p)` (`kind` 0), `ends_with` (1), `contains` (2): a
     /// byte-wise test, answered as a `bool`.
     StrTest { base: Operand, pat: Operand, kind: u8 },
+    /// The same three tests where the `P: Pattern` position is a predicate: the
+    /// char at the boundary (or each char, for `contains`) is decoded and the
+    /// function pointer called with it, which is rustc's `FnMut(char) -> bool`
+    /// pattern. `kind` is 0, 1, 2 as above.
+    StrTestBy { base: Operand, pred: Operand, kind: u8 },
     /// `c.into_owned()`: the owned half's words, or a copy of the borrowed text.
     CowIntoOwned(Operand),
     /// `s.to_string()` on a `&str`: a copy of the text as a `String`.
@@ -669,6 +674,7 @@ fn operands_of(rvalue: &Rvalue) -> Vec<&Operand> {
         Rvalue::VecEq { .. } | Rvalue::VecOrd { .. } => Vec::new(),
         Rvalue::StrToString(operand) | Rvalue::CowView(operand) | Rvalue::StrTrim { base: operand, .. } | Rvalue::CowIntoOwned(operand) => vec![operand],
                     Rvalue::StrTest { base, pat, .. } => vec![base, pat],
+                    Rvalue::StrTestBy { base, pred, .. } => vec![base, pred],
         Rvalue::BTreeNew { .. } | Rvalue::BTreeLen(_) => Vec::new(),
         Rvalue::BTreeInsert { key, value, .. } => vec![key, value],
         Rvalue::BTreeGet { key, .. } | Rvalue::BTreeContains { key, .. } | Rvalue::BTreeRemove { key, .. } => vec![key],
@@ -4160,6 +4166,13 @@ impl Builder<'_> {
                 let pat = self.lower_expr(pat)?;
                 let dest = self.temp(expr.ty);
                 self.assign(dest, Rvalue::StrTest { base, pat, kind: *kind });
+                Ok(Operand::Copy(dest))
+            }
+            TExprKind::StrTestBy { base, pred, kind } => {
+                let base = self.lower_expr(base)?;
+                let pred = self.lower_expr(pred)?;
+                let dest = self.temp(expr.ty);
+                self.assign(dest, Rvalue::StrTestBy { base, pred, kind: *kind });
                 Ok(Operand::Copy(dest))
             }
             TExprKind::CowIntoOwned(value) => {
@@ -8342,6 +8355,7 @@ pub fn borrow_check(mir: &mut MirBody, diags: &mut Diags) -> bool {
                         }
                         Rvalue::StrToString(operand) | Rvalue::CowView(operand) | Rvalue::StrTrim { base: operand, .. } | Rvalue::CowIntoOwned(operand) => read.extend(operand_local(operand)),
                         Rvalue::StrTest { base, pat, .. } => { read.extend(operand_local(base)); read.extend(operand_local(pat)); }
+                        Rvalue::StrTestBy { base, pred, .. } => { read.extend(operand_local(base)); read.extend(operand_local(pred)); }
                         Rvalue::BTreeNew { .. } => {}
                         Rvalue::BTreeInsert { map, key, value } => {
                             read.push(map.local);
