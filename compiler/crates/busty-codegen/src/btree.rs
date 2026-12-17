@@ -23,7 +23,7 @@ use crate::{align_of, size_of, value_of, CodegenItem, TempCounter};
 
 /// The runtime functions a module that names a `BTreeMap` or a `BTreeSet`
 /// declares.
-pub const DECLARATIONS: [&'static str; 13] = [
+pub const DECLARATIONS: [&'static str; 15] = [
     "declare ptr @busty_btree_new(i64 noundef, i64 noundef, i64 noundef, i64 noundef)",
     "declare i32 @busty_btree_insert(ptr noundef, ptr noundef, ptr noundef, ptr noundef)",
     "declare i32 @busty_btree_insert_absent(ptr noundef, ptr noundef, ptr noundef)",
@@ -33,6 +33,8 @@ pub const DECLARATIONS: [&'static str; 13] = [
     "declare i64 @busty_btree_len(ptr noundef)",
     "declare ptr @busty_btree_key_at(ptr noundef, i64 noundef)",
     "declare ptr @busty_btree_val_at(ptr noundef, i64 noundef)",
+    "declare void @busty_btree_take_key(ptr noundef, i64 noundef, ptr noundef)",
+    "declare void @busty_btree_take_val(ptr noundef, i64 noundef, ptr noundef)",
     "declare void @busty_btree_free(ptr noundef)",
     "declare void @busty_btree_clear(ptr noundef)",
     "declare i64 @busty_btree_bound(ptr noundef, ptr noundef, i64 noundef)",
@@ -377,6 +379,71 @@ pub fn emit(
                     store_result(ir, "ptr", &format!("%{at}"));
                 }
             }
+        }
+        // A by-value walk takes the key out of the table: the runtime copies the
+        // slot's bytes into the caller's and forgets a buffer the table owned, so
+        // the table's own free cannot give back what the binding now holds. The
+        // slot is the width the table stores (a text key's two words, not the
+        // three a `String` value has); a `String` binding is read back with the
+        // capacity a moved-out key has, which is its length.
+        Intrinsic::BTreeKeyTake => {
+            let (index, _) = value_of(item, &args[1], temps, ir)?;
+            let key_ty = map_parts(item, map_ty)?.0;
+            let (ksize, _) = key_shape(key_ty)?;
+            if ksize as u64 != size_of(item, match dest_ty {
+                Ty::String => Ty::Str,
+                other => other,
+            }) {
+                return Err(format!("a key taken out of a table at width {ksize}, which is not the binding's"));
+            }
+            let slot_ty = match dest_ty {
+                Ty::String => "{ ptr, i64 }".to_owned(),
+                other => item.llvm(other),
+            };
+            let slot = temps.slot(&slot_ty);
+            ir.push_str(&format!(
+                "  call void @busty_btree_take_key(ptr noundef %{block}, i64 {index}, ptr noundef %{slot})\n"
+            ));
+            match dest_ty {
+                Ty::String => {
+                    let raw = temps.next();
+                    ir.push_str(&format!("  %{raw} = load {{ ptr, i64 }}, ptr %{slot}\n"));
+                    let pointer = temps.next();
+                    ir.push_str(&format!("  %{pointer} = extractvalue {{ ptr, i64 }} %{raw}, 0\n"));
+                    let length = temps.next();
+                    ir.push_str(&format!("  %{length} = extractvalue {{ ptr, i64 }} %{raw}, 1\n"));
+                    let mut value = format!("undef");
+                    for (at, word) in [pointer, length.clone(), length].into_iter().enumerate() {
+                        let spelled = if at == 0 { "ptr" } else { "i64" };
+                        let next = temps.next();
+                        ir.push_str(&format!("  %{next} = insertvalue {{ ptr, i64, i64 }} {value}, {spelled} %{word}, {at}\n"));
+                        value = format!("%{next}");
+                    }
+                    store_result(ir, "{ ptr, i64, i64 }", &value);
+                }
+                other => {
+                    let loaded = temps.next();
+                    ir.push_str(&format!("  %{loaded} = load {}, ptr %{slot}\n", item.llvm(other)));
+                    store_result(ir, &item.llvm(other), &format!("%{loaded}"));
+                }
+            }
+        }
+        // A value taken out of the table for a by-value walk. A value column owns
+        // nothing, so the copy is the whole of what the binding takes and the
+        // table's own free overtakes no buffer.
+        Intrinsic::BTreeValTake => {
+            let (index, _) = value_of(item, &args[1], temps, ir)?;
+            let value_ty = map_parts(item, map_ty)?.1;
+            if size_of(item, value_ty) != size_of(item, dest_ty) {
+                return Err(format!("a value taken out of a table at a width that is not the binding's"));
+            }
+            let slot = temps.slot(&item.llvm(dest_ty));
+            ir.push_str(&format!(
+                "  call void @busty_btree_take_val(ptr noundef %{block}, i64 {index}, ptr noundef %{slot})\n"
+            ));
+            let loaded = temps.next();
+            ir.push_str(&format!("  %{loaded} = load {}, ptr %{slot}\n", item.llvm(dest_ty)));
+            store_result(ir, &item.llvm(dest_ty), &format!("%{loaded}"));
         }
         _ => return Err(format!("{intrinsic:?}, which is not a `BTreeMap` operation")),
     }
