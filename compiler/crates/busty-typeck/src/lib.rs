@@ -14938,6 +14938,53 @@ self.is_place(base)
         })
     }
 
+    /// The receiver expression that names the object `target`, built by reading
+    /// through every `Box` layer between it and the receiver as written.
+    ///
+    /// A `Box<Box<dyn T>>` is one word pointing at a block that holds the object's
+    /// two words; a dispatch needs those two words, so each layer is a read of the
+    /// pointee and the answer is a *borrow* of what the boxes own. The reads are
+    /// `DerefRead`s over a borrow of the receiver's storage: reading a whole local
+    /// as a value is a move in this build, and the binding that holds the boxes is
+    /// the one that has to release them. A receiver already of the object's own
+    /// type is answered as it stands, and a chain that is not all boxes is left
+    /// unchanged.
+    fn object_behind_boxes(&mut self, expr: TExpr, target: Ty) -> TExpr {
+        let target = self.representative(target);
+        let whole = expr.ty;
+        if self.representative(whole) == target {
+            return expr;
+        }
+        let span = expr.span;
+        let storage = match &expr.kind {
+            TExprKind::Local(local) => Some(TPlace { local: *local, projections: Vec::new() }),
+            TExprKind::Read { place } => Some(place.clone()),
+            _ => None,
+        };
+        let original = expr.clone();
+        let mut object = match storage {
+            Some(place) => {
+                let pointee = self.store.intern_pointee(whole);
+                let borrow = TExpr { ty: Ty::RefTo { pointee, mutable: false }, span, kind: TExprKind::Borrow { place, mutable: false } };
+                TExpr { ty: whole, span, kind: TExprKind::DerefRead { base: Box::new(borrow) } }
+            }
+            None => expr,
+        };
+        let mut current = whole;
+        while self.representative(current) != target {
+            let Ty::Box(id) = self.representative(current) else { return original };
+            let Some(pointee) = self.store.pointee_of(id) else { return original };
+            object = TExpr { ty: pointee, span, kind: TExprKind::DerefRead { base: Box::new(object) } };
+            current = pointee;
+        }
+        if let Ty::Dyn { owned: true, .. } = object.ty {
+            if let Ty::Dyn { def, markers, .. } = target {
+                object.ty = Ty::Dyn { def, mutable: false, owned: false, markers };
+            }
+        }
+        object
+    }
+
     /// A closure's signature against the `Fn(..)` bound it is passed to: the bound is
     /// what the value is held to, so unifying it settles a return type the closure's
     /// tail left open rather than leaving it at the fallback width.
@@ -21606,7 +21653,16 @@ self.is_place(base)
             // value carries, so it is dispatched here rather than looked up as an
             // impl.
             if let Ty::Dyn { def: trait_def, mutable, owned, .. } = base_ty {
-                return self.check_dyn_call(trait_def, mutable, owned, receiver_expr, receiver, receiver_local, name, name_span, args, span);
+                // The object this dispatch reads may be held behind one or more
+                // boxes: `Box<Box<dyn T>>` is a word pointing at the object's pair,
+                // and the table is read from the pair, never from the word. The
+                // boxes still own what they point at, so the object handed to the
+                // table is a borrowed view of the pointee, even where the type the
+                // lookup reached says `owned` — an owned copy here would free the
+                // inner block a second time. MIR is what releases a box this
+                // statement made, once the dispatch has returned.
+                let object = self.object_behind_boxes(receiver_expr, base_ty);
+                return self.check_dyn_call(trait_def, mutable, owned, object, receiver, receiver_local, name, name_span, args, span);
             }
             match self.applicable_method_of(base_ty, name, span, true, shape) {
                 Lookup::Found(method, inst) => break (method, inst, base_ty),
@@ -21740,8 +21796,12 @@ self.is_place(base)
                     }
                     // The step after the box itself: its pointee, which is where
                     // every method the box does not implement is declared
-                    // (`(**b).m()` is the call this reaches).
-                    if !walked_box {
+                    // (`(**b).m()` is the call this reaches). A box of a box is the
+                    // same step again — `Box<Box<dyn T>>` holds its object two
+                    // words deep and rustc's walk passes through every layer — so
+                    // this continues while the walk has only made box steps, and a
+                    // reference or a user `Deref` before it is what stops it.
+                    if walked_reference.is_none() && self.representative(probe_ty) == self.representative(receiver_ty) {
                         if let Ty::Box(id) = self.representative(receiver_ty) {
                             if let Some(pointee) = self.store.pointee_of(id) {
                                 walked_box = true;

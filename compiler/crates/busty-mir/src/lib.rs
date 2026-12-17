@@ -2578,6 +2578,38 @@ impl Builder<'_> {
             // value is copied out of it without moving, so the owner behind the
             // place drops it and the dispatch here must not.
             TExprKind::Read { .. } => Ok((self.lower_expr(expr)?, None)),
+            // A receiver the checker walked through the boxes that hold its object
+            // (`Box<Box<dyn T>>`, whose pair sits a word deeper): each step is a
+            // read of the pointee, and what sits at the bottom of the chain owns
+            // the boxes. A value this statement made is copied into a temporary of
+            // its own and released when the statement ends — after the dispatch,
+            // as an owned object handed to the call would be — while a place's
+            // words belong to whoever owns the place, so the reads copy them and
+            // nothing here frees them.
+            TExprKind::DerefRead { .. } => {
+                let mut nodes: Vec<&TExpr> = Vec::new();
+                let mut node = expr;
+                while let TExprKind::DerefRead { base } = &node.kind {
+                    nodes.push(node);
+                    node = base;
+                }
+                nodes.reverse();
+                let mut value = self.lower_expr(node)?;
+                let mut owned = None;
+                let holds_nothing = matches!(node.kind, TExprKind::Local(_) | TExprKind::Read { .. } | TExprKind::Borrow { .. });
+                if !holds_nothing && owns_something(self.store, node.ty) {
+                    let temp = self.temp(node.ty);
+                    self.assign(temp, Rvalue::Use(value));
+                    value = Operand::Copy(temp);
+                    owned = Some(temp);
+                }
+                for step in nodes {
+                    let temp = self.temp(step.ty);
+                    self.assign(temp, Rvalue::Deref(value));
+                    value = Operand::Copy(temp);
+                }
+                Ok((value, owned))
+            }
             _ => {
                 let value = self.lower_expr(expr)?;
                 if !matches!(expr.ty, Ty::Dyn { owned: true, .. }) {
