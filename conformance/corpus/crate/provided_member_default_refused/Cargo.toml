@@ -1,0 +1,13 @@
+[package]
+name = "provided_member_default_refused"
+version = "0.0.0"
+edition = "2024"
+
+[[bin]]
+name = "provided_member_default_refused"
+path = "main.rs"
+
+[dependencies]
+helper = { path = "helper" }
+
+[workspace]

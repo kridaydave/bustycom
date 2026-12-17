@@ -17599,6 +17599,22 @@ self.is_place(base)
         Ok(TExpr { ty, span, kind })
     }
 
+    /// A member of a dependency's trait that no carried `impl` gives a body. The
+    /// declaration provides one, and a default's body is the declaring crate's:
+    /// the image carries a declaration's member list and no symbol for a default
+    /// body. Named as that limit — a call to it is a surface this build does not
+    /// have (`BUSTY002`) — rather than as a name the trait does not declare, which
+    /// would be a claim about the name and would be false.
+    fn refuse_uncarried_member(&mut self, trait_name: &str, item: &str, span: Span) {
+        refusal(
+            self.diags,
+            span,
+            &format!(
+                "a call to `{trait_name}::{item}`, a member the dependency's declaration provides a body for (a default body's symbol does not cross a crate boundary)"
+            ),
+        );
+    }
+
     /// `Point::new(…)` or `Shape::Circle(…)`: an associated item reached through a
     /// type. `self_ty` is the type the path names, which may be a template with its
     /// arguments still open — that is what makes `Pair::new(1, 2)` an inference.
@@ -17616,7 +17632,15 @@ self.is_place(base)
         span: Span,
     ) -> Result<TExpr, ()> {
         let trait_name = self.res.trait_name(self.store, trait_def).to_owned();
+        // A member of a dependency's trait that no carried `impl` gives a body is
+        // refused as that limit — the declaration provides the body, and the image
+        // carries a declaration's member list and no symbol for a default — rather
+        // than as a name that does not exist, which would be false.
         let Some(member) = self.res.trait_member_receiver(self.store, trait_def, item) else {
+            if self.res.foreign_member_declared(trait_def, item) {
+                self.refuse_uncarried_member(&trait_name, item, callee_span);
+                return Err(());
+            }
             self.diags.error(
                 Code::NO_METHOD,
                 callee_span,
@@ -17921,11 +17945,15 @@ self.is_place(base)
         let written = payload.trait_path.join("::");
         let Some(trait_def) = self.qualified_trait(&payload.trait_path) else { return Ok(None) };
         if self.res.trait_member_receiver(self.store, trait_def, item).is_none() {
+            let trait_name = self.res.trait_name(self.store, trait_def).to_owned();
+            if self.res.foreign_member_declared(trait_def, item) {
+                self.refuse_uncarried_member(&trait_name, item, callee_span);
+                return Err(());
+            }
             // The trait is this path's qualifier and it does not declare the name:
             // rustc's `E0576`, which is about the trait, not about the type the
             // qself wrote. Falling through would report the name as missing from
             // the type, which is a sentence about a different question.
-            let trait_name = self.res.trait_name(self.store, trait_def).to_owned();
             self.diags.error(
                 Code::NAME_NOT_IN_TRAIT,
                 callee_span,
@@ -17939,7 +17967,7 @@ self.is_place(base)
         // already dispatches through — and each of this build's two dispatchers
         // reads it: a member with a receiver is the call that writes the receiver
         // as its first argument, and one without is the associated function.
-        if self.res.foreign_member_required(trait_def, item) {
+        if self.res.foreign_member_carried(trait_def, item) {
             if self.res.trait_member_receiver(self.store, trait_def, item).flatten().is_some() {
                 return self.check_trait_qualified_call(trait_def, item, callee_span, args, None, span).map(Some);
             }
