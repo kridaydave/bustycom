@@ -2306,10 +2306,15 @@ impl Builder<'_> {
                         let place_shaped = busty_typeck::is_place_read(init);
                         if !place_shaped {
                             let value = self.lower_expr(init)?;
-                            if owns_something(self.store, init.ty) {
+                            // A `Vec` or a `String` owns a buffer rather than
+                            // glue, so dropping it is its own statement: rustc
+                            // releases `let _ = vec![D];`'s element here, at the
+                            // end of the statement, and a bare `Drop` of a buffer
+                            // frees nothing at all.
+                            if releases_on_drop(self.store, init.ty) {
                                 let temp = self.temp(init.ty);
                                 self.assign(temp, Rvalue::Use(value));
-                                self.emit(Statement::Drop(Place { local: temp, projections: Vec::new() }));
+                                self.defer_temp_drop(temp);
                             }
                         }
                         self.flush_temps_since(temps);
@@ -2390,11 +2395,19 @@ impl Builder<'_> {
                     // A value in statement position is a temporary, and a
                     // temporary of a type that owns something is dropped at the
                     // end of its statement: `Box::new(p);` frees the allocation
-                    // before the next statement runs.
-                    if owns_something(self.store, expr.ty) {
+                    // before the next statement runs, and `vec![D];` releases the
+                    // elements it built. A buffer is released by its own
+                    // statement and not by glue, so the drop has to go through
+                    // the scope's own path rather than a bare `Drop`.
+                    //
+                    // A place *read* is a copy of words storage still owns, so
+                    // it is not this statement's to release: the place, or the
+                    // temporary the read came out of, drops them.
+                    let place_shaped = matches!(expr.kind, TExprKind::Read { .. } | TExprKind::BoxTake { .. });
+                    if releases_on_drop(self.store, expr.ty) && !place_shaped {
                         let temp = self.temp(expr.ty);
                         self.assign(temp, Rvalue::Use(value));
-                        self.emit(Statement::Drop(Place { local: temp, projections: Vec::new() }));
+                        self.defer_temp_drop(temp);
                     }
                 }
                 // A nested item: its definition was hoisted to the module and
