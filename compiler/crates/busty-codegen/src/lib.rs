@@ -529,7 +529,7 @@ impl<'a> CodegenItem<'a> {
         // method returns a `fmt::Result` names that enum here and nowhere else.
         for row in used_vtables(self) {
             let Some(table) = self.vtables.get(row as usize) else { continue };
-            self.collect_adts(Ty::Adt(table.concrete), &mut order);
+            self.collect_adts(table.concrete, &mut order);
             for method in &table.methods {
                 let Some(sig) = self.sig(*method) else { continue };
                 for ty in &sig.params {
@@ -1604,7 +1604,8 @@ impl LlvmBackend {
     /// context: it exists between the call and the assembler, and nothing of it
     /// survives the object.
     pub(crate) fn module_text_for_native_into(&self, item: &CodegenItem<'_>, ir: &mut String) -> Result<(), String> {
-        self.module_text_into(item, ir)
+        self.module_text_into(item, ir)?;
+        Ok(())
     }
     pub(crate) fn module_text(&self, item: &CodegenItem<'_>) -> Result<String, String> {
         let mut ir = String::new();
@@ -2306,8 +2307,12 @@ impl LlvmBackend {
             // body names it: an object built and passed away is dropped elsewhere.
             for row in &vtables {
                 let Some(table) = item.vtables.get(*row as usize) else { continue };
-                if !defs.contains(&table.concrete) && needs_glue(item, Ty::Adt(table.concrete)) {
-                    defs.push(table.concrete);
+                // The entries of a builtin's table are ordinary free functions, so
+                // the dropper is all a builtin's table asks of this list — and only
+                // a struct or an enum has a glue row to name here.
+                let Ty::Adt(def) = table.concrete else { continue };
+                if !defs.contains(&def) && needs_glue(item, table.concrete) {
+                    defs.push(def);
                 }
             }
             defs
@@ -2518,8 +2523,8 @@ impl LlvmBackend {
             let mut body = String::new();
             // A type whose fields own nothing has no glue function to call; the
             // allocation is still the object's to release.
-            if needs_glue(item, Ty::Adt(table.concrete)) {
-                emit_drop(item, Ty::Adt(table.concrete), "%p".to_owned(), &mut drop_temps, &mut body, &mut glues)?;
+            if needs_glue(item, table.concrete) {
+                emit_drop(item, table.concrete, "%p".to_owned(), &mut drop_temps, &mut body, &mut glues)?;
             }
             // A payload with no bytes was never allocated: `Box::new` stores the
             // alignment word as the object's address, so slot 0 is handed that word
@@ -2528,7 +2533,7 @@ impl LlvmBackend {
             // `free` of it is the one way this goes wrong loudly. The frame's own
             // box release skips the same case; this is the only other code that
             // knows the concrete type and so the only other place that can ask.
-            if zero_sized_align(item, Ty::Adt(table.concrete)).is_none() {
+            if zero_sized_align(item, table.concrete).is_none() {
                 body.push_str("  call void @free(ptr %p)\n");
             }
             ir.push_str("entry:\n");
@@ -4620,7 +4625,7 @@ impl LlvmBackend {
                         ir.push_str(&format!("  store {payload_ty} %{picked}, ptr %l{}\n", dest.0));
                     }
                     Rvalue::Binary(op, left, right) => {
-                        let text = binary_op(&mut ir, &mut temps, item, *op, *left, *right)?;
+                        let text = binary_op(&mut ir, &mut temps, item, *op, *left, *right, site)?;
                         irwrite::spill(&mut ir, item, dest_ty, &text, dest.0);
                     }
                     Rvalue::Unary(op, operand) => {
@@ -8404,11 +8409,22 @@ pub(crate) fn emit_drop(
         // A trait object that owns its value: slot 0 of the table the value carries
         // is the dropper for the concrete type, and it is the only thing at this
         // site that knows how big the allocation is.
+        //
+        // The data word is read before the table, as a box's own word is, so zeroes
+        // mean the value is gone: a slot this build emptied — the field a partial
+        // move took out of it, which is what `Statement::Inert` writes — names no
+        // allocation and no table, and reading the table first would call a null
+        // table as a dropper. An owning box never holds a null address otherwise.
         Ty::Dyn { owned: true, .. } => {
             let pair = temps.next();
             ir.push_str(&format!("  %{pair} = load {{ ptr, ptr }}, ptr {pointer}\n"));
             let data = temps.next();
             ir.push_str(&format!("  %{data} = extractvalue {{ ptr, ptr }} %{pair}, 0\n"));
+            let gone = temps.next();
+            let done = temps.next();
+            let live = temps.next();
+            ir.push_str(&format!("  %{gone} = icmp eq ptr %{data}, null\n"));
+            ir.push_str(&format!("  br i1 %{gone}, label %{done}, label %{live}\n{live}:\n"));
             let table = temps.next();
             ir.push_str(&format!("  %{table} = extractvalue {{ ptr, ptr }} %{pair}, 1\n"));
             let entry = temps.next();
@@ -8416,6 +8432,7 @@ pub(crate) fn emit_drop(
             let dropper = temps.next();
             irwrite::load_ty(ir, &dropper, "ptr", &irwrite::ssa(&entry));
             ir.push_str(&format!("  call void %{dropper}(ptr noundef %{data})\n"));
+            ir.push_str(&format!("  br label %{done}\n{done}:\n"));
         }
         Ty::Dyn { owned: false, .. } => {}
         // An `Option` releases its payload only where the tag says it holds one:
@@ -13939,6 +13956,7 @@ fn binary_op(
     op: BinOp,
     left: Operand,
     right: Operand,
+    site: &str,
 ) -> Result<String, String> {
     let (lhs, lhs_ty) = value_of(item, &left, temps, ir)?;
     let (rhs, rhs_ty) = value_of(item, &right, temps, ir)?;
@@ -13955,6 +13973,21 @@ fn binary_op(
         _ => 0,
     };
     let ty = item.llvm(lhs_ty);
+    // An integer division or remainder checks its divisor before the machine
+    // sees it. `sdiv`/`srem` by zero is undefined behaviour, so a bare one is a
+    // trap — `ud2` when the divisor is provably zero, `SIGFPE` when it is only
+    // zero at run time — where rustc prints a panic and exits 101. The wrapped
+    // `MIN / -1`, which the machine cannot compute either, is the divisor
+    // replaced by 1 and the answer picked afterwards: this build's arithmetic
+    // wraps on overflow, so that shape answers `MIN` and `0` rather than
+    // faulting.
+    if !float && matches!(op, BinOp::Div | BinOp::Rem) {
+        let Ty::Int(int) = lhs_ty else {
+            return Err(format!("an integer division of `{}`", lhs_ty.name()));
+        };
+        let (answer, _) = emit_div(temps, ir, &ty, int, &lhs, &rhs, op == BinOp::Rem, false, true, site);
+        return Ok(answer);
+    }
     let instruction = match op {
         BinOp::Add if float => "fadd",
         BinOp::Sub if float => "fsub",
@@ -15408,6 +15441,15 @@ pub(crate) fn panic_kinds(item: &CodegenItem<'_>) -> Vec<&'static str> {
                 Statement::Assign(_, Rvalue::IntMethod { op, value, .. }) => {
                     int_method_panics(&mut panics, item, *op, value);
                 }
+                // A plain `/` or `%` on an integer checks its divisor, so the
+                // module that divides carries the same panic an integer method's
+                // division does. `MIN / -1` wraps here rather than panicking, so
+                // only the zero-divisor helper is named.
+                Statement::Assign(_, Rvalue::Binary(op @ (BinOp::Div | BinOp::Rem), left, _))
+                    if matches!(operand_ty(item, left), Some(Ty::Int(_))) =>
+                {
+                    panics.push(if *op == BinOp::Rem { "rem" } else { "div" });
+                }
                 // `c.encode_utf8(dst)` asks the buffer's length against the
                 // scalar's own width: a buffer shorter than the encoding is
                 // rustc's panic, not a write past the end.
@@ -15721,6 +15763,51 @@ mod tests {
         assert!(text.contains("mul i64 %"), "{text}");
     }
 
+    /// An integer division carries the check rustc's does, in the module text: the
+    /// divisor is compared against zero and the failing path calls the panicking
+    /// helper, so the `sdiv`/`srem` below it never sees a zero. A bare instruction
+    /// is what a zero divisor traps on — `ud2` when the zero is provable and
+    /// `SIGFPE` when it is not — where rustc prints a frame and exits 101.
+    #[test]
+    fn an_integer_division_guards_its_divisor() {
+        let backend = backend();
+        let i64_ty = Ty::Int(IntTy::I64);
+        for (op, helper, step) in [
+            (BinOp::Div, "busty_panic_div", "sdiv"),
+            (BinOp::Rem, "busty_panic_rem", "srem"),
+        ] {
+            let mut mir = MirBody {
+                owner: 0,
+                ret: i64_ty,
+                locals: vec![i64_ty, i64_ty, i64_ty],
+                params: 2,
+                blocks: Vec::new(),
+                literals: Vec::new(),
+                consts: Vec::new(),
+                globals: Vec::new(),
+                unwind: Vec::new(),
+                panics: Vec::new(),
+            };
+            let mut block = BasicBlock::default();
+            block
+                .statements
+                .push(Statement::Assign(Local(2), Rvalue::Binary(op, Operand::Copy(Local(0)), Operand::Copy(Local(1)))));
+            block.terminator = Some(Terminator::Return(Some(Operand::Copy(Local(2)))));
+            mir.blocks.push(block);
+            let text = backend.module_text(&item_of(&mir, empty_sigs())).expect("a module");
+            assert!(
+                text.contains(&format!("call void @{helper}(i64 0, i64 0, ptr ")),
+                "{op:?} calls the panicking helper, with the place the frame names: {text}"
+            );
+            assert!(
+                text.contains(&format!("define internal void @{helper}(")),
+                "{op:?} defines the helper it calls: {text}"
+            );
+            assert!(text.contains("icmp eq i64 %"), "{op:?} compares the divisor against zero: {text}");
+            assert!(text.contains(&format!(" {step} i64 %")), "{op:?} still divides: {text}");
+        }
+    }
+
     /// `slice::from_raw_parts` is the pointer's own value beside the length, so the
     /// address the slice carries is the one the program passed. The local holding
     /// the pointer is a slot like any other: reading *it* — the slot's address —
@@ -16020,7 +16107,7 @@ mod tests {
         ));
         let sigs: busty_resolve::Table<FnSig> = [(42, FnSig { unsafety: false, params: Vec::new(), ret: Ty::Int(IntTy::I64) }), (43, FnSig { unsafety: false, params: Vec::new(), ret: Ty::Int(IntTy::I64) })].into_iter().collect();
         let fn_ptrs = vec![FnSig { unsafety: false, params: Vec::new(), ret: Ty::Int(IntTy::I64) }];
-        let vtables = vec![busty_store::VTableRow { trait_def: 5, concrete: 9, methods: vec![42, 43] }];
+        let vtables = vec![busty_store::VTableRow { trait_def: 5, concrete: Ty::Adt(9), methods: vec![42, 43] }];
         use busty_store::VariantLayout;
         let layouts: busty_resolve::Table<AdtLayout> = [(9, AdtLayout { has_tag: false, union: false, variants: vec![VariantLayout { first: 0, fields: vec![Ty::Int(IntTy::I64)], tag: 0 }], reorder: true, align: 0, no_size: false })].into_iter().collect();
         let drops: ByDef<DefId> = [(9, 44)].into_iter().collect();

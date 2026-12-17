@@ -1899,7 +1899,9 @@ pub enum ExprKind {
     Unit,
     /// A path: a local (`x`), an item (`helper`, `Point::new`), or a unit struct
     /// or variant (`Point`, `Color::Red`). One segment is a bare name; two are
-    /// `Type::item`, which is the only qualified form this layer has.
+    /// `Type::item`, which is the only qualified form this layer has. A turbofish
+    /// on the last segment (`helper::<u8>`) is the instantiation the path names,
+    /// which in a value position is one function item's address.
     Path(Box<PathExpr>),
     /// `<T as Trait>::N`: an associated constant named through the trait that
     /// declares it, which is how a crate reads a constant a generic bound
