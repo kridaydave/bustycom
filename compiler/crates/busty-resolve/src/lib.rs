@@ -7688,7 +7688,14 @@ fn register_items<'a>(
                 if !judge_attrs(&t.attrs, Shape::Trait { params: &params }, item.span, &t.name, res, diags) {
                 } else if let Some(text) = &t.generics.unsupported {
                     refusal(diags, item.span, text);
-                } else if t.generics.where_clause {
+                } else if t.generics.where_clause && !erases_every_predicate(&t.generics.where_preds) {
+                    // A trait's `where` clause is folded into its parameters' rows by
+                    // no pass here, so a predicate this build would have to *judge*
+                    // still refuses the declaration. A clause that is only a
+                    // lifetime promise — `where Self: 'a`, which is how a borrowed
+                    // walk states that its items outlive the walk — is erased, the
+                    // same promise this build erases on a parameter (`T: 'a`) and on
+                    // an impl header.
                     refusal(diags, item.span, "a `where` clause");
                 } else if t.other_items > 0 {
                     refusal(diags, item.span, "a macro item inside a `trait`");
@@ -12972,6 +12979,16 @@ fn mentions_param(store: &Store, res: &Resolution, ty: Ty, index: u32, depth: us
 /// declaration means — a derive writes an `impl`, a `cfg` decides whether the
 /// item exists at all — so each is a refusal by name rather than a dropped fact.
 ///
+/// Whether every predicate of a `where` clause is a promise this build erases: a
+/// lifetime or `'static` bound, on any subject. `trait Walk<'a, T> where Self: 'a`
+/// is the shape (a borrowed walk stating its items outlive it); `where T: Clone`
+/// is not, and still refuses a declaration this build cannot fold.
+fn erases_every_predicate(preds: &[busty_syntax::WherePredTree]) -> bool {
+    preds
+        .iter()
+        .all(|predicate| predicate.bounds.iter().all(|bound| matches!(bound, busty_syntax::BoundTree::Lifetime(_) | busty_syntax::BoundTree::Static)))
+}
+
 /// A `where` clause is not one either: it is folded into the parameter rows at
 /// pass 2 by [`where_bounds`], the way a function's is, so `struct S<T> where T:
 /// Show` constrains `T` exactly as `struct S<T: Show>` does. A clause whose
