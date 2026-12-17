@@ -44,6 +44,18 @@ pub const RUSTC_META_VERSION: &str = "1.99.0";
 /// Our image's magic, version included: a v1 image and a v2 image are different
 /// formats, and a reader that guessed would decode one as the other.
 ///
+/// `BUSTYMETA11` is the first whose `struct` and `enum` record carries the
+/// declaration's **parameters**: one entry per parameter written, in order, each
+/// either the default type it declares or nothing — and whose fields may name a
+/// parameter by its position (`param:0`) instead of carrying its layout. A
+/// `BUSTYMETA10` record carries no parameters at all, so a dependent reads every
+/// foreign generic type as taking none and lays it out at its parameters' widest:
+/// `dep::Impossible<u8, E>` was `E0107` "expected 0, found 2", and a type that did
+/// get a name was two words wide where rustc says two bytes. `serde::ser::
+/// Impossible<T, E>` is the shape that found it. A default the writer cannot spell
+/// is recorded as no default, so a use that omits that argument is an `E0107`
+/// rather than a silently different type.
+///
 /// `BUSTYMETA10` is the first whose `trait` record carries the declaration's
 /// **parameters**: one entry per parameter after `Self`, in the order written,
 /// each either the default type it declares or nothing. A `BUSTYMETA9` record
@@ -91,7 +103,7 @@ pub const RUSTC_META_VERSION: &str = "1.99.0";
 /// not what that image says. So a v3 image is refused by name ([`MetaError::Version`])
 /// and the driver turns that into "rebuild the dependency": the dependency is
 /// recompiled, and its new image carries the bodies.
-pub const MAGIC: &str = "BUSTYMETA10";
+pub const MAGIC: &str = "BUSTYMETA11";
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum MetaError {
