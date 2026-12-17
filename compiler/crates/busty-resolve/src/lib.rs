@@ -8914,15 +8914,15 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
         let mut impl_defs: Vec<Option<DefId>> = Vec::with_capacity(krate.trait_impls.len());
         for (at, item) in krate.trait_impls.iter().enumerate() {
             let resolved = (|| {
-                let self_ty = extern_self_ty(&item.self_ty, &adts)?;
+                let self_ty = extern_self_ty(store, res, &item.self_ty, &adts)?;
                 let (_, trait_def) = extern_trait_def(store, res, root, &item.trait_path)?;
                 let mut trait_args = Vec::with_capacity(item.trait_args.len());
                 for arg in &item.trait_args {
-                    trait_args.push(resolve_meta_ty(store, arg, &adts, &mut opaques)?);
+                    trait_args.push(resolve_meta_ty(store, res, arg, &adts, &mut opaques)?);
                 }
                 let mut assoc = Vec::with_capacity(item.assoc.len());
                 for (name, ty) in &item.assoc {
-                    assoc.push((name.clone(), resolve_meta_ty(store, ty, &adts, &mut opaques)?));
+                    assoc.push((name.clone(), resolve_meta_ty(store, res, ty, &adts, &mut opaques)?));
                 }
                 Some((self_ty, trait_def, trait_args, assoc))
             })();
