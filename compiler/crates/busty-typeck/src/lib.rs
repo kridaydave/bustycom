@@ -3949,18 +3949,18 @@ fn container_method(name: &str, item: &str) -> Option<ContainerReceiver> {
     use ContainerReceiver::{ByValue, Exclusive, Shared};
     match name {
         "Vec" => match item {
-            "len" | "is_empty" | "capacity" | "as_slice" => Some(Shared),
+            "len" | "is_empty" | "capacity" | "as_slice" | "clone" => Some(Shared),
             "push" | "pop" | "clear" | "reserve" | "truncate" | "insert" | "remove" | "retain"
             | "dedup" | "drain" => Some(Exclusive),
             _ => None,
         },
         "String" => match item {
-            "len" | "is_empty" | "capacity" | "as_str" | "as_bytes" => Some(Shared),
+            "len" | "is_empty" | "capacity" | "as_str" | "as_bytes" | "clone" => Some(Shared),
             "push" | "push_str" | "clear" | "reserve" => Some(Exclusive),
             _ => None,
         },
         "Option" => match item {
-            "is_some" | "is_none" | "as_ref" | "as_mut" => Some(Shared),
+            "is_some" | "is_none" | "as_ref" | "as_mut" | "clone" => Some(Shared),
             "take" | "replace" => Some(Exclusive),
             "unwrap" | "unwrap_or" | "expect" => Some(ByValue),
             _ => None,
@@ -16900,6 +16900,26 @@ self.is_place(base)
             ContainerReceiver::ByValue => is_named_container(name, receiver_ty),
         };
         if !fits {
+            // What stands between the argument and the container is a `Deref`:
+            // `Vec::clone(&self.inner)` with `self.inner: Rc<Vec<T>>` is the shape
+            // proc-macro2 writes. rustc coerces `&Rc<Vec<T>>` to `&Vec<T>` at the
+            // argument; this build has no deref coercion at a call argument, so the
+            // gap is named here rather than reported as a type error against a
+            // program rustc compiles.
+            let through_deref = self
+                .reference_pointee(receiver_ty)
+                .filter(|pointee| self.res.deref_impl(*pointee, false).is_some());
+            if let Some(pointee) = through_deref {
+                refusal(
+                    self.diags,
+                    span,
+                    &format!(
+                        "`{name}::{item}` reached through the `Deref` of `{}` (a deref coercion at a call argument is not implemented in this build)",
+                        self.shown(pointee)
+                    ),
+                );
+                return Err(());
+            }
             self.diags.error(
                 Code::TYPE_MISMATCH,
                 span,
