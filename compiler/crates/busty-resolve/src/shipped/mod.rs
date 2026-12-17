@@ -208,6 +208,12 @@ pub struct Builtins {
     pub char_width_utf8: Option<DefId>,
     pub char_width_utf16: Option<DefId>,
     pub char_digit: Option<DefId>,
+    /// The `char` class predicates in their associated-function form, by the
+    /// name rustc gives them (`is_whitespace`, `is_ascii_digit`, …). Each is a
+    /// function in the demand-spliced `core::char_pred` module, so
+    /// `char::is_whitespace` is a value a program can hand to `str::contains`
+    /// as well as call. Empty for a crate that names none of them.
+    pub char_preds: Vec<(&'static str, DefId)>,
 }
 
 impl Builtins {

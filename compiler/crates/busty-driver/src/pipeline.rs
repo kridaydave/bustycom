@@ -3614,6 +3614,110 @@ const CORE_CHAR_PREDICATES: &str = r#"    pub mod char_pred {
             }
         }
 
+        /// The class predicates, in their associated-function form. rustc declares
+        /// each of these on `char` itself, and this build answers the method form
+        /// from range tables in the checker; a *value* — `s.contains(char::is_whitespace)`,
+        /// the idiomatic spelling — needs an item with a signature, so each class is
+        /// a function here and `char::is_X` resolves to it. The ranges are the
+        /// checker's own table (`char_class`), so a call and a value answer alike.
+        ///
+        /// The ASCII classes take `&char`, as rustc declares them (`&self`), while
+        /// `is_whitespace`/`is_control`/`is_alphanumeric`/`is_lowercase`/
+        /// `is_uppercase` take the scalar by value.
+        pub fn is_whitespace(c: char) -> bool {
+            let n = c as u32;
+            (n >= 0x09 && n <= 0x0d)
+                || n == 0x20
+                || n == 0x85
+                || n == 0xa0
+                || n == 0x1680
+                || (n >= 0x2000 && n <= 0x200a)
+                || (n >= 0x2028 && n <= 0x2029)
+                || n == 0x202f
+                || n == 0x205f
+                || n == 0x3000
+        }
+        pub fn is_control(c: char) -> bool {
+            let n = c as u32;
+            (n <= 0x1f) || (n >= 0x7f && n <= 0x9f)
+        }
+        // The three property predicates answer with the same blocks the
+        // always-spliced `is_*_char` predicates use, written out here because a
+        // spliced module's path to its parent is not a path this build resolves
+        // (`super::is_alphanumeric_char` is refused by name). Two copies of a
+        // narrower-than-rustc table, kept in step by
+        // `conformance/corpus/str/str_char_predicate_value.rs`.
+        pub fn is_lowercase(c: char) -> bool {
+            let n = c as u32;
+            (n >= 97 && n <= 122)
+                || (n >= 0xE0 && n <= 0xFE && n != 0xF7)
+                || (n >= 0x3B1 && n <= 0x3C1)
+                || (n >= 0x3C2 && n <= 0x3CB)
+                || (n >= 0x430 && n <= 0x44F)
+                || (n >= 0x450 && n <= 0x45F)
+                || n == 0x131
+                || n == 0x17F
+        }
+        pub fn is_uppercase(c: char) -> bool {
+            let n = c as u32;
+            (n >= 65 && n <= 90)
+                || (n >= 0xC0 && n <= 0xDE && n != 0xD7)
+                || (n >= 0x391 && n <= 0x3A1)
+                || (n >= 0x3A3 && n <= 0x3A9)
+                || (n >= 0x410 && n <= 0x42F)
+                || (n >= 0x400 && n <= 0x40F)
+        }
+        pub fn is_alphanumeric(c: char) -> bool {
+            let n = c as u32;
+            is_lowercase(c) || is_uppercase(c) || (n >= 48 && n <= 57)
+        }
+        pub fn is_ascii(c: &char) -> bool {
+            let n = *c as u32;
+            n < 0x80
+        }
+        pub fn is_ascii_digit(c: &char) -> bool {
+            let n = *c as u32;
+            n >= 0x30 && n <= 0x39
+        }
+        pub fn is_ascii_alphabetic(c: &char) -> bool {
+            let n = *c as u32;
+            (n >= 0x41 && n <= 0x5a) || (n >= 0x61 && n <= 0x7a)
+        }
+        pub fn is_ascii_alphanumeric(c: &char) -> bool {
+            is_ascii_digit(c) || is_ascii_alphabetic(c)
+        }
+        pub fn is_ascii_lowercase(c: &char) -> bool {
+            let n = *c as u32;
+            n >= 0x61 && n <= 0x7a
+        }
+        pub fn is_ascii_uppercase(c: &char) -> bool {
+            let n = *c as u32;
+            n >= 0x41 && n <= 0x5a
+        }
+        pub fn is_ascii_whitespace(c: &char) -> bool {
+            let n = *c as u32;
+            (n >= 0x09 && n <= 0x0d && n != 0x0b) || n == 0x20
+        }
+        pub fn is_ascii_control(c: &char) -> bool {
+            let n = *c as u32;
+            (n <= 0x1f) || n == 0x7f
+        }
+        pub fn is_ascii_punctuation(c: &char) -> bool {
+            let n = *c as u32;
+            (n >= 0x21 && n <= 0x2f)
+                || (n >= 0x3a && n <= 0x40)
+                || (n >= 0x5b && n <= 0x60)
+                || (n >= 0x7b && n <= 0x7e)
+        }
+        pub fn is_ascii_hexdigit(c: &char) -> bool {
+            let n = *c as u32;
+            (n >= 0x30 && n <= 0x39) || (n >= 0x41 && n <= 0x46) || (n >= 0x61 && n <= 0x66)
+        }
+        pub fn is_ascii_graphic(c: &char) -> bool {
+            let n = *c as u32;
+            n >= 0x21 && n <= 0x7e
+        }
+
         /// `char::to_digit`: the value of a digit scalar in `radix`, and `None`
         /// for anything else — including a radix outside 2..=36, which rustc
         /// panics on and this build answers `None` for rather than aborting a

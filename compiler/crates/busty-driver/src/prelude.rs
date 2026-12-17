@@ -6437,7 +6437,28 @@ pub fn names_slice_parts<'a>(texts: impl Iterator<Item = &'a str>) -> bool {
 /// `d.to_digit(16)` — and a crate that writes none of them resolves nothing in
 /// the module, so the floor does not carry them.
 pub fn names_char_predicates<'a>(texts: impl Iterator<Item = &'a str>) -> bool {
-    const WORDS: &[&str] = &["len_utf8", "len_utf16", "to_digit"];
+    const WORDS: &[&str] = &[
+        "len_utf8",
+        "len_utf16",
+        "to_digit",
+        // The class predicates, because a crate that names one — by call or as a
+        // value — is the demand for the fragment that declares it.
+        "is_whitespace",
+        "is_control",
+        "is_alphanumeric",
+        "is_lowercase",
+        "is_uppercase",
+        "is_ascii_digit",
+        "is_ascii_alphabetic",
+        "is_ascii_alphanumeric",
+        "is_ascii_lowercase",
+        "is_ascii_uppercase",
+        "is_ascii_whitespace",
+        "is_ascii_control",
+        "is_ascii_punctuation",
+        "is_ascii_hexdigit",
+        "is_ascii_graphic",
+    ];
     texts.into_iter().any(|text| WORDS.iter().any(|word| code_names(text, word)))
 }
 

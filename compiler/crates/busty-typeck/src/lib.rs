@@ -40251,6 +40251,16 @@ self.function_item_of(segments)
                     // the body knows: the impl's own type (primitive or not), a
                     // primitive, or a generic parameter the instantiation has
                     // settled. `Point::K` names a type this crate declares.
+                    // `char::is_whitespace` as a *value*: the class predicates are
+                    // functions in the floor's demand-spliced `core::char_pred`, so
+                    // the path is a function item — which is what
+                    // `s.contains(char::is_whitespace)` hands a pattern position, and
+                    // what a `let p = char::is_whitespace;` binding holds.
+                    if qualifier.len() == 1 && qualifier[0] == "char" {
+                        if let Some((_, def)) = self.res.builtins.char_preds.iter().find(|(seen, _)| *seen == name) {
+                            return Ok(TExpr { ty: Ty::FnItem(*def), span, kind: TExprKind::FnItem(*def) });
+                        }
+                    }
                     let path_ty: Option<Ty> = if qualifier.len() == 1 && qualifier[0] == "Self" {
                         self.self_ty
                     } else if qualifier.len() == 1 {
