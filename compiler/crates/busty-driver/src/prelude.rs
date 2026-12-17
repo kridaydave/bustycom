@@ -3636,6 +3636,458 @@ crate::core::fmt::Result::Ok(())
 /// `Box<dyn Error>` needs it to be one here too: `?` on a failed `parse` in a
 /// body returning `Box<dyn Error>` is exactly this impl.
 impl crate::core::error::Error for ParseIntError {}
+/// What a float `parse` answers when the text is not a float literal. rustc
+/// names the reason inside a private field; this build carries a kind byte: 0
+/// for an empty text, 1 for every other text its grammar refuses.
+pub struct ParseFloatError {
+kind: u8,
+}
+impl ParseFloatError {
+/// The error a float `parse` answers, built by the parse itself so the
+/// sentence a program prints is rustc's for the reason it actually failed.
+pub fn kind_error(kind: u8) -> ParseFloatError {
+ParseFloatError { kind }
+}
+}
+/// The sentence rustc's `Display` writes for each kind.
+impl crate::core::fmt::Display for ParseFloatError {
+fn fmt(&self, f: &mut crate::core::fmt::Formatter) -> crate::core::fmt::Result {
+f.write_str(match self.kind {
+0 => "cannot parse float from empty string",
+_ => "invalid float literal",
+});
+crate::core::fmt::Result::Ok(())
+}
+}
+/// rustc prints its private reason by name — `ParseFloatError { kind: Invalid }`
+/// — and so does this.
+impl crate::core::fmt::Debug for ParseFloatError {
+fn fmt(&self, f: &mut crate::core::fmt::Formatter) -> crate::core::fmt::Result {
+f.write_str(match self.kind {
+0 => "ParseFloatError { kind: Empty }",
+_ => "ParseFloatError { kind: Invalid }",
+});
+crate::core::fmt::Result::Ok(())
+}
+}
+impl crate::core::error::Error for ParseFloatError {}
+/// The decimal-to-binary conversion behind `str::parse` into a float.
+///
+/// rustc's `parse` is correctly rounded: the decimal text is read as the exact
+/// rational it spells and answered with the nearest float, ties to even. A
+/// mantissa divided by a power of ten in a `f64` is wrong in the last bit and
+/// wrong by more for a long text, so nothing here touches a float until the
+/// answer's bits are settled: the value is carried as two exact integers and
+/// rounded once, at the end, by comparing the remainder doubled against the
+/// divisor. A big integer of `u32` limbs is what makes the comparison exact,
+/// and the whole path is the same for `f32` — the width it rounds into is the
+/// caller's.
+mod float_parse {
+use crate::std::str::ParseFloatError;
+/// Drop the high zero limbs, so `big_bits` and the comparisons read a length
+/// that is the number's.
+fn big_trim(a: &mut Vec<u32>) {
+while a.len() > 0 && a[a.len() - 1] == 0 {
+a.pop();
+}
+}
+/// `a *= m` for a small `m`, in place: one limb at a time with a carry.
+fn big_mul_small(a: &mut Vec<u32>, m: u32) {
+let mut carry: u64 = 0;
+let mut i: usize = 0;
+while i < a.len() {
+let cur = (a[i] as u64) * (m as u64) + carry;
+a[i] = (cur & 0xffffffffu64) as u32;
+carry = cur >> 32;
+i += 1;
+}
+while carry != 0 {
+a.push((carry & 0xffffffffu64) as u32);
+carry = carry >> 32;
+}
+}
+/// `a += v` for a small `v`.
+fn big_add_small(a: &mut Vec<u32>, v: u32) {
+let mut carry: u64 = v as u64;
+let mut i: usize = 0;
+while carry != 0 {
+if i == a.len() {
+a.push(0u32);
+}
+let cur = (a[i] as u64) + carry;
+a[i] = (cur & 0xffffffffu64) as u32;
+carry = cur >> 32;
+i += 1;
+}
+}
+/// How many bits `a` holds.
+fn big_bits(a: &Vec<u32>) -> i64 {
+let mut i = a.len();
+while i > 0 && a[i - 1] == 0 {
+i -= 1;
+}
+if i == 0 {
+return 0;
+}
+let mut bits = (i as i64 - 1) * 32;
+let mut top = a[i - 1];
+while top != 0 {
+bits += 1;
+top = top >> 1;
+}
+bits
+}
+/// Which of two numbers is greater: -1, 0 or 1.
+fn big_cmp(a: &Vec<u32>, b: &Vec<u32>) -> i32 {
+let ab = big_bits(a);
+let bb = big_bits(b);
+if ab != bb {
+if ab < bb {
+return -1;
+}
+return 1;
+}
+if ab == 0 {
+return 0;
+}
+let mut i = ((ab + 31) / 32) as usize;
+while i > 0 {
+i -= 1;
+let x = if i < a.len() { a[i] } else { 0 };
+let y = if i < b.len() { b[i] } else { 0 };
+if x != y {
+if x < y {
+return -1;
+}
+return 1;
+}
+}
+0
+}
+/// `a` shifted left by `bits`, a copy: the shift is whole limbs plus a
+/// remainder, and the carry of each limb lands in the next.
+fn big_shl(a: &Vec<u32>, bits: i64) -> Vec<u32> {
+let mut out: Vec<u32> = Vec::new();
+if big_bits(a) == 0 {
+return out;
+}
+let limbs = (bits / 32) as usize;
+let rem = (bits % 32) as u32;
+let mut z: usize = 0;
+while z < limbs {
+out.push(0u32);
+z += 1;
+}
+let mut carry: u32 = 0;
+let mut i: usize = 0;
+while i < a.len() {
+let cur = a[i];
+if rem == 0 {
+out.push(cur);
+} else {
+out.push((cur << rem) | carry);
+carry = cur >> (32 - rem);
+}
+i += 1;
+}
+if rem != 0 && carry != 0 {
+out.push(carry);
+}
+big_trim(&mut out);
+out
+}
+/// `a -= b` on numbers with `a >= b`, in place, limb by limb with a borrow.
+fn big_sub(a: &mut Vec<u32>, b: &Vec<u32>) {
+let mut borrow: u64 = 0;
+let mut i: usize = 0;
+while i < a.len() {
+let y = if i < b.len() { b[i] as u64 } else { 0u64 };
+let x = a[i] as u64;
+let sub = y + borrow;
+if x >= sub {
+a[i] = (x - sub) as u32;
+borrow = 0;
+} else {
+a[i] = (x + 0x100000000u64 - sub) as u32;
+borrow = 1;
+}
+i += 1;
+}
+big_trim(a);
+}
+fn float_digit(b: u8) -> bool {
+b >= 48 && b <= 57
+}
+fn float_lower(b: u8) -> u8 {
+if b >= 65 && b <= 90 {
+b + 32
+} else {
+b
+}
+}
+/// Whether the text at `at` is `infinity`, in any case.
+fn is_infinity(bytes: &[u8], at: usize) -> bool {
+if at + 8 > bytes.len() {
+return false;
+}
+float_lower(bytes[at]) == 105 && float_lower(bytes[at + 1]) == 110 && float_lower(bytes[at + 2]) == 102
+&& float_lower(bytes[at + 3]) == 105 && float_lower(bytes[at + 4]) == 110 && float_lower(bytes[at + 5]) == 105
+&& float_lower(bytes[at + 6]) == 116 && float_lower(bytes[at + 7]) == 121
+}
+/// Whether the text at `at` starts with `inf`.
+fn is_inf(bytes: &[u8], at: usize) -> bool {
+if at + 3 > bytes.len() {
+return false;
+}
+float_lower(bytes[at]) == 105 && float_lower(bytes[at + 1]) == 110 && float_lower(bytes[at + 2]) == 102
+}
+/// Whether the text at `at` starts with `nan`.
+fn is_nan(bytes: &[u8], at: usize) -> bool {
+if at + 3 > bytes.len() {
+return false;
+}
+float_lower(bytes[at]) == 110 && float_lower(bytes[at + 1]) == 97 && float_lower(bytes[at + 2]) == 110
+}
+/// The bits of the float the bytes spell, sign included, or the failure kind: 0
+/// for an empty text, 1 for text that is not a float literal.
+///
+/// `sig_bits` is the significand's width with the implicit bit (53 for `f64`,
+/// 24 for `f32`), `exp_max` the largest unbiased exponent a normal has,
+/// `lsb_min` the exponent of the smallest subnormal's low bit, `inf_bits`
+/// infinity and `sign_bit` the sign, whose position is the width's own.
+fn parse_float_bits(bytes: &[u8], sig_bits: u32, exp_max: i64, lsb_min: i64, inf_bits: u64, sign_bit: u64) -> Result<u64, u8> {
+let len = bytes.len();
+if len == 0 {
+return Err(0);
+}
+let mut i: usize = 0;
+let mut negative = false;
+if bytes[0] == 45 {
+negative = true;
+i = 1;
+} else if bytes[0] == 43 {
+i = 1;
+}
+let sign_bits = if negative { sign_bit } else { 0u64 };
+// rustc reads the rest of the text as one word: `inf`, `infinity` or `nan` in
+// any case, and no other spelling is an infinity or a nan.
+let nan_bits = inf_bits | (1u64 << (sig_bits - 2));
+if is_inf(bytes, i) {
+if len - i == 3 {
+return Ok(sign_bits | inf_bits);
+}
+if len - i == 8 && is_infinity(bytes, i) {
+return Ok(sign_bits | inf_bits);
+}
+return Err(1);
+}
+if is_nan(bytes, i) {
+if len - i == 3 {
+return Ok(sign_bits | nan_bits);
+}
+return Err(1);
+}
+// The mantissa's digits with the point dropped and leading zeros skipped: they
+// change no value, and the fraction's count is what the decimal exponent holds.
+let mut mant: Vec<u32> = Vec::new();
+let mut digits: i64 = 0;
+let mut started = false;
+let mut frac: i64 = 0;
+let mut saw = false;
+while i < len && float_digit(bytes[i]) {
+let d = (bytes[i] - 48) as u32;
+if d != 0 || started {
+started = true;
+big_mul_small(&mut mant, 10u32);
+big_add_small(&mut mant, d);
+digits += 1;
+}
+saw = true;
+i += 1;
+}
+if i < len && bytes[i] == 46 {
+i += 1;
+while i < len && float_digit(bytes[i]) {
+let d = (bytes[i] - 48) as u32;
+if d != 0 || started {
+started = true;
+big_mul_small(&mut mant, 10u32);
+big_add_small(&mut mant, d);
+digits += 1;
+}
+frac += 1;
+saw = true;
+i += 1;
+}
+}
+if !saw {
+return Err(1);
+}
+let mut exp: i64 = 0;
+if i < len && (bytes[i] == 101 || bytes[i] == 69) {
+i += 1;
+let mut below = false;
+if i < len && bytes[i] == 45 {
+below = true;
+i += 1;
+} else if i < len && bytes[i] == 43 {
+i += 1;
+}
+if i == len || !float_digit(bytes[i]) {
+return Err(1);
+}
+while i < len && float_digit(bytes[i]) {
+// A thousand digits of exponent is inf or zero whichever way the
+// mantissa falls, and the clamp keeps the arithmetic inside `i64`.
+if exp < 1000000000 {
+exp = exp * 10 + (bytes[i] - 48) as i64;
+}
+i += 1;
+}
+if below {
+exp = -exp;
+}
+}
+if i != len {
+return Err(1);
+}
+if digits == 0 {
+return Ok(sign_bits);
+}
+let e10 = exp - frac;
+let dec = digits + e10;
+// `10^400` is past every float either width has and `10^-400` is below every
+// one of them, so these two answers need no arithmetic at all.
+if dec > 400 {
+return Ok(sign_bits | inf_bits);
+}
+if dec < -400 {
+return Ok(sign_bits);
+}
+// The value is `a / b`, both exact.
+let mut a = mant;
+let mut b: Vec<u32> = Vec::new();
+b.push(1u32);
+if e10 > 0 {
+let mut e = e10;
+while e >= 9 {
+big_mul_small(&mut a, 1000000000u32);
+e -= 9;
+}
+let mut m = 1u32;
+while e > 0 {
+m = m * 10;
+e -= 1;
+}
+big_mul_small(&mut a, m);
+} else if e10 < 0 {
+let mut k = -e10;
+while k >= 9 {
+big_mul_small(&mut b, 1000000000u32);
+k -= 9;
+}
+let mut m = 1u32;
+while k > 0 {
+m = m * 10;
+k -= 1;
+}
+big_mul_small(&mut b, m);
+}
+// The binary exponent: `a/b` lies in `(2^(d-1), 2^(d+1))` for `d` the
+// difference of the bit counts, and one comparison settles which side of `2^d`
+// it is on.
+let dd = big_bits(&a) - big_bits(&b);
+let mut at_least = false;
+if dd >= 0 {
+let scaled = big_shl(&b, dd);
+at_least = big_cmp(&a, &scaled) >= 0;
+} else {
+let scaled = big_shl(&a, -dd);
+at_least = big_cmp(&scaled, &b) >= 0;
+}
+let mut bin_exp = dd - 1;
+if at_least {
+bin_exp = dd;
+}
+// The significand's lowest kept bit is `2^k`, and below the smallest
+// subnormal's there is nowhere to put one.
+let mut k = bin_exp - (sig_bits as i64 - 1);
+if k < lsb_min {
+k = lsb_min;
+}
+let mut p: Vec<u32> = a;
+let mut q: Vec<u32> = b;
+if k <= 0 {
+p = big_shl(&p, -k);
+} else {
+q = big_shl(&q, k);
+}
+// `p / q` as an integer by long division: the quotient owns at most
+// `sig_bits` bits, so it fits one word and every step is a shift, a compare
+// and a subtract.
+let qb = big_bits(&p) - big_bits(&q);
+if qb > 62 {
+return Ok(sign_bits | inf_bits);
+}
+let mut quot: u64 = 0;
+let mut bit = qb;
+while bit >= 0 {
+let scaled = big_shl(&q, bit);
+if big_cmp(&p, &scaled) >= 0 {
+big_sub(&mut p, &scaled);
+quot |= 1u64 << (bit as u32);
+}
+bit -= 1;
+}
+// Nearest, ties to even: the remainder doubled against the divisor is the
+// exact test, and an exact half rounds to the even significand.
+let twice = big_shl(&p, 1);
+let order = big_cmp(&twice, &q);
+let mut up = false;
+if order > 0 {
+up = true;
+} else if order == 0 && (quot & 1u64) == 1 {
+up = true;
+}
+if up {
+quot += 1;
+if quot == (1u64 << sig_bits) {
+quot = 1u64 << (sig_bits - 1);
+bin_exp += 1;
+}
+}
+if quot == 0 {
+return Ok(sign_bits);
+}
+if bin_exp > exp_max {
+return Ok(sign_bits | inf_bits);
+}
+let min_normal = 1 - exp_max;
+if bin_exp >= min_normal {
+let field = (bin_exp + exp_max) as u64;
+let frac_mask = (1u64 << (sig_bits - 1)) - 1;
+return Ok(sign_bits | (field << (sig_bits - 1)) | (quot & frac_mask));
+}
+// A subnormal's bits are its significand, and the smallest normal's are the
+// same word, so the two run on without a special case.
+Ok(sign_bits | quot)
+}
+/// `"1.5".parse::<f64>()`: the nearest `f64` to the decimal text.
+pub fn parse_f64(text: &str) -> Result<f64, ParseFloatError> {
+match parse_float_bits(text.as_bytes(), 53u32, 1023i64, -1074i64, 0x7ff0000000000000u64, 0x8000000000000000u64) {
+Ok(bits) => Ok(f64::from_bits(bits)),
+Err(kind) => Err(ParseFloatError::kind_error(kind)),
+}
+}
+/// `"1.5".parse::<f32>()`: the nearest `f32` to the decimal text, which rounds
+/// into a narrower significand and a shorter exponent range of its own.
+pub fn parse_f32(text: &str) -> Result<f32, ParseFloatError> {
+match parse_float_bits(text.as_bytes(), 24u32, 127i64, -149i64, 0x7f800000u64, 0x80000000u64) {
+Ok(bits) => Ok(f32::from_bits(bits as u32)),
+Err(kind) => Err(ParseFloatError::kind_error(kind)),
+}
+}
+}
 }
 "#),
     // process
@@ -6584,6 +7036,10 @@ pub fn names_num<'a>(texts: impl Iterator<Item = &'a str>) -> bool {
 /// `pub`, and `the_num_names_cover_every_item_the_module_declares` in the pipeline
 /// fails on one it gains without the scan learning it.
 ///
+/// `ParseFloatError` is the third: `std::str` declares it (rustc has it in
+/// `core::num`) and the floor binds it into `std::num` as well, which is the path
+/// a crate that prints a failed float `parse` writes.
+///
 /// Two entries are not declarations of the module. `classify` is a float's own
 /// method and answers a `FpCategory`, so `1.5f32.classify()` reaches the module
 /// without writing the enum's name. `from_str_radix` is an integer's associated
@@ -6609,6 +7065,7 @@ pub const NUM_NAMES: &[&str] = &[
     "Wrapping",
     "classify",
     "from_str_radix",
+    "ParseFloatError",
 ];
 
 /// Whether the crate reaches the `proc_macro` crate. `extern crate proc_macro;` is
@@ -6648,6 +7105,7 @@ pub const TEXT_NAMES: &[&str] = &[
     "FromStr",
     "ParseError",
     "ParseIntError",
+    "ParseFloatError",
     "Utf8Error",
     "Chars",
     "CharIndices",
@@ -8560,6 +9018,21 @@ pub fn classify(
     let split = item(str_mod, "Split", true);
     let split_by = item(str_mod, "SplitBy", true);
     let parse_error = item(str_mod, "ParseIntError", true);
+    // A float `parse` answers this error on the text it cannot read, and the
+    // two bodies that do the conversion, in `FloatTy::parse_slot`'s order. The
+    // bodies live in a private `float_parse` module inside `std::str` — private
+    // so no program can call them by a name rustc does not have — and a surface
+    // that spliced no text has no such module, so both slots stay zero and the
+    // checker refuses a float `parse` by name.
+    let parse_float_error = item(str_mod, "ParseFloatError", true);
+    let parse_float = {
+        let mut slots = [0u32; 2];
+        if let Some(bodies) = str_mod.and_then(|text| module(text, "float_parse")) {
+            slots[0] = item(Some(bodies), "parse_f32", false);
+            slots[1] = item(Some(bodies), "parse_f64", false);
+        }
+        slots
+    };
     // `FromStr` is what a `parse` into a type this build has no width for reaches:
     // a missing row is `None`, because a surface without `std::str` spliced has no
     // trait for a call to reach and no program to refuse.
@@ -8878,6 +9351,8 @@ pub fn classify(
         split_by,
         iter_once,
         parse_error,
+        parse_float_error,
+        parse_float,
         from_str,
         command,
         output,

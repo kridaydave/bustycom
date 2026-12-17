@@ -1037,6 +1037,13 @@ pub struct Prelude {
     /// A width's zero is a body the prelude did not register, which the checker
     /// refuses by name rather than calling address `0`.
     pub from_str_radix: [DefId; 12],
+    /// The two decimal float parsers, indexed by [`FloatTy::parse_slot`]: the
+    /// body `"1.5".parse::<f64>()` is rewritten into. Both are one exact
+    /// conversion over a big integer, told which width to round into; a slot of
+    /// zero is a body the prelude did not register, refused by name.
+    pub parse_float: [DefId; 2],
+    /// `std::num::ParseFloatError`: the `Err` arm of a float `parse`.
+    pub parse_float_error: DefId,
 }
 
 /// A body row: its def, its HIR extent, and its statement count. Sixteen bytes,
@@ -1308,6 +1315,15 @@ impl FloatTy {
         match self {
             FloatTy::F32 => IntTy::U32,
             FloatTy::F64 => IntTy::U64,
+        }
+    }
+
+    /// This width's index in [`Prelude::parse_float`], whose order is this
+    /// enum's: the narrower significand first.
+    pub fn parse_slot(self) -> usize {
+        match self {
+            FloatTy::F32 => 0,
+            FloatTy::F64 => 1,
         }
     }
 }
