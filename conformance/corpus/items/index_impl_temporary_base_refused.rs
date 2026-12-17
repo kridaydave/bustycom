@@ -1,15 +1,19 @@
-// kind = "pass"
+// kind = "refuse"
+// code = "BUSTY002"
 // stdout = "11\n"
 // exit = 0
 //
-// `&make()[0]` where `M` has this crate's own `Index`: the borrow of an indexed
-// temporary is rustc's temporary-lifetime extension, because the `let` binding
-// keeps `make()`'s value alive for the rest of the block. rustc compiles this and
-// prints 11, and so does this build now: the temporary takes a slot the enclosing
-// block releases where it ends, rather than one the statement releases.
+// `&make()[0]`: the base owns its buffer, so the reference the `index` call hands
+// back would point into a temporary that this build drops at the end of the
+// statement. rustc extends that temporary's life to the end of the enclosing
+// block; the rule is part of the borrow checker this build does not have, and
+// reading through the extension is an address of freed words rather than a wrong
+// answer that looks right.
 //
-// The case keeps its name because a case is promoted in place and never renamed —
-// the scoreboard counts it by name, and the name is the history of the wall.
+// A base that is *itself* a reference is the shape that works, because what the
+// index borrows is the referent and not the temporary —
+// `&cmd.get_keymap()[&key]` in `items/index_impl_user_type`. The value read
+// `make()[0]` is fine too: it copies the output before the temporary goes away.
 // ---
 use std::ops::Index;
 

@@ -447,6 +447,7 @@ impl<'a> CodegenItem<'a> {
                     Rvalue::VecEq { .. } | Rvalue::VecOrd { .. } => Vec::new(),
                     Rvalue::StrToString(operand) | Rvalue::CowView(operand) | Rvalue::StrTrim { base: operand, .. } | Rvalue::CowIntoOwned(operand) => vec![operand],
                     Rvalue::StrTest { base, pat, .. } => vec![base, pat],
+                    Rvalue::StrTestBy { base, pred, .. } => vec![base, pred],
                     Rvalue::BTreeInsert { key, value, .. } => vec![key, value],
                     Rvalue::BTreeGet { key, .. } | Rvalue::BTreeContains { key, .. } | Rvalue::BTreeRemove { key, .. } | Rvalue::BTreeEntryNew { key, .. } => vec![key],
                     Rvalue::BTreeOrInsert { entry, value } => vec![entry, value],
@@ -3537,6 +3538,9 @@ impl LlvmBackend {
                     Rvalue::StrTest { base, pat, kind } => {
                         emit_str_test(item, *dest, base, pat, *kind, &mut temps, &mut ir)?;
                     }
+                    Rvalue::StrTestBy { base, pred, kind } => {
+                        emit_str_test_by(item, *dest, base, pred, *kind, &mut temps, &mut ir)?;
+                    }
                     Rvalue::CowIntoOwned(value) => {
                         emit_cow_into_owned(item, *dest, value, &mut temps, &mut ir)?;
                     }
@@ -5592,6 +5596,10 @@ fn scan_rvalue_uses(rvalue: &Rvalue, site: u32, uses: &mut Vec<Vec<u32>>) -> boo
         Rvalue::StrTest { base, pat, .. } => {
             note(base, site, uses);
             note(pat, site, uses);
+        }
+        Rvalue::StrTestBy { base, pred, .. } => {
+            note(base, site, uses);
+            note(pred, site, uses);
         }
         Rvalue::BTreeInsert { map, key, value } => {
             note_place(map, site, uses);
@@ -10662,6 +10670,157 @@ fn emit_str_test(
     let flag = temps.next();
     ir.push_str(&format!("  %{flag} = icmp ne i32 %{hit}, 0\n"));
     ir.push_str(&format!("  store i1 %{flag}, ptr %l{}\n", dest.0));
+    Ok(())
+}
+
+/// `s.starts_with(|c| …)` / `ends_with` / `contains` where the `P: Pattern`
+/// position is a *predicate*: rustc asks the closure about the boundary `char`,
+/// so the first char's, the last char's, or every char's scalar is decoded and
+/// the function pointer called with it. An empty text has no boundary `char`,
+/// so all three answer false there, which is rustc's answer.
+fn emit_str_test_by(
+    item: &CodegenItem<'_>,
+    dest: Local,
+    base: &Operand,
+    pred: &Operand,
+    kind: u8,
+    temps: &mut TempCounter,
+    ir: &mut String,
+) -> Result<(), String> {
+    let (text, len, _) = sequence_parts_of_value(item, base, temps, ir)?;
+    // The predicate is a function pointer or, when it captured something, the
+    // `{ shim, environment }` pair a closure is: the shim's first parameter is
+    // the environment, and a shim has none when the closure captured nothing.
+    let pred_ty = operand_ty(item, pred).ok_or("a text pattern predicate with no type")?;
+    let (code, env) = match pred_ty {
+        Ty::Closure(id) => {
+            let (value, _) = value_of(item, pred, temps, ir)?;
+            let code = temps.next();
+            ir.push_str(&format!("  %{code} = extractvalue {{ ptr, ptr }} {value}, 0\n"));
+            let env = temps.next();
+            ir.push_str(&format!("  %{env} = extractvalue {{ ptr, ptr }} {value}, 1\n"));
+            let captured = item.closures.get(id as usize).is_some_and(|row| !row.captures.is_empty());
+            (irwrite::ssa(&code), captured.then(|| irwrite::ssa(&env)))
+        }
+        _ => {
+            let (value, _) = value_of(item, pred, temps, ir)?;
+            (value, None)
+        }
+    };
+    let call_args = |scalar: &str| match &env {
+        Some(env) => format!("ptr noundef {env}, i32 {scalar}"),
+        None => format!("i32 {scalar}"),
+    };
+    // The scalar and its width go through slots: the decode's four branches
+    // reach one call site, and a phi per branch is the alternative.
+    let scalar_slot = temps.slot("i32");
+    let len_slot = temps.slot("i32");
+    let (miss, call, join) = (temps.label(), temps.label(), temps.label());
+    // Decode the char at `here`, ask the predicate about it, and answer the two
+    // SSA names the caller needs: the test's result and the char's byte count.
+    macro_rules! ask {
+        ($here:expr) => {{
+            os::emit_utf8_decode(temps, ir, &text, $here, &scalar_slot, &len_slot, &call);
+            ir.push_str(&format!("{call}:\n"));
+            let scalar = temps.next();
+            ir.push_str(&format!("  %{scalar} = load i32, ptr %{scalar_slot}\n"));
+            let clen = temps.next();
+            ir.push_str(&format!("  %{clen} = load i32, ptr %{len_slot}\n"));
+            let hit = temps.next();
+            let args = call_args(&format!("%{scalar}"));
+            ir.push_str(&format!("  %{hit} = call i1 {code}({args})\n"));
+            (irwrite::ssa(&hit), irwrite::ssa(&clen))
+        }};
+    }
+    let empty = temps.next();
+    ir.push_str(&format!("  %{empty} = icmp eq i64 {len}, 0\n"));
+    match kind {
+        // `starts_with`: the char at offset zero.
+        0 => {
+            let first = temps.label();
+            ir.push_str(&format!("  br i1 %{empty}, label %{miss}, label %{first}\n"));
+            ir.push_str(&format!("{first}:\n"));
+            let (hit, _) = ask!("0");
+            ir.push_str(&format!("  store i1 {hit}, ptr %l{}\n", dest.0));
+            ir.push_str(&format!("  br label %{join}\n"));
+        }
+        // `ends_with`: the char that starts the last scalar, found by walking
+        // back over continuation bytes — the only bytes a scalar may follow.
+        1 => {
+            let (scan, head, check, back, ready) =
+                (temps.label(), temps.label(), temps.label(), temps.label(), temps.label());
+            let cursor = temps.slot("i64");
+            let last = temps.next();
+            ir.push_str(&format!("  %{last} = sub i64 {len}, 1\n"));
+            ir.push_str(&format!("  store i64 %{last}, ptr %{cursor}\n"));
+            ir.push_str(&format!("  br i1 %{empty}, label %{miss}, label %{scan}\n"));
+            ir.push_str(&format!("{scan}:\n"));
+            ir.push_str(&format!("  br label %{head}\n"));
+            ir.push_str(&format!("{head}:\n"));
+            let here = temps.next();
+            ir.push_str(&format!("  %{here} = load i64, ptr %{cursor}\n"));
+            let at_zero = temps.next();
+            ir.push_str(&format!("  %{at_zero} = icmp eq i64 %{here}, 0\n"));
+            ir.push_str(&format!("  br i1 %{at_zero}, label %{ready}, label %{check}\n"));
+            ir.push_str(&format!("{check}:\n"));
+            let at = temps.next();
+            ir.push_str(&format!("  %{at} = getelementptr i8, ptr {text}, i64 %{here}\n"));
+            let byte = temps.next();
+            ir.push_str(&format!("  %{byte} = load i8, ptr %{at}\n"));
+            let wide = temps.next();
+            ir.push_str(&format!("  %{wide} = zext i8 %{byte} to i32\n"));
+            let low = temps.next();
+            ir.push_str(&format!("  %{low} = and i32 %{wide}, 192\n"));
+            let continuation = temps.next();
+            ir.push_str(&format!("  %{continuation} = icmp eq i32 %{low}, 128\n"));
+            ir.push_str(&format!("  br i1 %{continuation}, label %{back}, label %{ready}\n"));
+            ir.push_str(&format!("{back}:\n"));
+            let before = temps.next();
+            ir.push_str(&format!("  %{before} = sub i64 %{here}, 1\n"));
+            ir.push_str(&format!("  store i64 %{before}, ptr %{cursor}\n"));
+            ir.push_str(&format!("  br label %{head}\n"));
+            ir.push_str(&format!("{ready}:\n"));
+            let start = temps.next();
+            ir.push_str(&format!("  %{start} = load i64, ptr %{cursor}\n"));
+            let (hit, _) = ask!(&irwrite::ssa(&start));
+            ir.push_str(&format!("  store i1 {hit}, ptr %l{}\n", dest.0));
+            ir.push_str(&format!("  br label %{join}\n"));
+        }
+        // `contains`: every char in turn, from the front.
+        2 => {
+            let (head, walk) = (temps.label(), temps.label());
+            let cursor = temps.slot("i64");
+            ir.push_str(&format!("  store i64 0, ptr %{cursor}\n"));
+            ir.push_str(&format!("  br i1 %{empty}, label %{miss}, label %{head}\n"));
+            ir.push_str(&format!("{head}:\n"));
+            let here = temps.next();
+            ir.push_str(&format!("  %{here} = load i64, ptr %{cursor}\n"));
+            let past = temps.next();
+            ir.push_str(&format!("  %{past} = icmp uge i64 %{here}, {len}\n"));
+            ir.push_str(&format!("  br i1 %{past}, label %{miss}, label %{walk}\n"));
+            ir.push_str(&format!("{walk}:\n"));
+            let (hit, clen) = ask!(&irwrite::ssa(&here));
+            let (found, step) = (temps.label(), temps.label());
+            ir.push_str(&format!("  br i1 {hit}, label %{found}, label %{step}\n"));
+            // A miss walks on by the char's own width, so the next offset is
+            // always a char boundary.
+            ir.push_str(&format!("{step}:\n"));
+            let wide = temps.next();
+            ir.push_str(&format!("  %{wide} = zext i32 {clen} to i64\n"));
+            let forward = temps.next();
+            ir.push_str(&format!("  %{forward} = add i64 %{here}, %{wide}\n"));
+            ir.push_str(&format!("  store i64 %{forward}, ptr %{cursor}\n"));
+            ir.push_str(&format!("  br label %{head}\n"));
+            ir.push_str(&format!("{found}:\n"));
+            ir.push_str(&format!("  store i1 true, ptr %l{}\n", dest.0));
+            ir.push_str(&format!("  br label %{join}\n"));
+        }
+        _ => return Err(format!("a text test of kind {kind} whose pattern is a predicate")),
+    }
+    ir.push_str(&format!("{miss}:\n"));
+    ir.push_str(&format!("  store i1 false, ptr %l{}\n", dest.0));
+    ir.push_str(&format!("  br label %{join}\n"));
+    ir.push_str(&format!("{join}:\n"));
     Ok(())
 }
 

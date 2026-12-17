@@ -706,6 +706,20 @@ pub enum Intrinsic {
     /// this is the one function whose answer has no place behind it. Appended
     /// after `EscapeKind` so no existing id moves.
     SliceFromRawParts,
+    /// The key at the `i`th entry taken *out* of a table for a by-value walk: the
+    /// bytes are copied to the caller's slot and a table that owns its key buffers
+    /// forgets the one it just gave away. Appended after `SliceFromRawParts` so no
+    /// existing id moves — `code()` is the variant's own index.
+    BTreeKeyTake,
+    /// The value at the `i`th entry, copied out for a by-value walk. A value here
+    /// owns nothing (`ELEMENT_ROWS`), so the table keeps its bytes and the copy is
+    /// the whole of what the binding takes. Appended after `BTreeKeyTake`.
+    BTreeValTake,
+    /// The ring's element at the `i`th logical position, loaded out for a by-value
+    /// walk: the position is the runtime's own front-to-back index, and an element
+    /// in the ring owns nothing, so the ring's own free overtakes no buffer.
+    /// Appended after `BTreeValTake`.
+    DequeTake,
     /// `Formatter`-internal: note that an argument's own `Display`/`Debug` body
     /// answered `Err`, so the sink takes no further bytes and `format_args!`'s
     /// value reports the failure. rustc's formatter carries the same fact as the
@@ -732,6 +746,8 @@ impl Intrinsic {
                 | Intrinsic::BTreeLen
                 | Intrinsic::BTreeKeyAt
                 | Intrinsic::BTreeValAt
+                | Intrinsic::BTreeKeyTake
+                | Intrinsic::BTreeValTake
                 | Intrinsic::BTreeSetInsert
                 | Intrinsic::BTreeSetContains
                 | Intrinsic::BTreeSetRemove
@@ -755,6 +771,7 @@ impl Intrinsic {
                 | Intrinsic::DequeReserve
                 | Intrinsic::DequeLen
                 | Intrinsic::DequeAt
+                | Intrinsic::DequeTake
         )
     }
 
@@ -916,6 +933,9 @@ impl Intrinsic {
             136 => Intrinsic::CpuFeature,
             137 => Intrinsic::EscapeKind,
             138 => Intrinsic::SliceFromRawParts,
+            139 => Intrinsic::BTreeKeyTake,
+            140 => Intrinsic::BTreeValTake,
+            141 => Intrinsic::DequeTake,
             // `101` and `102` are `CellGet` and `CellSet`'s enum positions, and no
             // code maps them: `from_code` answers `None` there, as it did before
             // the spec leaves were appended, because a `Cell` call is lowered from
