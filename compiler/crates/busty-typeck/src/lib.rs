@@ -6282,6 +6282,32 @@ impl<'a> Checker<'a> {
 
     /// Unify two types, returning the type they agree on. `None` is a mismatch,
     /// and the caller reports it where it knows what it expected.
+    /// The two spellings of one reference: `Ty::RefTo { pointee }` against the
+    /// inline `Ty::PrimRef`/`Ty::Ref`/`Ty::AppRef` that names the same row. The
+    /// pointees are unified — which is what settles an open element against the
+    /// instantiation's — and the answer keeps the `RefTo` spelling, so a caller
+    /// that wrote the pointee as a row and one that wrote it inline agree.
+    ///
+    /// `None` when either side is not a reference, when the mutabilities
+    /// disagree, or when the pointees are genuinely different types: the ordinary
+    /// arms then answer, or refuse, exactly as they did.
+    fn unify_reference_spellings(&mut self, a: Ty, b: Ty) -> Option<Ty> {
+        let (row, mutable, other) = match (a, b) {
+            (Ty::RefTo { pointee, mutable }, other) => (pointee, mutable, other),
+            (other, Ty::RefTo { pointee, mutable }) => (pointee, mutable, other),
+            _ => return None,
+        };
+        let inside = match other {
+            Ty::PrimRef { elem, mutable: other_mutable } if other_mutable == mutable => elem.ty(self.store),
+            Ty::Ref { def, mutable: other_mutable } if other_mutable == mutable => Ty::Adt(def),
+            Ty::AppRef { app, mutable: other_mutable } if other_mutable == mutable => Ty::App(app),
+            _ => return None,
+        };
+        let ours = self.store.pointee_of(row)?;
+        let joined = self.unify(ours, inside)?;
+        Some(Ty::RefTo { pointee: self.store.intern_pointee(joined), mutable })
+    }
+
     fn unify(&mut self, a: Ty, b: Ty) -> Option<Ty> {
         // An opaque `impl Trait` return type is a type of its own, and rustc
         // unifies it with itself, with an open variable, or with its own owner's
@@ -6306,6 +6332,17 @@ impl<'a> Checker<'a> {
         // || probe();` unifies the creator's slot with the call's own argument).
         if a == b {
             return Some(a);
+        }
+        // One pointee written two ways is one reference: `RefTo { pointee }` and
+        // the inline `PrimRef { elem }` (`ElemTy::Vec`, `ElemTy::Adt`, …) both name
+        // a row in `Store::pointees`, and the pair has to *unify* rather than be
+        // compared by spelling. `Rc::get_mut(&mut self.inner)` in a generic body
+        // meets `RefTo { pointee }` from the field and `PrimRef { elem:
+        // ElemTy::Vec(row) }` from the instantiation — one row, two words — and
+        // `unify` called them different types: `expected &mut Vec<u32>, found &mut
+        // {vec}`.
+        if let Some(joined) = self.unify_reference_spellings(a, b) {
+            return Some(joined);
         }
         // An opaque type meets its owner's tail (which settles it), another
         // opaque, or a caller-side expectation. The latter two unify
