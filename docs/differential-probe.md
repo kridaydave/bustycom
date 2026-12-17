@@ -75,11 +75,14 @@ a divergence's shape on every overflowing program and hide the unknown ones.
 
 ### Never compile beside the corpus
 
-`bustc` writes `busty_out.objN/` beside its input. That directory is gitignored, so
-nothing in the working tree shows it, and the next `conformance.py --gate` fails the
-whole run with `cannot be read as UTF-8 source`. Every program is compiled from a
-copy, and the run asserts afterwards that the corpus directory gained no
-`busty_out.obj*` — if it did, the run refuses (exit 2) instead of reporting.
+`bustc` used to write `busty_out.objN/` beside its input, and a build that leaves
+anything in a corpus directory is what the assertion below exists for: that directory
+is gitignored, so nothing in the working tree shows it, and the next `conformance.py
+--gate` failed the whole run with `cannot be read as UTF-8 source`. A per-item object
+now goes into a private directory under the temp directory, removed when the build
+ends, so nothing is written beside the input at all. Every program is still compiled
+from a copy, and the run still asserts afterwards that the corpus directory gained no
+`busty_out.obj*` or `.o` — if it did, the run refuses (exit 2) instead of reporting.
 
 ## 3. The self-check: prove the rules still fire
 
@@ -106,7 +109,7 @@ run does not mean anything until it is fixed.
 
 ## 4. The corpus: root seeds and groups
 
-Eighty-three small programs in `compiler/probe/`, one file each, each one a shape
+Eighty-four small programs in `compiler/probe/`, one file each, each one a shape
 somebody writes. Adding a case is adding a file; there is nothing to register and no
 count to edit. [§8](#8-adding-a-program-and-adding-a-group) has the rules and
 [§9](#9-the-sweep-of-16-dec-77-programs-what-they-found) what the first sweep found.
@@ -117,7 +120,7 @@ a group is named `<group>/<file>` in every report row:
 
 | group | programs | the surface it sweeps |
 | --- | --- | --- |
-| `collections/` | 6 | `Vec`, `String`, `BTreeMap`, `HashMap`, `collect` targets, `retain`, `drain`, `get_mut`, a `Vec<String>` |
+| `collections/` | 7 | `Vec`, `String`, `BTreeMap`, `HashMap`, `collect` targets, `retain`, `drain`, `get_mut`, a `Vec<String>`, a `&[u8]` slice literal |
 | `iteration/` | 10 | adaptor chains, an iterator reused and one dropped mid-way, `enumerate`, `zip`, `flat_map`, `sum`/`product`, an array by value in a `for` loop, and that array of a `Copy` enum |
 | `patterns/` | 8 | `@`, `ref`, `ref mut`, or-patterns, ranges, guards, tuple/struct/slice patterns, unused bindings, arm order |
 | `derives/` | 6 | `Clone`/`Debug`/`PartialEq`/`Ord`/`Hash`/`Default` over scalars, containers, generics, tuples, enum payloads |

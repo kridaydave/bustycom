@@ -5625,11 +5625,10 @@ pub struct Session {
     /// them as files: decided at session creation from the crate types and
     /// the emit set, never mid-pass.
     pub stream_archive: bool,
-    /// The scratch directory `--emit=obj -o <path>` writes the crate's objects
-    /// through, merged into the named path by `one_object_at` and removed whole
-    /// by `finish`. `None` for every other build, which writes the store's own
-    /// per-item files where a link line can name them.
-    pub single_object_dir: Option<PathBuf>,
+    /// The private directory this build's per-item objects are written into,
+    /// created on the first object and removed whole when the build ends.
+    /// `None` until an object is written.
+    pub object_scratch: Option<ObjectScratch>,
     /// One lowered body per body row, in `bodies` order. A body is *taken* by the
     /// item pass and dropped with its object, which is the residency rule the
     /// measured per-body cost is a statement about; `None` is a body already
@@ -5843,7 +5842,7 @@ impl Session {
             written: Vec::new(),
             pack: None,
             stream_archive: matches!(Artifact::of(inv), Artifact::Archive | Artifact::StaticArchive) && !inv.emit.obj,
-            single_object_dir: None,
+            object_scratch: None,
             bodies: Vec::new(),
             hoisted: Vec::new(),
             block_uses: Vec::new(),
@@ -11510,18 +11509,16 @@ fn record_object(s: &mut Session, inv: &Invocation, stem: &str, def: DefId, obje
     // item: a path holds one object, so that overwrote the last writer and left a
     // file carrying only the final item's symbols, which linked into a program
     // with every other item's code missing.
-    let scratch = match object_only_output(inv) {
-        Some(_) => match single_object_dir(s, inv) {
-            Ok(dir) => Some(dir),
-            Err(message) => {
-                s.diags.error(Code::UNSUPPORTED, Span::DUMMY, message);
-                return;
-            }
-        },
-        None => None,
+    let flat = object_only_output(inv).is_some();
+    let object_path = match s.object_scratch_path(stem, def, flat) {
+        Ok(path) => path,
+        Err(message) => {
+            s.diags.error(Code::UNSUPPORTED, Span::DUMMY, message);
+            return;
+        }
     };
-    let object_path = write_object(inv, stem, def, object, scratch.as_deref(), &mut s.diags);
-    if scratch.is_none() {
+    write_object(&object_path, object, &mut s.diags);
+    if !flat {
         wrote_object(s, &object_path);
     }
 }
@@ -11535,18 +11532,130 @@ fn object_only_output(inv: &Invocation) -> Option<&Path> {
     }
 }
 
-/// The directory this shape writes its per-item objects through, created on the
-/// first one. It is this run's scratch: `finish` removes it whole on every
-/// terminal path, so a refusal cannot leave a second copy of the crate's objects
-/// behind for a later link to find.
-fn single_object_dir(s: &mut Session, inv: &Invocation) -> Result<PathBuf, String> {
-    if let Some(dir) = &s.single_object_dir {
-        return Ok(dir.clone());
+impl Session {
+    /// Where `def`'s object goes, creating this build's scratch and the
+    /// directory inside it on the way.
+    ///
+    /// A directory of the caller's is never the answer: the objects are keyed by
+    /// the crate's artifact stem, which is `busty_out` for every invocation that
+    /// names no `--crate-name`, so an object store in the working directory holds
+    /// files two `bustc` processes both own — and a build system runs more than
+    /// one at a time.
+    ///
+    /// `flat` is the one-object shape, whose objects `one_object_at` merges into
+    /// the single path `-o` names: that shape wants one directory, not a store
+    /// keyed for a link line.
+    fn object_scratch_path(&mut self, stem: &str, def: DefId, flat: bool) -> Result<PathBuf, String> {
+        if self.object_scratch.is_none() {
+            self.object_scratch = Some(ObjectScratch::create()?);
+        }
+        let scratch = self.object_scratch.as_ref().expect("just created");
+        let dir = if flat { scratch.flat() } else { scratch.shard(stem, def) };
+        std::fs::create_dir_all(&dir).map_err(|e| format!("could not create {}: {e}", dir.display()))?;
+        Ok(dir.join(format!("{stem}.{def}.o")))
     }
-    let dir = Path::new(&inv.out_dir).join(format!(".busty-one-object-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).map_err(|e| format!("could not create {}: {e}", dir.display()))?;
-    s.single_object_dir = Some(dir.clone());
-    Ok(dir)
+}
+
+/// The one directory a build's per-item objects are written into: unique to the
+/// process, outside the caller's working directory and the artifact directory
+/// both, and removed whole when the build ends.
+///
+/// rustc writes no object where it was started, and this is the compatibility
+/// that makes the compiler a drop-in. What a caller saw without it: two
+/// invocations in one directory, same `busty_out.obj{def % 64}/{stem}.{def}.o`,
+/// each deleting the other's objects — `ld` failing on `file truncated` or a
+/// missing `SHT_SYMTAB_SHNDX`, and, when the race fell the other way and no
+/// link failed at all, a binary linked out of another compile's objects that
+/// exits 0 and prints the wrong program.
+///
+/// The directory is this run's scratch in the sense the one-object shape's
+/// directory was, one level up: every link that reads it runs before the build
+/// returns, and `Drop` takes it back on every path out, a panicking one
+/// included. A process killed by a signal cannot be unwound through, so the name
+/// carries the pid and a later run that inherits the number steps over the taken
+/// name instead of writing into it; what a killed run leaves holds only object
+/// bytes, under the same `busty-objects-` prefix in the temp directory.
+pub struct ObjectScratch {
+    root: PathBuf,
+}
+
+/// The scratch directory a build is writing objects into, when one is live.
+///
+/// The session owns it, but a panic in the shipped profile never unwinds through
+/// the session: `panic = "abort"` is what the release binary is built with, and
+/// the ICE hook (`install_ice_hook`) answers 101 from the panic hook and exits
+/// the process. So the one place a crash's scratch can be taken back is there,
+/// and this is how it finds it. Ordinary exits need none of this:
+/// `ObjectScratch`'s `Drop` runs.
+static LIVE_SCRATCH: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+
+/// Remove the live scratch directory, if a build has one. Called by the ICE hook
+/// before it exits; the hook runs on whichever thread panicked, so the directory
+/// it takes is whatever this process is writing at that moment.
+pub fn discard_object_scratch() {
+    let taken = match LIVE_SCRATCH.lock() {
+        Ok(mut live) => live.take(),
+        Err(poisoned) => poisoned.into_inner().take(),
+    };
+    if let Some(root) = taken {
+        let _ = std::fs::remove_dir_all(root);
+    }
+}
+
+impl ObjectScratch {
+    fn create() -> Result<ObjectScratch, String> {
+        let base = std::env::temp_dir();
+        for attempt in 0..64 {
+            let root = base.join(format!("busty-objects-{}-{attempt}", std::process::id()));
+            match std::fs::create_dir(&root) {
+                Ok(()) => {
+                    match LIVE_SCRATCH.lock() {
+                        Ok(mut live) => *live = Some(root.clone()),
+                        Err(poisoned) => *poisoned.into_inner() = Some(root.clone()),
+                    }
+                    return Ok(ObjectScratch { root });
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(format!("could not create {}: {e}", root.display())),
+            }
+        }
+        Err(format!(
+            "could not create a scratch directory under {}: 64 names for pid {} are taken",
+            base.display(),
+            std::process::id()
+        ))
+    }
+
+    /// The flat directory `--emit=obj -o <path>` writes through.
+    fn flat(&self) -> PathBuf {
+        self.root.join("one")
+    }
+
+    /// The shard `def`'s object goes in. Ext4's create cost grows with a
+    /// directory's entry count, which is what sharding answers (see
+    /// `write_object`); the shards live inside the root, so they are this run's
+    /// like it is.
+    fn shard(&self, stem: &str, def: DefId) -> PathBuf {
+        self.root.join(format!("{stem}.obj{}", def % 64))
+    }
+}
+
+impl Drop for ObjectScratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+        // The process may compile again (the doctest runner drives this compiler
+        // in-process), so the live directory is cleared only when it is this one.
+        match LIVE_SCRATCH.lock() {
+            Ok(mut live) if live.as_deref() == Some(self.root.as_path()) => *live = None,
+            Ok(_) => {}
+            Err(poisoned) => {
+                let mut live = poisoned.into_inner();
+                if live.as_deref() == Some(self.root.as_path()) {
+                    *live = None;
+                }
+            }
+        }
+    }
 }
 
 /// The merged artifact `--emit=obj -o <path>` names: the crate's objects, in one
@@ -11566,13 +11675,16 @@ fn single_object_dir(s: &mut Session, inv: &Invocation) -> Result<PathBuf, Strin
 /// --out-dir` writes the objects and needs no linker, which is the alternative
 /// the message names.
 fn one_object_at(s: &mut Session, inv: &Invocation) -> Result<(), String> {
-    let Some(dir) = s.single_object_dir.as_ref() else {
+    let Some(dir) = s.object_scratch.as_ref().map(|scratch| scratch.flat()) else {
         // Not this shape, or no item produced an object (a crate of no items
         // emits none, as rustc emits none for it).
         return Ok(());
     };
     let Some(named) = object_only_output(inv) else { return Ok(()) };
-    let mut objects: Vec<PathBuf> = std::fs::read_dir(dir)
+    if !dir.is_dir() {
+        return Ok(());
+    }
+    let mut objects: Vec<PathBuf> = std::fs::read_dir(&dir)
         .map_err(|e| format!("could not read {}: {e}", dir.display()))?
         .filter_map(|entry| entry.ok().map(|entry| entry.path()))
         .collect();
@@ -11584,9 +11696,6 @@ fn one_object_at(s: &mut Session, inv: &Invocation) -> Result<(), String> {
             .map_err(|e| format!("could not write {}: {e}", named.display())),
         _ => s.linker.merge_relocatable(&object_views(&objects), named, inv),
     };
-    if let Some(dir) = s.single_object_dir.take() {
-        let _ = std::fs::remove_dir_all(&dir);
-    }
     written?;
     if !objects.is_empty() {
         // A failure further down takes the artifact back with the rest of them.
@@ -11595,20 +11704,14 @@ fn one_object_at(s: &mut Session, inv: &Invocation) -> Result<(), String> {
     Ok(())
 }
 
-fn write_object(
-    inv: &Invocation,
-    stem: &str,
-    def: DefId,
-    object: &Object,
-    scratch: Option<&Path>,
-    diags: &mut Diags,
-) -> PathBuf {
+fn write_object(path: &Path, object: &Object, diags: &mut Diags) {
     // `-o` names the artifact rustc was asked for, and for an object-only build
     // that artifact is the object: `rustc --emit=obj -o x.o a.rs` writes `x.o`.
     // Ignoring it left the requested file unwritten and the object under the
     // out-dir, which is the one thing `-o` exists to decide. That shape writes
-    // through `scratch` instead, because one path cannot hold a crate's objects:
-    // `one_object_at` merges them into the path once they all exist.
+    // through the scratch's flat directory instead, because one path cannot hold
+    // a crate's objects: `one_object_at` merges them into the path once they all
+    // exist.
     // One file per item in one directory is the crate's object store, and
     // ext4 create cost in a single directory grows with its entry count —
     // measured 9,037 files/s empty to 609/s at 40k files on this host, which
@@ -11616,25 +11719,14 @@ fn write_object(
     // 1,461 -> 560 across the item pass). Sharding by def keeps every
     // directory at ~1/64th of the crate's objects; the archive's member
     // names are basenames, so the `.rlib` it writes is unchanged.
-    let path = match scratch {
-        Some(dir) => dir.join(format!("{stem}.{def}.o")),
-        None => {
-            let shard = Path::new(&inv.out_dir).join(format!("{stem}.obj{}", def % 64));
-            let _ = std::fs::create_dir_all(&shard);
-            shard.join(format!("{stem}.{def}.o"))
-        }
-    };
-    if let Err(e) = std::fs::write(&path, &object.bytes) {
+    if let Err(e) = std::fs::write(path, &object.bytes) {
         diags.error(Code::UNSUPPORTED, Span::DUMMY, format!("could not write {}: {e}", path.display()));
     }
-    path
 }
 
-/// What `write_object` returns, recorded so a failed build can remove it.
-/// The path is cloned into `written` (the cleanup list `finish` drains);
-/// the caller's own copy is the one the archive/link step reads. One list,
-/// not two: `objects` used to hold a second `Object{name, bytes}` copy of
-/// every path beside this one.
+/// One object's path, recorded so a failed build can remove it and the
+/// archive/link step can name it. One list, not two: `objects` used to hold a
+/// second `Object{name, bytes}` copy of every path beside this one.
 fn wrote_object(s: &mut Session, path: &Path) {
     s.written.push(path.to_path_buf());
 }
@@ -11720,24 +11812,16 @@ reading is reported for `{}`",
     if let Some(pack) = s.pack.take() {
         pack.discard();
     }
-    // The one-object shape's per-item objects are this run's scratch too: the
-    // merge that consumed them is the artifact, and a copy left beside it reads
-    // as objects a later link could name.
-    if let Some(dir) = s.single_object_dir.take() {
-        let _ = std::fs::remove_dir_all(&dir);
-    }
+    // Every object this run wrote, and the scratch directory they live in, are
+    // this run's: a build that did not finish hands no artifact to a later link,
+    // and a finished one leaves nothing but the artifact it was asked for. The
+    // files are removed by name first because an artifact the one-object shape
+    // merged lives in the caller's directory, not in the scratch; the scratch
+    // itself goes when the session does (`ObjectScratch`'s `Drop`), which is the
+    // one place that also catches a panicking build.
     if s.diags.has_errors() {
-        // A build that did not finish leaves nothing of its own behind: the objects
-        // it wrote are this run's, and a later link could otherwise find one for a
-        // crate that never compiled.
         for path in s.written.drain(..) {
             let _ = std::fs::remove_file(&path);
-            // Sharded object dirs (`write_object`) are this run's too: an
-            // empty shard left by a refusal reads as a written artifact to
-            // a later link, so take the directory back with its files.
-            if let Some(dir) = path.parent() {
-                let _ = std::fs::remove_dir(dir);
-            }
         }
     }
     if s.stop_after.is_some() {
@@ -12329,8 +12413,9 @@ mod tests {
     }
 
     fn inv_for(path: &Path, extra: &str) -> Invocation {
-        // Each crate gets its own output directory: an object is named after the
-        // item, so two tests sharing one directory write the same file.
+        // Each crate gets its own output directory: a test reads the artifact the
+        // build wrote there, and two tests sharing one directory would read each
+        // other's.
         let out = path.parent().map(|d| d.join("out")).unwrap_or_else(std::env::temp_dir);
         std::fs::create_dir_all(&out).unwrap();
         let mut argv: Vec<OsString> = vec![
@@ -12536,6 +12621,49 @@ mod tests {
         assert!(first.message.contains("`m!`") && first.message.contains("no rule matching"), "{}", first.message);
     }
 
+    /// An object's directory is this build's scratch, and it goes when the build
+    /// does: an ordinary exit through `Drop`, a crash through the ICE hook, which
+    /// is the only code that runs under `panic = "abort"`. The hook reads a
+    /// process-global, so the assertion runs in a child process of the test binary
+    /// where no sibling test's compile can be holding or creating a directory at
+    /// the same moment — this file's own tests compile crates concurrently.
+    #[test]
+    fn the_object_scratch_goes_when_the_build_does_or_when_the_hook_takes_it() {
+        if std::env::var_os("BUSTY_SCRATCH_PROBE").is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "pipeline::tests::the_object_scratch_goes_when_the_build_does_or_when_the_hook_takes_it",
+                    "--nocapture",
+                ])
+                .env("BUSTY_SCRATCH_PROBE", "1")
+                .status()
+                .expect("the test binary runs as a child");
+            assert!(status.success(), "the hook's answer about a live scratch: {status:?}");
+            return;
+        }
+        // The hook's path: the registry names the directory the build is writing
+        // into, and taking it back removes it.
+        let held = ObjectScratch::create().expect("a scratch directory");
+        let root = held.root.clone();
+        assert!(root.is_dir(), "the scratch is created before the first object is written");
+        discard_object_scratch();
+        assert!(!root.exists(), "the hook's exit leaves no scratch behind");
+        drop(held);
+        assert!(!root.exists(), "and the drop that follows is a second, harmless answer");
+
+        // The ordinary path: a build that ends takes its objects with it, and
+        // clears the registry, so nothing later takes another build's directory.
+        let held = ObjectScratch::create().expect("a second scratch directory");
+        let root = held.root.clone();
+        drop(held);
+        assert!(!root.exists(), "a build that ended takes its objects with it");
+        assert!(
+            LIVE_SCRATCH.lock().map(|live| live.as_deref() != Some(root.as_path())).unwrap_or(true),
+            "a finished build left the registry naming its removed directory"
+        );
+    }
+
     /// The slice's own program: one body, one object, every phase, in order.
     #[test]
     fn the_hello_slice_runs_every_phase_and_emits_one_object() {
@@ -12557,26 +12685,21 @@ mod tests {
         // The object is named for the crate's artifact stem, not for `main`: two
         // bins in one `--out-dir` share the symbol and must not share the file. Its
         // number is the item's def, which is the prelude's declarations plus this
-        // crate's own, so the name is read rather than guessed.
-        let out = path.parent().unwrap().join("out");
-        // Objects are sharded by def under `{stem}.obj<N>` subdirectories (see
-        // `write_object`), so the one object is found by walking, not by
-        // listing the out-dir's top level.
-        fn objects_under(dir: &std::path::Path, found: &mut Vec<String>) {
-            for entry in std::fs::read_dir(dir).unwrap() {
-                let entry = entry.unwrap();
-                let path = entry.path();
-                if path.is_dir() {
-                    objects_under(&path, found);
-                } else {
-                    found.push(entry.file_name().into_string().unwrap());
-                }
-            }
-        }
-        let mut objects: Vec<String> = Vec::new();
-        objects_under(&out, &mut objects);
+        // crate's own, so the name is read rather than guessed. The objects are
+        // this build's scratch — no longer filed in the out-dir — so the paths the
+        // build recorded are what there is to read.
+        let objects: Vec<String> = s
+            .written
+            .iter()
+            .map(|path| {
+                let shard = path.parent().and_then(|dir| dir.file_name()).and_then(|name| name.to_str()).unwrap_or("");
+                let file = path.file_name().and_then(|name| name.to_str()).unwrap_or("");
+                format!("{shard}/{file}")
+            })
+            .collect();
         assert_eq!(objects.len(), 1, "one item, one object: {objects:?}");
-        assert!(objects[0].starts_with("hello.") && objects[0].ends_with(".o"), "named for its crate: {objects:?}");
+        assert!(objects[0].starts_with("hello.obj"), "sharded by def under its crate's stem: {objects:?}");
+        assert!(objects[0].ends_with(".o"), "named for its crate: {objects:?}");
     }
 
     /// A crate's modules are files, and one compilation reads them: `mod shapes;`

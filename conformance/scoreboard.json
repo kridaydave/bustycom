@@ -3,39 +3,39 @@
   "interface": "cargo build with RUSTC naming bustc, then run both binaries",
   "subject": {
     "corpus": "conformance/corpus",
-    "cases": 2071,
-    "sha256": "2528f68d6e60b48c0243340c2a4dfea5dd54e8e6a6bac7948ef8a2080f3ca085"
+    "cases": 2079,
+    "sha256": "9f644097e14c3842a9c8bf4ce0303e218482dc4f1aadd2ee7938507441141e74"
   },
   "compilers": {
     "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
     "cargo": "cargo 1.100.1 (3acc79c0c 2026-11-05)",
     "bustc": "rustc 1.99.0 (busty compiler 0.1.0)",
-    "bustc_sha256": "03c9eb9983af5bcc"
+    "bustc_sha256": "9c624fa3de790a10"
   },
-  "host": "runnervmdxvd2",
+  "host": "ip-10-0-133-138",
   "binary": {
     "path": "compiler/target/debug/bustc",
-    "md5": "e9e96581ac8f2d0df29a1f0d814616f2",
-    "written": "2026-12-16T22:48:14Z",
-    "newest_source": "2026-12-16T22:48:03Z",
+    "md5": "6a85ce6c2c445bbaa86fba2837309254",
+    "written": "2026-12-17T00:28:31Z",
+    "newest_source": "2026-12-17T00:28:14Z",
     "stale": false
   },
-  "measured_at": "2026-12-16T22:59:46Z",
-  "run_s": 682.0,
+  "measured_at": "2026-12-17T00:39:48Z",
+  "run_s": 673.6,
   "totals": {
-    "cases": 2071,
-    "passed": 1971,
-    "refused": 100,
+    "cases": 2079,
+    "passed": 1980,
+    "refused": 99,
     "failed": 0,
-    "passed_behaviour": 1524,
-    "passed_diagnostic": 447,
+    "passed_behaviour": 1531,
+    "passed_diagnostic": 449,
     "passed_promoted": 0
   },
   "categories": [
     {
       "category": "arrays",
-      "cases": 41,
-      "passed": 38,
+      "cases": 44,
+      "passed": 41,
       "refused": 3,
       "failed": 0
     },
@@ -76,15 +76,15 @@
     },
     {
       "category": "errors",
-      "cases": 268,
-      "passed": 250,
-      "refused": 18,
+      "cases": 269,
+      "passed": 252,
+      "refused": 17,
       "failed": 0
     },
     {
       "category": "expr",
-      "cases": 452,
-      "passed": 435,
+      "cases": 454,
+      "passed": 437,
       "refused": 17,
       "failed": 0
     },
@@ -104,8 +104,8 @@
     },
     {
       "category": "items",
-      "cases": 617,
-      "passed": 590,
+      "cases": 619,
+      "passed": 592,
       "refused": 27,
       "failed": 0
     },
@@ -430,6 +430,50 @@
       }
     },
     {
+      "case": "conformance/corpus/arrays/for_array_value.rs",
+      "category": "arrays",
+      "kind": "pass",
+      "verdict": "passed",
+      "rustc": {
+        "status": "ran",
+        "code": null,
+        "codes": [],
+        "stdout": "3 1 2 \nby name true false\nby name false true\nin place true false\nin place false true\n10 20 borrowed 10 20\n6 6\n",
+        "stdout_sha256": "c24c297d65cb0303a92abbc316a1dbe8c18909de73864bbdb7d792a1da48090e",
+        "exit": 0
+      },
+      "busty": {
+        "status": "ran",
+        "code": null,
+        "codes": [],
+        "stdout": "3 1 2 \nby name true false\nby name false true\nin place true false\nin place false true\n10 20 borrowed 10 20\n6 6\n",
+        "stdout_sha256": "c24c297d65cb0303a92abbc316a1dbe8c18909de73864bbdb7d792a1da48090e",
+        "exit": 0
+      }
+    },
+    {
+      "case": "conformance/corpus/arrays/for_array_value_owned.rs",
+      "category": "arrays",
+      "kind": "pass",
+      "verdict": "passed",
+      "rustc": {
+        "status": "ran",
+        "code": null,
+        "codes": [],
+        "stdout": "took a\ndrop a\ntook b\ndrop b\nmoved x\nmoved y\nsaw p\ndrop p\nsaw q\ndrop q\ndrop r\nafter the break\ndrop s\ndrop t\ndrop u\nkept t\nborrowed m 1\nborrowed n 1\n",
+        "stdout_sha256": "f03fa95c996ae479de23833391fd7ea27aac259d5d01c40bdea2d74c817434c7",
+        "exit": 0
+      },
+      "busty": {
+        "status": "ran",
+        "code": null,
+        "codes": [],
+        "stdout": "took a\ndrop a\ntook b\ndrop b\nmoved x\nmoved y\nsaw p\ndrop p\nsaw q\ndrop q\ndrop r\nafter the break\ndrop s\ndrop t\ndrop u\nkept t\nborrowed m 1\nborrowed n 1\n",
+        "stdout_sha256": "f03fa95c996ae479de23833391fd7ea27aac259d5d01c40bdea2d74c817434c7",
+        "exit": 0
+      }
+    },
+    {
       "case": "conformance/corpus/arrays/for_edges.rs",
       "category": "arrays",
       "kind": "pass",
@@ -537,6 +581,28 @@
         "stdout": "1\n2\n3\n",
         "stdout_sha256": "14c5e74c4b96ccef41cd94db73a9ec3348038ac094feca4fd897cecffa07cdae",
         "exit": 101
+      }
+    },
+    {
+      "case": "conformance/corpus/arrays/into_iter_array_owned.rs",
+      "category": "arrays",
+      "kind": "pass",
+      "verdict": "passed",
+      "rustc": {
+        "status": "ran",
+        "code": null,
+        "codes": [],
+        "stdout": "lit a\ndrop a\nlit b\ndrop b\nown p\ndrop p\nown q\ndrop q\nsum 12 count 3\nkept 2 m\nfield f\nfield g\nborrowed r 2\nborrowed s 2\n",
+        "stdout_sha256": "78540fc076f4d16e283a8a1c28ef707252dae24ae28e49b952c6f72ec5e00373",
+        "exit": 0
+      },
+      "busty": {
+        "status": "ran",
+        "code": null,
+        "codes": [],
+        "stdout": "lit a\ndrop a\nlit b\ndrop b\nown p\ndrop p\nown q\ndrop q\nsum 12 count 3\nkept 2 m\nfield f\nfield g\nborrowed r 2\nborrowed s 2\n",
+        "stdout_sha256": "78540fc076f4d16e283a8a1c28ef707252dae24ae28e49b952c6f72ec5e00373",
+        "exit": 0
       }
     },
     {
@@ -9708,8 +9774,8 @@
     {
       "case": "conformance/corpus/errors/for_array_value_not_copy_refused.rs",
       "category": "errors",
-      "kind": "refuse",
-      "verdict": "refused",
+      "kind": "pass",
+      "verdict": "passed",
       "rustc": {
         "status": "ran",
         "code": null,
@@ -9719,17 +9785,13 @@
         "exit": 0
       },
       "busty": {
-        "status": "refused",
-        "code": "BUSTY002",
-        "codes": [
-          "BUSTY002"
-        ],
-        "stdout": null,
-        "stdout_sha256": null,
-        "exit": null
-      },
-      "refusal": "BUSTY002",
-      "refusal_message": "a `for` loop over an array by value whose element (`P`) is not `Copy`: this build moves a vector's elements out, not an array's is not implemented in this build"
+        "status": "ran",
+        "code": null,
+        "codes": [],
+        "stdout": "4\n",
+        "stdout_sha256": "7de1555df0c2700329e815b93b32c571c3ea54dc967b89e81ab73b9972b72d1d",
+        "exit": 0
+      }
     },
     {
       "case": "conformance/corpus/errors/for_head_generic_second_loop.rs",
@@ -10686,6 +10748,32 @@
         "code": "E0034",
         "codes": [
           "E0034"
+        ],
+        "stdout": null,
+        "stdout_sha256": null,
+        "exit": null
+      }
+    },
+    {
+      "case": "conformance/corpus/errors/into_iter_array_moved.rs",
+      "category": "errors",
+      "kind": "error",
+      "verdict": "passed",
+      "rustc": {
+        "status": "refused",
+        "code": "E0382",
+        "codes": [
+          "E0382"
+        ],
+        "stdout": null,
+        "stdout_sha256": null,
+        "exit": null
+      },
+      "busty": {
+        "status": "refused",
+        "code": "E0382",
+        "codes": [
+          "E0382"
         ],
         "stdout": null,
         "stdout_sha256": null,
@@ -14526,6 +14614,28 @@
       }
     },
     {
+      "case": "conformance/corpus/expr/byte_as_char_sweep.rs",
+      "category": "expr",
+      "kind": "pass",
+      "verdict": "passed",
+      "rustc": {
+        "status": "ran",
+        "code": null,
+        "codes": [],
+        "stdout": "0 0 [\\0]\n1 1 [\\u{1}]\n2 2 [\\u{2}]\n3 3 [\\u{3}]\n4 4 [\\u{4}]\n5 5 [\\u{5}]\n6 6 [\\u{6}]\n7 7 [\\u{7}]\n8 8 [\\u{8}]\n9 9 [\\t]\n10 10 [\\n]\n11 11 [\\u{b}]\n12 12 [\\u{c}]\n13 13 [\\r]\n14 14 [\\u{e}]\n15 15 [\\u{f}]\n16 16 [\\u{10}]\n17 17 [\\u{11}]\n18 18 [\\u{12}]\n19 19 [\\u{13}]\n20 20 [\\u{14}]\n21 21 [\\u{15}]\n22 22 [\\u{16}]\n23 23 [\\u{17}]\n24 24 [\\u{18}]\n25 25 [\\u{19}]\n26 26 [\\u{1a}]\n27 27 [\\u{1b}]\n28 28 [\\u{1c}]\n29 29 [\\u{1d}]\n30 30 [\\u{1e}]\n31 31 [\\u{1f}]\n32 32 [ ]\n33 33 [!]\n34 34 [\\\"]\n35 35 [#]\n36 36 [$]\n37 37 [%]\n38 38 [&]\n39 39 [\\']\n40 40 [(]\n41 41 [)]\n42 42 [*]\n43 43 [+]\n44 44 [,]\n45 45 [-]\n46 46 [.]\n47 47 [/]\n48 48 [0]\n49 49 [1]\n50 50 [2]\n51 51 [3]\n52 52 [4]\n53 53 [5]\n54 54 [6]\n55 55 [7]\n56 56 [8]\n57 57 [9]\n58 58 [:]\n59 59 [;]\n60 60 [<]\n61 61 [=]\n62 62 [>]\n63 63 [?]\n64 64 [@]\n65 65 [A]\n66 66 [B]\n67 67 [C]\n68 68 [D]\n69 69 [E]\n70 70 [F]\n71 71 [G]\n72 72 [H]\n73 73 [I]\n74 74 [J]\n75 75 [K]\n76 76 [L]\n77 77 [M]\n78 78 [N]\n79 79 [O]\n80 80 [P]\n81 81 [Q]\n82 82 [R]\n83 83 [S]\n84 84 [T]\n85 85 [U]\n86 86 [V]\n87 87 [W]\n88 88 [X]\n89 89 [Y]\n90 90 [Z]\n91 91 [[]\n92 92 [\\\\]\n93 93 []]\n94 94 [^]\n95 95 [_]\n96 96 [`]\n97 97 [a]\n98 98 [b]\n99 99 [c]\n100 100 [d]\n101 101 [e]\n102 102 [f]\n103 103 [g]\n104 104 [h]\n105 105 [i]\n106 106 [j]\n107 107 [k]\n108 108 [l]\n109 109 [m]\n110 110 [n]\n111 111 [o]\n112 112 [p]\n113 113 [q]\n114 114 [r]\n115 115 [s]\n116 116 [t]\n117 117 [u]\n118 118 [v]\n119 119 [w]\n120 120 [x]\n121 121 [y]\n122 122 [z]\n123 123 [{]\n124 124 [|]\n125 125 [}]\n126 126 [~]\n127 127 [\\u{7f}]\n128 128 [\\u{80}]\n129 129 [\\u{81}]\n130 130 [\\u{82}]\n131 131 [\\u{83}]\n132 132 [\\u{84}]\n133 133 [\\u{85}]\n134 134 [\\u{86}]\n135 135 [\\u{87}]\n136 136 [\\u{88}]\n137 137 [\\u{89}]\n138 138 [\\u{8a}]\n139 139 [\\u{8b}]\n140 140 [\\u{8c}]\n141 141 [\\u{8d}]\n142 142 [\\u{8e}]\n143 143 [\\u{8f}]\n144 144 [\\u{90}]\n145 145 [\\u{91}]\n146 146 [\\u{92}]\n147 147 [\\u{93}]\n148 148 [\\u{94}]\n149 149 [\\u{95}]\n150 150 [\\u{96}]\n151 151 [\\u{97}]\n152 152 [\\u{98}]\n153 153 [\\u{99}]\n154 154 [\\u{9a}]\n155 155 [\\u{9b}]\n156 156 [\\u{9c}]\n157 157 [\\u{9d}]\n158 158 [\\u{9e}]\n159 159 [\\u{9f}]\n160 160 [\\u{a0}]\n161 161 [\u00a1]\n162 162 [\u00a2]\n163 163 [\u00a3]\n164 164 [\u00a4]\n165 165 [\u00a5]\n166 166 [\u00a6]\n167 167 [\u00a7]\n168 168 [\u00a8]\n169 169 [\u00a9]\n170 170 [\u00aa]\n171 171 [\u00ab]\n172 172 [\u00ac]\n173 173 [\\u{ad}]\n174 174 [\u00ae]\n175 175 [\u00af]\n176 176 [\u00b0]\n177 177 [\u00b1]\n178 178 [\u00b2]\n179 179 [\u00b3]\n180 180 [\u00b4]\n181 181 [\u00b5]\n182 182 [\u00b6]\n183 183 [\u00b7]\n184 184 [\u00b8]\n185 185 [\u00b9]\n186 186 [\u00ba]\n187 187 [\u00bb]\n188 188 [\u00bc]\n189 189 [\u00bd]\n190 190 [\u00be]\n191 191 [\u00bf]\n192 192 [\u00c0]\n193 193 [\u00c1]\n194 194 [\u00c2]\n195 195 [\u00c3]\n196 196 [\u00c4]\n197 197 [\u00c5]\n198 198 [\u00c6]\n199 199 [\u00c7]\n200 200 [\u00c8]\n201 201 [\u00c9]\n202 202 [\u00ca]\n203 203 [\u00cb]\n204 204 [\u00cc]\n205 205 [\u00cd]\n206 206 [\u00ce]\n207 207 [\u00cf]\n208 208 [\u00d0]\n209 209 [\u00d1]\n210 210 [\u00d2]\n211 211 [\u00d3]\n212 212 [\u00d4]\n213 213 [\u00d5]\n214 214 [\u00d6]\n215 215 [\u00d7]\n216 216 [\u00d8]\n217 217 [\u00d9]\n218 218 [\u00da]\n219 219 [\u00db]\n220 220 [\u00dc]\n221 221 [\u00dd]\n222 222 [\u00de]\n223 223 [\u00df]\n224 224 [\u00e0]\n225 225 [\u00e1]\n226 226 [\u00e2]\n227 227 [\u00e3]\n228 228 [\u00e4]\n229 229 [\u00e5]\n230 230 [\u00e6]\n231 231 [\u00e7]\n232 232 [\u00e8]\n233 233 [\u00e9]\n234 234 [\u00ea]\n235 235 [\u00eb]\n236 236 [\u00ec]\n237 237 [\u00ed]\n238 238 [\u00ee]\n239 239 [\u00ef]\n240 240 [\u00f0]\n241 241 [\u00f1]\n242 242 [\u00f2]\n243 243 [\u00f3]\n244 244 [\u00f4]\n245 245 [\u00f5]\n246 246 [\u00f6]\n247 247 [\u00f7]\n248 248 [\u00f8]\n249 249 [\u00f9]\n250 250 [\u00fa]\n251 251 [\u00fb]\n252 252 [\u00fc]\n253 253 [\u00fd]\n254 254 [\u00fe]\n255 255 [\u00ff]\n65 65 [A]\n0 0 [\\0]\n255 255 [\u00ff]\nliteral A 65 variable \u00c8 200\nprintable 95  !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~\n0 ascii\n9 ascii\n10 ascii\n65 upper\n90 upper\n97 lower\n122 lower\n127 ascii\n128 wide\n200 wide\n255 wide\n",
+        "stdout_sha256": "f31e9188739d24183d4f74520f58a5bdfabcccd8b6f040460fd2a95909cb3177",
+        "exit": 0
+      },
+      "busty": {
+        "status": "ran",
+        "code": null,
+        "codes": [],
+        "stdout": "0 0 [\\0]\n1 1 [\\u{1}]\n2 2 [\\u{2}]\n3 3 [\\u{3}]\n4 4 [\\u{4}]\n5 5 [\\u{5}]\n6 6 [\\u{6}]\n7 7 [\\u{7}]\n8 8 [\\u{8}]\n9 9 [\\t]\n10 10 [\\n]\n11 11 [\\u{b}]\n12 12 [\\u{c}]\n13 13 [\\r]\n14 14 [\\u{e}]\n15 15 [\\u{f}]\n16 16 [\\u{10}]\n17 17 [\\u{11}]\n18 18 [\\u{12}]\n19 19 [\\u{13}]\n20 20 [\\u{14}]\n21 21 [\\u{15}]\n22 22 [\\u{16}]\n23 23 [\\u{17}]\n24 24 [\\u{18}]\n25 25 [\\u{19}]\n26 26 [\\u{1a}]\n27 27 [\\u{1b}]\n28 28 [\\u{1c}]\n29 29 [\\u{1d}]\n30 30 [\\u{1e}]\n31 31 [\\u{1f}]\n32 32 [ ]\n33 33 [!]\n34 34 [\\\"]\n35 35 [#]\n36 36 [$]\n37 37 [%]\n38 38 [&]\n39 39 [\\']\n40 40 [(]\n41 41 [)]\n42 42 [*]\n43 43 [+]\n44 44 [,]\n45 45 [-]\n46 46 [.]\n47 47 [/]\n48 48 [0]\n49 49 [1]\n50 50 [2]\n51 51 [3]\n52 52 [4]\n53 53 [5]\n54 54 [6]\n55 55 [7]\n56 56 [8]\n57 57 [9]\n58 58 [:]\n59 59 [;]\n60 60 [<]\n61 61 [=]\n62 62 [>]\n63 63 [?]\n64 64 [@]\n65 65 [A]\n66 66 [B]\n67 67 [C]\n68 68 [D]\n69 69 [E]\n70 70 [F]\n71 71 [G]\n72 72 [H]\n73 73 [I]\n74 74 [J]\n75 75 [K]\n76 76 [L]\n77 77 [M]\n78 78 [N]\n79 79 [O]\n80 80 [P]\n81 81 [Q]\n82 82 [R]\n83 83 [S]\n84 84 [T]\n85 85 [U]\n86 86 [V]\n87 87 [W]\n88 88 [X]\n89 89 [Y]\n90 90 [Z]\n91 91 [[]\n92 92 [\\\\]\n93 93 []]\n94 94 [^]\n95 95 [_]\n96 96 [`]\n97 97 [a]\n98 98 [b]\n99 99 [c]\n100 100 [d]\n101 101 [e]\n102 102 [f]\n103 103 [g]\n104 104 [h]\n105 105 [i]\n106 106 [j]\n107 107 [k]\n108 108 [l]\n109 109 [m]\n110 110 [n]\n111 111 [o]\n112 112 [p]\n113 113 [q]\n114 114 [r]\n115 115 [s]\n116 116 [t]\n117 117 [u]\n118 118 [v]\n119 119 [w]\n120 120 [x]\n121 121 [y]\n122 122 [z]\n123 123 [{]\n124 124 [|]\n125 125 [}]\n126 126 [~]\n127 127 [\\u{7f}]\n128 128 [\\u{80}]\n129 129 [\\u{81}]\n130 130 [\\u{82}]\n131 131 [\\u{83}]\n132 132 [\\u{84}]\n133 133 [\\u{85}]\n134 134 [\\u{86}]\n135 135 [\\u{87}]\n136 136 [\\u{88}]\n137 137 [\\u{89}]\n138 138 [\\u{8a}]\n139 139 [\\u{8b}]\n140 140 [\\u{8c}]\n141 141 [\\u{8d}]\n142 142 [\\u{8e}]\n143 143 [\\u{8f}]\n144 144 [\\u{90}]\n145 145 [\\u{91}]\n146 146 [\\u{92}]\n147 147 [\\u{93}]\n148 148 [\\u{94}]\n149 149 [\\u{95}]\n150 150 [\\u{96}]\n151 151 [\\u{97}]\n152 152 [\\u{98}]\n153 153 [\\u{99}]\n154 154 [\\u{9a}]\n155 155 [\\u{9b}]\n156 156 [\\u{9c}]\n157 157 [\\u{9d}]\n158 158 [\\u{9e}]\n159 159 [\\u{9f}]\n160 160 [\\u{a0}]\n161 161 [\u00a1]\n162 162 [\u00a2]\n163 163 [\u00a3]\n164 164 [\u00a4]\n165 165 [\u00a5]\n166 166 [\u00a6]\n167 167 [\u00a7]\n168 168 [\u00a8]\n169 169 [\u00a9]\n170 170 [\u00aa]\n171 171 [\u00ab]\n172 172 [\u00ac]\n173 173 [\\u{ad}]\n174 174 [\u00ae]\n175 175 [\u00af]\n176 176 [\u00b0]\n177 177 [\u00b1]\n178 178 [\u00b2]\n179 179 [\u00b3]\n180 180 [\u00b4]\n181 181 [\u00b5]\n182 182 [\u00b6]\n183 183 [\u00b7]\n184 184 [\u00b8]\n185 185 [\u00b9]\n186 186 [\u00ba]\n187 187 [\u00bb]\n188 188 [\u00bc]\n189 189 [\u00bd]\n190 190 [\u00be]\n191 191 [\u00bf]\n192 192 [\u00c0]\n193 193 [\u00c1]\n194 194 [\u00c2]\n195 195 [\u00c3]\n196 196 [\u00c4]\n197 197 [\u00c5]\n198 198 [\u00c6]\n199 199 [\u00c7]\n200 200 [\u00c8]\n201 201 [\u00c9]\n202 202 [\u00ca]\n203 203 [\u00cb]\n204 204 [\u00cc]\n205 205 [\u00cd]\n206 206 [\u00ce]\n207 207 [\u00cf]\n208 208 [\u00d0]\n209 209 [\u00d1]\n210 210 [\u00d2]\n211 211 [\u00d3]\n212 212 [\u00d4]\n213 213 [\u00d5]\n214 214 [\u00d6]\n215 215 [\u00d7]\n216 216 [\u00d8]\n217 217 [\u00d9]\n218 218 [\u00da]\n219 219 [\u00db]\n220 220 [\u00dc]\n221 221 [\u00dd]\n222 222 [\u00de]\n223 223 [\u00df]\n224 224 [\u00e0]\n225 225 [\u00e1]\n226 226 [\u00e2]\n227 227 [\u00e3]\n228 228 [\u00e4]\n229 229 [\u00e5]\n230 230 [\u00e6]\n231 231 [\u00e7]\n232 232 [\u00e8]\n233 233 [\u00e9]\n234 234 [\u00ea]\n235 235 [\u00eb]\n236 236 [\u00ec]\n237 237 [\u00ed]\n238 238 [\u00ee]\n239 239 [\u00ef]\n240 240 [\u00f0]\n241 241 [\u00f1]\n242 242 [\u00f2]\n243 243 [\u00f3]\n244 244 [\u00f4]\n245 245 [\u00f5]\n246 246 [\u00f6]\n247 247 [\u00f7]\n248 248 [\u00f8]\n249 249 [\u00f9]\n250 250 [\u00fa]\n251 251 [\u00fb]\n252 252 [\u00fc]\n253 253 [\u00fd]\n254 254 [\u00fe]\n255 255 [\u00ff]\n65 65 [A]\n0 0 [\\0]\n255 255 [\u00ff]\nliteral A 65 variable \u00c8 200\nprintable 95  !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~\n0 ascii\n9 ascii\n10 ascii\n65 upper\n90 upper\n97 lower\n122 lower\n127 ascii\n128 wide\n200 wide\n255 wide\n",
+        "stdout_sha256": "f31e9188739d24183d4f74520f58a5bdfabcccd8b6f040460fd2a95909cb3177",
+        "exit": 0
+      }
+    },
+    {
       "case": "conformance/corpus/expr/byte_payload_option.rs",
       "category": "expr",
       "kind": "pass",
@@ -16766,6 +16876,32 @@
       },
       "refusal": "BUSTY002",
       "refusal_message": "a field read through an index of `Vec<Bag>`, whose element owns a buffer: an indexed place this build does not project is not implemented in this build"
+    },
+    {
+      "case": "conformance/corpus/expr/int_as_char_refused.rs",
+      "category": "expr",
+      "kind": "error",
+      "verdict": "passed",
+      "rustc": {
+        "status": "refused",
+        "code": "E0604",
+        "codes": [
+          "E0604"
+        ],
+        "stdout": null,
+        "stdout_sha256": null,
+        "exit": null
+      },
+      "busty": {
+        "status": "refused",
+        "code": "E0604",
+        "codes": [
+          "E0604"
+        ],
+        "stdout": null,
+        "stdout_sha256": null,
+        "exit": null
+      }
     },
     {
       "case": "conformance/corpus/expr/int_count_ones.rs",
@@ -26987,6 +27123,28 @@
       }
     },
     {
+      "case": "conformance/corpus/items/assoc_const_doubly_qualified_path.rs",
+      "category": "items",
+      "kind": "pass",
+      "verdict": "passed",
+      "rustc": {
+        "status": "ran",
+        "code": null,
+        "codes": [],
+        "stdout": "3\n24\n9\n",
+        "stdout_sha256": "e180b77af7db6e04fa0782e92b840741c77f6523285ef7feee49b734c6fed395",
+        "exit": 0
+      },
+      "busty": {
+        "status": "ran",
+        "code": null,
+        "codes": [],
+        "stdout": "3\n24\n9\n",
+        "stdout_sha256": "e180b77af7db6e04fa0782e92b840741c77f6523285ef7feee49b734c6fed395",
+        "exit": 0
+      }
+    },
+    {
       "case": "conformance/corpus/items/assoc_const_expression_folds.rs",
       "category": "items",
       "kind": "pass",
@@ -31280,6 +31438,28 @@
         "codes": [],
         "stdout": "2\n6\n",
         "stdout_sha256": "3826561dc7869bf26622433e02e2c17b96144046bbb50d272c17a7a50049ac9a",
+        "exit": 0
+      }
+    },
+    {
+      "case": "conformance/corpus/items/deref_tuple_field_chain.rs",
+      "category": "items",
+      "kind": "pass",
+      "verdict": "passed",
+      "rustc": {
+        "status": "ran",
+        "code": null,
+        "codes": [],
+        "stdout": "21\n7\n3\n",
+        "stdout_sha256": "32b5c63696a52db69c1a9f86b49ffb32032ce71fec602e86fcc8a42bd32f4e33",
+        "exit": 0
+      },
+      "busty": {
+        "status": "ran",
+        "code": null,
+        "codes": [],
+        "stdout": "21\n7\n3\n",
+        "stdout_sha256": "32b5c63696a52db69c1a9f86b49ffb32032ce71fec602e86fcc8a42bd32f4e33",
         "exit": 0
       }
     },
@@ -48012,8 +48192,8 @@
   ],
   "notes": "stdout is compared byte for byte and rendered here with backslash escapes; `exit` is the status the program's binary reports \u2014 an exit code, or the negative number a run reports for a signal, `-6` for `SIGABRT`. `refused` means busty stopped with `BUSTY002` (the surface is not implemented) and emitted nothing, so nothing was claimed about its behaviour; for a `pass` case a refusal under any other code is `failed`, while an `error` case's whole demand is that the program be refused. `failed` is a bug in one of the two compilers or a stale case \u2014 `reason` says which, and `corpus-invalid` is a defect in this corpus rather than in busty.",
   "gate": {
-    "min_cases": 2071,
-    "min_passed": 1971,
+    "min_cases": 2079,
+    "min_passed": 1980,
     "slack": {
       "cases": 0,
       "passed": 0
