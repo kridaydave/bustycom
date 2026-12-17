@@ -3518,6 +3518,28 @@ fn refusal(diags: &mut Diags, span: Span, what: &str) {
     diags.error(Code::UNSUPPORTED, span, format!("{what} is not implemented in this build"));
 }
 
+/// A generic function read as a value where nothing names the instantiation. rustc
+/// defers the decision to a later use and answers `cannot infer type of the type
+/// parameter` (E0283) when none comes; this build settles every use at the
+/// expression that reads it, so the sentence is rustc's and the parameter it names
+/// is the one nothing pinned.
+fn refusal_unpinned(diags: &mut Diags, span: Span, name: &str, params: &[String]) {
+    let subject = match params {
+        [one] => format!("type of the type parameter `{one}`"),
+        many => {
+            let list: Vec<String> = many.iter().map(|param| format!("`{param}`")).collect();
+            format!("type of the type parameters {}", list.join(", "))
+        }
+    };
+    diags.error(
+        Code::CANNOT_INFER_FN_PARAM,
+        span,
+        format!(
+            "type annotations needed: cannot infer {subject} declared on the function `{name}`, which is read here as a value — one address is one instantiation's, so the expected type has to name it"
+        ),
+    );
+}
+
 /// The `core::fmt` trait a spec's type character names, as `rustc` spells it in a
 /// diagnostic: `{:x}` of an `f64` is `the trait bound `f64: LowerHex` is not
 /// satisfied`.
@@ -3982,6 +4004,11 @@ struct Checker<'a> {
     /// there. Without the split, `let a = r; let b = r;` compiled into two live
     /// `&mut` naming one place.
     reborrow_read: bool,
+    /// The signature a call's `Fn(..)` bound gives the argument being checked.
+    /// The parameter's own type is still an open variable at that point, so the
+    /// bound is the only place a generic function named as the argument can read
+    /// the instantiation it stands for: `map(twice)` is `twice::<Item>`.
+    fn_item_hint: Option<FnSig>,
     /// Every read of a by-value type parameter that declares no `Copy`, as the
     /// binding it reads and the span it is read at. The span is what keeps one
     /// occurrence counted once: a single read is walked more than once by this
@@ -4734,6 +4761,7 @@ impl<'a> Checker<'a> {
             bound_failure: None,
             no_move: false,
             reborrow_read: false,
+            fn_item_hint: None,
             param_reads: Vec::new(),
             suppress_borrow_note: false,
             guard_bindings: Vec::new(),
@@ -8211,6 +8239,16 @@ impl<'a> Checker<'a> {
     /// and its type, with the type's own instantiation substituted in.
     fn field_of(&mut self, ty: Ty, field: &FieldName, span: Span) -> Result<(u32, Ty), ()> {
         self.field_of_in(ty, field, span, true)
+    }
+
+    /// Whether a type's own declaration carries a field — the question rustc's
+    /// field autoderef asks of each layer before it peels one. A type that is not
+    /// a struct or a union answers `false`, which is what makes a reference a
+    /// layer to peel rather than a place to stop at.
+    fn ty_declares_field(&self, ty: Ty, field: &FieldName) -> bool {
+        let Some((def, _)) = self.decompose(self.representative(ty)) else { return false };
+        let Some(adt) = self.adt(def) else { return false };
+        matches!(adt.kind, AdtKind::Struct | AdtKind::Union) && adt.field_index(0, field).is_some()
     }
 
     /// One field a write names. A union field is the same place either way, but
@@ -14525,7 +14563,21 @@ self.is_place(base)
                         Err(()) => Err(()),
                     }
                 }
-                _ => self.check_expr(arg, Some(param)),
+                _ => {
+                    // A generic function named as the argument stands for one
+                    // instantiation, and a parameter written with an `Fn(..)` bound
+                    // is what names it: `map(twice)` is `twice::<Item>`. The
+                    // parameter's own type is still an open variable here, so the
+                    // bound's signature is the only place that instantiation can be
+                    // read from.
+                    let saved_hint = self.fn_item_hint.take();
+                    if let (Some(hint), true) = (hints.get(index).and_then(|hint| hint.as_ref()), self.names_generic_fn(arg)) {
+                        self.fn_item_hint = Some(hint.clone());
+                    }
+                    let answer = self.check_expr(arg, Some(param));
+                    self.fn_item_hint = saved_hint;
+                    answer
+                }
             };
             self.temp_ref_ok = saved;
             self.reborrow_read = saved_reborrow;
@@ -28478,16 +28530,34 @@ self.is_place(base)
         if let Some(expected) = expected {
             if expected.params.len() != sig.params.len() {
                 self.diags.error(
-                    Code::TYPE_MISMATCH,
+                    Code::CLOSURE_WRONG_PARAMS,
                     span,
                     format!(
-                        "mismatched types: this closure takes {} parameter{} but `fn` with {} was expected",
+                        "closure is expected to take {} argument{}, but it takes {} argument{}",
+                        expected.params.len(),
+                        if expected.params.len() == 1 { "" } else { "s" },
                         sig.params.len(),
-                        if sig.params.len() == 1 { "" } else { "s" },
-                        expected.params.len()
+                        if sig.params.len() == 1 { "" } else { "s" }
                     ),
                 );
                 return Err(());
+            }
+            // A parameter the source wrote a type for is measured against the
+            // signature the closure is handed: `fn(u8) -> u8` does not take a
+            // `|x: i32|` closure, and admitting it laid the shim out for the
+            // written width while every caller passed the pointer's — `fn(i64) ->
+            // i64` over `|x: i32|` printed a value read out of the wrong half of
+            // the register. A parameter nothing wrote already took its type from
+            // the hint, so it agrees by construction.
+            for (index, param) in params.iter().enumerate() {
+                if param.ty.is_none() {
+                    continue;
+                }
+                let want = expected.params[index];
+                let written = sig.params[index];
+                if self.unify(want, written).is_none() {
+                    self.mismatch(param.span, want, written)?;
+                }
             }
         }
         let declared_ret = match annotated {
@@ -28679,6 +28749,7 @@ self.is_place(base)
             bound_failure: None,
             no_move: false,
             reborrow_read: false,
+            fn_item_hint: None,
             param_reads: self.param_reads.clone(),
             created_closures: Vec::new(),
             expanding_consts: Vec::new(),
@@ -29158,6 +29229,80 @@ self.is_place(base)
         Ok(TExpr { ty: want, span, kind: TExprKind::CoerceFnPtr(Box::new(inner)) })
     }
 
+    /// A generic function's item where the position names the instantiation:
+    /// `let f: fn(u32) -> u32 = generic_fn` and `apply(generic_fn, 3)` settle
+    /// every parameter from the signature the expected type has, exactly as rustc
+    /// reads one there. `None` when nothing in the position pins them — the caller
+    /// reports that as rustc's `type annotations needed` rather than taking one
+    /// instantiation's address for every `T`.
+    fn instantiated_fn_item(&mut self, def: DefId, expected: Option<Ty>, span: Span) -> Result<Option<DefId>, ()> {
+        let params = self.res.params(def).to_vec();
+        let Some(sig) = self.res.sig(def).cloned() else { return Ok(None) };
+        let inst: Vec<Ty> = params.iter().map(|_| self.fresh_generic(span)).collect();
+        let mut shape = FnSig {
+            unsafety: sig.unsafety,
+            params: sig.params.iter().map(|param| self.res.subst_shape(&mut *self.store, *param, &inst)).collect(),
+            ret: self.res.subst_shape(&mut *self.store, sig.ret, &inst),
+        };
+        let Some(pin) = expected.and_then(|ty| self.expected_sig(ty)).or_else(|| self.fn_item_hint.clone()) else {
+            return Ok(None);
+        };
+        let same = pin.params.len() == shape.params.len()
+            && shape.params.iter().zip(pin.params.iter()).all(|(got, want)| self.unify(*got, *want).is_some())
+            && self.unify(shape.ret, pin.ret).is_some();
+        if !same {
+            let name = self.store.def_name(def).unwrap_or("this function").to_owned();
+            self.fn_item_mismatch(&pin, &shape, &name, span);
+            return Err(());
+        }
+        let settled: Vec<Ty> = inst.iter().map(|ty| self.settled(*ty)).collect();
+        if settled
+            .iter()
+            .any(|ty| matches!(self.representative(*ty), Ty::GenVar(_) | Ty::IntVar(_) | Ty::FloatVar(_)))
+        {
+            return Ok(None);
+        }
+        match self.instantiate_checked(def, &settled, span) {
+            Some(clone) => Ok(Some(clone)),
+            None => Err(()),
+        }
+    }
+
+    /// The names a generic function declares, for a diagnostic that has to say
+    /// which parameter nothing settled.
+    fn params_named(&self, def: DefId) -> Vec<String> {
+        self.res.params(def).iter().map(|param| param.name.clone()).collect()
+    }
+
+    /// Whether an argument is written as the name of a generic function, the one
+    /// expression a call's `Fn(..)` bound has to instantiate.
+    fn names_generic_fn(&mut self, arg: &ExprTree) -> bool {
+        let ExprKind::Path(payload) = &arg.kind else { return false };
+        let PathExpr { segments, span } = &**payload;
+        let def = match segments.as_slice() {
+            [name] => self.lookup_value(name),
+            _ => self.try_value_path(segments, *span),
+        };
+        def.is_some_and(|def| self.res.sig(def).is_some() && !self.res.params(def).is_empty())
+    }
+
+    /// The sentence a generic function's item gets where the position's signature
+    /// is not the one it declares: rustc's E0308, worded as the same mismatch a
+    /// non-generic item's address is refused with.
+    fn fn_item_mismatch(&mut self, pin: &FnSig, shape: &FnSig, name: &str, span: Span) {
+        let spell = |sig: &FnSig, checker: &mut Self| -> String {
+            let params: Vec<String> = sig.params.iter().map(|ty| checker.ty_text(*ty)).collect();
+            format!("fn({}) -> {}", params.join(", "), checker.ty_text(sig.ret))
+        };
+        let wanted = spell(pin, self);
+        let declared = spell(shape, self);
+        self.diags.error(
+            Code::TYPE_MISMATCH,
+            span,
+            format!("mismatched types: expected fn pointer `{wanted}`, found the function `{name}` with `{declared}`"),
+        );
+    }
+
     /// The signature an expression of this type must have to be usable as a
     /// callable: a `fn(..)` type, or a parameter carrying an `Fn(..)` bound.
     fn expected_sig(&self, ty: Ty) -> Option<FnSig> {
@@ -29450,6 +29595,79 @@ self.is_place(base)
             ty = self.project_type(ty, projection.clone())?;
         }
         None
+    }
+
+    /// Whether a pattern takes an owned value *out of* the value it matches rather
+    /// than over the whole of it: some binding below the root of the pattern holds
+    /// by value a type that releases something. That is the move rustc refuses with
+    /// E0509 when the matched value's type implements `Drop`, because the
+    /// destructor would run on a value with a hole in it — the rule
+    /// [`Self::parent_with_drop`] already applies to a field read.
+    ///
+    /// A binding at the root moves nothing out of the value (`x => …` takes it
+    /// whole, and `x @ E::A(..)` matches parts it never binds), so neither is one.
+    /// `x @ E::A(s)` is, because `s` takes a field out of the value `x` holds.
+    /// `E::A((_, n))` is not, because the only name it binds is a field of the
+    /// tuple that owns nothing: rustc compiles it on a `Drop` enum.
+    fn pattern_takes_an_owned_part(&self, pattern: &TPat) -> bool {
+        self.pattern_moves_a_part(pattern, true)
+    }
+
+    /// The walk [`Self::pattern_takes_an_owned_part`] is: `at_root` says whether
+    /// this pattern is matched against the scrutinee itself or against a field of
+    /// it, which is the difference between a binding that takes the whole value and
+    /// one that takes a part.
+    fn pattern_moves_a_part(&self, pattern: &TPat, at_root: bool) -> bool {
+        // A binding moves rather than copies when its type is not `Copy` at all: a
+        // payload that owns nothing but has no `Copy` impl is still a move, which is
+        // why this is `Copy` and not [`Self::owns_a_read_value`].
+        let moves = |local: LocalId| {
+            self.locals.get(local as usize).is_some_and(|decl| !self.res.is_copy(self.store, self.representative(decl.ty)))
+        };
+        match pattern {
+            TPat::Variant { bindings, nested, .. } => {
+                bindings.iter().any(|(_, local, by_ref)| !*by_ref && moves(*local))
+                    || nested.iter().any(|field| self.pattern_moves_a_part(&field.inner, false))
+            }
+            TPat::OptionSome { local, by_ref, binds } => *binds && !*by_ref && moves(*local),
+            TPat::OptionTuple { payload, elements, payload_by_ref, binds } => {
+                *binds
+                    && ((!*payload_by_ref && moves(*payload))
+                        || elements.iter().any(|(local, by_ref)| !*by_ref && moves(*local)))
+            }
+            // `Some(P)`: the payload local is a carrier the nested pattern reads
+            // out of, so what it takes is the nested pattern's own answer.
+            TPat::OptionNested { inner, .. } => self.pattern_moves_a_part(inner, at_root),
+            TPat::Slice { bindings, rest, .. } => {
+                bindings.iter().any(|(_, _, local)| moves(*local))
+                    || rest.is_some_and(|(_, _, local)| moves(local))
+            }
+            // `x @ P` binds the whole matched value: at the root that moves the
+            // value out of its place and takes no part of it, and inside a field's
+            // own pattern it moves that field out of the parent.
+            TPat::At { local, inner } => (!at_root && moves(*local)) || self.pattern_moves_a_part(inner, at_root),
+            TPat::Or(alternatives) => alternatives.iter().any(|alternative| self.pattern_moves_a_part(alternative, at_root)),
+            // A reference pattern binds the pointee into a local, and the checker
+            // admits only a `Copy` pointee there, so the reference keeps its owner.
+            TPat::RefDeref { .. } => false,
+            TPat::Wild | TPat::Bind(_) | TPat::Bool(_) | TPat::Str(_) | TPat::Int { .. } | TPat::IntRange { .. } | TPat::OptionNone => false,
+        }
+    }
+
+    /// rustc's E0509 for a pattern that takes an owned part out of a value whose
+    /// type implements `Drop`: the destructor runs on a value with a hole in it and
+    /// cannot know the hole is there. The code and the sentence are the ones a
+    /// field read out of a `Drop` place already reports.
+    fn refuse_partial_move_from_drop(&mut self, root: Ty, pattern: &TPat, span: Span) -> Result<(), ()> {
+        if self.res.drop_method(root).is_none() || !self.pattern_takes_an_owned_part(pattern) {
+            return Ok(());
+        }
+        self.diags.error(
+            Code::MOVE_OUT_OF_DROP,
+            span,
+            format!("cannot move out of type `{}`, which implements the `Drop` trait", self.shown(root)),
+        );
+        Err(())
     }
 
     /// Whether reading a value of `ty` copies it rather than moving it.
@@ -30639,45 +30857,39 @@ self.is_place(base)
                 let (mut place, base_ty) = self.check_place(base)?;
                 self.refuse_opaque_field(base_ty, field, *field_span)?;
                 let mut base_ty = self.representative(base_ty);
-                base_ty = match base_ty {
-                    Ty::Ref { def, .. } => {
-                        place.projections.push(TProjection::Deref);
-                        Ty::Adt(def)
-                    }
-                    Ty::AppRef { app, .. } => {
-                        place.projections.push(TProjection::Deref);
-                        Ty::App(app)
-                    }
-                    // `r.0` on a `&(u64, u64)`: a tuple behind a reference reads
-                    // through it exactly as a struct behind one does — ryu's
-                    // `mul` argument is `&(u64, u64)` and reads `mul.0`/`mul.1`.
-                    Ty::RefTo { pointee, .. } => match self.store.pointee_of(pointee) {
-                        Some(pointee) => {
-                            place.projections.push(TProjection::Deref);
-                            pointee
-                        }
-                        None => base_ty,
-                    },
-                    // A written `&(u64, u64)` annotation is a `PrimRef` over
-                    // the tuple element: the same one-step walk.
-                    Ty::PrimRef { elem, .. } => {
-                        place.projections.push(TProjection::Deref);
-                        elem.ty(self.store)
-                    }
-                    // `b.x` on a boxed struct reads the field on the heap: the box
-                    // is dereferenced first.
-                    Ty::Box(id) => match self.store.pointee_of(id) {
-                        Some(pointee) => {
-                            place.projections.push(TProjection::Deref);
-                            pointee
-                        }
-                        None => {
-                            self.diags.error(Code::CANNOT_DEREF, expr.span, "type annotations needed: this box names no pointee");
-                            return Err(());
-                        }
-                    },
-                    other => other,
-                };
+                // rustc's field autoderef: a layer that does not declare the field
+                // is peeled and the field read behind it, however many layers there
+                // are. One layer was the whole of it, which made `filter`'s own
+                // `&&Item` parameter — rustc's `FnMut(&Self::Item)` over an item
+                // that is already a reference — an `E0609` on the `&&Arg`.
+                while !self.ty_declares_field(base_ty, field) {
+                    let peeled = match base_ty {
+                        Ty::Ref { def, .. } => Ty::Adt(def),
+                        Ty::AppRef { app, .. } => Ty::App(app),
+                        // `r.0` on a `&(u64, u64)`: a tuple behind a reference reads
+                        // through it exactly as a struct behind one does — ryu's
+                        // `mul` argument is `&(u64, u64)` and reads `mul.0`/`mul.1`.
+                        Ty::RefTo { pointee, .. } => match self.store.pointee_of(pointee) {
+                            Some(pointee) => pointee,
+                            None => break,
+                        },
+                        // A written `&(u64, u64)` annotation is a `PrimRef` over
+                        // the tuple element: the same one-step walk.
+                        Ty::PrimRef { elem, .. } => elem.ty(self.store),
+                        // `b.x` on a boxed struct reads the field on the heap: the box
+                        // is dereferenced first.
+                        Ty::Box(id) => match self.store.pointee_of(id) {
+                            Some(pointee) => pointee,
+                            None => {
+                                self.diags.error(Code::CANNOT_DEREF, expr.span, "type annotations needed: this box names no pointee");
+                                return Err(());
+                            }
+                        },
+                        _ => break,
+                    };
+                    place.projections.push(TProjection::Deref);
+                    base_ty = self.representative(peeled);
+                }
                 if let Some(target) = self.through_smart_pointer(base_ty, field, &mut place.projections) {
                     base_ty = target;
                 }
@@ -33099,7 +33311,11 @@ self.is_place(base)
                     }
                 }
                 let tag = self.res.layout(def).and_then(|layout| layout.variants.get(variant as usize).map(|v| v.tag)).unwrap_or(variant as i128);
-                Ok(TPat::Variant { variant, bindings, nested, tagged, tag })
+                let pattern = TPat::Variant { variant, bindings, nested, tagged, tag };
+                if mode == BindMode::Value {
+                    self.refuse_partial_move_from_drop(scrutinee_ty, &pattern, *path_span)?;
+                }
+                Ok(pattern)
             }
             // `P { x, y: only, .. }`: the named fields of a struct, or of an
             // enum's struct variant. A field the pattern leaves out is left alone
@@ -33235,7 +33451,11 @@ self.is_place(base)
                 }
                 let tagged = self.res.adt(def).is_none_or(|adt| adt.variants.len() > 1);
                 let tag = self.res.layout(def).and_then(|layout| layout.variants.get(variant as usize).map(|v| v.tag)).unwrap_or(variant as i128);
-                Ok(TPat::Variant { variant, bindings, nested, tagged, tag })
+                let pattern = TPat::Variant { variant, bindings, nested, tagged, tag };
+                if mode == BindMode::Value {
+                    self.refuse_partial_move_from_drop(scrutinee_ty, &pattern, *path_span)?;
+                }
+                Ok(pattern)
             }
             // `(a, b)`: a tuple has one shape, so the pattern needs no test —
             // it is the struct arm's one-variant case with the tuple's own
@@ -36801,12 +37021,21 @@ self.function_item_of(segments)
                             // item is a function pointer, which this build refuses by
                             // name. `m::S` and `S` therefore answer the same thing.
                             if self.res.adt(value).is_none() && self.res.sig(value).is_some() {
-                                // `m::helper` as a value: the function itself, unless it
-                                // is generic — one address cannot stand for every
-                                // instantiation.
+                                // `m::helper` as a value: the function itself, or —
+                                // where it is generic — the instantiation the expected
+                                // type names, exactly as the bare spelling reads it.
                                 if !self.res.params(value).is_empty() {
-                                    refusal(self.diags, span, &format!("a generic function used as a value (`{}`)", segments.join("::")));
-                                    return Err(());
+                                    match self.instantiated_fn_item(value, expected, span) {
+                                        Ok(Some(clone)) => {
+                                            return Ok(TExpr { ty: Ty::FnItem(clone), span, kind: TExprKind::FnItem(clone) });
+                                        }
+                                        Ok(None) => {
+                                            let params = self.params_named(value);
+                                            refusal_unpinned(self.diags, span, &segments.join("::"), &params);
+                                            return Err(());
+                                        }
+                                        Err(()) => return Err(()),
+                                    }
                                 }
                                 return Ok(TExpr { ty: Ty::FnItem(value), span, kind: TExprKind::FnItem(value) });
                             }
@@ -37108,22 +37337,30 @@ self.function_item_of(segments)
                     } else if let Some(def) = self
                         .lookup_value(&name)
                         .filter(|def| self.res.sig(*def).is_some())
-                        .filter(|def| {
-                            let generic = !self.res.params(*def).is_empty();
-                            if generic {
-                                refusal(
-                                    self.diags,
-                                    span,
-                                    &format!("a generic function used as a value (`{name}`)"),
-                                );
-                                self.suppressed = true;
-                            }
-                            !generic
-                        })
+                        .filter(|def| self.res.params(*def).is_empty())
                     {
                         // `let f = helper;` — a function item used as a value. Its
                         // type is the function's own and its value is its address.
                         (Ty::FnItem(def), TExprKind::FnItem(def))
+                    } else if let Some(def) = self
+                        .lookup_value(&name)
+                        .filter(|def| self.res.sig(*def).is_some())
+                    {
+                        // `let f: fn(u32) -> u32 = generic_fn;` — a generic function
+                        // whose instantiation the expected type names. One address
+                        // is one instantiation's, so a position that pins every
+                        // parameter takes that address and a position that pins none
+                        // is rustc's `type annotations needed` rather than a value
+                        // this build invents.
+                        match self.instantiated_fn_item(def, expected, span) {
+                            Ok(Some(clone)) => (Ty::FnItem(clone), TExprKind::FnItem(clone)),
+                            Ok(None) => {
+                                let params = self.params_named(def);
+                                refusal_unpinned(self.diags, span, &name, &params);
+                                return Err(());
+                            }
+                            Err(()) => return Err(()),
+                        }
                     } else if let Some(value) = self.const_param_value(&name) {
                         // `N` as a value: the instantiation's own constant, of the
                         // type the parameter declared (`usize` for a length,

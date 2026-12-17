@@ -393,6 +393,11 @@ impl Code {
     pub const MULTIPLE_APPLICABLE: Code = Code("E0034");
     /// A generic argument nothing determines.
     pub const TYPE_ANNOTATION_NEEDED: Code = Code("E0282");
+    /// A generic function read as a value where nothing names the instantiation:
+    /// rustc's E0283, "cannot infer type of the type parameter `T` declared on the
+    /// function `f`". Distinct from the E0282 above, which is a binding with no
+    /// type at all: this one has a function and names the parameter it cannot fill.
+    pub const CANNOT_INFER_FN_PARAM: Code = Code("E0283");
     /// A type that must be known at one point and nothing settles: rustc's
     /// E0284, which is what `"12".parse()` with no expectation answers.
     pub const TYPE_MUST_BE_KNOWN: Code = Code("E0284");
