@@ -414,6 +414,16 @@ pub enum Rvalue {
     /// moved back over it and the length shortened by its width. The offset must
     /// be a character boundary below the length, which is a run-time check.
     StrRemove { base: Place, at: Operand },
+    /// `s.truncate(new_len)`: the length word cut back to `new_len` when it is no
+    /// longer than the length, after rustc's `assert!(is_char_boundary(new_len))`.
+    /// A length past the end is a no-op, not a panic.
+    StrTruncate { base: Place, len: Operand },
+    /// `s.replace_range(range, t)`: the range's bytes taken out and the `&str`'s
+    /// written where they were. `start`/`end` are the values written, `end` being
+    /// the length when the source wrote none; `inclusive` is `a..=b`'s end and the
+    /// two `*_written` flags say which ends the source named, which is what
+    /// decides whether rustc's `slice::range` checks them and in what order.
+    StrReplaceRange { base: Place, start: Operand, end: Operand, start_written: bool, end_written: bool, inclusive: bool, value: Operand },
     /// `s.as_str()` / `s.as_bytes()`: the buffer and its length, as the fat
     /// pointer a `&str` and a `&[u8]` already are.
     StringView(Place),
@@ -709,6 +719,8 @@ fn operands_of(rvalue: &Rvalue) -> Vec<&Operand> {
         Rvalue::StrPush { value, .. } | Rvalue::CharPush { value, .. } => vec![value],
         Rvalue::StrInsert { at, value, .. } => vec![at, value],
         Rvalue::StrRemove { at, .. } => vec![at],
+        Rvalue::StrTruncate { len, .. } => vec![len],
+        Rvalue::StrReplaceRange { start, end, value, .. } => vec![start, end, value],
         Rvalue::OptionUnwrapOr { option, default } => vec![option, default],
         Rvalue::FloatMethod { value, .. } | Rvalue::FloatFromBits { value, .. } => vec![value],
         Rvalue::StrReplace { base, from, to } => vec![base, from, to],
@@ -3416,6 +3428,41 @@ impl Builder<'_> {
                 let temp = self.temp(Ty::Char);
                 self.assign(temp, Rvalue::StrRemove { base: place, at });
                 Ok(Operand::Copy(temp))
+            }
+            // `s.truncate(new_len)`: the length word written where the three words
+            // are. rustc's own `if` and `assert!` are the emitter's, so the place
+            // and the answer are the whole of this.
+            TExprKind::StringTruncate { base, len } => {
+                let place = self.place(base);
+                let len = self.lower_expr(len)?;
+                let sink = self.temp(Ty::Unit);
+                self.assign(sink, Rvalue::StrTruncate { base: place, len });
+                self.panics_at(expr.span);
+                Ok(Operand::Unit)
+            }
+            // `s.replace_range(a..b, t)`: rustc evaluates the receiver's place, then
+            // the range's ends, then the replacement — the order these three lowerings
+            // are in, which is what an end like `s.len()` depends on.
+            TExprKind::StringReplaceRange { base, start, end, start_written, end_written, inclusive, value } => {
+                let place = self.place(base);
+                let start = self.lower_expr(start)?;
+                let end = self.lower_expr(end)?;
+                let value = self.lower_expr(value)?;
+                let sink = self.temp(Ty::Unit);
+                self.assign(
+                    sink,
+                    Rvalue::StrReplaceRange {
+                        base: place,
+                        start,
+                        end,
+                        start_written: *start_written,
+                        end_written: *end_written,
+                        inclusive: *inclusive,
+                        value,
+                    },
+                );
+                self.panics_at(expr.span);
+                Ok(Operand::Unit)
             }
             TExprKind::StrViewOf { value, field } => {
                 let lowered = self.lower_expr(value)?;
@@ -8849,6 +8896,16 @@ pub fn borrow_check(mir: &mut MirBody, diags: &mut Diags) -> bool {
                         Rvalue::StrRemove { base, at } => {
                             read.push(base.local);
                             read.extend(operand_local(at));
+                        }
+                        Rvalue::StrTruncate { base, len } => {
+                            read.push(base.local);
+                            read.extend(operand_local(len));
+                        }
+                        Rvalue::StrReplaceRange { base, start, end, value, .. } => {
+                            read.push(base.local);
+                            read.extend(operand_local(start));
+                            read.extend(operand_local(end));
+                            read.extend(operand_local(value));
                         }
                         Rvalue::StringView(place) => read.push(place.local),
                         Rvalue::StrLit { .. } | Rvalue::BytesLit { .. } | Rvalue::ConstLit { .. } => {}

@@ -678,6 +678,27 @@ pub enum TExprKind {
     /// must be a character boundary below the length, which is a run-time check
     /// for the same reason `insert`'s is.
     StringRemove { base: TPlace, at: Box<TExpr> },
+    /// `s.truncate(new_len)`: the length word cut back to `new_len` — but only
+    /// when `new_len` is no longer than the length, and only after rustc's own
+    /// `assert!(self.is_char_boundary(new_len))`. A `new_len` past the end is
+    /// rustc's no-op, not a panic, and one inside a scalar is a run-time check.
+    StringTruncate { base: TPlace, len: Box<TExpr> },
+    /// `s.replace_range(range, t)`: the bytes the range covers taken out and the
+    /// `&str`'s bytes written where they were. rustc's `slice::range` checks the
+    /// ends against the length first — in the order the written range implies,
+    /// with a message naming the index it met — and two assertions then ask each
+    /// end for a character boundary. `start_written`/`end_written` are the ends
+    /// the source wrote, because a `..` end is the length and a written one is
+    /// checked against it, and `inclusive` is `a..=b`'s end.
+    StringReplaceRange {
+        base: TPlace,
+        start: Box<TExpr>,
+        end: Box<TExpr>,
+        start_written: bool,
+        end_written: bool,
+        inclusive: bool,
+        value: Box<TExpr>,
+    },
     /// `s.as_str()` / `s.as_bytes()`: the buffer and its length, as the fat
     /// pointer a `&str` or a `&[u8]` is. Nothing is copied.
     StringView { base: TPlace, bytes: bool },
@@ -2892,6 +2913,16 @@ fn shift_expr(expr: &mut TExpr) {
         TExprKind::StringRemove { base, at } => {
             shift_place(base);
             shift_expr(at);
+        }
+        TExprKind::StringTruncate { base, len } => {
+            shift_place(base);
+            shift_expr(len);
+        }
+        TExprKind::StringReplaceRange { base, start, end, value, .. } => {
+            shift_place(base);
+            shift_expr(start);
+            shift_expr(end);
+            shift_expr(value);
         }
         TExprKind::StringView { base, .. } => shift_place(base),
         TExprKind::StrViewOf { value, .. } => shift_expr(value),
@@ -22332,6 +22363,88 @@ self.is_place(base)
                             ty: Ty::Char,
                             span,
                             kind: TExprKind::StringRemove { base: place, at: Box::new(at) },
+                        });
+                    }
+                    // `s.truncate(new_len)`: rustc's own body is
+                    // `if new_len <= self.len() { assert!(is_char_boundary(new_len));
+                    // self.vec.truncate(new_len) }`, so a length past the end is a
+                    // no-op rather than a panic and an offset inside a scalar is
+                    // the assertion. Both are the code generator's, because both
+                    // are run-time questions.
+                    ("truncate", 1) => {
+                        let place = match view_of(&receiver_expr) {
+                            Some(place) => place,
+                            None => self.check_place(receiver)?.0,
+                        };
+                        self.check_place_can_write(&place, span, false)?;
+                        let len = self.check_expr(&args[0], Some(usize_ty))?;
+                        let len = self.coerce(span, usize_ty, len)?;
+                        return Ok(TExpr {
+                            ty: Ty::Unit,
+                            span,
+                            kind: TExprKind::StringTruncate { base: place, len: Box::new(len) },
+                        });
+                    }
+                    // `s.replace_range(a..b, t)`: rustc's `RangeBounds` any range
+                    // expression spells, taken against the length and then against
+                    // a character boundary at each end. A range this build cannot
+                    // read as written — a `Range` value in a variable, which the
+                    // bounds walk would have to destruct — is refused by name
+                    // rather than guessed at.
+                    ("replace_range", 2) => {
+                        let place = match view_of(&receiver_expr) {
+                            Some(place) => place,
+                            None => self.check_place(receiver)?.0,
+                        };
+                        self.check_place_can_write(&place, span, false)?;
+                        let ExprKind::Range { start, end, inclusive } = &args[0].kind else {
+                            refusal(
+                                self.diags,
+                                span,
+                                "a `replace_range` whose range is not written where the call is (this build answers `a..b`, `a..=b`, `..b`, `..=b`, `a..` and `..`)",
+                            );
+                            return Err(());
+                        };
+                        // The length a `..` end is: the string's own word, read
+                        // once at the call, as rustc's `..self.len()` reads it.
+                        let length = || TExpr {
+                            ty: usize_ty,
+                            span,
+                            kind: TExprKind::Len(Box::new(TExpr {
+                                ty: Ty::Str,
+                                span,
+                                kind: TExprKind::StringView { base: place.clone(), bytes: false },
+                            })),
+                        };
+                        let start_written = start.is_some();
+                        let end_written = end.is_some();
+                        let start = match start {
+                            Some(start) => {
+                                let start = self.check_expr(start, Some(usize_ty))?;
+                                self.coerce(span, usize_ty, start)?
+                            }
+                            None => TExpr { ty: usize_ty, span, kind: TExprKind::Int(0) },
+                        };
+                        let end = match end {
+                            Some(end) => {
+                                let end = self.check_expr(end, Some(usize_ty))?;
+                                self.coerce(span, usize_ty, end)?
+                            }
+                            None => length(),
+                        };
+                        let value = self.str_arg(&args[1], span)?;
+                        return Ok(TExpr {
+                            ty: Ty::Unit,
+                            span,
+                            kind: TExprKind::StringReplaceRange {
+                                base: place,
+                                start: Box::new(start),
+                                end: Box::new(end),
+                                start_written: start_written,
+                                end_written: end_written,
+                                inclusive: *inclusive,
+                                value: Box::new(value),
+                            },
                         });
                     }
                     _ => {}
@@ -45443,6 +45556,12 @@ impl Finalize<'_> {
                 self.expr(value, false)
             }
             TExprKind::StringRemove { at, .. } => self.expr(at, false),
+            TExprKind::StringTruncate { len, .. } => self.expr(len, false),
+            TExprKind::StringReplaceRange { start, end, value, .. } => {
+                self.expr(start, false);
+                self.expr(end, false);
+                self.expr(value, false)
+            }
             TExprKind::StringAdd { value, bytes } => {
                 self.expr(value, false);
                 self.expr(bytes, false);
