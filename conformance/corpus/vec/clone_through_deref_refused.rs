@@ -1,13 +1,16 @@
-// kind = "refuse"
-// code = "BUSTY002"
+// kind = "pass"
 // stdout = "[1, 2]\n"
 // exit = 0
 //
 // `Vec::clone(&inner)` where `inner` is an `Rc<Vec<i64>>`: rustc coerces the
 // argument's `&Rc<Vec<i64>>` down to `&Vec<i64>` through `Rc`'s `Deref` and
-// clones the vector. This build has no deref coercion at a call argument, so
-// the `Deref` between the argument and the container is refused by name rather
-// than reported as a type error against a program rustc compiles.
+// clones the vector.
+//
+// The deref-coercion-at-an-argument wall this case was filed as is gone —
+// #1299 made a container's `clone` resolve through the type's own name, and the
+// call now prints rustc's `[1, 2]`. The case keeps its path and its name, as a
+// refusal the compiler outgrew does: the scoreboard counts it by name, and a
+// rename would read as a loss.
 // ---
 use std::rc::Rc;
 
