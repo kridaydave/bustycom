@@ -3043,6 +3043,7 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
             // One buffer behind these words; a copy hands it to a second owner.
             Ty::String
             | Ty::Vec { .. }
+            | Ty::ChainSeq { .. }
             | Ty::Box(_)
             | Ty::BoxUnsized(_)
             | Ty::BoxSlice { .. }
@@ -3625,6 +3626,15 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
             // The object type names its trait and its markers; neither is one of
             // this list's parameters.
             Ty::DynPointee { .. } => ty,
+            // A sequence an adaptor named is a vector's element list with a name:
+            // `Bag<T>`'s field `Map<…, fn(u8) -> T>` holds `T` exactly as
+            // `Vec<T>` would, so the element goes through the declared-type
+            // substitution and the sequence is rebuilt at the argument's element.
+            Ty::ChainSeq { elem } if elem.is_open() => match self.subst_ty(store, elem.ty(store), args) {
+                Some(mapped) => ElemTy::of(store, mapped).map(|elem| Ty::ChainSeq { elem }).unwrap_or(ty),
+                None => ty,
+            },
+            Ty::ChainSeq { .. } => ty,
             Ty::Param(index) => args.get(index as usize).copied().unwrap_or(ty),
             // A const parameter's value, and an array whose length is one, fold the
             // same way they do in `subst_ty`: a literal builds its field types from
@@ -12555,6 +12565,9 @@ fn copyable_field(store: &Store, res: &Resolution, def: DefId, ty: Ty, args: &[T
         // An owning block is never `Copy`, and `Box<str>` owns one exactly as
         // `Box<[T]>` does.
         Ty::Box(_) | Ty::BoxUnsized(_) | Ty::BoxSlice { .. } | Ty::BoxStr => FieldCopy::NotCopy,
+        // A sequence an adaptor named is the vector it materialised, and a vector
+        // owns its block.
+        Ty::ChainSeq { .. } => FieldCopy::NotCopy,
         // A parameter is `Copy` where the instantiation gave it a type, and
         // otherwise only where the impl's own bound says so: `impl<T: Copy> Copy
         // for W<T>` is rustc's accepted program, and `impl<T> Copy for W<T>` is its

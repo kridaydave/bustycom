@@ -122,7 +122,7 @@ pub fn adaptor_ty(store: &mut Store, res: &Resolution, kind: Adaptor, args: &[Ty
             }
         }
     };
-    Some(Ty::Vec { elem })
+    Some(Ty::ChainSeq { elem })
 }
 
 /// The item the sequence a converter was handed yields: `Vec<T>` and a materialised

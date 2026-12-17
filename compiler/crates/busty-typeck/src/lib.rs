@@ -5254,6 +5254,14 @@ impl<'a> Checker<'a> {
                 Some(bound) => self.representative(bound),
                 None => ty,
             },
+            // A sequence an adaptor type named *is* the vector a chain
+            // materialises: `Map<I, F>`, `Cloned<I>` and `Flatten<I>` are that
+            // sequence with a name, so every question about the value — its
+            // layout, its element, `next`, `next_back`, a clone — reads the same
+            // answer a `Vec` gives. Only the collection-demand rule
+            // (`refuse_collection_demand_on_chain`) reads the *written* type, which
+            // is why the distinction survives at all.
+            Ty::ChainSeq { elem } => Ty::Vec { elem },
             // A settled opaque reads as the concrete type its tail answered;
             // an unsettled one stays opaque, and the match arms below it
             // refuse by name rather than guess a layout.
@@ -21774,7 +21782,21 @@ self.is_place(base)
             },
             TProjection::Field(index) => {
                 let (def, _) = self.decompose(self.representative(ty))?;
-                self.res.layout(def)?.variants.first()?.fields.get(index as usize).copied()
+                // A field an adaptor type declared reads as the vector it is: the
+                // layout is the same three words, and every walk, encoder and
+                // release below a place reads a vector. The name is kept only for
+                // the rule that has to tell a collection demand from an adapter one.
+                self.res
+                    .layout(def)?
+                    .variants
+                    .first()?
+                    .fields
+                    .get(index as usize)
+                    .copied()
+                    .map(|field| match field {
+                        Ty::ChainSeq { elem } => Ty::Vec { elem },
+                        other => other,
+                    })
             }
         }
     }
@@ -39360,6 +39382,9 @@ impl Finalize<'_> {
                 Some(bound) => self.representative(bound),
                 None => ty,
             },
+            // See the checker's `representative`: an adaptor's sequence is the
+            // vector a chain materialises.
+            Ty::ChainSeq { elem } => Ty::Vec { elem },
             other => other,
         }
     }
@@ -39398,6 +39423,11 @@ impl Finalize<'_> {
             },
             Ty::Array { elem, len } => Ty::Array { elem: self.resolve_elem(elem), len },
             Ty::Vec { elem } => Ty::Vec { elem: self.resolve_elem(elem) },
+            // A sequence an adaptor type named settles into the vector it *is* —
+            // the two draw the same three words, and every encoder, place walk and
+            // release below reads a vector. The name survives only as long as the
+            // checker needs to tell a collection demand from an adapter one.
+            Ty::ChainSeq { elem } => Ty::Vec { elem: self.resolve_elem(elem) },
             Ty::Slice { elem, mutable } => Ty::Slice { elem: self.resolve_elem(elem), mutable },
             Ty::PrimRef { elem, mutable } => Ty::PrimRef { elem: self.resolve_elem(elem), mutable },
             Ty::RawPtr { elem, mutable } => Ty::RawPtr { elem: self.resolve_elem(elem), mutable },

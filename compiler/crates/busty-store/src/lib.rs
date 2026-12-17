@@ -2199,6 +2199,14 @@ pub enum Ty {
     /// one (a caller checked before its callee settled, which the item pass
     /// retries rather than compiles) never reaches MIR.
     Opaque(u32),
+    /// A sequence an iterator *adaptor* named — `Map<I, F>`, `Cloned<I>`,
+    /// `Flatten<I>` written as a type. Its value is the sequence a chain
+    /// materialises, so it is a `Ty::Vec` in everything but name: the layout, the
+    /// element and every operation on it are the vector's ([`Ty::Vec`]). It is a
+    /// distinct type because one rule has to tell the two apart — a *collection*
+    /// demanded of a chain is rustc's `E0308`, and a position that named an adaptor
+    /// is the same iterator the chain answers.
+    ChainSeq { elem: ElemTy },
 }
 
 impl Ty {
@@ -2220,6 +2228,10 @@ impl Ty {
             Ty::Never => "!".to_owned(),
             Ty::IntVar(_) => "{integer}".to_owned(),
             Ty::FloatVar(_) => "{float}".to_owned(),
+            // A sequence an adaptor named is the vector it materialised, and that is
+            // how a diagnostic spells it — the adaptor's own name is a chain's
+            // label, not a type a program can write in a message this build emits.
+            Ty::ChainSeq { elem } => format!("Vec<{}>", elem.name()),
             Ty::Adt(_) => "{struct}".to_owned(),
             Ty::Tuple(_) => "{tuple}".to_owned(),
             Ty::Ref { mutable: false, .. } => "&{struct}".to_owned(),
@@ -2487,6 +2499,8 @@ pub fn elem_niche(elem: ElemTy) -> Option<Niche> {
 pub fn option_niche(ty: Ty) -> Option<Niche> {
     match ty {
         Ty::Option { elem } => elem_niche(elem),
+        // The sequence an adaptor named is a vector: three words, no niche.
+        Ty::ChainSeq { .. } => None,
         Ty::OptRef { raw: false, .. } => Some(Niche::NULL_WORD),
         _ => None,
     }
@@ -2556,7 +2570,7 @@ pub fn size_of(ty: Ty, layouts: &[(DefId, AdtLayout)], tuples: &[Box<[Ty]>], poi
         // type reaches no layout — only the receiver registration that turns its
         // `&self` into the two-word object.
         Ty::StrPointee | Ty::DynPointee { .. } => 0,
-        Ty::Vec { .. } | Ty::String => 24,
+        Ty::Vec { .. } | Ty::ChainSeq { .. } | Ty::String => 24,
         Ty::Array { elem, len } => elem_size(elem, layouts, tuples, pointees).saturating_mul(len),
         // The builtin `Option<T>` is `T` when `T` leaves a bit pattern unused — a
         // reference, a `Box`, a function pointer, a `char` — because `None` can be

@@ -1631,6 +1631,14 @@ match name.as_str() {
             return Ok(());
         }
         let Some(want) = expected else { return Ok(()) };
+        // A position that named an *adaptor* (`Map<…>`, `Cloned<…>`, `Flatten<…>`)
+        // is not asking for a collection: it is asking for the very iterator the
+        // chain answered, which this build holds as the sequence that iterator
+        // produces. The written type is the only place the two demands differ, so
+        // it is read before the representative — a `Vec` demand still refuses.
+        if matches!(want, Ty::ChainSeq { .. }) {
+            return Ok(());
+        }
         if !matches!(self.representative(want), Ty::Vec { .. }) {
             return Ok(());
         }
@@ -2043,7 +2051,15 @@ match name.as_str() {
                 if let Some(Ty::Vec { elem }) = expected.map(|ty| self.representative(ty)) {
                     let wanted = self.representative(elem.ty(self.store));
                     let item_now = self.representative(item.ty(self.store));
-                    if wanted != item_now {
+                    // The bound fails only where the two *cannot* be one type: a
+                    // sequence demanded as `Vec<T>` from a chain over `u32` items is
+                    // a `T` this chain settles, which is what rustc's inference does
+                    // before it checks `FromIterator`. Comparing the spellings alone
+                    // refused an open parameter — a struct field of an adaptor type
+                    // holding a `Bag<T>` — that unifies here.
+                    if self.unify(wanted, item_now).is_some() {
+                        // The item is the collection's element; nothing to refuse.
+                    } else {
                         self.diags.error(
                             Code::TRAIT_NOT_IMPLEMENTED,
                             span,

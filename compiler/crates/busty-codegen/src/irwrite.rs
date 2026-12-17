@@ -69,7 +69,7 @@ pub(crate) fn ty(out: &mut String, item: &CodegenItem<'_>, ty: Ty) {
         // type describes either, and a body that reaches here is a refusal the
         // checker should have made.
         Ty::StrPointee | Ty::DynPointee { .. } => out.push_str("void"),
-        Ty::Vec { .. } => out.push_str("{ ptr, i64, i64 }"),
+        Ty::Vec { .. } | Ty::ChainSeq { .. } => out.push_str("{ ptr, i64, i64 }"),
         Ty::String => out.push_str("{ ptr, i64, i64 }"),
         Ty::Option { elem } => {
             // An option whose payload leaves a bit pattern unused *is* that payload:
