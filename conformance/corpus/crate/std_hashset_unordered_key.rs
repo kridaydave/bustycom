@@ -1,15 +1,17 @@
-// kind = "refuse"
-// code = "BUSTY002"
+// kind = "pass"
 // stdout = "2 true\n"
 // exit = 0
 //
-// The other half of `std_hashset`: an element type this build does not hash. The
-// table hashes the element's own bytes — an integer, a `bool`, a `char`, a `&str`
-// or a `String` — and a struct's bytes are its layout, padding included, so a
-// table keyed by one would answer by whatever the padding happened to hold. rustc
-// accepts this program (the derives give `Hash` and `Eq`), so the case demands a
-// refusal by name, and the stdout is what rustc prints for the day the refusal is
-// lifted.
+// The other half of `std_hashset`, and it was a `refuse` case: an element type this
+// build did not hash. The table hashes the element's own bytes, and a struct's bytes
+// are its layout, padding included, so a table keyed by one would have answered by
+// whatever the padding happened to hold.
+//
+// The refusal is lifted for a struct whose bytes *are* its value: `Point`'s two
+// `i64`s fill its sixteen bytes exactly, so the size is the sum of its fields and
+// there is no padding to answer from. Byte equality is then the derived equality,
+// which is why the case passes. A key with padding is still refused by name — the
+// reason has moved from "a struct" to "a struct with a byte no field named".
 // ---
 use std::collections::HashSet;
 

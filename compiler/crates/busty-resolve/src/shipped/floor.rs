@@ -24,7 +24,8 @@ use crate::{Child, Module, ModuleId, Name, Namespace, Resolution, CRATE_ROOT};
 /// A crate that declares its own `core` module shadows this table, the way a
 /// crate's own `Vec` shadows the builtin.
 const CORE_FLOOR: &[&str] = &[
-    "any", "alloc", "array", "ascii", "borrow", "boxed", "cell", "char", "clone", "cmp", "convert", "ffi", "fmt",
+    "any", "alloc", "array", "ascii", "borrow", "boxed", "cell", "char", "clone", "cmp", "convert", "default", "ffi",
+    "fmt",
     "hash", "hint", "iter", "marker", "mem", "num", "ops", "option", "panic", "ptr", "result", "slice", "str",
     "string", "sync", "task", "time", "vec", "f32", "f64", "net",
 ];
@@ -35,7 +36,7 @@ const CORE_FLOOR: &[&str] = &[
 /// a whole module to give it.
 const STD_FLOOR: &[&str] = &[
     "any", "alloc", "array", "ascii", "backtrace", "borrow", "boxed", "cell", "char", "clone", "cmp", "collections",
-    "convert", "env", "error", "ffi", "fmt", "fs", "hash", "hint", "io", "iter", "marker", "mem", "net", "num", "ops",
+    "convert", "default", "env", "error", "ffi", "fmt", "fs", "hash", "hint", "io", "iter", "marker", "mem", "net", "num", "ops",
     "os",
     "option", "panic", "path", "prelude", "process", "ptr", "result", "slice", "str", "string", "sync", "task",
     "thread", "time", "vec", "f32", "f64",

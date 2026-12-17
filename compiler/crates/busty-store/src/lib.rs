@@ -3206,6 +3206,13 @@ pub struct VariantLayout {
 /// A struct is its fields and nothing else. An enum is an `i32` tag followed by
 /// every variant's payload, one variant's worth live at a time: waste in space, and
 /// the simplest thing that is correct without a union type or a bitcast.
+/// The inherent method a derived order writes for a table or a sort to call:
+/// `fn name(&self, other: &S) -> i64`, answering -1, 0 or 1. The derive in
+/// `busty-driver` writes it and the checker reads it by this name, so the two
+/// hold one spelling. It does not start with `__busty_`: that prefix makes a def
+/// an intrinsic, which the backend emits itself or refuses at emission.
+pub const KEY_CMP: &str = "busty_key_cmp";
+
 #[derive(Clone, Debug, Default)]
 pub struct AdtLayout {
     pub has_tag: bool,

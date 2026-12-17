@@ -620,15 +620,36 @@ pub text: String,
 /// `fmt::write(&mut sink, format_args!(…))` answers when a value refuses
 /// to render.
 pub failed: bool,
+/// Whether the call that built this value substituted no argument at all —
+/// `format_args!("lit")` rather than `format_args!("{}", x)`. rustc's
+/// `Arguments` keeps the pieces of the call and answers `as_str` from them;
+/// this one has already formatted its text, so the one fact `as_str` needs is
+/// carried beside it.
+pub plain: bool,
+/// The format string itself when `plain`, and `""` otherwise. It points into
+/// the program's own read-only text, which is what lets `as_str` answer a
+/// `&'static str` — `text` could only lend a borrow of itself.
+pub literal: &'static str,
 }
 impl<'a> Clone for Arguments<'a> {
 fn clone(&self) -> Arguments<'a> {
-Arguments { text: String::from(self.text.as_str()), failed: self.failed }
+Arguments { text: String::from(self.text.as_str()), failed: self.failed, plain: self.plain, literal: self.literal }
 }
 }
 impl<'a> Arguments<'a> {
 pub fn new(text: String) -> Arguments<'a> {
-Arguments { text, failed: false }
+Arguments { text, failed: false, plain: false, literal: "" }
+}
+/// rustc's `Arguments::as_str`: the format string when the call substituted no
+/// argument, and `None` when it did. `anyhow!`'s `format_err` reads it to tell
+/// `anyhow!("literal")` — whose message is a `&'static str` — from
+/// `anyhow!("interpolate {var}")`, whose message is a `String`.
+pub fn as_str(&self) -> Option<&'static str> {
+if self.plain {
+Some(self.literal)
+} else {
+None
+}
 }
 }
 impl<'a> Display for Arguments<'a> {
@@ -1704,6 +1725,22 @@ fn eq(&self, other: &Box<T>) -> bool {
 impl<T: Clone> Clone for Box<T> {
 fn clone(&self) -> Box<T> {
 Box::new((**self).clone())
+}
+}
+/// `impl Debug for Box<T>`: rustc's forwarding render — a box prints as the
+/// value it owns. `anyhow`'s `BoxedError` delegates its own `Debug` through it
+/// (`Debug::fmt(&self.0, f)` on a `Box<dyn Error + Send + Sync>`), which is a
+/// `Self = Box<dyn …>` no row of this build answered.
+impl<T: crate::core::fmt::Debug> crate::core::fmt::Debug for Box<T> {
+fn fmt(&self, f: &mut crate::core::fmt::Formatter) -> crate::core::fmt::Result {
+crate::core::fmt::Debug::fmt(&**self, f)
+}
+}
+/// `impl Display for Box<T>`: the same forwarding for the `Display` side, which
+/// is the one `DisplayError`'s `Display::fmt(&self.0, f)` asks.
+impl<T: crate::core::fmt::Display> crate::core::fmt::Display for Box<T> {
+fn fmt(&self, f: &mut crate::core::fmt::Formatter) -> crate::core::fmt::Result {
+crate::core::fmt::Display::fmt(&**self, f)
 }
 }
 /// `impl Clone for Box<str>`: `str` is not `Clone`, so rustc writes this row by
@@ -4298,6 +4335,11 @@ pub use crate::std::collections::{BTreeMap, BTreeSet, BinaryHeap, LinkedList, Ve
 pub mod btree_map {
 pub use crate::std::collections::btree_map::{BTreeEntry, Entry, IntoIter, IntoValues, Iter, IterMut, Keys, OccupiedEntry, VacantEntry, Values, ValuesMut};
 }
+/// `alloc::collections::btree_set`: the set's borrowed walk, the same one
+/// `std::collections::btree_set` declares — `quote` writes the `alloc` path.
+pub mod btree_set {
+pub use crate::std::collections::btree_set::{BTreeSet, Iter};
+}
 }
 "#;
 
@@ -4346,6 +4388,14 @@ AtomicU8, AtomicUsize, Ordering,
 pub(crate) const CORE_MEM: &str = r#"pub mod mem {
 pub fn size_of<T>() -> usize {
 __busty_size_of::<T>()
+}
+/// `mem::needs_drop`: whether a value of `T` releases anything when it goes.
+/// rustc answers it from the type's drop glue, and so does this build: the
+/// emitter's own `needs_glue` is the question "is there a release at all", so
+/// the constant this call answers cannot disagree with the release the same
+/// type gets. `ManuallyDrop<T>` answers false, which is the type's purpose.
+pub fn needs_drop<T>() -> bool {
+__busty_needs_drop::<T>()
 }
 pub fn size_of_val<T: ?Sized>(value: &T) -> usize {
 __busty_size_of_val(value)
@@ -4474,6 +4524,9 @@ fn __busty_manually_drop_into_inner_not_built<T>() -> T {
 loop {}
 }
 fn __busty_size_of<T>() -> usize {
+loop {}
+}
+fn __busty_needs_drop<T>() -> bool {
 loop {}
 }
 fn __busty_size_of_val<T: ?Sized>(value: &T) -> usize {
@@ -4723,6 +4776,30 @@ Bound::Unbounded
 pub trait Index<Idx> {
 type Output;
 fn index(&self, index: Idx) -> &Self::Output;
+}
+// `core::ops::IndexMut`: the trait `x[i] = v` and `&mut x[i]` are written
+// through, declared beside `Index` and with rustc's supertrait because the
+// two are one obligation — an `impl IndexMut` that writes no `impl Index` is
+// the `E0277` rustc gives, not a program this build accepts. `syn` writes
+// `impl<T, P> IndexMut<usize> for Punctuated<T, P>`, and this is the wall it
+// met.
+pub trait IndexMut<Idx>: Index<Idx> {
+fn index_mut(&mut self, index: Idx) -> &mut Self::Output;
+}
+// `core::ops::ControlFlow`: rustc's two-variant enum, `Continue` first and
+// therefore tag 0 exactly as rustc's is. `syn`'s `classify.rs` answers one
+// from six walks of a path and matches on the two variants.
+//
+// Four of rustc's seven derives: `Clone`, `Copy`, `PartialEq` and `Eq` are
+// this build's own rows and need no module behind them. `Debug`, `Hash` and
+// the two ordering derives are rustc's too and are left off, because each is
+// expanded *here*, inside the floor, where the crate's words cannot keep
+// `core::fmt`'s builders or `core::hash` spliced — a program asking for one
+// is refused by name rather than answered with a body the floor cannot build.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ControlFlow<B, C = ()> {
+Continue(C),
+Break(B),
 }
 }
 "#;
@@ -5126,6 +5203,16 @@ const ALLOC_CRATE_MEMBERS: &str = r#"/// `alloc::fmt`: the formatter surface re-
 /// is where this build declares it. heck's wrappers write through it.
 pub mod fmt {
 pub use crate::core::fmt::{Display, Formatter, Result};
+/// rustc's `alloc::fmt::format`, the function `format!` itself expands to and
+/// the one `anyhow!`'s `format_err` renders an interpolated message with: an
+/// `Arguments` into a `String` of its own. It is declared here rather than in
+/// `core::fmt` because that is where rustc declares it — `core::fmt::format` is
+/// a path rustc refuses. rustc walks the pieces into a fresh `String`; this
+/// build's `Arguments` has already been formatted, so the render is a copy of
+/// the text it holds, which is also what makes the value outlive the call.
+pub fn format(args: crate::core::fmt::Arguments<'_>) -> String {
+String::from(args.text.as_str())
+}
 }
 /// `alloc::borrow`: what heck's case traits are bounded by. `ToOwned`'s
 /// one owned answer this surface needs is text: a `str` owns a `String`,
@@ -6699,6 +6786,10 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
                 builders: true,
                 scalar_rows: true,
                 text: true,
+                // The expander this compiler generates into the crate names the
+                // surface (`crate::__busty_proc_macro_crate::TokenStream`), so a
+                // proc-macro build cannot lack it however little its own text says.
+                proc_macro: true,
                 ..wants
             },
             false => wants,
@@ -7281,6 +7372,24 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
     let mut instances_seen = 0usize;
     let mut codegen_instances_seen = resolution.instances.len();
     let mut intrinsics_index: busty_codegen::ByDef<String> = intrinsics.iter().cloned().collect();
+    // The three functions a proc-macro build exports for its loader. Their symbol is
+    // their own name rather than this crate's mangling, because a loader reads them
+    // out of the dynamic symbol table by the names in `crate::prelude` — a mangled
+    // name is a def id, and a def id is not something outside the crate can know.
+    // Nothing in the crate calls any of them, so no call site has to agree.
+    let proc_macro_exports: Vec<(busty_store::DefId, &str)> = match proc_macro_build {
+        true => [
+            crate::prelude::PROC_MACRO_PUT_SYMBOL,
+            crate::prelude::PROC_MACRO_EXPAND_SYMBOL,
+            crate::prelude::PROC_MACRO_ANSWER_SYMBOL,
+        ]
+        .iter()
+        .filter_map(|name| {
+            resolution.lookup_value(&s.store, busty_resolve::CRATE_ROOT, name).map(|def| (def, *name))
+        })
+        .collect(),
+        false => Vec::new(),
+    };
     // Only the `ByDef` indexes live here, seeded straight from the resolver's
     // tables: the `Vec` twins (`builtin_adts`, `instance_args`, `drops`) were
     // read by nobody once the indexes existed, and at `tier:100k` scale they
@@ -7677,7 +7786,10 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
         let instance_args = &resolution.instances;
         let symbol = match resolution.main == Some(job.instance) {
             true => "main".to_owned(),
-            false => busty_codegen::item_symbol(&prefix, job.instance),
+            false => match proc_macro_exports.iter().find(|(def, _)| *def == job.instance) {
+                Some((_, name)) => (*name).to_owned(),
+                None => busty_codegen::item_symbol(&prefix, job.instance),
+            },
         };
         let codegen_item = CodegenItem {
             def: job.instance,
@@ -8210,6 +8322,21 @@ fn shipped_path(res: &busty_resolve::Resolution, store: &Store, def: DefId) -> O
         "the crate root" => None,
         path => Some(format!("{path}::{name}")),
     }
+}
+
+/// One trait impl this image carries: the rows a dependent's calls run and the
+/// record an obligation is answered from.
+struct SpelledImpl {
+    def: DefId,
+    trait_def: DefId,
+    self_ty: Ty,
+    trait_path: String,
+    self_name: String,
+    /// The index of the `trait-impl` record written for it, absent when the
+    /// impl's arguments or bindings name a shape this image cannot spell. The
+    /// methods are still carried: they are answerable by trait and self type, and
+    /// only the obligation is lost.
+    record: Option<usize>,
 }
 
 fn metadata_image(
@@ -8767,44 +8894,47 @@ fn metadata_image(
     // keeps the shipped crate's own root name, which `module_name` drops — without it
     // `core::ops::Add` came back as a bare `Add` a dependent cannot resolve.
     let shipped_trait_path = |trait_def: busty_store::DefId| res.item_path_of(store, trait_def);
-    let spelled_traits: Vec<(busty_store::DefId, busty_store::DefId, Ty, String, String)> = res
-        .impls
-        .iter()
-        .filter(|header| res.params(header.def).is_empty())
-        // The floor's own impls — `Clone for i8`, `ToOwned for String` — are the
-        // dependent's already, and their symbols are not this crate's.
-        .filter(|header| !shipped_def(store, preludes, header.def))
-        // An impl that wrote trait arguments — `impl PartialEq<Mask> for Flag` — is
-        // not carried: the row would lose the argument, and the operand a comparison
-        // selects by would then be a different impl than the one rustc runs. A row
-        // is `impl Tr for T` and nothing else, which is the rule the reader's
-        // operand fallback is built on.
-        // An impl that wrote trait arguments other than its own self type —
-        // `impl PartialEq<Mask> for Flag` — is not carried: the row would lose the
-        // argument, and a comparison selects its impl *by* that operand, so the body
-        // called would be a different impl than the one rustc runs. `impl Add for Q`
-        // writes `Add<Q>` (the declared `Rhs` defaults to `Self`), which is the self
-        // type and carries no such ambiguity. Carrying the others is a
-        // trait-argument field on the record, priced in `docs/dependency-metadata.md`.
-        .filter(|header| match header.trait_args() {
-            [] => true,
-            [written] => *written == header.self_ty,
-            _ => false,
-        })
-        .filter_map(|header| {
-            let trait_def = header.trait_def?;
-            let path = match shipped_def(store, preludes, trait_def) {
-                true => shipped_trait_path(trait_def)?,
-                false => public_path(trait_def)?,
-            };
-            Some((header.def, trait_def, header.self_ty, path, self_token(header.self_ty)?))
-        })
-        .collect();
-    // A signature inside a trait impl may name a type the **compiler ships** —
-    // `Debug`'s `fn fmt(&self, f: &mut Formatter<'_>) -> Result<(), Error>` is the
-    // one that matters. `published_name` answers the path (`core::fmt::Formatter`)
-    // from `shipped_paths`, which every signature walk shares now.
-    for (impl_def, trait_def, self_ty, trait_path, self_name) in &spelled_traits {
+    // Every impl of a trait the image can name, as a row of its own: an
+    // obligation (`A: Into<B>`, `It: Iterator<Item = u8>`) is answered from the
+    // impl and not from a method, and a row without the header's own trait
+    // arguments answers the wrong one of two conversions a crate wrote.
+    //
+    // An impl that declares parameters of its own is not carried: a dependent's
+    // instantiation of it is a body this image does not produce. The floor's own
+    // impls — `Clone for i8`, `ToOwned for String` — are the dependent's already,
+    // and their symbols are not this crate's.
+    let mut spelled_impls: Vec<SpelledImpl> = Vec::new();
+    for header in &res.impls {
+        if !res.params(header.def).is_empty() || shipped_def(store, preludes, header.def) {
+            continue;
+        }
+        let Some(trait_def) = header.trait_def else { continue };
+        let Some(path) = (match shipped_def(store, preludes, trait_def) {
+            true => shipped_trait_path(trait_def),
+            false => public_path(trait_def),
+        }) else {
+            continue;
+        };
+        let Some(self_name) = self_token(header.self_ty) else { continue };
+        let spell = |ty: Ty| ty_to_meta(ty, &published_name, store);
+        let record = header
+            .trait_args()
+            .iter()
+            .map(|ty| spell(*ty))
+            .collect::<Option<Vec<_>>>()
+            .zip(header.assoc().iter().map(|(name, ty)| Some((name.clone(), spell(*ty)?))).collect::<Option<Vec<_>>>())
+            .map(|(trait_args, assoc)| {
+                index.trait_impls.push(busty_meta::MetaImpl {
+                    trait_path: path.clone(),
+                    self_ty: self_name.clone(),
+                    trait_args,
+                    assoc,
+                });
+                index.trait_impls.len() - 1
+            });
+        spelled_impls.push(SpelledImpl { def: header.def, trait_def, self_ty: header.self_ty, trait_path: path, self_name, record });
+    }
+    for SpelledImpl { def: impl_def, trait_def, self_ty, trait_path, self_name, record } in &spelled_impls {
         let rows: Vec<busty_resolve::Method> = res
             .methods
             .with_head(*self_ty)
@@ -8848,6 +8978,7 @@ fn metadata_image(
             let ret = normalize(res, store, method.sig.ret).and_then(|ty| ty_to_meta(ty, &published_name, store));
             let Some(ret) = ret.filter(|_| spelled) else { continue };
             index.trait_methods.push(busty_meta::MetaTraitMethod {
+                impl_ix: *record,
                 trait_path: trait_path.clone(),
                 self_ty: self_name.clone(),
                 name: method.name.clone(),
@@ -8866,7 +8997,7 @@ fn metadata_image(
     // A type's associated *constants*, beside its methods: `Effects::BOLD` is a
     // value a dependent reads where it names it, so the record carries the value
     // the dependency folded rather than a symbol (nothing links a constant).
-    publish_assoc_consts(&mut index, &*store, &*res, &kept, &spelled_traits, &shipped_paths, diags);
+    publish_assoc_consts(&mut index, &*store, &*res, &kept, &spelled_impls, &shipped_paths, diags);
     let published = publish_reexports(&mut index, store, res, &module_paths, &public_module, preludes, &shipped_paths, &kept, &prefix);
     // A type's inherent methods come last, and cover every type the image ended up
     // carrying: a type published under a `pub use` path is reachable exactly like
@@ -9142,7 +9273,7 @@ fn publish_assoc_consts(
     store: &Store,
     res: &busty_resolve::Resolution,
     types: &[(DefId, String)],
-    spelled_traits: &[(DefId, DefId, Ty, String, String)],
+    spelled_traits: &[SpelledImpl],
     shipped_paths: &[(DefId, String)],
     diags: &mut Diags,
 ) {
@@ -9168,7 +9299,7 @@ fn publish_assoc_consts(
     // trait in scope, and it is carried only where both halves of that are: the
     // trait's path (from the same table the method rows use) and the self type's
     // token.
-    for (_, trait_def, self_ty, trait_path, self_name) in spelled_traits {
+    for SpelledImpl { trait_def, self_ty, trait_path, self_name, .. } in spelled_traits {
         for constant in res.consts.iter() {
             if constant.trait_def != Some(*trait_def) || constant.self_ty != *self_ty || !constant.public {
                 continue;
@@ -9616,21 +9747,37 @@ fn collect_tests(items: &[ItemTree], prefix: &mut Vec<String>, out: &mut Vec<(St
 /// The table lives in the crate as a string literal a `pub fn` reads, because a
 /// `static` is emitted only when something reaches it: a literal nothing reads is
 /// a table the loader would scan for and not find.
+///
+/// ## The expander a loader calls
+///
+/// The table says *what* this crate declares; a loader also has to be able to ask
+/// for an expansion, and a `bustc` dylib speaks no `proc_macro` bridge. So this
+/// also writes the two functions `busty-macro-host` calls by name
+/// (`crate::prelude::{PROC_MACRO_EXPAND_SYMBOL, PROC_MACRO_ANSWER_SYMBOL}`): one
+/// takes the derive's name and the item's tokens as `(pointer, length)` pairs,
+/// dispatches on the name to the function that expands it, and leaves the answer
+/// in a static buffer; the other hands that buffer back one byte at a time. The
+/// signatures are all `usize` because `extern "C"` functions are refused by this
+/// build, so the ABI is this compiler's own and is stated rather than inherited.
+///
+/// One `pub` wrapper per derive goes into that derive's own module, because a
+/// `#[proc_macro_derive]` function is private as often as not and a root-level
+/// dispatcher could not name it. That is the same crossing the test harness makes.
 fn append_proc_macro_registration(s: &mut Session, items: &mut Vec<ItemTree>, inv: &Invocation) -> bool {
     if !inv.crate_types.iter().any(|kind| matches!(kind, crate::cli::CrateType::ProcMacro)) {
         return true;
     }
-    let mut declared: Vec<(String, Vec<String>)> = Vec::new();
-    collect_proc_macro_derives(items, &mut declared);
+    let mut declared: Vec<ProcMacroDecl> = Vec::new();
+    collect_proc_macro_derives(items, &mut Vec::new(), &mut declared);
     if declared.is_empty() {
         return true;
     }
     let mut table = String::from(crate::prelude::PROC_MACRO_DECLS_MARKER);
     table.push('\n');
-    for (name, helpers) in &declared {
-        table.push_str(name);
+    for decl in &declared {
+        table.push_str(&decl.name);
         table.push_str("|derive|");
-        table.push_str(&helpers.join(","));
+        table.push_str(&decl.helpers.join(","));
         table.push('\n');
     }
     table.push_str(crate::prelude::PROC_MACRO_DECLS_END);
@@ -9646,13 +9793,14 @@ fn append_proc_macro_registration(s: &mut Session, items: &mut Vec<ItemTree>, in
             other => escaped.push(other),
         }
     }
-    let source = format!(
+    let mut source = format!(
         "/// The declaration table this crate's loader reads (see `busty-macro-host`).\n\
          /// `index` is a byte offset; the answer is that byte, so the table is emitted\n\
          /// whether or not a loader ever asks.\n\
          pub fn __busty_proc_macro_decls(index: usize) -> usize {{\n    \
              crate::__busty_proc_macro_crate::table_byte(\"{escaped}\".as_bytes(), index)\n}}\n"
     );
+    source.push_str(&proc_macro_expander_source(&declared));
     let Some(file) = s.sources.add("<proc-macro-registration>".to_owned(), source.clone()) else {
         s.diags.error(Code::UNSUPPORTED, Span::DUMMY, "more than 65,535 source files");
         return false;
@@ -9662,7 +9810,158 @@ fn append_proc_macro_registration(s: &mut Session, items: &mut Vec<ItemTree>, in
     busty_syntax::census::resume();
     let Some(parsed) = parsed else { return false };
     items.extend(parsed.items);
+    // The wrappers go into the module each derive lives in, after the crate root
+    // has its dispatcher: a wrapper is `pub`, so the dispatcher's call is legal
+    // across the privacy boundary the derive's own module draws.
+    for (index, decl) in declared.iter().enumerate() {
+        let source = format!(
+            "pub fn busty_proc_macro_invoke_{index}(input: crate::__busty_proc_macro_crate::TokenStream) \
+             -> crate::__busty_proc_macro_crate::TokenStream {{\n    {}(input)\n}}\n",
+            decl.function
+        );
+        let Some(file) = s.sources.add(format!("<proc-macro-invoke-{index}>"), source.clone()) else {
+            s.diags.error(Code::UNSUPPORTED, Span::DUMMY, "more than 65,535 source files");
+            return false;
+        };
+        busty_syntax::census::pause();
+        let parsed = s.frontend.parse_file(file, &source, &mut s.diags);
+        busty_syntax::census::resume();
+        let Some(parsed) = parsed else { return false };
+        if !insert_items(items, &decl.module, parsed.items) {
+            s.diags.error(
+                Code::NOT_BUILT,
+                Span::DUMMY,
+                format!("the module of the derive `{}` was not found", decl.name),
+            );
+            return false;
+        }
+    }
     true
+}
+
+/// The crate-root half of a proc-macro build's expander: the request and answer
+/// buffers, the three functions a loader calls, and the dispatcher that calls one
+/// wrapper per declared derive.
+///
+/// The request arrives a byte at a time ([`PROC_MACRO_PUT_SYMBOL`]) rather than as
+/// a pointer: this build hands no pointer to a caller, and a buffer inside the
+/// dylib is one allocator's memory on both ends of the call. The answer leaves the
+/// same way, through [`PROC_MACRO_ANSWER_SYMBOL`].
+fn proc_macro_expander_source(declared: &[ProcMacroDecl]) -> String {
+    let capacity = crate::prelude::PROC_MACRO_ANSWER_CAPACITY;
+    let mut source = format!(
+        "/// The pending request: the derive's name followed by the item's tokens. A\n\
+         /// `static` because the loader writes it a byte at a time and nothing here\n\
+         /// hands it a pointer into the caller's memory.\n\
+         static mut BUSTY_PROC_MACRO_REQUEST: [u8; {capacity}] = [0; {capacity}];\n\
+         \n\
+         /// The last expansion's output. Read back the same way, a byte a call.\n\
+         static mut BUSTY_PROC_MACRO_ANSWER: [u8; {capacity}] = [0; {capacity}];\n\
+         \n\
+         /// Store one byte of the pending request at `index`\n\
+         /// (`crate::prelude::PROC_MACRO_PUT_SYMBOL`); `0` past the buffer.\n\
+         pub fn busty_proc_macro_put_v1(index: usize, byte: usize) -> usize {{\n    \
+             unsafe {{\n        \
+                 if index < {capacity} {{\n            \
+                     BUSTY_PROC_MACRO_REQUEST[index] = byte as u8;\n            \
+                     return 1;\n        \
+                 }}\n    \
+             }}\n    \
+             0\n\
+         }}\n\
+         \n\
+         /// The byte at `index` of the last expansion's answer, or `0` past its end\n\
+         /// (`crate::prelude::PROC_MACRO_ANSWER_SYMBOL`).\n\
+         pub fn busty_proc_macro_answer_v1(index: usize) -> usize {{\n    \
+             unsafe {{\n        \
+                 if index < {capacity} {{\n            \
+                     BUSTY_PROC_MACRO_ANSWER[index] as usize\n        \
+                 }} else {{\n            \
+                     0\n        \
+                 }}\n    \
+             }}\n\
+         }}\n\
+         \n\
+         /// Copy `text` into the answer buffer and answer its length, or the\n\
+         /// too-large sentinel when it does not fit.\n\
+         fn busty_proc_macro_stow(text: &String) -> usize {{\n    \
+             let bytes = text.as_bytes();\n    \
+             unsafe {{\n        \
+                 if bytes.len() >= {capacity} {{\n            \
+                     return {too_large};\n        \
+                 }}\n        \
+                 let mut i = 0;\n        \
+                 while i < bytes.len() {{\n            \
+                     BUSTY_PROC_MACRO_ANSWER[i] = bytes[i];\n            \
+                     i += 1;\n        \
+                 }}\n    \
+             }}\n    \
+             bytes.len()\n\
+         }}\n\
+         \n\
+         /// Whether the request's name is the one a dispatcher arm is for.\n\
+         fn busty_proc_macro_named(name_len: usize, wanted: &[u8]) -> bool {{\n    \
+             if name_len != wanted.len() {{\n        \
+                 return false;\n    \
+             }}\n    \
+             let mut i = 0;\n    \
+             while i < name_len {{\n        \
+                 if unsafe {{ BUSTY_PROC_MACRO_REQUEST[i] }} != wanted[i] {{\n            \
+                     return false;\n        \
+                 }}\n        \
+                 i += 1;\n    \
+             }}\n    \
+             true\n\
+         }}\n\
+         \n\
+         /// Expand one derive of this crate (`crate::prelude::PROC_MACRO_EXPAND_SYMBOL`):\n\
+         /// the request holds the name's `name_len` bytes first, then the item's\n\
+         /// `input_len` bytes. The answer is the length of the output token text, or\n\
+         /// one of the sentinels in `crate::prelude`. Every position is `usize`\n\
+         /// because this build refuses `extern \"C\"` functions.\n\
+         pub fn busty_proc_macro_expand_v1(name_len: usize, input_len: usize) -> usize {{\n    \
+             let bytes: &[u8] = unsafe {{ &BUSTY_PROC_MACRO_REQUEST[name_len..name_len + input_len] }};\n    \
+             let text = match core::str::from_utf8(bytes) {{\n        \
+                 Ok(text) => text,\n        \
+                 Err(_) => return {bad_input},\n    \
+             }};\n    \
+             let stream = match crate::__busty_proc_macro_crate::TokenStream::from_str_checked(text) {{\n        \
+                 Ok(stream) => stream,\n        \
+                 Err(_) => return {bad_input},\n    \
+             }};\n",
+        too_large = crate::prelude::PROC_MACRO_TOO_LARGE,
+        bad_input = crate::prelude::PROC_MACRO_BAD_INPUT,
+    );
+    for (index, decl) in declared.iter().enumerate() {
+        // The wrapper is in the derive's own module, so the call is written with the
+        // same path the wrapper was inserted at.
+        let mut invoke = String::from("crate");
+        for segment in &decl.module {
+            invoke.push_str("::");
+            invoke.push_str(segment);
+        }
+        invoke.push_str(&format!("::busty_proc_macro_invoke_{index}"));
+        source.push_str(&format!(
+            "    if busty_proc_macro_named(name_len, b\"{}\") {{\n        \
+                 let answer = format!(\"{{}}\", {invoke}(stream));\n        \
+                 return busty_proc_macro_stow(&answer);\n    \
+             }}\n",
+            decl.name
+        ));
+    }
+    source.push_str(&format!("    {}\n}}\n", crate::prelude::PROC_MACRO_NO_SUCH_MACRO));
+    source
+}
+
+/// One `#[proc_macro_derive]` a crate declares: the name it is invoked by, its
+/// helper attributes, and where the function that expands it lives.
+struct ProcMacroDecl {
+    name: String,
+    helpers: Vec<String>,
+    /// The module path to the function, empty at the crate root.
+    module: Vec<String>,
+    /// The expanding function's own name, which the wrapper in its module calls.
+    function: String,
 }
 
 /// Every `#[proc_macro_derive(Name, attributes(…))]` a crate declares, in item
@@ -9670,7 +9969,7 @@ fn append_proc_macro_registration(s: &mut Session, items: &mut Vec<ItemTree>, in
 /// (`busty_resolve::proc_macro_derive_spec`), and a malformed one is skipped here
 /// because [`busty_resolve`] reports it when the item is registered: a diagnostic
 /// written twice for one mistake is a mistake reported twice.
-fn collect_proc_macro_derives(items: &[ItemTree], out: &mut Vec<(String, Vec<String>)>) {
+fn collect_proc_macro_derives(items: &[ItemTree], prefix: &mut Vec<String>, out: &mut Vec<ProcMacroDecl>) {
     for item in items {
         match &item.data {
             ItemData::Fn(function) => {
@@ -9678,14 +9977,23 @@ fn collect_proc_macro_derives(items: &[ItemTree], out: &mut Vec<(String, Vec<Str
                     if attr.path != "proc_macro_derive" {
                         continue;
                     }
-                    if let Ok(spec) = busty_resolve::proc_macro_derive_spec(attr) {
-                        out.push(spec);
+                    if let Ok((name, helpers)) = busty_resolve::proc_macro_derive_spec(attr) {
+                        out.push(ProcMacroDecl {
+                            name,
+                            helpers,
+                            module: prefix.clone(),
+                            function: function.name.clone(),
+                        });
                     }
                 }
             }
-            ItemData::Mod(module) => if let Some(inner) = &module.items {
-                collect_proc_macro_derives(inner, out)
-            },
+            ItemData::Mod(module) => {
+                if let Some(inner) = &module.items {
+                    prefix.push(module.name.clone());
+                    collect_proc_macro_derives(inner, prefix, out);
+                    prefix.pop();
+                }
+            }
             _ => {}
         }
     }

@@ -25,8 +25,9 @@ use crate::{align_of, size_of, value_of, CodegenItem, TempCounter};
 
 /// The runtime functions a module that names a `BTreeMap` or a `BTreeSet`
 /// declares.
-pub const DECLARATIONS: [&'static str; 15] = [
+pub const DECLARATIONS: [&'static str; 16] = [
     "declare ptr @busty_btree_new(i64 noundef, i64 noundef, i64 noundef, i64 noundef)",
+    "declare ptr @busty_btree_new_with_cmp(i64 noundef, i64 noundef, i64 noundef, i64 noundef, ptr noundef)",
     "declare i32 @busty_btree_insert(ptr noundef, ptr noundef, ptr noundef, ptr noundef)",
     "declare i32 @busty_btree_insert_absent(ptr noundef, ptr noundef, ptr noundef)",
     "declare ptr @busty_btree_get(ptr noundef, ptr noundef)",
@@ -87,6 +88,11 @@ fn key_is_owned(key: Ty) -> bool {
 /// whose slot is the address the comparator reads the text through.
 const TEXT_REF_KIND: u64 = 0x40;
 
+/// The runtime's `kind` for a key of this crate's own type: the table orders it
+/// by calling the comparator the key's `#[derive(Ord)]` wrote, which the block
+/// is created with, instead of reading the key's bytes.
+const USER_KIND: u64 = 0x100;
+
 /// Whether a `RefTo` row's pointee is the built-in `String`: the one text type
 /// whose reference the table reads through.
 fn points_to_a_string(item: &CodegenItem<'_>, pointee: u32) -> bool {
@@ -108,6 +114,9 @@ fn key_shape(item: &CodegenItem<'_>, key: Ty) -> Result<(u64, u64), String> {
             let kind = if int.signed() { width | 0x80 } else { width };
             Ok((width, kind))
         }
+        // A type of this crate: its slot is its own layout, and the order is the
+        // comparator the constructor is handed.
+        Ty::Adt(_) => Ok((size_of(item, key) as u64, USER_KIND)),
         other => Err(format!(
             "a map keyed by `{}`: the type checker admits an integer, a `bool`, a `char`, a `&str`, a `String` or a `&String`",
             other.name()
@@ -246,7 +255,23 @@ pub fn emit(
             // what someone else owns, so its table owns nothing.
             let owned = u64::from(key_is_owned(key_ty));
             let block = temps.next();
-            ir.push_str(&format!("  %{block} = call ptr @busty_btree_new(i64 {ksize}, i64 {vsize}, i64 {kind}, i64 {owned})\n"));
+            // A key of this crate's own type carries its comparator as the
+            // constructor's one operand — the address the caller took, which the
+            // table calls on both operands of every comparison it makes.
+            let comparator = match args.first() {
+                Some(Operand::FnAddr(cmp)) => {
+                    Some(format!("ptr @{}", item.symbol_at(*cmp)))
+                }
+                _ => None,
+            };
+            match comparator {
+                Some(name) => ir.push_str(&format!(
+                    "  %{block} = call ptr @busty_btree_new_with_cmp(i64 {ksize}, i64 {vsize}, i64 {kind}, i64 {owned}, {name})\n"
+                )),
+                None => ir.push_str(&format!(
+                    "  %{block} = call ptr @busty_btree_new(i64 {ksize}, i64 {vsize}, i64 {kind}, i64 {owned})\n"
+                )),
+            }
             let adt_ty = item.llvm(dest_ty);
             let value = temps.next();
             ir.push_str(&format!("  %{value} = insertvalue {adt_ty} undef, ptr %{block}, 0\n"));

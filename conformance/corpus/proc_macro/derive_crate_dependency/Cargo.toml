@@ -1,0 +1,13 @@
+[package]
+name = "derive_crate_dependency"
+version = "0.0.0"
+edition = "2024"
+
+[[bin]]
+name = "derive_crate_dependency"
+path = "main.rs"
+
+[dependencies]
+decls = { path = "decls" }
+
+[workspace]
