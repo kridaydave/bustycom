@@ -7895,11 +7895,23 @@ fn bind_extern_crates(
         // is not a crate at all, so it is not a target: `extern crate std` in a
         // crate with a `mod std` still means the shipped one, and an `extern crate`
         // naming a crate nothing passed is rustc's `E0463`.
-        let standing = res.floor_root(krate).or_else(|| {
-            res.child(store, CRATE_ROOT, bind)
-                .map(|child| child.module)
-                .filter(|module| res.module(*module).def.is_none())
-        });
+        // The name the item binds may differ from the crate's: `extern crate
+        // serde_core as serde;` binds `serde`, and the `--extern` crate is still
+        // registered at the root under its own name. Either spelling of the same
+        // root answers here; `bind` first, because a `--extern other=file` renames
+        // the crate and that is the name in scope.
+        let standing = res
+            .floor_root(krate)
+            .or_else(|| {
+                res.child(store, CRATE_ROOT, bind)
+                    .map(|child| child.module)
+                    .filter(|module| res.module(*module).def.is_none())
+            })
+            .or_else(|| {
+                res.child(store, CRATE_ROOT, krate)
+                    .map(|child| child.module)
+                    .filter(|module| res.module(*module).def.is_none())
+            });
         if let Some(target) = standing {
             res.modules.modules[*module as usize].children.push(Child {
                 name: store.intern_str(bind),

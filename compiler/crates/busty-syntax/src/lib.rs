@@ -9615,6 +9615,12 @@ pub struct BuiltinExpansion {
     /// is resolved in the defining crate's macro namespace, which is what rustc's
     /// hygiene gives it, so that crate's exported macros answer it.
     origin: Option<String>,
+    /// The `extern crate name as bind;` renames this crate writes: the name each
+    /// one binds and the crate it names. A `use bind::mac;` reaches the crate's
+    /// `#[macro_export]` macro under the alias — `serde_json` writes
+    /// `extern crate serde_core as serde;` and then `use serde::forward_to_deserialize_any;`,
+    /// which is a path to a macro nothing in this crate wrote.
+    crate_aliases: Vec<(String, String)>,
 }
 
 /// One name a `use` item brings into scope: the name it binds, the path as
@@ -10023,6 +10029,37 @@ impl BuiltinExpansion {
         }
     }
 
+    /// Record every `extern crate name as bind;` the crate writes, by the name it
+    /// binds and the crate it names, before the walk.
+    ///
+    /// An `extern crate` is crate-root scope for the module it is written in and a
+    /// `use` resolves its first segment through it, so the rename has to be known
+    /// wherever a `use` is bound — including in a module file the walk reads later
+    /// than the rename. Only a rename is recorded: `extern crate serde_core;`
+    /// binds the crate's own name, which is what `foreign` is already keyed by.
+    fn register_crate_aliases(&mut self, items: &[ItemTree]) {
+        for item in items {
+            match item.kind {
+                ItemKind::ExternCrate => {
+                    let ItemData::ExternCrate { krate, bind } = &item.data else { continue };
+                    if bind != krate
+                        && !self.crate_aliases.iter().any(|(bound, _)| bound == bind)
+                    {
+                        self.crate_aliases.push((bind.clone(), krate.clone()));
+                    }
+                }
+                ItemKind::Mod => {
+                    if let ItemData::Mod(tree) = &item.data {
+                        if let Some(nested) = &tree.items {
+                            self.register_crate_aliases(nested);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
     /// Bind the macros a module's `use` declarations ask a dependency for.
     ///
     /// A `use dep::name;` is how a dependent reaches a macro another crate
@@ -10052,7 +10089,13 @@ impl BuiltinExpansion {
     fn imported_leaves(&mut self, leaves: &[UseLeaf], bound: &mut Vec<(String, macro_rules::Definition)>) {
         for leaf in leaves {
             let Some(first) = leaf.segments.first() else { continue };
-            let Some((krate, macros)) = self.foreign.iter().find(|(krate, _)| krate == first) else { continue };
+            let krate_name = self
+                .crate_aliases
+                .iter()
+                .find(|(bound, _)| bound == first)
+                .map(|(_, krate)| krate.clone())
+                .unwrap_or_else(|| first.clone());
+            let Some((krate, macros)) = self.foreign.iter().find(|(krate, _)| *krate == krate_name) else { continue };
             let rest = &leaf.segments[1..];
             if leaf.glob {
                 if rest.is_empty() {
@@ -10453,8 +10496,16 @@ impl BuiltinExpansion {
         if tree.macro_items.is_empty() {
             return;
         }
-        let mut queue: std::collections::VecDeque<ImplMacroTree> = tree.macro_items.drain(..).collect();
-        while let Some(invocation) = queue.pop_front() {
+        let entry_origin = self.origin.clone();
+        let mut queue: std::collections::VecDeque<(ImplMacroTree, Option<String>)> =
+            tree.macro_items.drain(..).map(|invocation| (invocation, entry_origin.clone())).collect();
+        while let Some((invocation, origin)) = queue.pop_front() {
+            // The origin the invocation expands under is settled before its
+            // definition is looked up, because the lookup itself resolves in that
+            // crate's macro namespace: an imported macro's arm naming a second
+            // exported macro of its own by bare name is written in the defining
+            // crate, and so is the call this turn is expanding.
+            let caller_origin = std::mem::replace(&mut self.origin, origin);
             let Some(definition) = self.definition(&invocation.name, invocation.span).cloned() else {
                 // The invocation's place in the walk decides which definitions it
                 // can see, so a macro defined below the block is not in scope —
@@ -10466,9 +10517,6 @@ impl BuiltinExpansion {
             else {
                 continue;
             };
-            // The block this macro writes is written in the defining crate, so a
-            // macro call in it resolves there.
-            let caller_origin = std::mem::replace(&mut self.origin, definition.origin().map(str::to_owned));
             // Parsed under the expansion count for the same reason an item-level
             // expansion is: an inline format argument in a body the macro wrote is
             // written in the macro's context, not the caller's.
@@ -10493,12 +10541,14 @@ impl BuiltinExpansion {
             tree.assoc_types.extend(read.assoc_types);
             tree.other_items += read.other_items;
             // An arm that writes another invocation at item position expands in
-            // turn, in the order the expansion wrote it.
+            // turn, in the order the expansion wrote it — under the defining
+            // crate, which is where that invocation was written.
             for nested in read.macro_items {
-                queue.push_back(nested);
+                queue.push_back((nested, definition.origin().map(str::to_owned)));
             }
             self.origin = caller_origin;
         }
+        self.origin = entry_origin;
     }
 
     /// The tokens of an item-level `include!` this build splices, or `None` when
@@ -12016,6 +12066,7 @@ impl Expand for BuiltinExpansion {
         let root = self.root.take();
         self.register_root_exports(items);
         self.register_module_macros(items, &[]);
+        self.register_crate_aliases(items);
         // The crate root is not a module: `include!` and `mod name;` both resolve in
         // its own directory, so the two are the same here.
         self.expand_items(items, diags, 0, root.as_deref(), root.as_deref());
