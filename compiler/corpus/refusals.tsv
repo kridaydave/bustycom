@@ -90,7 +90,6 @@ macro_before_definition.rs	BUSTY002	used before its `macro_rules!` definition
 macro_hygiene.rs	BUSTY002	no macro hygiene
 macro_repeat_binding.rs	BUSTY002	a repetition whose transcriber binds `x`
 macro_brace_body.rs	BUSTY002	a macro call in a transcriber whose braces name `n`
-array_of_array.rs	BUSTY002	an array of
 slice_not_borrowed.rs	BUSTY002	a slice that is not borrowed
 indexed_field_assign.rs	BUSTY002	an assignment to a field of an indexed value
 array_second_use.rs	E0382	moved value: `points`
