@@ -15967,7 +15967,7 @@ mod tests {
         let mut mir = MirBody {
             owner: 0,
             ret: Ty::Unit,
-            locals: vec![Ty::Slice { elem: byte, mutable: false }, Ty::RawPtr { elem: byte, mutable: false }, Ty::Int(IntTy::Usize)],
+            locals: vec![Ty::Slice { elem: byte, mutable: false, raw: false }, Ty::RawPtr { elem: byte, mutable: false }, Ty::Int(IntTy::Usize)],
             params: 1,
             blocks: Vec::new(),
             literals: Vec::new(),
