@@ -10632,8 +10632,7 @@ self.is_place(base)
                 // walk finds. The item-signature parser keeps one reading of one
                 // type, so a signature and a body must not disagree about it.
                 if name.contains("::") {
-                    let segments: Vec<String> = name.split("::").map(str::to_owned).collect();
-                    let def = self.type_path_of(&segments, span)?;
+                    let def = self.type_path_of(&busty_resolve::app_name_segments(name), span)?;
                     return self.app_of_def(def, name, args, span);
                 }
                 // `Result<T, E>` is the prelude's enum, brought into a crate's
