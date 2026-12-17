@@ -5066,6 +5066,20 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
         {
             return true;
         }
+        // The auto traits, which [`Resolution::bound_holds_args`] answers for every
+        // type: `Send` and `Sync` promise that no other thread reaches a value, and
+        // this build has one thread of control, so the promise is kept by every
+        // value it compiles — the floor's own note on `core::marker` says the same.
+        // A call's argument and a parameter's written bound were answered that way;
+        // an *impl*'s header was not, and it is where the promise is written down:
+        // clap_builder's `trait TypedValueParser: Clone + Send + Sync` with
+        // `type Value: Send + Sync` refused `impl … { type Value = String }` in its
+        // words — `the trait bound String: Send is not satisfied` — on code rustc
+        // accepts, and every ecosystem trait that carries the pair was refused the
+        // same way.
+        if args.is_empty() && self.trait_of(trait_def).is_some_and(|decl| decl.auto) {
+            return true;
+        }
         let ty = ty_matched(self, ty);
         // An object type implements its own trait and every supertrait it
         // carries: `dyn Write: Write` is rustc's generated `impl Trait for dyn
