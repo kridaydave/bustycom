@@ -536,6 +536,13 @@ pub enum Rvalue {
     /// `m.entry(k)`: the block and the key, held until `or_insert` writes in
     /// sorted position.
     BTreeEntryNew { map: Place, key: Operand },
+    /// `map.keys()` and its six siblings: the walk's three words — the table's
+    /// block, the front cursor at zero and the back cursor at the length. Built
+    /// here rather than as three field stores because the block is a `ptr` and the
+    /// value it comes from is the map's own aggregate: a store of one into a slot
+    /// of the other is a type mismatch to an assembler, which is the whole of what
+    /// the second backend said about it.
+    BTreeWalkNew { map: Place },
     /// `e.or_insert(v)`: the stored value's address.
     BTreeOrInsert { entry: Operand, value: Operand },
     /// `m.iter()`'s running index: the `i`th entry in key order.
@@ -717,6 +724,7 @@ fn operands_of(rvalue: &Rvalue) -> Vec<&Operand> {
         Rvalue::BTreeInsert { key, value, .. } => vec![key, value],
         Rvalue::BTreeGet { key, .. } | Rvalue::BTreeContains { key, .. } | Rvalue::BTreeRemove { key, .. } => vec![key],
         Rvalue::BTreeEntryNew { key, .. } => vec![key],
+        Rvalue::BTreeWalkNew { .. } => Vec::new(),
         Rvalue::BTreeSetInsert { elem, .. }
         | Rvalue::BTreeSetContains { elem, .. }
         | Rvalue::BTreeSetRemove { elem, .. } => vec![elem],
@@ -4711,6 +4719,38 @@ impl Builder<'_> {
                 let unit = self.temp(Ty::Unit);
                 self.assign(unit, Rvalue::BTreeClear(place));
                 Ok(Operand::Unit)
+            }
+            // `map.keys()` and its six siblings: the table's block, the front
+            // cursor at zero and the back cursor at the length, which is the range
+            // the walk covers. The three fields are the two cursors' whole state,
+            // so the seven walks are one shape here.
+            // An owning walk (`into_iter`, `into_values`) takes its entries out of
+            // the table but does not take the table: the binding it was built from
+            // still owns it and releases it where its scope ends, and the slots the
+            // walk emptied are the zeros the runtime's take writes, so that release
+            // gives back only what the walk never reached. A second owner here was a
+            // second `free` — the walk's block and the map's are one block.
+            TExprKind::BTreeWalkNew { map } => {
+                let dest = self.temp(expr.ty);
+                self.assign(dest, Rvalue::BTreeWalkNew { map: self.place(map) });
+                Ok(Operand::Copy(dest))
+            }
+            // One entry a walk hands out: the key or the value at the cursor's
+            // index, read where the table holds it or taken out of it.
+            TExprKind::BTreeWalkEntry { walk, map_ty, index, column, take } => {
+                let mut map_place = walk.clone();
+                map_place.projections.push(busty_typeck::TProjection::Field(0));
+                let block = self.map_block(&map_place, *map_ty);
+                let index = self.lower_expr(index)?;
+                let intrinsic = match (column, take) {
+                    (busty_typeck::BTreeColumn::Key, false) => Intrinsic::BTreeKeyAt,
+                    (busty_typeck::BTreeColumn::Value, false) => Intrinsic::BTreeValAt,
+                    (busty_typeck::BTreeColumn::Key, true) => Intrinsic::BTreeKeyTake,
+                    (busty_typeck::BTreeColumn::Value, true) => Intrinsic::BTreeValTake,
+                };
+                let dest = self.temp(expr.ty);
+                self.assign(dest, Rvalue::Call { callee: Callee::Intrinsic(intrinsic), args: vec![block, index] });
+                Ok(Operand::Copy(dest))
             }
             TExprKind::CowView { value } => {
                 // `as_ref` and `{}`'s `Display` borrow the `Cow`: the borrowed
@@ -8843,6 +8883,7 @@ pub fn borrow_check(mir: &mut MirBody, diags: &mut Diags) -> bool {
                             read.extend(operand_local(key));
                         }
                         Rvalue::BTreeLen(place) => read.push(place.local),
+                        Rvalue::BTreeWalkNew { map } => read.push(map.local),
                         Rvalue::BTreeEntryNew { map, key } => {
                             read.push(map.local);
                             read.extend(operand_local(key));

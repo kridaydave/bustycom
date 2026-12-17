@@ -476,6 +476,7 @@ impl<'a> CodegenItem<'a> {
                     | Rvalue::StringNew
                     | Rvalue::StringView(_)
                     | Rvalue::BTreeNew { .. }
+                    | Rvalue::BTreeWalkNew { .. }
                     | Rvalue::BTreeLen(_)
                     | Rvalue::BTreeNext { .. }
                     | Rvalue::BTreeClear(_)
@@ -3641,6 +3642,9 @@ impl LlvmBackend {
                     }
                     Rvalue::BTreeEntryNew { map, key } => {
                         emit_btree_entry(item, *dest, map, key, &mut temps, &mut ir)?;
+                    }
+                    Rvalue::BTreeWalkNew { map } => {
+                        emit_btree_walk(item, *dest, map, &mut temps, &mut ir)?;
                     }
                     Rvalue::BTreeOrInsert { entry, value } => {
                         emit_btree_or_insert(item, *dest, entry, value, &mut temps, &mut ir)?;
@@ -11339,6 +11343,34 @@ fn emit_btree_entry(
         "  %{with_occupied} = insertvalue {adt_ty} %{with_vacant}, {occupied_llvm} %{occupied}, 2\n"
     ));
     ir.push_str(&format!("  store {adt_ty} %{with_occupied}, ptr %l{}\n", dest.0));
+    Ok(())
+}
+
+/// `map.keys()` and its six siblings: the walk's three words, built in its own
+/// aggregate type — the table's block, the front cursor at zero, and the back
+/// cursor at the table's length. It is one value rather than three field stores
+/// because the block is the runtime's `ptr` and the map is an aggregate: writing
+/// one into a slot typed for the other is a module an assembler rejects, which is
+/// exactly what the second backend said about the first cut of this.
+fn emit_btree_walk(
+    item: &CodegenItem<'_>,
+    dest: Local,
+    map: &Place,
+    temps: &mut TempCounter,
+    ir: &mut String,
+) -> Result<(), String> {
+    let dest_ty = item.mir.locals.get(dest.0 as usize).copied().unwrap_or(Ty::Unit);
+    let llvm_ty = item.llvm(dest_ty);
+    let (block, _) = btree::block_of_place(item, map, temps, ir)?;
+    let len = temps.next();
+    ir.push_str(&format!("  %{len} = call i64 @busty_btree_len(ptr noundef %{block})\n"));
+    let with_block = temps.next();
+    ir.push_str(&format!("  %{with_block} = insertvalue {llvm_ty} undef, ptr %{block}, 0\n"));
+    let at = temps.next();
+    ir.push_str(&format!("  %{at} = insertvalue {llvm_ty} %{with_block}, i64 0, 1\n"));
+    let end = temps.next();
+    ir.push_str(&format!("  %{end} = insertvalue {llvm_ty} %{at}, i64 %{len}, 2\n"));
+    ir.push_str(&format!("  store {llvm_ty} %{end}, ptr %l{}\n", dest.0));
     Ok(())
 }
 
