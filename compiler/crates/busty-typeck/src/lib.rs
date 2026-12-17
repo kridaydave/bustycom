@@ -4397,6 +4397,11 @@ struct Checker<'a> {
     /// no fallback for a type parameter, and guessing one would compile a program
     /// rustc refuses.
     generic: Vec<(Option<Ty>, Span)>,
+    /// Set when a unification met a `GenVar` past this frame's table — a variable
+    /// another frame opened, which nothing here can bind. A call whose hint is
+    /// refused for that reason is a refusal by name rather than a mismatch between
+    /// two `{generic}` spellings (BUST-807).
+    out_of_frame_join: bool,
     /// The subset of [`Self::generic`] opened by a `None` written with nothing to
     /// expect, so the E0282 a body that never settles one gets names `None`'s
     /// payload rather than an undetermined call argument.
@@ -5316,6 +5321,7 @@ impl<'a> Checker<'a> {
             declared_params: Vec::new(),
             instance_args: Vec::new(),
             generic: Vec::new(),
+            out_of_frame_join: false,
             vars: Vec::new(),
             locals: Vec::new(),
             // The item's own scope, open for the whole of it.
@@ -6531,7 +6537,10 @@ impl<'a> Checker<'a> {
                     }
                     // A variable past this frame's list is one this frame does not
                     // bind; see the same arm in `unify`.
-                    None => None,
+                    None => {
+                        self.out_of_frame_join = true;
+                        None
+                    }
                 }
             }
             // Two addresses are one type when their pointees are, whatever order
@@ -6563,7 +6572,10 @@ impl<'a> Checker<'a> {
                 // here can bind it and the two types are not joined. Indexing the
                 // end here was a panic out of a call's own hint (BUST-807), which
                 // is the one class no diagnostic may be.
-                None => None,
+                None => {
+                    self.out_of_frame_join = true;
+                    None
+                }
             },
             // Two open variables join at the *lower* index. A closure body's
             // variables are appended after its creating body's, so the creator can
@@ -15961,7 +15973,17 @@ self.is_place(base)
             // Speak> = Arc::new(7u8)` would bind `new`'s `T` to `dyn Speak` and
             // refuse the concrete argument the unsizing exists to accept. The
             // relaxation belongs to the coercion, which runs after the call.
-            if !self.counted_handle_of_an_object(expected) && self.unify(shape.ret, expected).is_some() {
+            self.out_of_frame_join = false;
+            let joined = !self.counted_handle_of_an_object(expected) && self.unify(shape.ret, expected).is_some();
+            if !joined && self.out_of_frame_join {
+                refusal(
+                    self.diags,
+                    span,
+                    "a call whose expected type names a generic argument this body did not open (an annotation such as `Rc<Box<Vec<u8>>>` beside `Rc::new`, where the annotation's instantiation and the call's cannot be joined here; rustc compiles this program, and the `E0308` mismatched-types sentence is what this build would otherwise print)",
+                );
+                return Err(());
+            }
+            if joined {
                 let settled_now: Vec<Ty> = inst.iter().map(|ty| self.settled(*ty)).collect();
                 for (slot, param) in shape.params.iter_mut().zip(sig.params.iter()) {
                     *slot = self.res.subst_shape(&mut *self.store, *param, &settled_now);
@@ -25458,7 +25480,10 @@ self.is_place(base)
                     self.generic[i as usize].0 = Some(other.ty(self.store));
                     Some(other)
                 }
-                None => None,
+                None => {
+                    self.out_of_frame_join = true;
+                    None
+                }
             },
             (ElemTy::Float(t), ElemTy::FloatVar(i)) => {
                 self.vars[i as usize].bound = Some(Ty::Float(t));
@@ -32341,6 +32366,7 @@ self.is_place(base)
             lowering_index: false,
             owner_name: name.clone(),
             ret: ret_hint.unwrap_or(Ty::Unit),
+            out_of_frame_join: false,
             suppress_borrow_note: false,
             guard_bindings: Vec::new(),
             open_try_slots: Vec::new(),
