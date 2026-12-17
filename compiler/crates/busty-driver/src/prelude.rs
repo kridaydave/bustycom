@@ -6285,16 +6285,20 @@ pub fn names_exact_size<'a>(texts: impl Iterator<Item = &'a str>) -> bool {
     texts.into_iter().any(|text| code_names(text, "ExactSizeIterator"))
 }
 
-/// Whether the crate writes one of the three adaptors it may name as a *type*:
-/// `Map`, `Cloned` or `Flatten`.
+/// Whether the crate writes one of the four adaptors it may name as a *type*:
+/// `Map`, `Cloned`, `Copied` or `Flatten`.
 ///
-/// A crate reaches one by importing it (`use std::iter::{Cloned, Flatten, Map};`)
-/// or by spelling the path, and both write the whole word — which is the test, so
-/// a crate that names none of them parses none of the declarations. A crate's own
-/// `Map` splices text it does not read, which costs a parse and never a meaning.
+/// A crate reaches one by importing it (`use std::iter::{Cloned, Copied, Flatten,
+/// Map};`) or by spelling the path, and both write the whole word — which is the
+/// test, so a crate that names none of them parses none of the declarations. A
+/// crate's own `Map` splices text it does not read, which costs a parse and never
+/// a meaning.
 pub fn names_iter_adaptors<'a>(texts: impl Iterator<Item = &'a str>) -> bool {
     texts.into_iter().any(|text| {
-        code_names(text, "Map") || code_names(text, "Cloned") || code_names(text, "Flatten")
+        code_names(text, "Map")
+            || code_names(text, "Cloned")
+            || code_names(text, "Copied")
+            || code_names(text, "Flatten")
     })
 }
 
