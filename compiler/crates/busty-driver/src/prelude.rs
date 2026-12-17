@@ -2247,6 +2247,33 @@ Some(claimed)
 pub trait Read {
 fn read(&mut self, buf: &mut [u8]) -> Result<usize>;
 }
+/// `std::io::Bytes`: the adaptor `Read::bytes` hands back, one byte a turn,
+/// with `Ok(0)` from `read` being the end of the stream.
+///
+/// rustc's `Read::bytes` is a *provided* method — a trait method with a body
+/// rustc writes — and this build writes no trait method body, so
+/// `reader.bytes()` is the checker calling the constructor below. The field is
+/// private because nothing but that constructor may build one, and both the
+/// constructor and the walk are real source this build compiles.
+pub struct Bytes<R> {
+inner: R,
+}
+/// What `Read::bytes` forwards to: rustc's `Bytes { inner: reader }`, as the
+/// one function that may name the private field.
+pub fn bytes_of<R: Read>(reader: R) -> Bytes<R> {
+Bytes { inner: reader }
+}
+impl<R: Read> crate::core::iter::Iterator for Bytes<R> {
+type Item = Result<u8>;
+fn next(&mut self) -> Option<Result<u8>> {
+let mut buf = [0u8; 1];
+match self.inner.read(&mut buf) {
+Ok(0) => None,
+Ok(_) => Some(Ok(buf[0])),
+Err(error) => Some(Err(error)),
+}
+}
+}
 pub trait Write {
 fn write(&mut self, buf: &[u8]) -> Result<usize>;
 /// rustc's trait declares `flush` and every impl must answer it; the
