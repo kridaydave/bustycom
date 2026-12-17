@@ -4464,6 +4464,11 @@ struct Checker<'a> {
     /// s.bytes().enumerate();` writes one iterator value over another, which is a
     /// program rustc runs. A written `Vec` demand arrives at a `let`'s annotation
     /// or a call's parameter, where this stays off.
+    ///
+    /// Read the provenance with it: only a binding whose type *is* a chain's
+    /// materialisation is exempt — [`Self::materialised_locals`]. A `let` over a
+    /// `vec![…]` holds a real `Vec`, so a chain assigned to it is rustc's `E0308`
+    /// and the exemption must not reach it.
     assign_place: bool,
     /// The instantiation's own arguments, in the order the declaration wrote its
     /// parameters. A body is checked once per instantiation, and the one place that
@@ -4471,6 +4476,15 @@ struct Checker<'a> {
     /// container reference, whose element `subst_ty` leaves open on purpose — reads
     /// it here.
     instance_args: Vec<Ty>,
+    /// The bindings a chain's own materialisation settled: a `let` that wrote no
+    /// type and whose initialiser was the `Vec` this build builds a chain into.
+    /// What they hold is the chain's type under another name, not a collection the
+    /// program has a type for — so an assignment into one is not a demand.
+    materialised_locals: Vec<LocalId>,
+    /// The span of the chain expression last materialised into a collection, so a
+    /// `let` can tell that its initialiser settled from a chain of its own from one
+    /// that merely contains a chain (`foo(x.into_iter())` is not a chain).
+    materialised: Option<Span>,
     /// How many field reads are currently checking their base because the base is
     /// a place they will project into. An index of a container whose element owns
     /// a buffer is not a value to copy there — rustc projects it in place — and
@@ -5267,6 +5281,8 @@ impl<'a> Checker<'a> {
             in_format_arg: false,
             collect_receiver: false,
             assign_place: false,
+            materialised_locals: Vec::new(),
+            materialised: None,
             borrow_place: false,
             receiver_borrow: 0,
             place_base: 0,
@@ -9917,6 +9933,8 @@ self.is_place(base)
                     });
                     return Ok(TStmt::Let { local: (self.locals.len() - 1) as LocalId, init: None });
                 };
+                let init_expr: &ExprTree = init;
+                self.materialised = None;
                 // A borrow of a temporary in the initialiser keeps the temporary
                 // alive as long as the binding — rustc's temporary-lifetime
                 // extension. Two things differ from what the ordinary walk answers
@@ -9940,6 +9958,15 @@ self.is_place(base)
                         }
                     }
                 };
+                // A block that is one expression is that expression
+                // (`{ s.bytes().enumerate() }`), so the chain whose span it carries
+                // is still the initialiser.
+                let mut head = init_expr;
+                while let ExprKind::Block(body) = &head.kind {
+                    let Some(tail) = body.tail.as_deref().filter(|_| body.stmts.is_empty()) else { break };
+                    head = tail;
+                }
+                let from_a_chain = declared.is_none() && self.materialised == Some(head.span);
                 // A `let` that writes a type is a coercion site: `let r: &mut str =
                 // &mut s` holds a `&mut str`, not the `&mut String` the initializer
                 // had. rustc reads the annotation as the binding's type, and so does
@@ -9969,6 +9996,7 @@ self.is_place(base)
                         _ => init.ty,
                     },
                 };
+                let local = self.locals.len() as LocalId;
                 self.locals.push(LocalDecl {
                     name: name.clone(),
                     ty,
@@ -9982,7 +10010,14 @@ self.is_place(base)
                     assigned: true,
                     untyped: false,
                 });
-                Ok(TStmt::Let { local: (self.locals.len() - 1) as LocalId, init: Some(init) })
+                // A `let` that wrote no type holds its initialiser's, which is
+                // the `Vec` this build materialises a chain into where the
+                // initialiser *is* that chain — the chain's type under another
+                // name, not a collection the program named.
+                if from_a_chain {
+                    self.materialised_locals.push(local);
+                }
+                Ok(TStmt::Let { local, init: Some(init) })
             }
             }
             StmtForm::LetPat(payload) => {
@@ -31846,6 +31881,8 @@ self.is_place(base)
             in_format_arg: false,
             collect_receiver: false,
             assign_place: false,
+            materialised_locals: Vec::new(),
+            materialised: None,
             borrow_place: false,
             receiver_borrow: 0,
             place_base: 0,
@@ -43017,11 +43054,16 @@ self.function_item_of(segments)
                                 }
                             }
                         }
-                        // The place's own type, not a demand the program wrote: an
-                        // iterator binding holds the `Vec` this build materialised its
-                        // chain into, so `bytes = input.bytes().enumerate();` writes one
-                        // iterator value over another rather than collecting.
-                        let outer = std::mem::replace(&mut self.assign_place, true);
+                        // The place's own type, not a demand the program wrote — but
+                        // only where the place holds an iterator: a binding whose `let`
+                        // settled on a chain's own materialisation holds the `Vec` this
+                        // build built for it, so `bytes = input.bytes().enumerate();`
+                        // writes one iterator value over another rather than
+                        // collecting. A binding that holds a real `Vec` — a written
+                        // annotation, or a `vec![…]` initialiser — is a demand, and the
+                        // rule keeps it: see `Checker::materialised_locals`.
+                        let holds_a_chain = place.projections.is_empty() && self.materialised_locals.contains(&place.local);
+                        let outer = std::mem::replace(&mut self.assign_place, holds_a_chain);
                         let value = self.check_expr(value, Some(place_ty));
                         self.assign_place = outer;
                         let value = value?;
