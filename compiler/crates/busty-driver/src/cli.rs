@@ -193,6 +193,14 @@ pub struct CodegenOpts {
     pub lto: String,
     /// Accepted and ignored. Named here so the decision is in the type.
     pub incremental: Option<PathBuf>,
+    /// `-C prefer-dynamic`: rustc's preference to link the runtime dynamically
+    /// when a dylib of it is available. Cargo passes it, with no value, for every
+    /// `--crate-type proc-macro` build. This build links one way — archived crates
+    /// and the objects they were built from — so the preference has nothing to
+    /// pick between and the artifact is the one a static link gives; with no dylib
+    /// available, that is rustc's own fallback for the same flag. Recorded so a
+    /// proc-macro crate's argv is read whole, and read by nothing else.
+    pub prefer_dynamic: bool,
 }
 
 impl Default for CodegenOpts {
@@ -213,6 +221,7 @@ impl Default for CodegenOpts {
             libs: Vec::new(),
             lto: "off".to_owned(),
             incremental: None,
+            prefer_dynamic: false,
         }
     }
 }
@@ -553,9 +562,25 @@ pub fn parse_args<I: IntoIterator<Item = OsString>>(args: I) -> Result<Invocatio
             }
             "--extern" => {
                 let v = value("--extern")?;
-                let (name, path) = v
-                    .split_once('=')
-                    .ok_or_else(|| usage(format!("`--extern` wants name=path, got `{v}`")))?;
+                let (name, path) = match v.split_once('=') {
+                    Some((name, path)) => (name, Some(path)),
+                    None => (v.as_str(), None),
+                };
+                // `--extern proc_macro`, with no path, is how cargo names the one
+                // sysroot crate a `--crate-type proc-macro` build is given: rustc
+                // resolves it inside its own sysroot rather than from a file. This
+                // build splices that surface into the crate that writes `extern
+                // crate proc_macro;` (see `prelude::PROC_MACRO_CRATE`), so the flag
+                // names what is already there and carries no file to read.
+                if path.is_none() && name == "proc_macro" {
+                    continue;
+                }
+                let path = path.ok_or_else(|| {
+                    usage(format!(
+                        "`--extern` wants name=path, got `{v}`: `proc_macro` is the one crate this build answers \
+                         without a file, and every other crate is a metadata file it reads"
+                    ))
+                })?;
                 inv.externs.push(Extern { name: name.to_owned(), path: PathBuf::from(path) });
             }
             "-L" => {
@@ -681,41 +706,58 @@ pub fn parse_args<I: IntoIterator<Item = OsString>>(args: I) -> Result<Invocatio
 }
 
 fn apply_codegen(inv: &mut Invocation, spec: &str) -> Result<(), UsageError> {
-    let (key, value) = spec
-        .split_once('=')
-        .ok_or_else(|| usage(format!("`-C` wants key=value, got `{spec}`")))?;
+    let (key, raw) = match spec.split_once('=') {
+        Some((key, value)) => (key, Some(value)),
+        None => (spec, None),
+    };
+    // Every flag this build takes is `key=value` except the boolean ones, which
+    // rustc also accepts with the value left out (`-C prefer-dynamic` means `=yes`).
+    // Cargo passes `prefer-dynamic` that way for every `--crate-type proc-macro`
+    // build, so a crate could get its crate type in and still not be read at all.
     let c = &mut inv.codegen;
     match key {
         "opt-level" => {
+            let value = required(spec, raw)?;
             c.opt_level = value.parse().map_err(|_| usage(format!("bad opt-level: `{value}`")))?
         }
-        "debuginfo" => c.debuginfo = value.parse().map_err(|_| usage(format!("bad debuginfo: `{value}`")))?,
+        "debuginfo" => {
+            let value = required(spec, raw)?;
+            c.debuginfo = value.parse().map_err(|_| usage(format!("bad debuginfo: `{value}`")))?
+        }
         "codegen-units" => {
+            let value = required(spec, raw)?;
             c.codegen_units = value.parse().map_err(|_| usage(format!("bad codegen-units: `{value}`")))?
         }
-        "debug-assertions" => c.debug_assertions = parse_bool(value)?,
-        "overflow-checks" => c.overflow_checks = parse_bool(value)?,
-        "embed-bitcode" => c.embed_bitcode = parse_bool(value)?,
+        "debug-assertions" => c.debug_assertions = parse_bool(required(spec, raw)?)?,
+        "overflow-checks" => c.overflow_checks = parse_bool(required(spec, raw)?)?,
+        "embed-bitcode" => c.embed_bitcode = parse_bool(required(spec, raw)?)?,
+        "prefer-dynamic" => c.prefer_dynamic = parse_bool(raw.unwrap_or("yes"))?,
         "panic" => {
+            let value = required(spec, raw)?;
             c.panic = match value {
                 "unwind" => PanicStrategy::Unwind,
                 "abort" => PanicStrategy::Abort,
                 other => return Err(usage(format!("unknown panic strategy: `{other}`"))),
             }
         }
-        "metadata" => c.metadata = Some(value.to_owned()),
-        "extra-filename" => c.extra_filename = value.to_owned(),
-        "linker" => c.linker = Some(value.to_owned()),
-        "link-arg" => c.link_args.push(value.to_owned()),
-        "incremental" => c.incremental = Some(PathBuf::from(value)),
-        "lto" => c.lto = value.to_owned(),
+        "metadata" => c.metadata = Some(required(spec, raw)?.to_owned()),
+        "extra-filename" => c.extra_filename = required(spec, raw)?.to_owned(),
+        "linker" => c.linker = Some(required(spec, raw)?.to_owned()),
+        "link-arg" => c.link_args.push(required(spec, raw)?.to_owned()),
+        "incremental" => c.incremental = Some(PathBuf::from(required(spec, raw)?)),
+        "lto" => c.lto = required(spec, raw)?.to_owned(),
         "target-cpu" | "target-feature" | "rpath" | "split-debuginfo" | "strip"
         | "force-frame-pointers" | "symbol-mangling-version" | "relocation-model" => {
-            let _ = value;
+            let _ = raw;
         }
         other => return Err(usage(format!("unknown `-C` option: `{other}`"))),
     }
     Ok(())
+}
+
+/// The value of a `-C key=value` spec, or the usage error naming what arrived.
+fn required<'a>(spec: &str, raw: Option<&'a str>) -> Result<&'a str, UsageError> {
+    raw.ok_or_else(|| usage(format!("`-C` wants key=value, got `{spec}`")))
 }
 
 fn parse_bool(value: &str) -> Result<bool, UsageError> {
@@ -780,6 +822,45 @@ mod tests {
         let pm = parse_args(args("--crate-name p --crate-type proc-macro --print=cfg -"))
             .expect("a proc-macro probe");
         assert!(pm.cfg_lines().iter().any(|line| line == "proc_macro"), "a proc-macro build lost its proc_macro");
+    }
+
+    /// Cargo's proc-macro invocation, verbatim from `cargo build -v` on a crate
+    /// with `proc-macro = true`. Two flags in it are shaped unlike the rest of the
+    /// argv: `-C prefer-dynamic` has no value, and `--extern proc_macro` has no
+    /// path. Both were refusals, which made every `proc-macro = true` crate —
+    /// `serde_derive`, `clap_derive`, every derive a user pulls in — fail before a
+    /// line of it was read.
+    #[test]
+    fn a_cargo_proc_macro_invocation_is_accepted_whole() {
+        let inv = parse_args(args(
+            "--crate-name pmac --edition=2021 src/lib.rs --error-format=json \
+             --json=diagnostic-rendered-ansi,artifacts,future-incompat --crate-type proc-macro \
+             --emit=dep-info,link -C prefer-dynamic -C embed-bitcode=no -C debuginfo=2 \
+             --check-cfg cfg(docsrs,test) --check-cfg cfg(feature,values()) \
+             -C metadata=057ba87f04f79a60 -C extra-filename=-f927d90552e6b943 \
+             --out-dir /t/debug/deps -C incremental=/t/debug/incremental \
+             -L dependency=/t/debug/deps --extern proc_macro",
+        ))
+        .expect("cargo's own proc-macro argv is accepted");
+        assert_eq!(inv.crate_types, vec![CrateType::ProcMacro]);
+        assert!(inv.codegen.prefer_dynamic, "the flag is read as a preference");
+        assert!(inv.externs.is_empty(), "`proc_macro` is spliced, not read from a file");
+        assert!(inv.cfg_lines().iter().any(|line| line == "proc_macro"));
+    }
+
+    /// The value-less spelling is `prefer-dynamic`'s alone: every other `-C` flag
+    /// this build reads still wants `key=value`, and says so by name, and
+    /// `prefer-dynamic` also reads the explicit spellings rustc takes.
+    #[test]
+    fn only_a_boolean_codegen_flag_may_arrive_without_a_value() {
+        for spec in ["-C prefer-dynamic=yes", "-C prefer-dynamic=no", "-C prefer-dynamic"] {
+            let inv = parse_args(args(&format!("src/lib.rs --crate-name x {spec}"))).expect(spec);
+            assert_eq!(inv.codegen.prefer_dynamic, spec != "-C prefer-dynamic=no");
+        }
+        let error = parse_args(args("src/lib.rs --crate-name x -C debuginfo")).unwrap_err();
+        assert!(error.message.contains("`-C` wants key=value, got `debuginfo`"), "{}", error.message);
+        let bare = parse_args(args("src/lib.rs --crate-name x --extern serde")).unwrap_err();
+        assert!(bare.message.contains("`--extern` wants name=path, got `serde`"), "{}", bare.message);
     }
 
     /// Cargo's bin invocation as a newer cargo emits it, verbatim from a CI run on

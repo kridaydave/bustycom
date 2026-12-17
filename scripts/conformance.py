@@ -1637,7 +1637,41 @@ def subject_path(bustc):
         raise NoSubject("no bustc at %s: build it with `cargo build --manifest-path compiler/Cargo.toml "
                         "-p busty-driver --bin bustc` — a gate that skips is not a gate"
                         % _label(bustc, "compiler/target/debug/bustc"))
+    ensure_proc_macro_host(bustc)
     return bustc
+
+
+def ensure_proc_macro_host(bustc):
+    """The host the compiler spawns to expand a proc macro, built beside it.
+
+    A `--crate-type proc-macro` build is compiled by `bustc` and then *expanded*
+    through `busty-macro-host`, a second binary the compiler looks for beside its own
+    (and one directory above). The gate's build step produces only `bustc`, so a case
+    whose dependency is `proc-macro = true` would read as a compiler refusal — the
+    right refusal, `the proc-macro host binary is not where the compiler looked` — on
+    a machine where nothing was wrong with the compiler. That is a missing build
+    product wearing the shape of a broken tree, so it is built here, once, into the
+    target directory that compiler lives in, in the profile it was built in. This is
+    the `cargo build` the host's own tests already run on demand.
+    """
+    beside = os.path.dirname(os.path.abspath(bustc))
+    for directory in (beside, os.path.dirname(beside)):
+        if os.path.isfile(os.path.join(directory, "busty-macro-host")):
+            return
+    workspace = os.path.join(ROOT, "compiler")
+    release = os.path.basename(beside) == "release"
+    command = ["cargo", "build", "--quiet", "-p", "busty-macro-host",
+               "--target-dir", os.path.dirname(beside)]
+    if release:
+        command.insert(3, "--release")
+    build = subprocess.run(command, cwd=workspace, capture_output=True, text=True)
+    if build.returncode != 0 or not os.path.isfile(os.path.join(beside, "busty-macro-host")):
+        raise NoSubject(
+            "the proc-macro host was missing beside %s and building it failed (%s in %s): a case whose "
+            "dependency is `proc-macro = true` is expanded through that binary, and a gate that cannot "
+            "build it would report the compiler refusing a surface it implements.\n%s"
+            % (_label(bustc, "compiler/target/debug/bustc"), " ".join(command), repo_path(workspace),
+               (build.stdout + build.stderr).strip()))
 
 
 def parse_shard(text):
