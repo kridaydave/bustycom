@@ -45,14 +45,12 @@ pub use const_fn::{ConstFn, ConstFns};
 
 mod shipped;
 pub use shipped::{
-    Builtins, adapter_name as iter_adapter_name, adapter_ty as iter_adapter_ty, arch_intrinsic_message,
-    arch_missing, builtin_trait, builtin_trait_alternatives, builtin_trait_module, builtin_trait_required,
-    trait_provided_members,
+    Builtins, arch_intrinsic_message, arch_missing, builtin_trait, builtin_trait_alternatives,
+    builtin_trait_module, builtin_trait_required, trait_provided_members,
 };
 use shipped::{
-    adapter_name, adapter_ty, arch_intrinsic, locate_builtins, mark_floor, materialisable_builtin_bound,
-    mirror_floor_items, not_built_reason, prelude_trait_name, push_floor_module, register_floor,
-    trait_member_signature,
+    arch_intrinsic, locate_builtins, mark_floor, materialisable_builtin_bound, mirror_floor_items,
+    not_built_reason, prelude_trait_name, push_floor_module, register_floor, trait_member_signature,
 };
 
 use busty_diag::{Code, Diags};
@@ -9842,13 +9840,6 @@ fn builtin_type_import(res: &Resolution, module: ModuleId, last: &str) -> bool {
 fn builtin_carried_by(res: &Resolution, module: ModuleId, name: &str) -> Option<&'static str> {
     let module_name = res.module_name(module);
     let Some((root, tail)) = module_name.split_once("::") else { return None };
-    // `core::iter`'s adapter types are names of this build too: the build
-    // materialises a chain rather than holding a cursor, so a path naming an
-    // adapter denotes the sequence it names. Both roots carry the module and both
-    // spellings are the same type, as `Vec`'s two spellings are.
-    if (root == "std" || root == "core") && tail == "iter" {
-        return adapter_name(name);
-    }
     if root != "std" && root != "alloc" {
         return None;
     }
@@ -15602,28 +15593,6 @@ fn ty_of(
             let name = builtin_type_spelling(res, store, module, name).expect("guarded above").to_owned();
             let rewritten = TySrc::App { name, args: args.clone() };
             ty_of(store, res, module, &rewritten, scope, what, span, diags)
-        }
-        // `Map<I, F>`, `Cloned<I>`, `Flatten<I>` and their kin: an adapter type of
-        // `core::iter`, which this build names without declaring a struct. A chain
-        // here is the sequence it names, materialised where it is bound, so the
-        // path denotes that sequence — `Vec` of the adapter's item, computed from
-        // the written arguments ([`shipped::iter::adapter_ty`]).
-        TySrc::App { name, args } if adapter_name(name).is_some() && res.lookup_type(store, module, name).is_none() => {
-            let mut written = Vec::with_capacity(args.len());
-            for arg in args {
-                written.push(ty_of(store, res, module, arg, scope, what, span, diags)?);
-            }
-            match adapter_ty(store, res, name, &written) {
-                Some(ty) => Some(ty),
-                None => {
-                    refusal(
-                        diags,
-                        span,
-                        &format!("an iterator adapter `{name}<…>` whose item this build cannot name from the written arguments"),
-                    );
-                    None
-                }
-            }
         }
         // `Box<dyn Trait>`: a trait object that owns its value. The object's two
         // words are the allocation's address and its vtable, so a box of one is

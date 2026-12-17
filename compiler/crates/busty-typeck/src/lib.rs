@@ -9602,26 +9602,6 @@ self.is_place(base)
                     let rewritten = TySrc::App { name: bare.to_owned(), args: args.clone() };
                     return self.ty_of(&rewritten, span);
                 }
-                // An adapter type of `core::iter` — `Map<I, F>`, `Cloned<I>`,
-                // `Flatten<I>` — names the sequence its chain materialises rather
-                // than a struct, the same answer a signature gives it.
-                if busty_resolve::iter_adapter_name(name).is_some() && self.lookup_type(name).is_none() {
-                    let mut written = Vec::with_capacity(args.len());
-                    for arg in args {
-                        written.push(self.ty_of(arg, span)?);
-                    }
-                    return match busty_resolve::iter_adapter_ty(self.store, self.res, name, &written) {
-                        Some(ty) => Some(ty),
-                        None => {
-                            refusal(
-                                self.diags,
-                                span,
-                                &format!("an iterator adapter `{name}<…>` whose item this build cannot name from the written arguments"),
-                            );
-                            None
-                        }
-                    };
-                }
                 // A qualified name applied to arguments — clap_builder's
                 // `std::marker::PhantomData<E>` written in a body — is the path
                 // walk `TySrc::Path` does, with the arguments applied to what the
