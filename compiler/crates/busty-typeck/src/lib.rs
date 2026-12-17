@@ -2399,6 +2399,19 @@ fn resolve_ty(
             }
             None => ty,
         },
+        // A written `&T` row, settled the way an address's pointee is: a closure
+        // body's local that borrows a borrow holds the open application in this
+        // row, and a row is shared so the settled one is a new row.
+        Ty::RefTo { pointee, mutable } => match store.pointees.get(pointee as usize).copied() {
+            Some(target) => {
+                let settled = resolve_ty(store, res, target, vars, generic);
+                match settled == target {
+                    true => ty,
+                    false => Ty::RefTo { pointee: store.intern_pointee(settled), mutable },
+                }
+            }
+            None => ty,
+        },
         Ty::Tuple(index) => match store.tuple_of(index).map(|elements| elements.to_vec()) {
             Some(elements) => {
                 let settled: Vec<Ty> = elements.into_iter().map(|element| resolve_ty(store, res, element, vars, generic)).collect();
@@ -2476,6 +2489,40 @@ fn resolve_elem_ty(
                 }
             }
             _ => elem,
+        },
+        // The same settling for a reference kept in a row: a closure that borrows
+        // twice (`let r = &v; let rr = &r;` inside it) holds its element the way a
+        // body does, and an open application left here outlives the body the same
+        // way.
+        ElemTy::RefTo(row) => match store.pointees.get(row as usize).copied() {
+            Some(target) => {
+                let settled = resolve_ty(store, res, target, vars, generic);
+                match settled == target {
+                    true => elem,
+                    false => ElemTy::RefTo(store.intern_pointee(settled)),
+                }
+            }
+            None => elem,
+        },
+        // And a tuple element, which names a row of its own: element by element, as
+        // the body's finaliser does.
+        ElemTy::Tuple(row) => match store.tuple_of(row).map(<[Ty]>::to_vec) {
+            Some(elements) => {
+                let mut changed = false;
+                let settled: Vec<Ty> = elements
+                    .into_iter()
+                    .map(|element| {
+                        let new = resolve_ty(store, res, element, vars, generic);
+                        changed |= new != element;
+                        new
+                    })
+                    .collect();
+                match changed {
+                    true => ElemTy::Tuple(store.intern_tuple(&settled)),
+                    false => elem,
+                }
+            }
+            None => elem,
         },
         other => other,
     }
@@ -43045,6 +43092,22 @@ impl Finalize<'_> {
                 }
                 None => ty,
             },
+            // A written `&T` whose pointee row was interned while `T` was still
+            // open settles the same way and for the same reason: `let r = &local;
+            // let rr = &r;` interns `&&Pair<?0>`'s row from the type `r` had at
+            // that line, so the row outlives the variable it was read from. A row
+            // is shared and never edited, so the settled reference is a new row —
+            // and left as it was, codegen read a `&{struct}` it has no layout for.
+            Ty::RefTo { pointee, mutable } => match self.store.pointees.get(pointee as usize).copied() {
+                Some(target) => {
+                    let settled = self.resolve(target);
+                    match settled == target {
+                        true => ty,
+                        false => Ty::RefTo { pointee: self.store.intern_pointee(settled), mutable },
+                    }
+                }
+                None => ty,
+            },
             Ty::App(id) => {
                 let Some((def, args)) = self.res.apps.get(id as usize).map(|(d, a)| (*d, a.to_vec())) else { return ty };
                 let args: Vec<Ty> = args.into_iter().map(|arg| self.resolve(arg)).collect();
@@ -43243,6 +43306,43 @@ impl Finalize<'_> {
             return match self.settle_instance(def) {
                 Some(settled) => ElemTy::Adt(settled),
                 None => elem,
+            };
+        }
+        // A reference to a value the checker still held open settles on the
+        // instantiation it names: `let local = Pair { a: 1i64, b: 2i64 }; let r =
+        // &local; let rr = &r;` types `rr` as `&&Pair<?0>` while the literal's
+        // argument is still an inference variable, so its element is a `RefTo` row
+        // whose pointee is the open `AppRef`. Rows are interned and shared, so the
+        // settled reference is a new row rather than an edit of this one — and left
+        // unsettled the row kept an `AppRef` past the body, which codegen then read
+        // as a reference to `{struct}` it has no layout for.
+        if let ElemTy::RefTo(row) = elem {
+            let Some(target) = self.store.pointees.get(row as usize).copied() else { return elem };
+            let settled = self.resolve(target);
+            if settled == target {
+                return elem;
+            }
+            return ElemTy::RefTo(self.store.intern_pointee(settled));
+        }
+        // A tuple element settles element by element: `let t = (Pair { a: 1i64, b:
+        // 2i64 }, 9u8);` holds a tuple row whose first element is still the open
+        // application while the literal's argument is a variable, and the row is
+        // shared, so the settled tuple is a new row. Left open, the element read as
+        // an `App` is a field of a `{struct}` no layout named.
+        if let ElemTy::Tuple(row) = elem {
+            let Some(elements) = self.store.tuple_of(row).map(<[Ty]>::to_vec) else { return elem };
+            let mut changed = false;
+            let settled: Vec<Ty> = elements
+                .into_iter()
+                .map(|element| {
+                    let new = self.resolve(element);
+                    changed |= new != element;
+                    new
+                })
+                .collect();
+            return match changed {
+                true => ElemTy::Tuple(self.store.intern_tuple(&settled)),
+                false => elem,
             };
         }
         let fallback = match elem {
