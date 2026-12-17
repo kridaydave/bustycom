@@ -2243,6 +2243,8 @@ impl LlvmBackend {
                     busty_mir::FloatMethod::Floor => "floor",
                     busty_mir::FloatMethod::Ceil => "ceil",
                     busty_mir::FloatMethod::Sqrt => "sqrt",
+                    busty_mir::FloatMethod::Trunc => "trunc",
+                    busty_mir::FloatMethod::Round => "round",
                     _ => continue,
                 };
                 let declaration = match operand_ty(item, value) {
@@ -11288,18 +11290,24 @@ fn emit_float_method(
         }
         busty_mir::FloatMethod::Floor
         | busty_mir::FloatMethod::Ceil
-        | busty_mir::FloatMethod::Sqrt => {
+        | busty_mir::FloatMethod::Sqrt
+        | busty_mir::FloatMethod::Trunc
+        | busty_mir::FloatMethod::Round => {
             // The rounding and the root are LLVM's own intrinsics, at the width
             // of the value: each is the IEEE-754 answer exactly, so a `NaN` and an
             // infinity pass through untouched and `sqrt` of a negative is a `NaN`.
-            let (intrinsic, float_ty) = match (op, is_f32) {
-                (busty_mir::FloatMethod::Floor, true) => ("llvm.floor.f32", "float"),
-                (busty_mir::FloatMethod::Floor, false) => ("llvm.floor.f64", "double"),
-                (busty_mir::FloatMethod::Ceil, true) => ("llvm.ceil.f32", "float"),
-                (busty_mir::FloatMethod::Ceil, false) => ("llvm.ceil.f64", "double"),
-                (_, true) => ("llvm.sqrt.f32", "float"),
-                (_, false) => ("llvm.sqrt.f64", "double"),
+            let name = match op {
+                busty_mir::FloatMethod::Floor => "floor",
+                busty_mir::FloatMethod::Ceil => "ceil",
+                busty_mir::FloatMethod::Trunc => "trunc",
+                // `round` is half away from zero, which is what rustc's `round`
+                // is and what `llvm.round` computes; `.5` ties go outward, not to
+                // even, so this is not the intrinsic round-to-integer ones use.
+                busty_mir::FloatMethod::Round => "round",
+                _ => "sqrt",
             };
+            let float_ty = if is_f32 { "float" } else { "double" };
+            let intrinsic = format!("llvm.{name}.{}", if is_f32 { "f32" } else { "f64" });
             let rounded = temps.next();
             ir.push_str(&format!("  %{rounded} = call {float_ty} @{intrinsic}({float_ty} {v})\n"));
             ir.push_str(&format!("  store {float_ty} %{rounded}, ptr %l{}\n", dest.0));
@@ -11334,6 +11342,23 @@ fn emit_float_method(
             let finite = temps.next();
             ir.push_str(&format!("  %{finite} = icmp ne {bits_ty} %{exp}, {exp_mask}\n"));
             ir.push_str(&format!("  store i1 %{finite}, ptr %l{}\n", dest.0));
+        }
+        busty_mir::FloatMethod::IsSignNegative | busty_mir::FloatMethod::IsSignPositive => {
+            // The sign bit and nothing else: `-0.0` is negative and `-NaN` is too,
+            // which no comparison answers — `-0.0 < 0.0` is false — so the read is
+            // the same integer one `is_finite` makes, at the bit above the exponent.
+            let (bits_ty, float_ty, sign_shift) = if is_f32 { ("i32", "float", 31u32) } else { ("i64", "double", 63u32) };
+            let bits = temps.next();
+            ir.push_str(&format!("  %{bits} = bitcast {float_ty} {v} to {bits_ty}\n"));
+            let sign = temps.next();
+            ir.push_str(&format!("  %{sign} = lshr {bits_ty} %{bits}, {sign_shift}\n"));
+            let set = temps.next();
+            let pred = match op {
+                busty_mir::FloatMethod::IsSignNegative => "ne",
+                _ => "eq",
+            };
+            ir.push_str(&format!("  %{set} = icmp {pred} {bits_ty} %{sign}, 0\n"));
+            ir.push_str(&format!("  store i1 %{set}, ptr %l{}\n", dest.0));
         }
         busty_mir::FloatMethod::Classify => {
             // `FpCategory::{Nan, Infinite, Zero, Subnormal, Normal}` are tags

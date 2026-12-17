@@ -3295,7 +3295,14 @@ fn lower_call(ctx: &mut FnCtx, dest: Option<&str>, ret: &Ty, callee: &Callee, ar
             if let Some(d)=dest { ctx.store_rax_to_slot(d,&args[0].0); }
             return Ok(());
         }
-        Callee::Sym(name) if name.starts_with("llvm.fabs.") || name.starts_with("llvm.floor.") || name.starts_with("llvm.ceil.") || name.starts_with("llvm.sqrt.") => {
+        Callee::Sym(name)
+            if name.starts_with("llvm.fabs.")
+                || name.starts_with("llvm.floor.")
+                || name.starts_with("llvm.ceil.")
+                || name.starts_with("llvm.sqrt.")
+                || name.starts_with("llvm.trunc.")
+                || name.starts_with("llvm.round.") =>
+        {
             ctx.load_val(&args[0].1,&args[0].0); // xmm0
             // libc's own entry point for the intrinsic. `sqrt` is correctly
             // rounded in glibc as `sqrtsd`/`sqrtss` is, so the two agree bit for
@@ -3310,6 +3317,13 @@ fn lower_call(ctx: &mut FnCtx, dest: Option<&str>, ret: &Ty, callee: &Callee, ar
                 ("ceil", true) => "ceil",
                 ("sqrt", false) => "sqrtf",
                 ("sqrt", true) => "sqrt",
+                // `trunc` is toward zero and `round` is half away from zero in
+                // C, which is exactly what `llvm.trunc` and `llvm.round` compute:
+                // neither is `rint`, whose ties go to even.
+                ("trunc", false) => "truncf",
+                ("trunc", true) => "trunc",
+                ("round", false) => "roundf",
+                ("round", true) => "round",
                 (_, false) => "fabsf",
                 (_, true) => "fabs",
             };

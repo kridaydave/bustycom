@@ -1599,6 +1599,10 @@ pub enum FloatMethod {
     Floor,
     Ceil,
     Sqrt,
+    Trunc,
+    Round,
+    IsSignNegative,
+    IsSignPositive,
 }
 
 impl FloatMethod {
@@ -1612,6 +1616,10 @@ impl FloatMethod {
             "floor" => FloatMethod::Floor,
             "ceil" => FloatMethod::Ceil,
             "sqrt" => FloatMethod::Sqrt,
+            "trunc" => FloatMethod::Trunc,
+            "round" => FloatMethod::Round,
+            "is_sign_negative" => FloatMethod::IsSignNegative,
+            "is_sign_positive" => FloatMethod::IsSignPositive,
             _ => return None,
         })
     }
@@ -23143,7 +23151,9 @@ self.is_place(base)
                         FloatMethod::Abs
                         | FloatMethod::Floor
                         | FloatMethod::Ceil
-                        | FloatMethod::Sqrt => Ty::Float(float),
+                        | FloatMethod::Sqrt
+                        | FloatMethod::Trunc
+                        | FloatMethod::Round => Ty::Float(float),
                         FloatMethod::Classify => {
                             let Some(prelude) = self.store.prelude.filter(|prelude| prelude.fp_category != 0) else {
                                 refusal(self.diags, span, "`classify` answers a `core::num::FpCategory` this build does not declare");
@@ -23151,7 +23161,10 @@ self.is_place(base)
                             };
                             Ty::Adt(prelude.fp_category)
                         }
-                        FloatMethod::IsNan | FloatMethod::IsFinite => Ty::Bool,
+                        FloatMethod::IsNan
+                        | FloatMethod::IsFinite
+                        | FloatMethod::IsSignNegative
+                        | FloatMethod::IsSignPositive => Ty::Bool,
                     };
                     // A borrow of a float is the float's own method set, the same
                     // rule the integer arm above states: `r.is_nan()` on `r: &f64`
