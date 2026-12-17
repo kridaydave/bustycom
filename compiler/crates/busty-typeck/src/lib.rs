@@ -884,6 +884,10 @@ pub enum TExprKind {
     /// `o.unwrap()` on this build's `Option`: the payload, or the panic a `None`
     /// ends the process with.
     OptionUnwrap { value: Box<TExpr> },
+    /// `o.expect("…")`: the payload where the tag says there is one, and a panic
+    /// carrying the text rustc prints where it says there is none. Separate from
+    /// [`TExprKind::OptionUnwrap`] only in the message; the walk is one.
+    OptionExpect { value: Box<TExpr>, message: String },
     /// `o.unwrap_unchecked()`: the payload read out of the option's slot with no
     /// test of the tag, which is the promise the name makes. rustc makes a `None`
     /// here undefined behaviour rather than a panic, so there is no arm for it to
@@ -1039,6 +1043,12 @@ pub enum TExprKind {
     /// the statement. The `deref` flag is the box's one projection: a `Box`'s
     /// field is its pointee's, read through the address the box holds.
     FieldMove { base: Box<TExpr>, deref: bool, index: u32 },
+    /// `o.as_ref()` where the option is a field of a **reference value** rather
+    /// than of a place: `this.deref().backtrace.as_ref()`, where `deref` answers
+    /// `&Self`. The reference names storage that outlives the statement, so the
+    /// payload's address is read through it — the walk is the reference's own
+    /// one word and the field beside it, exactly what `(*r).field` names.
+    OptionAsRefThrough { base: Box<TExpr>, projections: Vec<TProjection> },
     /// `*b` where the pointee is not `Copy`: the value is moved out of the
     /// allocation and a new binding owns it, so the box is released without
     /// running the pointee's glue a second time.
@@ -2236,6 +2246,7 @@ fn shift_expr(expr: &mut TExpr) {
         TExprKind::BoxUnsize { value, .. } => shift_expr(value),
         TExprKind::BoxTake { place } => shift_place(place),
         TExprKind::FieldMove { base, .. } => shift_expr(base),
+        TExprKind::OptionAsRefThrough { base, .. } => shift_expr(base),
         TExprKind::Call { args, .. } => args.iter_mut().for_each(shift_expr),
         TExprKind::CallValue { callee, args } => {
             shift_expr(callee);
@@ -2520,6 +2531,7 @@ fn shift_expr(expr: &mut TExpr) {
         | TExprKind::TryOption { operand: value }
         | TExprKind::Ok { value }
         | TExprKind::OptionUnwrap { value }
+        | TExprKind::OptionExpect { value, .. }
         | TExprKind::OptionUnwrapUnchecked { value }
         | TExprKind::ResultUnwrapUnchecked { value } => shift_expr(value),
         TExprKind::OptionEq { left, right, .. } | TExprKind::OptionOrd { left, right, .. } => {
@@ -2838,9 +2850,18 @@ fn option_ref_place(expr: &TExpr) -> Option<TPlace> {
     match &expr.kind {
         TExprKind::Local(local) => Some(TPlace { local: *local, projections: Vec::new() }),
         TExprKind::Read { place } => Some(place.clone()),
+        // A borrow whose operand is a place already names that place: `(&s).o`
+        // is `s.o`, and the step onto the field is a field of the place the
+        // borrow was taken of, not a dereference of it. The reference value is
+        // the place's, so `(&s).o.as_ref()` borrows storage that outlives the
+        // statement — the case anyhow writes as `this.deref().backtrace.as_ref()`
+        // (`src/error.rs:972`), where the reference is a call's answer and the
+        // `as_ref` follows it.
+        TExprKind::Borrow { place, .. } => Some(place.clone()),
         TExprKind::ReadField { base, deref, index } => {
+            let borrowed = matches!(base.kind, TExprKind::Borrow { .. });
             let mut place = option_ref_place(base)?;
-            if *deref {
+            if *deref && !borrowed {
                 place.projections.push(TProjection::Deref);
             }
             place.projections.push(TProjection::Field(*index));
@@ -19968,6 +19989,19 @@ self.is_place(base)
                 // name here rather than given a place that dies with the call.
                 if let ("as_ref", 0) = (name, args.len()) {
                     let Some(place) = option_ref_place(&receiver_expr) else {
+                        // A field of a reference the expression *produced* — a
+                        // call's `&Self` — is storage the callee's owner holds,
+                        // not the temporary's: the address is read through the
+                        // reference's own word, which is what
+                        // `this.deref().backtrace.as_ref()` needs
+                        // (`src/error.rs:972`).
+                        if let Some((base, projections)) = self.reference_receiver(&receiver_expr) {
+                            return Ok(TExpr {
+                                ty: Ty::OptRef { elem, mutable: false, raw: false },
+                                span,
+                                kind: TExprKind::OptionAsRefThrough { base: Box::new(base), projections },
+                            });
+                        }
                         refusal(
                             self.diags,
                             span,
@@ -19999,6 +20033,26 @@ self.is_place(base)
                         ty: Ty::OptRef { elem, mutable: true, raw: false },
                         span,
                         kind: TExprKind::OptionAsRef { place },
+                    });
+                }
+                // `o.expect("…")`: `unwrap` with the text rustc prints in front of
+                // the payload it could not hand over. The message folds into the
+                // panic's own text, so a non-literal names a shape this build
+                // refuses rather than guessing at — `backtrace capture failed` in
+                // anyhow's `ErrorImpl::backtrace` (`src/error.rs:981`) is a literal.
+                if let ("expect", 1) = (name, args.len()) {
+                    let message = match &args[0].kind {
+                        ExprKind::Str(text) => text.clone(),
+                        _ => {
+                            refusal(self.diags, span, "an `Option::expect` whose message is not a string literal");
+                            return Err(());
+                        }
+                    };
+                    self.consume_option_receiver(&mut receiver_expr, receiver, receiver_local, Ty::Option { elem }, span)?;
+                    return Ok(TExpr {
+                        ty: elem.ty(self.store),
+                        span,
+                        kind: TExprKind::OptionExpect { value: Box::new(receiver_expr), message },
                     });
                 }
                 if let ("unwrap", 0) = (name, args.len()) {
@@ -20504,6 +20558,25 @@ self.is_place(base)
                             ty: result_ty,
                             span,
                             kind: TExprKind::OptionMap { option: Box::new(receiver_expr), f: Box::new(f) },
+                        });
+                    }
+                    // `o.expect("…")` on `Option<&T>`: `unwrap` with the text
+                    // rustc prints. anyhow's `ErrorImpl::backtrace` ends
+                    // `…or_else(|| …).expect("backtrace capture failed")`
+                    // (`src/error.rs:981`) on exactly this shape.
+                    ("expect", 1) => {
+                        let message = match &args[0].kind {
+                            ExprKind::Str(text) => text.clone(),
+                            _ => {
+                                refusal(self.diags, span, "an `Option::expect` whose message is not a string literal");
+                                return Err(());
+                            }
+                        };
+                        let payload_ty = Ty::optref_payload(elem, mutable, raw);
+                        return Ok(TExpr {
+                            ty: payload_ty,
+                            span,
+                            kind: TExprKind::OptionExpect { value: Box::new(receiver_expr), message },
                         });
                     }
                     // `o.unwrap()` on `Option<&T>`: the address, or the panic a
@@ -28811,6 +28884,30 @@ self.is_place(base)
             span,
             kind: TExprKind::Closure { id, captures: sources.iter().map(|local| ClosureInit { local: *local, by_ref: !by_move }).collect() },
         })
+    }
+
+    /// The receiver of an `as_ref` whose base is a **reference value** rather than
+    /// a place: the chained field reads from the reference's target, and the
+    /// reference itself. `this.deref().backtrace` is the reference a call answered
+    /// and one field of it, so the payload's address is read through that word —
+    /// the storage belongs to whoever answered the call, not to this statement.
+    ///
+    /// `None` when the chain does not end at a reference, where the caller's own
+    /// refusal is the answer.
+    fn reference_receiver(&mut self, expr: &TExpr) -> Option<(TExpr, Vec<TProjection>)> {
+        let TExprKind::ReadField { base, deref, index } = &expr.kind else { return None };
+        let base_ty = self.representative(base.ty);
+        if matches!(base_ty, Ty::Ref { .. } | Ty::AppRef { .. } | Ty::PrimRef { .. } | Ty::RefTo { .. }) {
+            let mut projections = Vec::new();
+            if *deref {
+                projections.push(TProjection::Deref);
+            }
+            projections.push(TProjection::Field(*index));
+            return Some(((**base).clone(), projections));
+        }
+        let (root, mut projections) = self.reference_receiver(base)?;
+        projections.push(TProjection::Field(*index));
+        Some((root, projections))
     }
 
     /// `helper::<u8>` in a value position: one instantiation's address.
@@ -40638,6 +40735,7 @@ impl Finalize<'_> {
             TExprKind::BoxUnsize { value, .. } => self.expr(value, false),
             TExprKind::BoxTake { .. } => {}
             TExprKind::FieldMove { base, .. } => self.expr(base, false),
+            TExprKind::OptionAsRefThrough { base, .. } => self.expr(base, false),
             TExprKind::CoerceFnPtr(inner) => self.expr(inner, false),
             TExprKind::CallValue { callee, args } => {
                 self.expr(callee, false);
@@ -40956,6 +41054,7 @@ impl Finalize<'_> {
             TExprKind::TryOption { operand: value }
             | TExprKind::Ok { value }
             | TExprKind::OptionUnwrap { value }
+            | TExprKind::OptionExpect { value, .. }
             | TExprKind::OptionUnwrapUnchecked { value }
             | TExprKind::ResultUnwrapUnchecked { value } => self.expr(value, false),
             TExprKind::OptionEq { left, right, .. } | TExprKind::OptionOrd { left, right, .. } => {
