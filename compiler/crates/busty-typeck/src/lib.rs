@@ -6129,6 +6129,28 @@ impl<'a> Checker<'a> {
                 let joined = self.unify(one, other)?;
                 Some(Ty::RefTo { pointee: self.store.intern_pointee(joined), mutable: m })
             }
+            // A reference to a *reference* is one word over the value whatever
+            // spelling it arrived in. `busty_resolve::referenced` answers `RefTo`
+            // for a written `&&T` — whose inner is the `Ty::Ref` row — and
+            // `PrimRef` over an `ElemTy::RefTo` row for `&(&value)`, whose inner is
+            // the `AppRef` a settled generic instantiation takes. Those are two
+            // spellings of the same word, and `&&Pair<i64>` off a parameter was
+            // refused as `E0308 expected &&Pair, found &{ref}` because no arm
+            // decided the pair. The pointees meet under the `Ref`/`AppRef` rule
+            // below, and the answer is the `RefTo` form: the one the written type
+            // is, so the type a call settles on is one the encoder can read.
+            (Ty::RefTo { pointee: a, mutable: m }, Ty::PrimRef { elem: ElemTy::RefTo(b), mutable: n }) if m == n => {
+                let one = self.store.pointee_of(a)?;
+                let other = self.store.pointee_of(b)?;
+                self.unify(one, other)?;
+                Some(Ty::RefTo { pointee: a, mutable: m })
+            }
+            (Ty::PrimRef { elem: ElemTy::RefTo(a), mutable: m }, Ty::RefTo { pointee: b, mutable: n }) if m == n => {
+                let one = self.store.pointee_of(a)?;
+                let other = self.store.pointee_of(b)?;
+                self.unify(one, other)?;
+                Some(Ty::RefTo { pointee: b, mutable: n })
+            }
             // A reference to an instantiation that is still an application (`&w`
             // before the body is finalised) and a reference to the clone it names
             // are one type: the pointee is what has to agree, and it agrees under
