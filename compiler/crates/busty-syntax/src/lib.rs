@@ -1093,7 +1093,7 @@ impl ConstArgExpr {
         let span = Span::DUMMY;
         let kind = match self {
             ConstArgExpr::Int(value) => ExprKind::Int { value: IntValue::from_i128(*value), suffix: None },
-            ConstArgExpr::Path(segments) => ExprKind::Path(Box::new(PathExpr { segments: segments.clone(), span })),
+            ConstArgExpr::Path(segments) => ExprKind::Path(Box::new(PathExpr { segments: segments.clone(), type_args: Vec::new(), span })),
             ConstArgExpr::Unary(op, inner) => ExprKind::Unary(*op, Box::new(inner.expr_tree())),
             ConstArgExpr::Binary(op, left, right) => {
                 ExprKind::Binary(*op, Box::new(left.expr_tree()), Box::new(right.expr_tree()))
@@ -2028,10 +2028,16 @@ pub enum ExprKind {
 // lives, not what it means — and `size_of::<ExprTree>()` is pinned by a test in
 // `census.rs`.
 
-/// [`ExprKind::Path`]: the segments of a path, and the span the whole path covers.
+/// [`ExprKind::Path`]: the segments of a path, the span the whole path covers,
+/// and — for `f::<T>` in value position — the type arguments its last segment
+/// was written with.
 #[derive(Clone, Debug)]
 pub struct PathExpr {
     pub segments: Vec<String>,
+    /// The turbofish's types: `object_drop::<BoxedError>` is the instantiation
+    /// this path stands for, and one address per instantiation is what a value
+    /// position needs. Empty for a path written with no type arguments.
+    pub type_args: Vec<TySrc>,
     pub span: Span,
 }
 
@@ -7234,7 +7240,7 @@ fn len_expr(expr: &syn::Expr, cfg: Option<&CfgSet>) -> Option<ExprTree> {
             if path.path.segments.iter().any(|segment| !matches!(segment.arguments, syn::PathArguments::None)) {
                 return None;
             }
-            ExprKind::Path(Box::new(PathExpr { segments, span }))
+            ExprKind::Path(Box::new(PathExpr { segments, type_args: Vec::new(), span }))
         }
         syn::Expr::Unary(unary) => {
             let op = match unary.op {
@@ -8235,18 +8241,45 @@ fn expr_tree_at<S: SpanSource>(expr: &syn::Expr, lines: &S, file: FileId) -> Exp
             other => ExprKind::Unsupported(format!("the literal `{}`", other.to_token_stream())),
         },
         syn::Expr::Path(path) if path.qself.is_none() => {
-            for segment in path.path.segments.iter() {
-                if !matches!(segment.arguments, syn::PathArguments::None) {
-                    return ExprTree {
-                        span,
-                        kind: ExprKind::Unsupported(format!("the path `{}`", quote::quote!(#path))),
-                    };
+            // `f::<T>` with no call names one instantiation, and the fast parser
+            // reads the same arguments the same way: lifetimes are dropped, a const
+            // argument folds, and arguments on an earlier segment stay refused.
+            // Anything this front end cannot read is refused here rather than read
+            // past, because `syn` is the reference tree the differential test
+            // compares the fast parser against.
+            let mut type_args: Vec<TySrc> = Vec::new();
+            let last = path.path.segments.len().saturating_sub(1);
+            for (position, segment) in path.path.segments.iter().enumerate() {
+                match &segment.arguments {
+                    syn::PathArguments::None => {}
+                    syn::PathArguments::AngleBracketed(written) if position == last => {
+                        for arg in &written.args {
+                            match arg {
+                                syn::GenericArgument::Lifetime(_) => {}
+                                _ => match generic_arg_src(arg, cfg) {
+                                    Some(src) => type_args.push(src),
+                                    None => {
+                                        return ExprTree {
+                                            span,
+                                            kind: ExprKind::Unsupported(format!("the path `{}`", quote::quote!(#path))),
+                                        }
+                                    }
+                                },
+                            }
+                        }
+                    }
+                    _ => {
+                        return ExprTree {
+                            span,
+                            kind: ExprKind::Unsupported(format!("the path `{}`", quote::quote!(#path))),
+                        }
+                    }
                 }
             }
             let segments = path_segments(&path.path);
             match segments.is_empty() {
                 true => ExprKind::Unsupported(format!("the path `{}`", quote::quote!(#path))),
-                false => ExprKind::Path(Box::new(PathExpr { segments, span })),
+                false => ExprKind::Path(Box::new(PathExpr { segments, type_args, span })),
             }
         }
         // `<T as Trait>::N`: an associated constant read through a trait, or a
@@ -12775,7 +12808,7 @@ fn format_pieces(
                         }
                         ExprTree {
                             span,
-                            kind: ExprKind::Path(Box::new(PathExpr { segments: vec![name.to_owned()], span })),
+                            kind: ExprKind::Path(Box::new(PathExpr { segments: vec![name.to_owned()], type_args: Vec::new(), span })),
                         }
                     }
                     None => {
@@ -15788,7 +15821,7 @@ pub(crate) fn indexed_compound_assign(base: ExprTree, index: ExprTree, op: BinOp
     let name = format!("$index{}", span.lo);
     let bound = || ExprTree {
         span,
-        kind: ExprKind::Path(Box::new(PathExpr { segments: vec![name.clone()], span })),
+        kind: ExprKind::Path(Box::new(PathExpr { segments: vec![name.clone()], type_args: Vec::new(), span })),
     };
     let read = ExprTree {
         span,
