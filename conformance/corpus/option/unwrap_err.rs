@@ -5,7 +5,7 @@
 // `Result::unwrap_err` is `unwrap`'s mirror — the `Err` payload and a panic on
 // the `Ok` side — so every payload shape `unwrap` already hands out is here the
 // other way round: a `String` the `Err` arm built, a `Vec<u8>` whose three words
-// move to the binding, and a `&'static str`. The first line is the same program's
+// move to the binding, and a borrowed `&str`. The first line is the same program's
 // `Ok` path, because the two methods are one rule read in two directions and a
 // build that had only one of them would print half of this.
 //
@@ -25,6 +25,6 @@ fn main() {
     println!("{}", parse("nope").unwrap_err());
     let owned: Result<Vec<u8>, Vec<u8>> = Err(vec![1, 2, 3]);
     println!("{:?}", owned.unwrap_err());
-    let named: Result<(), &'static str> = Err("empty");
+    let named: Result<(), &str> = Err("empty");
     println!("{}", named.unwrap_err());
 }
