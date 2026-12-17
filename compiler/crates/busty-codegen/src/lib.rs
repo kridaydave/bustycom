@@ -445,6 +445,8 @@ impl<'a> CodegenItem<'a> {
                     Rvalue::StringFrom(operand) | Rvalue::StrPush { value: operand, .. } | Rvalue::CharPush { value: operand, .. } => vec![operand],
                     Rvalue::StrInsert { at, value, .. } => vec![at, value],
                     Rvalue::StrRemove { at, .. } => vec![at],
+                    Rvalue::StrTruncate { len, .. } => vec![len],
+                    Rvalue::StrReplaceRange { start, end, value, .. } => vec![start, end, value],
                     Rvalue::UnwrapOr { value, default } => vec![value, default],
                     Rvalue::IntMethod { value, arg, arg2, .. } => match (arg, arg2) {
                         (Some(arg), Some(arg2)) => vec![value, arg, arg2],
@@ -1872,6 +1874,9 @@ impl LlvmBackend {
                         uses_string_heap = true;
                         uses_char_encode = true;
                     }
+                    // A splice grows the buffer and moves bytes within it, so it
+                    // asks for the same two things a `push_str` does.
+                    Rvalue::StrReplaceRange { .. } => uses_string_heap = true,
                     _ => {}
                 }
             }
@@ -2032,6 +2037,18 @@ impl LlvmBackend {
                 // frees nothing, so it declares the overlapping copy alone.
                 if matches!(rvalue, Rvalue::StrRemove { .. }) && !needed_libc.contains(&"llvm.memmove") {
                     needed_libc.push("llvm.memmove");
+                }
+                // A splice grows the buffer, moves the tail over the removed bytes
+                // and copies the replacement in: the allocator both, and the two
+                // byte moves.
+                if matches!(rvalue, Rvalue::StrReplaceRange { .. }) {
+                    needs_allocator = true;
+                    if !needed_libc.contains(&"llvm.memmove") {
+                        needed_libc.push("llvm.memmove");
+                    }
+                    if !needed_libc.contains(&"llvm.memcpy") {
+                        needed_libc.push("llvm.memcpy");
+                    }
                 }
                 // A wide aggregate value is copied with `memmove` in this module
                 // rather than loaded whole (`copies_as_bytes`), and both places that
@@ -3823,6 +3840,24 @@ impl LlvmBackend {
                     }
                     Rvalue::StrRemove { base, at } => {
                         emit_str_remove(item, *dest, base, at, &mut temps, &mut ir)?;
+                    }
+                    Rvalue::StrTruncate { base, len } => {
+                        emit_str_truncate(item, base, len, &mut temps, &mut ir, site)?;
+                    }
+                    Rvalue::StrReplaceRange { base, start, end, start_written, end_written, inclusive, value } => {
+                        emit_str_replace_range(
+                            item,
+                            base,
+                            start,
+                            end,
+                            *start_written,
+                            *end_written,
+                            *inclusive,
+                            value,
+                            &mut temps,
+                            &mut ir,
+                            site,
+                        )?;
                     }
                     // `as_str()` / `as_bytes()`: the buffer and its length are the
                     // two words a `&str` already is, so this is a load of each.
@@ -12231,6 +12266,261 @@ fn emit_str_insert(
     Ok(())
 }
 
+/// `s.truncate(new_len)`: rustc's own body is
+///
+/// ```text
+/// if new_len <= self.len() {
+///     assert!(self.is_char_boundary(new_len));
+///     self.vec.truncate(new_len);
+/// }
+/// ```
+///
+/// so a length past the end is a no-op rather than a panic, and an offset that
+/// is not a character boundary ends the process with that assertion's text. The
+/// predicate is true at the start and at the end of the text and otherwise on a
+/// byte that does not continue a character, which is the test `insert` makes.
+fn emit_str_truncate(
+    item: &CodegenItem<'_>,
+    base: &Place,
+    len: &Operand,
+    temps: &mut TempCounter,
+    ir: &mut String,
+    place: &str,
+) -> Result<(), String> {
+    let (_, len_slot, _cap_slot, ptr_slot) = vec_words(item, base, temps, ir)?;
+    let (new_len, ty) = value_of(item, len, temps, ir)?;
+    if ty != Ty::Int(IntTy::Usize) {
+        return Err(format!("a truncate length of `{}`", ty.name()));
+    }
+    let len = temps.next();
+    irwrite::load_ty(ir, &len, "i64", &len_slot);
+    let past = temps.next();
+    ir.push_str(&format!("  %{past} = icmp ugt i64 {new_len}, %{len}\n"));
+    let (done, within) = (temps.next(), temps.next());
+    ir.push_str(&format!("  br i1 %{past}, label %{done}, label %{within}\n"));
+    ir.push_str(&format!("{within}:\n"));
+    let empty = temps.next();
+    ir.push_str(&format!("  %{empty} = icmp eq i64 {new_len}, 0\n"));
+    let whole = temps.next();
+    ir.push_str(&format!("  %{whole} = icmp eq i64 {new_len}, %{len}\n"));
+    let edge = temps.next();
+    ir.push_str(&format!("  %{edge} = or i1 %{empty}, %{whole}\n"));
+    let (inside, fits) = (temps.next(), temps.next());
+    ir.push_str(&format!("  br i1 %{edge}, label %{fits}, label %{inside}\n"));
+    ir.push_str(&format!("{inside}:\n"));
+    let data = temps.next();
+    irwrite::load_ty(ir, &data, "ptr", &ptr_slot);
+    let here = temps.next();
+    ir.push_str(&format!("  %{here} = getelementptr inbounds i8, ptr %{data}, i64 {new_len}\n"));
+    let byte = temps.next();
+    ir.push_str(&format!("  %{byte} = load i8, ptr %{here}\n"));
+    // A continuation byte is `10xxxxxx`; any byte that is not one starts a
+    // character, which is what `str::is_char_boundary` asks.
+    let top = temps.next();
+    ir.push_str(&format!("  %{top} = and i8 %{byte}, -64\n"));
+    let continuation = temps.next();
+    ir.push_str(&format!("  %{continuation} = icmp eq i8 %{top}, -128\n"));
+    let (refuse, checked) = (temps.next(), temps.next());
+    ir.push_str(&format!("  br i1 %{continuation}, label %{refuse}, label %{checked}\n"));
+    ir.push_str(&format!("{refuse}:\n  call void @busty_panic_truncate(ptr {place})\n  unreachable\n"));
+    ir.push_str(&format!("{checked}:\n  br label %{fits}\n"));
+    ir.push_str(&format!("{fits}:\n"));
+    ir.push_str(&format!("  store i64 {new_len}, ptr {len_slot}\n"));
+    ir.push_str(&format!("  br label %{done}\n"));
+    ir.push_str(&format!("{done}:\n"));
+    Ok(())
+}
+
+/// `s.replace_range(range, t)`: rustc's body takes the range against the length
+/// first (`slice::range`, whose message names the end it met and whose order is
+/// the shape of the range the source wrote), asserts a character boundary at each
+/// end, and then splices the replacement in where the range was. The checks are
+/// here in that order, because a program that gets to the wrong one reports a
+/// message rustc would not have printed.
+fn emit_str_replace_range(
+    item: &CodegenItem<'_>,
+    base: &Place,
+    start: &Operand,
+    end: &Operand,
+    start_written: bool,
+    end_written: bool,
+    inclusive: bool,
+    value: &Operand,
+    temps: &mut TempCounter,
+    ir: &mut String,
+    place: &str,
+) -> Result<(), String> {
+    let (_, len_slot, cap_slot, ptr_slot) = vec_words(item, base, temps, ir)?;
+    let (bytes, bytes_len, ty) = sequence_parts_of_value(item, value, temps, ir)?;
+    if !is_text(ty) {
+        return Err(format!("replacing a range of a `String` with a `{}`", ty.name()));
+    }
+    let (start, start_ty) = value_of(item, start, temps, ir)?;
+    if start_ty != Ty::Int(IntTy::Usize) {
+        return Err(format!("a replace_range start of `{}`", start_ty.name()));
+    }
+    let (end, end_ty) = value_of(item, end, temps, ir)?;
+    if end_ty != Ty::Int(IntTy::Usize) {
+        return Err(format!("a replace_range end of `{}`", end_ty.name()));
+    }
+    // The replacement is copied out before the buffer moves: `s.replace_range(a..b,
+    // t)` where `t` points into `s` is a borrow rustc refuses, and this build has no
+    // borrow checker, so the copy is what keeps that program's bytes right. A
+    // literal cannot point into the buffer and is read where it sits.
+    let literal = matches!(value, Operand::Str(_));
+    let from = if literal {
+        bytes.clone()
+    } else {
+        let scratch = temps.next();
+        ir.push_str(&format!("  %{scratch} = call ptr @malloc(i64 noundef {bytes_len})\n"));
+        checked_allocation(&irwrite::ssa(&scratch), temps, ir);
+        ir.push_str(&format!(
+            "  call void @llvm.memcpy.p0.p0.i64(ptr %{scratch}, ptr {bytes}, i64 {bytes_len}, i1 false)\n"
+        ));
+        irwrite::ssa(&scratch)
+    };
+    let len = temps.next();
+    irwrite::load_ty(ir, &len, "i64", &len_slot);
+    // `slice::range`: `a..b` and `a..=b` ask the order first, then the end; `a..`
+    // asks the start; `..b` and `..=b` ask the end alone; `..` asks nothing.
+    if start_written && end_written {
+        let ordered = temps.next();
+        ir.push_str(&format!("  %{ordered} = icmp ugt i64 {start}, {end}\n"));
+        let (bad, ok) = (temps.next(), temps.next());
+        ir.push_str(&format!("  br i1 %{ordered}, label %{bad}, label %{ok}\n"));
+        ir.push_str(&format!(
+            "{bad}:\n  call void @busty_panic_slice_order(i64 {start}, i64 {end}, ptr {place})\n  unreachable\n"
+        ));
+        ir.push_str(&format!("{ok}:\n"));
+    }
+    if start_written && !end_written {
+        let past = temps.next();
+        ir.push_str(&format!("  %{past} = icmp ugt i64 {start}, %{len}\n"));
+        let (bad, ok) = (temps.next(), temps.next());
+        ir.push_str(&format!("  br i1 %{past}, label %{bad}, label %{ok}\n"));
+        ir.push_str(&format!(
+            "{bad}:\n  call void @busty_panic_slice_start(i64 {start}, i64 %{len}, ptr {place})\n  unreachable\n"
+        ));
+        ir.push_str(&format!("{ok}:\n"));
+    }
+    if end_written {
+        // `a..=b` is `end >= len` because the hole reaches one past `b`; the
+        // exclusive forms ask `end > len`. Both name the `b` the source wrote.
+        let over = temps.next();
+        let comparison = if inclusive { "uge" } else { "ugt" };
+        ir.push_str(&format!("  %{over} = icmp {comparison} i64 {end}, %{len}\n"));
+        let (bad, ok) = (temps.next(), temps.next());
+        ir.push_str(&format!("  br i1 %{over}, label %{bad}, label %{ok}\n"));
+        ir.push_str(&format!(
+            "{bad}:\n  call void @busty_panic_slice_end(i64 {end}, i64 %{len}, ptr {place})\n  unreachable\n"
+        ));
+        ir.push_str(&format!("{ok}:\n"));
+    }
+    let end_exclusive = if inclusive {
+        let past = temps.next();
+        ir.push_str(&format!("  %{past} = add i64 {end}, 1\n"));
+        irwrite::ssa(&past)
+    } else {
+        end.clone()
+    };
+    // `assert!(self.is_char_boundary(start))` and the same for the end: the two
+    // messages rustc prints differ only in which end they name.
+    for (at, refusal) in [(start.clone(), "replace_start"), (end_exclusive.clone(), "replace_end")] {
+        let empty = temps.next();
+        ir.push_str(&format!("  %{empty} = icmp eq i64 {at}, 0\n"));
+        let whole = temps.next();
+        ir.push_str(&format!("  %{whole} = icmp eq i64 {at}, %{len}\n"));
+        let edge = temps.next();
+        ir.push_str(&format!("  %{edge} = or i1 %{empty}, %{whole}\n"));
+        let (inside, fits) = (temps.next(), temps.next());
+        ir.push_str(&format!("  br i1 %{edge}, label %{fits}, label %{inside}\n"));
+        ir.push_str(&format!("{inside}:\n"));
+        let data = temps.next();
+        irwrite::load_ty(ir, &data, "ptr", &ptr_slot);
+        let here = temps.next();
+        ir.push_str(&format!("  %{here} = getelementptr inbounds i8, ptr %{data}, i64 {at}\n"));
+        let byte = temps.next();
+        ir.push_str(&format!("  %{byte} = load i8, ptr %{here}\n"));
+        let top = temps.next();
+        ir.push_str(&format!("  %{top} = and i8 %{byte}, -64\n"));
+        let continuation = temps.next();
+        ir.push_str(&format!("  %{continuation} = icmp eq i8 %{top}, -128\n"));
+        let (refuse, checked) = (temps.next(), temps.next());
+        ir.push_str(&format!("  br i1 %{continuation}, label %{refuse}, label %{checked}\n"));
+        ir.push_str(&format!("{refuse}:\n  call void @busty_panic_{refusal}(ptr {place})\n  unreachable\n"));
+        ir.push_str(&format!("{checked}:\n  br label %{fits}\n"));
+        ir.push_str(&format!("{fits}:\n"));
+    }
+    // The splice: the bytes after the range move back over it and the
+    // replacement's are written where the range was. Both ends are inside the
+    // length by now, so neither length is a subtraction below zero.
+    let removed = temps.next();
+    ir.push_str(&format!("  %{removed} = sub i64 {end_exclusive}, {start}\n"));
+    let kept = temps.next();
+    ir.push_str(&format!("  %{kept} = sub i64 %{len}, %{removed}\n"));
+    let want = temps.next();
+    ir.push_str(&format!("  %{want} = add i64 %{kept}, {bytes_len}\n"));
+    let cap = temps.next();
+    irwrite::load_ty(ir, &cap, "i64", &cap_slot);
+    let full = temps.next();
+    ir.push_str(&format!("  %{full} = icmp ugt i64 %{want}, %{cap}\n"));
+    let (grow_bb, room_bb) = (temps.next(), temps.next());
+    ir.push_str(&format!("  br i1 %{full}, label %{grow_bb}, label %{room_bb}\n"));
+    ir.push_str(&format!("{grow_bb}:\n"));
+    let doubled = temps.next();
+    ir.push_str(&format!("  %{doubled} = shl i64 %{cap}, 1\n"));
+    let enough = temps.next();
+    ir.push_str(&format!("  %{enough} = icmp uge i64 %{doubled}, %{want}\n"));
+    let smallest = temps.next();
+    ir.push_str(&format!("  %{smallest} = select i1 %{enough}, i64 %{doubled}, i64 %{want}\n"));
+    let floor = temps.next();
+    ir.push_str(&format!("  %{floor} = icmp ult i64 %{smallest}, 8\n"));
+    let newcap = temps.next();
+    ir.push_str(&format!("  %{newcap} = select i1 %{floor}, i64 8, i64 %{smallest}\n"));
+    let old = temps.next();
+    irwrite::load_ty(ir, &old, "ptr", &ptr_slot);
+    let buffer = temps.next();
+    ir.push_str(&format!("  %{buffer} = call ptr @realloc(ptr noundef %{old}, i64 noundef %{newcap})\n"));
+    checked_allocation(&irwrite::ssa(&buffer), temps, ir);
+    ir.push_str(&format!("  store ptr %{buffer}, ptr {ptr_slot}\n"));
+    ir.push_str(&format!("  store i64 %{newcap}, ptr {cap_slot}\n"));
+    ir.push_str(&format!("  br label %{room_bb}\n"));
+    ir.push_str(&format!("{room_bb}:\n"));
+    // A string that holds nothing — `String::new()`'s buffer is the null pointer —
+    // has no byte to move and no address to move it from, so the two copies are
+    // reached only when the result holds something.
+    let nothing = temps.next();
+    ir.push_str(&format!("  %{nothing} = icmp eq i64 %{want}, 0\n"));
+    let (moved, kept_len) = (temps.next(), temps.next());
+    ir.push_str(&format!("  br i1 %{nothing}, label %{kept_len}, label %{moved}\n"));
+    ir.push_str(&format!("{moved}:\n"));
+    let data = temps.next();
+    irwrite::load_ty(ir, &data, "ptr", &ptr_slot);
+    let tail_at = temps.next();
+    ir.push_str(&format!("  %{tail_at} = getelementptr inbounds i8, ptr %{data}, i64 {end_exclusive}\n"));
+    let target_at = temps.next();
+    ir.push_str(&format!("  %{target_at} = add i64 {start}, {bytes_len}\n"));
+    let target = temps.next();
+    ir.push_str(&format!("  %{target} = getelementptr inbounds i8, ptr %{data}, i64 %{target_at}\n"));
+    let tail = temps.next();
+    ir.push_str(&format!("  %{tail} = sub i64 %{len}, {end_exclusive}\n"));
+    ir.push_str(&format!(
+        "  call void @llvm.memmove.p0.p0.i64(ptr %{target}, ptr %{tail_at}, i64 %{tail}, i1 false)\n"
+    ));
+    let hole = temps.next();
+    ir.push_str(&format!("  %{hole} = getelementptr inbounds i8, ptr %{data}, i64 {start}\n"));
+    ir.push_str(&format!(
+        "  call void @llvm.memcpy.p0.p0.i64(ptr %{hole}, ptr {from}, i64 {bytes_len}, i1 false)\n"
+    ));
+    ir.push_str(&format!("  br label %{kept_len}\n"));
+    ir.push_str(&format!("{kept_len}:\n"));
+    ir.push_str(&format!("  store i64 %{want}, ptr {len_slot}\n"));
+    if !literal {
+        ir.push_str(&format!("  call void @free(ptr {from})\n"));
+    }
+    Ok(())
+}
+
 fn sequence_parts_of_value(
     item: &CodegenItem<'_>,
     operand: &Operand,
@@ -15852,6 +16142,19 @@ pub(crate) fn panic_kinds(item: &CodegenItem<'_>) -> Vec<&'static str> {
                     panics.push("insert");
                     panics.push("remove_end");
                 }
+                // `s.truncate(n)` asks one question at run time — whether `n` is a
+                // character boundary — with rustc's own assertion text.
+                Statement::Assign(_, Rvalue::StrTruncate { .. }) => panics.push("truncate_len"),
+                // `s.replace_range(..)`: `slice::range` names the end it met out of
+                // range or out of order, and the two assertions after it name the
+                // end that is not a character boundary.
+                Statement::Assign(_, Rvalue::StrReplaceRange { .. }) => {
+                    panics.push("start");
+                    panics.push("end");
+                    panics.push("order");
+                    panics.push("replace_start");
+                    panics.push("replace_end");
+                }
                 Statement::Assign(_, Rvalue::SliceRange { .. }) => {
                     panics.push("start");
                     panics.push("end");
@@ -15902,17 +16205,32 @@ pub(crate) fn panic_helper(kind: &str) -> String {
     // A capacity this build cannot represent is rustc's `capacity overflow` panic
     // and its exit status, with no count to print. `encode_utf8` on a buffer too
     // short is the same shape: a fixed message and no value worth printing.
-    if kind == "capacity" || kind == "encode" || kind == "insert" || kind == "remove_end" {
+    if kind == "capacity"
+        || kind == "encode"
+        || kind == "insert"
+        || kind == "remove_end"
+        || kind == "truncate_len"
+        || kind == "replace_start"
+        || kind == "replace_end"
+    {
         let message = match kind {
             "capacity" => "capacity overflow",
             "insert" => "assertion failed: self.is_char_boundary(idx)",
             "remove_end" => "cannot remove a char from the end of a string",
+            // `String::truncate`'s one assertion, in rustc's own words: the
+            // argument is called `new_len` there, not `idx`.
+            "truncate_len" => "assertion failed: self.is_char_boundary(new_len)",
+            "replace_start" => "start of range should be a character boundary",
+            "replace_end" => "end of range should be a character boundary",
             _ => "encode_utf8: buffer too small",
         };
         let symbol = match kind {
             "capacity" => "busty_panic_capacity",
             "insert" => "busty_panic_insert",
             "remove_end" => "busty_panic_remove_end",
+            "truncate_len" => "busty_panic_truncate",
+            "replace_start" => "busty_panic_replace_start",
+            "replace_end" => "busty_panic_replace_end",
             _ => "busty_panic_encode",
         };
         let escaped = escape_c_string(message);
