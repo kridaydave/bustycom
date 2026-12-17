@@ -8446,7 +8446,31 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
                 continue;
             }
             let Some(segments) = path_segments(&path) else { continue };
-            if let Ok(def) = res.item_path(store, CRATE_ROOT, &segments, false, Namespace::Type, Span::DUMMY) {
+            // A signature of this image may name a type of the **`proc-macro`
+            // crate** — `proc_macro::Span`, which `proc-macro2`'s `Span::unstable`
+            // returns. That crate is shipped, and its surface is spliced into the
+            // *dependent* only when the dependent's own text names it; it is
+            // spliced under the hidden name the splice gives it, and the
+            // `extern crate proc_macro;` binding that would make the written
+            // spelling resolve is made after the images are read. So the module is
+            // reached by its spliced name here, exactly as `bind_extern_crates`
+            // reaches it, and a dependent that never asked for the surface still
+            // gets a withheld row rather than a wrong type.
+            let spliced = match (segments.first().map(String::as_str), res.child(store, CRATE_ROOT, "__busty_proc_macro_crate")) {
+                (Some("proc_macro"), Some(child)) => {
+                    let mut spelled = segments.clone();
+                    spelled[0] = "__busty_proc_macro_crate".to_owned();
+                    Some(spelled)
+                }
+                _ => None,
+            };
+            let written = res.item_path(store, CRATE_ROOT, &segments, false, Namespace::Type, Span::DUMMY);
+            let found = match (written, &spliced) {
+                (Ok(def), _) => Ok(def),
+                (Err(_), Some(spelled)) => res.item_path(store, CRATE_ROOT, spelled, false, Namespace::Type, Span::DUMMY),
+                (Err(error), None) => Err(error),
+            };
+            if let Ok(def) = found {
                 adts.insert(path, def);
             }
         }
