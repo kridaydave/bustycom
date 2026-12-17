@@ -125,6 +125,26 @@ pub struct MirBody {
     /// free of the stale copy on the way out is a double free
     /// (`conformance/corpus/vec/drop_unwind_after_for.rs`).
     pub unwind: Vec<UnwindEntry>,
+    /// Every statement that can end the process at run time — a bounds check, a
+    /// division, a `panic!` — with the source expression it is. A frame names the
+    /// place a reader has to open, and lowering is the only phase that knows it:
+    /// the span is dropped from MIR once the statement is built, so a site that is
+    /// not recorded here is a panic nothing can point at.
+    pub panics: Vec<PanicSite>,
+}
+
+/// One statement a run-time check can end the process at, and the expression the
+/// check belongs to.
+///
+/// `place` is the body's literal table entry holding `<file>:<line>:<col>`. The
+/// builder records the span and leaves the text to the driver, the one phase
+/// holding the file names and the line map.
+#[derive(Clone, Copy, Debug)]
+pub struct PanicSite {
+    pub block: u32,
+    pub stmt: u32,
+    pub at: busty_span::Span,
+    pub place: Option<u32>,
 }
 
 /// One local a panic releases, and the flag that says it is still live.
@@ -484,6 +504,11 @@ pub enum Rvalue {
     /// `s.starts_with(p)` (`kind` 0), `ends_with` (1), `contains` (2): a
     /// byte-wise test, answered as a `bool`.
     StrTest { base: Operand, pat: Operand, kind: u8 },
+    /// The same three tests where the `P: Pattern` position is a predicate: the
+    /// char at the boundary (or each char, for `contains`) is decoded and the
+    /// function pointer called with it, which is rustc's `FnMut(char) -> bool`
+    /// pattern. `kind` is 0, 1, 2 as above.
+    StrTestBy { base: Operand, pred: Operand, kind: u8 },
     /// `c.into_owned()`: the owned half's words, or a copy of the borrowed text.
     CowIntoOwned(Operand),
     /// `s.to_string()` on a `&str`: a copy of the text as a `String`.
@@ -543,13 +568,22 @@ pub enum Callee {
     /// A `println!`, lowered to a call to libc's `printf` with the format this
     /// body's string table holds at the index.
     Println(u32),
-    /// A panic: libc's `fputs` of the message this body's string table holds at
-    /// the index, to stderr, then `busty_unwind`, which runs the `Drop` glue of
-    /// every live local in every frame above this one and ends the process with
-    /// rustc's panic status. The message is written before the glue runs, so the
-    /// output order is rustc's. Nothing here returns, so the block that holds the
-    /// call ends there.
+    /// A panic: rustc's frame naming the statement's place, then libc's `fputs`
+    /// of the message this body's string table holds at the index, then the
+    /// backtrace note — all to stderr, and then `busty_unwind`, which runs the
+    /// `Drop` glue of every live local in every frame above this one and ends the
+    /// process with rustc's panic status. The message is written before the glue
+    /// runs, so the output order is rustc's. Nothing here returns, so the block
+    /// that holds the call ends there.
     Panic(u32),
+    /// The frame a panic writes before its message: `thread 'main' (<pid>)
+    /// panicked at <file>:<line>:<col>:`. Its own statement because a message
+    /// this build formats into a sink is written when the sink flushes, and the
+    /// frame has to be out before any of it — the place is the statement's own
+    /// panic site.
+    PanicFrame,
+    /// The line rustc writes after a panic's message.
+    PanicNote,
     /// An ordinary call to another item of this crate.
     Func(DefId),
     /// A call through a function pointer the operand holds.
@@ -669,6 +703,7 @@ fn operands_of(rvalue: &Rvalue) -> Vec<&Operand> {
         Rvalue::VecEq { .. } | Rvalue::VecOrd { .. } => Vec::new(),
         Rvalue::StrToString(operand) | Rvalue::CowView(operand) | Rvalue::StrTrim { base: operand, .. } | Rvalue::CowIntoOwned(operand) => vec![operand],
                     Rvalue::StrTest { base, pat, .. } => vec![base, pat],
+                    Rvalue::StrTestBy { base, pred, .. } => vec![base, pred],
         Rvalue::BTreeNew { .. } | Rvalue::BTreeLen(_) => Vec::new(),
         Rvalue::BTreeInsert { key, value, .. } => vec![key, value],
         Rvalue::BTreeGet { key, .. } | Rvalue::BTreeContains { key, .. } | Rvalue::BTreeRemove { key, .. } => vec![key],
@@ -794,6 +829,7 @@ impl Footprint for MirBody {
             + self.literals.iter().map(|l| l.bytes.len() as u64).sum::<u64>()
             + busty_span::vec_capacity_bytes(&self.locals)
             + busty_span::vec_capacity_bytes(&self.unwind)
+            + busty_span::vec_capacity_bytes(&self.panics)
     }
 }
 
@@ -822,6 +858,7 @@ pub fn build(store: &Store, res: &Resolution, checked: &CheckedBody, body: BodyI
             literals: Vec::new(),
             consts: Vec::new(),
             unwind: Vec::new(),
+            panics: Vec::new(),
         },
         current: 0,
         open: true,
@@ -1319,6 +1356,32 @@ impl Builder<'_> {
         }
     }
 
+    /// Where an index check sits: rustc reports the `[`, and neither the index
+    /// expression's span (which starts at its base) nor the place a write goes
+    /// through carries the bracket. The byte `bracket_after` names is the base's
+    /// end and the one `bracket_before` names is the byte before the index — both
+    /// the bracket's own whenever the source writes it without a space, which is
+    /// the spelling every corpus case and every diagnostic uses.
+    fn bracket_after(base: busty_span::Span) -> busty_span::Span {
+        busty_span::Span::new(base.file, base.hi(), 0)
+    }
+
+    fn bracket_before(index: busty_span::Span) -> busty_span::Span {
+        busty_span::Span::new(index.file, index.lo.saturating_sub(1), 0)
+    }
+
+    /// The statement just emitted can end the process at run time, and this is
+    /// the expression the reader has to open to see why: the guard's frame names
+    /// it, and nothing below this layer knows the span.
+    fn panics_at(&mut self, at: busty_span::Span) {
+        if !self.open {
+            return;
+        }
+        let Some(block) = self.mir.blocks.get(self.current as usize) else { return };
+        let Some(stmt) = block.statements.len().checked_sub(1) else { return };
+        self.mir.panics.push(PanicSite { block: self.current, stmt: stmt as u32, at, place: None });
+    }
+
     /// Lower one pass over a formatting expression's pieces into `formatter`:
     /// one intrinsic per literal, argument and spec. `write!` over a crate's own
     /// `fmt::Write` sink calls this once per piece against a buffer of its own,
@@ -1738,7 +1801,15 @@ impl Builder<'_> {
             // anything this statement built go with it, and unwinding from here
             // would run destructors rustc does not.
             TFmtTarget::Sink { panic: true, .. } => {
+                // The frame goes out before the sink flushes, because the sink's
+                // bytes are the message and rustc writes the place first; the note
+                // follows the message, and the process ends after it.
+                let frame = self.temp(Ty::Unit);
+                self.assign(frame, Rvalue::Call { callee: Callee::PanicFrame, args: Vec::new() });
+                self.panics_at(expr.span);
                 self.intrinsic(Intrinsic::Flush, vec![formatter]);
+                let note = self.temp(Ty::Unit);
+                self.assign(note, Rvalue::Call { callee: Callee::PanicNote, args: Vec::new() });
                 self.intrinsic(Intrinsic::Exit, Vec::new());
                 self.terminate(Terminator::Unreachable);
                 // The block ends here: a statement after a terminator has no home.
@@ -2235,10 +2306,15 @@ impl Builder<'_> {
                         let place_shaped = busty_typeck::is_place_read(init);
                         if !place_shaped {
                             let value = self.lower_expr(init)?;
-                            if owns_something(self.store, init.ty) {
+                            // A `Vec` or a `String` owns a buffer rather than
+                            // glue, so dropping it is its own statement: rustc
+                            // releases `let _ = vec![D];`'s element here, at the
+                            // end of the statement, and a bare `Drop` of a buffer
+                            // frees nothing at all.
+                            if releases_on_drop(self.store, init.ty) {
                                 let temp = self.temp(init.ty);
                                 self.assign(temp, Rvalue::Use(value));
-                                self.emit(Statement::Drop(Place { local: temp, projections: Vec::new() }));
+                                self.defer_temp_drop(temp);
                             }
                         }
                         self.flush_temps_since(temps);
@@ -2319,11 +2395,19 @@ impl Builder<'_> {
                     // A value in statement position is a temporary, and a
                     // temporary of a type that owns something is dropped at the
                     // end of its statement: `Box::new(p);` frees the allocation
-                    // before the next statement runs.
-                    if owns_something(self.store, expr.ty) {
+                    // before the next statement runs, and `vec![D];` releases the
+                    // elements it built. A buffer is released by its own
+                    // statement and not by glue, so the drop has to go through
+                    // the scope's own path rather than a bare `Drop`.
+                    //
+                    // A place *read* is a copy of words storage still owns, so
+                    // it is not this statement's to release: the place, or the
+                    // temporary the read came out of, drops them.
+                    let place_shaped = matches!(expr.kind, TExprKind::Read { .. } | TExprKind::BoxTake { .. });
+                    if releases_on_drop(self.store, expr.ty) && !place_shaped {
                         let temp = self.temp(expr.ty);
                         self.assign(temp, Rvalue::Use(value));
-                        self.emit(Statement::Drop(Place { local: temp, projections: Vec::new() }));
+                        self.defer_temp_drop(temp);
                     }
                 }
                 // A nested item: its definition was hoisted to the module and
@@ -2696,6 +2780,7 @@ impl Builder<'_> {
             // place is that address dereferenced, so an autoref borrows the
             // element itself rather than the copy an index read would make.
             TExprKind::Index { base, index } => {
+                let at = Self::bracket_before(index.span);
                 let place = self.place(base);
                 let index = self.lower_expr(index)?;
                 // The element of an indexed place, read out of the store's row: a
@@ -2707,6 +2792,7 @@ impl Builder<'_> {
                 };
                 let temp = self.temp(Ty::PrimRef { elem, mutable: false });
                 self.assign(temp, Rvalue::ElementRef { base: place, index });
+                self.panics_at(at);
                 Ok((Place { local: temp, projections: vec![Projection::Deref] }, None))
             }
             // A field or a dereference of a value is still a place when the value
@@ -2987,12 +3073,14 @@ impl Builder<'_> {
                 };
                 let temp = self.temp(expr.ty);
                 self.assign(temp, value);
+                self.panics_at(expr.span);
                 Ok(Operand::Copy(temp))
             }
             TExprKind::VecPush { base, value } => {
                 let place = self.place(base);
                 let value = self.lower_expr(value)?;
                 self.emit(Statement::Push { base: place, value });
+                self.panics_at(expr.span);
                 Ok(Operand::Unit)
             }
             TExprKind::StringNew => {
@@ -3010,6 +3098,7 @@ impl Builder<'_> {
                 let value = self.lower_expr(source)?;
                 let temp = self.temp(Ty::String);
                 self.assign(temp, Rvalue::StringWithCapacity(value));
+                self.panics_at(expr.span);
                 Ok(Operand::Copy(temp))
             }
             // `OsStr::from_encoded_bytes_unchecked(bytes)`: the bytes as a
@@ -3046,12 +3135,37 @@ impl Builder<'_> {
                 self.assign(sink, Rvalue::CharPush { base: place, value });
                 Ok(Operand::Unit)
             }
+            // `words[0].push_str(t)`: the same push through the element's address,
+            // bounds-checked as a read's is. The place is the one `receiver_place`
+            // builds for an indexed receiver — the address dereferenced — so the
+            // bytes are appended where the element sits and the sequence keeps the
+            // one owner it had. Reading the element out and putting a copy back
+            // would give its buffer two owners for the length of the statement.
+            TExprKind::StringPushAtIndex { base, index, value, ch } => {
+                let base = self.place(base);
+                // The receiver's index is evaluated before the pushed value, as
+                // rustc evaluates a method's receiver before its arguments.
+                let index = self.lower_expr(index)?;
+                let Some(elem) = ElemTy::inline_of(Ty::String) else { return Err(()) };
+                let address = self.temp(Ty::PrimRef { elem, mutable: true });
+                self.assign(address, Rvalue::ElementRef { base, index });
+                let place = Place { local: address, projections: vec![Projection::Deref] };
+                let value = self.lower_expr(value)?;
+                let sink = self.temp(Ty::Unit);
+                let pushed = match ch {
+                    false => Rvalue::StrPush { base: place, value },
+                    true => Rvalue::CharPush { base: place, value },
+                };
+                self.assign(sink, pushed);
+                Ok(Operand::Unit)
+            }
             TExprKind::StringInsert { base, at, value } => {
                 let place = self.place(base);
                 let at = self.lower_expr(at)?;
                 let value = self.lower_expr(value)?;
                 let sink = self.temp(Ty::Unit);
                 self.assign(sink, Rvalue::StrInsert { base: place, at, value });
+                self.panics_at(expr.span);
                 Ok(Operand::Unit)
             }
             TExprKind::StrViewOf { value, field } => {
@@ -3144,6 +3258,7 @@ impl Builder<'_> {
                 let place = self.place(base);
                 let additional = self.lower_expr(additional)?;
                 self.emit(Statement::Reserve { base: place, additional });
+                self.panics_at(expr.span);
                 Ok(Operand::Unit)
             }
             TExprKind::VecSwap { base, i, j } => {
@@ -3151,6 +3266,7 @@ impl Builder<'_> {
                 let i = self.lower_expr(i)?;
                 let j = self.lower_expr(j)?;
                 self.emit(Statement::Swap { base: place, i, j });
+                self.panics_at(expr.span);
                 Ok(Operand::Unit)
             }
             TExprKind::VecInsert { base, index, value, elem } => {
@@ -3158,6 +3274,7 @@ impl Builder<'_> {
                 let index = self.lower_expr(index)?;
                 let value = self.lower_expr(value)?;
                 self.emit(Statement::Insert { base: place, index, value, elem: *elem });
+                self.panics_at(expr.span);
                 Ok(Operand::Unit)
             }
             TExprKind::VecRemove { base, index, elem } => {
@@ -3165,6 +3282,7 @@ impl Builder<'_> {
                 let index = self.lower_expr(index)?;
                 let temp = self.temp(expr.ty);
                 self.assign(temp, Rvalue::Remove { base: place, index, elem: *elem });
+                self.panics_at(expr.span);
                 Ok(Operand::Copy(temp))
             }
             TExprKind::VecTruncate { base, len, elem } => {
@@ -3444,7 +3562,7 @@ impl Builder<'_> {
                 let block = self.map_block(deque, *deque_ty);
                 Ok(block)
             }
-            TExprKind::ForDeque { var, deque, label, body } => self.lower_for_deque(*var, deque, label.clone(), body),
+            TExprKind::ForDeque { var, deque, label, body, by_value } => self.lower_for_deque(*var, deque, label.clone(), body, *by_value),
             TExprKind::ListClear { list, elem } => {
                 let unit = self.temp(Ty::Unit);
                 self.assign(unit, Rvalue::ListClear { list: self.place(list), elem: *elem });
@@ -3456,6 +3574,7 @@ impl Builder<'_> {
                 let index = self.lower_expr(index)?;
                 let temp = self.temp(expr.ty);
                 self.assign(temp, Rvalue::ElementLen { base, index });
+                self.panics_at(expr.span);
                 Ok(Operand::Copy(temp))
             }
             TExprKind::Len(receiver) => {
@@ -3528,9 +3647,11 @@ impl Builder<'_> {
                 Ok(Operand::Copy(temp))
             }
             TExprKind::Index { base, index } => {
+                let at = Self::bracket_before(index.span);
                 let index = self.lower_expr(index)?;
                 let temp = self.temp(expr.ty);
                 self.assign(temp, Rvalue::Index { base: self.place(base), index });
+                self.panics_at(at);
                 Ok(Operand::Copy(temp))
             }
             // `vec![1, 2][0]`: the base is a value, so it takes a temporary place for
@@ -3561,21 +3682,28 @@ impl Builder<'_> {
                 let projections = if *deref { vec![Projection::Deref] } else { Vec::new() };
                 let temp = self.temp(expr.ty);
                 self.assign(temp, Rvalue::Index { base: Place { local: held, projections }, index });
+                self.panics_at(Self::bracket_after(base.span));
                 Ok(Operand::Copy(temp))
             }
             TExprKind::IndexAssign { base, index, value } => {
                 // An assignment evaluates its value before the place it writes,
                 // so an index with an effect runs after the value's, as rustc's
                 // does.
+                let at = Self::bracket_before(index.span);
                 let value = self.lower_expr(value)?;
                 let index = self.lower_expr(index)?;
                 self.emit(Statement::StoreIndex { base: self.place(base), index, value });
+                self.panics_at(at);
                 Ok(Operand::Unit)
             }
             TExprKind::SliceRange { base, start, end, inclusive, .. } => {
                 // Both ends are read before the subslice exists; a missing end is
                 // the base's own length, which is why it is a `Len` here and not a
                 // constant.
+                let at = match start {
+                    Some(start) => Self::bracket_before(start.span),
+                    None => expr.span,
+                };
                 let base = self.place(base);
                 let start = match start {
                     Some(start) => self.lower_expr(start)?,
@@ -3591,6 +3719,7 @@ impl Builder<'_> {
                 };
                 let temp = self.temp(expr.ty);
                 self.assign(temp, Rvalue::SliceRange { base, start, end, inclusive: *inclusive });
+                self.panics_at(at);
                 Ok(Operand::Copy(temp))
             }
             TExprKind::ForRange { var, start, end, inclusive, reversed, label, body } => {
@@ -3801,10 +3930,12 @@ impl Builder<'_> {
                 Ok(Operand::Copy(temp))
             }
             TExprKind::IndexRef { base, index, .. } => {
+                let at = Self::bracket_before(index.span);
                 let place = self.place(base);
                 let index = self.lower_expr(index)?;
                 let temp = self.temp(expr.ty);
                 self.assign(temp, Rvalue::ElementRef { base: place, index });
+                self.panics_at(at);
                 Ok(Operand::Copy(temp))
             }
             TExprKind::UnwrapOr { value, default } => {
@@ -3826,6 +3957,7 @@ impl Builder<'_> {
                 };
                 let temp = self.temp(expr.ty);
                 self.assign(temp, Rvalue::IntMethod { op: *op, value, arg, arg2 });
+                self.panics_at(expr.span);
                 Ok(Operand::Copy(temp))
             }
             TExprKind::PtrOffset { value, count } => {
@@ -4112,6 +4244,7 @@ impl Builder<'_> {
                 let lowered = self.lower_expr(other)?;
                 let held = self.materialise(lowered, other.ty);
                 self.emit(Statement::VecExtend { base: self.place(base), other: Place { local: held, projections: Vec::new() } });
+                self.panics_at(expr.span);
                 Ok(Operand::Unit)
             }
             TExprKind::VecSort { base, elem } => {
@@ -4167,6 +4300,7 @@ impl Builder<'_> {
                 let count = self.lower_expr(count)?;
                 let dest = self.temp(expr.ty);
                 self.assign(dest, Rvalue::StrRepeat { base, count });
+                self.panics_at(expr.span);
                 Ok(Operand::Copy(dest))
             }
             TExprKind::StrTrim { base: inner, mode } => {
@@ -4180,6 +4314,13 @@ impl Builder<'_> {
                 let pat = self.lower_expr(pat)?;
                 let dest = self.temp(expr.ty);
                 self.assign(dest, Rvalue::StrTest { base, pat, kind: *kind });
+                Ok(Operand::Copy(dest))
+            }
+            TExprKind::StrTestBy { base, pred, kind } => {
+                let base = self.lower_expr(base)?;
+                let pred = self.lower_expr(pred)?;
+                let dest = self.temp(expr.ty);
+                self.assign(dest, Rvalue::StrTestBy { base, pred, kind: *kind });
                 Ok(Operand::Copy(dest))
             }
             TExprKind::CowIntoOwned(value) => {
@@ -4322,6 +4463,7 @@ impl Builder<'_> {
                 };
                 let temp = self.temp(expr.ty);
                 self.assign(temp, Rvalue::SliceRange { base, start, end, inclusive: *inclusive });
+                self.panics_at(expr.span);
                 Ok(Operand::Copy(temp))
             }
             TExprKind::OptionIntoIter { option } => {
@@ -4353,7 +4495,9 @@ impl Builder<'_> {
                 let inner = self.lower_expr(value)?;
                 let dest = self.temp(expr.ty);
                 self.assign(dest, Rvalue::VecWithCapacity { elem, cap: Operand::Int(1, Ty::Int(IntTy::Usize)) });
+                self.panics_at(expr.span);
                 self.emit(Statement::Push { base: Place { local: dest, projections: Vec::new() }, value: inner });
+                self.panics_at(expr.span);
                 Ok(Operand::Copy(dest))
             }
             TExprKind::VecLit { elem, items, repeat } => {
@@ -4363,6 +4507,7 @@ impl Builder<'_> {
                     None => Operand::Int(items.len() as i128, Ty::Int(IntTy::Usize)),
                 };
                 self.assign(dest, Rvalue::VecWithCapacity { elem: *elem, cap: count });
+                self.panics_at(expr.span);
                 if let Some(value) = items.first() {
                     if repeat.is_some() {
                         // `vec![x; n]`: the one value, copied `n` times. The
@@ -4382,6 +4527,7 @@ impl Builder<'_> {
                         self.terminate(Terminator::Switch { cond: Operand::Copy(more), then_bb: body_bb, else_bb: exit });
                         self.switch_to(body_bb);
                         self.emit(Statement::Push { base: Place { local: dest, projections: Vec::new() }, value: inner });
+                        self.panics_at(expr.span);
                         self.assign(index, Rvalue::Binary(BinOp::Add, Operand::Copy(index), Operand::Int(1, Ty::Int(IntTy::Usize))));
                         self.terminate(Terminator::Goto(head));
                         self.switch_to(exit);
@@ -4389,6 +4535,7 @@ impl Builder<'_> {
                         for item in items {
                             let value = self.lower_expr(item)?;
                             self.emit(Statement::Push { base: Place { local: dest, projections: Vec::new() }, value });
+                            self.panics_at(expr.span);
                         }
                     }
                 }
@@ -4787,13 +4934,23 @@ impl Builder<'_> {
                     operands.push(self.lower_expr(arg)?);
                 }
                 let callee = Callee::Intrinsic(*id);
+                // `c.encode_utf8(dst)` asks the buffer's length against the
+                // scalar's width, and a buffer too short is rustc's panic: the one
+                // leaf here that can end the process.
+                let guarded = *id == Intrinsic::CharEncodeUtf8;
                 if expr.ty == Ty::Unit {
                     let temp = self.temp(Ty::Unit);
                     self.assign(temp, Rvalue::Call { callee, args: operands });
+                    if guarded {
+                        self.panics_at(expr.span);
+                    }
                     Ok(Operand::Unit)
                 } else {
                     let temp = self.temp(expr.ty);
                     self.assign(temp, Rvalue::Call { callee, args: operands });
+                    if guarded {
+                        self.panics_at(expr.span);
+                    }
                     Ok(Operand::Copy(temp))
                 }
             }
@@ -4806,6 +4963,7 @@ impl Builder<'_> {
                 self.mir.literals.push(Literal::text(message));
                 let temp = self.temp(Ty::Unit);
                 self.assign(temp, Rvalue::Call { callee: Callee::Panic(index), args: Vec::new() });
+                self.panics_at(expr.span);
                 self.terminate(Terminator::Unreachable);
                 Ok(Operand::Unit)
             }
@@ -5135,6 +5293,7 @@ impl Builder<'_> {
         self.mir.literals.push(Literal::text("called `Option::unwrap()` on a `None` value"));
         let gone = self.temp(Ty::Unit);
         self.assign(gone, Rvalue::Call { callee: Callee::Panic(index), args: Vec::new() });
+        self.panics_at(expr.span);
         self.terminate(Terminator::Unreachable);
 
         self.switch_to(join);
@@ -6615,6 +6774,9 @@ impl Builder<'_> {
     /// `for (k, v) in &btree`: one turn per entry in key order. The runtime
     /// answers the address at an index, or null past the end.
     fn lower_for_btree(&mut self, key_var: u32, value_var: u32, map: &TExpr, label: Option<String>, body: &TBlock) -> Result<Operand, ()> {
+        if !matches!(&map.kind, TExprKind::BTreeIter { .. }) {
+            return self.lower_for_btree_value(key_var, value_var, map, label, body);
+        }
         let block = self.map_block_expr(map)?;
         let usize_ty = Ty::Int(IntTy::Usize);
         let index = self.temp(usize_ty);
@@ -6662,12 +6824,88 @@ impl Builder<'_> {
         Ok(Operand::Unit)
     }
 
+    /// `for (k, v) in map` by value: rustc's `IntoIterator for BTreeMap<K, V>`, one
+    /// turn per entry in key order with both names moved out of the entry rather
+    /// than borrowed from it. The table moves into a temporary of the loop's own
+    /// and the walk takes each entry out of it, so a `String` key is given away
+    /// exactly once; what the loop did not reach is still the table's and its
+    /// release hands the rest back at the loop's end and on the way out of the
+    /// frame.
+    fn lower_for_btree_value(&mut self, key_var: u32, value_var: u32, map: &TExpr, label: Option<String>, body: &TBlock) -> Result<Operand, ()> {
+        let value = self.lower_expr(map)?;
+        let map_local = self.temp(map.ty);
+        self.assign(map_local, Rvalue::Use(value));
+        self.set_flag(map_local, true);
+        let map_place = busty_typeck::TPlace { local: map_local.0, projections: Vec::new() };
+        let block = self.map_block(&map_place, map.ty);
+        let usize_ty = Ty::Int(IntTy::Usize);
+        let index = self.temp(usize_ty);
+        self.assign(index, Rvalue::Use(Operand::Int(0, usize_ty)));
+        let key_ty = self.mir.locals.get(key_var as usize).copied().unwrap_or(Ty::Unit);
+        let value_ty = self.mir.locals.get(value_var as usize).copied().unwrap_or(Ty::Unit);
+        let key_owns = releases_on_drop(self.store, key_ty);
+        let value_owns = releases_on_drop(self.store, value_ty);
+        self.scopes.push(Scope { locals: vec![map_local] });
+        self.scopes.push(Scope { locals: vec![Local(key_var), Local(value_var)] });
+        let head = self.new_block();
+        let body_bb = self.new_block();
+        let step = self.new_block();
+        let exit = self.new_block();
+        self.terminate(Terminator::Goto(head));
+        self.switch_to(head);
+        let len = self.temp(usize_ty);
+        self.assign(len, Rvalue::Call { callee: Callee::Intrinsic(Intrinsic::BTreeLen), args: vec![block.clone()] });
+        let more = self.temp(Ty::Bool);
+        self.assign(more, Rvalue::Binary(BinOp::Lt, Operand::Copy(index), Operand::Copy(len)));
+        self.terminate(Terminator::Switch { cond: Operand::Copy(more), then_bb: body_bb, else_bb: exit });
+        self.switch_to(body_bb);
+        let key = self.temp(key_ty);
+        self.assign(
+            key,
+            Rvalue::Call { callee: Callee::Intrinsic(Intrinsic::BTreeKeyTake), args: vec![block.clone(), Operand::Copy(index)] },
+        );
+        self.assign(Local(key_var), Rvalue::Use(Operand::Copy(key)));
+        if key_owns {
+            self.set_flag(Local(key_var), true);
+        }
+        let stored = self.temp(value_ty);
+        self.assign(
+            stored,
+            Rvalue::Call { callee: Callee::Intrinsic(Intrinsic::BTreeValTake), args: vec![block, Operand::Copy(index)] },
+        );
+        self.assign(Local(value_var), Rvalue::Use(Operand::Copy(stored)));
+        if value_owns {
+            self.set_flag(Local(value_var), true);
+        }
+        let temps = self.temps.len();
+        self.loops.push(LoopTarget { label: label.clone(), head: step, exit, depth: self.scopes.len() - 1 });
+        self.lower_block(body, None)?;
+        self.loops.pop();
+        if self.open {
+            self.flush_temps_since(temps);
+            self.terminate(Terminator::Goto(step));
+        }
+        self.switch_to(step);
+        self.drop_local(Local(key_var));
+        self.drop_local(Local(value_var));
+        self.assign(index, Rvalue::Binary(BinOp::Add, Operand::Copy(index), Operand::Int(1, usize_ty)));
+        self.terminate(Terminator::Goto(head));
+        self.switch_to(exit);
+        self.drop_local(map_local);
+        self.scopes.pop();
+        self.scopes.pop();
+        Ok(Operand::Unit)
+    }
+
     /// `for v in &set` / `for v in set.range(a..b)`: one turn per value in key
     /// order, which for a set is its iteration order. The walk is the map's,
     /// with the value column dropped; a range's two ends are the index each
     /// bound's key would be inserted at, so the walk is the table's own binary
     /// search twice and then the same `key_at` steps.
     fn lower_for_btree_set(&mut self, var: u32, set: &TExpr, label: Option<String>, body: &TBlock) -> Result<Operand, ()> {
+        if !matches!(&set.kind, TExprKind::BTreeSetIter { .. } | TExprKind::BTreeSetRange { .. }) {
+            return self.lower_for_btree_set_value(var, set, label, body);
+        }
         let block = self.map_block_expr(set)?;
         let usize_ty = Ty::Int(IntTy::Usize);
         let (from, to, inclusive) = match &set.kind {
@@ -6737,6 +6975,70 @@ impl Builder<'_> {
         Ok(Operand::Unit)
     }
 
+    /// `for v in set` by value: rustc's `IntoIterator for BTreeSet<T>`, one turn
+    /// per element in key order with the element moved out of the table rather
+    /// than borrowed from it. The table moves into a temporary of the loop's own,
+    /// and the walk takes the key at its index out of that table, so a table that
+    /// owns its keys gives each one away exactly once. What the loop did not reach
+    /// — because the body left early — is still the table's, and the temporary's
+    /// own release hands the rest back at the loop's end and on the way out of the
+    /// frame.
+    fn lower_for_btree_set_value(&mut self, var: u32, set: &TExpr, label: Option<String>, body: &TBlock) -> Result<Operand, ()> {
+        let value = self.lower_expr(set)?;
+        let set_local = self.temp(set.ty);
+        self.assign(set_local, Rvalue::Use(value));
+        self.set_flag(set_local, true);
+        let set_place = busty_typeck::TPlace { local: set_local.0, projections: Vec::new() };
+        let block = self.map_block(&set_place, set.ty);
+        let usize_ty = Ty::Int(IntTy::Usize);
+        let index = self.temp(usize_ty);
+        self.assign(index, Rvalue::Use(Operand::Int(0, usize_ty)));
+        let bound = self.mir.locals.get(var as usize).copied().unwrap_or(Ty::Unit);
+        let owns = releases_on_drop(self.store, bound);
+        // The table itself is a binding of the loop's: a `return` out of the body
+        // releases what the walk had not reached, and so does the end of the loop.
+        self.scopes.push(Scope { locals: vec![set_local] });
+        self.scopes.push(Scope { locals: vec![Local(var)] });
+        let head = self.new_block();
+        let body_bb = self.new_block();
+        let step = self.new_block();
+        let exit = self.new_block();
+        self.terminate(Terminator::Goto(head));
+        self.switch_to(head);
+        let len = self.temp(usize_ty);
+        self.assign(len, Rvalue::Call { callee: Callee::Intrinsic(Intrinsic::BTreeLen), args: vec![block.clone()] });
+        let more = self.temp(Ty::Bool);
+        self.assign(more, Rvalue::Binary(BinOp::Lt, Operand::Copy(index), Operand::Copy(len)));
+        self.terminate(Terminator::Switch { cond: Operand::Copy(more), then_bb: body_bb, else_bb: exit });
+        self.switch_to(body_bb);
+        let elem = self.temp(bound);
+        self.assign(
+            elem,
+            Rvalue::Call { callee: Callee::Intrinsic(Intrinsic::BTreeKeyTake), args: vec![block, Operand::Copy(index)] },
+        );
+        self.assign(Local(var), Rvalue::Use(Operand::Copy(elem)));
+        if owns {
+            self.set_flag(Local(var), true);
+        }
+        let temps = self.temps.len();
+        self.loops.push(LoopTarget { label: label.clone(), head: step, exit, depth: self.scopes.len() - 1 });
+        self.lower_block(body, None)?;
+        self.loops.pop();
+        if self.open {
+            self.flush_temps_since(temps);
+            self.terminate(Terminator::Goto(step));
+        }
+        self.switch_to(step);
+        self.drop_local(Local(var));
+        self.assign(index, Rvalue::Binary(BinOp::Add, Operand::Copy(index), Operand::Int(1, usize_ty)));
+        self.terminate(Terminator::Goto(head));
+        self.switch_to(exit);
+        self.drop_local(set_local);
+        self.scopes.pop();
+        self.scopes.pop();
+        Ok(Operand::Unit)
+    }
+
     /// The ring's block out of an expression: the value behind the borrow a
     /// `&VecDeque` receiver is, read at the deque's own type. A `Read` place
     /// already carries the dereference the checker put there.
@@ -6754,7 +7056,10 @@ impl Builder<'_> {
     /// runtime's logical index — `busty_deque_at` maps it through the ring's
     /// head — so a wrapped ring is walked in order and nothing here knows the
     /// capacity.
-    fn lower_for_deque(&mut self, var: u32, deque: &TExpr, label: Option<String>, body: &TBlock) -> Result<Operand, ()> {
+    fn lower_for_deque(&mut self, var: u32, deque: &TExpr, label: Option<String>, body: &TBlock, by_value: bool) -> Result<Operand, ()> {
+        if by_value {
+            return self.lower_for_deque_value(var, deque, label, body);
+        }
         let block = self.deque_block_expr(deque)?;
         let usize_ty = Ty::Int(IntTy::Usize);
         let index = self.temp(usize_ty);
@@ -6792,6 +7097,63 @@ impl Builder<'_> {
         self.assign(index, Rvalue::Binary(BinOp::Add, Operand::Copy(index), Operand::Int(1, usize_ty)));
         self.terminate(Terminator::Goto(head));
         self.switch_to(exit);
+        Ok(Operand::Unit)
+    }
+
+    /// `for v in deque` by value: rustc's `IntoIterator for VecDeque<T>`, one turn
+    /// per element front to back. The ring moves into a temporary of the loop's own
+    /// and each turn loads the element at the runtime's logical index — so a
+    /// wrapped ring is walked in order and nothing here knows the capacity. An
+    /// element in the ring owns nothing, so the copy is the whole of what the
+    /// binding takes; the ring itself is released exactly once, at the loop's end
+    /// and on the way out of the frame.
+    fn lower_for_deque_value(&mut self, var: u32, deque: &TExpr, label: Option<String>, body: &TBlock) -> Result<Operand, ()> {
+        let value = self.lower_expr(deque)?;
+        let deque_local = self.temp(deque.ty);
+        self.assign(deque_local, Rvalue::Use(value));
+        self.set_flag(deque_local, true);
+        let ring = TExpr { ty: deque.ty, span: deque.span, kind: TExprKind::Local(deque_local.0) };
+        let block = self.deque_block_expr(&ring)?;
+        let usize_ty = Ty::Int(IntTy::Usize);
+        let index = self.temp(usize_ty);
+        self.assign(index, Rvalue::Use(Operand::Int(0, usize_ty)));
+        self.scopes.push(Scope { locals: vec![deque_local] });
+        self.scopes.push(Scope { locals: vec![Local(var)] });
+        let head = self.new_block();
+        let body_bb = self.new_block();
+        let step = self.new_block();
+        let exit = self.new_block();
+        self.terminate(Terminator::Goto(head));
+        self.switch_to(head);
+        let len = self.temp(usize_ty);
+        self.assign(len, Rvalue::Call { callee: Callee::Intrinsic(Intrinsic::DequeLen), args: vec![block.clone()] });
+        let more = self.temp(Ty::Bool);
+        self.assign(more, Rvalue::Binary(BinOp::Lt, Operand::Copy(index), Operand::Copy(len)));
+        self.terminate(Terminator::Switch { cond: Operand::Copy(more), then_bb: body_bb, else_bb: exit });
+        self.switch_to(body_bb);
+        let var_ty = self.mir.locals.get(var as usize).copied().unwrap_or(Ty::Unit);
+        let elem = self.temp(var_ty);
+        self.assign(
+            elem,
+            Rvalue::Call { callee: Callee::Intrinsic(Intrinsic::DequeTake), args: vec![block, Operand::Copy(index)] },
+        );
+        self.assign(Local(var), Rvalue::Use(Operand::Copy(elem)));
+        let temps = self.temps.len();
+        self.loops.push(LoopTarget { label: label.clone(), head: step, exit, depth: self.scopes.len() - 1 });
+        self.lower_block(body, None)?;
+        self.loops.pop();
+        if self.open {
+            self.flush_temps_since(temps);
+            self.terminate(Terminator::Goto(step));
+        }
+        self.switch_to(step);
+        self.drop_local(Local(var));
+        self.assign(index, Rvalue::Binary(BinOp::Add, Operand::Copy(index), Operand::Int(1, usize_ty)));
+        self.terminate(Terminator::Goto(head));
+        self.switch_to(exit);
+        self.drop_local(deque_local);
+        self.scopes.pop();
+        self.scopes.pop();
         Ok(Operand::Unit)
     }
 
@@ -8024,6 +8386,8 @@ pub fn borrow_check(mir: &mut MirBody, diags: &mut Diags) -> bool {
                                 Callee::Ptr(operand) | Callee::Closure(operand) => read.extend(operand_local(operand)),
                                 Callee::Println(_)
                                 | Callee::Panic(_)
+                                | Callee::PanicFrame
+                                | Callee::PanicNote
                                 | Callee::Func(_)
                                 | Callee::Intrinsic(_)
                                 | Callee::Vtable { .. } => {}
@@ -8159,6 +8523,7 @@ pub fn borrow_check(mir: &mut MirBody, diags: &mut Diags) -> bool {
                         }
                         Rvalue::StrToString(operand) | Rvalue::CowView(operand) | Rvalue::StrTrim { base: operand, .. } | Rvalue::CowIntoOwned(operand) => read.extend(operand_local(operand)),
                         Rvalue::StrTest { base, pat, .. } => { read.extend(operand_local(base)); read.extend(operand_local(pat)); }
+                        Rvalue::StrTestBy { base, pred, .. } => { read.extend(operand_local(base)); read.extend(operand_local(pred)); }
                         Rvalue::BTreeNew { .. } => {}
                         Rvalue::BTreeInsert { map, key, value } => {
                             read.push(map.local);

@@ -4808,18 +4808,18 @@ fn clone_into(&self, target: &mut String) {
 *target = String::from(self);
 }
 }
-/// `impl ToOwned for String`: rustc's answer is `Self`, and the value it
-/// writes is this build's `String` copy — which is what a `String` already
-/// is, one owned buffer. It stays in this module rather than in a block of
-/// its own: the demand closure reads calls, and `self.clone()` is a method
-/// call on a named receiver, so this body no longer turns the scalar rows on
-/// for a crate that cannot reach it.
-impl ToOwned for String {
-type Owned = String;
-fn to_owned(&self) -> String {
+/// `impl<T: Clone> ToOwned for T`: rustc's blanket impl, and the only one for
+/// sized types — `impl ToOwned for String` would overlap it. It is what makes
+/// `x.to_owned()` on any `Clone` value answer the value's own type: a `&u8`
+/// owns a `u8`, a `&String` owns a `String`, and a `&T` in a body bounded by
+/// `T: Clone` owns whatever the instantiation supplied. The body is the clone
+/// this build already lowers for every type it clones.
+impl<T: Clone> ToOwned for T {
+type Owned = T;
+fn to_owned(&self) -> T {
 self.clone()
 }
-fn clone_into(&self, target: &mut String) {
+fn clone_into(&self, target: &mut T) {
 *target = self.clone();
 }
 }
@@ -5900,6 +5900,19 @@ impl Session {
                 .flatten()
                 .map(|body| body.resident_bytes())
                 .sum::<u64>()
+    }
+
+    /// Fill in the place every run-time check reports. MIR records where a check
+    /// sits, and this phase holds the file names and the line map: a panic's frame
+    /// names `<file>:<line>:<col>`, which is a thing only the driver can spell.
+    pub fn resolve_panic_sites(&self, mir: &mut busty_mir::MirBody) {
+        for index in 0..mir.panics.len() {
+            let at = self.locate(mir.panics[index].at);
+            let text = format!("{}:{}:{}", at.file_name, at.line_start, at.column_start);
+            let place = mir.literals.len() as u32;
+            mir.literals.push(busty_mir::Literal::text(&text));
+            mir.panics[index].place = Some(place);
+        }
     }
 
     /// A span as a file name and a 1-based line and column pair.
@@ -7150,6 +7163,7 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
         if !busty_mir::borrow_check(&mut mir, &mut s.diags) {
             return finish(s, inv, input_path.as_deref());
         }
+        s.resolve_panic_sites(&mut mir);
         if position == 0 {
             s.stamps.stamp(Phase::BorrowCheck, &s.store, &s.preludes());
         }
@@ -7169,6 +7183,7 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
             if !busty_mir::borrow_check(&mut closure_mir, &mut s.diags) {
                 return finish(s, inv, input_path.as_deref());
             }
+            s.resolve_panic_sites(&mut closure_mir);
             closure_bodies.push((closure, closure_mir));
         }
         // Every instantiation this body asked for is a def of its own, and one whose

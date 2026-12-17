@@ -109,17 +109,23 @@ def text(payload, cap=CAPTURE):
     return shown if len(payload) <= cap else shown + "…(%d bytes)" % len(payload)
 
 
+# `thread 'main' (4055) panicked at …`: the id is the thread's, and the main
+# thread's is the process's, so two runs never print the same bytes.
+THREAD_ID = re.compile(r"^(thread '[^']*') \(\d+\)( panicked at )")
+
+
 def first_line(payload):
     """The first line that says something, because a panic's first line is empty.
 
-    A Rust panic writes `\nthread 'main' panicked at …`, so the literally first
-    line of a program that printed correct output and then aborted is the empty
-    string -- which agrees with a program that did not panic at all. Skipping
-    blank lines is what makes this rule see #1138's shape.
+    A Rust panic writes `\nthread 'main' (<tid>) panicked at …`, so the literally
+    first line of a program that printed correct output and then aborted is the
+    empty string -- which agrees with a program that did not panic at all. Skipping
+    blank lines is what makes this rule see #1138's shape, and the thread id is
+    masked because a frame's place is what a reader compares, not the run's id.
     """
     for line in (payload or b"").split(b"\n"):
         if line.strip():
-            return text(line, 400)
+            return THREAD_ID.sub(r"\1 (<tid>)\2", text(line, 400))
     return ""
 
 

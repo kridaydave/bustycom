@@ -1496,6 +1496,15 @@ Result::Ok(value) => value,
 Result::Err(_) => __busty_panic(),
 }
 }
+// `unwrap_err` is `unwrap`'s mirror: the `Err` payload, and a panic on the
+// `Ok` side. rustc's own body is that pair of arms, so writing it here is the
+// same rule read the other way rather than a second mechanism.
+pub fn unwrap_err(self) -> E {
+match self {
+Result::Err(error) => error,
+Result::Ok(_) => __busty_panic(),
+}
+}
 }
 fn __busty_panic<T>() -> T {
 loop {}
@@ -6050,7 +6059,11 @@ pub fn names_scalar_rows<'a>(texts: impl Iterator<Item = &'a str>) -> bool {
     // `self.replace(T::default())`. That is a closure over what is spliced, not a
     // word this list can hold — it lives in `fragment_bodies_reach_scalar_rows`, and
     // naming `Cell` here was the special case it replaced.
-    keys.iter().any(|key| words.contains(key))
+    // `to_owned` is `ToOwned`'s blanket impl, whose own bound asks `Clone` of the
+    // instantiation: a crate that writes the call and no `Clone` reaches the rows
+    // through that bound, so the word keeps them even though the rows declare no
+    // `to_owned`. `clone_into` is the same impl's second member.
+    keys.iter().any(|key| words.contains(key)) || words.contains("to_owned") || words.contains("clone_into")
 }
 
 /// Whether the crate reaches the atomics, by any spelling: an `Atomic*` type, the
