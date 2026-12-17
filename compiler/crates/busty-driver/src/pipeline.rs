@@ -3056,8 +3056,8 @@ fn next_back(&mut self) -> Option<Self::Item>;
 }
 "#;
 
-/// `core::iter::{Map, Cloned, Flatten}`: the three adaptors a crate may name as a
-/// *type*, spliced only for a crate that writes one of them.
+/// `core::iter::{Map, Cloned, Copied, Flatten}`: the four adaptors a crate may
+/// name as a *type*, spliced only for a crate that writes one of them.
 ///
 /// `clap_builder` holds `Map<Flatten<vec::IntoIter<Vec<AnyValue>>>, fn(AnyValue) ->
 /// T>` in a struct field and steps it with `next()`/`next_back()`, so the names have
@@ -3080,6 +3080,10 @@ pub struct Map<I, F> {
 /// `core::iter::Cloned`: rustc's `cloned` adapter, a walk over `&T` items that
 /// hands `T`.
 pub struct Cloned<I> {
+}
+/// `core::iter::Copied`: rustc's `copied` adapter, a walk over `&T` items that
+/// hands `T` where the element is copyable rather than cloneable.
+pub struct Copied<I> {
 }
 /// `core::iter::Flatten`: rustc's `flatten` adapter, a walk whose item is itself a
 /// sequence, handing that sequence's elements.
@@ -4484,8 +4488,8 @@ pub(crate) struct Floor {
     /// 40 paired reps (8/40 negative) and two floor rows in the phase stamps; the
     /// splice takes both back.
     pub exact_size: bool,
-    /// `core::iter::{Map, Cloned, Flatten}`, the three adaptors a crate may name as
-    /// a type: `clap_builder` holds one in a struct field, and no crate that does
+    /// `core::iter::{Map, Cloned, Copied, Flatten}`, the four adaptors a crate may
+    /// name as a type: a crate holds one in a struct field, and no crate that does
     /// not write one of the names parses them.
     pub iter_adaptors: bool,
     /// `alloc::vec::IntoIter`, the owned walk of a vector: only a crate that writes
