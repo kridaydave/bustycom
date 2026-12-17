@@ -124,7 +124,7 @@ pub fn declarations(intrinsic: Intrinsic) -> &'static [&'static str] {
         Intrinsic::EnvVar => &["getenv", "strlen"],
         Intrinsic::EnvVarOs => &["getenv", "strlen", "malloc", "llvm.memcpy"],
         Intrinsic::ArgsOs => &["malloc", "strlen", "llvm.memcpy"],
-        Intrinsic::SplitNext | Intrinsic::SplitPredNext => &[],
+        Intrinsic::SplitNext | Intrinsic::SplitPredNext | Intrinsic::LinesNext => &[],
         // `StrCmp` clamps the `memcmp` to the shorter of the two with `llvm.umin`.
         Intrinsic::StrEq | Intrinsic::StrCmp => &["memcmp", "llvm.umin"],
         Intrinsic::StrParseInt => &[],
@@ -1329,6 +1329,115 @@ pub fn emit(
             let built = option_of_str(ir, temps, &opt, &format!("%{start}"), &format!("%{size}"));
             ir.push_str(&format!("  store {opt} {built}, ptr %l{}\n", dest.0));
             ir.push_str(&format!("  br label %{join}\n"));
+            ir.push_str(&format!("{join}:\n"));
+            Ok(())
+        }
+        Intrinsic::LinesNext => {
+            // `Lines::next`: the `'\n'`-terminated segments of the walked text,
+            // with a trailing `'\r'` dropped and nothing answered after a final
+            // separator. The cursor only ever moves forward, and a cursor at or
+            // past the end is exhausted: it sits one past the last separator it
+            // consumed, so the segment after it would be empty and rustc's
+            // `lines` does not answer one. The `SplitNext` walk below compares a
+            // separator's own UTF-8 bytes; this one compares the one byte `'\n'`
+            // is, which is why the two are separate emitters.
+            let opt = item.llvm(dest_ty);
+            let reference = operand_ty(item, &args[0]).ok_or("a lines iterator with no type")?;
+            let base = pointer_arg(item, args, 0, temps, ir)?;
+            let text_at = field_pointer(item, reference, 0, &base, temps, ir)?;
+            let text = load_field_word(ir, temps, &text_at, 0);
+            let text_len = load_field_word(ir, temps, &text_at, 1);
+            let at_at = field_pointer(item, reference, 1, &base, temps, ir)?;
+            let at = temps.next();
+            ir.push_str(&format!("  %{at} = load i64, ptr {at_at}\n"));
+            let cursor = temps.slot("i64");
+            ir.push_str(&format!("  store i64 %{at}, ptr %{cursor}\n"));
+            let (none, head, more, tail, found, empty, strip, have_strip, join) = (
+                temps.label(),
+                temps.label(),
+                temps.label(),
+                temps.label(),
+                temps.label(),
+                temps.label(),
+                temps.label(),
+                temps.label(),
+                temps.label(),
+            );
+            let exhausted = temps.next();
+            ir.push_str(&format!("  %{exhausted} = icmp uge i64 %{at}, {text_len}\n"));
+            ir.push_str(&format!("  br i1 %{exhausted}, label %{none}, label %{head}\n"));
+            ir.push_str(&format!("{none}:\n"));
+            ir.push_str(&format!("  store {opt} zeroinitializer, ptr %l{}\n", dest.0));
+            ir.push_str(&format!("  br label %{join}\n"));
+            // The walk: one byte at a time until the text ends or the byte is a
+            // newline. `here` is the cursor in its slot, so the loop has one entry
+            // and one back edge.
+            ir.push_str(&format!("{head}:\n"));
+            let here = temps.next();
+            ir.push_str(&format!("  %{here} = load i64, ptr %{cursor}\n"));
+            let past = temps.next();
+            ir.push_str(&format!("  %{past} = icmp uge i64 %{here}, {text_len}\n"));
+            ir.push_str(&format!("  br i1 %{past}, label %{tail}, label %{found}\n"));
+            ir.push_str(&format!("{found}:\n"));
+            let byte_at = temps.next();
+            ir.push_str(&format!("  %{byte_at} = getelementptr i8, ptr {text}, i64 %{here}\n"));
+            let byte = temps.next();
+            ir.push_str(&format!("  %{byte} = load i8, ptr %{byte_at}\n"));
+            let newline = temps.next();
+            ir.push_str(&format!("  %{newline} = icmp eq i8 %{byte}, 10\n"));
+            let step = temps.next();
+            ir.push_str(&format!("  %{step} = add i64 %{here}, 1\n"));
+            ir.push_str(&format!("  store i64 %{step}, ptr %{cursor}\n"));
+            ir.push_str(&format!("  br i1 %{newline}, label %{more}, label %{head}\n"));
+            // A separator found: the segment is `at..here`, its cursor moving to
+            // one past the separator. An empty segment — two separators in a row —
+            // has no byte to strip and is answered as it stands.
+            ir.push_str(&format!("{more}:\n"));
+            let next_at = temps.next();
+            ir.push_str(&format!("  %{next_at} = add i64 %{here}, 1\n"));
+            ir.push_str(&format!("  store i64 %{next_at}, ptr {at_at}\n"));
+            let empty_segment = temps.next();
+            ir.push_str(&format!("  %{empty_segment} = icmp eq i64 %{here}, %{at}\n"));
+            ir.push_str(&format!("  br i1 %{empty_segment}, label %{empty}, label %{have_strip}\n"));
+            ir.push_str(&format!("{have_strip}:\n"));
+            let last_at = temps.next();
+            ir.push_str(&format!("  %{last_at} = sub i64 %{here}, 1\n"));
+            let last_ptr = temps.next();
+            ir.push_str(&format!("  %{last_ptr} = getelementptr i8, ptr {text}, i64 %{last_at}\n"));
+            let last = temps.next();
+            ir.push_str(&format!("  %{last} = load i8, ptr %{last_ptr}\n"));
+            let carriage = temps.next();
+            ir.push_str(&format!("  %{carriage} = icmp eq i8 %{last}, 13\n"));
+            ir.push_str(&format!("  br i1 %{carriage}, label %{strip}, label %{empty}\n"));
+            ir.push_str(&format!("{strip}:\n"));
+            let stripped = temps.next();
+            ir.push_str(&format!("  %{stripped} = sub i64 %{here}, 1\n"));
+            let start_ptr = temps.next();
+            ir.push_str(&format!("  %{start_ptr} = getelementptr i8, ptr {text}, i64 %{at}\n"));
+            let size = temps.next();
+            ir.push_str(&format!("  %{size} = sub i64 %{stripped}, %{at}\n"));
+            let built = option_of_str(ir, temps, &opt, &format!("%{start_ptr}"), &format!("%{size}"));
+            ir.push_str(&format!("  store {opt} {built}, ptr %l{}\n", dest.0));
+            ir.push_str(&format!("  br label %{join}\n"));
+            ir.push_str(&format!("{empty}:\n"));
+            let plain_ptr = temps.next();
+            ir.push_str(&format!("  %{plain_ptr} = getelementptr i8, ptr {text}, i64 %{at}\n"));
+            let plain_size = temps.next();
+            ir.push_str(&format!("  %{plain_size} = sub i64 %{here}, %{at}\n"));
+            let plain = option_of_str(ir, temps, &opt, &format!("%{plain_ptr}"), &format!("%{plain_size}"));
+            ir.push_str(&format!("  store {opt} {plain}, ptr %l{}\n", dest.0));
+            ir.push_str(&format!("  br label %{join}\n"));
+            // No separator left: the rest of the text is the last line, and the
+            // cursor is left past the end so the next call answers `None` rather
+            // than the empty segment `Split` would answer here. Nothing is
+            // stripped: rustc drops a `'\r'` only from a line a `'\n'` ended, so
+            // `"x\r".lines()` is the one line `"x\r"` — a carriage return with no
+            // line feed after it is the line's own last byte.
+            ir.push_str(&format!("{tail}:\n"));
+            let after = temps.next();
+            ir.push_str(&format!("  %{after} = add i64 {text_len}, 1\n"));
+            ir.push_str(&format!("  store i64 %{after}, ptr {at_at}\n"));
+            ir.push_str(&format!("  br label %{empty}\n"));
             ir.push_str(&format!("{join}:\n"));
             Ok(())
         }

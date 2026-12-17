@@ -730,6 +730,10 @@ pub enum Intrinsic {
     /// at this formatter — the flag `Arguments` carries and `Write::write_fmt`
     /// answers with `Result::Err`.
     Failed,
+    /// `Lines::next(&mut self) -> Option<&str>`: the line up to the next `'\n'`,
+    /// with a trailing `'\r'` dropped and no segment answered past a final
+    /// separator. Appended after `Failed` so no existing id moves.
+    LinesNext,
 }
 
 impl Intrinsic {
@@ -936,6 +940,7 @@ impl Intrinsic {
             139 => Intrinsic::BTreeKeyTake,
             140 => Intrinsic::BTreeValTake,
             141 => Intrinsic::DequeTake,
+            144 => Intrinsic::LinesNext,
             // `101` and `102` are `CellGet` and `CellSet`'s enum positions, and no
             // code maps them: `from_code` answers `None` there, as it did before
             // the spec leaves were appended, because a `Cell` call is lowered from
@@ -989,6 +994,9 @@ pub struct Prelude {
     /// `std::str::SplitBy`: what `split(predicate)` answers, carrying the
     /// predicate as a function pointer beside the walked text.
     pub split_by: DefId,
+    /// `std::str::Lines`: what `lines()` answers — the text and a byte cursor,
+    /// its `next` walking `'\n'`-terminated segments.
+    pub lines: DefId,
     /// `std::iter::once`: the one-item vector a build script chains with, and a
     /// call the checker rewrites rather than a body it checks.
     pub iter_once: DefId,

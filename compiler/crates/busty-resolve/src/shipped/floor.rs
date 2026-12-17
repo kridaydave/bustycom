@@ -157,7 +157,7 @@ const FLOOR_MIRRORS: &[(&str, &str, &[&str])] = &[
         &["AddrParseError", "IpAddr", "Ipv4Addr", "Ipv6Addr", "SocketAddr", "SocketAddrV4", "SocketAddrV6"],
     ),
     ("std::panic", "core::panic", &["Location"]),
-    ("std::str", "core::str", &["Split", "from_utf8"]),
+    ("std::str", "core::str", &["Split", "Lines", "from_utf8"]),
     // `slice::from_raw_parts` and `slice::Iter` are `core::slice`'s in rustc and
     // re-exported at `std::slice`, and a crate spells whichever it imports —
     // `anyhow` writes `use core::slice;` and `ryu` writes `std::slice` under
@@ -181,7 +181,7 @@ const FLOOR_MIRRORS: &[(&str, &str, &[&str])] = &[
     // names the module that holds the item rather than the one that will.
     ("std::io", "core::str", &["Utf8Error"]),
     ("core::str", "alloc::str", &["CharIndices", "Chars", "FromStr"]),
-    ("std::str", "alloc::str", &["Split", "from_utf8", "from_utf8_unchecked"]),
+    ("std::str", "alloc::str", &["Split", "Lines", "from_utf8", "from_utf8_unchecked"]),
     ("std::io", "alloc::str", &["Utf8Error"]),
     ("std::ffi", "alloc::ffi", &["NulError"]),
     // `Display`, `Formatter` and `Result` are the three `alloc::fmt` names the
