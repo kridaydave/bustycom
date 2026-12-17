@@ -814,7 +814,7 @@ pub enum TExprKind {
     /// `d.iter()`: a borrow of the ring, which a `for` loop walks front to back.
     DequeIter { deque: TPlace, deque_ty: Ty },
     /// `for v in &deque { body }`: one turn per element, front to back.
-    ForDeque { var: LocalId, deque: Box<TExpr>, label: Option<String>, body: TBlock },
+    ForDeque { var: LocalId, deque: Box<TExpr>, label: Option<String>, body: TBlock, by_value: bool },
     /// `s.insert(v)`: `true` when the value was not there.
     BTreeSetInsert { set: TPlace, set_ty: Ty, elem: Box<TExpr> },
     /// `s.contains(&v)`.
@@ -2591,7 +2591,7 @@ fn shift_expr(expr: &mut TExpr) {
             shift_expr(additional);
         }
         TExprKind::DequeIter { deque, .. } => shift_place(deque),
-        TExprKind::ForDeque { label: _, var, deque, body } => {
+        TExprKind::ForDeque { label: _, var, deque, body, .. } => {
             shift_local(var);
             shift_expr(deque);
             shift_block(body);
@@ -26748,13 +26748,25 @@ self.is_place(base)
         value: &TExpr,
         span: Span,
     ) -> Result<Option<TExpr>, ()> {
+        // A deque walked by value: rustc's `IntoIterator for VecDeque<T>` moves the
+        // ring into the loop and hands each element out front to back. The value is
+        // its own walk — there is no place to read from, because the ring goes to
+        // the loop — so the arm is taken on the type alone.
+        let by_value = match &value.kind {
+            TExprKind::Borrow { .. } | TExprKind::DequeIter { .. } => false,
+            _ => matches!(self.representative(value.ty), Ty::Adt(def) if matches!(self.res.builtin_kind(def), Some((busty_store::BuiltinKind::VecDeque, _)))),
+        };
         let (place, def) = match &value.kind {
             TExprKind::Borrow { place, .. } => match self.representative(value.ty) {
-                Ty::Ref { def, .. } => (place.clone(), def),
+                Ty::Ref { def, .. } => (Some(place.clone()), def),
                 _ => return Ok(None),
             },
             TExprKind::DequeIter { deque, deque_ty } => match self.representative(*deque_ty) {
-                Ty::Adt(def) => (deque.clone(), def),
+                Ty::Adt(def) => (Some(deque.clone()), def),
+                _ => return Ok(None),
+            },
+            _ if by_value => match self.representative(value.ty) {
+                Ty::Adt(def) => (None, def),
                 _ => return Ok(None),
             },
             _ => return Ok(None),
@@ -26768,19 +26780,28 @@ self.is_place(base)
         };
         let Some(elem) = self.deque_elem(elem_ty, span) else { return Err(()) };
         let (var_ty, by_ref) = match elem {
+            // A by-value walk hands the element over: there is no borrow of the
+            // ring's storage for the body to read, because the ring belongs to the
+            // loop and the element is a copy of bytes nobody owns.
+            _ if by_value => (elem.ty(self.store), false),
             ElemTy::Adt(def) => (Ty::Ref { def, mutable: false }, true),
             ElemTy::Str => (Ty::Str, true),
             ElemTy::Bytes => (Ty::Slice { elem: ElemTy::Int(IntTy::U8), mutable: false }, true),
             other => (Ty::PrimRef { elem: other, mutable: false }, true),
         };
         let var = self.open_loop_binding(binding, var_ty, span, by_ref);
+        let deque = match place {
+            Some(place) => TExpr { ty: Ty::Adt(def), span: value.span, kind: TExprKind::Read { place } },
+            None => value.clone(),
+        };
         Ok(Some(TExpr {
             ty: Ty::Unit,
             span,
             kind: TExprKind::ForDeque {label: None, 
                 var,
-                deque: Box::new(TExpr { ty: Ty::Adt(def), span: value.span, kind: TExprKind::Read { place } }),
+                deque: Box::new(deque),
                 body: TBlock { stmts: Vec::new(), tail: None, ty: Ty::Unit, diverges: false },
+                by_value,
             },
         }))
     }
@@ -27001,6 +27022,41 @@ self.is_place(base)
             },
             _ => None,
         }
+    }
+
+    /// `for (k, v) in map`: rustc's `IntoIterator for BTreeMap<K, V>`, every entry
+    /// moved out of the table in key order. Both names bind by value — a `String`
+    /// key owns its buffer here, where the borrowed walk hands out a `&str` view of
+    /// it — so the table gives each key away exactly once and its own release takes
+    /// back only what the loop never reached.
+    fn for_over_btree_by_value(
+        &mut self,
+        iter: &ExprTree,
+        binding: &Option<(String, Span, bool)>,
+        second: &(String, Span, bool),
+        span: Span,
+    ) -> Result<Option<TExprKind>, ()> {
+        // The question is asked on a rolled-back probe because the iterable is read
+        // again by the walk itself: a map bound to a name must not be moved twice.
+        let probed = self.probe_rolled_back(|checker| checker.check_expr(iter, None));
+        let Ok(probed) = probed else { return Ok(None) };
+        let Ty::Adt(def) = self.representative(probed.ty) else { return Ok(None) };
+        let Some((busty_store::BuiltinKind::BTreeMap, params)) = self.res.builtin_kind(def) else {
+            return Ok(None);
+        };
+        let (Some(&key), Some(&value)) = (params.first(), params.get(1)) else {
+            refusal(self.diags, span, "a `BTreeMap` instantiation with no key or no value");
+            return Err(());
+        };
+        let iterable = self.check_expr(iter, None)?;
+        let key_var = self.open_loop_binding(binding, key, span, false);
+        let value_var = self.open_loop_binding(&Some(second.clone()), value, span, false);
+        Ok(Some(TExprKind::ForBTree {label: None,
+            key_var,
+            value_var,
+            map: Box::new(iterable),
+            body: TBlock { stmts: Vec::new(), tail: None, ty: Ty::Unit, diverges: false },
+        }))
     }
 
     /// `for (k, v) in &map` and `for (k, v) in map.iter()`: a table is the one
@@ -27468,6 +27524,8 @@ self.is_place(base)
                 pair_kind
             } else if let Some(pair_kind) = self.for_over_map_pair(iter, binding, second, span)? {
                 pair_kind
+            } else if let Some(pair_kind) = self.for_over_btree_by_value(iter, binding, second, span)? {
+                pair_kind
             } else {
                 // A pair in the head is not a table's privilege. rustc's loop binds
                 // the item to one name and the head becomes the `match` arm over it,
@@ -27633,6 +27691,14 @@ self.is_place(base)
                     _ => None,
                 }
                 .filter(|(_, def)| matches!(self.res.builtin_kind(*def), Some((busty_store::BuiltinKind::BTreeSet, _))));
+                // `for v in set` by value: rustc's `IntoIterator for BTreeSet<T>`
+                // moves each element out of the table in key order. The binding owns
+                // what it is handed, so the table's slots are emptied as the walk
+                // passes and what the loop never reached is released with the table.
+                let owned_set = match self.representative(slice.ty) {
+                    Ty::Adt(def) if matches!(self.res.builtin_kind(def), Some((busty_store::BuiltinKind::BTreeSet, _))) => Some(def),
+                    _ => None,
+                };
                 // `for i in r` where `r` holds a range value: rustc's `Range<i32>` is
                 // an `Iterator`, so the loop walks the counter the range names — the
                 // same walk `0..4` in the `in` position builds, read out of the
@@ -27669,6 +27735,21 @@ self.is_place(base)
                     TExprKind::ForBTreeSet {label: None, 
                         var,
                         set: Box::new(walk),
+                        body: TBlock { stmts: Vec::new(), tail: None, ty: Ty::Unit, diverges: false },
+                    }
+                } else if let Some(def) = owned_set {
+                    let Some((busty_store::BuiltinKind::BTreeSet, params)) = self.res.builtin_kind(def) else {
+                        refusal(self.diags, span, "a `BTreeSet` instantiation that did not close");
+                        return Err(());
+                    };
+                    let Some(&elem) = params.first() else {
+                        refusal(self.diags, span, "a `BTreeSet` instantiation with no element");
+                        return Err(());
+                    };
+                    let var = self.open_loop_binding(binding, elem, span, false);
+                    TExprKind::ForBTreeSet {label: None, 
+                        var,
+                        set: Box::new(slice),
                         body: TBlock { stmts: Vec::new(), tail: None, ty: Ty::Unit, diverges: false },
                     }
                 } else if let Some(walk) = value_walk {
