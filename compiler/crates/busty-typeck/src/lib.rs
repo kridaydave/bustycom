@@ -10189,6 +10189,15 @@ self.is_place(base)
     fn comparable_by_impl(&self, left: Ty, right: Ty) -> bool {
         let left = self.representative(left);
         let right = self.representative(right);
+        // A `Cow` of bytes is admitted for every pair it can be one side of, and
+        // the pair table lives in `comparison_call`: rustc has `PartialEq` between
+        // two `Cow<[u8]>` and between one and the `&[u8]` it views, and no impl for
+        // the reverse or for a text or scalar on the other side, which is `E0277`
+        // and not "the operator does not apply". A crate's own
+        // `impl PartialEq<Cow<[u8]>> for MyType` is the impl lookup's, below.
+        if (self.cow_bytes(left) || self.cow_bytes(right)) && !self.operand_impl_exists(left, right) {
+            return true;
+        }
         match (left, right) {
             (Ty::Str, Ty::Str) | (Ty::Str, Ty::String) | (Ty::String, Ty::Str) | (Ty::String, Ty::String) => true,
             // Two slices of a byte-comparable element are compared by their bytes,
@@ -10314,12 +10323,76 @@ self.is_place(base)
     ) -> Option<Result<(Ty, TExprKind), ()>> {
         let left_ty = self.representative(left.ty());
         let right_ty = self.representative(right.ty());
+        // A `Cow<[u8]>` compares with another `Cow<[u8]>` and with the `&[u8]` it
+        // views. The answer is the byte run whichever half of the `Cow` is live,
+        // which is the walk a slice pair takes: two words, and `memcmp` under a
+        // length check. Where rustc's table has no impl — the reverse
+        // `&[u8] == Cow<[u8]>`, a text on the other side, a scalar — the code is
+        // its `E0277` and the sentence is this build's; where rustc does have one
+        // this build cannot answer yet (`Vec<u8>`, a fixed array of bytes, a
+        // `Cow` of one) the refusal names that gap instead, because telling a
+        // reader the library has no impl there would be false.
+        if (self.cow_bytes(left_ty) || self.cow_bytes(right_ty)) && !self.operand_impl_exists(left_ty, right_ty) {
+            let left_bytes = self.cow_bytes(left_ty);
+            let right_bytes = self.cow_bytes(right_ty);
+            let right_run = matches!(
+                right_ty,
+                Ty::Slice { elem: ElemTy::Int(IntTy::U8), .. }
+            );
+            if !(left_bytes && (right_bytes || right_run)) {
+                let other = match left_bytes {
+                    true => right_ty,
+                    false => left_ty,
+                };
+                if byte_container(other) || self.cow_of_byte_array(other) {
+                    refusal(
+                        self.diags,
+                        span,
+                        &format!(
+                            "a comparison between `{}` and `{}` (this build compares a `Cow` of bytes with another `Cow` of bytes or with the `&[u8]` it views)",
+                            self.cow_name(left_ty),
+                            self.cow_name(right_ty)
+                        ),
+                    );
+                    return Some(Err(()));
+                }
+                let message = format!(
+                    "can't compare `{}` with `{}`: the standard library has no `{}` impl for that pair",
+                    self.cow_name(left_ty),
+                    self.cow_name(right_ty),
+                    if matches!(op, BinOp::Eq | BinOp::Ne) { "PartialEq" } else { "PartialOrd" }
+                );
+                self.diags.error(Code::BAD_OPERATOR_OPERAND, span, message);
+                return Some(Err(()));
+            }
+            if !matches!(op, BinOp::Eq | BinOp::Ne) {
+                refusal(
+                    self.diags,
+                    span,
+                    &format!(
+                        "an ordering comparison between `{}` and `{}` (this build compares that pair for equality only)",
+                        self.cow_name(left_ty),
+                        self.cow_name(right_ty)
+                    ),
+                );
+                return Some(Err(()));
+            }
+            let left = self.byte_cow_operand(span, left);
+            let right = match right_bytes {
+                true => self.byte_cow_operand(span, right),
+                false => right.value(right_ty, span),
+            };
+            // The same `memcmp`-under-a-length-check walk a `&str` pair is:
+            // `StrEq` reads two `{ptr, len}` pairs and the bytes' meaning is the
+            // caller's, so a byte run needs no second instruction.
+            return Some(Ok(self.text_comparison(op, left, right, span)));
+        }
         // A `Cow<str>` on either side is `Cow`'s own `PartialEq`: the two texts
         // compared, with no declared `eq` this build can call. The pair table has
         // already refused the shapes rustc has no impl for (`c == &OsStr`), and an
-        // ordering is left to the caller's refusal by name. A `Cow` under any other
-        // argument (`Cow<[u8]>`) is refused here rather than told it has no
-        // `PartialEq` impl, which is a claim about the library and not true.
+        // ordering is left to the caller's refusal by name. The byte form of the
+        // same comparison (`Cow<[u8]>`) is answered above, so a `Cow` reaching
+        // here carries text on at least one side.
         let text_side = |this: &Self, ty: Ty| this.is_cow(ty) || this.text_kind_of(ty).is_some();
         if matches!(op, BinOp::Eq | BinOp::Ne)
             && (self.is_cow(left_ty) || self.is_cow(right_ty))
@@ -34074,21 +34147,64 @@ self.is_place(base)
         Some(Ok(TExpr { ty, span, kind: TExprKind::HashSetNew { elem } }))
     }
 
-    /// Whether `ty` is a `Cow` of text: the one `B` this build lays out
-    /// (`crate::__busty_alloc_crate`'s `Cow<'a, B: ?Sized>` with a text
-    /// argument), for a type that may still be an open application in a body.
+    /// Whether `ty` is a `Cow` of text (`crate::__busty_alloc_crate`'s
+    /// `Cow<'a, B: ?Sized>` with a text argument), for a type that may still be
+    /// an open application in a body. The other laid-out `B` is `[u8]`, which
+    /// `cow_bytes` answers.
     fn cow_text(&self, ty: Ty) -> bool {
         let Some(cow) = self.res.builtins.cow else { return false };
         let Some((template, args)) = self.res.decompose(self.representative(ty)) else { return false };
         template == cow && args.len() == 1 && self.representative(args[0]).is_text()
     }
 
-    /// Whether `ty` is a `Cow` of anything at all — `Cow<[u8]>` is a `Cow` this
-    /// build does not compare, and naming that is not the same as naming a
+    /// Whether `ty` is a `Cow` of anything at all — `Cow<str>` and `Cow<[u8]>` are
+    /// the two this build lays out, and naming a `Cow` is not the same as naming a
     /// missing `PartialEq`.
     fn is_cow(&self, ty: Ty) -> bool {
         let Some(cow) = self.res.builtins.cow else { return false };
         self.res.decompose(self.representative(ty)).is_some_and(|(template, _)| template == cow)
+    }
+
+    /// Whether `ty` is a `Cow` of bytes: `Cow<'a, [u8]>`, the second `B` this
+    /// build lays out. Its layout is the text one's — the borrowed half is the
+    /// same two words whatever `B` is, and the owned half is the same buffer — so
+    /// a pair of them compares as the byte run the live half names.
+    fn cow_bytes(&self, ty: Ty) -> bool {
+        let Some(cow) = self.res.builtins.cow else { return false };
+        let Some((template, args)) = self.res.decompose(self.representative(ty)) else { return false };
+        template == cow
+            && args.len() == 1
+            && matches!(self.representative(args[0]), Ty::Slice { elem: ElemTy::Int(IntTy::U8), .. })
+    }
+
+    /// Whether `ty` is a `Cow` of a fixed byte array (`Cow<[u8; N]>`): rustc reads
+    /// a pair with a `Cow<[u8]>` through `[u8]: PartialEq<[u8; N]>`, which this
+    /// build has no two-word view for — a `&[u8; N]` is one word — so the refusal
+    /// names the gap rather than the library.
+    fn cow_of_byte_array(&self, ty: Ty) -> bool {
+        let Some(cow) = self.res.builtins.cow else { return false };
+        let Some((template, args)) = self.res.decompose(self.representative(ty)) else { return false };
+        template == cow
+            && args.len() == 1
+            && matches!(self.representative(args[0]), Ty::Array { elem: ElemTy::Int(IntTy::U8), .. })
+    }
+
+    /// How a `Cow` reads in a comparison's refusal: `Cow<[u8]>` rather than the
+    /// template's name alone, because `shown` names an instantiation by its
+    /// template and "a comparison between `Cow` and `Cow`" does not say which
+    /// two. `str` and a bare slice spell as rustc spells them.
+    fn cow_name(&self, ty: Ty) -> String {
+        let Some((template, args)) = self.res.decompose(self.representative(ty)) else {
+            return self.shown(ty);
+        };
+        if self.res.builtins.cow != Some(template) || args.len() != 1 {
+            return self.shown(ty);
+        }
+        let arg = match self.representative(args[0]) {
+            Ty::Slice { elem, .. } => format!("[{}]", self.shown(elem.ty(self.store))),
+            other => self.shown(other),
+        };
+        format!("Cow<{arg}>")
     }
 
     /// The text view of a `Cow<str>` place: the two words `as_ref` answers, built
@@ -34111,6 +34227,20 @@ self.is_place(base)
             }
         } else {
             operand.text(span)
+        }
+    }
+
+    /// A comparison operand as the byte run it compares as: a `Cow<[u8]>` is the
+    /// two words of whichever half is live, which is the same `{ptr, len}` pair a
+    /// `&[u8]` operand already is.
+    fn byte_cow_operand(&mut self, span: Span, operand: ComparisonOperand) -> TExpr {
+        let ty = Ty::Slice { elem: ElemTy::Int(IntTy::U8), mutable: false };
+        match operand {
+            ComparisonOperand::Place(place, cow) => {
+                let value = TExpr { ty: cow, span, kind: TExprKind::Read { place } };
+                TExpr { ty, span, kind: TExprKind::CowView { value: Box::new(value) } }
+            }
+            ComparisonOperand::Value(expr, _) => TExpr { ty, span, kind: TExprKind::CowView { value: Box::new(expr) } },
         }
     }
 
@@ -39193,6 +39323,16 @@ self.function_item_of(segments)
 /// this build would have to call.
 fn byte_comparable(elem: ElemTy) -> bool {
     matches!(elem, ElemTy::Int(IntTy::U8) | ElemTy::Int(IntTy::I8) | ElemTy::Bool | ElemTy::Bytes)
+}
+
+/// A container of bytes this build compares a `Cow<[u8]>` against: rustc has an
+/// `impl` for each (`Vec<u8>`, `[u8; N]`), so a refusal here is this build's gap
+/// and not the library's missing impl — the two are said differently.
+fn byte_container(ty: Ty) -> bool {
+    matches!(
+        ty,
+        Ty::Vec { elem: ElemTy::Int(IntTy::U8) } | Ty::Array { elem: ElemTy::Int(IntTy::U8), .. }
+    )
 }
 
 /// Whether a slice element is *ordered* correctly by the unsigned byte order a
