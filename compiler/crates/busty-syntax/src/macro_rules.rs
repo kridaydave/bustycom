@@ -10,9 +10,12 @@
 //! What it implements, and what it does not:
 //!
 //! - **Fragments**: `expr`, `ty`, `ident`, `pat`, `literal`, `tt`, `path`,
-//!   `lifetime`, `item` and `meta`. Every other specifier (`stmt`, `block`, `vis`)
+//!   `lifetime`, `item`, `meta`, `vis` and `block`. Every other specifier (`stmt`)
 //!   is refused by name when the definition is first used, never silently
-//!   matched as something it is not.
+//!   matched as something it is not. A `vis` is the one fragment that matches
+//!   nothing at all, so rustc restricts what may follow it and so does this
+//!   module: `($v:vis = 1)` is refused, as rustc refuses it, rather than matched
+//!   with an empty visibility.
 //! - **Repetition**: `$( … )*`, `$( … )+` and `$( … )?`, with an optional
 //!   separator token and nested to any depth. A trailing separator is rejected
 //!   exactly as rustc rejects it; the idiom for allowing one is `$(,)?` after the
@@ -82,6 +85,14 @@ pub enum Fragment {
     /// One attribute's contents: `cfg(…)`, `doc = "…"`, `inline`. `serde`'s
     /// `forwarded_impl!` takes `$(#[$attr:meta])*` and writes the attributes back.
     Meta,
+    /// A visibility qualifier, which may be *nothing at all*: `pub`, `pub(crate)`,
+    /// `pub(self)`, `pub(super)`, `pub(in path)`, or no tokens. `syn`'s
+    /// `Visibility` also reads a bare `crate` — the 2015 spelling — which rustc's
+    /// fragment does not in this edition, so the check is written out here.
+    Vis,
+    /// One brace-delimited block and only that: `$b:block` matches a `{ … }` group,
+    /// never a bare `unsafe`/`const` in front of one, which is what rustc matches.
+    Block,
 }
 
 impl Fragment {
@@ -97,15 +108,37 @@ impl Fragment {
             "lifetime" => Fragment::Lifetime,
             "item" => Fragment::Item,
             "meta" => Fragment::Meta,
+            "vis" => Fragment::Vis,
+            "block" => Fragment::Block,
             _ => return None,
         })
+    }
+
+    /// The specifier as a matcher writes it, for a diagnostic that quotes one.
+    fn named_as(self) -> &'static str {
+        match self {
+            Fragment::Expr => "expr",
+            Fragment::Ty => "ty",
+            Fragment::Ident => "ident",
+            Fragment::Pat => "pat",
+            Fragment::Literal => "literal",
+            Fragment::Tt => "tt",
+            Fragment::Path => "path",
+            Fragment::Lifetime => "lifetime",
+            Fragment::Item => "item",
+            Fragment::Meta => "meta",
+            Fragment::Vis => "vis",
+            Fragment::Block => "block",
+        }
     }
 
     /// Whether these tokens are one of this fragment, parsed the way the front
     /// end will parse them once they are transcribed.
     fn accepts(self, tokens: &[TokenTree]) -> bool {
+        // A `vis` is the one fragment that matches nothing at all: `$v:vis` takes
+        // the empty visibility of a private item.
         if tokens.is_empty() {
-            return false;
+            return self == Fragment::Vis;
         }
         match self {
             // One token tree. A lifetime is lexed as `'` and its name, two tokens,
@@ -121,6 +154,10 @@ impl Fragment {
             },
             Fragment::Lifetime => {
                 matches!(tokens, [TokenTree::Punct(p), TokenTree::Ident(_)] if p.as_char() == '\'')
+            }
+            Fragment::Vis => is_visibility(tokens),
+            Fragment::Block => {
+                matches!(tokens, [TokenTree::Group(group)] if group.delimiter() == Delimiter::Brace)
             }
             Fragment::Expr | Fragment::Ty | Fragment::Pat | Fragment::Path | Fragment::Item | Fragment::Meta => {
                 let stream: TokenStream = tokens.iter().cloned().collect();
@@ -148,6 +185,37 @@ impl Fragment {
 /// matches as a single token tree even though the lexer writes two.
 fn is_one_lifetime(tokens: &[TokenTree]) -> bool {
     matches!(tokens, [TokenTree::Punct(tick), TokenTree::Ident(_)] if tick.as_char() == '\'')
+}
+
+/// Whether these tokens are a visibility qualifier, **including the empty one**:
+/// `pub`, `pub(crate)`, `pub(self)`, `pub(super)`, `pub(in path)`, or nothing.
+///
+/// rustc's fragment reads a `vis` with its item parser, so the spellings that are
+/// not a visibility at all are the ones to refuse: a bare `crate` (the 2015
+/// spelling, which `syn::Visibility` still reads as `pub(crate)`), `pub()`,
+/// `pub(x)` and `pub(in)`.
+fn is_visibility(tokens: &[TokenTree]) -> bool {
+    match tokens {
+        [] => true,
+        [TokenTree::Ident(keyword)] => keyword == "pub",
+        [TokenTree::Ident(keyword), TokenTree::Group(group)] => {
+            keyword == "pub"
+                && group.delimiter() == Delimiter::Parenthesis
+                && is_restricted_visibility(&group.stream().into_iter().collect::<Vec<_>>())
+        }
+        _ => false,
+    }
+}
+
+/// The inside of `pub( … )`: `crate`, `self`, `super`, or `in` and a path.
+fn is_restricted_visibility(inside: &[TokenTree]) -> bool {
+    match inside {
+        [TokenTree::Ident(scope)] => matches!(scope.to_string().as_str(), "crate" | "self" | "super"),
+        [TokenTree::Ident(in_word), path @ ..] => {
+            in_word == "in" && syn::parse2::<syn::Path>(path.iter().cloned().collect()).is_ok()
+        }
+        _ => false,
+    }
 }
 
 /// `*`, `+` or `?`.
@@ -349,10 +417,13 @@ fn read_arms(tokens: TokenStream) -> Result<Vec<Arm>, String> {
                 at += 1;
             }
         }
+        let written = format!("${{{}}}", matcher.to_string());
+        let matcher = matcher_sequence(matcher.stream())?;
+        check_vis_follow(&matcher)?;
         arms.push(Arm {
-            matcher: matcher_sequence(matcher.stream())?,
+            matcher,
             transcriber: transcriber_sequence(transcriber.stream())?,
-            written: format!("${{{}}}", matcher.to_string()),
+            written,
         });
     }
     Ok(arms)
@@ -387,7 +458,7 @@ fn matcher_sequence(stream: TokenStream) -> Result<Vec<Matcher>, String> {
                         };
                         let kind = Fragment::named(&kind.to_string()).ok_or_else(|| {
                             format!(
-                                "the fragment specifier `{}` of `${name}:{}` is not implemented in this build; it reads `expr`, `ty`, `ident`, `pat`, `literal`, `tt`, `path`, `lifetime`, `item` and `meta`",
+                                "the fragment specifier `{}` of `${name}:{}` is not implemented in this build; it reads `expr`, `ty`, `ident`, `pat`, `literal`, `tt`, `path`, `lifetime`, `item`, `meta`, `vis` and `block`",
                                 kind, kind
                             )
                         })?;
@@ -422,6 +493,79 @@ fn matcher_sequence(stream: TokenStream) -> Result<Vec<Matcher>, String> {
         }
     }
     Ok(items)
+}
+
+/// rustc's follow rule for a `vis` fragment. A visibility may match *nothing*, so
+/// the token written after it is what tells the matcher where the fragment ends;
+/// rustc therefore allows only a `,`, an identifier or something that can begin a
+/// type there, and refuses a definition that writes anything else. `($v:vis = 1)`
+/// is a definition error in rustc, not a matcher that binds an empty visibility and
+/// then matches `= 1`, and this build refuses it for the same reason rather than
+/// match it as something rustc never matches.
+///
+/// A repetition after the `vis` is judged by what follows the repetition — rustc's
+/// own answer for `$v:vis $(pub)* 1` names the `1`, not the `pub` — and a `vis`
+/// that ends its sequence (or its group) is followed by nothing and is fine.
+fn check_vis_follow(items: &[Matcher]) -> Result<(), String> {
+    for (at, item) in items.iter().enumerate() {
+        match item {
+            Matcher::Fragment { name, kind: Fragment::Vis } => {
+                let mut after = at + 1;
+                while let Some(Matcher::Repeat { .. }) = items.get(after) {
+                    after += 1;
+                }
+                let Some(next) = items.get(after) else { continue };
+                if !can_follow_vis(next) {
+                    return Err(format!(
+                        "the fragment specifier `vis` of `${name}:vis` is followed by {}, which is not allowed for `vis` fragments; \
+                         allowed there are: `,`, an ident or a type",
+                        written_matcher(next)
+                    ));
+                }
+            }
+            Matcher::Group { items, .. } | Matcher::Repeat { items, .. } => check_vis_follow(items)?,
+            Matcher::Fragment { .. } | Matcher::Token(_) => {}
+        }
+    }
+    Ok(())
+}
+
+/// Whether the matcher element written after a `$v:vis` is one rustc allows there.
+fn can_follow_vis(next: &Matcher) -> bool {
+    match next {
+        // A fragment is allowed when it can be a type or a name: rustc reads
+        // `$v:vis $t:ty`, `$v:vis $i:ident` and `$v:vis $p:path`, and refuses
+        // `$v:vis $e:expr`, `$v:vis $p:pat`, `$v:vis $l:literal` and a second
+        // `$v2:vis`.
+        Matcher::Fragment { kind, .. } => matches!(kind, Fragment::Ty | Fragment::Ident | Fragment::Path),
+        // `(T)` and `[T]` begin a type; `{ … }` does not.
+        Matcher::Group { delim, .. } => matches!(delim, Delimiter::Parenthesis | Delimiter::Bracket),
+        // Any identifier, keywords included: `pub`, `crate`, `fn`, `str`, `struct`.
+        Matcher::Token(TokenTree::Ident(_)) => true,
+        // `,` and the punctuation a type begins with: `&T`, `*const T`,
+        // `<T as A>::B`, `!`, `?Sized`, `::T`, and a lifetime (`'a` is `'` and its
+        // name). A lone `:` is not `::` and is refused, as are `=`, `+`, `;`, `|`,
+        // `#`, `-` and `..`.
+        Matcher::Token(TokenTree::Punct(p)) => match p.as_char() {
+            ',' | '&' | '*' | '<' | '!' | '?' | '\'' => true,
+            ':' => p.spacing() == Spacing::Joint,
+            _ => false,
+        },
+        Matcher::Token(TokenTree::Literal(_)) | Matcher::Token(TokenTree::Group(_)) => false,
+        // A repetition is skipped over before this is asked: what a `vis` in front
+        // of one is followed by is the token after the repetition.
+        Matcher::Repeat { .. } => true,
+    }
+}
+
+/// A matcher element as a diagnostic quotes it.
+fn written_matcher(item: &Matcher) -> String {
+    match item {
+        Matcher::Token(token) => format!("`{token}`"),
+        Matcher::Fragment { name, kind } => format!("`${name}:{}`", kind.named_as()),
+        Matcher::Group { .. } => "a delimited group".to_owned(),
+        Matcher::Repeat { .. } => "a repetition".to_owned(),
+    }
 }
 
 fn transcriber_sequence(stream: TokenStream) -> Result<Vec<Transcriber>, String> {
@@ -663,10 +807,25 @@ fn match_from(
                 Fragment::Tt | Fragment::Ident => vec![pos + 1],
                 Fragment::Lifetime => vec![pos + 2],
                 Fragment::Literal => vec![pos + 2, pos + 1],
+                // One brace group, and only one: a `{}` group is where a `block`
+                // begins and ends, so there is no other length to try.
+                Fragment::Block => vec![pos + 1],
+                // A visibility is tried longest first — rustc reads `pub(crate)` as
+                // one `vis` and never backtracks — and the empty match comes last,
+                // which is the private item's visibility.
+                Fragment::Vis => {
+                    let mut ends = candidate_ends(rest, tokens, pos, follow.clone());
+                    ends.push(pos);
+                    ends
+                }
                 _ => candidate_ends(rest, tokens, pos, follow.clone()),
             };
             for end in ends {
-                if end > tokens.len() || end <= pos || !kind.accepts(&tokens[pos..end]) {
+                // Every fragment but a `vis` takes at least one token tree.
+                if end > tokens.len() || end < pos || (end == pos && *kind != Fragment::Vis) {
+                    continue;
+                }
+                if !kind.accepts(&tokens[pos..end]) {
                     continue;
                 }
                 let mut bound = bindings.clone();
