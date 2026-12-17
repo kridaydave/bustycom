@@ -7501,16 +7501,18 @@ fn ty_src(ty: &syn::Type, cfg: Option<&CfgSet>) -> TySrc {
                 // One name applied to arguments is `App`. A qualified name applied
                 // to arguments (`a::B<i32>`, `std::io::Result<()>`) is the same
                 // shape with the whole path as the name, resolved from the module
-                // the item is declared in. A leading `::` names an external root
-                // this build does not walk from an argument list, so it stays a
-                // refusal.
-                if path.path.leading_colon.is_some() && path.path.segments.len() != 1 {
-                    return TySrc::Unsupported(format!("the type `{}`", quote::quote!(#ty)));
-                }
-                let name = if path.path.segments.len() == 1 {
+                // the item is declared in. A leading `::` keeps its root in the
+                // name, exactly as a bare absolute path keeps it in its segments:
+                // a `$crate` path expands to `::dep::…`, and it names the crate,
+                // not a module of the caller's that shares the name.
+                let name = if path.path.segments.len() == 1 && path.path.leading_colon.is_none() {
                     name
                 } else {
-                    path.path.segments.iter().map(|segment| segment.ident.to_string()).collect::<Vec<_>>().join("::")
+                    let joined = path.path.segments.iter().map(|segment| segment.ident.to_string()).collect::<Vec<_>>().join("::");
+                    match path.path.leading_colon.is_some() {
+                        true => format!("::{joined}"),
+                        false => joined,
+                    }
                 };
                 return TySrc::App { name, args };
             }

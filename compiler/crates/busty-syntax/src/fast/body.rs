@@ -2850,16 +2850,18 @@ impl<'a> Parser<'a> {
             // shape as a bare one, with the whole path as the name: this is
             // what the item-signature parser keeps for the same spelling, and
             // resolution walks it from the module the body is in. A leading
-            // `::` names an external root this build does not walk from an
-            // argument list, so it stays a refusal.
-            if !args.is_empty() && !(leading && segments.len() != 1) {
-                let name = match segments.len() {
-                    1 => segments[0].clone(),
-                    _ => segments.join("::"),
-                };
+            // `::` is kept in the name as the root marker `pattern_path`
+            // pushes, so a `$crate` path expanding to `::dep::A<u8>` names the
+            // crate rather than a module of the caller's that shares the name.
+            let name = match (leading, segments.len()) {
+                (true, _) => format!("::{}", segments[1..].join("::")),
+                (false, 1) => segments[0].clone(),
+                (false, _) => segments.join("::"),
+            };
+            if !args.is_empty() {
                 return Ok(TySrc::App { name, args });
             }
-            return Ok(TySrc::Unsupported(format!("the type `{}`", segments.join("::"))));
+            return Ok(TySrc::Unsupported(format!("the type `{name}`")));
         }
         if segments.len() == 1 && !leading {
             return Ok(named_ty(&segments[0]));

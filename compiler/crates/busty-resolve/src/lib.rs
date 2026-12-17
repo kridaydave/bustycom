@@ -10200,6 +10200,28 @@ pub fn resolve_leaf(
     Err(PathError { code: Code::UNRESOLVED_IMPORT, message: format!("unresolved import `{}`", written.join("::")) })
 }
 
+/// The segments a `TySrc::App`'s name walks, in the form [`Resolution::item_path`]
+/// takes: a leading `::` is its own first segment, the marker every other path in
+/// this tree carries (`TySrc::Path` keeps the same one, and `start` reads either
+/// as the crate root).
+///
+/// A name applied to arguments is stored as the source wrote it, so an absolute
+/// application — `::serde_core::__private::Result<…>`, which is how `$crate`
+/// expands in a dependency's macro — has to start at the crate that name spells
+/// rather than at a module of the caller's that happens to share it.
+pub fn app_name_segments(name: &str) -> Vec<String> {
+    let (leading, rest) = match name.strip_prefix("::") {
+        Some(rest) => (true, rest),
+        None => (false, name),
+    };
+    let mut segments = Vec::with_capacity(rest.matches("::").count() + 2);
+    if leading {
+        segments.push("::".to_owned());
+    }
+    segments.extend(rest.split("::").map(str::to_owned));
+    segments
+}
+
 /// Whether `use <module>::<last>;` names one of the three collection types this
 /// build provides as builtins, in the module that really carries it.
 /// The builtin a written *type path* names, when the path is the one rustc's own
@@ -10277,8 +10299,7 @@ pub fn builtin_type_spelling(res: &Resolution, store: &Store, from: ModuleId, na
     if !name.contains("::") {
         return None;
     }
-    let segments: Vec<String> = name.split("::").map(str::to_owned).collect();
-    builtin_type_path(res, store, from, &segments)
+    builtin_type_path(res, store, from, &app_name_segments(name))
 }
 
 fn export_scope(res: &Resolution, from: ModuleId, vis: &Vis) -> Result<ModuleId, PathError> {
@@ -13455,7 +13476,7 @@ fn default_applies_generic_alias(
     let head: Vec<String> = match src {
         S::Named(name) => vec![name.clone()],
         S::Path(segments) => segments.clone(),
-        S::App { name, .. } => name.split("::").map(str::to_owned).collect(),
+        S::App { name, .. } => app_name_segments(name),
         _ => return false,
     };
     let def = if head.len() == 1 {
@@ -16170,14 +16191,20 @@ fn ty_of(
             }
             // A qualified name applied to arguments (`std::io::Result<()>`) is
             // resolved by its path from the module the item is declared in; a bare
-            // name from the module's own type namespace.
+            // name from the module's own type namespace. An absolute name starts
+            // at the crate it writes, as the bare absolute path does.
             let resolved = if name.contains("::") {
-                let segments: Vec<String> = name.split("::").map(str::to_owned).collect();
+                let segments = app_name_segments(name);
                 // `std::vec::IntoIter` and `std::iter::{Map, Cloned, Flatten}`: the
                 // spellings rustc answers through a module this floor does not
-                // carry as a walk. The def they name goes through the same
-                // instantiation this arm gives every other application.
-                if let Some(def) = shipped_iterator_path(store, res, &segments) {
+                // carry as a walk, absolute or not — a leading `::` names the same
+                // crate the bare spelling does. The def they name goes through the
+                // same instantiation this arm gives every other application.
+                let bare: &[String] = match segments.first().map(String::as_str) {
+                    Some("::") => &segments[1..],
+                    _ => &segments,
+                };
+                if let Some(def) = shipped_iterator_path(store, res, bare) {
                     Some(def)
                 } else {
                     match res.item_path(store, module, &segments, false, Namespace::Type, span) {
@@ -17663,13 +17690,13 @@ fn written_type_def(store: &Store, res: &Resolution, module: ModuleId, ty: &TySr
     match ty {
         TySrc::Named(name) => res.lookup_type(store, module, name),
         TySrc::Path(segments) => res.item_path(store, module, segments, false, Namespace::Type, span).ok(),
-        TySrc::App { name, .. } => match name.split("::").count() {
-            1 => res.lookup_type(store, module, name),
-            _ => {
-                let segments: Vec<String> = name.split("::").map(str::to_owned).collect();
-                res.item_path(store, module, &segments, false, Namespace::Type, span).ok()
+        TySrc::App { name, .. } => {
+            let segments = app_name_segments(name);
+            match segments.len() {
+                1 => res.lookup_type(store, module, &segments[0]),
+                _ => res.item_path(store, module, &segments, false, Namespace::Type, span).ok(),
             }
-        },
+        }
         _ => None,
     }
 }
