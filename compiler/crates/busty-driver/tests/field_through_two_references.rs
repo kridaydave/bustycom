@@ -217,3 +217,79 @@ fn the_llvm_text_arm_reads_the_generic_fields() {
     assert_eq!(run(&dir), GENERIC_EXPECTED, "the LLVM text arm printed the wrong fields");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The same read off a **binding** rather than a parameter, which was an internal
+/// error rather than a refusal until #1303 settled a reference row monomorphisation
+/// left open.
+///
+/// A local `&&T` is `PrimRef` over an `ElemTy::RefTo` row, and when `T` was a generic
+/// instantiation that row still held the application at codegen, so the encoder met a
+/// dereference it had no type for: `BUSTY001 code generation for def N is not possible
+/// in this build: a dereference of a &{struct}`. A refusal is a statement about what
+/// the build does not do; a `BUSTY001` is the build saying it broke, on a program rustc
+/// runs. This test is the corpus case's compiler-lane twin, and it asserts values so a
+/// settle that reached only the scalar instantiation cannot pass it.
+const LOCAL_GENERIC: &str = r#"struct Pair<T> {
+    first: T,
+    second: T,
+}
+
+struct Inner {
+    x: u64,
+}
+
+fn main() {
+    let g = Pair { first: 10i64, second: 20i64 };
+    let r = &g;
+    let rr = &r;
+    println!("{} {}", (**rr).first, (**rr).second);
+
+    let h = Pair { first: Inner { x: 11 }, second: Inner { x: 21 } };
+    let hr = &h;
+    let hrr = &hr;
+    println!("{} {}", (**hrr).first.x, (**hrr).second.x);
+}
+"#;
+
+const LOCAL_GENERIC_EXPECTED: &str = "10 20\n11 21\n";
+
+fn build_local(dir: &std::path::Path, backend: Option<&str>) -> (bool, String) {
+    let file = dir.join("main.rs");
+    std::fs::write(&file, LOCAL_GENERIC).expect("the program");
+    let out = dir.join("out");
+    std::fs::create_dir_all(&out).expect("an output directory");
+    let mut command = Command::new(bustc());
+    command
+        .args(["--crate-name", "probe", "--edition=2021", "--crate-type", "bin", "--emit=link"])
+        .arg("--out-dir")
+        .arg(&out)
+        .arg(&file);
+    if let Some(backend) = backend {
+        command.env("BUSTY_BACKEND", backend);
+    }
+    let built = command.output().expect("bustc runs");
+    (built.status.success(), String::from_utf8_lossy(&built.stderr).into_owned())
+}
+
+#[test]
+fn a_local_reference_to_a_reference_of_a_generic_reads_its_fields() {
+    let dir = scratch("local-generic-native");
+    let (ok, stderr) = build_local(&dir, None);
+    assert!(ok, "the native backend did not compile the program:\n{stderr}");
+    assert!(!stderr.contains("BUSTY001"), "the build broke rather than answering:\n{stderr}");
+    assert_eq!(run(&dir), LOCAL_GENERIC_EXPECTED, "the native backend printed the wrong fields");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_llvm_text_arm_reads_a_local_generic_binding() {
+    let dir = scratch("local-generic-llvm");
+    let (ok, stderr) = build_local(&dir, Some("llvm"));
+    if !ok && (stderr.contains("no LLVM IR assembler found") || stderr.contains("the `llvm` feature")) {
+        eprintln!("no LLVM assembler on this host, so the LLVM backend's text was not exercised:\n{stderr}");
+        return;
+    }
+    assert!(ok, "the LLVM text arm did not compile the program:\n{stderr}");
+    assert_eq!(run(&dir), LOCAL_GENERIC_EXPECTED, "the LLVM text arm printed the wrong fields");
+    let _ = std::fs::remove_dir_all(&dir);
+}
