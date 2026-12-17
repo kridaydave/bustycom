@@ -11737,7 +11737,11 @@ pub fn register(
                         GenericParam {
                             name: "Self".to_owned(),
                             bounds: Vec::new(),
-                            markers: Vec::new(),
+                            // `trait T` declares `Self: ?Sized`: a provided method then
+                            // answers on an unsized subject (`impl T for str {}` and
+                            // `"ab".f()`), which a `Sized` `Self` refused as `E0277` on
+                            // a program rustc runs.
+                            markers: vec!["?Sized".to_owned()],
                             call: None,
                             assoc: Vec::new(),
                             applied: Vec::new(),
@@ -13651,7 +13655,13 @@ fn generic_params(
         all.push(GenericParam {
             name: "Self".to_owned(),
             bounds: Vec::new(),
-            markers: Vec::new(),
+            // `trait T` declares `Self: ?Sized`, and that is what makes a provided
+            // method answerable on an unsized subject: `trait T { fn f(&self) -> usize
+            // { 2 } } impl T for str {}` then `"ab".f()` calls the declaration's body
+            // with `Self = str`, which a `Sized` `Self` refused as `E0277` — rustc
+            // runs it and prints `2`. A by-value `self` over an unsized subject is a
+            // different rule and stays refused where rustc refuses it.
+            markers: vec!["?Sized".to_owned()],
             call: None,
             assoc: Vec::new(),
             applied: Vec::new(),
