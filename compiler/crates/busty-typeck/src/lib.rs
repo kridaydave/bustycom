@@ -204,9 +204,8 @@ const UNIMPLEMENTED_OPTION_METHODS: [&str; 15] = [
     "copied",
 ];
 
-const UNIMPLEMENTED_VEC_METHODS: [&str; 10] = [
+const UNIMPLEMENTED_VEC_METHODS: [&str; 9] = [
     "resize",
-    "drain",
     "split_off",
     "get_mut",
     "as_mut_slice",
@@ -708,6 +707,11 @@ pub enum TExprKind {
     /// ones it answers `true` for close up behind the walk, and the rest are
     /// released where they stand.
     VecRetain { base: TPlace, predicate: Box<TExpr>, elem: ElemTy },
+    /// `v.drain(..)`: every live element moves out, in order, and the length
+    /// becomes zero with the buffer still the vector's — rustc's documented "the
+    /// capacity of the vector is unchanged". What the call answers is the sequence
+    /// those elements are, read the way a materialised iterator is read.
+    VecDrain { base: TPlace, elem: ElemTy },
     /// `Some(value)`: the tag set and the payload written.
     Some(Box<TExpr>),
     /// `None`: the tag alone. The payload's type is the option's.
@@ -1113,6 +1117,10 @@ pub enum TFmtTarget {
     Sink { kind: i64, formatter: Ty, panic: bool },
     /// `&mut Formatter`, already checked.
     Writer(Box<TExpr>),
+    /// `format_args!`: a sink of its own — a buffer like `Sink { kind: 0 }` — whose
+    /// text becomes a `core::fmt::Arguments` together with whether a `Display` body
+    /// answered `Err` while the buffer was filled.
+    Args { formatter: Ty },
     /// `&mut W` where `W: core::fmt::Write` and not a `Formatter`: `write!(w, …)`
     /// over a crate's own sink. Each piece is formatted into a buffer of its own
     /// and handed to the sink's `write_str`, which is the granularity rustc's
@@ -2345,7 +2353,7 @@ fn shift_expr(expr: &mut TExpr) {
             match target {
                 TFmtTarget::Writer(writer) => shift_expr(writer),
                 TFmtTarget::WriteSink { writer, .. } => shift_expr(writer),
-                TFmtTarget::Sink { .. } => {}
+                TFmtTarget::Args { .. } | TFmtTarget::Sink { .. } => {}
             }
             for part in parts.iter_mut() {
                 match part {
@@ -2568,6 +2576,7 @@ fn shift_expr(expr: &mut TExpr) {
             shift_place(base);
             shift_expr(predicate);
         }
+        TExprKind::VecDrain { base, .. } => shift_place(base),
         TExprKind::OptionTag { value, .. } => shift_expr(value),
         TExprKind::OptionOrElse { option, closure } => {
             shift_expr(option);
@@ -3711,7 +3720,7 @@ fn container_method(name: &str, item: &str) -> Option<ContainerReceiver> {
         "Vec" => match item {
             "len" | "is_empty" | "capacity" | "as_slice" => Some(Shared),
             "push" | "pop" | "clear" | "reserve" | "truncate" | "insert" | "remove" | "retain"
-            | "dedup" => Some(Exclusive),
+            | "dedup" | "drain" => Some(Exclusive),
             _ => None,
         },
         "String" => match item {
@@ -17818,6 +17827,11 @@ self.is_place(base)
     /// for: the value is the one `Default` gives them, and it is a literal rather
     /// than a call, so it has no body to run and no side effects to place.
     ///
+    /// `Option` and `Vec` are here because the prelude carries rustc's two rows
+    /// for them (`None`, `Vec::new()`), so the value this answers is the value
+    /// `Default::default()` builds there — the two readings cannot disagree about
+    /// a payload's default.
+    ///
     /// `None` means the type's `Default` is a body this build cannot run — a
     /// user's `impl Default`, an aggregate — and the caller refuses by naming the
     /// type rather than inventing a zero value for it: a struct of the right shape
@@ -17835,6 +17849,8 @@ self.is_place(base)
                 TExprKind::StrToString(Box::new(TExpr { ty: Ty::Str, span, kind: TExprKind::Str(String::new()) })),
             ),
             Ty::Unit => (Ty::Unit, TExprKind::Unit),
+            Ty::Option { elem } => (Ty::Option { elem }, TExprKind::None { elem }),
+            Ty::Vec { elem } => (Ty::Vec { elem }, TExprKind::VecNew { elem, capacity: None }),
             _ => return None,
         };
         Some(TExpr { ty, span, kind })
@@ -19102,7 +19118,7 @@ self.is_place(base)
                 let arity = match name {
                     "push" => 1,
                     "len" | "capacity" | "pop" | "next_back" | "clear" | "is_empty" | "dedup" => 0,
-                    "reserve" | "truncate" | "remove" | "retain" => 1,
+                    "reserve" | "truncate" | "remove" | "retain" | "drain" => 1,
                     "swap" | "insert" => 2,
                     _ => usize::MAX,
                 };
@@ -19305,6 +19321,24 @@ self.is_place(base)
                             span,
                             kind: TExprKind::VecRetain { base: place, predicate: Box::new(predicate), elem },
                         });
+                    }
+                    // `v.drain(..)`: rustc's `drain` takes a range, and the one this
+                    // build lowers names every element — the form that leaves nothing
+                    // behind to shift. A narrower range keeps a tail that has to close
+                    // up behind the hole, which no call reaches yet, so it is refused
+                    // by name rather than drained as if it were the whole vector.
+                    "drain" => {
+                        writer(self)?;
+                        let whole = matches!(&args[0].kind, ExprKind::Range { start: None, end: None, .. });
+                        if !whole {
+                            refusal(
+                                self.diags,
+                                span,
+                                "`drain` of a range narrower than the whole vector (this build lowers `drain(..)`, which hands every element back and empties the vector)",
+                            );
+                            return Err(());
+                        }
+                        return Ok(TExpr { ty: Ty::Vec { elem }, span, kind: TExprKind::VecDrain { base: place, elem } });
                     }
                     "dedup" => {
                         writer(self)?;
@@ -19519,7 +19553,7 @@ self.is_place(base)
                         self.diags,
                         span,
                         &format!(
-                            "`unwrap_or_default` on a `Result` whose payload is `{}`: this build has no default value for that type, only for numbers, `bool`, `char`, `()` and text",
+                            "`unwrap_or_default` on a `Result` whose payload is `{}`: this build has no default it can build for that type, and a payload whose `Default` is a body is refused by name",
                             self.shown(ok_ty)
                         ),
                     );
@@ -20471,7 +20505,7 @@ self.is_place(base)
                             self.diags,
                             span,
                             &format!(
-                                "`unwrap_or_default` on an `Option` whose payload is `{}`: this build has no default value for that type, only for numbers, `bool`, `char`, `()` and text",
+                                "`unwrap_or_default` on an `Option` whose payload is `{}`: this build has no default it can build for that type, and a payload whose `Default` is a body is refused by name",
                                 self.shown(elem_ty)
                             ),
                         );
@@ -40217,6 +40251,18 @@ self.function_item_of(segments)
                         Ty::String,
                         TFmtTarget::Sink { kind: 0, formatter: Ty::Adt(formatter), panic: false },
                     ),
+                    // `format_args!` answers this build's `core::fmt::Arguments`,
+                    // which is the buffer's text and the one word the buffer cannot
+                    // carry on its own: whether an argument's own `fmt` body
+                    // answered `Err`. `fmt::write` hands that on as its `Result`
+                    // the way rustc's does.
+                    FmtTarget::Args => {
+                        let Some(arguments) = builtins.arguments else {
+                            refusal(self.diags, span, "`format_args!`, and this crate was built without its `core::fmt` floor");
+                            return Err(());
+                        };
+                        (Ty::Adt(arguments), TFmtTarget::Args { formatter: Ty::Adt(formatter) })
+                    }
                     FmtTarget::Writer(writer) => {
                         // A writer the program named is *borrowed*, as rustc
                         // autorefs it for `write_fmt`: checking it as a value
@@ -42064,6 +42110,7 @@ impl Finalize<'_> {
             TExprKind::VecTruncate { len, .. } => self.expr(len, false),
             TExprKind::VecDedup { .. } => {}
             TExprKind::VecRetain { predicate, .. } => self.expr(predicate, false),
+            TExprKind::VecDrain { .. } => {}
             TExprKind::DequeNew { capacity, .. } => {
                 if let Some(capacity) = capacity.as_mut() {
                     self.expr(capacity, false);
@@ -42389,7 +42436,7 @@ impl Finalize<'_> {
                 match target {
                     TFmtTarget::Writer(writer) => self.expr(writer, false),
                     TFmtTarget::WriteSink { writer, .. } => self.expr(writer, false),
-                    TFmtTarget::Sink { .. } => {}
+                    TFmtTarget::Args { .. } | TFmtTarget::Sink { .. } => {}
                 }
                 for part in parts.iter_mut() {
                     match part {
