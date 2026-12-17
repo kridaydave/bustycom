@@ -1007,8 +1007,12 @@ class GateTest(unittest.TestCase):
         """A key added to the artifact later must not fall silently out of `changed`."""
         with open(ARTIFACT, encoding="utf-8") as f:
             artifact = json.load(f)
+        # `promoted` is what this run did, not what it measured: it names the corpus cases
+        # the compiler outgrew and this write flipped in the same commit that raised
+        # `min_passed` over them. Two runs that promote differently already disagree in
+        # `subject` (the case headers are in the digest), so it is not a measurement field.
         run_only = {"host", "binary", "measured_at", "run_s", "notes", "gate", "ok", "problems", "changed",
-                    "reference", "stale", "mutations_caught"}
+                    "reference", "stale", "mutations_caught", "promoted"}
         unclassified = set(artifact) - set(conformance.MEASUREMENT) - run_only
         self.assertEqual(unclassified, set(),
                          "these artifact keys are neither compared by `same_measurement` nor named as a property "
