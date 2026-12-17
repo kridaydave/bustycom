@@ -14,9 +14,26 @@ the first was broken, and this is how the second is.
 So the run's own conformance record decides it. That record is what the lane's union
 gate wrote — `conformance-run-<sha>`, refused or not — and every problem in it must be
 one `--write` clears. A failing case, a count that fell, a shard that disagrees with
-its union, a record that names a case the corpus lost: refused, each one by name. A
-lane that died before writing a record at all is refused too, because an absent record
-cannot tell the drift apart from a tree that is red.
+its union, a record that names a case the corpus lost: refused, each one by name.
+
+**A run that wrote no record at all is the other half of the same loop, and it is the
+one that stopped the writer on 17 Dec.** The conformance lane only runs if the step
+before it passes, and on a master whose floor or corpus page lags its corpus the step
+before it is `check_derived.py --check`, which is red on exactly that. So the lane is
+skipped, so no record arrives, so the writer is refused, so the lag that reddens the
+step before it is the lag nothing can repair — the loop this file exists to break,
+one step further in. The evidence that the redness is the record, in that case, is the
+gate the writer runs itself: `check_derived.py --writer-input` accepts a tree whose
+floor rungs and corpus page are behind, because the writer's own next steps write
+them, and refuses a tree whose five files disagree with their generators in any other
+way. `--handed-gate` is that gate's exit code, so an absent record is admitted only
+on a tree this writer has gated and accepted, and a record that arrived is still
+judged on the record alone.
+
+What an absent record cannot tell — a lane that never ran for a reason that is not the
+record — is the same doubt a cancelled run's measurement carries, and it is stated in
+the pull request body rather than hidden: `--verdict-out` writes the word the publisher
+should use, `failure` when a record was read and `unrecorded` when it was not.
 
     ./scripts/derive_admit.py --record conformance-run.json
     {"admitted": true, "problems": [...]}
@@ -73,17 +90,40 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--record", default="conformance-run.json",
                     help="the conformance record the refusing run's `selftest` lane wrote")
+    ap.add_argument("--handed-gate", type=int, default=None,
+                    help="the exit code this writer's own `check_derived.py --writer-input` returned on the tree it "
+                         "was handed: with no record at all, that gate is the evidence the redness is the record "
+                         "the next steps rewrite")
+    ap.add_argument("--verdict-out",
+                    help="write the word the publisher should put in the pull request body: `failure` when a record "
+                         "was read, `unrecorded` when none arrived")
     ap.add_argument("--text", action="store_true", help="human output; JSON is the default")
     args = ap.parse_args(argv)
 
     failure = []
+    ground = "record"
     document, problems = load(args.record)
     if document is not None:
         admitted, problems = admit(document)
         failure = [] if admitted else problems
+    elif args.handed_gate == 0:
+        # No record arrived and this writer gated the tree itself. Both halves are
+        # needed: the gate is what says the tree's remaining redness is the record the
+        # next steps write, and its own exit code is what says it agreed.
+        admitted = True
+        ground = "handed-tree"
+        problems = ["no conformance record arrived, and `check_derived.py --writer-input` accepted the tree this "
+                    "writer was handed (exit 0): the redness is the record these steps rewrite"]
     else:
         admitted = False
+        if args.handed_gate is not None:
+            problems = problems + ["and `check_derived.py --writer-input` refused this tree (exit %d), so the "
+                                   "redness is not only the record" % args.handed_gate]
         failure = problems
+
+    if args.verdict_out:
+        with open(args.verdict_out, "w", encoding="utf-8") as f:
+            f.write("unrecorded\n" if ground == "handed-tree" else "failure\n")
 
     if args.text:
         for problem in problems:
@@ -92,7 +132,8 @@ def main(argv=None):
               if admitted else
               "the writer refuses this tree: its `selftest` failed on something `--write` does not clear")
     else:
-        print(json.dumps({"admitted": admitted, "problems": problems, "refused": failure}, indent=2))
+        print(json.dumps({"admitted": admitted, "ground": ground, "problems": problems,
+                          "refused": failure}, indent=2))
     return 0 if admitted else 2
 
 

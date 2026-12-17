@@ -3029,3 +3029,80 @@ class PromotionTest(unittest.TestCase):
         self.artifact["cases"][0]["rustc"] = {"status": "missing"}
         self.assertEqual(conformance.promote_outgrown(self.artifact, root=self.tree), [])
         self.assertIn('// kind = "refuse"', self.header())
+
+    PASS_CASE = ('// kind = "pass"\n'
+                 '// stdout = "y\\n"\n'
+                 '// exit = 0\n'
+                 '// ---\n'
+                 'fn main() { println!("y"); }\n')
+
+    def corpus_tree(self):
+        """One `refuse` row and one `pass` row, as a corpus of their own."""
+        corpus = os.path.join(self.tree, "corpus")
+        os.makedirs(os.path.join(corpus, "crate"))
+        for name, text in (("c.rs", self.CASE), ("d.rs", self.PASS_CASE)):
+            with open(os.path.join(corpus, "crate", name), "w", encoding="utf-8") as f:
+                f.write(text)
+        return corpus
+
+    def artifact_of(self, corpus, outgrown="c"):
+        """Every case of `corpus` as `measure()` leaves it, with one row the compiler outgrew."""
+        cases, digest = conformance.load_corpus(corpus)
+        rows = []
+        for case in cases:
+            row = {"case": case["path"], "category": case["category"], "kind": case["kind"],
+                   "verdict": "passed"}
+            if case["name"] == outgrown:
+                row.update(kind="refuse", promote=True,
+                           rustc={"status": "ran", "stdout": "one\n", "exit": 0})
+            rows.append(row)
+        return {"subject": {"corpus": conformance.repo_path(corpus), "cases": len(cases),
+                            "sha256": digest},
+                "compilers": {"rustc": "r", "bustc": "b"}, "notes": conformance.NOTES,
+                "totals": conformance.derive_totals(rows),
+                "categories": conformance.derive_categories(rows), "cases": rows}
+
+    def test_the_subject_follows_the_promotion_the_writer_made(self):
+        """The corpus a write publishes is the one it leaves, not the one it read.
+
+        A promotion rewrites a case file, so the digest `measure()` recorded no longer
+        describes the tree on disk, and `persist()`'s freshness check refused the write
+        over the digest the write itself had just changed — derive run 50038217178 read
+        `the corpus on disk is sha256 2fcd8f3c and the artifact describes df4454be`, and
+        the only act that repairs the record is the write that refused.
+        """
+        corpus = self.corpus_tree()
+        artifact = self.artifact_of(corpus)
+        measured = conformance.load_corpus(corpus)[1]
+        promoted = conformance.promote_outgrown(artifact, root=self.tree, corpus=corpus)
+        self.assertEqual(len(promoted), 1, promoted)
+        self.assertEqual(artifact["subject"]["sha256"], conformance.load_corpus(corpus)[1])
+        self.assertEqual(artifact["subject"]["cases"], 2)
+        self.assertNotEqual(artifact["subject"]["sha256"], measured,
+                            "the subject still describes the corpus this run measured")
+
+    def test_a_case_this_run_did_not_promote_still_refuses_the_write(self):
+        """A landing that moves the corpus under the measurement is not the writer's change.
+
+        The promotion is attributed, not assumed: the only paths the write may leave
+        different are the ones it promoted, or a run that measured one tree would
+        publish a record of another.
+        """
+        corpus = self.corpus_tree()
+        artifact = self.artifact_of(corpus)
+        stray = os.path.join(corpus, "crate", "d.rs")
+        real = conformance.rewrite_promoted_case
+
+        def rewrite(path, stdout, exit_code):
+            text = real(path, stdout, exit_code)
+            with open(stray, "w", encoding="utf-8") as f:
+                f.write(self.PASS_CASE.replace('"y\\n"', '"z\\n"'))
+            return text
+
+        conformance.rewrite_promoted_case = rewrite
+        try:
+            with self.assertRaises(conformance.CaseError) as caught:
+                conformance.promote_outgrown(artifact, root=self.tree, corpus=corpus)
+        finally:
+            conformance.rewrite_promoted_case = real
+        self.assertIn("changed under this write", str(caught.exception))

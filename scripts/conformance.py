@@ -1998,11 +1998,13 @@ def rewrite_promoted_case(path, stdout, exit_code):
         if key not in seen:
             raise CaseError("%s has no `%s` line to promote: a `refuse` row states one" % (path, key))
     out.extend(lines[end:])
+    rewritten = "".join(out)
     with open(path, "w", encoding="utf-8") as f:
-        f.write("".join(out))
+        f.write(rewritten)
+    return rewritten
 
 
-def promote_outgrown(artifact, root=ROOT):
+def promote_outgrown(artifact, root=ROOT, corpus=None):
     """Promote every `refuse` row this run found compiling and matching rustc.
 
     A `refuse` row the compiler outgrew is debt, not a result: the corpus says the surface
@@ -2015,16 +2017,32 @@ def promote_outgrown(artifact, root=ROOT):
 
     A row that stopped *matching* rustc is not promoted: `verdict()` only marks `promote`
     when the two arms agree, and everything else stays a failure for a person to resolve.
+
+    A promotion rewrites a case file, so the corpus is no longer the one `measure()` read,
+    and the writer's own freshness check then refused the write over the digest it had
+    just changed -- a standing loop, because the only act that repairs the record is the
+    write that refuses (derive run 50038217178: disk 2fcd8f3c, artifact df4454be, 2273
+    cases). `corpus` is the writer's answer to that and nothing more: the artifact's
+    subject is re-read after the promotions and published as the corpus the commit
+    carries, and a path that changed for any reason other than this run's promotions -- a
+    landing that moved the corpus underneath the measurement -- is refused by name rather
+    than published under a digest that would hide it.
     """
+    wanted = [row for row in artifact.get("cases") or [] if row.get("promote")]
+    if not wanted:
+        return []
+    before = {}
+    if corpus is not None:
+        before = {case["path"]: case["file_sha256"] for case in load_corpus(corpus)[0]}
     promoted = []
-    for row in artifact.get("cases") or []:
-        if not row.get("promote"):
-            continue
+    wrote = {}
+    for row in wanted:
         observation = row.get("rustc") or {}
         if observation.get("status") != "ran":
             continue
         path = os.path.join(root, row["case"])
-        rewrite_promoted_case(path, observation.get("stdout") or "", observation.get("exit") or 0)
+        wrote[row["case"]] = rewrite_promoted_case(path, observation.get("stdout") or "",
+                                                  observation.get("exit") or 0)
         row["kind"] = "pass"
         row.pop("promote", None)
         promoted.append(row["case"])
@@ -2033,6 +2051,22 @@ def promote_outgrown(artifact, root=ROOT):
         artifact["promoted"] = promoted
         artifact["totals"] = derive_totals(artifact["cases"])
         artifact["categories"] = derive_categories(artifact["cases"])
+        if corpus is not None:
+            cases, digest = load_corpus(corpus)
+            after = {case["path"]: case["file_sha256"] for case in cases}
+            touched = {path for path in set(before) | set(after) if before.get(path) != after.get(path)}
+            strays = sorted(touched - set(promoted))
+            for case, text in wrote.items():
+                with open(os.path.join(root, case), encoding="utf-8") as f:
+                    if f.read() != text:
+                        strays.append(case)
+            if strays:
+                raise CaseError("%s %s changed under this write and this run did not promote %s: the corpus "
+                                "on disk is not the one this run measured, so the record it would publish "
+                                "describes another tree -- re-run when master is still"
+                                % (_plural(len(strays), "case"), "has" if len(strays) == 1 else "have",
+                                   "it" if len(strays) == 1 else "them"))
+            artifact["subject"] = dict(artifact["subject"], cases=len(cases), sha256=digest)
     return promoted
 
 
@@ -3184,7 +3218,8 @@ def main(argv=None):
             # Before the rungs are raised and before the gate is asked: a row the compiler
             # outgrew is a `pass` row now, and the promotion is the writer's because it is
             # the only actor that can raise `min_passed` in the same commit.
-            promoted = promote_outgrown(artifact) if args.write and args.as_writer else []
+            promoted = (promote_outgrown(artifact, corpus=args.corpus)
+                        if args.write and args.as_writer else [])
             # The floor a branch is held to is master's: a branch that re-states a
             # rung has invented a bound it did not measure, and one that falls behind
             # master's rises would otherwise be judged against an older, weaker bound.

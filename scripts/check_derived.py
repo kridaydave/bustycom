@@ -346,6 +346,29 @@ def moved_regions(change):
     return sorted(names)
 
 
+def promoted_cases(changes):
+    """The corpus cases this change set's added `promotions.tsv` rows name.
+
+    A promotion is one act in two halves: the writer rewrites the case's header from
+    the `refuse` row it was to the `pass` row rustc now produces, and appends the row
+    that says why. So the case file is the writer's own output — it is what the
+    measurement wrote — and the only path outside the publisher's five that a
+    measurement may carry. `judged` reads the allow-list out of the record rather than
+    taking it from a caller, so a case that moved with no row naming it is still the
+    hand edit the gate exists to refuse.
+    """
+    entry = changes.get(PROMOTED) or {}
+    head = entry.get("head_text")
+    if not head:
+        return set()
+
+    def rows(text):
+        return {line.split("\t")[0].strip() for line in (text or "").splitlines()
+                if line.strip() and not line.strip().startswith("#")}
+
+    return rows(head) - rows(entry.get("base_text"))
+
+
 def judged(changes, publisher=False, master_push=False):
     """The violations in one change set. Pure, so `--mutate` can feed it fictions.
 
@@ -358,6 +381,12 @@ def judged(changes, publisher=False, master_push=False):
     the set is a violation, generated or not — the writer publishes its five files
     and may not touch anything else. It is granted to the `capy/derive` pull request
     by its branch name, and to nothing else: a branch writes its own commit titles.
+
+    The one path outside the five a measurement may carry is the corpus case it
+    promoted, and the allow-list is read out of the record rather than asked for:
+    `promoted_cases` names the cases this change set's added `promotions.tsv` rows
+    name, so the case and the row that says why it moved travel together and a case
+    with no row is still refused.
 
     `master_push` is a push to master, and it is judged by its *content*, never by who
     pushed it. A push touching none of the five is an ordinary landing and meets every
@@ -383,7 +412,9 @@ def judged(changes, publisher=False, master_push=False):
         touched = sorted(path for path in changes
                          if path in PUBLISHED_BY_WRITER and (path not in PAGES or regions[path]))
         if touched:
-            extra = sorted(path for path in changes if path not in PUBLISHED_BY_WRITER)
+            promoted = promoted_cases(changes)
+            extra = sorted(path for path in changes
+                           if path not in PUBLISHED_BY_WRITER and path not in promoted)
             missing = sorted(MEASURED - set(touched))
             if extra:
                 hand_edit = ""
@@ -405,7 +436,7 @@ def judged(changes, publisher=False, master_push=False):
             return problems
     for path in sorted(changes):
         if publisher:
-            if path in PUBLISHED_BY_WRITER:
+            if path in PUBLISHED_BY_WRITER or path in promoted_cases(changes):
                 continue
             problems.append("%s: the writer may publish only its own five files (%s), and this one is not among "
                             "them. `--writer` is the publisher's exemption, not a branch's licence to skip the "
@@ -1561,6 +1592,17 @@ def mutate():
         ("a publisher's five files plus one code file", True,
          dict(published, **{"compiler/driver/src/main.rs": {"base_text": "fn old() {}\n",
                                                             "head_text": "fn new() {}\n"}}), True),
+        # A promotion is one act in two halves — the case's header and the record row
+        # that says why it moved — so the pair travels with the five and either half
+        # alone does not. Without the row the case is a line of code beside a
+        # measurement; without the case the row names a file the change set never moved.
+        ("a publisher's five files plus the case its promotion row names", False,
+         dict(published, **{PROMOTED: {"base_text": "# case\tnow_passes\n",
+                                       "head_text": "# case\tnow_passes\n"
+                                                    "conformance/corpus/vec/x_refused.rs\tnow_passes\n"},
+                            "conformance/corpus/vec/x_refused.rs": {"base_text": "old", "head_text": "new"}}), True),
+        ("a publisher's five files plus a case no promotion row names", True,
+         dict(published, **{"conformance/corpus/vec/x_refused.rs": {"base_text": "old", "head_text": "new"}}), True),
         # A push to master, by content: none of the five is an ordinary landing, all
         # five is the publisher's change whoever pushed it, and anything in between is
         # the hand-edited artifact. The re-derivability of the five is a separate
@@ -1583,6 +1625,12 @@ def mutate():
         ("a push touching all five plus one code file", True,
          dict(published, **{"compiler/driver/src/main.rs": {"base_text": "fn old() {}\n",
                                                             "head_text": "fn new() {}\n"}}), False, True),
+        ("a push touching all five plus the case its promotion row names", False,
+         dict(published, **{PROMOTED: {"base_text": "# case\tnow_passes\n",
+                                       "head_text": "# case\tnow_passes\n"
+                                                    "conformance/corpus/vec/x_refused.rs\tnow_passes\n"},
+                            "conformance/corpus/vec/x_refused.rs": {"base_text": "old", "head_text": "new"}}),
+         False, True),
         ("a landing that documents a page's prose beside its code", False,
          dict({"compiler/corpus/README.md": {"base_text": "intro\n" + corpus_region + "a sentence\n",
                                             "head_text": "intro\n" + corpus_region + "a longer sentence\n"},
