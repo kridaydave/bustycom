@@ -4298,6 +4298,11 @@ pub use crate::std::collections::{BTreeMap, BTreeSet, BinaryHeap, LinkedList, Ve
 pub mod btree_map {
 pub use crate::std::collections::btree_map::{BTreeEntry, Entry, IntoIter, IntoValues, Iter, IterMut, Keys, OccupiedEntry, VacantEntry, Values, ValuesMut};
 }
+/// `alloc::collections::btree_set`: the set's borrowed walk, the same one
+/// `std::collections::btree_set` declares — `quote` writes the `alloc` path.
+pub mod btree_set {
+pub use crate::std::collections::btree_set::{BTreeSet, Iter};
+}
 }
 "#;
 
@@ -4346,6 +4351,14 @@ AtomicU8, AtomicUsize, Ordering,
 pub(crate) const CORE_MEM: &str = r#"pub mod mem {
 pub fn size_of<T>() -> usize {
 __busty_size_of::<T>()
+}
+/// `mem::needs_drop`: whether a value of `T` releases anything when it goes.
+/// rustc answers it from the type's drop glue, and so does this build: the
+/// emitter's own `needs_glue` is the question "is there a release at all", so
+/// the constant this call answers cannot disagree with the release the same
+/// type gets. `ManuallyDrop<T>` answers false, which is the type's purpose.
+pub fn needs_drop<T>() -> bool {
+__busty_needs_drop::<T>()
 }
 pub fn size_of_val<T: ?Sized>(value: &T) -> usize {
 __busty_size_of_val(value)
@@ -4474,6 +4487,9 @@ fn __busty_manually_drop_into_inner_not_built<T>() -> T {
 loop {}
 }
 fn __busty_size_of<T>() -> usize {
+loop {}
+}
+fn __busty_needs_drop<T>() -> bool {
 loop {}
 }
 fn __busty_size_of_val<T: ?Sized>(value: &T) -> usize {
@@ -4723,6 +4739,30 @@ Bound::Unbounded
 pub trait Index<Idx> {
 type Output;
 fn index(&self, index: Idx) -> &Self::Output;
+}
+// `core::ops::IndexMut`: the trait `x[i] = v` and `&mut x[i]` are written
+// through, declared beside `Index` and with rustc's supertrait because the
+// two are one obligation — an `impl IndexMut` that writes no `impl Index` is
+// the `E0277` rustc gives, not a program this build accepts. `syn` writes
+// `impl<T, P> IndexMut<usize> for Punctuated<T, P>`, and this is the wall it
+// met.
+pub trait IndexMut<Idx>: Index<Idx> {
+fn index_mut(&mut self, index: Idx) -> &mut Self::Output;
+}
+// `core::ops::ControlFlow`: rustc's two-variant enum, `Continue` first and
+// therefore tag 0 exactly as rustc's is. `syn`'s `classify.rs` answers one
+// from six walks of a path and matches on the two variants.
+//
+// Four of rustc's seven derives: `Clone`, `Copy`, `PartialEq` and `Eq` are
+// this build's own rows and need no module behind them. `Debug`, `Hash` and
+// the two ordering derives are rustc's too and are left off, because each is
+// expanded *here*, inside the floor, where the crate's words cannot keep
+// `core::fmt`'s builders or `core::hash` spliced — a program asking for one
+// is refused by name rather than answered with a body the floor cannot build.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ControlFlow<B, C = ()> {
+Continue(C),
+Break(B),
 }
 }
 "#;

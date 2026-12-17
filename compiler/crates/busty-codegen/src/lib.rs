@@ -1879,6 +1879,11 @@ impl LlvmBackend {
                 if name == "__busty_cow_clone" && !needed_libc.contains(&"llvm.memcpy") {
                     needed_libc.push("llvm.memcpy");
                 }
+                // `thread::current`'s identity is one `pthread_self`, called by the
+                // marker's own body rather than from a rvalue this scan can see.
+                if name == "__busty_thread_current" && !needed_libc.contains(&"pthread_self") {
+                    needed_libc.push("pthread_self");
+                }
                 if name == "__busty_panic" {
                     needs_panic_intrinsic = true;
                 }
@@ -7907,6 +7912,24 @@ fn intrinsic_call(
                 return Err(disagreement);
             }
             store_result(ir, "i64", &size_of(item, ty).to_string());
+        }
+        // `thread::current()`'s identity: glibc's `pthread_t` is one word, which
+        // is the whole of what `ThreadId` compares.
+        "__busty_thread_current" => {
+            let thread = temps.next();
+            ir.push_str(&format!("  %{thread} = call i64 @pthread_self()\n"));
+            store_result(ir, "i64", &irwrite::ssa(&thread));
+        }
+        // `needs_drop::<T>()`: the emitter's own question, "does this type have a
+        // release", asked of the instantiation's type argument. A constant, and
+        // the *same* predicate the drop sites read, so a program that branches on
+        // it branches on what this build actually does.
+        "__busty_needs_drop" => {
+            let ty = item
+                .instance_types(def)
+                .and_then(|args| args.first().copied())
+                .ok_or_else(|| "`needs_drop` was called with no type argument: the instantiation and the call disagree".to_owned())?;
+            store_result(ir, "i1", if needs_glue(item, ty) { "true" } else { "false" });
         }
         "__busty_align_of" => {
             // Same instantiation, the other half of a type's layout: the number a
@@ -14075,6 +14098,7 @@ fn libc_declaration(name: &str) -> &'static str {
         "pthread_create" => "declare i32 @pthread_create(ptr noundef, ptr noundef, ptr noundef, ptr noundef)\n",
         "pthread_join" => "declare i32 @pthread_join(i64 noundef, ptr noundef)\n",
         "nanosleep" => "declare i32 @nanosleep(ptr noundef, ptr noundef)\n",
+        "pthread_self" => "declare i64 @pthread_self()\n",
         "sysconf" => "declare i64 @sysconf(i32 noundef)\n",
         // The runtime's `cpuid` leaf, which `is_x86_feature_detected!` calls: the
         // argument is the feature's id, the answer `1` or `0`.
