@@ -1464,8 +1464,7 @@ impl<'a> Parser<'a> {
         self.expect_open_angle()?;
         let self_ty = self.ty()?;
         let trait_path = if self.eat_kw("as") {
-            let (trait_path, _l, _s) = self.pattern_path()?;
-            trait_path
+            self.qualified_trait_path()?
         } else {
             Vec::new()
         };
@@ -1483,6 +1482,31 @@ impl<'a> Parser<'a> {
             span,
             kind: ExprKind::QualifiedPath(Box::new(QualifiedPathExpr { self_ty, trait_path, items, span })),
         })
+    }
+
+    /// The trait a qualified path names: `TryFrom<i64>` is the name `TryFrom` with
+    /// its arguments read and dropped, which is what the `syn` front end carries, so
+    /// both trees spell one trait path. Without the argument list the token after
+    /// the name is `<` where the expression expects `>`, and the whole body was
+    /// refused — the one shape clap_builder's value parser is written in.
+    fn qualified_trait_path(&mut self) -> Result<Vec<String>, Refusal> {
+        let mut segments = Vec::new();
+        if self.at_punct("::") {
+            self.bump();
+            segments.push("::".to_owned());
+        }
+        segments.push(self.expect_ident()?.to_owned());
+        loop {
+            if self.cur().kind == Kind::Punct && self.text(self.cur()).starts_with('<') {
+                let _ = self.generic_args()?;
+            }
+            if !(self.at_punct("::") && self.tok(1).kind == Kind::Ident) {
+                break;
+            }
+            self.bump();
+            segments.push(self.expect_ident()?.to_owned());
+        }
+        Ok(segments)
     }
 
     fn path_expr(&mut self) -> Result<ExprTree, Refusal> {
@@ -1536,11 +1560,15 @@ impl<'a> Parser<'a> {
             });
         }
         let span = self.span_from(start);
-        // A path with type arguments but no call is a shape this build refuses.
-        if !last_args.is_empty() || !leading_arg_lists.is_empty() {
+        // `f::<T>` with no call: the written arguments name one instantiation, and
+        // that instantiation is the value — an item's address, or the argument a
+        // call later takes. Arguments on an *earlier* segment (`Vec::<u8>::new`)
+        // name a template on the way to an associated item, which is a different
+        // shape and stays refused.
+        if !leading_arg_lists.is_empty() {
             return Ok(ExprTree { span, kind: ExprKind::Unsupported(format!("the path `{}`", segments.join("::"))) });
         }
-        Ok(ExprTree { span, kind: ExprKind::Path(Box::new(PathExpr { segments, span })) })
+        Ok(ExprTree { span, kind: ExprKind::Path(Box::new(PathExpr { segments, type_args: last_args, span })) })
     }
 
     /// Read a dotted path, collecting per-segment turbofish arguments. Returns the
@@ -2034,7 +2062,7 @@ impl<'a> Parser<'a> {
             } else {
                 let value = ExprTree {
                     span: name_span,
-                    kind: ExprKind::Path(Box::new(PathExpr { segments: vec![field_name_text(&field)], span: name_span })),
+                    kind: ExprKind::Path(Box::new(PathExpr { segments: vec![field_name_text(&field)], type_args: Vec::new(), span: name_span })),
                 };
                 if !gated_out {
                     fields.push((field, value, self.span_from(field_start)));
@@ -2864,7 +2892,7 @@ impl<'a> Parser<'a> {
                     let span = self.span_from(start);
                     return Ok(ArrayLen::Expr(Box::new(ExprTree {
                         span,
-                        kind: ExprKind::Path(Box::new(PathExpr { segments, span })),
+                        kind: ExprKind::Path(Box::new(PathExpr { segments, type_args: Vec::new(), span })),
                     })));
                 }
                 let self_ty = if head == "Self" { TySrc::Named("Self".to_owned()) } else { named_ty(&head) };
