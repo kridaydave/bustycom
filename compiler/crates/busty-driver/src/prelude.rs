@@ -966,14 +966,15 @@ pub use crate::std::result::Result;
 pub struct PoisonError {
 code: i32,
 }
-pub struct Arc<T> {
+pub struct Arc<T: ?Sized> {
 p: __ptr<T>,
 }
 // The word is the block's address and the value is that block's first
 // field, so the target of the dereference is the pointer's own pointee.
-// `T` is sized here: this build has no `?Sized` relaxation to write, so
-// `Arc<str>` and `Arc<[u8]>` are types it cannot name.
-impl<T> core::ops::Deref for Arc<T> {
+// The handle is `?Sized` because the pointee may be a trait object:
+// `Arc<dyn Speak>` holds its block's address beside the table the coercion
+// chose, and the deref reads the value through that pair.
+impl<T: ?Sized> core::ops::Deref for Arc<T> {
 type Target = T;
 fn deref(&self) -> &T {
 &*self.p
@@ -2078,13 +2079,14 @@ pub mod rc {
 /// builtin reading of the bare name would make the signature and the
 /// constructor two different types.
 pub use crate::std::option::Option as UpgradeResult;
-pub struct Rc<T> {
+pub struct Rc<T: ?Sized> {
 p: __ptr<T>,
 }
 // The word is the block's address and the value is that block's first
 // field, so the target of the dereference is the pointer's own pointee —
-// the same arrangement `Arc` has.
-impl<T> core::ops::Deref for Rc<T> {
+// the same arrangement `Arc` has, and `?Sized` for the same reason: the
+// pointee may be a trait object.
+impl<T: ?Sized> core::ops::Deref for Rc<T> {
 type Target = T;
 fn deref(&self) -> &T {
 &*self.p
@@ -9501,7 +9503,7 @@ mod tests {
         let without = source(&[]);
         assert!(!without.contains("fn __busty_weak_upgrade"), "`rc` was spliced for a crate that names nothing");
         let with = source(&["rc"]);
-        assert!(with.contains("pub struct Rc<T>"), "`rc` is in the demand list but its text did not splice");
+        assert!(with.contains("pub struct Rc<T: ?Sized>"), "`rc` is in the demand list but its text did not splice");
         assert!(with.contains("pub struct Weak<T>"), "`rc` spliced without `Weak`");
         assert!(with.len() > without.len());
     }
