@@ -113,14 +113,14 @@ pub fn adaptor_ty(store: &mut Store, res: &Resolution, kind: Adaptor, args: &[Ty
                 Ty::Vec { elem } => elem,
                 // A borrowed one hands them as addresses, exactly as
                 // `slice::Iter<T>` hands `&T`, so the flattened item is `&T`.
-                Ty::PrimRef { elem, mutable } | Ty::Slice { elem, mutable } => {
+                Ty::PrimRef { elem, mutable } | Ty::Slice { elem, mutable, raw: false } => {
                     reference_elem(store, elem, mutable)?
                 }
                 Ty::RefTo { pointee, mutable } => {
                     let behind = store.pointee_of(pointee)?;
                     match behind {
                         Ty::Vec { elem } => reference_elem(store, elem, mutable)?,
-                        Ty::Slice { elem, mutable } => reference_elem(store, elem, mutable)?,
+                        Ty::Slice { elem, mutable, raw: false } => reference_elem(store, elem, mutable)?,
                         _ => return None,
                     }
                 }

@@ -2422,7 +2422,7 @@ fn resolve_ty(
         },
         Ty::Option { elem } => Ty::Option { elem: resolve_elem_ty(store, res, elem, vars, generic) },
         Ty::Vec { elem } => Ty::Vec { elem: resolve_elem_ty(store, res, elem, vars, generic) },
-        Ty::Slice { elem, mutable } => Ty::Slice { elem: resolve_elem_ty(store, res, elem, vars, generic), mutable },
+        Ty::Slice { elem, mutable, raw } => Ty::Slice { elem: resolve_elem_ty(store, res, elem, vars, generic), mutable, raw },
         Ty::Array { elem, len } => Ty::Array { elem: resolve_elem_ty(store, res, elem, vars, generic), len },
         Ty::PrimRef { elem, mutable } => Ty::PrimRef { elem: resolve_elem_ty(store, res, elem, vars, generic), mutable },
         Ty::OptRef { elem, mutable, raw } => Ty::OptRef { elem: resolve_elem_ty(store, res, elem, vars, generic), mutable, raw },
@@ -3256,7 +3256,9 @@ fn is_exclusive_borrow(ty: Ty) -> bool {
         | Ty::ParamRef { mutable, .. }
         | Ty::GenRef { mutable, .. }
         | Ty::AssocRef { mutable, .. }
-        | Ty::Slice { mutable, .. }
+        // The reference spelling only: a `*mut [T]` is the raw pointer `Ty::RawPtr`
+        // is, and that one is no borrow — see the store's copy of this walk.
+        | Ty::Slice { mutable, raw: false, .. }
         | Ty::Dyn { owned: false, mutable, .. } => mutable,
         Ty::StrMut => true,
         _ => false,
@@ -3267,7 +3269,8 @@ fn is_exclusive_borrow(ty: Ty) -> bool {
 /// reference — a reference itself in any spelling this build has, and the two
 /// text-and-object spellings whose referencehood is a variant rather than a word.
 fn meets_a_reference(ty: Ty) -> bool {
-    ty.is_reference() || matches!(ty, Ty::Slice { .. } | Ty::Str | Ty::StrMut | Ty::Dyn { owned: false, .. })
+    ty.is_reference()
+        || matches!(ty, Ty::Slice { raw: false, .. } | Ty::Str | Ty::StrMut | Ty::Dyn { owned: false, .. })
 }
 
 /// Whether two places name overlapping storage: one lies inside the other, or
@@ -3588,10 +3591,25 @@ fn castable(from: Ty, to: Ty) -> bool {
         // and the pointee's own type decides only what a later read through it
         // yields. `&T` at a type parameter is the same cast one substitution up.
         (Ty::Ref { .. } | Ty::ParamRef { .. } | Ty::AppRef { .. }, Ty::RawPtr { .. }) => true,
-        // A fat pointer cast to another fat pointer (`&[MaybeUninit<u8>] as
-        // *const [u8]`): the pair of words does not change, only the element
-        // a later dereference would read through it.
-        (Ty::Slice { .. }, Ty::Slice { .. }) => true,
+        // A fat pointer cast to another fat pointer, where rustc's rule turns on
+        // which spelling the source is. A raw one renames its pointee at will —
+        // `*const [u8] as *const [u16]` and `*const [u8] as *mut [u16]` keep the
+        // length word and change only what a read through it would mean.
+        (Ty::Slice { raw: true, .. }, Ty::Slice { raw: true, .. }) => true,
+        // A *reference* may not rename its pointee: `&[u8] as &[u16]` is E0605
+        // and `&[u16] as *const [u8]` is E0606, whatever the two elements' widths
+        // are. What it may do is become a raw pointer to the same element
+        // (`&[u8] as *const [u8]`, the borrow `NonNull::from(&v)` and memchr's
+        // `slice as *const [u8]` are written as), and it may shed mutability
+        // (`&mut [u8] as &[u8]`) but never gain it: `&[u8] as *mut [u8]` is E0606
+        // and `&[u8] as &mut [u8]` is E0605. The arm below says exactly that, and
+        // the `(Slice, Slice)` rename arm it replaces said true to all of it —
+        // casts rustc refuses, compiled here, because the two spellings were one
+        // type.
+        (
+            Ty::Slice { elem, mutable, raw: false },
+            Ty::Slice { elem: want, mutable: want_mutable, .. },
+        ) => elem == want && (!want_mutable || mutable),
         (Ty::Str, Ty::Str) => true,
         // A reference to an array and a pointer to it are one word, and two
         // pointee-carried pointers rename freely between each other.
@@ -5878,8 +5896,8 @@ impl<'a> Checker<'a> {
                 Some(elem) => Ty::Vec { elem },
                 None => ty,
             },
-            Ty::Slice { elem, mutable } => match self.slot_now(elem) {
-                Some(elem) => Ty::Slice { elem, mutable },
+            Ty::Slice { elem, mutable, raw } => match self.slot_now(elem) {
+                Some(elem) => Ty::Slice { elem, mutable, raw },
                 None => ty,
             },
             Ty::Array { elem, len } => match self.slot_now(elem) {
@@ -6389,8 +6407,8 @@ impl<'a> Checker<'a> {
                     // is the identity `fn need<T: ?Sized>(x: &T)` needs to take a
                     // slice or an object. A `&&str` and the like arrive as a
                     // `RefTo`, whose pointee is the value above.
-                    Ty::Slice { elem, mutable: mutability } if admits(mutability) => {
-                        Ty::Slice { elem, mutable: false }
+                    Ty::Slice { elem, mutable: mutability, raw: false } if admits(mutability) => {
+                        Ty::Slice { elem, mutable: false, raw: false }
                     }
                     Ty::Dyn { def, mutable: mutability, owned: false, markers } if admits(mutability) => {
                         Ty::Dyn { def, mutable: false, owned: false, markers }
@@ -6652,12 +6670,12 @@ impl<'a> Checker<'a> {
                 let elem = self.unify_elem(x, y)?;
                 Some(Ty::Array { elem, len: n })
             }
-            (Ty::Slice { elem: x, mutable: m }, Ty::Slice { elem: y, mutable: n }) => {
+            (Ty::Slice { elem: x, mutable: m, raw: xr }, Ty::Slice { elem: y, mutable: n, raw: yr }) if xr == yr => {
                 let elem = self.unify_elem(x, y)?;
                 match (m, n) {
-                    (true, false) => Some(Ty::Slice { elem, mutable: false }),
+                    (true, false) => Some(Ty::Slice { elem, mutable: false, raw: xr }),
                     (false, true) => None,
-                    _ => Some(Ty::Slice { elem, mutable: m }),
+                    _ => Some(Ty::Slice { elem, mutable: m, raw: xr }),
                 }
             }
             // Two boxed slices agree when their elements do: `Box::from(b)` read at
@@ -6796,8 +6814,10 @@ impl<'a> Checker<'a> {
             Ty::Vec { elem } => format!("Vec<{}>", self.ty_text(elem.ty(self.store))),
             Ty::Option { elem } => format!("Option<{}>", self.ty_text(elem.ty(self.store))),
             Ty::Array { elem, len } => format!("[{}; {len}]", self.ty_text(elem.ty(self.store))),
-            Ty::Slice { elem, mutable: false } => format!("&[{}]", self.ty_text(elem.ty(self.store))),
-            Ty::Slice { elem, mutable: true } => format!("&mut [{}]", self.ty_text(elem.ty(self.store))),
+            Ty::Slice { elem, mutable: false, raw: false } => format!("&[{}]", self.ty_text(elem.ty(self.store))),
+            Ty::Slice { elem, mutable: true, raw: false } => format!("&mut [{}]", self.ty_text(elem.ty(self.store))),
+            Ty::Slice { elem, mutable: false, raw: true } => format!("*const [{}]", self.ty_text(elem.ty(self.store))),
+            Ty::Slice { elem, mutable: true, raw: true } => format!("*mut [{}]", self.ty_text(elem.ty(self.store))),
             Ty::BoxSlice { elem } => format!("Box<[{}]>", self.ty_text(elem.ty(self.store))),
             other => self.res.ty_name(other),
         }
@@ -6946,7 +6966,7 @@ impl<'a> Checker<'a> {
                     && matches!(self.representative(ty), Ty::Str)
                     && matches!(
                         self.representative(expected),
-                        Ty::Slice { elem: ElemTy::Int(IntTy::U8), mutable: false }
+                        Ty::Slice { elem: ElemTy::Int(IntTy::U8), mutable: false, raw: false }
                     )
                 {
                     return Ok(self.representative(expected));
@@ -6955,7 +6975,7 @@ impl<'a> Checker<'a> {
                 // parameter): the value keeps its array-reference type here
                 // so `coerce` can make the slice from its place, as it does
                 // for a named array.
-                if let (Ty::Slice { elem: want, mutable: false }, Ty::RefTo { pointee, .. }) =
+                if let (Ty::Slice { elem: want, mutable: false, raw: false }, Ty::RefTo { pointee, .. }) =
                     (self.representative(expected), self.representative(ty))
                 {
                     if matches!(
@@ -7012,13 +7032,13 @@ impl<'a> Checker<'a> {
                         // elements *unify* rather than comparing equal — and the
                         // borrow keeps its own type either way, so `coerce` builds
                         // the view from the vector's words.
-                        (Ty::Slice { elem: want, mutable: false }, Some(Ty::Vec { elem: got })) => {
+                        (Ty::Slice { elem: want, mutable: false, raw: false }, Some(Ty::Vec { elem: got })) => {
                             self.unify_elem(got, want).is_some()
                         }
                         // `&sink.bytes` for `fn f(x: &[u8])`: the borrow of a
                         // boxed slice keeps the box's own type here for the same
                         // reason, and `coerce` reads the pair out of the place.
-                        (Ty::Slice { elem: want, mutable: false }, Some(Ty::BoxSlice { elem: got })) => {
+                        (Ty::Slice { elem: want, mutable: false, raw: false }, Some(Ty::BoxSlice { elem: got })) => {
                             self.unify_elem(got, want).is_some()
                         }
                         _ => false,
@@ -7039,7 +7059,7 @@ impl<'a> Checker<'a> {
                         || matches!(self.representative(ty), Ty::Vec { elem } if elem == ElemTy::Int(IntTy::U8)))
                     && matches!(
                         self.representative(expected),
-                        Ty::Slice { elem: ElemTy::Int(IntTy::U8), mutable: false }
+                        Ty::Slice { elem: ElemTy::Int(IntTy::U8), mutable: false, raw: false }
                     )
                 {
                     return Ok(self.representative(ty));
@@ -7186,7 +7206,7 @@ impl<'a> Checker<'a> {
         }
         match (self.representative(want), self.representative(have)) {
             (Ty::Str, Ty::StrMut) => true,
-            (Ty::Slice { elem: want, mutable: false }, Ty::Slice { elem: got, mutable: true }) => want == got,
+            (Ty::Slice { elem: want, mutable: false, raw: false }, Ty::Slice { elem: got, mutable: true, raw: false }) => want == got,
             (Ty::PrimRef { elem: want, mutable: false }, Ty::PrimRef { elem: got, mutable: true }) => want == got,
             (Ty::Ref { def: want, mutable: false }, Ty::Ref { def: got, mutable: true }) => want == got,
             (Ty::AppRef { app: want, mutable: false }, Ty::AppRef { app: got, mutable: true }) => {
@@ -7232,7 +7252,7 @@ impl<'a> Checker<'a> {
             Ty::Ref { def, mutable: true } => Some(Ty::Adt(def)),
             Ty::AppRef { app, mutable: true } => Some(Ty::App(app)),
             Ty::RefTo { pointee, mutable: true } => self.store.pointee_of(pointee),
-            Ty::Slice { elem, mutable: true } => Some(Ty::Slice { elem, mutable: false }),
+            Ty::Slice { elem, mutable: true, raw: false } => Some(Ty::Slice { elem, mutable: false, raw: false }),
             Ty::StrMut => Some(Ty::StrPointee),
             _ => None,
         }
@@ -7262,6 +7282,17 @@ impl<'a> Checker<'a> {
     fn raw_pointer_from_reference(&mut self, want: Ty, have: Ty) -> Option<Ty> {
         if self.probing_candidates {
             return None;
+        }
+        // The fat spelling: `&[T]` where a `*const [T]` is wanted. It is the same
+        // two words — an address and a length — so the conversion is a retype, and
+        // the pointee has to be the *same* element: rustc refuses a fat reference
+        // to `*const [U]` with E0606 however the two widths compare, because the
+        // length word counts elements.
+        if let Ty::Slice { elem: want_elem, mutable: want_mut, raw: true } = self.representative(want) {
+            let Ty::Slice { elem: got_elem, mutable: got_mut, raw: false } = self.representative(have) else {
+                return None;
+            };
+            return (want_elem == got_elem && (!want_mut || got_mut)).then_some(want);
         }
         let Ty::RawPtr { elem: want_elem, mutable: want_mut } = self.representative(want) else {
             return None;
@@ -10725,7 +10756,7 @@ self.is_place(base)
             // `&str` is the slice of bytes the string is: a pointer and a length
             // over UTF-8, which is the type `&[u8]` already has here.
             TySrc::Ref { mutable, of } if matches!(**of, TySrc::Str) => {
-                Some(Ty::Slice { elem: ElemTy::Int(busty_store::IntTy::U8), mutable: *mutable })
+                Some(Ty::Slice { elem: ElemTy::Int(busty_store::IntTy::U8), mutable: *mutable, raw: false })
             }
             // `&Self` inside a declaration's body is legal however `Self` is sized:
             // the reference is what a trait object hands out. The pointee is
@@ -10767,8 +10798,9 @@ self.is_place(base)
             TySrc::Ptr { mutable, of } => match self.ty_of(of, span) {
                 // A fat pointer: `*const [T]` is the slice's own pair of words
                 // and `*const str` the string's, so the pointee's type *is* the
-                // pointer's type in this build — the same collapse `&[T]` makes.
-                Some(Ty::Slice { elem, .. }) => Some(Ty::Slice { elem, mutable: *mutable }),
+                // pointer's type in this build — the same collapse `&[T]` makes,
+                // `raw` telling the two apart afterwards.
+                Some(Ty::Slice { elem, .. }) => Some(Ty::Slice { elem, mutable: *mutable, raw: true }),
                 Some(Ty::Str) => Some(Ty::Str),
                 // A pointer to an array is thin and its pointee is the array:
                 // the pointee-carried pointer a reference to the array is.
@@ -10826,7 +10858,7 @@ self.is_place(base)
             TySrc::Slice { mutable, of, .. } => {
                 let inner = self.ty_of(of, span)?;
                 match ElemTy::of(self.store, inner) {
-                    Some(elem) => Some(Ty::Slice { elem, mutable: *mutable }),
+                    Some(elem) => Some(Ty::Slice { elem, mutable: *mutable, raw: false }),
                     None => {
                         let name = self.ty_text(inner);
                         refusal(self.diags, span, &format!("a slice of `{name}` (an element here is {}, and `{name}` is not)", busty_resolve::ELEMENT_ROWS));
@@ -11348,7 +11380,7 @@ self.is_place(base)
         match self.representative(ty) {
             Ty::Box(row) | Ty::BoxUnsized(row) => self.store.pointee_of(row).map(|inner| self.representative(inner)),
             Ty::BoxStr => Some(Ty::Str),
-            Ty::BoxSlice { elem } => Some(Ty::Slice { elem, mutable: false }),
+            Ty::BoxSlice { elem } => Some(Ty::Slice { elem, mutable: false, raw: false }),
             _ => None,
         }
     }
@@ -15943,7 +15975,12 @@ self.is_place(base)
             Ty::RefTo { pointee, mutable } => (mutable, pointee),
             _ => return Ok(None),
         };
-        let Ty::Slice { elem: want, mutable: want_mut } = self.representative(to) else { return Ok(None) };
+        // A reference target only: `as` from an array reference to a *raw* fat
+        // pointer is rustc's E0606 (`&a as *const [u8]`), because the pointee
+        // types differ, so the raw spelling is not this pair.
+        let Ty::Slice { elem: want, mutable: want_mut, raw: false } = self.representative(to) else {
+            return Ok(None);
+        };
         if got_mut != want_mut {
             return Ok(None);
         }
@@ -16161,7 +16198,7 @@ self.is_place(base)
         // wanted: rustc's `fs::write` takes `AsRef<[u8]>`, and serde's build
         // script writes a `String` that way. A text view is the same two
         // words a byte slice is, so the view is retyped, never copied.
-        if self.bytes_view_param && matches!(self.representative(expected), Ty::Slice { elem: ElemTy::Int(IntTy::U8), mutable: false }) {
+        if self.bytes_view_param && matches!(self.representative(expected), Ty::Slice { elem: ElemTy::Int(IntTy::U8), mutable: false, raw: false }) {
             if self.representative(found.ty) == Ty::String || self.is_text_ty(found.ty) || self.is_text_ref(found.ty) {
                 if let Some(view) = self.text_view(span, found.clone()) {
                     return Ok(TExpr { ty: expected, ..view });
@@ -16302,7 +16339,7 @@ self.is_place(base)
             // the vector as its referent (`f(&v)` for `fn f(x: &[T])`); an array's
             // length is its type's and a vector's is its own, which is the `len` 0
             // `MakeSlice` reads at runtime.
-            (Ty::Slice { elem: want, mutable: want_mut }, Ty::RefTo { pointee, mutable: got_mut }) if !want_mut || got_mut => {
+            (Ty::Slice { elem: want, mutable: want_mut, raw }, Ty::RefTo { pointee, mutable: got_mut }) if !want_mut || got_mut => {
                 let pointee = self.representative(self.store.pointee_of(pointee).unwrap_or(Ty::Unit));
                 // The elements unify: the slice's is the callee's open parameter in
                 // the inferred `first(&v)`, and the vector's or the array's names
@@ -16328,7 +16365,7 @@ self.is_place(base)
                     },
                     _ => return Ok(found),
                 };
-                let expected = Ty::Slice { elem: want, mutable: want_mut };
+                let expected = Ty::Slice { elem: want, mutable: want_mut, raw };
                 // A `TempRef` (a byte literal's slot): the slot only exists in
                 // MIR, so the conversion rides the `TempRef` itself, which MIR
                 // lowers to the slice when the value's type is one.
@@ -16392,7 +16429,7 @@ self.is_place(base)
             // A `&str` is the same two words a `&[u8]` slice is, so it passes where
             // a slice of bytes is wanted: `core::fmt`'s own `write_str` takes the
             // bytes, and a literal is source's way of writing them.
-            (Ty::Slice { elem: ElemTy::Int(IntTy::U8), mutable: false }, Ty::Str) => {
+            (Ty::Slice { elem: ElemTy::Int(IntTy::U8), mutable: false, raw: false }, Ty::Str) => {
                 Ok(TExpr { ty: expected, ..found })
             }
             // A reference where a raw pointer to its pointee is wanted
@@ -17913,7 +17950,7 @@ self.is_place(base)
             if let Some(prelude) = self.store.prelude {
                 if matches!(self.representative(self_ty), Ty::Adt(def) if def == prelude.os_str) {
                     self.require_unsafe(span, "a call to `from_encoded_bytes_unchecked`")?;
-                    let bytes_ty = Ty::Slice { elem: ElemTy::Int(IntTy::U8), mutable: false };
+                    let bytes_ty = Ty::Slice { elem: ElemTy::Int(IntTy::U8), mutable: false, raw: false };
                     let bytes = self.check_expr(&args[0], Some(bytes_ty))?;
                     let bytes = self.coerce(span, bytes_ty, bytes)?;
                     let pointee = self.store.intern_pointee(Ty::Adt(prelude.os_str));
@@ -19103,7 +19140,7 @@ self.is_place(base)
             // the `Cow` its answer is — the substitution is the floor's loop over
             // `Utf8Error`'s two numbers, not a second one written here.
             ("from_utf8_lossy", 1) => {
-                let bytes_ty = Ty::Slice { elem: ElemTy::Int(IntTy::U8), mutable: false };
+                let bytes_ty = Ty::Slice { elem: ElemTy::Int(IntTy::U8), mutable: false, raw: false };
                 let source = self.check_expr(&args[0], Some(bytes_ty))?;
                 let source = self.coerce(span, bytes_ty, source)?;
                 let (Some(callee), Some(cow)) = (self.res.builtins.from_utf8_lossy, self.res.builtins.cow) else {
@@ -20189,7 +20226,7 @@ self.is_place(base)
                         _ => None,
                     };
                     if let Some(base) = view_place {
-                        let borrowed = Ty::Slice { elem: ElemTy::Int(IntTy::U8), mutable: false };
+                        let borrowed = Ty::Slice { elem: ElemTy::Int(IntTy::U8), mutable: false, raw: false };
                         let ty = self.expect(span, borrowed, expected)?;
                         return Ok(TExpr { ty, span, kind: TExprKind::StringView { base, bytes: true } });
                     }
@@ -20234,7 +20271,7 @@ self.is_place(base)
                     match view_place {
                         Some(base) => {
                             let elem = ElemTy::Int(IntTy::U8);
-                            let ty = self.expect(span, Ty::Slice { elem, mutable: false }, expected)?;
+                            let ty = self.expect(span, Ty::Slice { elem, mutable: false, raw: false }, expected)?;
                             return Ok(TExpr {
                                 ty,
                                 span,
@@ -20280,7 +20317,7 @@ self.is_place(base)
                     match view_place {
                         Some(place) => {
                             let elem = ElemTy::Int(IntTy::U8);
-                            let ty = self.expect(span, Ty::Slice { elem, mutable: false }, expected)?;
+                            let ty = self.expect(span, Ty::Slice { elem, mutable: false, raw: false }, expected)?;
                             return Ok(TExpr { ty, span, kind: TExprKind::CStrBytes { place } });
                         }
                         None => {
@@ -20489,7 +20526,7 @@ self.is_place(base)
                     return Err(());
                 };
                 let view = TExpr {
-                    ty: Ty::Slice { elem, mutable: false },
+                    ty: Ty::Slice { elem, mutable: false, raw: false },
                     span,
                     kind: TExprKind::MakeSlice { place, mutable: false, elem, len: 0 },
                 };
@@ -20547,7 +20584,7 @@ self.is_place(base)
                     };
                     let index = self.check_expr(&args[0], Some(Ty::Int(IntTy::Usize)))?;
                     let index = self.coerce(span, Ty::Int(IntTy::Usize), index)?;
-                    let slice_ty = Ty::Slice { elem, mutable: false };
+                    let slice_ty = Ty::Slice { elem, mutable: false, raw: false };
                     let local = self.mint(slice_ty, false, span);
                     let split = self.split_at_slice(TExpr { ty: slice_ty, span, kind: TExprKind::Local(local) }, index, span)?;
                     let ty = split.ty;
@@ -21320,13 +21357,13 @@ self.is_place(base)
                     // string's `starts_with` uses, over the same two words.
                     if let ("starts_with" | "ends_with" | "contains", 1) = (name, args.len()) {
                         let kind = match name { "starts_with" => 0u8, "ends_with" => 1u8, _ => 2u8 };
-                        let pat_ty = Ty::Slice { elem: ElemTy::Int(IntTy::U8), mutable: false };
+                        let pat_ty = Ty::Slice { elem: ElemTy::Int(IntTy::U8), mutable: false, raw: false };
                         let pat = self.check_expr(&args[0], Some(pat_ty))?;
                         let pat = self.coerce(span, pat_ty, pat)?;
                         return Ok(TExpr { ty: Ty::Bool, span, kind: TExprKind::StrTest { base: Box::new(receiver_expr), pat: Box::new(pat), kind } });
                     }
                     if let ("strip_prefix" | "strip_suffix", 1) = (name, args.len()) {
-                        let pat_ty = Ty::Slice { elem: ElemTy::Int(IntTy::U8), mutable: false };
+                        let pat_ty = Ty::Slice { elem: ElemTy::Int(IntTy::U8), mutable: false, raw: false };
                         let pat = self.check_expr(&args[0], Some(pat_ty))?;
                         let pat = self.coerce(span, pat_ty, pat)?;
                         return self.strip_slice(receiver_expr, pat, name == "strip_suffix", span);
@@ -21388,14 +21425,14 @@ self.is_place(base)
                         return Err(());
                     }
                     return Ok(TExpr {
-                        ty: Ty::Slice { elem: ElemTy::Int(IntTy::U8), mutable: true },
+                        ty: Ty::Slice { elem: ElemTy::Int(IntTy::U8), mutable: true, raw: false },
                         span,
                         kind: TExprKind::StrAsBytes(Box::new(receiver_expr)),
                     });
                 }
                 if let ("as_bytes", 0) = (name, args.len()) {
                     return Ok(TExpr {
-                        ty: Ty::Slice { elem: ElemTy::Int(IntTy::U8), mutable: false },
+                        ty: Ty::Slice { elem: ElemTy::Int(IntTy::U8), mutable: false, raw: false },
                         span,
                         kind: TExprKind::StrAsBytes(Box::new(receiver_expr)),
                     });
@@ -21815,7 +21852,7 @@ self.is_place(base)
                             && matches!(self.representative(receiver_expr.ty), Ty::String)
                         {
                             let bytes = name == "as_bytes";
-                            let ty = if bytes { Ty::Slice { elem: ElemTy::Int(IntTy::U8), mutable: false } } else { Ty::Str };
+                            let ty = if bytes { Ty::Slice { elem: ElemTy::Int(IntTy::U8), mutable: false, raw: false } } else { Ty::Str };
                             return Ok(TExpr {
                                 ty,
                                 span,
@@ -21836,7 +21873,7 @@ self.is_place(base)
                             };
                             if name == "as_bytes" {
                                 return Ok(TExpr {
-                                    ty: Ty::Slice { elem: ElemTy::Int(IntTy::U8), mutable: false },
+                                    ty: Ty::Slice { elem: ElemTy::Int(IntTy::U8), mutable: false, raw: false },
                                     span,
                                     kind: TExprKind::StrAsBytes(Box::new(view)),
                                 });
@@ -21853,7 +21890,7 @@ self.is_place(base)
                         };
                         let bytes = name == "as_bytes";
                         let ty = match bytes {
-                            true => Ty::Slice { elem: ElemTy::Int(IntTy::U8), mutable: false },
+                            true => Ty::Slice { elem: ElemTy::Int(IntTy::U8), mutable: false, raw: false },
                             false => Ty::Str,
                         };
                         return Ok(TExpr { ty, span, kind: TExprKind::StringView { base: place, bytes } });
@@ -25065,7 +25102,7 @@ self.is_place(base)
         // a place that owns nothing, so nothing here may free it.
         if let Ty::BoxSlice { elem } = self.representative(ty) {
             place.projections.push(TProjection::Deref);
-            return Ok((place, Ty::Slice { elem, mutable: false }));
+            return Ok((place, Ty::Slice { elem, mutable: false, raw: false }));
         }
         // `Box<str>` is read through the same way: its pair *is* the text view, so
         // `sym.len()`, `sym.starts_with(…)` and `&*sym` are the `str` shapes over a
@@ -25518,10 +25555,10 @@ self.is_place(base)
         }
         // The argument is coerced to `&[T]` — rustc's signature — so `&v`, `&arr`
         // and a borrowed array literal all arrive as the slice view they are.
-        let source = self.check_expr(arg, Some(Ty::Slice { elem, mutable: false }))?;
+        let source = self.check_expr(arg, Some(Ty::Slice { elem, mutable: false, raw: false }))?;
         let source = match self.representative(source.ty) {
             Ty::Slice { .. } | Ty::Array { .. } | Ty::Vec { .. } => source,
-            _ => match self.coerce(span, Ty::Slice { elem, mutable: false }, source) {
+            _ => match self.coerce(span, Ty::Slice { elem, mutable: false, raw: false }, source) {
                 Ok(coerced) => coerced,
                 Err(()) => {
                     refusal(self.diags, span, "a `copy_from_slice` from a value that is not a slice, an array or a vector");
@@ -25613,7 +25650,7 @@ self.is_place(base)
                 self.check_place_can_write(&place, span, false)?;
             }
             return Ok(Some((
-                TExpr { ty: Ty::Slice { elem, mutable }, span, kind: TExprKind::MakeSlice { place, mutable, elem, len: 0 } },
+                TExpr { ty: Ty::Slice { elem, mutable, raw: false }, span, kind: TExprKind::MakeSlice { place, mutable, elem, len: 0 } },
                 elem,
             )));
         }
@@ -25622,7 +25659,7 @@ self.is_place(base)
         // its own and needs none. The destination is written, so it needs the
         // place the write goes through.
         if !mutable {
-            return Ok(Some((TExpr { ty: Ty::Slice { elem, mutable: false }, ..value }, elem)));
+            return Ok(Some((TExpr { ty: Ty::Slice { elem, mutable: false, raw: false }, ..value }, elem)));
         }
         let Some((place, start, end, inclusive, elem)) = self.slice_parts_of(&value) else {
             refusal(
@@ -25635,7 +25672,7 @@ self.is_place(base)
         self.check_place_can_write(&place, span, false)?;
         Ok(Some((
             TExpr {
-                ty: Ty::Slice { elem, mutable },
+                ty: Ty::Slice { elem, mutable, raw: false },
                 span,
                 kind: TExprKind::SliceRange { base: place, start, end, inclusive, elem },
             },
@@ -25655,7 +25692,7 @@ self.is_place(base)
             // length of the half, never an array of the receiver's own length.
             // Typing them as the array made `c.len()` the receiver's length and
             // `d[0]` read the fat pointer's own bytes.
-            Ty::Array { elem, .. } => Ty::Slice { elem, mutable: false },
+            Ty::Array { elem, .. } => Ty::Slice { elem, mutable: false, raw: false },
             other => other,
         };
         let usize_ty = Ty::Int(IntTy::Usize);
@@ -25718,7 +25755,7 @@ self.is_place(base)
         // the subslice's type is never the sequence's.
         let view_ty = match sequence {
             Ty::Str => Ty::Str,
-            _ => Ty::Slice { elem, mutable: false },
+            _ => Ty::Slice { elem, mutable: false, raw: false },
         };
         let usize_ty = Ty::Int(IntTy::Usize);
         let len = TExpr {
@@ -25831,7 +25868,7 @@ self.is_place(base)
                     refusal(self.diags, span, "a slice of a temporary value");
                     return Err(());
                 };
-                let slice_ty = Ty::Slice { elem, mutable: false };
+                let slice_ty = Ty::Slice { elem, mutable: false, raw: false };
                 let slice = self.coerce(span, slice_ty, value)?;
                 let local = self.fresh_literal_local(slice_ty, span);
                 stmts.push(TStmt::Let { local, init: Some(slice) });
@@ -25851,7 +25888,7 @@ self.is_place(base)
             Some(end) => Some(Box::new(self.check_expr(end, Some(usize_ty))?)),
             None => None,
         };
-        let slice_ty = Ty::Slice { elem, mutable: false };
+        let slice_ty = Ty::Slice { elem, mutable: false, raw: false };
         let sliced = TExpr {
             ty: slice_ty,
             span,
@@ -25922,7 +25959,7 @@ self.is_place(base)
             None => None,
         };
         Ok(TExpr {
-            ty: if is_str { Ty::Str } else { Ty::Slice { elem, mutable } },
+            ty: if is_str { Ty::Str } else { Ty::Slice { elem, mutable, raw: false } },
             span,
             kind: TExprKind::SliceRange { base: place, start, end, inclusive: *inclusive, elem },
         })
@@ -27309,7 +27346,7 @@ self.is_place(base)
         if self.representative(receiver_expr.ty) != Ty::Char {
             return Ok(None);
         }
-        let dst_ty = Ty::Slice { elem: ElemTy::Int(IntTy::U8), mutable: true };
+        let dst_ty = Ty::Slice { elem: ElemTy::Int(IntTy::U8), mutable: true, raw: false };
         // The buffer is a method argument, which is where a borrow of a
         // temporary lives for the call: `c.encode_utf8(&mut [0; 4])` is rustc's
         // own spelling and its array takes a slot for the statement.
@@ -27397,7 +27434,7 @@ self.is_place(base)
         expected: Option<Ty>,
     ) -> Result<Option<TExpr>, ()> {
         let receiver_expr = self.check_expr(receiver, None)?;
-        let Ty::Slice { elem, mutable: got_mut } = self.representative(receiver_expr.ty) else {
+        let Ty::Slice { elem, mutable: got_mut, .. } = self.representative(receiver_expr.ty) else {
             return Ok(None);
         };
         let Some(target) = expected.and_then(|ty| self.slice_array_target(ty)) else {
@@ -27482,7 +27519,7 @@ self.is_place(base)
         let Some(prelude) = self.store.prelude else { return Ok(None) };
         let _ = prelude;
         let receiver_expr = self.check_expr(&inner.receiver, None)?;
-        let Ty::Slice { elem, mutable: got_mut } = self.representative(receiver_expr.ty) else {
+        let Ty::Slice { elem, mutable: got_mut, .. } = self.representative(receiver_expr.ty) else {
             return Ok(None);
         };
         let Some(target) = expected.and_then(|ty| self.slice_array_target(ty)) else {
@@ -28218,7 +28255,7 @@ self.is_place(base)
         };
         let Some(target) = self.ty_of(target_src, span) else { return Err(()) };
         let to = match self.representative(target) {
-            Ty::Slice { elem, .. } => Ty::Slice { elem, mutable },
+            Ty::Slice { elem, .. } => Ty::Slice { elem, mutable, raw: true },
             // A pointer to an array is thin, and its pointee is the array
             // itself: carried as the pointee type a reference to the array
             // carries, so `&*ptr` names the array's place exactly.
@@ -28376,7 +28413,7 @@ self.is_place(base)
         inclusive: bool,
         span: Span,
     ) -> TExpr {
-        let ty = Ty::Slice { elem, mutable: false };
+        let ty = Ty::Slice { elem, mutable: false, raw: false };
         match self.representative(sequence) {
             Ty::Array { len, .. } => TExpr { ty, span, kind: TExprKind::MakeSlice { place, mutable: false, elem, len } },
             _ => TExpr { ty, span, kind: TExprKind::SliceRange { base: place, start, end, inclusive, elem } },
@@ -29567,7 +29604,7 @@ self.is_place(base)
             _ if by_value => (elem.ty(self.store), false),
             ElemTy::Adt(def) => (Ty::Ref { def, mutable: false }, true),
             ElemTy::Str => (Ty::Str, true),
-            ElemTy::Bytes => (Ty::Slice { elem: ElemTy::Int(IntTy::U8), mutable: false }, true),
+            ElemTy::Bytes => (Ty::Slice { elem: ElemTy::Int(IntTy::U8), mutable: false, raw: false }, true),
             other => (Ty::PrimRef { elem: other, mutable: false }, true),
         };
         let var = self.open_loop_binding(binding, var_ty, span, by_ref);
@@ -29756,7 +29793,7 @@ self.is_place(base)
         let ty = self.representative(probed.ty);
         let elem = match ty {
             Ty::Vec { elem } => elem,
-            Ty::Slice { elem, mutable: false } => elem,
+            Ty::Slice { elem, mutable: false, raw: false } => elem,
             _ => return Ok(None),
         };
         let ElemTy::Tuple(row) = elem else { return Ok(None) };
@@ -30029,7 +30066,7 @@ self.is_place(base)
             TExprKind::ForChars { label: None, var, string: Box::new(string), body }
         } else {
             let bytes = TExpr {
-                ty: Ty::Slice { elem: ElemTy::Int(IntTy::U8), mutable: false },
+                ty: Ty::Slice { elem: ElemTy::Int(IntTy::U8), mutable: false, raw: false },
                 span: string.span,
                 kind: TExprKind::StrAsBytes(Box::new(string)),
             };
@@ -30119,7 +30156,7 @@ self.is_place(base)
             }
         };
         if matches!(self.representative(value.ty), Ty::Vec { .. }) {
-            let slice_ty = Ty::Slice { elem, mutable: false };
+            let slice_ty = Ty::Slice { elem, mutable: false, raw: false };
             let local = self.mint(slice_ty, false, span);
             before.push(TStmt::Let {
                 local,
@@ -30236,7 +30273,7 @@ self.is_place(base)
             }));
             end = TExpr { ty: usize_ty, span, kind: TExprKind::Local(end_local) };
         }
-        let window = Ty::Slice { elem, mutable: false };
+        let window = Ty::Slice { elem, mutable: false, raw: false };
         let piece = TExpr {
             ty: window,
             span,
@@ -30488,7 +30525,7 @@ self.is_place(base)
                     Ty::Vec { elem } => (
                         elem,
                         TExpr {
-                            ty: Ty::Slice { elem, mutable },
+                            ty: Ty::Slice { elem, mutable, raw: false },
                             span,
                             kind: TExprKind::MakeSlice { place, mutable, elem, len: 0 },
                         },
@@ -30496,14 +30533,14 @@ self.is_place(base)
                     Ty::Array { elem, len } => (
                         elem,
                         TExpr {
-                            ty: Ty::Slice { elem, mutable },
+                            ty: Ty::Slice { elem, mutable, raw: false },
                             span,
                             kind: TExprKind::MakeSlice { place, mutable, elem, len },
                         },
                     ),
                     Ty::Slice { elem, .. } => (
                         elem,
-                        TExpr { ty: Ty::Slice { elem, mutable }, span, kind: TExprKind::Read { place } },
+                        TExpr { ty: Ty::Slice { elem, mutable, raw: false }, span, kind: TExprKind::Read { place } },
                     ),
                     other => {
                         refusal(self.diags, span, &format!("a `for` loop over `{}.{}()`", self.shown(other), payload.name));
@@ -30659,7 +30696,7 @@ self.is_place(base)
                 let slice = match self.representative(slice.ty) {
                     Ty::RefTo { pointee, mutable } => match self.store.pointee_of(pointee).map(|ty| self.representative(ty)) {
                         Some(Ty::Vec { elem }) => {
-                            let mut view = self.coerce(span, Ty::Slice { elem, mutable }, slice.clone())?;
+                            let mut view = self.coerce(span, Ty::Slice { elem, mutable, raw: false }, slice.clone())?;
                             // A reference to a container is deliberately left open by
                             // `Resolution::subst_ty` — that is what keeps `v[0]`'s move
                             // out of an open element rustc's `E0507`. An iteration only
@@ -30671,7 +30708,7 @@ self.is_place(base)
                             if elem.is_open() {
                                 let settled = self.res.subst_elem(self.store, elem, &self.instance_args);
                                 if !settled.is_open() {
-                                    view.ty = Ty::Slice { elem: settled, mutable };
+                                    view.ty = Ty::Slice { elem: settled, mutable, raw: false };
                                 }
                             }
                             view
@@ -30685,7 +30722,7 @@ self.is_place(base)
                     // reference the loop holds, so each turn binds the element's
                     // own address and `*x = …` lands in the array or the buffer
                     // the program still names after the loop.
-                    Ty::Slice { elem, mutable } => (elem, mutable),
+                    Ty::Slice { elem, mutable, .. } => (elem, mutable),
                     other => {
                         // A type this crate declares and that has no `impl
                         // Iterator` is not an iterator, and rustc rejects the loop
@@ -32986,10 +33023,10 @@ self.is_place(base)
             _ => None,
         };
         let hint = written.or(annotated);
-        let sink = hint.map(|elem| Ty::Slice { elem, mutable: false });
+        let sink = hint.map(|elem| Ty::Slice { elem, mutable: false, raw: false });
         let source = self.check_expr(&args[0], sink)?;
         let elem = match self.representative(source.ty) {
-            Ty::Slice { elem, mutable: false } => elem,
+            Ty::Slice { elem, mutable: false, raw: false } => elem,
             Ty::Slice { mutable: true, .. } => {
                 refusal(
                     self.diags,
@@ -36546,7 +36583,7 @@ self.is_place(base)
                 let rest_binding = match bound {
                     None => None,
                     Some(SliceRest { name, mutable, span: at }) => {
-                        let ty = Ty::Slice { elem, mutable: false };
+                        let ty = Ty::Slice { elem, mutable: false, raw: false };
                         self.locals.push(LocalDecl {
                             name: name.clone(),
                             ty,
@@ -37679,7 +37716,7 @@ self.is_place(base)
     /// two words of whichever half is live, which is the same `{ptr, len}` pair a
     /// `&[u8]` operand already is.
     fn byte_cow_operand(&mut self, span: Span, operand: ComparisonOperand) -> TExpr {
-        let ty = Ty::Slice { elem: ElemTy::Int(IntTy::U8), mutable: false };
+        let ty = Ty::Slice { elem: ElemTy::Int(IntTy::U8), mutable: false, raw: false };
         match operand {
             ComparisonOperand::Place(place, cow) => {
                 let value = TExpr { ty: cow, span, kind: TExprKind::Read { place } };
@@ -38645,7 +38682,7 @@ self.is_place(base)
         }
         match self.representative(ty) {
             Ty::Bool | Ty::Char | Ty::Int(_) | Ty::Float(_) | Ty::Str => true,
-            Ty::Slice { elem: ElemTy::Int(IntTy::U8), mutable: false } => true,
+            Ty::Slice { elem: ElemTy::Int(IntTy::U8), mutable: false, .. } => true,
             Ty::Param(_) | Ty::Assoc(_) | Ty::IntVar(_) | Ty::FloatVar(_) => true,
             Ty::Tuple(index) => self
                 .store
@@ -39918,6 +39955,15 @@ self.function_item_of(segments)
                             Code::CAST_REF_TO_INT,
                             format!("casting `{}` as `{}` is invalid", self.shown(from), self.shown(to)),
                         ),
+                        // A fat reference where a fat raw pointer is wanted is
+                        // E0606 in rustc — the borrow *is* an address, so this is
+                        // a pointer cast refused for its pointee or its
+                        // mutability, not a cast with no primitive target
+                        // (`&[u8] as *mut [u8]`, `&[u16] as *const [u8]`).
+                        (Ty::Slice { raw: false, .. }, Ty::Slice { raw: true, .. }) => (
+                            Code::CAST_REF_TO_INT,
+                            format!("casting `{}` as `{}` is invalid", self.shown(from), self.shown(to)),
+                        ),
                         (Ty::PrimRef { .. }, Ty::Int(_)) => (
                             Code::CAST_REF_TO_INT,
                             format!(
@@ -40127,10 +40173,10 @@ self.function_item_of(segments)
                 // in MIR), not the array reference it spells bare.
                 if matches!(
                     expected.map(|ty| self.representative(ty)),
-                    Some(Ty::Slice { elem: ElemTy::Int(IntTy::U8), mutable: false })
+                    Some(Ty::Slice { elem: ElemTy::Int(IntTy::U8), mutable: false, raw: false })
                 ) {
                     (
-                        Ty::Slice { elem: ElemTy::Int(IntTy::U8), mutable: false },
+                        Ty::Slice { elem: ElemTy::Int(IntTy::U8), mutable: false, raw: false },
                         TExprKind::TempRef { value: Box::new(array), mutable: false },
                     )
                 } else {
@@ -41174,7 +41220,7 @@ self.function_item_of(segments)
                     if let Some((value, pointed_ty)) = value {
                         match self.representative(pointed_ty) {
                             Ty::Slice { elem, .. } => {
-                                let borrowed = Ty::Slice { elem, mutable: *mutable };
+                                let borrowed = Ty::Slice { elem, mutable: *mutable, raw: false };
                                 let ty = self.expect(span, borrowed, expected)?;
                                 return Ok(TExpr { ty, span, kind: TExprKind::Cast { value: Box::new(value), to: borrowed } });
                             }
@@ -41397,7 +41443,7 @@ self.function_item_of(segments)
                                 // `sequence_parts` reads a length and an element
                                 // through.
                                 false => Some(match expected.map(|want| self.representative(want)) {
-                                    Some(Ty::Slice { .. }) => Ty::Slice { elem, mutable: *mutable },
+                                    Some(Ty::Slice { .. }) => Ty::Slice { elem, mutable: *mutable, raw: false },
                                     _ => Ty::RefTo { pointee: self.store.intern_pointee(referent), mutable: *mutable },
                                 }),
                             },
@@ -41591,7 +41637,7 @@ self.function_item_of(segments)
                         if *mutable {
                             self.check_place_can_write(&place, inner.span, false)?;
                         }
-                        let ty = self.expect(span, Ty::Slice { elem, mutable: *mutable }, expected)?;
+                        let ty = self.expect(span, Ty::Slice { elem, mutable: *mutable, raw: false }, expected)?;
                         return Ok(TExpr {
                             ty,
                             span,
@@ -43241,7 +43287,7 @@ self.function_item_of(segments)
             // the place the value names becomes the `MakeSlice` a bare `&arr`
             // builds — here, where the kind is still in hand, rather than in
             // `expect`, which sees only types.
-            if let Ty::Slice { elem: want_elem, mutable: want_mut } = want {
+            if let Ty::Slice { elem: want_elem, mutable: want_mut, .. } = want {
                 if let Ty::RefTo { pointee, mutable: got_mut } = self.representative(ty) {
                     if (!want_mut || got_mut) && !matches!(kind, TExprKind::Borrow { .. }) {
                         if let Some(Ty::Array { elem: got_elem, len }) =
@@ -43684,7 +43730,7 @@ impl Finalize<'_> {
             // release below reads a vector. The name survives only as long as the
             // checker needs to tell a collection demand from an adapter one.
             Ty::ChainSeq { elem } => Ty::Vec { elem: self.resolve_elem(elem) },
-            Ty::Slice { elem, mutable } => Ty::Slice { elem: self.resolve_elem(elem), mutable },
+            Ty::Slice { elem, mutable, raw } => Ty::Slice { elem: self.resolve_elem(elem), mutable, raw },
             Ty::PrimRef { elem, mutable } => Ty::PrimRef { elem: self.resolve_elem(elem), mutable },
             Ty::RawPtr { elem, mutable } => Ty::RawPtr { elem: self.resolve_elem(elem), mutable },
             Ty::OptRef { elem, mutable, raw } => Ty::OptRef { elem: self.resolve_elem(elem), mutable, raw },

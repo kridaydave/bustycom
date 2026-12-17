@@ -421,7 +421,7 @@ impl<'a> Checker<'a> {
             Ty::Array { elem, len } => {
                 let Some(place) = place_of(&receiver) else { return Ok(None) };
                 let view = TExpr {
-                    ty: Ty::Slice { elem, mutable: false },
+                    ty: Ty::Slice { elem, mutable: false, raw: false },
                     span,
                     kind: TExprKind::MakeSlice { place, mutable: false, elem, len },
                 };
@@ -430,7 +430,7 @@ impl<'a> Checker<'a> {
             Ty::Vec { elem } => {
                 let Some(place) = place_of(&receiver) else { return Ok(None) };
                 let view = TExpr {
-                    ty: Ty::Slice { elem, mutable: false },
+                    ty: Ty::Slice { elem, mutable: false, raw: false },
                     span,
                     kind: TExprKind::MakeSlice { place, mutable: false, elem, len: 0 },
                 };
@@ -969,7 +969,7 @@ match name.as_str() {
                 let place = self.temp_place(prelude, value, span)?;
                 Ok(Some(Source::Slice {
                     value: TExpr {
-                        ty: Ty::Slice { elem, mutable: false },
+                        ty: Ty::Slice { elem, mutable: false, raw: false },
                         span,
                         kind: TExprKind::MakeSlice { place, mutable: false, elem, len },
                     },
@@ -1099,7 +1099,7 @@ match name.as_str() {
         let place = self.temp_place(prelude, value.clone(), span)?;
         Ok(Source::Slice {
             value: TExpr {
-                ty: Ty::Slice { elem, mutable: false },
+                ty: Ty::Slice { elem, mutable: false, raw: false },
                 span,
                 kind: TExprKind::MakeSlice { place, mutable: false, elem, len: 0 },
             },
@@ -2728,7 +2728,7 @@ match name.as_str() {
         let inner = if borrowed {
             // `&Vec<T>`: the for head's own coercion, which is the one place that
             // knows a borrowed vector is walked as its slice.
-            let slice = self.coerce(span, Ty::Slice { elem, mutable: false }, read(var, var_ty, span))?;
+            let slice = self.coerce(span, Ty::Slice { elem, mutable: false, raw: false }, read(var, var_ty, span))?;
             TExpr {
                 ty: Ty::Unit,
                 span,

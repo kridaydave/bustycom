@@ -9306,7 +9306,15 @@ fn ty_to_meta(
         Ty::String => Some(MetaTy::String),
         Ty::Adt(def) => adt_name(def).map(MetaTy::Adt),
         Ty::Ref { def, mutable } => adt_name(def).map(|path| MetaTy::Ref { path, mutable }),
-        Ty::Slice { elem: element, mutable } => Some(MetaTy::Slice { elem: Box::new(elem(element)?), mutable }),
+        // The image has one spelling for a fat pointer over a slice, and it is the
+        // reference's: a raw one is kept out of the public surface for the reason a
+        // tuple is, rather than recorded as `&[T]` — a dependent that read it as a
+        // reference could hand the crate a borrow where the signature asked for a
+        // raw pointer, which is the same silent accept this store's `raw` flag was
+        // added to end.
+        Ty::Slice { elem: element, mutable, raw: false } => {
+            Some(MetaTy::Slice { elem: Box::new(elem(element)?), mutable })
+        }
         Ty::Array { elem: element, len } => Some(MetaTy::Array { elem: Box::new(elem(element)?), len }),
         Ty::Vec { elem: element } => Some(MetaTy::Vec { elem: Box::new(elem(element)?) }),
         Ty::Option { elem: element } => Some(MetaTy::Option { elem: Box::new(elem(element)?) }),

@@ -1463,7 +1463,7 @@ impl Builder<'_> {
                 TFmtPart::Lit(text) => {
                     let index = self.mir.literals.len() as u32;
                     self.mir.literals.push(Literal::text(text));
-                    let segment = self.temp(Ty::Slice { elem: ElemTy::Int(IntTy::U8), mutable: false });
+                    let segment = self.temp(Ty::Slice { elem: ElemTy::Int(IntTy::U8), mutable: false, raw: false });
                     self.assign(segment, Rvalue::StrLit { index, len: text.len() as u64 });
                     self.intrinsic(Intrinsic::Append, vec![formatter, Operand::Copy(segment)]);
                 }
@@ -2125,7 +2125,7 @@ impl Builder<'_> {
     fn lit_operand(&mut self, text: &str) -> Operand {
         let index = self.mir.literals.len() as u32;
         self.mir.literals.push(Literal::text(text));
-        let segment = self.temp(Ty::Slice { elem: ElemTy::Int(IntTy::U8), mutable: false });
+        let segment = self.temp(Ty::Slice { elem: ElemTy::Int(IntTy::U8), mutable: false, raw: false });
         self.assign(segment, Rvalue::StrLit { index, len: text.len() as u64 });
         Operand::Copy(segment)
     }
@@ -3611,7 +3611,7 @@ impl Builder<'_> {
             // the slice's type. Nothing is copied and nothing is checked.
             TExprKind::StrAsBytes(inner) => {
                 let value = self.lower_expr(inner)?;
-                let bytes = self.temp(Ty::Slice { elem: ElemTy::Int(IntTy::U8), mutable: false });
+                let bytes = self.temp(Ty::Slice { elem: ElemTy::Int(IntTy::U8), mutable: false, raw: false });
                 self.assign(bytes, Rvalue::Use(value));
                 Ok(Operand::Copy(bytes))
             }
@@ -3638,7 +3638,7 @@ impl Builder<'_> {
                 let byte = Ty::Int(IntTy::U8);
                 let buffer = self.temp(Ty::Array { elem: ElemTy::Int(IntTy::U8), len: 4 });
                 self.assign(buffer, Rvalue::ArrayRepeat { value: Operand::Int(0, byte), len: 4 });
-                let view = self.temp(Ty::Slice { elem: ElemTy::Int(IntTy::U8), mutable: true });
+                let view = self.temp(Ty::Slice { elem: ElemTy::Int(IntTy::U8), mutable: true, raw: false });
                 self.assign(
                     view,
                     Rvalue::MakeSlice { place: Place { local: buffer, projections: Vec::new() }, elem: ElemTy::Int(IntTy::U8), len: 4 },
@@ -6464,7 +6464,7 @@ impl Builder<'_> {
             let place = match args.first() {
                 Some(Operand::Copy(local)) => Place { local: *local, projections: Vec::new() },
                 Some(other) => {
-                    let local = self.materialise(other.clone(), Ty::Slice { elem: ElemTy::Int(IntTy::U8), mutable: false });
+                    let local = self.materialise(other.clone(), Ty::Slice { elem: ElemTy::Int(IntTy::U8), mutable: false, raw: false });
                     Place { local, projections: Vec::new() }
                 }
                 None => return Err(()),
@@ -9096,7 +9096,7 @@ mod tests {
         let (store, res) = empty_crate();
         let candidates = [
             Ty::Str,
-            Ty::Slice { elem: ElemTy::Int(IntTy::U8), mutable: false },
+            Ty::Slice { elem: ElemTy::Int(IntTy::U8), mutable: false, raw: false },
             Ty::String,
             Ty::Vec { elem: ElemTy::Int(IntTy::U8) },
         ];
