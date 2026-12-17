@@ -147,6 +147,7 @@ hashmap_frozen_walk.rs	E0502	cannot borrow `m` as mutable
 hashmap_struct_key.rs	BUSTY002	keyed by `Point`
 hashmap_owned_value.rs	BUSTY002	a value that owns a buffer
 iter_mut_item.rs	BUSTY002	`iter_mut`
+iter_map_vec_annotation.rs	E0308	expected `Vec<String>`, found `Map<IntoIter<String, 1>, {closure@...}>`
 next_not_mut.rs	E0596	cannot borrow `over` as mutable
 cfg_unreadable_predicate.rs	BUSTY002	is a predicate this build cannot evaluate
 mem_take_of_struct.rs	BUSTY002	`core::mem::take` of `Counter`
@@ -272,3 +273,4 @@ field_through_user_deref_missing.rs	E0609	no field `y` on type `W`
 field_through_user_deref_move.rs	E0507	cannot move out of dereference of `W`
 mut_ref_binding_read_twice.rs	E0382	use of moved value
 index_temporary_get_unchecked.rs	BUSTY002	an index into a temporary value
+empty_array_without_type.rs	BUSTY002	an empty array literal

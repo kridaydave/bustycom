@@ -1031,15 +1031,19 @@ because they are runtime behaviour this layer deliberately does not implement:
   rustc's code; a repeat of a scalar is the supported form.
 - **Indexing shapes this build does not carry.** A `for` over a `RangeFrom` or a
   `RangeTo` (`for i in n..`), a `for` over a range *value* (`let r = 0..3; for i in
-  r`), an empty array literal (`let e: [i32; 0] = [];`) and an index into a
-  temporary
+  r`) and an index into a temporary
   (`[1, 2, 3][0]`) are refused by name where rustc accepts them; an assignment to
   a field of an indexed value (`ps[0].x = 5`) is refused the same way
   (`refusals/indexed_field_assign.rs`), because a place here projects through
   fields and arrays, not through both at once, and a *borrow* of an element
   (`&ps[0]`, `&mut a[0]`) is refused the same way
   (`refusals/borrow_of_indexed_place.rs`) where rustc reads the element through
-  the borrow: borrow the array and index through the slice instead. A range
+  the borrow: borrow the array and index through the slice instead. An empty
+  array literal (`[]`, `&[]`) takes its element from the position that names it —
+  a `let` annotation, a `[T; 0]` or `&[T]` parameter, a struct field, a turbofish
+  or a return type (`p70_empty_array_literal`) — and one with no type anywhere is
+  refused by name, as rustc refuses it with `E0282`
+  (`refusals/empty_array_without_type.rs`). A range
   *value* is carried since `core::ops` declares the six range structs, `Bound<T>`
   and the `RangeBounds<T>` trait with its `start_bound`/`end_bound` impls (a
   generic function bounded by `RangeBounds<usize>` takes every form, and the
