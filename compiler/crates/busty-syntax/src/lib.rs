@@ -2030,15 +2030,15 @@ pub enum ExprKind {
 // lives, not what it means — and `size_of::<ExprTree>()` is pinned by a test in
 // `census.rs`.
 
-/// [`ExprKind::Path`]: the segments of a path, the type arguments a turbofish on
-/// the last segment wrote, and the span the whole path covers.
+/// [`ExprKind::Path`]: the segments of a path, the span the whole path covers,
+/// and — for `f::<T>` in value position — the type arguments its last segment
+/// was written with.
 #[derive(Clone, Debug)]
 pub struct PathExpr {
     pub segments: Vec<String>,
-    /// `helper::<u8>`: the instantiation the path names. Empty for a path that
-    /// wrote none, which is every path in the corpus before this existed. A list
-    /// on an *earlier* segment — `Vec::<u8>::new` — is still refused by the
-    /// parsers, because it names a list on the type rather than on the function.
+    /// The turbofish's types: `object_drop::<BoxedError>` is the instantiation
+    /// this path stands for, and one address per instantiation is what a value
+    /// position needs. Empty for a path written with no type arguments.
     pub type_args: Vec<TySrc>,
     pub span: Span,
 }
@@ -2817,6 +2817,12 @@ pub trait Expand {
     /// the body that declared them. The caller owns the source map, so it registers
     /// the text under the id after the walk ([`Expand::read_files`]).
     fn set_file_base(&mut self, _base: Option<u16>) {}
+
+    /// Name the file a `FileId` stands for, so an invocation whose answer is a
+    /// source position — `line!()` — can read the file it sits in. An engine
+    /// that is never told refuses that invocation by name rather than answering
+    /// a position it does not know.
+    fn set_file_path(&mut self, _file: busty_span::FileId, _path: &std::path::Path) {}
 
     /// The files this walk read on its own, in the order their ids were minted:
     /// the name a diagnostic quotes and the text the id stands for.
@@ -8248,39 +8254,37 @@ fn expr_tree_at<S: SpanSource>(expr: &syn::Expr, lines: &S, file: FileId) -> Exp
             other => ExprKind::Unsupported(format!("the literal `{}`", other.to_token_stream())),
         },
         syn::Expr::Path(path) if path.qself.is_none() => {
-            // A turbofish on the last segment is the instantiation the path
-            // names — `helper::<u8>` is one function item's address. A list on an
-            // earlier segment (`Vec::<u8>::new`) names the *type*, which this
-            // build does not read from a value position, so it is refused as
-            // before.
+            // `f::<T>` with no call names one instantiation, and the fast parser
+            // reads the same arguments the same way: lifetimes are dropped, a const
+            // argument folds, and arguments on an earlier segment stay refused.
+            // Anything this front end cannot read is refused here rather than read
+            // past, because `syn` is the reference tree the differential test
+            // compares the fast parser against.
             let mut type_args: Vec<TySrc> = Vec::new();
-            if let Some(last) = path.path.segments.iter().next_back() {
-                for segment in path.path.segments.iter() {
-                    let arguments = match &segment.arguments {
-                        syn::PathArguments::None => continue,
-                        syn::PathArguments::AngleBracketed(arguments) if std::ptr::eq(segment, last) => arguments,
-                        _ => {
-                            return ExprTree {
-                                span,
-                                kind: ExprKind::Unsupported(format!("the path `{}`", quote::quote!(#path))),
-                            };
+            let last = path.path.segments.len().saturating_sub(1);
+            for (position, segment) in path.path.segments.iter().enumerate() {
+                match &segment.arguments {
+                    syn::PathArguments::None => {}
+                    syn::PathArguments::AngleBracketed(written) if position == last => {
+                        for arg in &written.args {
+                            match arg {
+                                syn::GenericArgument::Lifetime(_) => {}
+                                _ => match generic_arg_src(arg, cfg) {
+                                    Some(src) => type_args.push(src),
+                                    None => {
+                                        return ExprTree {
+                                            span,
+                                            kind: ExprKind::Unsupported(format!("the path `{}`", quote::quote!(#path))),
+                                        }
+                                    }
+                                },
+                            }
                         }
-                    };
-                    for argument in &arguments.args {
-                        match argument {
-                            // A lifetime is erased: `f::<'a, i64>` names one
-                            // function, and the type arguments are what decide
-                            // which instantiation it is.
-                            syn::GenericArgument::Lifetime(_) => {}
-                            _ => match generic_arg_src(argument, cfg) {
-                                Some(src) => type_args.push(src),
-                                None => {
-                                    return ExprTree {
-                                        span,
-                                        kind: ExprKind::Unsupported(format!("the path `{}`", quote::quote!(#path))),
-                                    };
-                                }
-                            },
+                    }
+                    _ => {
+                        return ExprTree {
+                            span,
+                            kind: ExprKind::Unsupported(format!("the path `{}`", quote::quote!(#path))),
                         }
                     }
                 }
@@ -9510,6 +9514,11 @@ pub struct BuiltinExpansion {
     /// *that* file, as rustc reads it; a body/expression expanded later finds its
     /// file here rather than trusting the process's working directory.
     file_dirs: std::collections::HashMap<busty_span::FileId, std::path::PathBuf>,
+    /// The path each real file's `FileId` stands for, by id: `line!()`'s answer
+    /// is the position of its own invocation in that file, and the text is read
+    /// from there rather than held here — a line index for every crate file is
+    /// resident bytes the peak would carry for one rare invocation.
+    file_paths: std::collections::HashMap<busty_span::FileId, std::path::PathBuf>,
     /// The same path as the stamp hands it out, shared by every item in it. A
     /// stamp's `modules` is behind a count, so the walk keeps one copy per module
     /// rather than one per item; it is refreshed whenever `module` changes, which
@@ -10972,6 +10981,7 @@ impl BuiltinExpansion {
                     *from_expansion,
                     expr.span,
                     self.span_dir(expr.span),
+                    self.file_paths.get(&expr.span.file).map(std::path::PathBuf::as_path),
                     diags,
                 ) {
                     Some(kind) => keep(kind),
@@ -12046,6 +12056,10 @@ impl Expand for BuiltinExpansion {
         self.file_base = base;
     }
 
+    fn set_file_path(&mut self, file: busty_span::FileId, path: &std::path::Path) {
+        self.file_paths.insert(file, path.to_path_buf());
+    }
+
     fn read_files(&mut self) -> Vec<(String, String, Vec<String>)> {
         std::mem::take(&mut self.read_files)
     }
@@ -12121,6 +12135,7 @@ fn expand_macro(
     from_expansion: bool,
     span: Span,
     dir: Option<&std::path::Path>,
+    source_path: Option<&std::path::Path>,
     diags: &mut Diags,
 ) -> Option<ExprKind> {
     let dotted = path.join("::");
@@ -12392,6 +12407,24 @@ fn expand_macro(
             format!("`{dotted}!` is not defined where this build can see it: a `macro_rules!` written inside a body is not registered here"),
         );
     };
+    // `line!()`: the line its own invocation sits on, which is the position the
+    // span already carries — rustc answers a `u32` and a program that prints it
+    // compares the number. The file is read here rather than indexed: a line table
+    // for every crate file is resident bytes the peak would carry for one rare
+    // invocation, and the file is the one the compiler has just read.
+    if name == "line" && args.is_empty() && format.is_none() {
+        let Some(path) = source_path.map(std::path::Path::to_path_buf) else {
+            refuse(diags, "`line!` in a file this build did not read from disk (a spliced fragment), where its own position is not a number the program would see under rustc".to_owned());
+            return None;
+        };
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            refuse(diags, format!("`line!` whose file `{}` could not be read back", path.display()));
+            return None;
+        };
+        let at = (span.lo as usize).min(text.len());
+        let line = text.as_bytes()[..at].iter().filter(|byte| **byte == b'\n').count() as i128 + 1;
+        return Some(ExprKind::Int { value: IntValue::from_i128(line), suffix: Some(IntTy::U32) });
+    }
     // Where each macro writes. `panic!` writes to stderr and then exits 101, the
     // status rustc's panic leaves behind; the newline is the one `println!`,
     // `writeln!`, `eprintln!` and `panic!` carry and the others do not.

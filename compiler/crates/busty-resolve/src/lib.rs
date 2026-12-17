@@ -11805,6 +11805,12 @@ pub fn register(
     for (def, tree, module) in &traits {
         register_trait(store, &mut res, *module, *def, tree, diags);
     }
+    // `module_of` binary-searches `places`, and every impl below reads its own
+    // module through it: the vector is sorted here so a registration pass that
+    // appends an older def cannot leave the impl headers reading a module off a
+    // mis-sorted vector, which is what a provided body's place did while the
+    // trait pass was the only writer of those rows.
+    sort_places(&mut res);
 
     // 7. The impls: each one's self type, the defs lowering wrote for its methods,
     //    and the signature a call through the type is checked against.

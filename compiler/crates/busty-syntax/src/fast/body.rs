@@ -1536,10 +1536,11 @@ impl<'a> Parser<'a> {
             });
         }
         let span = self.span_from(start);
-        // A turbofish on the last segment names the instantiation the path reads:
-        // in a value position `object_drop::<BoxedError>` is one function item's
-        // address. A list on an earlier segment (`Vec::<u8>::new`) names the type,
-        // which a value position does not read here, so it is refused as before.
+        // `f::<T>` with no call: the written arguments name one instantiation, and
+        // that instantiation is the value — an item's address, or the argument a
+        // call later takes. Arguments on an *earlier* segment (`Vec::<u8>::new`)
+        // name a template on the way to an associated item, which is a different
+        // shape and stays refused.
         if !leading_arg_lists.is_empty() {
             return Ok(ExprTree { span, kind: ExprKind::Unsupported(format!("the path `{}`", segments.join("::"))) });
         }
