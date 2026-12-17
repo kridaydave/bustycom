@@ -1294,6 +1294,20 @@ self.push(c);
 Result::Ok(())
 }
 }
+/// `impl Write for Formatter`: rustc's, and the row that lets a *decorator*
+/// over a formatter satisfy the `W: Write` its own impl is written under.
+///
+/// anyhow's `Indented<'_, D> where D: Write` holds `&'a mut D`, and its one
+/// caller builds it with `inner: f` — `D` is the `Formatter` a `Debug` body
+/// was handed. Without this row the bound does not hold at that instantiation,
+/// so the decorator's own `write!(self.inner, …)` found no `write_str` at all.
+/// The append is the formatter's own leaf, so the two sinks stay one write.
+impl Write for Formatter {
+fn write_str(&mut self, s: &str) -> Result {
+self.append(s.as_bytes());
+Result::Ok(())
+}
+}
 /// rustc's `fmt::write`: hand one whole `Arguments` to a sink.
 ///
 /// rustc's `Arguments` borrows the pieces of the call and formats them as the

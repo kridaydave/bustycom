@@ -25047,13 +25047,19 @@ self.is_place(base)
         let Some(pointee) = self.reference_target(writer.ty).or_else(|| Some(self.representative(writer.ty))) else {
             return Ok(None);
         };
+        // A struct literal interns its argument as the variable that settled it —
+        // `Indented <?0>` keeps `?0` on the row after `?0` is `Formatter` — so the
+        // sink is read through its variables before either question below is
+        // asked. Against the unsettled row the lookup finds no impl at all (the
+        // candidate's `for Indented<'_, D>` never unifies with `Indented<?0>`),
+        // and a closed sink would be refused for a parameter it does not have.
+        let pointee = self.settled(pointee);
         // A sink whose type is the body's own parameter (`write!(w, …)` inside
-        // `fn f<W: Write>(w: &mut W)`) resolves its `write_str` through the bound,
-        // and the call this build emits for one names a body monomorphisation
-        // never instantiates: the program type-checks and then fails to *link*
-        // (`undefined reference to busty_<crate>_<n>`). Refused by name instead —
-        // anyhow's `Indented<'_, D>` is the shape, and its `Debug` chain is the
-        // one caller this costs.
+        // `fn f<W: Write>(w: &mut W)`, at an instantiation that still names one)
+        // resolves its `write_str` through the bound, and the call this build
+        // emits for one names a body monomorphisation never instantiates: the
+        // program type-checks and then fails to *link*
+        // (`undefined reference to busty_<crate>_<n>`). Refused by name instead.
         let ref_ty = self.reference_of(pointee, true);
         if !self.res.is_closed(ref_ty) {
             refusal(
@@ -25063,10 +25069,23 @@ self.is_place(base)
             );
             return Err(());
         }
-        let Lookup::Found(write_str, _) = self.applicable_method(pointee, "write_str", span, true) else {
+        let Lookup::Found(write_str, inst) = self.applicable_method(pointee, "write_str", span, true) else {
             return Ok(None);
         };
-        Ok(Some((ref_ty, write_str.def)))
+        // A decorator's impl is generic whenever the decorator is (`impl<T>
+        // Write for Indented<'_, T>`), so the method found is the *template*: the
+        // call has to name the clone at this sink's argument, which is the def
+        // whose body the item pass emits. Naming the template links against a
+        // symbol nothing defines (`undefined reference to busty_<crate>_<n>`).
+        let inst: Vec<Ty> = inst.iter().map(|ty| self.settled(*ty)).collect();
+        let def = match inst.is_empty() || !inst.iter().all(|arg| self.res.is_closed(*arg)) {
+            true => write_str.def,
+            false => {
+                let Some(clone) = self.instantiate_checked(write_str.def, &inst, span) else { return Err(()) };
+                clone
+            }
+        };
+        Ok(Some((ref_ty, def)))
     }
 
     /// Why an expression cannot be an array's element, for a refusal that names
@@ -42762,7 +42781,18 @@ self.function_item_of(segments)
                     // does: `W { n: &s }` at `n: &str` is the text view of `s`,
                     // and answering the `&String` unchanged wrote a thin pointer
                     // into a field whose readers take two words.
-                    let value = self.check_expr(init, Some(ty))?;
+                    //
+                    // A field is also a **reborrow** position: rustc's coercion
+                    // site borrows an exclusive reference through rather than
+                    // moving it, so `Indented { inner: f }` inside a loop leaves
+                    // `f` live for the next iteration (anyhow's `Debug` chain
+                    // builds one per line). Reading the initialiser as a value
+                    // took the borrow and made the second iteration `E0382`.
+                    let saved_reborrow = self.reborrow_read;
+                    self.reborrow_read = true;
+                    let checked = self.check_expr(init, Some(ty));
+                    self.reborrow_read = saved_reborrow;
+                    let value = checked?;
                     slots[index] = Some(self.coerce(*field_span, ty, value)?);
                     written_in_source_order.push(index);
                 }
