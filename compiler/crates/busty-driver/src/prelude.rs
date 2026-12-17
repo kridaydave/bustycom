@@ -1902,13 +1902,29 @@ crate::core::fmt::Result::Ok(())
 /// `?Sized` — so `&**self` over a `Cow` is the `&str` rustc answers, and
 /// `Cow<str>`'s own methods are reached through this one level by the
 /// method lookup that walks a user `Deref`. rustc declares it over
-/// `B: ?Sized + ToOwned`; `str` is the only `B` this build lays out.
+/// `B: ?Sized + ToOwned`; `str` and `[u8]` are the two `B` this build
+/// lays out, and each names its own row below because the owned half
+/// reads a `String` in one and a `Vec<u8>` in the other.
 impl<'a> crate::core::ops::Deref for Cow<'a, str> {
 type Target = str;
 fn deref(&self) -> &str {
 match self {
 Cow::Borrowed(text) => *text,
 Cow::Owned(text) => text.as_str(),
+}
+}
+}
+/// `Deref` for the byte `Cow`: the bytes of whichever half is live, which
+/// is the same two words the text row answers — a borrowed payload is the
+/// pair the variant holds, and an owned one is the `Vec<u8>`'s buffer. The
+/// row is rustc's `Deref for Cow<'_, [u8]>` and without it every method of
+/// `[u8]` is an `E0599` on the enum, which is not true about `Cow`.
+impl<'a> crate::core::ops::Deref for Cow<'a, [u8]> {
+type Target = [u8];
+fn deref(&self) -> &[u8] {
+match self {
+Cow::Borrowed(bytes) => bytes,
+Cow::Owned(bytes) => bytes.as_slice(),
 }
 }
 }

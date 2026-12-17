@@ -223,6 +223,48 @@ const UNIMPLEMENTED_VEC_METHODS: [&str; 9] = [
     // they reach a `Vec` through that same call.
 ];
 
+/// The `[T]` and `str` methods rustc declares `&mut self`. They are the ones a
+/// `Deref`-only wrapper — `Cow` above all — cannot reach: rustc finds the method
+/// at the dereference and refuses the *borrow* (E0596, "cannot borrow data in
+/// dereference as mutable"), so a lookup that walked the shared level and found
+/// nothing would name a method the program's type really has.
+fn mutating_target_method(name: &str) -> bool {
+    matches!(
+        name,
+        // `[T]`
+        "sort"
+            | "sort_by"
+            | "sort_unstable"
+            | "sort_by_key"
+            | "sort_unstable_by"
+            | "sort_unstable_by_key"
+            | "sort_by_cached_key"
+            | "swap"
+            | "reverse"
+            | "copy_from_slice"
+            | "clone_from_slice"
+            | "copy_within"
+            | "swap_with_slice"
+            | "fill"
+            | "fill_with"
+            | "rotate_left"
+            | "rotate_right"
+            | "iter_mut"
+            | "first_mut"
+            | "last_mut"
+            | "split_at_mut"
+            | "split_first_mut"
+            | "split_last_mut"
+            | "chunks_mut"
+            | "chunks_exact_mut"
+            | "windows_mut"
+            // `[u8]` and `str`
+            | "make_ascii_uppercase"
+            | "make_ascii_lowercase"
+            | "as_bytes_mut"
+    )
+}
+
 /// The `[T]` methods rustc has and this build does not: a call is `BUSTY002`,
 /// "not built yet", which a build system reads as a gap rather than `E0599`,
 /// which would say no such method exists on a type that has it. `first`, `last`,
@@ -19639,6 +19681,10 @@ self.is_place(base)
         if let Ty::Adt(def) = self.representative(receiver_expr.ty) {
             let derefs_to_text = name != "deref"
                 && name != "deref_mut"
+                // A `&mut self` method of `str` is not a view of the text: the
+                // step below hands the dispatch a `&str`, and the walk that
+                // refuses the borrow with E0596 is the one that can say so.
+                && !mutating_target_method(name)
                 && !(self.cow_text(Ty::Adt(def))
                     && (matches!(name, "as_ref" | "into_owned" | "to_mut")
                         || !self.res.candidates(Ty::Adt(def), name).is_empty()))
@@ -22965,11 +23011,14 @@ self.is_place(base)
                             // The target the resolved `Deref` row names is what the
                             // method is looked up on, whether that is a struct or one
                             // of the two unsized targets a `Deref` may bind. `[T]` is
-                            // searched as the slice itself, which is the spelling
-                            // `sequence_len_call` answers — but only for the two names
-                            // a fat pointer's second word answers, so this build walks
-                            // a slice level for `len`/`is_empty` and every other name
-                            // keeps the diagnostic it had before the level existed.
+                            // searched as the slice itself, and only for the names the
+                            // view answers: `len`/`is_empty` at the top of every step,
+                            // and `first`/`last`/`to_vec`/`iter` from the two
+                            // dispatchers asked on the view below. A name none of them
+                            // answers keeps the diagnostic it had before the level
+                            // existed — the walk's own `E0599`, rather than a level
+                            // that answers nothing and a fall-through that blames
+                            // depth.
                             // Skipping the level entirely left `w.len()` on a
                             // `Deref<Target = [u8]>` wrapper as an E0599 for a method
                             // rustc finds (memchr's `Prefilter::is_empty`).
@@ -22982,7 +23031,12 @@ self.is_place(base)
                                 // lookup made directly on it.
                                 Ty::DynPointee { .. } => referent,
                                 Ty::Str => Ty::Str,
-                                Ty::Slice { .. } if matches!(name, "len" | "is_empty") => referent,
+                                Ty::Slice { .. }
+                                    if mutating_target_method(name)
+                                        || matches!(name, "len" | "is_empty" | "first" | "last" | "to_vec" | "iter" | "into_iter") =>
+                                {
+                                    referent
+                                }
                                 _ => continue,
                             };
                             // Only a dereference that actually finds the method is
@@ -23006,13 +23060,23 @@ self.is_place(base)
                                     .trait_of(object)
                                     .and_then(|decl| decl.methods.iter().find(|method| method.name == name).map(|method| method.receiver))
                                     .is_some_and(|receiver| matches!(receiver, Some(busty_syntax::ReceiverKind::MutRef))),
+                                // The unsized targets declare no method rows: `[T]`'s
+                                // and `str`'s `&mut self` methods are the build's own
+                                // table, and a wrapper with `Deref` alone refuses one
+                                // as a borrow (E0596) rather than as a name it does
+                                // not have — `c.sort()` on a `Cow<[u8]>` is rustc's
+                                // "cannot borrow data in dereference as mutable".
+                                Ty::Slice { .. } | Ty::Str => mutating_target_method(name),
                                 _ => matches!(
                                     self.applicable_method(search, name, span, true),
                                     Lookup::Found(found, _) if matches!(found.receiver, Some(busty_syntax::ReceiverKind::MutRef))
                                 ),
                             };
                             if needs_mutable && !mutable {
-                                object_needs_mut |= matches!(self.representative(search), Ty::DynPointee { .. });
+                                object_needs_mut |= matches!(
+                                    self.representative(search),
+                                    Ty::DynPointee { .. } | Ty::Slice { .. } | Ty::Str
+                                );
                                 continue;
                             }
                             // `len` and `is_empty` on the target are answered by
@@ -23033,6 +23097,22 @@ self.is_place(base)
                             receiver_expr = call;
                             receiver_local = None;
                             through_user_deref = true;
+                            // The view a `Deref` hands back answers the methods its
+                            // own type answers. `len`/`is_empty` are asked of the
+                            // view at the top of every step; the slice's other two
+                            // dispatched families — `first`/`last`/`to_vec`, which
+                            // read the pair the dereference returned, and `iter`,
+                            // which is the shipped `slice::Iter` over it — are asked
+                            // here, on the view, because the dispatch before this
+                            // walk runs once and only ever saw the wrapper.
+                            if args.is_empty() && type_args.is_empty() && matches!(self.representative(receiver_ty), Ty::Slice { .. }) {
+                                if let Some(answered) = self.slice_sequence_call(name, receiver_expr.clone(), span)? {
+                                    return Ok(answered);
+                                }
+                                if let Some(answered) = self.iter_value_call(receiver_expr.clone(), name, type_args, args, span, expected)? {
+                                    return Ok(answered);
+                                }
+                            }
                             continue 'lookup;
                         }
                         if object_needs_mut {
@@ -29438,7 +29518,22 @@ self.is_place(base)
         let mark = self.diags.checkpoint();
         let before = self.locals.clone();
         let string = match self.text_method_receiver(receiver) {
-            Ok(string) if matches!(self.representative(string.ty), Ty::Str | Ty::StrMut) => string,
+            Ok(string) => match self.representative(string.ty) {
+                Ty::Str | Ty::StrMut => string,
+                // `for c in cow.chars()`: a wrapper whose `Deref` names `str` —
+                // `Cow<str>`, or a crate's own — walks the text the dereference
+                // produces, which is the one step the method lookup takes for the
+                // same receiver. Without it the loop read `chars` as a value on the
+                // wrapper and refused it as outside a `for` head it already was.
+                other => match self.deref_call(string, other, span, false) {
+                    Some((call, _)) if matches!(self.representative(call.ty), Ty::Str | Ty::StrMut) => call,
+                    _ => {
+                        self.diags.rewind(mark);
+                        self.locals = before;
+                        return Ok(None);
+                    }
+                },
+            },
             _ => {
                 self.diags.rewind(mark);
                 self.locals = before;
