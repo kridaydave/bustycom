@@ -38394,6 +38394,15 @@ self.is_place(base)
     /// per entry alive at drop. One sentence per reason, shared by the two
     /// constructors and by the check a table whose arguments settled later runs
     /// ([`Self::check_open_maps`]), so the three cannot drift.
+    ///
+    /// The buffer question is `owns_a_read_value` of the value's *representative*,
+    /// not a walk of an `Adt`'s fields: a builtin `String` is `Ty::String` and a
+    /// builtin `Vec` is `Ty::Vec`, so a matcher that spells `Ty::Adt(def)` never
+    /// asked them, and `BTreeMap<&str, String>` was accepted with an annotation and
+    /// then leaked — `definitely lost: 1 bytes in 1 blocks` under valgrind, and
+    /// `96 direct, 1 indirect` for a `Vec<String>` value. A projection is asked of
+    /// its representative, so `<S as T>::A = String` is the same value as the
+    /// written `String`.
     fn table_value_refusal(&mut self, table: &str, value: Ty) -> Option<String> {
         if ElemTy::of(self.store, self.representative(value)).is_none() {
             return Some(format!(
@@ -38403,10 +38412,11 @@ self.is_place(base)
                 self.shown(value)
             ));
         }
-        if matches!(self.representative(value), Ty::Adt(def) if self.owns_a_read_value(Ty::Adt(def))) {
+        let held = self.representative(value);
+        if self.owns_a_read_value(held) {
             return Some(format!(
                 "a {table} of `{}` values (a value that owns a buffer needs element glue this build does not have)",
-                self.shown(value)
+                self.shown(held)
             ));
         }
         None
