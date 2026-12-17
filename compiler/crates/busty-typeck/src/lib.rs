@@ -1901,6 +1901,80 @@ fn uncovered_value(
                 (false, _) => Some("true".to_owned()),
             }
         }
+        // A tuple is covered only when every *combination* of its columns is one
+        // arm's: `(A, A)` and `(B, B)` leave `(A, B)` uncovered, and that is the
+        // case `proc-macro2`'s `match (self, other)` writes with four arms. Each
+        // column is enumerated only where its values are finitely nameable — an
+        // enum's variants, an `Option`'s two tags, a `bool`'s two values — and a
+        // column nothing can enumerate keeps the `_` answer below.
+        Ty::Tuple(index) => {
+            let members = match store.tuple_of(index) {
+                Some(members) => members.to_vec(),
+                None => return Some("_".to_owned()),
+            };
+            // The arms as written, one cover-set per column each. A `_` arm or a
+            // tuple of bindings covers the whole type and took the early return.
+            let arms: Vec<&Vec<Vec<Cover>>> = covered
+                .iter()
+                .filter_map(|cover| match cover {
+                    Cover::Tuple(columns) => Some(columns),
+                    _ => None,
+                })
+                .collect();
+            // A column whose element is a reference is read through, the same rule
+            // the pattern peel follows: `match (self, other)` over `(&Span, Span)`
+            // asks the first column about `Span`'s variants, not about a pointer.
+            let members: Vec<Ty> = members.iter().map(|member| peel_reference(res, store, *member)).collect();
+            let mut atoms: Vec<Vec<Option<u32>>> = Vec::with_capacity(members.len());
+            let mut total: usize = 1;
+            for member in &members {
+                let values = finite_values(res, *member);
+                total = total.saturating_mul(values.len());
+                atoms.push(values);
+            }
+            // A product this build cannot walk is answered as uncovered rather
+            // than guessed at: the program is refused, never accepted wrongly.
+            if total > 512 {
+                return Some("_".to_owned());
+            }
+            let mut combination = vec![0usize; members.len()];
+            loop {
+                let mut admitted = false;
+                for columns in &arms {
+                    if columns.len() != members.len() {
+                        continue;
+                    }
+                    let mut all = true;
+                    for (position, value) in combination.iter().enumerate() {
+                        let atom = atoms[position][*value];
+                        if !column_admits(res, store, &columns[position], members[position], atom) {
+                            all = false;
+                            break;
+                        }
+                    }
+                    if all {
+                        admitted = true;
+                        break;
+                    }
+                }
+                if !admitted {
+                    return Some("_".to_owned());
+                }
+                // The next combination, odometer order.
+                let mut position = combination.len();
+                loop {
+                    if position == 0 {
+                        return None;
+                    }
+                    position -= 1;
+                    combination[position] += 1;
+                    if combination[position] < atoms[position].len() {
+                        break;
+                    }
+                    combination[position] = 0;
+                }
+            }
+        }
         // An integer has a range this build cannot enumerate, and no other type
         // has a literal or a variant to name: a `_` is what covers them.
         _ => Some("_".to_owned()),
@@ -1920,6 +1994,71 @@ fn option_payload_ty(store: &busty_store::Store, ty: Ty) -> Option<Ty> {
     }
 }
 
+/// A type read through every reference it is behind, normalised the way
+/// [`covers_every_value`] normalises its scrutinee: a column of `&E` is asked
+/// about `E`'s variants.
+fn peel_reference(res: &busty_resolve::Resolution, store: &busty_store::Store, ty: Ty) -> Ty {
+    let mut ty = ty;
+    for _ in 0..4 {
+        ty = match ty {
+            Ty::Ref { def, .. } => Ty::Adt(def),
+            Ty::AppRef { app, .. } => Ty::App(app),
+            Ty::PrimRef { elem, .. } => elem.ty(store),
+            Ty::RefTo { pointee, .. } => match store.pointee_of(pointee) {
+                Some(pointee) => pointee,
+                None => break,
+            },
+            other => match res.decompose(other) {
+                Some((def, _)) => Ty::Adt(def),
+                None => other,
+            },
+        };
+    }
+    ty
+}
+
+/// The values of one tuple column this build can name, as variant indices: an
+/// enum's live variants, an `Option`'s two tags, a `bool`'s two values. `None` is
+/// a column nothing here enumerates — an integer, a text, a struct — and such a
+/// column makes the product unnameable, which an arm's `_` has to cover.
+fn finite_values(res: &busty_resolve::Resolution, ty: Ty) -> Vec<Option<u32>> {
+    match ty {
+        Ty::Adt(def) => match res.adt(def) {
+            Some(adt) if adt.kind == AdtKind::Enum => {
+                (0..adt.variants.len()).map(|index| Some(index as u32)).collect()
+            }
+            _ => vec![None],
+        },
+        Ty::Option { .. } | Ty::OptRef { .. } => vec![Some(0), Some(1)],
+        Ty::Bool => vec![Some(0), Some(1)],
+        _ => vec![None],
+    }
+}
+
+/// Whether one arm's covers for one tuple column admit the column's value.
+/// `None` is a column whose values cannot be named: only an arm covering the
+/// column whole — or one whose nested covers leave nothing uncovered in it —
+/// admits it.
+fn column_admits(
+    res: &busty_resolve::Resolution,
+    store: &busty_store::Store,
+    covers: &[Cover],
+    ty: Ty,
+    atom: Option<u32>,
+) -> bool {
+    if covers.iter().any(|cover| matches!(cover, Cover::All)) {
+        return true;
+    }
+    match atom {
+        Some(value) => covers.iter().any(|cover| match cover {
+            Cover::Variant(index) => *index == value,
+            Cover::Bool(flag) => (*flag as u32) == value,
+            _ => false,
+        }),
+        None => uncovered_value(res, store, covers, ty, &[]).is_none(),
+    }
+}
+
 /// What one pattern covers, for the exhaustiveness check: the arm's covers are
 /// pushed in the order its alternatives are written, so an or-pattern covers the
 /// union of its alternatives and nothing more.
@@ -1932,6 +2071,20 @@ fn note_cover(covered: &mut Vec<Cover>, pattern: &TPat) {
         // that between them cover the payload covers the variant.
         TPat::Variant { tagged: false, nested, .. } if nested.iter().all(|field| field.covers_all) => {
             covered.push(Cover::All)
+        }
+        // A tuple pattern whose fields do not each cover their whole column is
+        // covered by the columns taken together: one cover-set per column, which
+        // `uncovered_value` walks as a product.
+        TPat::Variant { tagged: false, nested, .. } => {
+            let columns = nested
+                .iter()
+                .map(|field| {
+                    let mut column = Vec::new();
+                    note_cover(&mut column, &field.inner);
+                    column
+                })
+                .collect();
+            covered.push(Cover::Tuple(columns));
         }
         TPat::Variant { variant, nested, .. } if nested.iter().all(|field| field.covers_all) => {
             covered.push(Cover::Variant(*variant))
@@ -3368,6 +3521,9 @@ fn clone_cover(cover: &Cover) -> Cover {
         Cover::Variant(variant) => Cover::Variant(*variant),
         Cover::Bool(value) => Cover::Bool(*value),
         Cover::Nested { variant, inner } => Cover::Nested { variant: *variant, inner: inner.iter().map(clone_cover).collect() },
+        Cover::Tuple(columns) => Cover::Tuple(
+            columns.iter().map(|column| column.iter().map(clone_cover).collect()).collect(),
+        ),
     }
 }
 
@@ -3382,6 +3538,12 @@ enum Cover {
     /// beside `Ok((c, 0))` covers `Ok(_)` when the two union to it. This is the
     /// `Some(Ok(v))`/`Some(Err(()))` shape, where per-arm covers cannot answer.
     Nested { variant: u32, inner: Vec<Cover> },
+    /// One arm's tuple pattern, one cover-set per column: `match (a, b)` over an
+    /// `(E, E)` is exhaustive only when every *combination* of the two columns is
+    /// an arm's, so the columns stay apart. Unioning them into one list — the
+    /// shape a one-field variant takes — would read `(A, A)` and `(B, B)` as
+    /// covering `(A, B)`.
+    Tuple(Vec<Vec<Cover>>),
 }
 
 
@@ -17863,7 +18025,13 @@ self.is_place(base)
         // than measured.
         let ExprKind::Ref { inner: borrowed, mutable: false } = &other.kind else { return Ok(None) };
         fn comparable(this: &Checker<'_>, ty: Ty) -> bool {
-            matches!(this.representative(ty), Ty::Tuple(_) | Ty::Option { .. } | Ty::Array { .. } | Ty::Vec { .. })
+            matches!(
+                this.representative(ty),
+                // Text compares by its bytes, which is the `<` and `>` this build
+                // already lowers for a `String` and a `&str`: `Ident::cmp` in
+                // `proc-macro2` compares two identifiers as their text.
+                Ty::Tuple(_) | Ty::Option { .. } | Ty::Array { .. } | Ty::Vec { .. } | Ty::String
+            )
         }
         // The receiver is a place when it can be borrowed as one, which is what
         // keeps a comparison from moving what it looks at; anything else is read
@@ -17912,9 +18080,16 @@ self.is_place(base)
         // `PartialOrd` and not `Ord`, and answering it from `<` would accept a
         // program rustc refuses. The bound is the same elementwise one a call site
         // asks, so the two answers cannot disagree.
-        let Some(ord) = self.res.builtin_trait_def("Ord") else { return Ok(None) };
-        if !self.res.bound_holds_in_with(self.store, left.ty(), ord, &[], &[]) {
-            return Ok(None);
+        // Text is `Ord` by construction: the comparison below is the byte order
+        // `<` already answers, and it is total. The trait table's ground predicate
+        // names the borrowed spellings and not the owned `String`, so asking it
+        // here would report `Ident::cmp` missing on a type rustc has it for.
+        let text = matches!(self.representative(left.ty()), Ty::String);
+        if !text {
+            let Some(ord) = self.res.builtin_trait_def("Ord") else { return Ok(None) };
+            if !self.res.bound_holds_in_with(self.store, left.ty(), ord, &[], &[]) {
+                return Ok(None);
+            }
         }
         // Both operands are bound once, in a slot of their own, before either
         // question is asked: `<` and `>` are two comparisons of *one* value each, so
@@ -26611,12 +26786,32 @@ self.is_place(base)
             }
             None => (false, ty),
         };
-        // A value, not a borrow of one: `for x in &v` asks `&V: IntoIterator`, and
-        // no impl of that is modelled here. A reference is no iterator of its own.
-        if !backwards
-            && (!matches!(ty, Ty::Adt(_) | Ty::App(_)) || self.res.impl_method(ty, iterator, "next").is_none())
-        {
-            return Ok(None);
+        // A `&mut I` is an iterator when `I` is one: rustc's
+        // `impl<I: Iterator + ?Sized> Iterator for &mut I` steps the pointee through
+        // the borrow, and `proc-macro2` walks a `&mut CharIndices` that way. The loop
+        // below binds the reference and calls `next` on it, which resolves to the
+        // pointee's `next(&mut self)` — so the items are the pointee's own. A `&V`
+        // is still no iterator: nothing steps a shared borrow.
+        let mut stepped = stepped;
+        let borrowed_iterator = match ty {
+            Ty::Ref { def, mutable: true } => Some(Ty::Adt(def)),
+            Ty::AppRef { app, mutable: true } => Some(Ty::App(app)),
+            _ => None,
+        };
+        if !backwards {
+            match borrowed_iterator {
+                Some(pointee) => {
+                    if self.res.impl_method(pointee, iterator, "next").is_none() {
+                        return Ok(None);
+                    }
+                    stepped = pointee;
+                }
+                None => {
+                    if !matches!(ty, Ty::Adt(_) | Ty::App(_)) || self.res.impl_method(ty, iterator, "next").is_none() {
+                        return Ok(None);
+                    }
+                }
+            }
         }
         // The `Item` the loop binds has to resolve, or the loop has no element type
         // to bind: an impl whose binding names a type nothing declares is refused

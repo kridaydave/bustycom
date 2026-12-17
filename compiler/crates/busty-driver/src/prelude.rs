@@ -7958,6 +7958,93 @@ pub fn join(&self, other: Span) -> core::option::Option<Span> {
 let _ = other;
 outside_a_procedural_macro()
 }
+/// rustc's `Span::source_text`, stable since 1.66, which `proc-macro2` reads
+/// behind `#[cfg(not(no_source_text))]` on every toolchain new enough to have
+/// it. Outside a procedural macro there is no source to look at, and rustc's
+/// bridge does not get there either.
+pub fn source_text(&self) -> core::option::Option<String> {
+outside_a_procedural_macro()
+}
+}
+/// rustc's four token types are all `Clone`, and a program copies them out of
+/// the trees it matches on. A placeholder clones to itself.
+impl Clone for Group {
+fn clone(&self) -> Group {
+Group { _private: self._private }
+}
+}
+impl Clone for Ident {
+fn clone(&self) -> Ident {
+Ident { _private: self._private }
+}
+}
+impl Clone for Punct {
+fn clone(&self) -> Punct {
+Punct { _private: self._private }
+}
+}
+impl Clone for Literal {
+fn clone(&self) -> Literal {
+Literal { _private: self._private }
+}
+}
+/// rustc's `Debug` for the four token types writes their contents, and these
+/// values have none: the surface's `LexError` names itself for the same reason,
+/// and a program that formats one of these outside a procedural macro is
+/// formatting a placeholder.
+impl fmt::Debug for Group {
+fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+f.write_str("Group")
+}
+}
+impl fmt::Debug for Ident {
+fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+f.write_str("Ident")
+}
+}
+impl fmt::Debug for Punct {
+fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+f.write_str("Punct")
+}
+}
+impl fmt::Debug for Literal {
+fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+f.write_str("Literal")
+}
+}
+/// rustc's `Display` for the four token types: the tokens themselves. This
+/// surface's tokens are placeholders with no text — the only stream a program
+/// outside a procedural macro can hold is the empty one — so each prints
+/// nothing, which is what an empty stream prints.
+impl fmt::Display for Group {
+fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+f.write_str("")
+}
+}
+impl fmt::Display for Ident {
+fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+f.write_str("")
+}
+}
+impl fmt::Display for Punct {
+fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+f.write_str("")
+}
+}
+impl fmt::Display for Literal {
+fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+f.write_str("")
+}
+}
+/// rustc's `Debug for Span` prints the byte range it covers, and this build's
+/// spans carry none: every value this surface hands out is the placeholder, so
+/// the range is the empty one. `proc-macro2`'s `Span` Debug formats the
+/// compiler arm through this bound, and the arm's value can only come from the
+/// bridge, which this surface does not have.
+impl fmt::Debug for Span {
+fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+f.write_str("bytes(0..0)")
+}
 }
 pub struct LexError {
 _private: u8,
@@ -7994,6 +8081,23 @@ pub fn size_hint(&self) -> (usize, core::option::Option<usize>) {
 /// `IntoIter` cannot be constructed by a program either.
 pub(crate) fn empty() -> IntoIter {
 IntoIter { _private: 0 }
+}
+}
+/// rustc's core has `impl<I: Iterator> IntoIterator for I`, and this build has
+/// no blanket impl to reach: an iterator a program steps, or hands to a `for`,
+/// asks the question by name. The walk of an empty stream is its own iterator.
+impl core::iter::IntoIterator for IntoIter {
+type Item = super::TokenTree;
+type IntoIter = IntoIter;
+fn into_iter(self) -> IntoIter {
+self
+}
+}
+/// rustc's iterator is `Clone`, and `proc-macro2`'s `TokenTreeIter` derives
+/// `Clone` over whichever stream it wraps. The empty walk clones to itself.
+impl Clone for IntoIter {
+fn clone(&self) -> IntoIter {
+IntoIter { _private: self._private }
 }
 }
 }
