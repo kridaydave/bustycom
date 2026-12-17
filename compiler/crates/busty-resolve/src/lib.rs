@@ -4986,6 +4986,33 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
                 "From" if args.len() == 1 && matches!(ty, Ty::String) && matches!(settled(args[0]), Ty::Str) => {
                     return true;
                 }
+                // `T: TryFrom<U>` is two of rustc's impls: the blanket over `From`
+                // (every lossless conversion is a `TryFrom` whose `Error` is
+                // `Infallible`), and the integer matrix's narrowing pairs, which
+                // no crate writes and the floor does not spell. Reading them here
+                // is what lets a bound a crate writes at a parameter —
+                // clap_builder's `RangedI64ValueParser<T: TryFrom<i64>>` — be
+                // checked at the instantiation that settles `T`.
+                "TryFrom" if args.len() == 1 => {
+                    if !self.closed_under(ty, subst) || !self.closed_under(settled(args[0]), subst) {
+                        return true;
+                    }
+                    if self.try_from_holds(store, settled(args[0]), ty, own, subst) {
+                        return true;
+                    }
+                }
+                // `U: TryInto<T>` is the blanket read backwards, exactly as `Into`
+                // above is `From` read backwards: rustc has one impl,
+                // `impl<T, U> TryInto<U> for T where U: TryFrom<T>`, so the answer
+                // is the `TryFrom` question with the sides swapped.
+                "TryInto" if args.len() == 1 => {
+                    if !self.closed_under(ty, subst) || !self.closed_under(settled(args[0]), subst) {
+                        return true;
+                    }
+                    if self.try_from_holds(store, ty, settled(args[0]), own, subst) {
+                        return true;
+                    }
+                }
                 "AsRef" if args.len() == 1 => {
                     if !self.closed_under(ty, subst) || !self.closed_under(settled(args[0]), subst) {
                         return true;
@@ -5006,6 +5033,23 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
             }
         }
         self.impls_answer(store, ty, trait_def, args, own, subst)
+    }
+
+    /// Whether `source: TryFrom<>` answers `target: TryFrom<source>` — rustc's
+    /// blanket `impl<T, U> TryFrom<U> for T where U: Into<T>` (every lossless
+    /// conversion is a `TryFrom` whose `Error` is `Infallible`), the reflexive
+    /// pair, and the integer matrix's fallible pairs, which no crate writes and
+    /// the floor does not spell. Read by both conversion arms, because
+    /// `U: TryInto<T>` is this question with the sides swapped: rustc writes one
+    /// `impl<T, U> TryInto<U> for T where U: TryFrom<T>` and nothing else.
+    fn try_from_holds(&self, store: &Store, source: Ty, target: Ty, own: &[GenericParam], subst: &[Ty]) -> bool {
+        if source == target || numeric_from(source, target) || numeric_try_from(source, target) {
+            return true;
+        }
+        // A conversion this build's own types already spell as a `From`
+        // (`&str: Into<String>`) reaches the blanket through the `Into` arm.
+        self.builtin_trait_def("Into")
+            .is_some_and(|into_def| self.implements_args(store, source, into_def, &[target], own, subst))
     }
 
     /// The impl rows of this crate against one question: does a header whose self
@@ -17688,6 +17732,18 @@ fn numeric_from(from: Ty, to: Ty) -> bool {
         (Ty::Float(FloatTy::F32), Ty::Float(FloatTy::F64)) => true,
         _ => false,
     }
+}
+
+/// Whether rustc implements `TryFrom<from> for to` for two primitive types that
+/// `From` does not convert: the library writes one `TryFrom` impl for *every*
+/// integer pair, the narrowing and signedness-crossing ones included
+/// (`impl TryFrom<i64> for i32`, `impl TryFrom<i64> for u64`), each with
+/// `Error = TryFromIntError`. Nothing else narrows: rustc writes no `TryFrom`
+/// impl for a float, and `bool`'s only conversion is the lossless `From`. The
+/// `char` pairs exist but only partly, so they are left to the arms above and
+/// below rather than claimed here.
+fn numeric_try_from(from: Ty, to: Ty) -> bool {
+    matches!((from, to), (Ty::Int(_), Ty::Int(_)))
 }
 
 fn primitive_operator(stem: &str, ty: Ty) -> bool {
