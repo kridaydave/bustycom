@@ -2758,8 +2758,13 @@ jobs:
     # The cold `--features llvm` build links `libLLVM-23`, then one corpus run. A hosted
     # runner is one of a pool and has this job to itself; the box runs three lanes at once
     # and is a laptop, so the same wall is paid under contention — 534 s measured on a
-    # four-core hosted runner, and this job's own corpus is the expensive half.
-    timeout-minutes: ${{ runner.environment == 'self-hosted' && 60 || 30 }}
+    # four-core hosted runner, and this job's own corpus is the expensive half. The condition
+    # is `github.event_name` and not `runner.environment`, which is the same question this
+    # job's `runs-on` asks (`PR_LANE_RUNNER`) and for the same reason: the `runner` context is
+    # not available to `timeout-minutes`, and a workflow that names it there is rejected whole
+    # — a push of that file records a failed run with zero jobs, and every `pull_request` run
+    # of it is the same run.
+    timeout-minutes: ${{ github.event_name == 'pull_request' && 60 || 30 }}
     # `direct` is the in-process assembler, no helper involved; `helper` is the same
     # backend with LLVM in one long-lived child process. Both run below, at once.
     env:
