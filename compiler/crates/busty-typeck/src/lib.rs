@@ -1673,8 +1673,9 @@ enum PatternScrutinee {
     BehindShared,
     /// A place whose own binding is not `mut`: E0596 with the binding named.
     NotMutable(String),
-    /// A place a live `for` loop is reading through a slice of: E0502.
-    Frozen(String),
+    /// A place a live `for` loop is reading through a slice of: E0502 for a
+    /// shared walk, E0499 for a `&mut` one.
+    Frozen(String, bool),
     /// A value with no place behind it — a call, an arithmetic value, a literal —
     /// whose storage this build releases where the statement that made it ends. A
     /// borrow of it does not outlive that statement, so the binding would name
@@ -3473,6 +3474,24 @@ fn refusal(diags: &mut Diags, span: Span, what: &str) {
     diags.error(Code::UNSUPPORTED, span, format!("{what} is not implemented in this build"));
 }
 
+/// The code a write blocked by a live slice walk carries: rustc's E0499 when the
+/// walk's own borrow is exclusive (`for x in &mut v`) and E0502 when the walk only
+/// reads (`for x in &v`), because rustc names the borrow that is already there.
+fn walk_conflict_code(exclusive: bool) -> Code {
+    match exclusive {
+        true => Code::BORROW_TWICE,
+        false => Code::BORROW_CONFLICT,
+    }
+}
+
+/// The sentence for that write, in rustc's words for each direction.
+fn walk_conflict(name: &str, exclusive: bool) -> String {
+    match exclusive {
+        true => format!("cannot borrow `{name}` as mutable more than once at a time"),
+        false => format!("cannot borrow `{name}` as mutable because it is also borrowed as immutable"),
+    }
+}
+
 /// The `core::fmt` trait a spec's type character names, as `rustc` spells it in a
 /// diagnostic: `{:x}` of an `f64` is `the trait bound `f64: LowerHex` is not
 /// satisfied`.
@@ -3842,11 +3861,13 @@ struct Checker<'a> {
     next_scope: usize,
     loops: Vec<LoopInfo>,
     /// The vectors a live `for` loop is reading through a slice of their buffer,
-    /// by place: a vector in a local and one reached through a field are the same
-    /// borrow, and writing either moves the buffer under the loop. rustc refuses
-    /// that with E0502, and this build has no borrow checker to reach the same
-    /// answer any other way.
-    frozen: Vec<TPlace>,
+    /// by place, with whether the walk's own borrow is exclusive: a vector in a
+    /// local and one reached through a field are the same borrow, and writing
+    /// either moves the buffer under the loop. rustc refuses a write under a
+    /// shared walk with E0502 and one under a `&mut` walk with E0499 — the two
+    /// sentences differ in the words they name the borrow by — and this build has
+    /// no borrow checker to reach either answer any other way.
+    frozen: Vec<(TPlace, bool)>,
     /// What an explicit `ref mut` in the pattern being checked may borrow. Set at
     /// the root of a `match` arm's pattern and of a `let`'s, because it is the
     /// scrutinee's own storage that decides and only the root knows it.
@@ -3855,7 +3876,7 @@ struct Checker<'a> {
     /// them takes `&mut` of the whole value — the call does not say which field it
     /// writes — so it is refused where a direct write to a sibling field is not,
     /// which is the granularity rustc's borrow checker reaches too.
-    frozen_roots: Vec<LocalId>,
+    frozen_roots: Vec<(LocalId, bool)>,
     /// Every borrow of a place this body has taken, with the scope that keeps it
     /// alive. A move empties storage a live borrow promised would stay where it
     /// is — zeroing a field a reference still points at is the one thing a cut
@@ -21259,13 +21280,9 @@ self.is_place(base)
         // to that field is: rustc's E0502.
         if matches!(kind, busty_syntax::ReceiverKind::MutRef) {
             if let TExprKind::Local(local) | TExprKind::Read { place: TPlace { local, .. } } = &receiver_expr.kind {
-                if self.frozen_roots.contains(local) {
+                if let Some((_, exclusive)) = self.frozen_roots.iter().find(|(root, _)| root == local) {
                     let name = self.locals[*local as usize].name.clone();
-                    self.diags.error(
-                        Code::BORROW_CONFLICT,
-                        span,
-                        format!("cannot borrow `{name}` as mutable because it is also borrowed as immutable"),
-                    );
+                    self.diags.error(walk_conflict_code(*exclusive), span, walk_conflict(&name, *exclusive));
                     return Err(());
                 }
             }
@@ -26660,6 +26677,24 @@ self.is_place(base)
         }
     }
 
+    /// The same question one reference out: a name bound to `&Vec<T>` or `&mut
+    /// Vec<T>` walks its referent, which is the shape a helper function writes
+    /// (`fn zero(v: &mut Vec<T>) { for x in v.iter_mut() … }`).
+    fn local_is_sequence_referent(&self, expr: &ExprTree) -> bool {
+        let ExprKind::Path(payload) = &expr.kind else { return false };
+        if payload.segments.len() != 1 {
+            return false;
+        }
+        let Some(local) = self.lookup_local(&payload.segments[0]) else { return false };
+        let Ty::RefTo { pointee, .. } = self.representative(self.locals[local as usize].ty) else {
+            return false;
+        };
+        matches!(
+            self.store.pointee_of(pointee).map(|inner| self.representative(inner)),
+            Some(Ty::Slice { .. } | Ty::Array { .. } | Ty::Vec { .. })
+        )
+    }
+
     /// `for i in r` over a `Range<T>` held in a local: the walk `0..4` written in the
     /// `in` position builds, read from the range's own two fields. `None` when the
     /// value is not a range, so every other shape reaches the surface below.
@@ -27242,6 +27277,30 @@ self.is_place(base)
         self.check_expr(&desugared, Some(Ty::Unit))
     }
 
+    /// The vector a slice walk in a `for` head holds, with whether the walk's own
+    /// borrow is exclusive: a vector is what a `push` inside the body would move
+    /// under the walk, and an array or a slice of one is not, because neither
+    /// grows. The place is read through the fields it names, so a loop over
+    /// `&mut h.items` freezes `h.items` and not `h`.
+    fn frozen_walk(&mut self, place: &TPlace, exclusive: bool) -> Option<(TPlace, bool)> {
+        let mut ty = self.locals[place.local as usize].ty;
+        for projection in &place.projections {
+            let next = match (projection, self.representative(ty)) {
+                (TProjection::Field(index), Ty::Adt(def)) => self.res.layout(def).and_then(|layout| layout.declared_field_ty(*index)),
+                // A walk of `&mut Vec<T>`'s referent names the vector one
+                // dereference in: `fn f(v: &mut Vec<T>) { for x in v.iter_mut() … }`.
+                (TProjection::Deref, Ty::RefTo { pointee, .. }) => self.store.pointee_of(pointee),
+                _ => None,
+            };
+            let Some(next) = next else { break };
+            ty = next;
+        }
+        match matches!(self.representative(ty), Ty::Vec { .. }) {
+            true => Some((place.clone(), exclusive)),
+            false => None,
+        }
+    }
+
     fn check_for(
         &mut self,
         label: Option<String>,
@@ -27346,13 +27405,22 @@ self.is_place(base)
             // copying them — `*x` and a write through the binding are the shapes a
             // caller writes. A receiver that is not a name (a chain, a call) has no
             // such view here and falls to the surface below.
+            //
+            // `v.iter_mut()` is the same walk one item type over: rustc's item is
+            // `&mut T`, the borrow `for x in &mut v` binds, so `*x = …` writes the
+            // sequence's own element. The receiver has to be writable, which is
+            // rustc's E0596 on a binding that is not `mut`, and the adapter stays
+            // refused by name inside a chain (`iter_value_call`), where the item a
+            // chain hands is a copy.
             ExprKind::MethodCall(payload)
                 if payload.args.is_empty()
-                    && payload.name == "iter"
+                    && (payload.name == "iter" || payload.name == "iter_mut")
                     && (self.local_is_sequence(&payload.receiver)
+                        || self.local_is_sequence_referent(&payload.receiver)
                         || matches!(payload.receiver.kind, ExprKind::Array { .. } | ExprKind::VecLit { .. })) =>
             {
                 let MethodCallExpr { receiver, .. } = &**payload;
+                let mutable = payload.name == "iter_mut";
                 // A sequence written in place — `vec![…].iter()`, `[…].iter()` — is
                 // bound to a local *in front of* the loop, because the loop binds the
                 // **address** of each element and those addresses have to outlive
@@ -27369,33 +27437,54 @@ self.is_place(base)
                         (crate::iter::place(local), ty)
                     }
                 };
-                let (elem, slice) = match self.representative(ty) {
+                // A receiver that is a reference to a sequence — `fn f(v: &mut
+                // Vec<T>) { for x in v.iter_mut() … }` — walks the referent: the
+                // place a slice view names is the one behind the dereference, and
+                // the sequence's type is the pointee's.
+                let (mut place, ty) = (place, ty);
+                let ty = match self.representative(ty) {
+                    Ty::RefTo { pointee, .. } => match self.store.pointee_of(pointee).map(|inner| self.representative(inner)) {
+                        Some(inner @ (Ty::Vec { .. } | Ty::Array { .. } | Ty::Slice { .. })) => {
+                            place.projections.push(TProjection::Deref);
+                            inner
+                        }
+                        _ => ty,
+                    },
+                    _ => ty,
+                };
+                if mutable {
+                    // `v.iter_mut()` needs the receiver written, exactly as `&mut
+                    // v` does: a write through an item this loop hands out is a
+                    // write into the receiver's own storage.
+                    self.check_place_can_write(&place, receiver.span, false)?;
+                }
+                let (elem, slice) = match ty {
                     Ty::Vec { elem } => (
                         elem,
                         TExpr {
-                            ty: Ty::Slice { elem, mutable: false },
+                            ty: Ty::Slice { elem, mutable },
                             span,
-                            kind: TExprKind::MakeSlice { place, mutable: false, elem, len: 0 },
+                            kind: TExprKind::MakeSlice { place, mutable, elem, len: 0 },
                         },
                     ),
                     Ty::Array { elem, len } => (
                         elem,
                         TExpr {
-                            ty: Ty::Slice { elem, mutable: false },
+                            ty: Ty::Slice { elem, mutable },
                             span,
-                            kind: TExprKind::MakeSlice { place, mutable: false, elem, len },
+                            kind: TExprKind::MakeSlice { place, mutable, elem, len },
                         },
                     ),
                     Ty::Slice { elem, .. } => (
                         elem,
-                        TExpr { ty: Ty::Slice { elem, mutable: false }, span, kind: TExprKind::Read { place } },
+                        TExpr { ty: Ty::Slice { elem, mutable }, span, kind: TExprKind::Read { place } },
                     ),
                     other => {
-                        refusal(self.diags, span, &format!("a `for` loop over `{}.iter()`", self.shown(other)));
+                        refusal(self.diags, span, &format!("a `for` loop over `{}.{}()`", self.shown(other), payload.name));
                         return Err(());
                     }
                 };
-                let var_ty = crate::iter::reference_to(self.store, elem, false);
+                let var_ty = crate::iter::reference_to(self.store, elem, mutable);
                 let by_ref = true;
                 let var = self.open_loop_binding(binding, var_ty, span, by_ref);
                 TExprKind::ForSlice {label: None, 
@@ -27525,16 +27614,12 @@ self.is_place(base)
                     },
                     _ => slice.clone(),
                 };
-                let elem = match self.representative(slice.ty) {
-                    Ty::Slice { elem, mutable: false } => elem,
-                    Ty::Slice { mutable: true, .. } => {
-                        refusal(
-                            self.diags,
-                            span,
-                            "a `for` loop over a `&mut [T]` (its elements would be copies here, so it is refused rather than compiled into a program that does not write back)",
-                        );
-                        return Err(());
-                    }
+                let (elem, writable) = match self.representative(slice.ty) {
+                    // `&mut a` / `&mut v` in the head: the borrow is the only
+                    // reference the loop holds, so each turn binds the element's
+                    // own address and `*x = …` lands in the array or the buffer
+                    // the program still names after the loop.
+                    Ty::Slice { elem, mutable } => (elem, mutable),
                     other => {
                         // A type this crate declares and that has no `impl
                         // Iterator` is not an iterator, and rustc rejects the loop
@@ -27579,14 +27664,16 @@ self.is_place(base)
                         return Err(());
                     }
                 };
-                // rustc binds `&T`, not `T`: a slice read from a borrowed sequence
-                // yields its elements by reference, so `*x` and a method on `x` are
-                // the same shapes rustc compiles and a write through the binding is
+                // rustc binds `&T`, not `T`, and `&mut T` when the head borrows
+                // mutably: a slice read from a borrowed sequence yields its
+                // elements by reference, so `*x` and a method on `x` are the same
+                // shapes rustc compiles and a write through the binding is
                 // refused where rustc refuses it rather than landing in a copy. A
-                // scalar element was bound by value for want of a `&T` for a number
-                // — that type exists (`Ty::PrimRef`), and the copy was a wrong type
-                // on a legal program: `for x in &v { total += *x }` was `E0614`.
-                let var_ty = crate::iter::reference_to(self.store, elem, false);
+                // scalar element was bound by value for want of a `&T` for a
+                // number — that type exists (`Ty::PrimRef`), and the copy was a
+                // wrong type on a legal program: `for x in &v { total += *x }` was
+                // `E0614`.
+                let var_ty = crate::iter::reference_to(self.store, elem, writable);
                 let by_ref = true;
                 let var = self.open_loop_binding(binding, var_ty, span, by_ref);
                 TExprKind::ForSlice { label: None, var, slice: Box::new(slice), by_ref, body: TBlock { stmts: Vec::new(), tail: None, ty: Ty::Unit, diverges: false } }
@@ -27603,22 +27690,22 @@ self.is_place(base)
             // which rustc refuses as E0502 and which here would silently skip the
             // entries a growth moved.
             TExprKind::ForMap { map, .. } => match &map.kind {
-                TExprKind::MapIter { map, .. } => Some(map.clone()),
+                TExprKind::MapIter { map, .. } => Some((map.clone(), false)),
                 _ => None,
             },
             TExprKind::ForBTree { map, .. } => match &map.kind {
-                TExprKind::BTreeIter { map, .. } => Some(map.clone()),
+                TExprKind::BTreeIter { map, .. } => Some((map.clone(), false)),
                 _ => None,
             },
             TExprKind::ForBTreeSet { set, .. } => match &set.kind {
-                TExprKind::BTreeSetIter { set, .. } | TExprKind::BTreeSetRange { set, .. } => Some(set.clone()),
+                TExprKind::BTreeSetIter { set, .. } | TExprKind::BTreeSetRange { set, .. } => Some((set.clone(), false)),
                 _ => None,
             },
             // A deque walked by its loop is borrowed for the body's check, for the
             // same reason a vector's is: a `push_back` in the body would grow the
             // ring the walk is reading, which rustc refuses as E0502.
             TExprKind::ForDeque { deque, .. } => match &deque.kind {
-                TExprKind::Read { place } => Some(place.clone()),
+                TExprKind::Read { place } => Some((place.clone(), false)),
                 _ => None,
             },
             // A list walked by its loop is borrowed for the body's check: a
@@ -27626,33 +27713,21 @@ self.is_place(base)
             // it can reallocate, and rustc refuses the write outright (E0502)
             // rather than promise what a later turn sees.
             TExprKind::ForList { list, .. } => match &list.kind {
-                TExprKind::Borrow { place, .. } => Some(place.clone()),
+                TExprKind::Borrow { place, .. } => Some((place.clone(), false)),
                 _ => None,
             },
             TExprKind::ForSlice { slice, .. } => match &slice.kind {
-                TExprKind::MakeSlice { place, .. } | TExprKind::SliceRange { base: place, .. } => {
-                    let mut ty = self.locals[place.local as usize].ty;
-                    for projection in &place.projections {
-                        let TProjection::Field(index) = projection else { break };
-                        let next = match self.representative(ty) {
-                            Ty::Adt(def) => self.res.layout(def).and_then(|layout| layout.declared_field_ty(*index)),
-                            _ => None,
-                        };
-                        let Some(next) = next else { break };
-                        ty = next;
-                    }
-                    match matches!(self.representative(ty), Ty::Vec { .. }) {
-                        true => Some(place.clone()),
-                        false => None,
-                    }
+                TExprKind::MakeSlice { place, mutable, .. } => {
+                    self.frozen_walk(place, *mutable)
                 }
+                TExprKind::SliceRange { base, .. } => self.frozen_walk(base, false),
                 _ => None,
             },
             _ => None,
         };
-        if let Some(place) = frozen.clone() {
-            self.frozen_roots.push(place.local);
-            self.frozen.push(place);
+        if let Some((place, exclusive)) = frozen.clone() {
+            self.frozen_roots.push((place.local, exclusive));
+            self.frozen.push((place, exclusive));
         }
         // The moves the loop's own iterator made are not back-edge moves: what the
         // loop reads once, before its first turn, cannot be moved a second time by
@@ -30806,12 +30881,16 @@ self.is_place(base)
         // is rustc's E0502 and a read of freed memory here. The mutability codes
         // come first, because a binding that is not `mut` is E0596 whatever it is
         // being read for — rustc reports the same.
-        if self.frozen.iter().any(|frozen| frozen.local == place.local && frozen.projections == place.projections) {
+        if let Some((_, exclusive)) = self
+            .frozen
+            .iter()
+            .find(|(frozen, _)| frozen.local == place.local && frozen.projections == place.projections)
+        {
             let name = self.locals[place.local as usize].name.clone();
             self.diags.error(
-                Code::BORROW_CONFLICT,
+                walk_conflict_code(*exclusive),
                 span,
-                format!("cannot borrow `{name}` as mutable because it is also borrowed as immutable"),
+                walk_conflict(&name, *exclusive),
             );
             return Err(());
         }
@@ -31255,12 +31334,16 @@ self.is_place(base)
                 (_, Some(place)) => {
                     let (writable, through_shared) = self.place_write_state(&place);
                     let name = self.locals[place.local as usize].name.clone();
-                    let frozen_here = self.frozen.iter().any(|frozen| frozen.local == place.local && frozen.projections == place.projections);
+                    let frozen_here = self
+                        .frozen
+                        .iter()
+                        .find(|(frozen, _)| frozen.local == place.local && frozen.projections == place.projections)
+                        .map(|(_, exclusive)| *exclusive);
                     match (through_shared, frozen_here, writable) {
                         (true, _, _) => PatternScrutinee::BehindShared,
-                        (false, true, _) => PatternScrutinee::Frozen(name),
-                        (false, false, true) => PatternScrutinee::Write,
-                        (false, false, false) => PatternScrutinee::NotMutable(name),
+                        (false, Some(exclusive), _) => PatternScrutinee::Frozen(name, exclusive),
+                        (false, None, true) => PatternScrutinee::Write,
+                        (false, None, false) => PatternScrutinee::NotMutable(name),
                     }
                 }
                 _ => PatternScrutinee::Temporary,
@@ -31331,12 +31414,8 @@ self.is_place(base)
                         );
                         return None;
                     }
-                    PatternScrutinee::Frozen(name) => {
-                        self.diags.error(
-                            Code::BORROW_CONFLICT,
-                            span,
-                            format!("cannot borrow `{name}` as mutable because it is also borrowed as immutable"),
-                        );
+                    PatternScrutinee::Frozen(name, exclusive) => {
+                        self.diags.error(walk_conflict_code(exclusive), span, walk_conflict(&name, exclusive));
                         return None;
                     }
                     PatternScrutinee::Temporary => {
@@ -31474,7 +31553,7 @@ self.is_place(base)
                 PatternScrutinee::Write
                 | PatternScrutinee::NotMutable(_)
                 | PatternScrutinee::BehindShared
-                | PatternScrutinee::Frozen(_) => {}
+                | PatternScrutinee::Frozen(..) => {}
                 PatternScrutinee::Temporary => {
                     refusal(
                         self.diags,

@@ -90,7 +90,6 @@ macro_hygiene.rs	BUSTY002	no macro hygiene
 macro_repeat_binding.rs	BUSTY002	a repetition whose transcriber binds `x`
 macro_brace_body.rs	BUSTY002	a macro call in a transcriber whose braces name `n`
 array_of_array.rs	BUSTY002	an array of
-for_over_mut_slice.rs	BUSTY002	a `for` loop over a `&mut [T]`
 slice_not_borrowed.rs	BUSTY002	a slice that is not borrowed
 indexed_field_assign.rs	BUSTY002	an assignment to a field of an indexed value
 array_second_use.rs	E0382	moved value: `points`
@@ -146,7 +145,6 @@ hashmap_array_move.rs	E0508	cannot move out of type `[HashMap; 2]`, a non-copy a
 hashmap_frozen_walk.rs	E0502	cannot borrow `m` as mutable
 hashmap_struct_key.rs	BUSTY002	keyed by `Point`
 hashmap_owned_value.rs	BUSTY002	a value that owns a buffer
-iter_mut_item.rs	BUSTY002	`iter_mut`
 iter_map_vec_annotation.rs	E0308	expected `Vec<String>`, found `Map<IntoIter<String, 1>, {closure@...}>`
 next_not_mut.rs	E0596	cannot borrow `over` as mutable
 cfg_unreadable_predicate.rs	BUSTY002	is a predicate this build cannot evaluate
@@ -233,7 +231,6 @@ alias_default_generic_alias.rs	BUSTY002	a default on the type parameter `E` that
 alias_default_not_trailing.rs	BUSTY002	generic parameters with a default must be trailing
 asm_options_refused.rs	BUSTY002	an `asm!` with `options(…)`
 duration_checked_add_refused.rs	BUSTY002	a call to `Duration::checked_add`
-for_mut_ref_container.rs	BUSTY002	a `for` loop over a `&mut [T]`
 int128_spec.rs	BUSTY002	a placeholder's flags on a 128-bit integer
 float_f32_out_of_range.rs	BUSTY003	literal out of range for `f32`
 path_file_name_temporary.rs	BUSTY002	a temporary path
@@ -274,3 +271,5 @@ field_through_user_deref_move.rs	E0507	cannot move out of dereference of `W`
 mut_ref_binding_read_twice.rs	E0382	use of moved value
 index_temporary_get_unchecked.rs	BUSTY002	an index into a temporary value
 empty_array_without_type.rs	BUSTY002	an empty array literal
+iter_mut_chain.rs	BUSTY002	`iter_mut` in a chain
+for_mut_temporary.rs	BUSTY002	a `for` loop over `&mut

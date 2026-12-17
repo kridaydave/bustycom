@@ -452,6 +452,11 @@ impl Code {
     /// borrow checker, so the one shape it knows is the one it emits code for that
     /// cannot survive: a vector written while a slice of its buffer is being read.
     pub const BORROW_CONFLICT: Code = Code("E0502");
+    /// A second mutable borrow of a value one live `&mut` walk already holds:
+    /// rustc's E0499, "cannot borrow `v` as mutable more than once at a time". The
+    /// shape is the one a loop's exclusive borrow reaches — `for x in &mut v { v.push(…) }`
+    /// — where the shared walk's `push` is [`Self::BORROW_CONFLICT`].
+    pub const BORROW_TWICE: Code = Code("E0499");
     /// A value used after it was moved into something else.
     pub const USE_OF_MOVED: Code = Code("E0382");
     /// A binding read before any assignment could have put a value in it: the

@@ -474,11 +474,13 @@ impl<'a> Checker<'a> {
         span: Span,
         expected: Option<Ty>,
     ) -> Result<Option<TExpr>, ()> {
-        // Two adapters on a sequence are refused by name rather than answered
-        // wrongly: the item of a chain is a copy, so a write through `iter_mut` would
-        // not reach the sequence, and `enumerate`'s item is a pair this build has no
-        // type for. A method of the same name on the program's own type is not one
-        // of these, which is why the refusal asks what the receiver is first.
+        // `iter_mut` on a sequence is refused by name rather than answered wrongly:
+        // the item of a chain is a copy, so a write through one would not reach the
+        // sequence. A `for` loop over the same call is a different walk — the
+        // sequence's own elements by address — and `check_for` lowers it before this
+        // point, so what arrives here is the chain spelling. A method of the same
+        // name on the program's own type is not one of these, which is why the
+        // refusal asks what the receiver is first.
         let sequence = matches!(
             self.representative(receiver.ty),
             Ty::Slice { .. } | Ty::Array { .. } | Ty::Vec { .. }
@@ -2738,8 +2740,10 @@ fn names_a_hole(src: &TySrc) -> bool {
     }
 }
 
-/// The one adapter a sequence refuses by name, and why: an item is a copy here, so
-/// `iter_mut`'s write through one would be lost.
+/// The one adapter a sequence refuses by name, and why: inside a chain an item is a
+/// copy, so `iter_mut`'s write through one would be lost. A `for` loop over
+/// `v.iter_mut()` is not this shape — it walks the sequence's own elements and
+/// binds `&mut T`, which `check_for` lowers itself.
 ///
 /// `enumerate` used to be refused beside it, on the reason that its item is a pair
 /// and this build had no tuple type to hold one in. The second clause was untrue —
@@ -2748,7 +2752,7 @@ fn names_a_hole(src: &TySrc) -> bool {
 fn refusing_adapter(name: &str) -> Option<&'static str> {
     Some(match name {
         "iter_mut" => {
-            "`iter_mut`: this build's chain hands `&T` and has no `&mut T` item, so a write through one would not reach the sequence"
+            "`iter_mut` in a chain: this build's chain hands `&T` and has no `&mut T` item, so a write through one would not reach the sequence (a `for` loop over the sequence writes it in place)"
         }
         _ => return None,
     })
