@@ -15,8 +15,9 @@
 //! program prints what rustc prints, byte for byte; the last two are the boundaries
 //! this must not widen, and they are refused rather than folded.
 //!
-//! Compile a case under `~/.capy/work/tmp` if it needs a corpus copy: a `bustc` run
-//! leaves `busty_out.objN/` beside the source.
+//! Compile a case under `~/.capy/work/tmp` if it needs a corpus copy: a per-item
+//! object goes to the temp directory now, but a compiler old enough to write
+//! `busty_out.objN/` beside the source would dirty the corpus.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
