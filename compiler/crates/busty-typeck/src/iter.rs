@@ -126,11 +126,15 @@ enum Step {
     /// collected into a vector where the adapter is written — this build's chain
     /// is a sequence, not a cursor — and the loop that walks the first reads that
     /// vector by an index of its own, stopping when it runs out.
-    Zip { vec: TExpr, elem: ElemTy, tuple: u32 },
+    /// `second` is the type rustc names for the sequence on the right, when this
+    /// file can spell it: a demand on the chain has to name rustc's `Zip<I, J>`,
+    /// and the second iterator is part of that name.
+    Zip { vec: TExpr, elem: ElemTy, tuple: u32, second: Option<String> },
     /// `cloned`/`copied`: rustc's `&T` item becomes the `T` behind it. `to` is the
     /// element the step hands on, and the loop reads it through the item's own
-    /// address.
-    Copied { to: ElemTy },
+    /// address; `cloned` is which of the two names the step was written with, since
+    /// rustc gives the two adapters a type each.
+    Copied { to: ElemTy, cloned: bool },
     Rev,
     /// `fuse`: no instruction, and no item of its own. A chain here is a sequence
     /// walked once, so it already answers nothing after the end; the step exists to
@@ -189,7 +193,7 @@ impl Chain {
         for step in &self.steps {
             let next = match step {
                 Step::Map { to, .. } => *to,
-                Step::Copied { to } => *to,
+                Step::Copied { to, .. } => *to,
                 Step::Enumerate { tuple } => ElemTy::Tuple(*tuple),
                 Step::Zip { tuple, .. } => ElemTy::Tuple(*tuple),
                 _ => *elems.last().unwrap_or(&self.item),
@@ -1155,7 +1159,7 @@ match name.as_str() {
                 );
                 return Err(());
             }
-            chain.steps.push(Step::Copied { to: behind });
+            chain.steps.push(Step::Copied { to: behind, cloned: name == "cloned" });
             return Ok(());
         }
         if args.len() != 1 {
@@ -1286,7 +1290,7 @@ match name.as_str() {
                 Ok(())
             }
             "zip" => {
-                let (vec, elem) = self.collect_operand(&args[0], span)?;
+                let (vec, elem, second) = self.collect_operand(&args[0], span)?;
                 // The pair is built by reading the second vector by index, which
                 // releases nothing: an element that owns its buffer would be
                 // copied out of a slot it still owns. rustc's `zip` pairs by
@@ -1303,7 +1307,7 @@ match name.as_str() {
                     return Err(());
                 }
                 let tuple = self.store.intern_tuple(&[item, elem.ty(self.store)]);
-                chain.steps.push(Step::Zip { vec, elem, tuple });
+                chain.steps.push(Step::Zip { vec, elem, tuple, second });
                 Ok(())
             }
             _ => unreachable!("push_step takes an adapter only"),
@@ -1312,8 +1316,9 @@ match name.as_str() {
 
     /// The second sequence of a `zip`, collected into a vector: a chain read from
     /// the syntax down (`b.iter().map(f)`), or a sequence value (`b`), which
-    /// rustc's `zip` takes through `IntoIterator`.
-    fn collect_operand(&mut self, expr: &ExprTree, span: Span) -> Result<(TExpr, ElemTy), ()> {
+    /// rustc's `zip` takes through `IntoIterator`. The third answer is the type
+    /// rustc names for that sequence as an iterator, when this file can spell it.
+    fn collect_operand(&mut self, expr: &ExprTree, span: Span) -> Result<(TExpr, ElemTy, Option<String>), ()> {
         let mut prelude = Vec::new();
         let chain = match self.chain_of(&mut prelude, expr, None)? {
             Some(mut chain) => {
@@ -1336,8 +1341,11 @@ match name.as_str() {
             }
         };
         let elem = chain.elem();
+        // A sequence value reaches `zip` through `IntoIterator`, which is the
+        // `into_iter` spelling for every source this file has.
+        let second = self.chain_iterator_type(&chain);
         let vec = self.chain_block(chain, Ask::Collect, span, Some(Ty::Vec { elem }))?;
-        Ok((vec, elem))
+        Ok((vec, elem, second))
     }
 
     /// A closure — or a name, a function item or a function pointer — checked
@@ -1529,17 +1537,18 @@ match name.as_str() {
         }
     }
 
-    /// A position that writes a collection where a source call stands is rustc's
-    /// `E0308`: `into_iter()` and `iter()` answer an iterator, and rustc never
-    /// gathers one implicitly. The chain a source call builds here *is* the `Vec`
-    /// this build materialises it into, so nothing later in the coercion can tell
-    /// the two apart — this call site is the one place that knows the expression
-    /// is an iterator, and `let v: Vec<String> = a.into_iter();` was compiling
-    /// into an implicit `collect()` that rustc refuses. Only a `Vec` is refused:
+    /// A position that writes a collection where an iterator stands is rustc's
+    /// `E0308`: every source call and every adapter answers an iterator, and rustc
+    /// never gathers one implicitly. The chain built here *is* the `Vec` this build
+    /// materialises it into, so nothing later in the coercion can tell the two
+    /// apart — this call site is the one place that knows the expression is an
+    /// iterator, and `let v: Vec<String> = a.into_iter();` was compiling into an
+    /// implicit `collect()` that rustc refuses. The same holds above an adapter:
+    /// the found type is the outermost adapter's, which is why the answer is the
+    /// chain's own spelling rather than the source's. Only a `Vec` is refused:
     /// every other demand already reaches the collection checks in `chain_block`.
-    fn refuse_collection_demand_on_source(
+    fn refuse_collection_demand_on_chain(
         &mut self,
-        name: &str,
         chain: &Chain,
         expected: Option<Ty>,
         span: Span,
@@ -1548,33 +1557,76 @@ match name.as_str() {
         if !matches!(self.representative(want), Ty::Vec { .. }) {
             return Ok(());
         }
-        let Some(found) = self.source_iterator_type(name, chain) else { return Ok(()) };
+        let Some(found) = self.chain_iterator_type(chain) else { return Ok(()) };
         let message = format!("mismatched types: expected `{}`, found `{}`", self.shown(want), found);
         self.diags.error(Code::TYPE_MISMATCH, span, message);
         Err(())
     }
 
-    /// The type rustc answers for the iterator a source call makes, as its own
-    /// label writes it: a borrow of the sequence is `Iter<'_, T>`, an array by
-    /// value is `IntoIter<T, N>`, a vector by value `IntoIter<T>` and a range
-    /// `Range<T>`. `None` when the source is not one of these, which leaves the
-    /// position to the ordinary coercion rather than naming a type this build
-    /// cannot spell.
-    fn source_iterator_type(&self, name: &str, chain: &Chain) -> Option<String> {
+    /// The type rustc answers for the iterator a call names, as its own label
+    /// writes it: the source's iterator with each adapter of the chain wrapped
+    /// around it in the order written. A borrow of a sequence is `Iter<'_, T>`, an
+    /// array by value `IntoIter<T, N>`, a vector by value `IntoIter<T>`, a range
+    /// `Range<T>`, a text walk `Bytes<'_>`/`Chars<'_>`/`CharIndices<'_>` and, over
+    /// them, `Map<…, {closure@...}>`, `Filter<…, {closure@…}>`, `Rev<…>` and their
+    /// kin. `None` when some part is not a type this build can spell, which leaves
+    /// the position to the ordinary coercion rather than naming a type in a guess.
+    fn chain_iterator_type(&self, chain: &Chain) -> Option<String> {
+        let mut spelled = self.source_iterator_type(chain)?;
+        for step in &chain.steps {
+            spelled = match step {
+                // rustc's own short label keeps the closure's shape and drops its
+                // location, which is the only part of the name a reader needs.
+                Step::Map { .. } => format!("Map<{spelled}, {{closure@...}}>"),
+                Step::Filter { .. } => format!("Filter<{spelled}, {{closure@...}}>"),
+                Step::Take(_) => format!("Take<{spelled}>"),
+                Step::Skip(_) => format!("Skip<{spelled}>"),
+                Step::Enumerate { .. } => format!("Enumerate<{spelled}>"),
+                Step::Zip { second, .. } => format!("Zip<{spelled}, {}>", second.as_deref()?),
+                Step::Copied { cloned: true, .. } => format!("Cloned<{spelled}>"),
+                Step::Copied { cloned: false, .. } => format!("Copied<{spelled}>"),
+                Step::Rev => format!("Rev<{spelled}>"),
+                Step::Fuse => format!("Fuse<{spelled}>"),
+            };
+        }
+        Some(spelled)
+    }
+
+    /// The type rustc answers for the iterator a source call makes, without the
+    /// adapters over it — see [`Self::chain_iterator_type`], which is the name a
+    /// demand on a whole chain answers with.
+    fn source_iterator_type(&self, chain: &Chain) -> Option<String> {
         let elem_text = |elem: ElemTy| self.ty_text(elem.ty(self.store));
-        match (&chain.source, name) {
-            (Source::Slice { elem, borrowed: true, .. }, _) => Some(format!("Iter<'_, {}>", elem_text(*elem))),
-            (Source::Slice { value, elem, borrowed: false }, "into_iter") => match &value.kind {
+        let builtins = &self.res.builtins;
+        match &chain.source {
+            Source::Slice { elem, borrowed: true, .. } => Some(format!("Iter<'_, {}>", elem_text(*elem))),
+            Source::Slice { value, elem, borrowed: false } => match &value.kind {
                 TExprKind::MakeSlice { len, .. } => Some(format!("IntoIter<{}, {}>", elem_text(*elem), len)),
                 _ => None,
             },
-            (Source::Array { value, elem }, "into_iter") => match self.representative(value.ty) {
+            Source::Array { value, elem } => match self.representative(value.ty) {
                 Ty::Array { len, .. } => Some(format!("IntoIter<{}, {}>", elem_text(*elem), len)),
                 _ => None,
             },
-            (Source::Vec { elem, .. }, "into_iter") => Some(format!("IntoIter<{}>", elem_text(*elem))),
-            (Source::Range { elem, .. }, "into_iter") => Some(format!("Range<{}>", elem_text(*elem))),
-            _ => None,
+            Source::Vec { elem, .. } => Some(format!("IntoIter<{}>", elem_text(*elem))),
+            Source::Range { elem, .. } => Some(format!("Range<{}>", elem_text(*elem))),
+            // An iterator value does not say which sequence it came from, so the
+            // name is read off the type it is. `slice::Iter<T>` hands `&T` and
+            // `alloc::vec::IntoIter<T>` hands `T`, exactly as the item they carry
+            // does.
+            Source::Cursor { def, elem, .. } => match *def {
+                def if builtins.bytes == Some(def) => Some("Bytes<'_>".to_owned()),
+                def if builtins.chars == Some(def) => Some("Chars<'_>".to_owned()),
+                def if builtins.char_indices == Some(def) => Some("CharIndices<'_>".to_owned()),
+                def if builtins.str_escape_debug == Some(def) => Some("EscapeDebug<'_>".to_owned()),
+                def if builtins.char_escape_debug == Some(def) => Some("EscapeDebug".to_owned()),
+                def if builtins.slice_iter == Some(def) => {
+                    let behind = elem.pointee(self.store)?;
+                    Some(format!("Iter<'_, {}>", elem_text(behind)))
+                }
+                def if builtins.vec_into_iter == Some(def) => Some(format!("IntoIter<{}>", elem_text(*elem))),
+                _ => None,
+            },
         }
     }
 
@@ -1596,13 +1648,14 @@ match name.as_str() {
         let elem = chain.elem().ty(self.store);
         if is_adapter(name) {
             self.push_step(&mut chain, name, args, span, expected)?;
+            self.refuse_collection_demand_on_chain(&chain, expected, span)?;
             return self.chain_block(chain, Ask::Collect, span, expected);
         }
         if name == "iter" || name == "into_iter" {
             // A source call written on a value rather than at the root of a chain:
             // its sequence is already built, and it has no adapter to apply.
             self.iter_source_args(name, args, span)?;
-            self.refuse_collection_demand_on_source(name, &chain, expected, span)?;
+            self.refuse_collection_demand_on_chain(&chain, expected, span)?;
             return self.chain_block(chain, Ask::Collect, span, expected);
         }
         match name {
@@ -2106,7 +2159,7 @@ match name.as_str() {
                     block.push(TStmt::Let { local: count, init: Some(int(0, usize_ty(), span)) });
                     Prepared::Enumerate { count }
                 }
-                Step::Copied { to } => Prepared::Copied { to: *to },
+                Step::Copied { to, .. } => Prepared::Copied { to: *to },
                 Step::Zip { vec, elem, .. } => {
                     let local = self.mint(vec.ty, true, span);
                     block.push(TStmt::Let { local, init: Some(vec.clone()) });
