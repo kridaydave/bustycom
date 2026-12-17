@@ -1529,6 +1529,55 @@ match name.as_str() {
         }
     }
 
+    /// A position that writes a collection where a source call stands is rustc's
+    /// `E0308`: `into_iter()` and `iter()` answer an iterator, and rustc never
+    /// gathers one implicitly. The chain a source call builds here *is* the `Vec`
+    /// this build materialises it into, so nothing later in the coercion can tell
+    /// the two apart — this call site is the one place that knows the expression
+    /// is an iterator, and `let v: Vec<String> = a.into_iter();` was compiling
+    /// into an implicit `collect()` that rustc refuses. Only a `Vec` is refused:
+    /// every other demand already reaches the collection checks in `chain_block`.
+    fn refuse_collection_demand_on_source(
+        &mut self,
+        name: &str,
+        chain: &Chain,
+        expected: Option<Ty>,
+        span: Span,
+    ) -> Result<(), ()> {
+        let Some(want) = expected else { return Ok(()) };
+        if !matches!(self.representative(want), Ty::Vec { .. }) {
+            return Ok(());
+        }
+        let Some(found) = self.source_iterator_type(name, chain) else { return Ok(()) };
+        let message = format!("mismatched types: expected `{}`, found `{}`", self.shown(want), found);
+        self.diags.error(Code::TYPE_MISMATCH, span, message);
+        Err(())
+    }
+
+    /// The type rustc answers for the iterator a source call makes, as its own
+    /// label writes it: a borrow of the sequence is `Iter<'_, T>`, an array by
+    /// value is `IntoIter<T, N>`, a vector by value `IntoIter<T>` and a range
+    /// `Range<T>`. `None` when the source is not one of these, which leaves the
+    /// position to the ordinary coercion rather than naming a type this build
+    /// cannot spell.
+    fn source_iterator_type(&self, name: &str, chain: &Chain) -> Option<String> {
+        let elem_text = |elem: ElemTy| self.ty_text(elem.ty(self.store));
+        match (&chain.source, name) {
+            (Source::Slice { elem, borrowed: true, .. }, _) => Some(format!("Iter<'_, {}>", elem_text(*elem))),
+            (Source::Slice { value, elem, borrowed: false }, "into_iter") => match &value.kind {
+                TExprKind::MakeSlice { len, .. } => Some(format!("IntoIter<{}, {}>", elem_text(*elem), len)),
+                _ => None,
+            },
+            (Source::Array { value, elem }, "into_iter") => match self.representative(value.ty) {
+                Ty::Array { len, .. } => Some(format!("IntoIter<{}, {}>", elem_text(*elem), len)),
+                _ => None,
+            },
+            (Source::Vec { elem, .. }, "into_iter") => Some(format!("IntoIter<{}>", elem_text(*elem))),
+            (Source::Range { elem, .. }, "into_iter") => Some(format!("Range<{}>", elem_text(*elem))),
+            _ => None,
+        }
+    }
+
     /// What an iterator call means: an adapter or a source hands back the sequence
     /// it made, and a consumer hands back what it read from it.
     fn apply_iter(
@@ -1553,6 +1602,7 @@ match name.as_str() {
             // A source call written on a value rather than at the root of a chain:
             // its sequence is already built, and it has no adapter to apply.
             self.iter_source_args(name, args, span)?;
+            self.refuse_collection_demand_on_source(name, &chain, expected, span)?;
             return self.chain_block(chain, Ask::Collect, span, expected);
         }
         match name {
