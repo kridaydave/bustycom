@@ -25,7 +25,19 @@ fn build(dir: &Path, name: &str, source: &str, flags: &[&str]) -> Output {
     let path = dir.join(name);
     std::fs::write(&path, source).expect("the program is written out");
     let mut command = Command::new(env!("CARGO_BIN_EXE_bustc"));
+    // Compiled from the case's own directory: this build writes its per-item
+    // objects under `./busty_out.objN` in the *current* directory, so three tests
+    // running at once in the crate's directory write the same paths and delete
+    // each other's objects (`linking failed: … references nonexistent
+    // SHT_SYMTAB_SHNDX section`). `rustc_contract.rs` scopes its runs the same way.
+    command.current_dir(dir);
     command.arg("--edition").arg("2021").args(flags).arg(&path).arg("-o").arg(dir.join(format!("{name}.out")));
+    // The build's object scratch is written under the out-dir, which is the
+    // working directory, so three of these tests running at once wrote the same
+    // `busty_out.objN/` files into the crate's own directory and linked each
+    // other's objects. The tests own a directory already; the compiler is run
+    // inside it, as `rustc_contract.rs` runs its own.
+    command.current_dir(dir);
     command.output().expect("this compiler runs")
 }
 

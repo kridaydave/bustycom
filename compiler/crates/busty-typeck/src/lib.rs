@@ -3056,6 +3056,13 @@ fn castable(from: Ty, to: Ty) -> bool {
         // integer, truncating or zero-extending. It is what `ch as usize` in a
         // trie lookup is.
         (Ty::Char, Ty::Int(_)) => true,
+        // The other direction is one integer wide and no further. `u8 as char`
+        // is total: no byte is a surrogate and every one is below `0x110000`,
+        // so the value is the byte zero-extended and nothing can refuse it at
+        // run time — `proc-macro2`'s `Literal::byte_character` writes every
+        // printable byte through it (`repr.push(byte as char)`). Every other
+        // integer is rustc's E0604, refused below with its own sentence.
+        (Ty::Int(IntTy::U8), Ty::Char) => true,
         (Ty::Int(_) | Ty::IntVar(_), Ty::RawPtr { .. }) => true,
         (Ty::RawPtr { .. }, Ty::Int(_)) => true,
         (Ty::RawPtr { .. }, Ty::RawPtr { .. }) => true,
@@ -7620,6 +7627,17 @@ impl<'a> Checker<'a> {
                 return self.assoc_binding_in(self_ty, trait_def, name, span);
             }
         }
+        // No enclosing trait declares it, so any trait's binding answers.
+        self.assoc_type_on(self_ty, name, span)
+    }
+
+    /// The type an associated type names on a **settled** type: the binding some
+    /// trait in scope gives that name. A qualified path's tail asks this — the
+    /// first item settles the type and the items after it are this type's own —
+    /// and [`assoc_type_in`] asks it once the enclosing trait has had its say.
+    /// Ambiguity is rustc's `E0221` and an absent binding its `E0220`, because
+    /// the two are different mistakes.
+    fn assoc_type_on(&mut self, self_ty: Ty, name: &str, span: Span) -> Option<Ty> {
         let self_ty = self.projection(self_ty);
         if !self.res.is_closed(self_ty) {
             refusal(
@@ -7629,8 +7647,6 @@ impl<'a> Checker<'a> {
             );
             return None;
         }
-        // No enclosing trait declares it, so any trait's binding answers: two
-        // different ones make the name ambiguous, which is rustc's `E0223`.
         let mut found = self.res.assoc_bindings(&mut *self.store, self_ty, None, name);
         match found.len() {
             1 => found.pop(),
@@ -35567,13 +35583,25 @@ self.function_item_of(segments)
                     ExprKind::Float { value, suffix: None } => Some(*value),
                     _ => None,
                 };
+                // The same inference at a `char` target reaches the literal and
+                // nothing behind it: `65 as char` is a `u8`, while `let x = 65;
+                // x as char` is the `i32` `x` fell back to, which is E0604.
+                let unsuffixed_int = matches!(&value.kind, ExprKind::Int { suffix: None, .. });
                 let value = self.check_expr(value, None)?;
+                let Some(to) = self.ty_of(to_src, span) else { return Err(()) };
                 // A literal cast has no other evidence for its own type, so it
-                // settles on rustc's fallback before the conversion is judged.
+                // settles on rustc's fallback before the conversion is judged —
+                // except at a `char` target, which only a `u8` reaches: `65 as
+                // char` is the `u8` that cast asks for, and `300 as char` is a
+                // `u8` literal out of range rather than an `i32` that E0604.
                 let from = match self.representative(value.ty) {
                     Ty::IntVar(_) => {
-                        self.unify(value.ty, Ty::Int(IntTy::I32));
-                        Ty::Int(IntTy::I32)
+                        let settled = match to {
+                            Ty::Char if unsuffixed_int => Ty::Int(IntTy::U8),
+                            _ => Ty::Int(IntTy::I32),
+                        };
+                        self.unify(value.ty, settled);
+                        settled
                     }
                     Ty::FloatVar(_) => {
                         self.unify(value.ty, Ty::Float(FloatTy::F64));
@@ -35581,7 +35609,6 @@ self.function_item_of(segments)
                     }
                     other => other,
                 };
-                let Some(to) = self.ty_of(to_src, span) else { return Err(()) };
                 if let (Ty::Float(FloatTy::F32), Some(written)) = (to, unsuffixed_float) {
                     if written.is_finite() && (written as f32).is_infinite() {
                         let message = format!("literal out of range for `f32`: {written}");
@@ -35626,6 +35653,14 @@ self.function_item_of(segments)
                             Code::CAST_TO_CHAR,
                             format!("only `u8` can be cast as `char`, not `{}`", self.shown(from)),
                         ),
+                        // A `char` is entered from one integer width, and rustc
+                        // says which type it would have taken — a number, a
+                        // flag, a float or an address alike. A `()` and a
+                        // reference are the E0605 and E0606 below.
+                        (Ty::Int(_) | Ty::Bool | Ty::Float(_) | Ty::RawPtr { .. }, Ty::Char) => (
+                            Code::CAST_TO_CHAR,
+                            format!("only `u8` can be cast as `char`, not `{}`", self.shown(from)),
+                        ),
                         (Ty::FnItem(_) | Ty::FnPtr(_), Ty::Float(_) | Ty::Slice { .. } | Ty::Str) => (
                             Code::CAST_REF_TO_INT,
                             format!("casting `{}` as `{}` is invalid", self.shown(from), self.shown(to)),
@@ -35638,6 +35673,16 @@ self.function_item_of(segments)
                                 self.shown(to),
                                 self.shown(to)
                             ),
+                        ),
+                        // A `char` is not a type a reference reaches at all:
+                        // rustc's E0606 asks for the dereference
+                        // (`&b as char` → `*b as char`).
+                        (
+                            Ty::PrimRef { .. } | Ty::Ref { .. } | Ty::ParamRef { .. } | Ty::AppRef { .. } | Ty::Str | Ty::StrMut,
+                            Ty::Char,
+                        ) => (
+                            Code::CAST_REF_TO_INT,
+                            format!("casting `{}` as `{}` is invalid", self.shown(from), self.shown(to)),
                         ),
                         _ => (
                             Code::INVALID_CAST,
@@ -35842,64 +35887,96 @@ self.function_item_of(segments)
             }
             ExprKind::Unit => (Ty::Unit, TExprKind::Unit),
             // `<T as Trait>::N`: an associated constant named through the trait
-            // that declares it, which is how a crate disambiguates one.
+            // that declares it, which is how a crate disambiguates one. The path
+            // may walk associated types first — `<<V as Vector>::Eq as CmpEq>::
+            // Mask::first_offset` reads `Mask` through `CmpEq` and then
+            // `first_offset` on the type `Mask` settled to — so every item but
+            // the last settles a type and the last is the item read.
             ExprKind::QualifiedPath(payload) => {
-                let QualifiedPathExpr { self_ty: inner, trait_path, name, .. } = &**payload;
-{
+                let QualifiedPathExpr { self_ty: inner, trait_path, items, .. } = &**payload;
                 let base = self.ty_of(inner, span).ok_or(())?;
-                if trait_path.is_empty() {
+                // A trait named by path fixes the *first* item; it is the
+                // associated type the rest of the path walks through.
+                let first_trait = match trait_path.is_empty() {
+                    true => None,
+                    false => {
+                        let written = trait_path.join("::");
+                        match self.res.trait_path(self.store, self.module, &written) {
+                            Some(def) => Some(def),
+                            None => {
+                                self.diags.error(
+                                    Code::TRAIT_NOT_FOUND,
+                                    span,
+                                    format!("cannot find trait `{written}` in this scope"),
+                                );
+                                return Err(());
+                            }
+                        }
+                    }
+                };
+                let (name, through) = items.split_last().expect("a qualified path names an item");
+                if through.len() > 1 {
+                    // `<S as A>::B::D::N`: rustc reads the segment after one
+                    // associated type as the item and not as another hop, so a
+                    // second one is its `E0223` — the trait that declares `D` has
+                    // to be written as that hop's own qualifier
+                    // (`<<S as A>::B as Example>::D::N`).
+                    self.diags.error(
+                        Code::ASSOC_TYPE_PATH_AMBIGUOUS,
+                        span,
+                        format!(
+                            "ambiguous associated type: `{}` names a type, and the trait that declares it is the qualifier a path through it needs",
+                            through[1]
+                        ),
+                    );
+                    return Err(());
+                }
+                let mut current = base;
+                for (at, hop) in through.iter().enumerate() {
+                    current = match (at == 0).then_some(first_trait).flatten() {
+                        Some(trait_def) => self.assoc_binding_in(current, trait_def, hop, span).ok_or(())?,
+                        None => self.assoc_type_on(current, hop, span).ok_or(())?,
+                    };
+                }
+                // The trait that names the item read is the path's own only when
+                // the path walked nothing: after a tail it named the first hop,
+                // and the item is the settled type's own.
+                let item_trait = through.is_empty().then_some(first_trait).flatten();
+                let written = match trait_path.is_empty() {
+                    true => format!("<{}>::{}", inner.spelling(), items.join("::")),
+                    false => format!("<{} as {}>::{}", inner.spelling(), trait_path.join("::"), items.join("::")),
+                };
+                if through.is_empty() && item_trait.is_none() {
                     // `<u8>::MAX`: no trait is named, so a primitive's own constant is
                     // the value — the qualified spelling of `u8::MAX` below, read from
                     // the same table.
-                    if let Some(bound) = busty_store::primitive_const(self.representative(base), name) {
+                    if let Some(bound) = busty_store::primitive_const(self.representative(current), name) {
                         return self.primitive_const_expr(bound, span, expected);
                     }
-                    // `<Point>::K`: still no trait, so the constant is the type's own —
-                    // the qualified spelling of `Point::K`, which is the same read the
-                    // two-segment path makes. A name with no trait and no owner is the
-                    // type's missing constant and not a trait that was never written,
-                    // so it is refused as one.
-                    let written = format!("<{}>::{name}", inner.spelling());
-                    return match self.assoc_const_read(base, None, name, &written, span)? {
-                        Some(found) => Ok(found),
-                        None => {
+                }
+                let found = match self.assoc_const_read(current, item_trait, name, &written, span)? {
+                    Some(found) => found,
+                    None => {
+                        // A name that is a function of the type is rustc's
+                        // function item, which this build has no value for
+                        // through a trait: it is refused by name rather than
+                        // reported as a name the type does not have.
+                        if self.res.any_named(current, name) {
+                            refusal(self.diags, span, &format!("an associated function read as a value (`{written}`)"));
+                        } else {
                             self.diags.error(
                                 Code::NO_METHOD,
                                 span,
                                 format!(
                                     "no associated function or constant named `{name}` found for type `{}` in the current scope",
-                                    self.shown(base)
+                                    self.shown(current)
                                 ),
                             );
-                            Err(())
                         }
-                    };
-                }
-                let Some(trait_def) = self.res.trait_path(self.store, self.module, &trait_path.join("::")) else {
-                    self.diags.error(
-                        Code::TRAIT_NOT_FOUND,
-                        span,
-                        format!("cannot find trait `{}` in this scope", trait_path.join("::")),
-                    );
-                    return Err(());
-                };
-                let written = format!("<{} as {}>::{name}", inner.spelling(), trait_path.join("::"));
-                let found = match self.assoc_const_read(base, Some(trait_def), name, &written, span)? {
-                    Some(found) => found,
-                    None => {
-                        self.diags.error(
-                            Code::NO_METHOD,
-                            span,
-                            format!(
-                                "no associated function or constant named `{name}` found for type `{}` in the current scope",
-                                self.shown(base)
-                            ),
-                        );
                         return Err(());
                     }
                 };
                 (found.ty, found.kind)
-            }
             }
             // `(a, b)`: each element checked against nothing in particular, then
             // the tuple type interned from what they settled on. `()` is its own
