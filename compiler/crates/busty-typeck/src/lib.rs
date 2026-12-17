@@ -860,8 +860,10 @@ pub enum TExprKind {
     StrTestBy { base: Box<TExpr>, pred: Box<TExpr>, kind: u8 },
     /// `v.extend(o)`: every element of `o` pushed onto `v`.
     VecExtend { base: TPlace, other: Box<TExpr> },
-    /// `v.sort()`: the live elements bubble-sorted in place (primitive order).
-    VecSort { base: TPlace, elem: ElemTy },
+    /// `v.sort()`: the live elements bubble-sorted in place — by the primitive's
+    /// own order, or by the comparator a derived `Ord` wrote for the element's
+    /// type, which is what `cmp` names.
+    VecSort { base: TPlace, elem: ElemTy, cmp: Option<DefId> },
     /// `c.into_owned()`: the owned `String` — the owned half, or a copy of the
     /// borrowed text.
     CowIntoOwned(Box<TExpr>),
@@ -890,8 +892,10 @@ pub enum TExprKind {
     /// half carries no payload a caller reads: rustc's `Box<dyn Any>` is
     /// refused at the call rather than represented.
     CatchUnwind { f: Box<TExpr>, ok: u32, err: u32 },
-    /// `BTreeMap::new()`: the key and value types come from the annotation.
-    BTreeNew { key: Ty, value: Ty },
+    /// `BTreeMap::new()`: the key and value types come from the annotation, and
+    /// `cmp` is the comparator a key of this crate's own type orders through —
+    /// the method its `#[derive(Ord)]` wrote, which the table is created with.
+    BTreeNew { key: Ty, value: Ty, cmp: Option<DefId> },
     /// `m.insert(k, v)`: the replaced value, or `None` when the key was new.
     BTreeInsert { map: TPlace, map_ty: Ty, key: Box<TExpr>, value: Box<TExpr> },
     /// `m.get(k)` / `m.get_mut(k)`: an `Option` over the stored value's address.
@@ -21008,15 +21012,22 @@ self.is_place(base)
                             self.diags.error(Code::WRONG_ARG_COUNT, span, format!("this method takes 0 arguments but {} were supplied", args.len()));
                             return Err(());
                         }
-                        match elem {
-                            ElemTy::Int(_) | ElemTy::Bool | ElemTy::Char => {}
+                        let cmp = match elem {
+                            ElemTy::Int(_) | ElemTy::Bool | ElemTy::Char => None,
+                            ElemTy::Adt(def) => match self.order_key(def) {
+                                Some(cmp) => Some(cmp),
+                                None => {
+                                    refusal(self.diags, span, &format!("`sort` on a `Vec` of `{}` (this build orders integers, `bool` and `char`, and a type whose `#[derive(Ord)]` wrote the comparator it sorts by; `f32`/`f64` have no `Ord` in rustc either)", self.shown(elem.ty(self.store))));
+                                    return Err(());
+                                }
+                            },
                             _ => {
-                                refusal(self.diags, span, &format!("`sort` on a `Vec` of `{}` (this build orders integers, `bool` and `char`; `f32`/`f64` have no `Ord` in rustc either)", self.shown(elem.ty(self.store))));
+                                refusal(self.diags, span, &format!("`sort` on a `Vec` of `{}` (this build orders integers, `bool` and `char`, and a type whose `#[derive(Ord)]` wrote the comparator it sorts by; `f32`/`f64` have no `Ord` in rustc either)", self.shown(elem.ty(self.store))));
                                 return Err(());
                             }
-                        }
+                        };
                         writer(self)?;
-                        return Ok(TExpr { ty: Ty::Unit, span, kind: TExprKind::VecSort { base: place, elem } });
+                        return Ok(TExpr { ty: Ty::Unit, span, kind: TExprKind::VecSort { base: place, elem, cmp } });
                     }
                     "reserve" => {
                         writer(self)?;
@@ -37366,17 +37377,89 @@ self.is_place(base)
         }
     }
 
+    /// The comparator a table or a sort calls for a key of this crate's own type:
+    /// the inherent method the type's `#[derive(Ord)]` wrote
+    /// ([`busty_store::KEY_CMP`]), which answers `-1`, `0` or `1` from the type's
+    /// own `<` and `==`.
+    ///
+    /// A hand-written `Ord` has no such method — the derive is what writes one —
+    /// so a key this build did not derive the order of is refused by name rather
+    /// than ordered by its bytes, which would be a wrong table instead of a
+    /// missing one.
+    fn order_key(&self, def: DefId) -> Option<DefId> {
+        let method = self.res.method(def, busty_store::KEY_CMP)?;
+        // The shape is checked and not assumed: a method of this name a program
+        // wrote itself is not the comparator, and calling one of another shape
+        // would be a module the backend refuses rather than a table it orders.
+        let borrowed_self = method.sig.params.iter().all(|ty| matches!(ty, Ty::Ref { def: open, mutable: false } if *open == def));
+        let shaped = method.trait_def.is_none()
+            && method.sig.ret == Ty::Int(IntTy::I64)
+            && method.sig.params.len() == 2
+            && borrowed_self;
+        shaped.then_some(method.def)
+    }
+
     /// The width a map's runtime hashes a key by: its size in bytes for a scalar,
     /// and 0 for a `&str`, whose bytes are the string's own rather than the two
     /// words a slot holds.
+    ///
+    /// A type of this crate's own has a width when its bytes *are* its value: no
+    /// tag, no union, no field that is a pointer or owns a buffer, and no padding
+    /// — every field an integer, a `bool`, a `char` or another such type, laid out
+    /// back to back so that the layout's size is the sum of the fields'. For such
+    /// a key, hashing and comparing the slot's bytes is the derived `Hash` and
+    /// `Eq` over its fields; for one with padding they are not, because two equal
+    /// values can hold different padding bytes, and the table would keep two
+    /// entries for one key.
     fn map_key_width(&self, key: Ty) -> Option<usize> {
         match self.representative(key) {
             Ty::Str | Ty::String => Some(0),
             Ty::Bool => Some(1),
             Ty::Char => Some(4),
             Ty::Int(int) => Some((int.bits() / 8) as usize),
+            ty @ Ty::Adt(_) => self.byte_shaped_key(ty).map(|bytes| bytes as usize),
             _ => None,
         }
+    }
+
+    /// The size of a type whose bytes are its value — the one shape of user type
+    /// the hash table can compare by `memcmp` and still answer the derived `Eq`.
+    ///
+    /// The rule is that the layout is exactly its fields and nothing else: a
+    /// struct (not an enum, whose tag this build lays out as a word beside the
+    /// payload, and not a union, whose fields overlap), every field one of the
+    /// scalars above or another such struct, and the whole size the sum of the
+    /// fields' sizes — which is the same statement as "no padding", since padding
+    /// is the only byte a layout has that no field named. The alignment is held to
+    /// a word, because the runtime stores keys in word-aligned slots.
+    fn byte_shaped_key(&self, ty: Ty) -> Option<u64> {
+        let Ty::Adt(def) = self.representative(ty) else { return None };
+        let layout = self.res.layouts.iter().find(|(row, _)| *row == def).map(|(_, layout)| layout)?;
+        if layout.has_tag || layout.union || layout.no_size {
+            return None;
+        }
+        let [payload] = layout.variants.as_slice() else { return None };
+        let mut total = 0u64;
+        for field in &payload.fields {
+            let field = self.representative(*field);
+            let bytes = match field {
+                Ty::Unit => 0,
+                Ty::Bool | Ty::Char | Ty::Int(_) => {
+                    busty_store::size_of(field, &self.res.layouts, &self.store.tuples, &self.store.pointees)
+                }
+                Ty::Adt(_) => self.byte_shaped_key(field)?,
+                _ => return None,
+            };
+            total += bytes;
+        }
+        let size = busty_store::size_of(Ty::Adt(def), &self.res.layouts, &self.store.tuples, &self.store.pointees);
+        if size == 0 || size != total {
+            return None;
+        }
+        if busty_store::align_of(Ty::Adt(def), &self.res.layouts, &self.store.tuples, &self.store.pointees) > 8 {
+            return None;
+        }
+        Some(size)
     }
 
     /// The type a lookup hands its key over as. rustc's `get` is generic over the
@@ -37389,6 +37472,10 @@ self.is_place(base)
         match self.representative(key) {
             Ty::Str | Ty::String => Some(Ty::Str),
             Ty::RefTo { pointee, mutable: false } if self.points_to_a_string(pointee) => Some(key),
+            // A type of this crate's own is looked up by a `&K` — the reference
+            // the table's key address is — and not by the `PrimRef` a scalar's
+            // borrow is, whose element row is an inline one.
+            Ty::Adt(def) => Some(Ty::Ref { def, mutable: false }),
             other => ElemTy::inline_of(other).map(|elem| Ty::PrimRef { elem, mutable: false }),
         }
     }
@@ -37552,7 +37639,7 @@ self.is_place(base)
                     self.diags,
                     span,
                     &format!(
-                        "a `HashMap` keyed by `{}` (this build hashes an integer, a `bool`, a `char`, a `&str` or a `String`; a `Hash` and `Eq` implementation is not a bound it can check, and hashing a struct's padding would be a wrong table rather than a missing one)",
+                        "a `HashMap` keyed by `{}` (this build hashes an integer, a `bool`, a `char`, a `&str`, a `String` and a type whose bytes are its value — a struct with no padding, no pointer and no tag; a key with padding is refused because two equal values can hold different padding bytes, and the table would keep two entries for one key)",
                         self.shown(key)
                     ),
                 );
@@ -37786,7 +37873,7 @@ self.is_place(base)
                 self.diags,
                 span,
                 &format!(
-                    "a `HashMap` keyed by `{}` (this build hashes an integer, a `bool`, a `char`, a `&str` or a `String`; a `Hash` and `Eq` implementation is not a bound it can check, and hashing a struct's padding would be a wrong table rather than a missing one)",
+                    "a `HashMap` keyed by `{}` (this build hashes an integer, a `bool`, a `char`, a `&str`, a `String` and a type whose bytes are its value — a struct with no padding, no pointer and no tag; a key with padding is refused because two equal values can hold different padding bytes, and the table would keep two entries for one key)",
                     self.shown(key)
                 ),
             );
@@ -37836,6 +37923,14 @@ self.is_place(base)
             Ty::Bool => Some(1),
             Ty::Char => Some(4),
             Ty::Int(int) => Some((int.bits() / 8) as usize),
+            // A type of this crate: the table orders it through the comparator its
+            // `#[derive(Ord)]` wrote, and the key's slot is its own layout size.
+            // A type the order was not derived for — a hand-written `Ord`, or no
+            // `Ord` at all — has no comparator to call, and is refused by name.
+            ty @ Ty::Adt(def) => {
+                self.order_key(def)?;
+                Some(busty_store::size_of(ty, &self.res.layouts, &self.store.tuples, &self.store.pointees) as usize)
+            }
             _ => None,
         }
     }
@@ -37868,7 +37963,7 @@ self.is_place(base)
         };
         let Some(pointee) = behind.map(|ty| self.representative(ty)) else {
             return format!(
-                "{container}`{key_text}` (this build orders an integer, a `bool`, a `char`, a `&str`, a `String` or a `&String`; an `Ord` implementation is not a bound it can check)"
+                "{container}`{key_text}` (this build orders an integer, a `bool`, a `char`, a `&str`, a `String`, a `&String` and a type whose `#[derive(Ord)]` wrote the comparator the table orders by)"
             );
         };
         let pointee_text = self.shown(pointee);
@@ -37938,7 +38033,11 @@ self.is_place(base)
             refusal(self.diags, span, &format!("a `BTreeMap` of `{}` values (a value that owns a buffer needs element glue this build does not have)", self.shown(value)));
             return Some(Err(()));
         }
-        Some(Ok(TExpr { ty, span, kind: TExprKind::BTreeNew { key, value } }))
+        let cmp = match self.representative(key) {
+            Ty::Adt(def) => self.order_key(def),
+            _ => None,
+        };
+        Some(Ok(TExpr { ty, span, kind: TExprKind::BTreeNew { key, value, cmp } }))
     }
 
     /// `BTreeSet::new()`, beside `check_btree_ctor`: the element
@@ -37991,7 +38090,11 @@ self.is_place(base)
         }
         // The map's block at value width 0: the table is the same one, and a
         // set's iteration order is its key order by construction.
-        Some(Ok(TExpr { ty, span, kind: TExprKind::BTreeNew { key: elem, value: Ty::Unit } }))
+        let cmp = match self.representative(elem) {
+            Ty::Adt(def) => self.order_key(def),
+            _ => None,
+        };
+        Some(Ok(TExpr { ty, span, kind: TExprKind::BTreeNew { key: elem, value: Ty::Unit, cmp } }))
     }
 
     /// `HashSet::new()`, beside `check_btreeset_ctor`: the element comes from the
@@ -38047,7 +38150,7 @@ self.is_place(base)
                 self.diags,
                 span,
                 &format!(
-                    "a `HashSet` of `{}` (this build hashes an integer, a `bool`, a `char`, a `&str` or a `String`; a `Hash` and `Eq` implementation is not a bound it can check, and hashing a struct's padding would be a wrong table rather than a missing one)",
+                    "a `HashSet` of `{}` (this build hashes an integer, a `bool`, a `char`, a `&str`, a `String` and a type whose bytes are its value — a struct with no padding, no pointer and no tag; a key with padding is refused because two equal values can hold different padding bytes, and the table would keep two entries for one key)",
                     self.shown(elem)
                 ),
             );
@@ -38973,7 +39076,7 @@ self.is_place(base)
                 self.diags,
                 span,
                 &format!(
-                    "a `HashSet` of `{}` (this build hashes an integer, a `bool`, a `char`, a `&str` or a `String`; a `Hash` and `Eq` implementation is not a bound it can check, and hashing a struct's padding would be a wrong table rather than a missing one)",
+                    "a `HashSet` of `{}` (this build hashes an integer, a `bool`, a `char`, a `&str`, a `String` and a type whose bytes are its value — a struct with no padding, no pointer and no tag; a key with padding is refused because two equal values can hold different padding bytes, and the table would keep two entries for one key)",
                     self.shown(elem)
                 ),
             );

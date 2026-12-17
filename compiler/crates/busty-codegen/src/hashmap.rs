@@ -86,7 +86,7 @@ fn map_parts(item: &CodegenItem<'_>, ty: Ty) -> Result<(Ty, Ty), String> {
 /// The width the runtime hashes and compares a key at, and the kind code it
 /// reads: 0 for a `&str`, whose slot is a pointer and a length and whose bytes
 /// are the string's own, and the scalar's size otherwise.
-fn key_shape(key: Ty) -> Result<(u64, u64), String> {
+fn key_shape(item: &CodegenItem<'_>, key: Ty) -> Result<(u64, u64), String> {
     match key {
         // A `String` key is its three words (ptr, len, cap) in the slot; the
         // kind-0 runtime path reads only ptr+len from the first sixteen bytes,
@@ -100,8 +100,16 @@ fn key_shape(key: Ty) -> Result<(u64, u64), String> {
             let width = u64::from(int.bits() / 8);
             Ok((width, width))
         }
+        // A type of this crate's own whose bytes are its value: the slot is its
+        // layout, and the width the runtime hashes and compares is the same
+        // number — the checker admitted it only for a shape with no padding and
+        // no field a pointer, where byte equality is the derived `Eq`.
+        Ty::Adt(_) => {
+            let width = size_of(item, key);
+            Ok((width, width))
+        }
         other => Err(format!(
-            "a map keyed by `{}`: the type checker admits an integer, a `bool`, a `char` or a `&str`",
+            "a map keyed by `{}`: the type checker admits an integer, a `bool`, a `char`, a `&str` and a type whose bytes are its value",
             other.name()
         )),
     }
@@ -213,7 +221,7 @@ pub fn emit(
         Intrinsic::MapNew => {
             arity(0)?;
             let (key, value) = map_parts(item, dest_ty)?;
-            let (_, kind) = key_shape(key)?;
+            let (_, kind) = key_shape(item, key)?;
             let held = temps.next();
             let called = temps.next();
             // A map owns no key buffer: an `Entry<K, V>` carries the key the
@@ -398,7 +406,7 @@ pub fn emit(
         Intrinsic::SetNew => {
             arity(0)?;
             let elem = set_elem(item, dest_ty)?;
-            let (ksize, kind) = key_shape(elem)?;
+            let (ksize, kind) = key_shape(item, elem)?;
             // A `String` element's buffer is the table's, given back when the
             // element is replaced, removed, cleared or freed; a `&str` element
             // borrows what someone else owns and a scalar holds nothing.

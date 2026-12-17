@@ -14,8 +14,8 @@
 // (`false true` for `insert(2)`, `insert(7)`), `remove` answering `true` once
 // and `false` after, an empty set's iteration printing nothing, and `len` after
 // `clear`. The key type is `i64`; `std_btreeset_unordered_key` is the other
-// half, a key this build does not order, which must refuse by name rather than
-// iterate in the wrong order.
+// half, a set keyed by a struct, which orders through the comparator the type's
+// `#[derive(Ord)]` wrote.
 // ---
 use std::collections::BTreeSet;
 
