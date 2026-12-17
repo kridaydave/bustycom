@@ -100,6 +100,29 @@ fn an_unsigned_division_by_zero_panics_and_exits_101() {
     assert!(stderr.contains("attempt to divide by zero"), "{stderr}");
 }
 
+/// The divisor the probe found first: `std::env::args().count() as i64 - 1` is
+/// zero at run time and is not a literal anywhere, so nothing in the front end can
+/// fold it. A body whose divisor comes from a call rather than from a `let` is the
+/// shape that traps last, because the constant-divisor form is refused at compile
+/// time and never reaches the lowering at all.
+#[test]
+fn a_divisor_from_a_call_panics_and_exits_101() {
+    let source = r#"
+fn main() {
+    let b = std::env::args().count() as i64 - 1;
+    println!("{}", 10i64 / b);
+}
+"#;
+    let (stdout, code, stderr) = run_program("from-call", source);
+    assert_eq!(stdout, "");
+    assert_eq!(code, 101, "rustc's panic status: {stderr}");
+    assert!(stderr.contains("attempt to divide by zero"), "rustc's message: {stderr}");
+    // The frame names where the division failed, at the expression's own start —
+    // rustc's `3:20` for this program — rather than an empty place.
+    assert!(stderr.contains("from-call.rs:4:20:"), "the frame names the division: {stderr}");
+    assert!(!stderr.contains("(null)"), "the place is never empty: {stderr}");
+}
+
 /// A float division by zero is `inf`, not a panic: rustc compiles `f64 / f64` to
 /// a bare `fdiv`, and a program that panicked here would stop where rustc runs on.
 /// The divisor is read at run time so no constant fold can answer it at compile

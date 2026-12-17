@@ -1217,7 +1217,12 @@ impl Builder<'_, '_> {
             dest: None,
             ret: IrTy::Void,
             callee: super::lower::Callee::Sym(format!("busty_panic_{}", if remainder { "rem" } else { "div" })),
-            args: vec![(IrTy::I64, Operand::Int(0)), (IrTy::I64, Operand::Int(0))],
+            // The helper's place argument is a label the text writer resolves from
+            // a body's panic sites. A recorded site is a string literal in the
+            // body, and a body with any literal is outside this builder's family,
+            // so a guard reached here has no place to name: `null` is the empty
+            // one, as it is for a statement the writer has no site for.
+            args: vec![(IrTy::I64, Operand::Int(0)), (IrTy::I64, Operand::Int(0)), (IrTy::Ptr, Operand::Null)],
             variadic: false,
         });
         self.emit(Instr::Unreachable);

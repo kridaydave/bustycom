@@ -4580,7 +4580,7 @@ impl LlvmBackend {
                         ir.push_str(&format!("  store {payload_ty} %{picked}, ptr %l{}\n", dest.0));
                     }
                     Rvalue::Binary(op, left, right) => {
-                        let text = binary_op(&mut ir, &mut temps, item, *op, *left, *right)?;
+                        let text = binary_op(&mut ir, &mut temps, item, *op, *left, *right, site)?;
                         irwrite::spill(&mut ir, item, dest_ty, &text, dest.0);
                     }
                     Rvalue::Unary(op, operand) => {
@@ -13710,6 +13710,7 @@ fn binary_op(
     op: BinOp,
     left: Operand,
     right: Operand,
+    site: &str,
 ) -> Result<String, String> {
     let (lhs, lhs_ty) = value_of(item, &left, temps, ir)?;
     let (rhs, rhs_ty) = value_of(item, &right, temps, ir)?;
@@ -13738,7 +13739,7 @@ fn binary_op(
         let Ty::Int(int) = lhs_ty else {
             return Err(format!("an integer division of `{}`", lhs_ty.name()));
         };
-        let (answer, _) = emit_div(temps, ir, &ty, int, &lhs, &rhs, op == BinOp::Rem, false, true);
+        let (answer, _) = emit_div(temps, ir, &ty, int, &lhs, &rhs, op == BinOp::Rem, false, true, site);
         return Ok(answer);
     }
     let instruction = match op {
@@ -15484,6 +15485,7 @@ mod tests {
                 consts: Vec::new(),
                 globals: Vec::new(),
                 unwind: Vec::new(),
+                panics: Vec::new(),
             };
             let mut block = BasicBlock::default();
             block
@@ -15493,8 +15495,8 @@ mod tests {
             mir.blocks.push(block);
             let text = backend.module_text(&item_of(&mir, empty_sigs())).expect("a module");
             assert!(
-                text.contains(&format!("call void @{helper}(i64 0, i64 0)")),
-                "{op:?} calls the panicking helper: {text}"
+                text.contains(&format!("call void @{helper}(i64 0, i64 0, ptr ")),
+                "{op:?} calls the panicking helper, with the place the frame names: {text}"
             );
             assert!(
                 text.contains(&format!("define internal void @{helper}(")),

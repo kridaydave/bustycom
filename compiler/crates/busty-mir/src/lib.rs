@@ -940,11 +940,23 @@ pub fn build(store: &Store, res: &Resolution, checked: &CheckedBody, body: BodyI
     // cursor is a temporary of this body, so the entry block is where every path
     // through it starts.
     let usize_ty = Ty::Int(IntTy::Usize);
-    for (_, cursor) in &release_cursors {
+    for (offset, (_, cursor)) in release_cursors.iter().enumerate() {
         mir.blocks[0].statements.insert(
-            0,
+            offset,
             Statement::Assign(*cursor, Rvalue::Use(Operand::Int(0, usize_ty))),
         );
+    }
+    // A panic site is a statement's *index*, so the stores just spliced in front of
+    // the entry block move every site that block holds. The rows are the reader's
+    // `file:line:col`, and one left pointing at its old index names the statement
+    // that now sits there instead — or nothing at all.
+    if !release_cursors.is_empty() {
+        let spliced = release_cursors.len() as u32;
+        for site in &mut mir.panics {
+            if site.block == 0 {
+                site.stmt += spliced;
+            }
+        }
     }
     // A `main` returning `Result<(), E>` hands that value to the report that ends
     // the program — rustc's `Termination` — so every path out of the body leaves
@@ -2986,6 +2998,13 @@ impl Builder<'_> {
                 let right = self.lower_expr(right)?;
                 let temp = self.temp(expr.ty);
                 self.assign(temp, Rvalue::Binary(*op, left, right));
+                // An integer division or remainder is checked at run time, and the
+                // frame rustc writes names the expression that failed: rustc points
+                // at the binary expression's own start, so that is the span
+                // recorded. A float division is `fdiv` and is never a check.
+                if matches!(op, BinOp::Div | BinOp::Rem) && matches!(expr.ty, Ty::Int(_)) {
+                    self.panics_at(expr.span);
+                }
                 Ok(Operand::Copy(temp))
             }
             TExprKind::Call { callee, args, .. } => {
