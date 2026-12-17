@@ -54,7 +54,8 @@ use crate::{refusal, Checker, LocalDecl, LocalId, Lookup, TBlock, TExpr, TExprKi
 /// The calls that name a sequence: the sources.
 const SOURCES: [&str; 2] = ["iter", "into_iter"];
 /// The calls that transform a sequence into another one.
-const ADAPTERS: [&str; 10] = ["map", "filter", "take", "skip", "rev", "enumerate", "zip", "cloned", "copied", "fuse"];
+const ADAPTERS: [&str; 11] =
+    ["map", "flat_map", "filter", "take", "skip", "rev", "enumerate", "zip", "cloned", "copied", "fuse"];
 /// The calls that end a sequence with a value.
 const CONSUMERS: [&str; 12] = [
     "collect", "count", "sum", "product", "for_each", "last", "next", "find", "fold", "any", "all", "position",
@@ -135,6 +136,12 @@ enum Step {
     /// address; `cloned` is which of the two names the step was written with, since
     /// rustc gives the two adapters a type each.
     Copied { to: ElemTy, cloned: bool },
+    /// `flat_map`: each item is turned into a sequence by the closure and the
+    /// chain walks that sequence's elements. The closure's answer is
+    /// materialised where it is called — this build's chain is a sequence, not a
+    /// cursor — and the vector those elements were gathered into is what the rest
+    /// of the chain walks, exactly as `rev` walks its reversal.
+    FlatMap { f: TExpr, inner: ElemTy },
     Rev,
     /// `fuse`: no instruction, and no item of its own. A chain here is a sequence
     /// walked once, so it already answers nothing after the end; the step exists to
@@ -196,6 +203,7 @@ impl Chain {
                 Step::Copied { to, .. } => *to,
                 Step::Enumerate { tuple } => ElemTy::Tuple(*tuple),
                 Step::Zip { tuple, .. } => ElemTy::Tuple(*tuple),
+                Step::FlatMap { inner, .. } => *inner,
                 _ => *elems.last().unwrap_or(&self.item),
             };
             elems.push(next);
@@ -250,6 +258,8 @@ enum Prepared {
     Zip { vec: LocalId, elem: ElemTy, index: LocalId },
     /// `cloned`/`copied`: the item read through, into the element it hands on.
     Copied { to: ElemTy },
+    /// `flat_map`: the closure and the element each of its sequences holds.
+    FlatMap { f: LocalId, f_ty: Ty, inner: ElemTy },
     Rev,
     /// `fuse`: the item is the item before it, so the step is empty.
     Fuse,
@@ -1159,6 +1169,25 @@ match name.as_str() {
             return Err(());
         }
         match name {
+            // `flat_map(f)`: `f` answers a sequence for each item and the chain
+            // walks its elements — rustc's `map` then `flatten`. An item here is a
+            // value, not a cursor, so each sequence the closure answers is
+            // materialised where it is called and the rest of the chain walks the
+            // vector they were extended into; `run` is where that boundary sits.
+            "flat_map" => {
+                let want = FnSig { unsafety: false, params: vec![item], ret: self.fresh_generic(span) };
+                let (f, ret) = self.iter_closure(&args[0], &want, None, span)?;
+                let Some(inner) = self.sequence_elem(ret) else {
+                    refusal(
+                        self.diags,
+                        span,
+                        &format!("a `flat_map` whose closure answers `{}`, which is not a sequence (this build walks the vector a chain materialises)", self.shown(ret)),
+                    );
+                    return Err(());
+                };
+                chain.steps.push(Step::FlatMap { f, inner });
+                Ok(())
+            }
             "map" => {
                 // `v.iter().map(|x| x.into()).collect::<Vec<T>>()`: the only thing
                 // that says what `into` converts to is the collection, so the
@@ -1640,6 +1669,7 @@ match name.as_str() {
                 Step::Skip(_) => format!("Skip<{spelled}>"),
                 Step::Enumerate { .. } => format!("Enumerate<{spelled}>"),
                 Step::Zip { second, .. } => format!("Zip<{spelled}, {}>", second.as_deref()?),
+                Step::FlatMap { .. } => format!("FlatMap<{spelled}, {{closure@...}}>"),
                 Step::Copied { cloned: true, .. } => format!("Cloned<{spelled}>"),
                 Step::Copied { cloned: false, .. } => format!("Copied<{spelled}>"),
                 Step::Rev => format!("Rev<{spelled}>"),
@@ -1647,6 +1677,16 @@ match name.as_str() {
             };
         }
         Some(spelled)
+    }
+
+    /// The element of the sequence a `flat_map` closure answered: the vector a
+    /// chain materialises, or a slice or array a program holds. `None` for
+    /// anything else, which the step refuses by name.
+    fn sequence_elem(&mut self, ty: Ty) -> Option<ElemTy> {
+        match self.representative(ty) {
+            Ty::Vec { elem } | Ty::Slice { elem, .. } | Ty::Array { elem, .. } => Some(elem),
+            _ => None,
+        }
     }
 
     /// The type rustc answers for the iterator a source call makes, without the
@@ -2260,6 +2300,11 @@ match name.as_str() {
                     block.push(TStmt::Let { local: index, init: Some(int(0, usize_ty(), span)) });
                     Prepared::Zip { vec: local, elem: *elem, index }
                 }
+                Step::FlatMap { f, inner } => {
+                    let local = self.mint(f.ty, true, span);
+                    block.push(TStmt::Let { local, init: Some(f.clone()) });
+                    Prepared::FlatMap { f: local, f_ty: f.ty, inner: *inner }
+                }
                 Step::Rev => Prepared::Rev,
                 Step::Fuse => Prepared::Fuse,
             });
@@ -2332,14 +2377,48 @@ match name.as_str() {
         span: Span,
         out: &mut Vec<TStmt>,
     ) -> Result<(), ()> {
-        if let Some(at) = steps.iter().position(|step| matches!(step, Prepared::Rev)) {
+        let boundary = steps.iter().position(|step| matches!(step, Prepared::Rev | Prepared::FlatMap { .. }));
+        if let Some(at) = boundary {
             let here = elems[at];
             let mid = self.mint(Ty::Vec { elem: here }, true, span);
             out.push(TStmt::Let { local: mid, init: Some(vec_new(here, span)) });
             let forward = Terminal::Collect { out: mid };
             self.run(input, &steps[..at], &elems[..=at], here, &forward, span, out)?;
-            let reversed = self.reverse(mid, here, span, out);
-            let next = Input::Vec { local: reversed, elem: here };
+            let next = match &steps[at] {
+                // `rev` reverses the sequence it materialised.
+                Prepared::Rev => Input::Vec { local: self.reverse(mid, here, span, out), elem: here },
+                // `flat_map` gathers every sequence the closure answered into one
+                // vector: the materialised sequence is walked, and each item's
+                // answer is appended to the flat vector — `VecExtend`'s own arm
+                // takes the answer's buffer over and empties it, so an element that
+                // owns storage moves into the flat vector rather than being copied
+                // out of a sequence that still frees it.
+                Prepared::FlatMap { f, f_ty, inner } => {
+                    let flat = self.mint(Ty::Vec { elem: *inner }, true, span);
+                    out.push(TStmt::Let { local: flat, init: Some(vec_new(*inner, span)) });
+                    let var = self.mint(here.ty(self.store), false, span);
+                    let arg = self.closure_item(*f_ty, var, here.ty(self.store), span);
+                    let called = call(read(*f, *f_ty, span), arg, Ty::Vec { elem: *inner }, span);
+                    let body = TBlock {
+                        stmts: vec![TStmt::Expr(TExpr {
+                            ty: Ty::Unit,
+                            span,
+                            kind: TExprKind::VecExtend { base: TPlace { local: flat, projections: Vec::new() }, other: Box::new(called) },
+                        })],
+                        tail: None,
+                        ty: Ty::Unit,
+                        diverges: false,
+                    };
+                    out.push(TStmt::Expr(TExpr {
+                        ty: Ty::Unit,
+                        span,
+                        kind: TExprKind::ForVec { label: None, var, vec: Box::new(read(mid, Ty::Vec { elem: here }, span)), body },
+                    }));
+                    self.locals[mid as usize].moved = true;
+                    Input::Vec { local: flat, elem: *inner }
+                }
+                _ => unreachable!("the boundary is a `rev` or a `flat_map`"),
+            };
             return self.run(next, &steps[at + 1..], &elems[at + 1..], item, terminal, span, out);
         }
         self.emit_loop(&input, steps, elems, item, terminal, span, out)
@@ -2459,6 +2538,10 @@ match name.as_str() {
                 // A fused chain is the chain: the loop already stops at the end and
                 // never resumes, which is the whole promise `Fuse` makes.
                 Prepared::Fuse => {}
+                // A `flat_map` is a boundary: `run` materialises the chain up to it
+                // and continues over the vector it gathered, so no loop body ever
+                // walks one.
+                Prepared::FlatMap { .. } => unreachable!("a `flat_map` is a materialisation boundary"),
                 Prepared::Copied { to } => {
                     // rustc's `&T` item read through to the `T` behind it.
                     let behind = TExpr { ty: to.ty(self.store), span, kind: TExprKind::Deref(Box::new(read(cur, cur_ty, span))) };
