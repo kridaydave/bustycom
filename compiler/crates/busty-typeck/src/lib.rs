@@ -6519,16 +6519,19 @@ impl<'a> Checker<'a> {
                     }
                     _ => return None,
                 };
-                match self.generic[var as usize].0 {
+                match self.generic.get(var as usize).copied() {
                     // Already settled: the pointee has to agree with what the
                     // variable holds, and the *reference* is what the two types
                     // agree on — returning the pointee here typed a borrow as the
                     // thing it borrowed.
-                    Some(bound) => self.unify(bound, pointee).map(|_| other),
-                    None => {
+                    Some((Some(bound), _)) => self.unify(bound, pointee).map(|_| other),
+                    Some((None, _)) => {
                         self.generic[var as usize].0 = Some(pointee);
                         Some(other)
                     }
+                    // A variable past this frame's list is one this frame does not
+                    // bind; see the same arm in `unify`.
+                    None => None,
                 }
             }
             // Two addresses are one type when their pointees are, whatever order
@@ -6541,12 +6544,26 @@ impl<'a> Checker<'a> {
                 let joined = self.unify(left, right)?;
                 Some(Ty::Ptr(self.store.intern_pointee(joined)))
             }
-            (Ty::GenVar(i), other) | (other, Ty::GenVar(i)) => match self.generic[i as usize].0 {
-                Some(bound) => self.unify(bound, other),
-                None => {
+            // A variable past this frame's list is one the frame did not create:
+            // `representative` already reads it that way — a closure body shares
+            // the enclosing body's space, and a probe restores the table it
+            // started from — so nothing here can bind it and the two types are
+            // not joined. Indexing the table made that a panic out of a call's
+            // own hint (`Rc::new(boxed)` at an annotation, BUST-807), which is
+            // the one class no diagnostic may be.
+            (Ty::GenVar(i), other) | (other, Ty::GenVar(i)) => match self.generic.get(i as usize).copied() {
+                Some((Some(bound), _)) => self.unify(bound, other),
+                Some((None, _)) => {
                     self.generic[i as usize].0 = Some(other);
                     Some(other)
                 }
+                // A variable past this frame's table is not one this frame
+                // created — a type carried out of a prelude body or out of a probe
+                // names an index the body's own space does not reach — so nothing
+                // here can bind it and the two types are not joined. Indexing the
+                // end here was a panic out of a call's own hint (BUST-807), which
+                // is the one class no diagnostic may be.
+                None => None,
             },
             // Two open variables join at the *lower* index. A closure body's
             // variables are appended after its creating body's, so the creator can
@@ -25432,15 +25449,16 @@ self.is_place(base)
             // An open generic argument meets whatever the element is, and the
             // binding is the one `unify` makes for the same variable at type
             // level — a settled variable has to agree with what it meets.
-            (ElemTy::GenVar(i), other) | (other, ElemTy::GenVar(i)) => match self.generic[i as usize].0 {
-                Some(bound) => match self.unify(bound, other.ty(self.store)) {
+            (ElemTy::GenVar(i), other) | (other, ElemTy::GenVar(i)) => match self.generic.get(i as usize).copied() {
+                Some((Some(bound), _)) => match self.unify(bound, other.ty(self.store)) {
                     Some(_) => ElemTy::of(self.store, self.representative(other.ty(self.store))).or(Some(other)),
                     None => None,
                 },
-                None => {
+                Some((None, _)) => {
                     self.generic[i as usize].0 = Some(other.ty(self.store));
                     Some(other)
                 }
+                None => None,
             },
             (ElemTy::Float(t), ElemTy::FloatVar(i)) => {
                 self.vars[i as usize].bound = Some(Ty::Float(t));
