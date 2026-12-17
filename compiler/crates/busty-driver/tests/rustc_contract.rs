@@ -158,14 +158,16 @@ fn hello_compiles_through_cargo_with_rustc_pointing_at_bustc_and_runs() {
 #[test]
 fn an_unsupported_construct_is_a_coded_refusal_through_cargo() {
     let dir = scratch("refusal");
-    // One construct above this compiler's surface: an empty array literal has no
-    // element type to give a slot, so the literal is the construct the refusal has
-    // to name. (A range as a value and a tuple pattern used to be that construct;
-    // both are implemented now.)
+    // One construct above this compiler's surface: an empty array literal with no
+    // type anywhere has no element to give a slot, so the literal is the construct
+    // the refusal has to name. (A range as a value and a tuple pattern used to be
+    // that construct, and so did the *annotated* empty literal; all three are
+    // implemented now, and this one is what rustc's own `E0282` leaves above this
+    // build's surface.)
     write_crate(
         &dir,
         "refusal",
-        "fn main() {\n    let empty: [i32; 0] = [];\n    println!(\"{}\", empty.len());\n}\n",
+        "fn main() {\n    let empty = &[];\n    println!(\"{}\", empty.len());\n}\n",
     );
 
     let build = cargo_build(&dir, None);

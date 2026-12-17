@@ -22368,8 +22368,20 @@ self.is_place(base)
     /// array's element, when there is one).
     fn check_array_literal(&mut self, elements: &[ExprTree], expected: Option<Ty>, span: Span) -> Result<(Ty, TExprKind), ()> {
         if elements.is_empty() {
-            refusal(self.diags, span, "an empty array literal `[]` (its element type cannot be inferred here)");
-            return Err(());
+            // `[]` has no element of its own to take a type from, so the position
+            // it sits in supplies one: `let a: [u8; 0] = [];` is rustc's `[u8; 0]`,
+            // and so are a `[T; 0]` parameter, a struct field's declared type and a
+            // turbofish's substitution. A position that names no array leaves the
+            // element unstated, which rustc answers with `E0282` and this build
+            // refuses by name.
+            let Some(Ty::Array { elem, .. }) = expected.map(|ty| self.representative(ty)) else {
+                refusal(self.diags, span, "an empty array literal `[]` (its element type cannot be inferred here)");
+                return Err(());
+            };
+            // The expectation's own length is unified rather than dropped, so a
+            // `let a: [u8; 3] = [];` is a length mismatch and not a silent `[u8; 0]`.
+            let ty = self.expect(span, Ty::Array { elem, len: 0 }, expected)?;
+            return Ok((ty, TExprKind::Array(Vec::new())));
         }
         if !self.array_len_ok(
             elements.len() as u64,
@@ -37175,6 +37187,18 @@ self.function_item_of(segments)
                             Ty::PrimRef { elem, .. } => Some(elem.ty(self.store)),
                             Ty::OptRef { elem, .. } => Some(elem.ty(self.store)),
                             Ty::RawPtr { elem, .. } => Some(elem.ty(self.store)),
+                            // An empty array literal has no element of its own to
+                            // read one from, so the slice this borrow answers
+                            // supplies it: `let e: &[u8] = &[];`, and `f(&[])` for
+                            // `f(x: &[i32])`. The length is the literal's — zero —
+                            // and the hint carries it because the array is the
+                            // pointee, where the other arms' pointees are the
+                            // borrowed value itself.
+                            Ty::Slice { elem, .. }
+                                if matches!(&inner.kind, ExprKind::Array { elements } if elements.is_empty()) =>
+                            {
+                                Some(Ty::Array { elem, len: 0 })
+                            }
                             _ => None,
                         });
                         let value = self.check_expr(inner, pointee_hint)?;
@@ -37200,8 +37224,10 @@ self.function_item_of(segments)
                             // Only elements that own nothing — the slot is never
                             // dropped — so `&[S { .. }]` and `&[(String, u8)]` keep
                             // their refusal below. The question is the shared
-                            // predicate's, not this arm's.
-                            Ty::Array { elem, .. } => match self.owns_a_read_value(elem.ty(self.store)) {
+                            // predicate's, not this arm's, and a zero-length array
+                            // owns nothing whatever its element: `&[]` for a
+                            // `&[String]` is a slot holding no value to leak.
+                            Ty::Array { elem, len } => match len > 0 && self.owns_a_read_value(elem.ty(self.store)) {
                                 true => None,
                                 // A position that names a slice gets the slice; any
                                 // other gets the array's own reference, which is the
