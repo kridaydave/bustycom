@@ -23914,8 +23914,25 @@ self.is_place(base)
     /// — a field, an index, a call's answer — has no bound of its own, so the
     /// question has no answer rather than a guessed one.
     fn into_bound_target(&mut self, receiver: &busty_syntax::ExprTree, span: Span) -> Result<Option<Ty>, ()> {
+        self.conversion_bound_target(receiver, span, "Into")
+    }
+
+    /// The same question for `TryInto`: `fn twice<T: TryInto<i64>>(v: T)` makes
+    /// `v.try_into()` convert to `i64` and to nothing else, which is what rustc
+    /// answers and what the integer conversion below needs in order to know which
+    /// width the range check is against.
+    fn try_into_bound_target(&mut self, receiver: &busty_syntax::ExprTree, span: Span) -> Result<Option<Ty>, ()> {
+        self.conversion_bound_target(receiver, span, "TryInto")
+    }
+
+    fn conversion_bound_target(
+        &mut self,
+        receiver: &busty_syntax::ExprTree,
+        span: Span,
+        trait_name: &str,
+    ) -> Result<Option<Ty>, ()> {
         let Some(local) = self.receiver_param(receiver) else { return Ok(None) };
-        let Some(into_def) = self.res.builtin_trait_def("Into") else { return Ok(None) };
+        let Some(into_def) = self.res.builtin_trait_def(trait_name) else { return Ok(None) };
         let Some(declared) = self.declared_param_ty(local) else { return Ok(None) };
         // The traits the declaration promises, and the ones it promises with
         // arguments: `T: UInt` fills the first, `T: Into<u64>` and `C: Carrier<u8>`
@@ -25005,11 +25022,24 @@ self.is_place(base)
             },
             _ => None,
         };
+        // A position that names no `Result` — a `match` arm group, an `.ok()`, a
+        // `?` — reads the target from the receiver's own declaration instead:
+        // `fn twice<T: TryInto<i64>>(v: T)` converts `v` to `i64` and to nothing
+        // else, which is the one target rustc has too. A `TryInto` of something
+        // that is not an integer is not this conversion at all, so the ordinary
+        // lookup answers it.
+        let target_ty = match target_ty {
+            Some(found) => Some(found),
+            None => match self.try_into_bound_target(receiver, span)? {
+                Some(Ty::Int(found)) => Some(found),
+                _ => None,
+            },
+        };
         let Some(target_ty) = target_ty else {
             refusal(
                 self.diags,
                 span,
-                "a `try_into` on an integer whose target type this build cannot read from the expected type",
+                "a `try_into` on an integer whose target type this build cannot read from the expected type or the receiver's own `TryInto` bound",
             );
             return Err(());
         };
