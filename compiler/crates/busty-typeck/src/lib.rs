@@ -25175,6 +25175,34 @@ self.is_place(base)
                         let ty = self.expect(span, to, expected)?;
                         return Ok(Some(TExpr { ty, ..data }));
                     }
+                    // `&str` is the same two words a slice is — a pointer to the
+                    // bytes and their count — so `s.as_ptr()` is the data word,
+                    // which is rustc's answer byte for byte. `str::as_mut_ptr`
+                    // reaches the same word: the pointer is not the write.
+                    Ty::Str | Ty::StrMut => {
+                        let read = TExpr { ty, span: receiver.span, kind: TExprKind::Read { place } };
+                        let to = Ty::RawPtr { elem: ElemTy::Int(IntTy::U8), mutable };
+                        let data = TExpr { ty: to, span, kind: TExprKind::SliceDataPtr { value: Box::new(read) } };
+                        let ty = self.expect(span, to, expected)?;
+                        return Ok(Some(TExpr { ty, ..data }));
+                    }
+                    // A vector's buffer is the first of its three words, and a
+                    // `String`'s is the same word over `u8`: `v.as_ptr()` is the
+                    // data word of the pair a slice's fat pointer holds.
+                    Ty::Vec { elem } => {
+                        let read = TExpr { ty, span: receiver.span, kind: TExprKind::Read { place } };
+                        let to = Ty::RawPtr { elem, mutable };
+                        let data = TExpr { ty: to, span, kind: TExprKind::SliceDataPtr { value: Box::new(read) } };
+                        let ty = self.expect(span, to, expected)?;
+                        return Ok(Some(TExpr { ty, ..data }));
+                    }
+                    Ty::String => {
+                        let read = TExpr { ty, span: receiver.span, kind: TExprKind::Read { place } };
+                        let to = Ty::RawPtr { elem: ElemTy::Int(IntTy::U8), mutable };
+                        let data = TExpr { ty: to, span, kind: TExprKind::SliceDataPtr { value: Box::new(read) } };
+                        let ty = self.expect(span, to, expected)?;
+                        return Ok(Some(TExpr { ty, ..data }));
+                    }
                     // `MaybeUninit<T>`'s own two: the address of its one field.
                     // A `*const T` over the type parameter is a shape no
                     // signature in the prelude can spell, so the checker reads
@@ -25223,6 +25251,21 @@ self.is_place(base)
         }
         let value = self.check_expr(receiver, None)?;
         if let Ty::Slice { elem, .. } = self.representative(value.ty) {
+            let to = Ty::RawPtr { elem, mutable };
+            let data = TExpr { ty: to, span, kind: TExprKind::SliceDataPtr { value: Box::new(value) } };
+            let ty = self.expect(span, to, expected)?;
+            return Ok(Some(TExpr { ty, ..data }));
+        }
+        // A `&str`, a `Vec<T>` or a `String` that is not a place is a pair or a
+        // triple this expression already computed — a call's answer, a string
+        // literal — and its buffer is the same word the place arm reads.
+        let sequence = match self.representative(value.ty) {
+            Ty::Str | Ty::StrMut => Some(ElemTy::Int(IntTy::U8)),
+            Ty::Vec { elem } => Some(elem),
+            Ty::String => Some(ElemTy::Int(IntTy::U8)),
+            _ => None,
+        };
+        if let Some(elem) = sequence {
             let to = Ty::RawPtr { elem, mutable };
             let data = TExpr { ty: to, span, kind: TExprKind::SliceDataPtr { value: Box::new(value) } };
             let ty = self.expect(span, to, expected)?;
