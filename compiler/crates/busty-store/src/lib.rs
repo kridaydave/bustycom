@@ -1656,7 +1656,10 @@ impl ElemTy {
             // `&mut str` has no element row: `Vec<&mut str>` is not a shape the
             // corpus reaches, and an element list is a value list.
             Ty::StrMut | Ty::StrPointee => None,
-            Ty::Slice { elem: ElemTy::Int(IntTy::U8), mutable: false } => Some(ElemTy::Bytes),
+            // A `&[u8]` is an element; `*const [u8]` is not one, because a
+            // sequence of raw fat pointers is a shape this element table does not
+            // carry (`ElemTy::RawPtr` is the one-word pointer).
+            Ty::Slice { elem: ElemTy::Int(IntTy::U8), mutable: false, raw: false } => Some(ElemTy::Bytes),
             Ty::IntVar(index) => Some(ElemTy::IntVar(index)),
             Ty::FloatVar(index) => Some(ElemTy::FloatVar(index)),
             Ty::Assoc(index) => Some(ElemTy::Assoc(index)),
@@ -1714,7 +1717,7 @@ impl ElemTy {
             ElemTy::Tuple(index) => Ty::Tuple(index),
             ElemTy::Str => Ty::Str,
             ElemTy::String => Ty::String,
-            ElemTy::Bytes => Ty::Slice { elem: ElemTy::Int(IntTy::U8), mutable: false },
+            ElemTy::Bytes => Ty::Slice { elem: ElemTy::Int(IntTy::U8), mutable: false, raw: false },
             ElemTy::IntVar(index) => Ty::IntVar(index),
             ElemTy::FloatVar(index) => Ty::FloatVar(index),
             ElemTy::GenVar(index) => Ty::GenVar(index),
@@ -2092,7 +2095,22 @@ pub enum Ty {
     ConstParam(u32),
     /// `&[T]` / `&mut [T]`: a pointer to the first element and a length, which is
     /// what `&arr` coerces to and what an index is bounds-checked against.
-    Slice { elem: ElemTy, mutable: bool },
+    ///
+    /// `raw` is the same word [`Ty::OptRef`] carries, for the same reason: a fat
+    /// **raw** pointer — `*const [T]` / `*mut [T]` — is the same two words as a
+    /// reference to a slice, and rustc's `as` rule turns on which of the two a
+    /// value is. A raw one renames its pointee at will (`*const [u8] as *const
+    /// [u16]` keeps the length word and changes only what a read would mean); a
+    /// reference may not (`&[u8] as &[i16]` is `E0605`), and may not hand out
+    /// write access it does not have (`&[u8] as *mut [u8]` is `E0606`). With the
+    /// two spellings collapsed into one shape no cast rule could tell them apart,
+    /// and this build accepted casts rustc refuses — a program that compiles here
+    /// and means something else, which no corpus row and no refusal can see.
+    ///
+    /// It is a flag and not a variant of its own because everything else about
+    /// the two is one shape: width, layout, `len`, indexing, a dereference, and
+    /// the element a later read yields. [`Ty::OptRef`] sets the precedent.
+    Slice { elem: ElemTy, mutable: bool, raw: bool },
     /// `&str`: a pointer to UTF-8 bytes and a length, the same two words a slice
     /// is. `str` never appears bare — an unsized value has nothing to be a place
     /// of — so this type is always the reference. Its mutable twin is
@@ -2307,8 +2325,10 @@ impl Ty {
             Ty::ArrayParam { elem, .. } => format!("[{}; {{const parameter}}]", elem.name()),
             Ty::Const(value) => format!("const {value}"),
             Ty::ConstParam(_) => "{const parameter}".to_owned(),
-            Ty::Slice { elem, mutable: false } => format!("&[{}]", elem.name()),
-            Ty::Slice { elem, mutable: true } => format!("&mut [{}]", elem.name()),
+            Ty::Slice { elem, mutable: false, raw: false } => format!("&[{}]", elem.name()),
+            Ty::Slice { elem, mutable: true, raw: false } => format!("&mut [{}]", elem.name()),
+            Ty::Slice { elem, mutable: false, raw: true } => format!("*const [{}]", elem.name()),
+            Ty::Slice { elem, mutable: true, raw: true } => format!("*mut [{}]", elem.name()),
             Ty::Str => "&str".to_owned(),
             Ty::StrMut => "&mut str".to_owned(),
             Ty::StrPointee => "str".to_owned(),
@@ -2415,7 +2435,11 @@ impl Ty {
             | Ty::ParamRef { mutable, .. }
             | Ty::GenRef { mutable, .. }
             | Ty::AssocRef { mutable, .. }
-            | Ty::Slice { mutable, .. }
+            // Only the reference spelling: `*mut [T]` is a raw pointer, and a raw
+            // pointer is not a borrow at all — the two other spellings of one
+            // (`Ty::RawPtr`, and `Ty::Slice` at `*const`) answer false here for
+            // the same reason. The flag is what lets this arm say so.
+            | Ty::Slice { mutable, raw: false, .. }
             | Ty::Dyn { owned: false, mutable, .. } => mutable,
             Ty::StrMut => true,
             _ => false,

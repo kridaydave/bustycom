@@ -6768,8 +6768,13 @@ fn type_id_spelling(item: &CodegenItem<'_>, ty: Ty, out: &mut String) -> Result<
             out.push_str(&value.to_string());
             out.push(')');
         }
-        Ty::Slice { elem, mutable } => {
-            out.push_str(if mutable { "slicemut(" } else { "slice(" });
+        Ty::Slice { elem, mutable, raw } => {
+            out.push_str(match (raw, mutable) {
+                (false, false) => "slice(",
+                (false, true) => "slicemut(",
+                (true, false) => "rawslice(",
+                (true, true) => "rawslicemut(",
+            });
             type_id_elem(item, elem, out)?;
             out.push(')');
         }
@@ -7016,8 +7021,13 @@ fn type_name_text(item: &CodegenItem<'_>, ty: Ty, out: &mut String) -> Result<()
             type_name_elem(item, elem, out)?;
             out.push_str(&format!("; {len}]"));
         }
-        Ty::Slice { elem, mutable } => {
-            out.push_str(if mutable { "&mut [" } else { "&[" });
+        Ty::Slice { elem, mutable, raw } => {
+            out.push_str(match (raw, mutable) {
+                (false, false) => "&[",
+                (false, true) => "&mut [",
+                (true, false) => "*const [",
+                (true, true) => "*mut [",
+            });
             type_name_elem(item, elem, out)?;
             out.push(']');
         }
@@ -12215,7 +12225,7 @@ fn place_address(
                 // in a slice — so the deref is a retype and moves no byte. Every
                 // reader below reads it as the slice the box owns.
                 if let Ty::BoxSlice { elem } = ty {
-                    ty = Ty::Slice { elem, mutable: false };
+                    ty = Ty::Slice { elem, mutable: false, raw: false };
                     continue;
                 }
                 // A boxed string is the same retype over text: its two words are
@@ -16047,7 +16057,7 @@ mod tests {
         let mut mir = MirBody {
             owner: 0,
             ret: Ty::Unit,
-            locals: vec![Ty::Slice { elem: byte, mutable: false }, Ty::RawPtr { elem: byte, mutable: false }, Ty::Int(IntTy::Usize)],
+            locals: vec![Ty::Slice { elem: byte, mutable: false, raw: false }, Ty::RawPtr { elem: byte, mutable: false }, Ty::Int(IntTy::Usize)],
             params: 1,
             blocks: Vec::new(),
             literals: Vec::new(),

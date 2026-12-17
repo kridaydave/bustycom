@@ -2465,8 +2465,10 @@ impl Resolution {
             // rather than `[{struct}; 40]`: `Ty::name` renders an element it cannot
             // see into as `{struct}`, and a store is not needed for the ones here.
             Ty::Array { elem, len } => format!("[{}; {len}]", self.ty_name_in(elem)),
-            Ty::Slice { elem, mutable: false } => format!("&[{}]", self.ty_name_in(elem)),
-            Ty::Slice { elem, mutable: true } => format!("&mut [{}]", self.ty_name_in(elem)),
+            Ty::Slice { elem, mutable: false, raw: false } => format!("&[{}]", self.ty_name_in(elem)),
+            Ty::Slice { elem, mutable: true, raw: false } => format!("&mut [{}]", self.ty_name_in(elem)),
+            Ty::Slice { elem, mutable: false, raw: true } => format!("*const [{}]", self.ty_name_in(elem)),
+            Ty::Slice { elem, mutable: true, raw: true } => format!("*mut [{}]", self.ty_name_in(elem)),
             Ty::Vec { elem } => format!("Vec<{}>", self.ty_name_in(elem)),
             Ty::Option { elem } => format!("Option<{}>", self.ty_name_in(elem)),
             Ty::BoxSlice { elem } => format!("Box<[{}]>", self.ty_name_in(elem)),
@@ -3849,8 +3851,8 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
                 Some(mapped) => ElemTy::of(store, mapped).map(|elem| Ty::Vec { elem }).unwrap_or(ty),
                 None => ty,
             },
-            Ty::Slice { elem, mutable } if elem.is_open() => match self.subst_ty(store, elem.ty(store), args) {
-                Some(mapped) => ElemTy::of(store, mapped).map(|elem| Ty::Slice { elem, mutable }).unwrap_or(ty),
+            Ty::Slice { elem, mutable, raw } if elem.is_open() => match self.subst_ty(store, elem.ty(store), args) {
+                Some(mapped) => ElemTy::of(store, mapped).map(|elem| Ty::Slice { elem, mutable, raw }).unwrap_or(ty),
                 None => ty,
             },
             Ty::Array { elem, len } if elem.is_open() => match self.subst_ty(store, elem.ty(store), args) {
@@ -3948,7 +3950,7 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
             // Vec<T>)` at `vec_len(vec![1i64, 2])` is one of the four.
             Ty::Vec { elem } => Ty::Vec { elem: self.subst_elem(store, elem, args) },
             Ty::Array { elem, len } => Ty::Array { elem: self.subst_elem(store, elem, args), len },
-            Ty::Slice { elem, mutable } => Ty::Slice { elem: self.subst_elem(store, elem, args), mutable },
+            Ty::Slice { elem, mutable, raw } => Ty::Slice { elem: self.subst_elem(store, elem, args), mutable, raw },
             Ty::RawPtr { elem, mutable } => Ty::RawPtr { elem: self.subst_elem(store, elem, args), mutable },
             // A boxed slice owns its element the same way: `Box<[T]>` at
             // `T = i64` is `Box<[i64]>`. It is walked rather than listed as a leaf
@@ -6094,8 +6096,10 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
             // element binds the impl's parameter exactly as a vector's does, the
             // same call and not a slice-shaped special case. The mutability has to
             // agree, because `&[T]` and `&mut [T]` are two impls rustc keeps apart.
-            Ty::Slice { elem, mutable } => match actual {
-                Ty::Slice { elem: theirs, mutable: their_mutable } if their_mutable == mutable => {
+            Ty::Slice { elem, mutable, raw } => match actual {
+                Ty::Slice { elem: theirs, mutable: their_mutable, raw: their_raw }
+                    if their_mutable == mutable && their_raw == raw =>
+                {
                     self.match_template_elem(elem, theirs, binds)
                 }
                 _ => false,
@@ -6745,13 +6749,13 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
                 let arg = self.subst_ty(store, Ty::Assoc(index), args)?;
                 ElemTy::of(store, arg).map(|elem| Ty::Vec { elem })
             }
-            Ty::Slice { elem: ElemTy::Param(index), mutable } => {
+            Ty::Slice { elem: ElemTy::Param(index), mutable, raw } => {
                 let arg = self.subst_ty(store, Ty::Param(index), args)?;
-                ElemTy::of(store, arg).map(|elem| Ty::Slice { elem, mutable })
+                ElemTy::of(store, arg).map(|elem| Ty::Slice { elem, mutable, raw })
             }
-            Ty::Slice { elem: ElemTy::Assoc(index), mutable } => {
+            Ty::Slice { elem: ElemTy::Assoc(index), mutable, raw } => {
                 let arg = self.subst_ty(store, Ty::Assoc(index), args)?;
-                ElemTy::of(store, arg).map(|elem| Ty::Slice { elem, mutable })
+                ElemTy::of(store, arg).map(|elem| Ty::Slice { elem, mutable, raw })
             }
             Ty::Array { elem: ElemTy::Param(index), len } => {
                 let arg = self.subst_ty(store, Ty::Param(index), args)?;
@@ -6784,7 +6788,7 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
             // the callee's own parameter in its body and reached codegen open.
             Ty::Vec { elem } => Some(Ty::Vec { elem: self.subst_elem(store, elem, args) }),
             Ty::Array { elem, len } => Some(Ty::Array { elem: self.subst_elem(store, elem, args), len }),
-            Ty::Slice { elem, mutable } => Some(Ty::Slice { elem: self.subst_elem(store, elem, args), mutable }),
+            Ty::Slice { elem, mutable, raw } => Some(Ty::Slice { elem: self.subst_elem(store, elem, args), mutable, raw }),
             // `Box<[T]>` over a parameter: the block's address beside its length,
             // at the element the instantiation names.
             Ty::BoxSlice { elem } => Some(Ty::BoxSlice { elem: self.subst_elem(store, elem, args) }),
@@ -6837,7 +6841,7 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
             // `&[T]` return of the same element, and a `&mut [T]` either, but a
             // `&[T]` never supplies a `&mut [T]` (`fn first(b: &[u8]) -> &mut [u8]`
             // is rustc's E0596).
-            (Ty::Slice { elem: from, mutable: from_mut }, Ty::Slice { elem: to, mutable: to_mut }) => {
+            (Ty::Slice { elem: from, mutable: from_mut, raw: false }, Ty::Slice { elem: to, mutable: to_mut, raw: false }) => {
                 from == to && (from_mut || !to_mut)
             }
             // A container's shared borrow supplies a slice of its own element:
@@ -6846,7 +6850,7 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
             // and it is the same source rule read one container out. The element
             // is the container's own, and the view is shared unless the receiver
             // is a `&mut` — rustc's `&mut self` may hand out either.
-            (Ty::RefTo { pointee, mutable: from_mut }, Ty::Slice { elem: to, mutable: to_mut }) => {
+            (Ty::RefTo { pointee, mutable: from_mut }, Ty::Slice { elem: to, mutable: to_mut, raw: false }) => {
                 (from_mut || !to_mut)
                     && match store.pointee_of(pointee) {
                         Some(Ty::Vec { elem }) => elem == to,
@@ -7201,7 +7205,7 @@ fn object_trait(
 fn box_pointee(pointees: &[Ty], ty: Ty) -> Option<Ty> {
     match ty {
         Ty::Box(row) | Ty::BoxUnsized(row) => pointees.get(row as usize).copied(),
-        Ty::BoxSlice { elem } => Some(Ty::Slice { elem, mutable: false }),
+        Ty::BoxSlice { elem } => Some(Ty::Slice { elem, mutable: false, raw: false }),
         Ty::BoxStr => Some(Ty::StrPointee),
         Ty::Dyn { def, markers, owned: true, .. } => Some(Ty::DynPointee { def, markers }),
         _ => None,
@@ -9157,7 +9161,9 @@ fn resolve_meta_ty(
         // argument, resolved where the instance is built.
         MetaTy::Param(at) => Some(Ty::Param(*at)),
         MetaTy::Ref { path, mutable } => adts.get(path).copied().map(|def| Ty::Ref { def, mutable: *mutable }),
-        MetaTy::Slice { elem, mutable } => Some(Ty::Slice { elem: resolve_elem_ty(store, elem, adts, opaques)?, mutable: *mutable }),
+        MetaTy::Slice { elem, mutable } => {
+            Some(Ty::Slice { elem: resolve_elem_ty(store, elem, adts, opaques)?, mutable: *mutable, raw: false })
+        }
         MetaTy::Array { elem, len } => Some(Ty::Array { elem: resolve_elem_ty(store, elem, adts, opaques)?, len: *len }),
         MetaTy::Vec { elem } => Some(Ty::Vec { elem: resolve_elem_ty(store, elem, adts, opaques)? }),
         MetaTy::Option { elem } => Some(Ty::Option { elem: resolve_elem_ty(store, elem, adts, opaques)? }),
@@ -16465,7 +16471,7 @@ fn ty_of(
         TySrc::Ptr { mutable, of } => match ty_of(store, res, module, of, scope, what, span, diags) {
             // A fat pointer: `*const [T]` is the slice's own pair of words and
             // `*const str` the string's — the pointee's type is the pointer's.
-            Some(Ty::Slice { elem, .. }) => Some(Ty::Slice { elem, mutable: *mutable }),
+            Some(Ty::Slice { elem, .. }) => Some(Ty::Slice { elem, mutable: *mutable, raw: true }),
             Some(Ty::Str) => Some(Ty::Str),
             // A pointer to an array is thin, its pointee the array itself.
             Some(array @ Ty::Array { .. }) => Some(Ty::Ptr(store.intern_pointee(array))),
@@ -16568,7 +16574,7 @@ fn ty_of(
                     refusal(diags, span, &format!("a slice of the zero-sized type `{}`", res.ty_name(inner)));
                     None
                 }
-                Some(elem) => Some(Ty::Slice { elem, mutable: *mutable }),
+                Some(elem) => Some(Ty::Slice { elem, mutable: *mutable, raw: false }),
                 None => {
                     refusal(diags, span, &format!("a slice of `{}` (an element here is {}, and `{}` is not)", res.ty_name(inner), ELEMENT_ROWS, res.ty_name(inner)));
                     None
@@ -16669,7 +16675,10 @@ pub fn referenced(store: &mut Store, arg: Ty, mutable: bool) -> Option<Ty> {
         // one is that same fat pair, not a thin word over it. This is the reading
         // `impl Borrow<[u8]> for Vec<u8>` needs: its `&Borrowed` at
         // `Borrowed = [u8]` is the slice the body's `&self[..]` already is.
-        Ty::Slice { elem, .. } => Ty::Slice { elem, mutable },
+        // A raw fat pointer has a sized spelling of its own, so `&` of one is a
+        // thin word naming the pair, not the pair itself.
+        Ty::Slice { elem, raw: false, .. } => Ty::Slice { elem, mutable, raw: false },
+        raw @ Ty::Slice { raw: true, .. } => Ty::RefTo { pointee: store.intern_pointee(raw), mutable },
         Ty::Dyn { def, owned: false, markers, .. } => Ty::Dyn { def, mutable, owned: false, markers },
         // The object *type* itself — `type Target = dyn Trait;` — and the
         // reference to it is the same fat pair a written `&dyn Trait` is.
@@ -19975,8 +19984,8 @@ fn register_impl(
                     // index behind it, so a slice impl could not read its own
                     // receiver: `self.len()` was `E0599` under either spelling of
                     // the header.
-                    (ReceiverKind::Ref, Ty::Slice { elem, .. }) => Ty::Slice { elem, mutable: false },
-                    (ReceiverKind::MutRef, Ty::Slice { elem, .. }) => Ty::Slice { elem, mutable: true },
+                    (ReceiverKind::Ref, Ty::Slice { elem, .. }) => Ty::Slice { elem, mutable: false, raw: false },
+                    (ReceiverKind::MutRef, Ty::Slice { elem, .. }) => Ty::Slice { elem, mutable: true, raw: false },
                     // `impl Display for dyn Expected`: a borrow of the object is
                     // the two-word value a `&dyn Trait` parameter already is, so
                     // the receiver is that row and the body's `Expected::fmt(self,
