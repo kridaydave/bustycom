@@ -1667,6 +1667,21 @@ impl BindMode {
     }
 }
 
+impl PatternScrutinee {
+    /// The same answer for a scrutinee whose temporary the lowering keeps alive
+    /// past the pattern's bindings: a `match`, `if let` or `while let` scrutinee is
+    /// materialised by `lower_match` into a local whose drop is deferred to the end
+    /// of the statement, after the arms have run. `Temporary` is the answer for a
+    /// storage that dies where the statement's *value* is produced; promoted here it
+    /// names storage that outlives the arm, so a `ref` into it is not refused.
+    fn deferred(self) -> Self {
+        match self {
+            PatternScrutinee::Temporary => PatternScrutinee::Deferred,
+            other => other,
+        }
+    }
+}
+
 /// What an explicit `ref mut` binding may borrow, read off the scrutinee the
 /// pattern is matched against.
 ///
@@ -1692,7 +1707,19 @@ enum PatternScrutinee {
     /// borrow of it does not outlive that statement, so the binding would name
     /// freed storage; keeping the temporary alive for the binding's scope is a
     /// lifetime rule this build does not have yet.
+    ///
+    /// A `let` statement's temporary is this one: MIR releases it where the
+    /// pattern has finished binding, so a `ref` binding into it would name freed
+    /// storage.
     Temporary,
+    /// A value with no place behind it whose storage MIR keeps alive past the
+    /// pattern's bindings: a `match`, `if let` or `while let` scrutinee, which
+    /// `lower_match` materialises into a local and hands to
+    /// [`Lowering::defer_temp_drop`] so the statement's end releases it *after* the
+    /// arms have run — rustc's rule for a scrutinee temporary. A `ref` binding into
+    /// it is a borrow of storage that outlives the arm, which is why this is not
+    /// [`PatternScrutinee::Temporary`].
+    Deferred,
     /// A field read out of the scrutinee into a local of its own, which is how a
     /// pattern with structure inside a field is matched. The local is a copy, so a
     /// `&mut` into it would name the copy and a write through the binding would
@@ -31242,6 +31269,13 @@ self.is_place(base)
                 (false, true) => self.borrow_scrutinee(&scrutinee, mode),
                 (false, false) => PatternScrutinee::Write,
             };
+            // A `match` scrutinee temporary is not a `let` statement's: `lower_match`
+            // materialises a value with no place into a local and defers its drop to
+            // the end of the statement, after the arms have run. A `ref` into it is a
+            // borrow of storage still alive, which is rustc's rule for a scrutininee
+            // temporary — so the one `Temporary` answer that means "freed at the arm's
+            // start" is not this path's.
+            let scrutinee_state = scrutinee_state.deferred();
             let before_scrutinee = std::mem::replace(&mut self.pattern_scrutinee, scrutinee_state);
             let checked = self.check_pattern(&arm.pattern, scrutinee_ty, whole_ty, scrutinee_local, mode, known_len);
             self.pattern_scrutinee = before_scrutinee;
@@ -31649,6 +31683,9 @@ self.is_place(base)
                         );
                         return None;
                     }
+                    // A match's scrutinee temporary is released after its arms, so a
+                    // `&mut` into it names storage that outlives the arm.
+                    PatternScrutinee::Deferred => {}
                     PatternScrutinee::Copied => {
                         refusal(
                             self.diags,
@@ -31776,7 +31813,8 @@ self.is_place(base)
                 PatternScrutinee::Write
                 | PatternScrutinee::NotMutable(_)
                 | PatternScrutinee::BehindShared
-                | PatternScrutinee::Frozen(_) => {}
+                | PatternScrutinee::Frozen(_)
+                | PatternScrutinee::Deferred => {}
                 PatternScrutinee::Temporary => {
                     refusal(
                         self.diags,
