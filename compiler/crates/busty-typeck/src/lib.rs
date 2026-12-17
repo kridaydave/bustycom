@@ -744,6 +744,13 @@ pub enum TExprKind {
     /// `s.starts_with(p)` / `ends_with(p)` / `contains(p)`: a byte-wise test
     /// over the `&str`'s bytes. `kind` is 0, 1, 2 respectively.
     StrTest { base: Box<TExpr>, pat: Box<TExpr>, kind: u8 },
+    /// The same three tests where the pattern is a predicate rather than text:
+    /// rustc's `P: Pattern` is implemented for any `FnMut(char) -> bool`, so
+    /// `s.starts_with(|c| …)` asks the closure about the boundary char instead of
+    /// comparing bytes. `kind` is 0, 1, 2 as above; `pred` is the function
+    /// pointer a non-capturing closure coerces to, or the closure value itself
+    /// when it captured something — both are the bound rustc's `Pattern` takes.
+    StrTestBy { base: Box<TExpr>, pred: Box<TExpr>, kind: u8 },
     /// `v.extend(o)`: every element of `o` pushed onto `v`.
     VecExtend { base: TPlace, other: Box<TExpr> },
     /// `v.sort()`: the live elements bubble-sorted in place (primitive order).
@@ -814,7 +821,7 @@ pub enum TExprKind {
     /// `d.iter()`: a borrow of the ring, which a `for` loop walks front to back.
     DequeIter { deque: TPlace, deque_ty: Ty },
     /// `for v in &deque { body }`: one turn per element, front to back.
-    ForDeque { var: LocalId, deque: Box<TExpr>, label: Option<String>, body: TBlock },
+    ForDeque { var: LocalId, deque: Box<TExpr>, label: Option<String>, body: TBlock, by_value: bool },
     /// `s.insert(v)`: `true` when the value was not there.
     BTreeSetInsert { set: TPlace, set_ty: Ty, elem: Box<TExpr> },
     /// `s.contains(&v)`.
@@ -1660,6 +1667,21 @@ impl BindMode {
     }
 }
 
+impl PatternScrutinee {
+    /// The same answer for a scrutinee whose temporary the lowering keeps alive
+    /// past the pattern's bindings: a `match`, `if let` or `while let` scrutinee is
+    /// materialised by `lower_match` into a local whose drop is deferred to the end
+    /// of the statement, after the arms have run. `Temporary` is the answer for a
+    /// storage that dies where the statement's *value* is produced; promoted here it
+    /// names storage that outlives the arm, so a `ref` into it is not refused.
+    fn deferred(self) -> Self {
+        match self {
+            PatternScrutinee::Temporary => PatternScrutinee::Deferred,
+            other => other,
+        }
+    }
+}
+
 /// What an explicit `ref mut` binding may borrow, read off the scrutinee the
 /// pattern is matched against.
 ///
@@ -1685,7 +1707,19 @@ enum PatternScrutinee {
     /// borrow of it does not outlive that statement, so the binding would name
     /// freed storage; keeping the temporary alive for the binding's scope is a
     /// lifetime rule this build does not have yet.
+    ///
+    /// A `let` statement's temporary is this one: MIR releases it where the
+    /// pattern has finished binding, so a `ref` binding into it would name freed
+    /// storage.
     Temporary,
+    /// A value with no place behind it whose storage MIR keeps alive past the
+    /// pattern's bindings: a `match`, `if let` or `while let` scrutinee, which
+    /// `lower_match` materialises into a local and hands to
+    /// [`Lowering::defer_temp_drop`] so the statement's end releases it *after* the
+    /// arms have run — rustc's rule for a scrutinee temporary. A `ref` binding into
+    /// it is a borrow of storage that outlives the arm, which is why this is not
+    /// [`PatternScrutinee::Temporary`].
+    Deferred,
     /// A field read out of the scrutinee into a local of its own, which is how a
     /// pattern with structure inside a field is matched. The local is a copy, so a
     /// `&mut` into it would name the copy and a write through the binding would
@@ -2591,7 +2625,7 @@ fn shift_expr(expr: &mut TExpr) {
             shift_expr(additional);
         }
         TExprKind::DequeIter { deque, .. } => shift_place(deque),
-        TExprKind::ForDeque { label: _, var, deque, body } => {
+        TExprKind::ForDeque { label: _, var, deque, body, .. } => {
             shift_local(var);
             shift_expr(deque);
             shift_block(body);
@@ -2632,6 +2666,7 @@ fn shift_expr(expr: &mut TExpr) {
         }
         TExprKind::StrTrim { base, .. } | TExprKind::CowIntoOwned(base) => shift_expr(base),
         TExprKind::StrTest { base, pat, .. } => { shift_expr(base); shift_expr(pat); }
+        TExprKind::StrTestBy { base, pred, .. } => { shift_expr(base); shift_expr(pred); }
         TExprKind::VecExtend { base, other } => { shift_place(base); shift_expr(other); }
         TExprKind::VecSort { base, .. } => shift_place(base),
         TExprKind::StrReplace { base, from, to } => {
@@ -7504,6 +7539,30 @@ impl<'a> Checker<'a> {
             span,
             kind: TExprKind::StrSplit { value: Box::new(receiver), sep: Box::new(sep) },
         })
+    }
+
+    /// The pattern a `str` method's `P: Pattern` position names as a *predicate*
+    /// rather than as text: rustc implements `Pattern` for any
+    /// `FnMut(char) -> bool`, so `s.starts_with(|c| …)` asks a closure about the
+    /// boundary `char` instead of comparing bytes. `None` when the argument is
+    /// not a closure — a `char` or a `&str` is `pattern_arg`'s.
+    fn pattern_pred(&mut self, arg: &ExprTree, span: Span) -> Result<Option<TExpr>, ()> {
+        let ExprKind::Closure(payload) = &arg.kind else {
+            return Ok(None);
+        };
+        let ClosureExpr { params, body, by_move, ret } = &**payload;
+        let want = Ty::FnPtr(self.store.intern_fn_ptr(FnSig { unsafety: false, params: vec![Ty::Char], ret: Ty::Bool }));
+        // The signature is the hint `Pattern`'s bound gives the closure's
+        // parameter, checked the way a call argument's is — but by `check_closure`
+        // directly, because a closure that captured something is still a `Pattern`
+        // and asking `check_expr` for a function pointer would refuse it.
+        let hint = self.expected_sig(want);
+        let closure = self.check_closure(arg.span, params, body, *by_move, ret, hint.as_ref())?;
+        if !self.captures_nothing(closure.ty) {
+            return Ok(Some(closure));
+        }
+        let pred = self.coerce(span, want, closure)?;
+        Ok(Some(pred))
     }
 
     /// The pattern a `str` method's `P: Pattern` position names, as the `&str`
@@ -19451,6 +19510,9 @@ self.is_place(base)
                 }
                 if let ("starts_with" | "ends_with" | "contains", 1) = (name, args.len()) {
                     let kind = match name { "starts_with" => 0u8, "ends_with" => 1u8, _ => 2u8 };
+                    if let Some(pred) = self.pattern_pred(&args[0], span)? {
+                        return Ok(TExpr { ty: Ty::Bool, span, kind: TExprKind::StrTestBy { base: Box::new(receiver_expr), pred: Box::new(pred), kind } });
+                    }
                     let pat = self.pattern_arg(&args[0], span)?;
                     return Ok(TExpr { ty: Ty::Bool, span, kind: TExprKind::StrTest { base: Box::new(receiver_expr), pat: Box::new(pat), kind } });
                 }
@@ -26763,13 +26825,25 @@ self.is_place(base)
         value: &TExpr,
         span: Span,
     ) -> Result<Option<TExpr>, ()> {
+        // A deque walked by value: rustc's `IntoIterator for VecDeque<T>` moves the
+        // ring into the loop and hands each element out front to back. The value is
+        // its own walk — there is no place to read from, because the ring goes to
+        // the loop — so the arm is taken on the type alone.
+        let by_value = match &value.kind {
+            TExprKind::Borrow { .. } | TExprKind::DequeIter { .. } => false,
+            _ => matches!(self.representative(value.ty), Ty::Adt(def) if matches!(self.res.builtin_kind(def), Some((busty_store::BuiltinKind::VecDeque, _)))),
+        };
         let (place, def) = match &value.kind {
             TExprKind::Borrow { place, .. } => match self.representative(value.ty) {
-                Ty::Ref { def, .. } => (place.clone(), def),
+                Ty::Ref { def, .. } => (Some(place.clone()), def),
                 _ => return Ok(None),
             },
             TExprKind::DequeIter { deque, deque_ty } => match self.representative(*deque_ty) {
-                Ty::Adt(def) => (deque.clone(), def),
+                Ty::Adt(def) => (Some(deque.clone()), def),
+                _ => return Ok(None),
+            },
+            _ if by_value => match self.representative(value.ty) {
+                Ty::Adt(def) => (None, def),
                 _ => return Ok(None),
             },
             _ => return Ok(None),
@@ -26783,19 +26857,28 @@ self.is_place(base)
         };
         let Some(elem) = self.deque_elem(elem_ty, span) else { return Err(()) };
         let (var_ty, by_ref) = match elem {
+            // A by-value walk hands the element over: there is no borrow of the
+            // ring's storage for the body to read, because the ring belongs to the
+            // loop and the element is a copy of bytes nobody owns.
+            _ if by_value => (elem.ty(self.store), false),
             ElemTy::Adt(def) => (Ty::Ref { def, mutable: false }, true),
             ElemTy::Str => (Ty::Str, true),
             ElemTy::Bytes => (Ty::Slice { elem: ElemTy::Int(IntTy::U8), mutable: false }, true),
             other => (Ty::PrimRef { elem: other, mutable: false }, true),
         };
         let var = self.open_loop_binding(binding, var_ty, span, by_ref);
+        let deque = match place {
+            Some(place) => TExpr { ty: Ty::Adt(def), span: value.span, kind: TExprKind::Read { place } },
+            None => value.clone(),
+        };
         Ok(Some(TExpr {
             ty: Ty::Unit,
             span,
             kind: TExprKind::ForDeque {label: None, 
                 var,
-                deque: Box::new(TExpr { ty: Ty::Adt(def), span: value.span, kind: TExprKind::Read { place } }),
+                deque: Box::new(deque),
                 body: TBlock { stmts: Vec::new(), tail: None, ty: Ty::Unit, diverges: false },
+                by_value,
             },
         }))
     }
@@ -27016,6 +27099,41 @@ self.is_place(base)
             },
             _ => None,
         }
+    }
+
+    /// `for (k, v) in map`: rustc's `IntoIterator for BTreeMap<K, V>`, every entry
+    /// moved out of the table in key order. Both names bind by value — a `String`
+    /// key owns its buffer here, where the borrowed walk hands out a `&str` view of
+    /// it — so the table gives each key away exactly once and its own release takes
+    /// back only what the loop never reached.
+    fn for_over_btree_by_value(
+        &mut self,
+        iter: &ExprTree,
+        binding: &Option<(String, Span, bool)>,
+        second: &(String, Span, bool),
+        span: Span,
+    ) -> Result<Option<TExprKind>, ()> {
+        // The question is asked on a rolled-back probe because the iterable is read
+        // again by the walk itself: a map bound to a name must not be moved twice.
+        let probed = self.probe_rolled_back(|checker| checker.check_expr(iter, None));
+        let Ok(probed) = probed else { return Ok(None) };
+        let Ty::Adt(def) = self.representative(probed.ty) else { return Ok(None) };
+        let Some((busty_store::BuiltinKind::BTreeMap, params)) = self.res.builtin_kind(def) else {
+            return Ok(None);
+        };
+        let (Some(&key), Some(&value)) = (params.first(), params.get(1)) else {
+            refusal(self.diags, span, "a `BTreeMap` instantiation with no key or no value");
+            return Err(());
+        };
+        let iterable = self.check_expr(iter, None)?;
+        let key_var = self.open_loop_binding(binding, key, span, false);
+        let value_var = self.open_loop_binding(&Some(second.clone()), value, span, false);
+        Ok(Some(TExprKind::ForBTree {label: None,
+            key_var,
+            value_var,
+            map: Box::new(iterable),
+            body: TBlock { stmts: Vec::new(), tail: None, ty: Ty::Unit, diverges: false },
+        }))
     }
 
     /// `for (k, v) in &map` and `for (k, v) in map.iter()`: a table is the one
@@ -27483,6 +27601,8 @@ self.is_place(base)
                 pair_kind
             } else if let Some(pair_kind) = self.for_over_map_pair(iter, binding, second, span)? {
                 pair_kind
+            } else if let Some(pair_kind) = self.for_over_btree_by_value(iter, binding, second, span)? {
+                pair_kind
             } else {
                 // A pair in the head is not a table's privilege. rustc's loop binds
                 // the item to one name and the head becomes the `match` arm over it,
@@ -27648,6 +27768,14 @@ self.is_place(base)
                     _ => None,
                 }
                 .filter(|(_, def)| matches!(self.res.builtin_kind(*def), Some((busty_store::BuiltinKind::BTreeSet, _))));
+                // `for v in set` by value: rustc's `IntoIterator for BTreeSet<T>`
+                // moves each element out of the table in key order. The binding owns
+                // what it is handed, so the table's slots are emptied as the walk
+                // passes and what the loop never reached is released with the table.
+                let owned_set = match self.representative(slice.ty) {
+                    Ty::Adt(def) if matches!(self.res.builtin_kind(def), Some((busty_store::BuiltinKind::BTreeSet, _))) => Some(def),
+                    _ => None,
+                };
                 // `for i in r` where `r` holds a range value: rustc's `Range<i32>` is
                 // an `Iterator`, so the loop walks the counter the range names — the
                 // same walk `0..4` in the `in` position builds, read out of the
@@ -27684,6 +27812,21 @@ self.is_place(base)
                     TExprKind::ForBTreeSet {label: None, 
                         var,
                         set: Box::new(walk),
+                        body: TBlock { stmts: Vec::new(), tail: None, ty: Ty::Unit, diverges: false },
+                    }
+                } else if let Some(def) = owned_set {
+                    let Some((busty_store::BuiltinKind::BTreeSet, params)) = self.res.builtin_kind(def) else {
+                        refusal(self.diags, span, "a `BTreeSet` instantiation that did not close");
+                        return Err(());
+                    };
+                    let Some(&elem) = params.first() else {
+                        refusal(self.diags, span, "a `BTreeSet` instantiation with no element");
+                        return Err(());
+                    };
+                    let var = self.open_loop_binding(binding, elem, span, false);
+                    TExprKind::ForBTreeSet {label: None, 
+                        var,
+                        set: Box::new(slice),
                         body: TBlock { stmts: Vec::new(), tail: None, ty: Ty::Unit, diverges: false },
                     }
                 } else if let Some(walk) = value_walk {
@@ -31141,6 +31284,13 @@ self.is_place(base)
                 (false, true) => self.borrow_scrutinee(&scrutinee, mode),
                 (false, false) => PatternScrutinee::Write,
             };
+            // A `match` scrutinee temporary is not a `let` statement's: `lower_match`
+            // materialises a value with no place into a local and defers its drop to
+            // the end of the statement, after the arms have run. A `ref` into it is a
+            // borrow of storage still alive, which is rustc's rule for a scrutininee
+            // temporary — so the one `Temporary` answer that means "freed at the arm's
+            // start" is not this path's.
+            let scrutinee_state = scrutinee_state.deferred();
             let before_scrutinee = std::mem::replace(&mut self.pattern_scrutinee, scrutinee_state);
             let checked = self.check_pattern(&arm.pattern, scrutinee_ty, whole_ty, scrutinee_local, mode, known_len);
             self.pattern_scrutinee = before_scrutinee;
@@ -31548,6 +31698,9 @@ self.is_place(base)
                         );
                         return None;
                     }
+                    // A match's scrutinee temporary is released after its arms, so a
+                    // `&mut` into it names storage that outlives the arm.
+                    PatternScrutinee::Deferred => {}
                     PatternScrutinee::Copied => {
                         refusal(
                             self.diags,
@@ -31675,7 +31828,8 @@ self.is_place(base)
                 PatternScrutinee::Write
                 | PatternScrutinee::NotMutable(_)
                 | PatternScrutinee::BehindShared
-                | PatternScrutinee::Frozen(_) => {}
+                | PatternScrutinee::Frozen(_)
+                | PatternScrutinee::Deferred => {}
                 PatternScrutinee::Temporary => {
                     refusal(
                         self.diags,
@@ -41186,6 +41340,7 @@ impl Finalize<'_> {
             }
             TExprKind::StrTrim { base: inner, .. } | TExprKind::CowIntoOwned(inner) => self.expr(inner, false),
             TExprKind::StrTest { base, pat, .. } => { self.expr(base, false); self.expr(pat, false); }
+            TExprKind::StrTestBy { base, pred, .. } => { self.expr(base, false); self.expr(pred, false); }
             TExprKind::VecExtend { other, .. } => self.expr(other, false),
             TExprKind::VecSort { .. } => {}
             TExprKind::StrReplace { base, from, to } => {
