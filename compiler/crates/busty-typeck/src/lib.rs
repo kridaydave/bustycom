@@ -20184,6 +20184,32 @@ self.is_place(base)
         if let Some(call) = self.iter_value_call(receiver_expr.clone(), name, type_args, args, span, expected)? {
             return Ok(call);
         }
+        // rustc's blanket `impl<I: Iterator> IntoIterator for I`, on the method
+        // side: `it.into_iter()` on an iterator is the iterator itself, and its
+        // `IntoIter` is `I`. The obligation half of that impl is already answered
+        // by name (`implements_args` carries it), so `DebugList::entries`'s bound
+        // accepted the value; what was missing is the *call*, and
+        // `token_stream::IntoIter`'s own `Debug` — `entries(self.clone())` — was an
+        // `E0599` for a method rustc finds. A type with its own `impl
+        // IntoIterator` keeps the row the lookup below prefers.
+        if name == "into_iter" && args.is_empty() && type_args.is_empty() {
+            let subject = self.representative(receiver_expr.ty);
+            if matches!(subject, Ty::Adt(_) | Ty::App(_))
+                && self.res.candidates(subject, "into_iter").is_empty()
+            {
+                let iterator = self
+                    .res
+                    .traits
+                    .iter()
+                    .find(|decl| decl.name == "Iterator" && self.res.is_floor(self.res.module_of(decl.def)))
+                    .map(|decl| decl.def);
+                if let Some(iterator) = iterator {
+                    if self.res.bound_holds_in_with(&self.store, subject, iterator, &[], &[]) {
+                        return Ok(receiver_expr);
+                    }
+                }
+            }
+        }
         // `it.rev()` on a type with its own `impl DoubleEndedIterator`: the `Rev<I>`
         // that holds it, which a `for` loop walks through `next_back`. rustc's `rev`
         // is a provided method on the trait, and this build writes no trait method
@@ -20262,6 +20288,38 @@ self.is_place(base)
             Ty::PrimRef { elem, .. } => elem.ty(self.store),
             other => other,
         };
+        // A sequence behind one of the standard library's smart pointers —
+        // `self.inner.iter()` where the field is an `Rc<Vec<T>>`. rustc's probe
+        // autoderefs the `Rc` and finds `Vec::iter` on the pointee; this build's
+        // `iter`, `first`, `last` and `to_vec` are its own dispatch rather than
+        // declared methods, and that dispatch runs on the receiver as written.
+        // The walk below reaches the pointee through the `deref` call, whose
+        // answer is a value and not a place, so a sequence that owns its elements
+        // has nothing to be read from there and these names were an `E0599` for
+        // methods rustc finds. The place is named here instead, through the
+        // pointer's own word — the walk `(*p).iter()` already takes.
+        if args.is_empty()
+            && type_args.is_empty()
+            && matches!(name, "iter" | "into_iter" | "first" | "last" | "to_vec")
+        {
+            if let Some((place, view)) = self.pointer_pointee_sequence(receiver) {
+                // `first`/`last`/`to_vec` read the pair a place already is, and a
+                // `Vec` view answers them from that place; `iter` and `into_iter` are
+                // the chain dispatch below, which has no `whole_sequence_call` arm.
+                if let Ty::Vec { elem } = view {
+                    if matches!(name, "first" | "last" | "to_vec") {
+                        return self.whole_sequence_call(name, place, elem, view, span);
+                    }
+                }
+                let read = TExpr { ty: view, span: receiver.span, kind: TExprKind::Read { place } };
+                if let Some(answered) = self.slice_sequence_call(name, read.clone(), span)? {
+                    return Ok(answered);
+                }
+                if let Some(answered) = self.iter_value_call(read, name, type_args, args, span, expected)? {
+                    return Ok(answered);
+                }
+            }
+        }
         // `get` and `get_unchecked` on an array, a slice or a vector: the address
         // of an element, without the panic a plain index makes. `get` reports an
         // absent element as an empty option; `get_unchecked` is the caller's
@@ -29598,8 +29656,16 @@ self.is_place(base)
         // parameter, a field of an `Rc<Vec<T>>` — is walked as it stands. The
         // *written* type decides, because the checker reads a borrow through and
         // the checked receiver is the sequence in both shapes.
+        // The *place* is asked first, and a value only when the receiver is not one:
+        // reading the receiver as a value to learn its type is the move `&self`
+        // forbids, so a `Vec` field of a `Clone` impl's receiver — the floor's
+        // `vec::IntoIter<T> { inner: Vec<T> }` — came back `E0507` from the probe
+        // and the walk below then moved the field.
         let written = self
-            .probe_rolled_back(|checked| checked.check_expr(receiver, None).map(|value| value.ty))
+            .probe_rolled_back(|checked| match checked.check_place(receiver) {
+                Ok((_, ty)) => Some(ty),
+                Err(()) => checked.check_expr(receiver, None).ok().map(|value| value.ty),
+            })
             .map(|ty| self.representative(ty))
             .unwrap_or(Ty::Unit);
         let walked = match matches!(written, Ty::Vec { .. } | Ty::Array { .. } | Ty::Slice { .. }) {
@@ -33065,6 +33131,33 @@ self.is_place(base)
             _ => return None,
         };
         Some((word, args.first().copied()?))
+    }
+
+    /// The place a sequence behind one of the standard library's smart pointers
+    /// is read from, when the receiver is such a pointer and what it points at is
+    /// a sequence with elements this build addresses: `self.inner` where the field
+    /// is an `Rc<Vec<T>>` names `(*self.inner)`, which is the place `Vec::iter`,
+    /// `first`, `last` and `to_vec` read.
+    ///
+    /// The probe is speculative — a receiver that is not a place, or a pointer
+    /// whose pointee is not a sequence, leaves the diagnostics exactly as it found
+    /// them and the walk below answers.
+    fn pointer_pointee_sequence(&mut self, expr: &ExprTree) -> Option<(TPlace, Ty)> {
+        self.probe_rolled_back(|checked| {
+            let (mut place, ty) = checked.check_place(expr).ok()?;
+            let starred = checked.representative(ty);
+            checked.smart_pointer_word(starred)?;
+            let (word, target) = checked.smart_deref_target(starred, expr.span).ok()?;
+            let target = checked.representative(target);
+            if !matches!(target, Ty::Slice { .. } | Ty::Vec { .. } | Ty::Array { .. }) {
+                return None;
+            }
+            if let Some(word) = word {
+                place.projections.push(TProjection::Field(word));
+            }
+            place.projections.push(TProjection::Deref);
+            Some((place, target))
+        })
     }
 
     /// What a dereference reads, and which field of a smart pointer the step goes
