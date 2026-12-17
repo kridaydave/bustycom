@@ -3227,11 +3227,37 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
 
     /// The impl of one of the two dereference traits for this type: `mutable`
     /// picks `DerefMut` over `Deref`.
+    ///
+    /// One generic type can carry two rows — `Cow<str>` and `Cow<[u8]>` are
+    /// both `Cow`, and their targets are `str` and `[u8]` — so a row whose own
+    /// instantiation is the receiver's is preferred over the first one filed
+    /// under the same head. A receiver whose arguments name neither (an open
+    /// parameter in generic code) takes the first row for the head, which is
+    /// the answer before there was more than one.
     pub fn deref_impl(&self, ty: Ty, mutable: bool) -> Option<&DerefImpl> {
         let head = self.head(ty);
-        self.derefs
-            .iter()
-            .find(|row| row.mutable == mutable && self.head(row.self_ty) == head)
+        let mut first: Option<&DerefImpl> = None;
+        for row in self.derefs.iter().filter(|row| row.mutable == mutable && self.head(row.self_ty) == head) {
+            if self.same_instantiation(row.self_ty, ty) {
+                return Some(row);
+            }
+            first.get_or_insert(row);
+        }
+        first
+    }
+
+    /// Whether two types of one head name the same instantiation: the arguments
+    /// of the receiver as written against the ones the impl was filed with.
+    fn same_instantiation(&self, row_ty: Ty, ty: Ty) -> bool {
+        if row_ty == ty {
+            return true;
+        }
+        match (self.decompose(row_ty), self.decompose(ty)) {
+            (Some((row_def, row_args)), Some((def, args))) => {
+                row_def == def && !row_args.is_empty() && row_args.len() == args.len() && row_args == args
+            }
+            _ => false,
+        }
     }
 
     /// The `drop` method a type's glue runs, if it implements `Drop`.
