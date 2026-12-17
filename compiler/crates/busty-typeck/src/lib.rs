@@ -37775,6 +37775,15 @@ self.is_place(base)
         }
     }
 
+    /// Whether the derive wrote the marker `name` for this type — the record of one
+    /// derivation the hash table's byte comparison leans on, read the way the
+    /// comparator is read and held to the same shape check.
+    fn derived_marker(&self, def: DefId, name: &str) -> bool {
+        self.res
+            .method(def, name)
+            .is_some_and(|method| method.trait_def.is_none() && method.sig.ret == Ty::Int(IntTy::I64))
+    }
+
     /// The comparator a table or a sort calls for a key of this crate's own type:
     /// the inherent method the type's `#[derive(Ord)]` wrote
     /// ([`busty_store::KEY_CMP`]), which answers `-1`, `0` or `1` from the type's
@@ -37823,17 +37832,30 @@ self.is_place(base)
     /// The size of a type whose bytes are its value — the one shape of user type
     /// the hash table can compare by `memcmp` and still answer the derived `Eq`.
     ///
-    /// The rule is that the layout is exactly its fields and nothing else: a
-    /// struct (not an enum, whose tag this build lays out as a word beside the
-    /// payload, and not a union, whose fields overlap), every field one of the
-    /// scalars above or another such struct, and the whole size the sum of the
-    /// fields' sizes — which is the same statement as "no padding", since padding
-    /// is the only byte a layout has that no field named. The alignment is held to
-    /// a word, because the runtime stores keys in word-aligned slots.
+    /// Two things have to hold, and the second is what keeps this from being a
+    /// table that answers for equality it was never given:
+    ///
+    /// - the layout is exactly its fields and nothing else: a struct (not an enum,
+    ///   whose tag this build lays out as a word beside the payload, and not a
+    ///   union, whose fields overlap), every field one of the scalars above or
+    ///   another such struct, and the whole size the sum of the fields' sizes —
+    ///   which is the same statement as "no padding", since padding is the only
+    ///   byte a layout has that no field named. The alignment is held to a word,
+    ///   because the runtime stores keys in word-aligned slots;
+    /// - the type **derived** the `PartialEq` and the `Hash` whose work the byte
+    ///   comparison and the byte hash are standing in for, which the derive
+    ///   records in [`busty_store::KEY_EQ`] and [`busty_store::KEY_HASH`]. Byte
+    ///   equality is the derived equality over the fields and no other: a type with
+    ///   no `Eq` at all must not be admitted (rustc refuses `HashMap`'s first
+    ///   `insert` with `E0599`, `Point: Eq`/`Hash` not satisfied), and one whose
+    ///   `Eq` was written by hand may compare fewer fields than the layout holds.
     fn byte_shaped_key(&self, ty: Ty) -> Option<u64> {
         let Ty::Adt(def) = self.representative(ty) else { return None };
         let layout = self.res.layouts.iter().find(|(row, _)| *row == def).map(|(_, layout)| layout)?;
         if layout.has_tag || layout.union || layout.no_size {
+            return None;
+        }
+        if !self.derived_marker(def, busty_store::KEY_EQ) || !self.derived_marker(def, busty_store::KEY_HASH) {
             return None;
         }
         let [payload] = layout.variants.as_slice() else { return None };
@@ -38037,7 +38059,7 @@ self.is_place(base)
                     self.diags,
                     span,
                     &format!(
-                        "a `HashMap` keyed by `{}` (this build hashes an integer, a `bool`, a `char`, a `&str`, a `String` and a type whose bytes are its value — a struct with no padding, no pointer and no tag; a key with padding is refused because two equal values can hold different padding bytes, and the table would keep two entries for one key)",
+                        "a `HashMap` keyed by `{}` (this build hashes an integer, a `bool`, a `char`, a `&str`, a `String` and a type whose bytes are its value — a struct that derives `Hash` and `Eq`, with no padding, no pointer and no tag; a key with padding, or one whose equality was written by hand, is refused because the table compares bytes and that is only the derived equality when the layout has no byte the fields did not name)",
                         self.shown(key)
                     ),
                 );
@@ -38271,7 +38293,7 @@ self.is_place(base)
                 self.diags,
                 span,
                 &format!(
-                    "a `HashMap` keyed by `{}` (this build hashes an integer, a `bool`, a `char`, a `&str`, a `String` and a type whose bytes are its value — a struct with no padding, no pointer and no tag; a key with padding is refused because two equal values can hold different padding bytes, and the table would keep two entries for one key)",
+                    "a `HashMap` keyed by `{}` (this build hashes an integer, a `bool`, a `char`, a `&str`, a `String` and a type whose bytes are its value — a struct that derives `Hash` and `Eq`, with no padding, no pointer and no tag; a key with padding, or one whose equality was written by hand, is refused because the table compares bytes and that is only the derived equality when the layout has no byte the fields did not name)",
                     self.shown(key)
                 ),
             );
@@ -38548,7 +38570,7 @@ self.is_place(base)
                 self.diags,
                 span,
                 &format!(
-                    "a `HashSet` of `{}` (this build hashes an integer, a `bool`, a `char`, a `&str`, a `String` and a type whose bytes are its value — a struct with no padding, no pointer and no tag; a key with padding is refused because two equal values can hold different padding bytes, and the table would keep two entries for one key)",
+                    "a `HashSet` of `{}` (this build hashes an integer, a `bool`, a `char`, a `&str`, a `String` and a type whose bytes are its value — a struct that derives `Hash` and `Eq`, with no padding, no pointer and no tag; a key with padding, or one whose equality was written by hand, is refused because the table compares bytes and that is only the derived equality when the layout has no byte the fields did not name)",
                     self.shown(elem)
                 ),
             );
@@ -39527,7 +39549,7 @@ self.is_place(base)
                 self.diags,
                 span,
                 &format!(
-                    "a `HashSet` of `{}` (this build hashes an integer, a `bool`, a `char`, a `&str`, a `String` and a type whose bytes are its value — a struct with no padding, no pointer and no tag; a key with padding is refused because two equal values can hold different padding bytes, and the table would keep two entries for one key)",
+                    "a `HashSet` of `{}` (this build hashes an integer, a `bool`, a `char`, a `&str`, a `String` and a type whose bytes are its value — a struct that derives `Hash` and `Eq`, with no padding, no pointer and no tag; a key with padding, or one whose equality was written by hand, is refused because the table compares bytes and that is only the derived equality when the layout has no byte the fields did not name)",
                     self.shown(elem)
                 ),
             );

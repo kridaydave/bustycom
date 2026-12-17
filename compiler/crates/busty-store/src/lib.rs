@@ -3213,6 +3213,20 @@ pub struct VariantLayout {
 /// an intrinsic, which the backend emits itself or refuses at emission.
 pub const KEY_CMP: &str = "busty_key_cmp";
 
+/// The inherent methods a derived `Hash` and a derived `Eq` leave behind, so the
+/// hash table can tell a key whose bytes *are* its value **and** whose equality and
+/// hash are the ones the byte comparison stands for, from a key that merely happens
+/// to have a padding-free layout.
+///
+/// This is the difference between a table and a wrong table: byte equality is the
+/// *derived* `PartialEq` over the fields and nothing else, so a key with no `Eq`, or
+/// with one written by hand that compares fewer fields, must not be admitted by it.
+/// rustc refuses such a key with `E0599` at the first `insert` (`doesn't satisfy
+/// `Point: Eq` or `Point: Hash``); this build refuses the map by name, which the
+/// compiler corpus's `hashmap_struct_key` row pins.
+pub const KEY_EQ: &str = "busty_key_eq_marker";
+pub const KEY_HASH: &str = "busty_key_hash_marker";
+
 #[derive(Clone, Debug, Default)]
 pub struct AdtLayout {
     pub has_tag: bool,
