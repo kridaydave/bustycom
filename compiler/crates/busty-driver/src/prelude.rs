@@ -6577,6 +6577,19 @@ pub fn names_boxed<'a>(texts: impl Iterator<Item = &'a str>) -> bool {
     words.contains("Box")
 }
 
+/// Whether the crate names one of `core::fmt`'s radix traits. Nothing reaches
+/// those rows from a format string — `{:x}` of an integer is a leaf that prints
+/// the digits itself — so the crate's own words are the whole of the demand, and
+/// a program that only formats integers keeps none of the twelve widths' rows.
+pub fn names_radix<'a>(texts: impl Iterator<Item = &'a str>) -> bool {
+    const WORDS: &[&str] = &["Octal", "LowerHex", "UpperHex", "Binary"];
+    let mut words: std::collections::HashSet<&'a str> = std::collections::HashSet::new();
+    for text in texts {
+        collect_words(text, &mut words);
+    }
+    WORDS.iter().any(|name| words.contains(name))
+}
+
 pub fn names_rc<'a>(texts: impl Iterator<Item = &'a str>) -> bool {
     let mut words: std::collections::HashSet<&'a str> = std::collections::HashSet::new();
     for text in texts {
