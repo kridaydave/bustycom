@@ -5902,6 +5902,19 @@ impl Session {
                 .sum::<u64>()
     }
 
+    /// Fill in the place every run-time check reports. MIR records where a check
+    /// sits, and this phase holds the file names and the line map: a panic's frame
+    /// names `<file>:<line>:<col>`, which is a thing only the driver can spell.
+    pub fn resolve_panic_sites(&self, mir: &mut busty_mir::MirBody) {
+        for index in 0..mir.panics.len() {
+            let at = self.locate(mir.panics[index].at);
+            let text = format!("{}:{}:{}", at.file_name, at.line_start, at.column_start);
+            let place = mir.literals.len() as u32;
+            mir.literals.push(busty_mir::Literal::text(&text));
+            mir.panics[index].place = Some(place);
+        }
+    }
+
     /// A span as a file name and a 1-based line and column pair.
     pub fn locate(&self, span: Span) -> busty_diag::Located {
         let Some(file) = self.sources.get(span.file) else {
@@ -7150,6 +7163,7 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
         if !busty_mir::borrow_check(&mut mir, &mut s.diags) {
             return finish(s, inv, input_path.as_deref());
         }
+        s.resolve_panic_sites(&mut mir);
         if position == 0 {
             s.stamps.stamp(Phase::BorrowCheck, &s.store, &s.preludes());
         }
@@ -7169,6 +7183,7 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
             if !busty_mir::borrow_check(&mut closure_mir, &mut s.diags) {
                 return finish(s, inv, input_path.as_deref());
             }
+            s.resolve_panic_sites(&mut closure_mir);
             closure_bodies.push((closure, closure_mir));
         }
         // Every instantiation this body asked for is a def of its own, and one whose

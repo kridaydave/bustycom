@@ -273,4 +273,5 @@ index_temporary_get_unchecked.rs	BUSTY002	an index into a temporary value
 empty_array_without_type.rs	BUSTY002	an empty array literal
 iter_mut_chain.rs	BUSTY002	`iter_mut` in a chain
 for_mut_temporary.rs	BUSTY002	a `for` loop over `&mut
+product_of_a_non_number.rs	BUSTY002	a `product` of `String`
 scalar_ref_as_ptr.rs	E0599	no method named `as_ptr` found
