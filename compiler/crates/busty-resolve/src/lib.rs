@@ -3901,7 +3901,11 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
     /// `subst_shape` does for a type, for the containers whose payload is an
     /// [`ElemTy`] rather than a [`Ty`]. An element the shape cannot name — a payload
     /// that is an open application — is left as it stands rather than guessed at.
-    fn subst_elem(&mut self, store: &mut Store, elem: ElemTy, args: &[Ty]) -> ElemTy {
+    /// One element's substitution on its own: `subst_ty` maps a whole type, and a
+    /// container *reference* is deliberately left open by it, so a reader that must
+    /// know an open element's concrete identity — an iteration, which only reads —
+    /// asks this directly.
+    pub fn subst_elem(&mut self, store: &mut Store, elem: ElemTy, args: &[Ty]) -> ElemTy {
         match elem {
             ElemTy::Param(index) => match args.get(index as usize).copied() {
                 Some(arg) => ElemTy::of(store, arg).unwrap_or(elem),
