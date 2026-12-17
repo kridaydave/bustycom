@@ -17326,6 +17326,15 @@ self.is_place(base)
         match self.representative(ty) {
             Ty::Str => Some((false, Ty::StrPointee)),
             Ty::StrMut => Some((true, Ty::StrPointee)),
+            // A trait object is the third of these. `Debug::fmt(error, f)` with
+            // `error: &(dyn StdError + Send + Sync)` has `Self = dyn StdError + …`
+            // under rustc — the declared receiver `&Self` *is* the argument — and
+            // anyhow's `debug` writes it (`src/fmt.rs:24`). The object shape is
+            // its own type here rather than a row in the reference family, exactly
+            // as the text pair is, so the question is answered beside them; an
+            // owned object (`Box<dyn E>`) is not a reference and keeps the
+            // fallback below.
+            Ty::Dyn { def, mutable, owned: false, markers } => Some((mutable, Ty::DynPointee { def, markers })),
             ty => self.reference_mutability(ty).map(|mutable| (mutable, self.reference_pointee(ty).unwrap_or(ty))),
         }
     }
@@ -17563,6 +17572,25 @@ self.is_place(base)
                 return Err(());
             }
         };
+        // `Debug::fmt(error, f)` where `error: &(dyn Error + Send + Sync)`: the
+        // trait written is a supertrait of the object's, and rustc calls it through
+        // the object's own table — the vtable is flattened over the supertrait
+        // closure, so the row is there by name. anyhow's `debug` writes exactly
+        // this (`src/fmt.rs:24`), where the object's own trait is `Error` and the
+        // call is `Debug::fmt`.
+        if let Ty::DynPointee { def: object_def, .. } = self.representative(subject) {
+            if object_def != trait_def && self.res.vtable_slot(object_def, item).is_some() {
+                let (mutable, owned) = match self.representative(receiver_ty) {
+                    Ty::Dyn { mutable, owned, .. } => (mutable, owned),
+                    _ => (false, false),
+                };
+                let local = match &receiver_arg.kind {
+                    ExprKind::Path(payload) if payload.segments.len() == 1 => self.lookup_local(&payload.segments[0]),
+                    _ => None,
+                };
+                return self.check_dyn_call(object_def, mutable, owned, receiver_expr, receiver_arg, local, item, callee_span, rest, span);
+            }
+        }
         // `Display::fmt(&v, f)` and `Debug::fmt(&v, f)` over a value no impl row
         // names: rustc reaches core's `impl Display for i128` for a number and its
         // blanket `impl<T: ?Sized + Display> Display for &T` for a reference to

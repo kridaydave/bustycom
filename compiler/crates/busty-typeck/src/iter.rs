@@ -668,16 +668,46 @@ impl<'a> Checker<'a> {
                 // advance, so `"ab".chars().next()` keeps the chain's answer, which is
                 // its first item.
                 Ty::Adt(def) => {
+                    // A crate's own `impl Iterator` is a head too: anyhow's
+                    // `Chain::skip(1)` is over the crate's two-element walk, and
+                    // rustc resolves `skip` through the trait's provided method.
+                    // The item is the impl's own `Item` binding, so the walk steps
+                    // the type's `next()` exactly as a shipped cursor's.
+                    let mut declared = false;
                     let elem = match self.text_iterator_elem(def) {
                         Some(elem) => Some(elem),
-                        None => self.named_walk_elem(receiver.ty),
+                        None => match self.named_walk_elem(receiver.ty) {
+                            Some(elem) => Some(elem),
+                            None => match self.declared_iterator_elem(receiver.ty, name, span)? {
+                                Some(elem) => {
+                                    declared = true;
+                                    Some(elem)
+                                }
+                                None => None,
+                            },
+                        },
                     };
                     let Some(elem) = elem else { return Ok(None) };
                     let place_receiver = matches!(&receiver.kind, TExprKind::Local(_) | TExprKind::Read { .. });
                     if place_receiver && matches!(name, "next" | "next_back" | "nth" | "nth_back" | "last" | "count") {
                         return Ok(None);
                     }
-                    let source = Source::Cursor { value: receiver.clone(), def, elem };
+                    // An adapter written on a crate's own iterator takes it by value
+                    // in rustc — `chain.skip(1)` consumes `chain` — so the binding is
+                    // spent and the walk owns the value. A chain over a copy would
+                    // leave two owners of anything the iterator holds.
+                    let receiver = match &receiver.kind {
+                        TExprKind::Local(local) if declared && is_adapter(name) => {
+                            self.move_out(*local, span)?;
+                            TExpr { ty: receiver.ty, span: receiver.span, kind: TExprKind::Local(*local) }
+                        }
+                        TExprKind::Read { place } if declared && is_adapter(name) && place.projections.is_empty() => {
+                            self.move_out(place.local, span)?;
+                            TExpr { ty: receiver.ty, span: receiver.span, kind: TExprKind::Move { place: place.clone() } }
+                        }
+                        _ => receiver.clone(),
+                    };
+                    let source = Source::Cursor { value: receiver, def, elem };
                     let item = self.item_of(&source, span)?;
                     Chain { source, item, steps: Vec::new(), prelude: Vec::new(), bound: None }
                 }
@@ -1142,6 +1172,53 @@ match name.as_str() {
             return ElemTy::of(self.store, arg);
         }
         None
+    }
+
+    /// The item a **crate's own** `impl Iterator` binds, when the type has one:
+    /// the head a chain over that value walks. rustc resolves `skip`, `take`,
+    /// `map` and the rest of the adaptors on any `Iterator` through the trait's
+    /// provided methods, and this build's surface has no `Skip<I>` to hand back —
+    /// so the value is a chain source and the adapter materialises, exactly as
+    /// `v.iter().skip(1)` already does over a sequence. anyhow's
+    /// `Error::chain().skip(1)` is the shape (`src/fmt.rs:12`).
+    ///
+    /// `None` when the type has no such impl, or when the name is a method the
+    /// type declares itself — an inherent `map` is the program's, not an
+    /// adapter's, and this arm runs before the ordinary lookup. The item has to
+    /// be something a slot can carry; one that is not is refused by name rather
+    /// than read as a missing method, because rustc resolves that call.
+    fn declared_iterator_elem(&mut self, ty: Ty, name: &str, span: Span) -> Result<Option<ElemTy>, ()> {
+        // `rev` is not this path's. `rev_call`, below the adapter surface, builds
+        // the `Rev<I>` value whose walk is the iterator's own `next_back` — the
+        // order a set is reversed in — where a materialised forward walk would
+        // print the elements in the sequence's order and claim the sequence was
+        // reversed (`corpus/expr/iter_user_rev_back`).
+        if name == "rev" {
+            return Ok(None);
+        }
+        let Some(iterator) = self.iterator_trait() else { return Ok(None) };
+        if self.res.impl_method(ty, iterator, "next").is_none() {
+            return Ok(None);
+        }
+        if self.res.candidates(ty, name).iter().any(|method| method.trait_def.is_none()) {
+            return Ok(None);
+        }
+        let Some(item) = self.assoc_binding_in(ty, iterator, "Item", span) else { return Err(()) };
+        match ElemTy::of(self.store, item) {
+            Some(elem) => Ok(Some(elem)),
+            None => {
+                refusal(
+                    self.diags,
+                    span,
+                    &format!(
+                        "a chain over `{}`, whose item is `{}` (this build's chain holds an element a slot can carry)",
+                        self.shown(ty),
+                        self.shown(item)
+                    ),
+                );
+                Err(())
+            }
+        }
     }
 
     fn item_of(&mut self, source: &Source, span: Span) -> Result<ElemTy, ()> {
