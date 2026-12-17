@@ -2754,11 +2754,10 @@ impl Builder<'_> {
             // *pointer's*, and a read at the data address takes the object's
             // first word for the pair, so the call lands on whatever the value's
             // first word says.
-            TExprKind::Read { .. } | TExprKind::Deref(_)
-                if matches!(expr.ty, Ty::DynPointee { .. }) || is_object_pair(expr.ty) =>
-            {
+            TExprKind::Read { .. } if matches!(expr.ty, Ty::DynPointee { .. }) || is_object_pair(expr.ty) => {
                 self.lower_object_pair(expr)
             }
+            TExprKind::Deref(_) if matches!(expr.ty, Ty::DynPointee { .. }) => self.lower_object_pair(expr),
             // A field read or a capture is a place the value already lives in: the
             // value is copied out of it without moving, so the owner behind the
             // place drops it and the dispatch here must not.
@@ -3120,11 +3119,15 @@ impl Builder<'_> {
                 }
                 self.assign(temp, Rvalue::Read(place));
             }
-            TExprKind::Deref(base) => {
+            // `*expr` over a value: the pair is the value itself when that value
+            // is one (`&dyn T`, `*const dyn T`), and when it is not — a
+            // `Box<dyn T>` is one word whose object lives behind it — the
+            // dereference stays the dereference it always was.
+            TExprKind::Deref(base) if is_object_pair(base.ty) => {
                 let value = self.lower_expr(base)?;
                 self.assign(temp, Rvalue::Use(value));
             }
-            _ => return Err(()),
+            _ => return self.lower_expr(expr).map(|value| (value, None)),
         }
         Ok((Operand::Copy(temp), None))
     }
