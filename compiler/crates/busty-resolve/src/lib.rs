@@ -8268,6 +8268,12 @@ fn bind_extern_crates(
             continue;
         }
         let target = match krate.as_str() {
+            // `extern crate self as name;` is the crate naming itself: rustc binds
+            // `name` to the crate root, and a crate that writes it — `syn` does, so its
+            // own `macro_rules!` can name `$crate`-like paths — sees its own items
+            // under that name. Without this arm the item reported `can't find crate
+            // for `self``, which names a crate no crate is.
+            "self" => Some(CRATE_ROOT),
             "alloc" => res.child(store, CRATE_ROOT, "__busty_alloc_crate").map(|child| child.module),
             "proc_macro" => res.child(store, CRATE_ROOT, "__busty_proc_macro_crate").map(|child| child.module),
             _ => None,

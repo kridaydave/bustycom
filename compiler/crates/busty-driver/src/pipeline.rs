@@ -3076,6 +3076,15 @@ const CORE_SLICE: &str = r#"    pub mod slice {
             at: usize,
         }
 
+        /// `core::slice::IterMut`: the name rustc gives a mutable slice walk. This
+        /// build writes a mutable walk as a `for` loop over `&mut v` rather than as
+        /// a value, so the type exists for the positions that *name* it — a
+        /// signature, a marker `impl` — and `syn`'s `impl TrivialDrop for
+        /// slice::IterMut<'_, T>` is exactly such a position.
+        pub struct IterMut<'a, T> {
+            at: usize,
+        }
+
         impl<'a, T> Iter<'a, T> {
             /// The rest of the slice: what `as_str` is to `Chars`.
             pub fn as_slice(&self) -> &'a [T] {
@@ -3395,6 +3404,12 @@ pub struct Map<I, F> {
 /// `core::iter::Cloned`: rustc's `cloned` adapter, a walk over `&T` items that
 /// hands `T`.
 pub struct Cloned<I> {
+}
+/// `core::iter::Empty`: rustc's `empty()`, a walk that yields nothing. A name a
+/// crate holds in a signature or a marker `impl` (`syn`'s `impl TrivialDrop for
+/// iter::Empty<T>`); the value itself is `core::iter::empty()`, which answers the
+/// sequence model's empty vector.
+pub struct Empty<T> {
 }
 /// `core::iter::Copied`: rustc's `copied` adapter, a walk over `&T` items that
 /// hands `T` where the element is copyable rather than cloneable.
@@ -4194,6 +4209,13 @@ pub use crate::std::result::Result;
 // option_same_type.rs` holds.
 pub mod option {
 pub use crate::std::option::Option;
+/// `core::option::IntoIter`: the by-value walk of an `Option`. This build writes
+/// that walk as a `for` loop over the option, so the type exists for the positions
+/// that name it — a signature, a marker `impl` — which is what `syn`'s
+/// `impl TrivialDrop for option::IntoIter<&T>` needs.
+pub struct IntoIter<T> {
+at: usize,
+}
 }
 "#;
 
