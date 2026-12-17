@@ -573,8 +573,13 @@ impl<'a> CodegenItem<'a> {
     fn collect_adts_into(&self, ty: Ty, order: &mut Vec<DefId>, seen: &mut Vec<DefId>) {
         // A captured address's pointee is named by the module too: it is a struct
         // the environment field points at. So is a box's: every field read
-        // through it is a `getelementptr` into a type this module declares.
-        if let Ty::Ptr(pointee) | Ty::Box(pointee) = ty {
+        // through it is a `getelementptr` into a type this module declares. And so
+        // is a written `&T`'s: a body whose only sight of `S` is a `&&S`
+        // parameter has no local of `S` at all, and the walk that reads
+        // `(**p).b` names `%adtS` in its `getelementptr` all the same — a module
+        // that leaves the type out gives every index a stride of zero, so every
+        // field read answers the first one.
+        if let Ty::Ptr(pointee) | Ty::Box(pointee) | Ty::RefTo { pointee, .. } = ty {
             if let Some(target) = self.pointees.get(pointee as usize).copied() {
                 self.collect_adts_into(target, order, seen);
             }
@@ -601,16 +606,21 @@ impl<'a> CodegenItem<'a> {
             // one never names `T` any other way, and a module without `%adtT`
             // is a `getelementptr` whose stride the encoder reads as zero — every
             // index addressed the first element.
+            //
+            // The element is a type in its own right, not only an adt: a tuple
+            // element's members are written into the module inline, and the adt
+            // they hold is named nowhere else either — `(*t).0.b` on a
+            // `t: &(S, u8)` is such a read.
             Ty::Array { elem, .. }
             | Ty::Slice { elem, .. }
             | Ty::Vec { elem }
             | Ty::Option { elem }
             | Ty::BoxSlice { elem }
             | Ty::OptRef { elem, .. }
-            | Ty::PrimRef { elem, .. } => match elem.adt() {
-                Some(def) => Ty::Adt(def),
-                None => return,
-            },
+            | Ty::PrimRef { elem, .. } => {
+                self.collect_adts_into(elem_ty(self, elem), order, seen);
+                return;
+            }
             other => other,
         };
         let Ty::Adt(def) = ty else { return };
