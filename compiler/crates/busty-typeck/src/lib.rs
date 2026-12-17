@@ -15617,6 +15617,42 @@ self.is_place(base)
         matches!(self.representative(want), Ty::BoxSlice { .. }) && matches!(self.representative(have), Ty::Box(_))
     }
 
+    /// The array-to-slice half of rustc's `as`: `&[u8; N] as &[u8]` and its
+    /// `&mut` spelling. `as` applies the unsizing coercions and nothing wider,
+    /// so the two sides have to be references of one mutability (`&[u8; 2] as
+    /// &mut [u8]` is E0605, a cast that would write through a shared borrow),
+    /// the pointee an array, and its element the slice's. A `&Vec<u8>` is not
+    /// this pair — reaching a vector's slice is a `Deref`, which `as` does not
+    /// take — and rustc refuses it with the same code the table below reports.
+    fn unsizing_cast(&mut self, span: Span, from: Ty, to: Ty, value: &TExpr) -> Result<Option<TExpr>, ()> {
+        let (got_mut, pointee) = match self.representative(from) {
+            Ty::RefTo { pointee, mutable } => (mutable, pointee),
+            _ => return Ok(None),
+        };
+        let Ty::Slice { elem: want, mutable: want_mut } = self.representative(to) else { return Ok(None) };
+        if got_mut != want_mut {
+            return Ok(None);
+        }
+        let pointee = self.store.pointee_of(pointee).map(|inner| self.representative(inner));
+        let Some(Ty::Array { elem, .. }) = pointee else { return Ok(None) };
+        if self.unify_elem(elem, want).is_none() {
+            return Ok(None);
+        }
+        // The pair itself is `coerce`'s: a `MakeSlice` over the place the
+        // reference names, or — for a byte string, whose array already has a
+        // slot — the `TempRef` retyped, which MIR lowers as the slice's two
+        // words. A `coerce` that answers something else has not made the
+        // conversion, and the cast table reports the refusal it was going to.
+        let mark = self.diags.checkpoint();
+        match self.coerce(span, to, value.clone()) {
+            Ok(converted) if self.settled(converted.ty) == self.settled(to) => Ok(Some(converted)),
+            _ => {
+                self.diags.rewind(mark);
+                Ok(None)
+            }
+        }
+    }
+
     /// The initialiser of a `let` whose annotation is the position being checked:
     /// [`Self::expect`] keeps this one node's type open for the chain
     /// [`Self::coerce_let`] walks, and every sub-expression is checked as usual.
@@ -25042,13 +25078,81 @@ self.is_place(base)
         })
     }
 
+    /// `&b"ab"[..]` and `&[1, 2, 3][..]`: rustc gives the base a temporary of the
+    /// enclosing statement and slices that. A byte string's bytes are read-only
+    /// data and an array literal is promoted, so both are alive for as long as
+    /// the slice is read and nothing they own is released at a statement's end.
+    /// This build makes the same slot — the array is bound to a local of the
+    /// enclosing block and the range is taken of that local — which is the
+    /// borrow arm's rule for a literal one shape over.
+    ///
+    /// The widening is the two literal shapes and a *shared* borrow. A call's
+    /// answer or a `Vec` is a temporary whose slot would never be dropped, and a
+    /// `&mut` one has a write the statement's temporary would take and this
+    /// slot would not, so both keep the refusal by name.
+    fn slice_of_a_temporary(&mut self, base: &ExprTree, index: &ExprTree, mutable: bool, span: Span) -> Result<TExpr, ()> {
+        let ExprKind::Range { start, end, inclusive } = &index.kind else {
+            unreachable!("check_slice_range is called on a range index only")
+        };
+        let literal = matches!(base.kind, ExprKind::Array { .. } | ExprKind::Repeat { .. } | ExprKind::ByteStr(_));
+        if !literal || mutable {
+            refusal(self.diags, span, "a slice of a temporary value");
+            return Err(());
+        }
+        let value = self.check_expr(base, None)?;
+        let mut stmts: Vec<TStmt> = Vec::new();
+        let (place, elem) = match self.representative(value.ty) {
+            // An array literal is the array itself, so one slot holds it and the
+            // range is of that slot.
+            Ty::Array { elem, .. } => {
+                let ty = value.ty;
+                let local = self.fresh_literal_local(ty, span);
+                stmts.push(TStmt::Let { local, init: Some(value) });
+                (TPlace { local, projections: Vec::new() }, elem)
+            }
+            // A byte string checks as a reference to its own array, whose slot the
+            // checker has already made: the slice is that pair retyped, bound so
+            // the range has storage to read.
+            Ty::RefTo { pointee, .. } => {
+                let Some(Ty::Array { elem, .. }) = self.store.pointee_of(pointee).map(|inner| self.representative(inner)) else {
+                    refusal(self.diags, span, "a slice of a temporary value");
+                    return Err(());
+                };
+                let slice_ty = Ty::Slice { elem, mutable: false };
+                let slice = self.coerce(span, slice_ty, value)?;
+                let local = self.fresh_literal_local(slice_ty, span);
+                stmts.push(TStmt::Let { local, init: Some(slice) });
+                (TPlace { local, projections: Vec::new() }, elem)
+            }
+            _ => {
+                refusal(self.diags, span, "a slice of a temporary value");
+                return Err(());
+            }
+        };
+        let usize_ty = Ty::Int(IntTy::Usize);
+        let start = match start {
+            Some(start) => Some(Box::new(self.check_expr(start, Some(usize_ty))?)),
+            None => None,
+        };
+        let end = match end {
+            Some(end) => Some(Box::new(self.check_expr(end, Some(usize_ty))?)),
+            None => None,
+        };
+        let slice_ty = Ty::Slice { elem, mutable: false };
+        let sliced = TExpr {
+            ty: slice_ty,
+            span,
+            kind: TExprKind::SliceRange { base: place, start, end, inclusive: *inclusive, elem },
+        };
+        Ok(TExpr { ty: slice_ty, span, kind: TExprKind::Block(TBlock { stmts, tail: Some(Box::new(sliced)), ty: slice_ty, diverges: false }) })
+    }
+
     fn check_slice_range(&mut self, base: &ExprTree, index: &ExprTree, mutable: bool, span: Span) -> Result<TExpr, ()> {
         let ExprKind::Range { start, end, inclusive } = &index.kind else {
             unreachable!("check_slice_range is called on a range index only")
         };
         if !self.is_place(base) {
-            refusal(self.diags, span, "a slice of a temporary value");
-            return Err(());
+            return self.slice_of_a_temporary(base, index, mutable, span);
         }
         // `cow[..]` and `(**cow)[..]`: the base is the text a `Cow` hands back
         // through its `Deref<Target = str>`, which is a view this build computes
@@ -37825,9 +37929,23 @@ self.is_place(base)
             let ty = self.expect(span, Ty::Vec { elem }, expected)?;
             return Ok(TExpr { ty, span, kind: TExprKind::VecLit { elem, items: items.clone(), repeat: None } });
         }
-        let Some((place, start, end, inclusive, _)) = self.slice_parts_of(&source) else {
-            refusal(self.diags, span, "a `Vec::from` of an array or slice that is not a place (bind it to a `let` first)");
-            return Err(());
+        // A slice value that names no place — `Vec::from(&b"ab"[..])`, which is
+        // the subslice the byte string's own slot makes — is bound to a local of
+        // this expression's block, so the copy has storage to read. The elements
+        // are the guard below's question either way: a shallow copy of an element
+        // that owns storage is refused there, so nothing here makes one owner two.
+        let mut stmts: Vec<TStmt> = Vec::new();
+        let (place, start, end, inclusive) = match self.slice_parts_of(&source) {
+            Some((place, start, end, inclusive, _)) => (place, start, end, inclusive),
+            None if matches!(source_ty, Ty::Slice { .. }) => {
+                let local = self.fresh_literal_local(source.ty, span);
+                stmts.push(TStmt::Let { local, init: Some(source) });
+                (TPlace { local, projections: Vec::new() }, None, None, false)
+            }
+            None => {
+                refusal(self.diags, span, "a `Vec::from` of an array or slice that is not a place (bind it to a `let` first)");
+                return Err(());
+            }
         };
         let held = self.representative(elem.ty(self.store));
         if self.owns_a_read_value(held) || elem.is_open() {
@@ -37843,6 +37961,13 @@ self.is_place(base)
         }
         let view = self.sequence_view(place, source_ty, elem, start, end, inclusive, span);
         let made = self.copied_sequence(elem, view, span)?;
+        let made = match stmts.is_empty() {
+            true => made,
+            false => {
+                let ty = made.ty;
+                TExpr { ty, span, kind: TExprKind::Block(TBlock { stmts, tail: Some(Box::new(made)), ty, diverges: false }) }
+            }
+        };
         let ty = self.expect(span, made.ty, expected)?;
         Ok(TExpr { ty, ..made })
     }
@@ -38428,6 +38553,15 @@ self.function_item_of(segments)
                         let ty = self.expect(span, to, expected)?;
                         return Ok(TExpr { ty, span, kind: TExprKind::Cast { value: Box::new(tag), to } });
                     }
+                }
+                // `&[u8; N] as &[u8]`: rustc's `as` accepts the array-to-slice
+                // unsizing, which is the coercion `&arr` where a slice is wanted
+                // already makes — the address the reference names beside the
+                // length the array's type fixes. A byte-string literal's
+                // reference is the one spelling that reaches here as a `RefTo`;
+                // a named array's already checks as the slice.
+                if let Some(pair) = self.unsizing_cast(span, from, to, &value)? {
+                    return Ok(pair);
                 }
                 // A function item cast to a function pointer of the same shape is
                 // the same address spelled twice, and rustc accepts it; a pointer of
