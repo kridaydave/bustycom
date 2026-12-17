@@ -744,6 +744,13 @@ pub enum TExprKind {
     /// `s.starts_with(p)` / `ends_with(p)` / `contains(p)`: a byte-wise test
     /// over the `&str`'s bytes. `kind` is 0, 1, 2 respectively.
     StrTest { base: Box<TExpr>, pat: Box<TExpr>, kind: u8 },
+    /// The same three tests where the pattern is a predicate rather than text:
+    /// rustc's `P: Pattern` is implemented for any `FnMut(char) -> bool`, so
+    /// `s.starts_with(|c| …)` asks the closure about the boundary char instead of
+    /// comparing bytes. `kind` is 0, 1, 2 as above; `pred` is the function
+    /// pointer a non-capturing closure coerces to, or the closure value itself
+    /// when it captured something — both are the bound rustc's `Pattern` takes.
+    StrTestBy { base: Box<TExpr>, pred: Box<TExpr>, kind: u8 },
     /// `v.extend(o)`: every element of `o` pushed onto `v`.
     VecExtend { base: TPlace, other: Box<TExpr> },
     /// `v.sort()`: the live elements bubble-sorted in place (primitive order).
@@ -2632,6 +2639,7 @@ fn shift_expr(expr: &mut TExpr) {
         }
         TExprKind::StrTrim { base, .. } | TExprKind::CowIntoOwned(base) => shift_expr(base),
         TExprKind::StrTest { base, pat, .. } => { shift_expr(base); shift_expr(pat); }
+        TExprKind::StrTestBy { base, pred, .. } => { shift_expr(base); shift_expr(pred); }
         TExprKind::VecExtend { base, other } => { shift_place(base); shift_expr(other); }
         TExprKind::VecSort { base, .. } => shift_place(base),
         TExprKind::StrReplace { base, from, to } => {
@@ -7504,6 +7512,30 @@ impl<'a> Checker<'a> {
             span,
             kind: TExprKind::StrSplit { value: Box::new(receiver), sep: Box::new(sep) },
         })
+    }
+
+    /// The pattern a `str` method's `P: Pattern` position names as a *predicate*
+    /// rather than as text: rustc implements `Pattern` for any
+    /// `FnMut(char) -> bool`, so `s.starts_with(|c| …)` asks a closure about the
+    /// boundary `char` instead of comparing bytes. `None` when the argument is
+    /// not a closure — a `char` or a `&str` is `pattern_arg`'s.
+    fn pattern_pred(&mut self, arg: &ExprTree, span: Span) -> Result<Option<TExpr>, ()> {
+        let ExprKind::Closure(payload) = &arg.kind else {
+            return Ok(None);
+        };
+        let ClosureExpr { params, body, by_move, ret } = &**payload;
+        let want = Ty::FnPtr(self.store.intern_fn_ptr(FnSig { unsafety: false, params: vec![Ty::Char], ret: Ty::Bool }));
+        // The signature is the hint `Pattern`'s bound gives the closure's
+        // parameter, checked the way a call argument's is — but by `check_closure`
+        // directly, because a closure that captured something is still a `Pattern`
+        // and asking `check_expr` for a function pointer would refuse it.
+        let hint = self.expected_sig(want);
+        let closure = self.check_closure(arg.span, params, body, *by_move, ret, hint.as_ref())?;
+        if !self.captures_nothing(closure.ty) {
+            return Ok(Some(closure));
+        }
+        let pred = self.coerce(span, want, closure)?;
+        Ok(Some(pred))
     }
 
     /// The pattern a `str` method's `P: Pattern` position names, as the `&str`
@@ -19436,6 +19468,9 @@ self.is_place(base)
                 }
                 if let ("starts_with" | "ends_with" | "contains", 1) = (name, args.len()) {
                     let kind = match name { "starts_with" => 0u8, "ends_with" => 1u8, _ => 2u8 };
+                    if let Some(pred) = self.pattern_pred(&args[0], span)? {
+                        return Ok(TExpr { ty: Ty::Bool, span, kind: TExprKind::StrTestBy { base: Box::new(receiver_expr), pred: Box::new(pred), kind } });
+                    }
                     let pat = self.pattern_arg(&args[0], span)?;
                     return Ok(TExpr { ty: Ty::Bool, span, kind: TExprKind::StrTest { base: Box::new(receiver_expr), pat: Box::new(pat), kind } });
                 }
@@ -41252,6 +41287,7 @@ impl Finalize<'_> {
             }
             TExprKind::StrTrim { base: inner, .. } | TExprKind::CowIntoOwned(inner) => self.expr(inner, false),
             TExprKind::StrTest { base, pat, .. } => { self.expr(base, false); self.expr(pat, false); }
+            TExprKind::StrTestBy { base, pred, .. } => { self.expr(base, false); self.expr(pred, false); }
             TExprKind::VecExtend { other, .. } => self.expr(other, false),
             TExprKind::VecSort { .. } => {}
             TExprKind::StrReplace { base, from, to } => {
