@@ -1,13 +1,13 @@
-// kind = "refuse"
+// kind = "pass"
 // stdout = "4\n"
 // exit = 0
-// code = "BUSTY002"
 //
 // A `for` loop over an array by value moves its elements out, and rustc does that
 // for an element that is not `Copy` — `[Point; 2]` walks by move, and `[String; 2]`
-// does too. This build walks an array by value only where the element is `Copy`, so
-// each is refused by name at the head of the loop rather than copied, which would
-// be a second owner of a heap buffer.
+// does too. This case was a refusal: the loop named the surface and said the array
+// arm would not move an element out. It is promoted in place rather than renamed,
+// because the scoreboard counts it by name, so the file keeps its old name and now
+// asks for rustc's own answer.
 // ---
 struct P {
     a: u32,

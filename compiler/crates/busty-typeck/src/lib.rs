@@ -893,6 +893,10 @@ pub enum TExprKind {
     /// `for var in vec { body }`, by value: each element moves into the binding and
     /// the buffer goes back to the allocator when the loop ends.
     ForVec { var: LocalId, vec: Box<TExpr>, label: Option<String>, body: TBlock },
+    /// `for var in array { body }`, by value — rustc's `IntoIterator for [T; N]`:
+    /// elements are taken in declaration order, each one moves into the binding, and
+    /// the ones the loop did not reach are still the array's when it ends.
+    ForArray { var: LocalId, array: Box<TExpr>, label: Option<String>, body: TBlock },
     /// `HashMap::new()`. Neither the key's nor the value's type is written on the
     /// constructor, so both come from the annotation — rustc's E0282 otherwise.
     MapNew { key: Ty, value: Ty },
@@ -2500,6 +2504,11 @@ fn shift_expr(expr: &mut TExpr) {
             shift_expr(vec);
             shift_block(body);
         }
+        TExprKind::ForArray { label: _, var, array, body } => {
+            shift_local(var);
+            shift_expr(array);
+            shift_block(body);
+        }
         TExprKind::MapNew { .. } => {}
         TExprKind::MapInsert { map, key, value, .. } => {
             shift_place(map);
@@ -3047,6 +3056,13 @@ fn castable(from: Ty, to: Ty) -> bool {
         // integer, truncating or zero-extending. It is what `ch as usize` in a
         // trie lookup is.
         (Ty::Char, Ty::Int(_)) => true,
+        // The other direction is one integer wide and no further. `u8 as char`
+        // is total: no byte is a surrogate and every one is below `0x110000`,
+        // so the value is the byte zero-extended and nothing can refuse it at
+        // run time — `proc-macro2`'s `Literal::byte_character` writes every
+        // printable byte through it (`repr.push(byte as char)`). Every other
+        // integer is rustc's E0604, refused below with its own sentence.
+        (Ty::Int(IntTy::U8), Ty::Char) => true,
         (Ty::Int(_) | Ty::IntVar(_), Ty::RawPtr { .. }) => true,
         (Ty::RawPtr { .. }, Ty::Int(_)) => true,
         (Ty::RawPtr { .. }, Ty::RawPtr { .. }) => true,
@@ -7618,6 +7634,17 @@ impl<'a> Checker<'a> {
                 return self.assoc_binding_in(self_ty, trait_def, name, span);
             }
         }
+        // No enclosing trait declares it, so any trait's binding answers.
+        self.assoc_type_on(self_ty, name, span)
+    }
+
+    /// The type an associated type names on a **settled** type: the binding some
+    /// trait in scope gives that name. A qualified path's tail asks this — the
+    /// first item settles the type and the items after it are this type's own —
+    /// and [`assoc_type_in`] asks it once the enclosing trait has had its say.
+    /// Ambiguity is rustc's `E0221` and an absent binding its `E0220`, because
+    /// the two are different mistakes.
+    fn assoc_type_on(&mut self, self_ty: Ty, name: &str, span: Span) -> Option<Ty> {
         let self_ty = self.projection(self_ty);
         if !self.res.is_closed(self_ty) {
             refusal(
@@ -7627,8 +7654,6 @@ impl<'a> Checker<'a> {
             );
             return None;
         }
-        // No enclosing trait declares it, so any trait's binding answers: two
-        // different ones make the name ambiguous, which is rustc's `E0223`.
         let mut found = self.res.assoc_bindings(&mut *self.store, self_ty, None, name);
         match found.len() {
             1 => found.pop(),
@@ -8155,6 +8180,21 @@ impl<'a> Checker<'a> {
             // accepts. A name that exists nowhere keeps the E0609 it always had.
             if self.deref_chain(ty).into_iter().any(|target| self.field_reaches(target, field)) {
                 refusal(self.diags, span, "a field access through a user `Deref`");
+                return Err(());
+            }
+            // A name that is a method of the type is rustc's E0615, not a missing
+            // field: `x.get` asks for a value and a method is not one — the
+            // address of a method is `S::get`, and a call here is `x.get()`.
+            let named = match field {
+                FieldName::Named(name) => Some(name.as_str()),
+                FieldName::Index(_) => None,
+            };
+            if let Some(name) = named.filter(|name| self.res.any_named(ty, name)) {
+                self.diags.error(
+                    Code::METHOD_AS_FIELD,
+                    span,
+                    format!("attempted to take value of method `{name}` on type `{}`", self.shown(ty)),
+                );
                 return Err(());
             }
             self.diags.error(
@@ -26483,53 +26523,31 @@ self.is_place(base)
         }))
     }
 
-
-    /// `for x in arr` over an array by value. rustc moves the array and hands the
-    /// loop its elements, so a `Copy` element is the same value either way and the
-    /// loop binds it by value. An element that is not `Copy` would have to be *moved*
-    /// out of the array one at a time, which this build does not do: copying it would
-    /// print the right answer while leaving the array holding the same bytes, which is
-    /// the aliasing a small case cannot see. That shape refuses by name.
+    /// `for x in arr` over an array by value: rustc's `IntoIterator for [T; N]`, which
+    /// hands the loop one element at a time in declaration order. The binding owns the
+    /// element it was handed, so an array of a type that owns a buffer is emptied one
+    /// element per turn rather than copied — a copy would leave the array holding the
+    /// same bytes, which is the aliasing a small case cannot see.
     fn for_over_array_value(
         &mut self,
         binding: &Option<(String, Span, bool)>,
         value: &TExpr,
         span: Span,
     ) -> Result<Option<TExpr>, ()> {
-        let Ty::Array { elem, len } = self.representative(value.ty) else { return Ok(None) };
-        let copy = matches!(
-            elem,
-            ElemTy::Bool | ElemTy::Char | ElemTy::Int(_) | ElemTy::Float(_) | ElemTy::IntVar(_) | ElemTy::FloatVar(_)
-        );
-        if !copy {
-            refusal(
-                self.diags,
-                span,
-                &format!(
-                    "a `for` loop over an array by value whose element (`{}`) is not `Copy`: this build moves a vector's elements out, not an array's",
-                    self.shown(elem.ty(self.store))
-                ),
-            );
-            return Err(());
-        }
-        let place = match &value.kind {
-            TExprKind::Local(local) => crate::iter::place(*local),
-            TExprKind::Read { place } => place.clone(),
-            _ => return Ok(None),
-        };
-        let slice = TExpr {
-            ty: Ty::Slice { elem, mutable: false },
-            span,
-            kind: TExprKind::MakeSlice { place, mutable: false, elem, len },
-        };
+        let Ty::Array { elem, .. } = self.representative(value.ty) else { return Ok(None) };
+        // Every element type is taken by value, `Copy` or not: a `Copy` one is read
+        // out of the array and the array keeps it, and an owned one moves into the
+        // binding — which is what rustc's `IntoIterator for [T; N]` does with either.
+        // The test for "is this element `Copy`" is not made here at all, because a
+        // `Copy` an enum derives is not a scalar shape and the answer belongs to the
+        // move rules rather than to a list of element kinds.
         let var = self.open_loop_binding(binding, elem.ty(self.store), span, false);
         Ok(Some(TExpr {
             ty: Ty::Unit,
             span,
-            kind: TExprKind::ForSlice {label: None, 
+            kind: TExprKind::ForArray {label: None, 
                 var,
-                slice: Box::new(slice),
-                by_ref: false,
+                array: Box::new(value.clone()),
                 body: TBlock { stmts: Vec::new(), tail: None, ty: Ty::Unit, diverges: false },
             },
         }))
@@ -27593,6 +27611,7 @@ self.is_place(base)
             TExprKind::ForRange { body, var, .. }
             | TExprKind::ForSlice { body, var, .. }
             | TExprKind::ForVec { body, var, .. }
+            | TExprKind::ForArray { body, var, .. }
             | TExprKind::ForChars { body, var, .. }
             | TExprKind::ForDeque { body, var, .. }
             | TExprKind::ForReadDir { body, var, .. } => {
@@ -27629,6 +27648,7 @@ self.is_place(base)
             TExprKind::ForRange { label: slot, .. }
             | TExprKind::ForSlice { label: slot, .. }
             | TExprKind::ForVec { label: slot, .. }
+            | TExprKind::ForArray { label: slot, .. }
             | TExprKind::ForChars { label: slot, .. }
             | TExprKind::ForDeque { label: slot, .. }
             | TExprKind::ForReadDir { label: slot, .. }
@@ -28633,6 +28653,88 @@ self.is_place(base)
             Some(_) => Some(def),
             None => None,
         }
+    }
+
+    /// A method read as a value: `S::get`, `<S as Get>::get`, and memchr's
+    /// `<<V as Vector>::Eq as CmpEq>::Mask::first_offset`. Its type is a function
+    /// item whose first parameter is the receiver the method declared, so
+    /// `S::get` for `fn get(&self)` is callable as `fn(&S) -> _` and passes
+    /// wherever that pointer is wanted.
+    ///
+    /// `Ok(None)` when no method of that name is on the type at all, so the
+    /// caller keeps its own sentence for a name that does not exist; `Err` when
+    /// one is there and this build will not take its address, with the reason
+    /// said. A method with type parameters — its own or its impl's — stands for
+    /// every instantiation, and one address cannot: rustc takes `S::<u8>::get`
+    /// because the turbofish names the instantiation, and a bare name is its
+    /// `E0283` rather than a value.
+    fn method_item_value(
+        &mut self,
+        self_ty: Ty,
+        trait_def: Option<DefId>,
+        name: &str,
+        written: &str,
+        span: Span,
+    ) -> Result<Option<TExpr>, ()> {
+        let mut candidates: Vec<busty_resolve::Method> = self
+            .res
+            .candidates(self_ty, name)
+            .into_iter()
+            .filter(|method| trait_def.is_none_or(|wanted| method.trait_def == Some(wanted)))
+            .filter(|method| self.res.method_visible(method, self.module))
+            .collect();
+        if candidates.is_empty() {
+            return Ok(None);
+        }
+        // An inherent method wins over a trait method of the same name, the rule
+        // a call follows. Two traits' methods leave the name ambiguous, and the
+        // caller's own refusal says so rather than picking one.
+        if let Some(inherent) = candidates.iter().position(|method| method.trait_def.is_none()) {
+            let inherent = candidates.swap_remove(inherent);
+            candidates = vec![inherent];
+        }
+        let [method] = candidates.as_slice() else { return Ok(None) };
+        // A method takes a receiver and an associated function does not; the
+        // refusal says which of the two the program wrote.
+        let what = match method.receiver.is_some() {
+            true => "a generic method",
+            false => "a generic associated function",
+        };
+        if !method.impl_params().is_empty() || !method.own_params().is_empty() {
+            refusal(
+                self.diags,
+                span,
+                &format!("{what} used as a value (`{written}`): its address is one instantiation's, and the written name has no type arguments to settle which"),
+            );
+            return Err(());
+        }
+        // A method an impl left out runs the trait's own body, shared by every
+        // implementing type: one address would be one `Self`'s body for all of
+        // them, so the value is the impl's method or nothing.
+        if method.provided.is_some() {
+            refusal(
+                self.diags,
+                span,
+                &format!("a method a trait provides, read as a value (`{written}`): no impl wrote this body, so one address cannot stand for the `Self` each call would use"),
+            );
+            return Err(());
+        }
+        Ok(Some(TExpr { ty: Ty::FnItem(method.def), span, kind: TExprKind::FnItem(method.def) }))
+    }
+
+    /// A function item in a position that wants a function pointer is the address
+    /// it already names, so the value is retyped rather than compared. The
+    /// position's own check is asked here because a qualified path answers from
+    /// inside the expression walk and never reaches the coercion at its end.
+    fn item_value_at(&mut self, item: TExpr, span: Span, expected: Option<Ty>) -> Result<TExpr, ()> {
+        let Some(want) = expected.map(|ty| self.representative(ty)) else { return Ok(item) };
+        if !matches!(want, Ty::FnPtr(_)) {
+            return Ok(item);
+        }
+        let TExprKind::FnItem(def) = &item.kind else { return Ok(item) };
+        self.pointer_admits_item(want, *def, span)?;
+        let inner = TExpr { ty: item.ty, span, ..item };
+        Ok(TExpr { ty: want, span, kind: TExprKind::CoerceFnPtr(Box::new(inner)) })
     }
 
     /// The signature an expression of this type must have to be usable as a
@@ -35607,13 +35709,25 @@ self.function_item_of(segments)
                     ExprKind::Float { value, suffix: None } => Some(*value),
                     _ => None,
                 };
+                // The same inference at a `char` target reaches the literal and
+                // nothing behind it: `65 as char` is a `u8`, while `let x = 65;
+                // x as char` is the `i32` `x` fell back to, which is E0604.
+                let unsuffixed_int = matches!(&value.kind, ExprKind::Int { suffix: None, .. });
                 let value = self.check_expr(value, None)?;
+                let Some(to) = self.ty_of(to_src, span) else { return Err(()) };
                 // A literal cast has no other evidence for its own type, so it
-                // settles on rustc's fallback before the conversion is judged.
+                // settles on rustc's fallback before the conversion is judged —
+                // except at a `char` target, which only a `u8` reaches: `65 as
+                // char` is the `u8` that cast asks for, and `300 as char` is a
+                // `u8` literal out of range rather than an `i32` that E0604.
                 let from = match self.representative(value.ty) {
                     Ty::IntVar(_) => {
-                        self.unify(value.ty, Ty::Int(IntTy::I32));
-                        Ty::Int(IntTy::I32)
+                        let settled = match to {
+                            Ty::Char if unsuffixed_int => Ty::Int(IntTy::U8),
+                            _ => Ty::Int(IntTy::I32),
+                        };
+                        self.unify(value.ty, settled);
+                        settled
                     }
                     Ty::FloatVar(_) => {
                         self.unify(value.ty, Ty::Float(FloatTy::F64));
@@ -35621,7 +35735,6 @@ self.function_item_of(segments)
                     }
                     other => other,
                 };
-                let Some(to) = self.ty_of(to_src, span) else { return Err(()) };
                 if let (Ty::Float(FloatTy::F32), Some(written)) = (to, unsuffixed_float) {
                     if written.is_finite() && (written as f32).is_infinite() {
                         let message = format!("literal out of range for `f32`: {written}");
@@ -35666,6 +35779,14 @@ self.function_item_of(segments)
                             Code::CAST_TO_CHAR,
                             format!("only `u8` can be cast as `char`, not `{}`", self.shown(from)),
                         ),
+                        // A `char` is entered from one integer width, and rustc
+                        // says which type it would have taken — a number, a
+                        // flag, a float or an address alike. A `()` and a
+                        // reference are the E0605 and E0606 below.
+                        (Ty::Int(_) | Ty::Bool | Ty::Float(_) | Ty::RawPtr { .. }, Ty::Char) => (
+                            Code::CAST_TO_CHAR,
+                            format!("only `u8` can be cast as `char`, not `{}`", self.shown(from)),
+                        ),
                         (Ty::FnItem(_) | Ty::FnPtr(_), Ty::Float(_) | Ty::Slice { .. } | Ty::Str) => (
                             Code::CAST_REF_TO_INT,
                             format!("casting `{}` as `{}` is invalid", self.shown(from), self.shown(to)),
@@ -35678,6 +35799,16 @@ self.function_item_of(segments)
                                 self.shown(to),
                                 self.shown(to)
                             ),
+                        ),
+                        // A `char` is not a type a reference reaches at all:
+                        // rustc's E0606 asks for the dereference
+                        // (`&b as char` → `*b as char`).
+                        (
+                            Ty::PrimRef { .. } | Ty::Ref { .. } | Ty::ParamRef { .. } | Ty::AppRef { .. } | Ty::Str | Ty::StrMut,
+                            Ty::Char,
+                        ) => (
+                            Code::CAST_REF_TO_INT,
+                            format!("casting `{}` as `{}` is invalid", self.shown(from), self.shown(to)),
                         ),
                         _ => (
                             Code::INVALID_CAST,
@@ -35882,64 +36013,103 @@ self.function_item_of(segments)
             }
             ExprKind::Unit => (Ty::Unit, TExprKind::Unit),
             // `<T as Trait>::N`: an associated constant named through the trait
-            // that declares it, which is how a crate disambiguates one.
+            // that declares it, which is how a crate disambiguates one. The path
+            // may walk associated types first — `<<V as Vector>::Eq as CmpEq>::
+            // Mask::first_offset` reads `Mask` through `CmpEq` and then
+            // `first_offset` on the type `Mask` settled to — so every item but
+            // the last settles a type and the last is the item read.
             ExprKind::QualifiedPath(payload) => {
-                let QualifiedPathExpr { self_ty: inner, trait_path, name, .. } = &**payload;
-{
+                let QualifiedPathExpr { self_ty: inner, trait_path, items, .. } = &**payload;
                 let base = self.ty_of(inner, span).ok_or(())?;
-                if trait_path.is_empty() {
+                // A trait named by path fixes the *first* item; it is the
+                // associated type the rest of the path walks through.
+                let first_trait = match trait_path.is_empty() {
+                    true => None,
+                    false => {
+                        let written = trait_path.join("::");
+                        match self.res.trait_path(self.store, self.module, &written) {
+                            Some(def) => Some(def),
+                            None => {
+                                self.diags.error(
+                                    Code::TRAIT_NOT_FOUND,
+                                    span,
+                                    format!("cannot find trait `{written}` in this scope"),
+                                );
+                                return Err(());
+                            }
+                        }
+                    }
+                };
+                let (name, through) = items.split_last().expect("a qualified path names an item");
+                if through.len() > 1 {
+                    // `<S as A>::B::D::N`: rustc reads the segment after one
+                    // associated type as the item and not as another hop, so a
+                    // second one is its `E0223` — the trait that declares `D` has
+                    // to be written as that hop's own qualifier
+                    // (`<<S as A>::B as Example>::D::N`).
+                    self.diags.error(
+                        Code::ASSOC_TYPE_PATH_AMBIGUOUS,
+                        span,
+                        format!(
+                            "ambiguous associated type: `{}` names a type, and the trait that declares it is the qualifier a path through it needs",
+                            through[1]
+                        ),
+                    );
+                    return Err(());
+                }
+                let mut current = base;
+                for (at, hop) in through.iter().enumerate() {
+                    current = match (at == 0).then_some(first_trait).flatten() {
+                        Some(trait_def) => self.assoc_binding_in(current, trait_def, hop, span).ok_or(())?,
+                        None => self.assoc_type_on(current, hop, span).ok_or(())?,
+                    };
+                }
+                // The trait that names the item read is the path's own only when
+                // the path walked nothing: after a tail it named the first hop,
+                // and the item is the settled type's own.
+                let item_trait = through.is_empty().then_some(first_trait).flatten();
+                let written = match trait_path.is_empty() {
+                    true => format!("<{}>::{}", inner.spelling(), items.join("::")),
+                    false => format!("<{} as {}>::{}", inner.spelling(), trait_path.join("::"), items.join("::")),
+                };
+                if through.is_empty() && item_trait.is_none() {
                     // `<u8>::MAX`: no trait is named, so a primitive's own constant is
                     // the value — the qualified spelling of `u8::MAX` below, read from
                     // the same table.
-                    if let Some(bound) = busty_store::primitive_const(self.representative(base), name) {
+                    if let Some(bound) = busty_store::primitive_const(self.representative(current), name) {
                         return self.primitive_const_expr(bound, span, expected);
                     }
-                    // `<Point>::K`: still no trait, so the constant is the type's own —
-                    // the qualified spelling of `Point::K`, which is the same read the
-                    // two-segment path makes. A name with no trait and no owner is the
-                    // type's missing constant and not a trait that was never written,
-                    // so it is refused as one.
-                    let written = format!("<{}>::{name}", inner.spelling());
-                    return match self.assoc_const_read(base, None, name, &written, span)? {
-                        Some(found) => Ok(found),
-                        None => {
+                }
+                let found = match self.assoc_const_read(current, item_trait, name, &written, span)? {
+                    Some(found) => found,
+                    None => {
+                        // A method is a value: `<<V as Vector>::Eq as CmpEq>::
+                        // Mask::first_offset` is the address of the one method
+                        // the settled type's impl declares, whose first
+                        // parameter is the receiver.
+                        if let Some(item) = self.method_item_value(current, item_trait, name, &written, span)? {
+                            return self.item_value_at(item, span, expected);
+                        }
+                        // A name that is a function of the type is rustc's
+                        // function item, which this build has no value for
+                        // through a trait: it is refused by name rather than
+                        // reported as a name the type does not have.
+                        if self.res.any_named(current, name) {
+                            refusal(self.diags, span, &format!("an associated function read as a value (`{written}`)"));
+                        } else {
                             self.diags.error(
                                 Code::NO_METHOD,
                                 span,
                                 format!(
                                     "no associated function or constant named `{name}` found for type `{}` in the current scope",
-                                    self.shown(base)
+                                    self.shown(current)
                                 ),
                             );
-                            Err(())
                         }
-                    };
-                }
-                let Some(trait_def) = self.res.trait_path(self.store, self.module, &trait_path.join("::")) else {
-                    self.diags.error(
-                        Code::TRAIT_NOT_FOUND,
-                        span,
-                        format!("cannot find trait `{}` in this scope", trait_path.join("::")),
-                    );
-                    return Err(());
-                };
-                let written = format!("<{} as {}>::{name}", inner.spelling(), trait_path.join("::"));
-                let found = match self.assoc_const_read(base, Some(trait_def), name, &written, span)? {
-                    Some(found) => found,
-                    None => {
-                        self.diags.error(
-                            Code::NO_METHOD,
-                            span,
-                            format!(
-                                "no associated function or constant named `{name}` found for type `{}` in the current scope",
-                                self.shown(base)
-                            ),
-                        );
                         return Err(());
                     }
                 };
                 (found.ty, found.kind)
-            }
             }
             // `(a, b)`: each element checked against nothing in particular, then
             // the tuple type interned from what they settled on. `()` is its own
@@ -36163,12 +36333,21 @@ self.function_item_of(segments)
                                     && self.res.params(method.def).is_empty()
                                     && self.res.method_visible(method, self.module)
                                 {
-                                    return Ok(TExpr {
+                                    let item = TExpr {
                                         ty: Ty::FnItem(method.def),
                                         span,
                                         kind: TExprKind::FnItem(method.def),
-                                    });
+                                    };
+                                    return self.item_value_at(item, span, expected);
                                 }
+                            }
+                            // `Point::take` is a *method*: its address is a
+                            // function whose first parameter is the receiver
+                            // the method declared, so `S::get` is a
+                            // `fn(&S) -> _` and `S::into_inner` a `fn(S) -> _`.
+                            let written = format!("{def}::{name}");
+                            if let Some(item) = self.method_item_value(path_ty, None, &name, &written, span)? {
+                                return self.item_value_at(item, span, expected);
                             }
                             refusal(self.diags, span, &format!("using `{def}::{name}` as a value (a function pointer)"));
                             return Err(());
@@ -40594,6 +40773,10 @@ impl Finalize<'_> {
             TExprKind::VecNext(value) => self.expr(value, false),
             TExprKind::ForVec { vec, body, .. } => {
                 self.expr(vec, false);
+                self.block(body);
+            }
+            TExprKind::ForArray { array, body, .. } => {
+                self.expr(array, false);
                 self.block(body);
             }
             TExprKind::MapNew { .. } => {}

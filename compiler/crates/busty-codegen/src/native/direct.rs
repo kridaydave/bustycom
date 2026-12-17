@@ -1301,6 +1301,10 @@ impl Builder<'_, '_> {
                 std::cmp::Ordering::Less => "zext",
                 std::cmp::Ordering::Equal => return Ok(value),
             },
+            // `u8 as char` is the byte zero-extended into the `i32` a `char` is:
+            // the checker admits no other integer, so every byte is a scalar and
+            // there is nothing to test at run time.
+            (Ty::Int(busty_store::IntTy::U8), Ty::Char) => "zext",
             _ => return Err("a cast outside the family".into()),
         };
         let temp = self.temps.new();

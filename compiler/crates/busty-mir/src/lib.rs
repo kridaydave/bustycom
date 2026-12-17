@@ -249,6 +249,12 @@ pub enum Statement {
     /// The end of a `Vec`'s life: the live elements' glue, then the buffer back to
     /// the allocator as it stands.
     DropVec { base: Place, from: Local },
+    /// The end of an array's life from the release's cursor on: the elements a
+    /// by-value `for` already took are the binding's, and the tail from `from` is
+    /// still the array's. An array holds its elements in its own storage, so this
+    /// is element glue and no `free` — unlike [`Statement::DropVec`], whose buffer
+    /// is the block that goes back.
+    DropArray { base: Place, from: Local },
     /// A `Vec` given up without running element glue — the halves of a `+` and
     /// `extend`, whose every element was moved out before the buffer goes.
     ReleaseVec { base: Place },
@@ -752,6 +758,7 @@ pub fn callees(mir: &MirBody) -> Vec<DefId> {
                 Statement::VecExtend { .. } | Statement::VecSort { .. } => Vec::new(),
                 Statement::Clear { .. }
                 | Statement::DropVec { .. }
+                | Statement::DropArray { .. }
                 | Statement::ReleaseVec { .. }
                 | Statement::MoveVec { .. }
                 // A drop or a box free names a place, and the glue it runs is a
@@ -1282,7 +1289,14 @@ impl Builder<'_> {
             for release in self.drops.clone() {
                 let base = Place { local: release.local, projections: Vec::new() };
                 let from = self.release_from(&base, release.from);
-                self.emit(Statement::DropVec { base, from });
+                // An array's own storage is what its release walks, so the elements
+                // still in it go through their glue and nothing goes back to the
+                // allocator.
+                let statement = match self.mir.locals.get(release.local.0 as usize) {
+                    Some(Ty::Array { .. }) => Statement::DropArray { base, from },
+                    _ => Statement::DropVec { base, from },
+                };
+                self.emit(statement);
             }
         }
         if let Some(block) = self.mir.blocks.get_mut(self.current as usize) {
@@ -3197,6 +3211,7 @@ impl Builder<'_> {
                 Ok(Operand::Copy(out))
             }
             TExprKind::ForVec { var, vec, label, body } => self.lower_for_vec(*var, vec, label.clone(), body),
+            TExprKind::ForArray { var, array, label, body } => self.lower_for_array(*var, array, label.clone(), body),
             // `s.as_bytes()`: the same `{ptr, len}` the `&str` already is, read at
             // the slice's type. Nothing is copied and nothing is checked.
             TExprKind::StrAsBytes(inner) => {
@@ -3603,6 +3618,14 @@ impl Builder<'_> {
                 let place = self.place(place);
                 let temp = self.temp(expr.ty);
                 self.assign(temp, Rvalue::Read(place.clone()));
+                // The place gives the whole value up, so whatever `Drop` its type has
+                // belongs to the copy now: without this the binding's own release runs
+                // its glue over emptied storage, which a destructor observes (a
+                // `Drop` that prints runs twice). A move out of a field leaves the
+                // fields around it the parent's, so only a whole place clears.
+                if place.projections.is_empty() {
+                    self.set_flag(place.local, false);
+                }
                 self.emit(Statement::Inert(place));
                 Ok(Operand::Copy(temp))
             }
@@ -6774,6 +6797,86 @@ impl Builder<'_> {
         Ok(Operand::Unit)
     }
 
+    /// `for x in array` by value: the array into a binding of the loop's own, then
+    /// one element per turn in declaration order, taken the way rustc's
+    /// `IntoIterator for [T; N]` takes them. An element the loop did not reach —
+    /// because the body left early — is still the array's, and goes at the cursor
+    /// the same walk keeps for the vector case.
+    ///
+    /// The array is copied into a temporary even when the program only read it:
+    /// the binding the walk hands each turn owns that element from then on, and an
+    /// array the program still names must not be dropped over an element two
+    /// bindings would then both own.
+    fn lower_for_array(&mut self, var: busty_typeck::LocalId, array: &TExpr, label: Option<String>, body: &TBlock) -> Result<Operand, ()> {
+        let value = self.lower_expr(array)?;
+        let array_local = self.temp(array.ty);
+        self.assign(array_local, Rvalue::Use(value));
+        let array_place = Place { local: array_local, projections: Vec::new() };
+        let bound = self.mir.locals.get(var as usize).copied().unwrap_or(Ty::Unit);
+        let owns = releases_on_drop(self.store, bound);
+        let usize_ty = Ty::Int(IntTy::Usize);
+        let index = self.temp(usize_ty);
+        self.assign(index, Rvalue::Use(Operand::Int(0, usize_ty)));
+        let Ty::Array { len, .. } = array.ty else { return Err(()) };
+        let length = self.temp(usize_ty);
+        self.assign(length, Rvalue::Use(Operand::Int(len as i128, usize_ty)));
+        // How many elements left the array for the loop's binding: the release at the
+        // end of the loop starts there, and so does a `return` out of the body.
+        let taken = self.temp(usize_ty);
+        self.assign(taken, Rvalue::Use(Operand::Int(0, usize_ty)));
+        if owns {
+            let release = VecRelease { local: array_local, from: Some(taken) };
+            self.temp_releases.push(release.clone());
+            self.drops.push(release);
+            self.scopes.push(Scope { locals: vec![Local(var)] });
+        }
+        let head = self.new_block();
+        let body_bb = self.new_block();
+        let step = self.new_block();
+        let exit = self.new_block();
+        self.terminate(Terminator::Goto(head));
+        self.switch_to(head);
+        let cond = self.temp(Ty::Bool);
+        self.assign(cond, Rvalue::Binary(BinOp::Lt, Operand::Copy(index), Operand::Copy(length)));
+        self.terminate(Terminator::Switch { cond: Operand::Copy(cond), then_bb: body_bb, else_bb: exit });
+        self.switch_to(body_bb);
+        let element = self.temp(bound);
+        self.assign(element, Rvalue::Index { base: array_place.clone(), index: Operand::Copy(index) });
+        let taken_now = self.temp(usize_ty);
+        self.assign(taken_now, Rvalue::Binary(BinOp::Add, Operand::Copy(index), Operand::Int(1, usize_ty)));
+        self.assign(taken, Rvalue::Use(Operand::Copy(taken_now)));
+        self.assign(Local(var), Rvalue::Use(Operand::Copy(element)));
+        if owns {
+            self.set_flag(Local(var), true);
+        }
+        let temps = self.temps.len();
+        // A `break` or a `continue` leaves the turn's binding behind, so it goes
+        // with the loop's own scope — the scope the binding was opened in, which is
+        // the one this depth names.
+        let depth = self.scopes.len() - usize::from(owns);
+        self.loops.push(LoopTarget { label: label.clone(), head: step, exit, depth });
+        self.lower_block(body, None)?;
+        self.loops.pop();
+        if self.open {
+            self.flush_temps_since(temps);
+            self.terminate(Terminator::Goto(step));
+        }
+        self.switch_to(step);
+        if owns {
+            self.drop_local(Local(var));
+        }
+        self.assign(index, Rvalue::Binary(BinOp::Add, Operand::Copy(index), Operand::Int(1, usize_ty)));
+        self.terminate(Terminator::Goto(head));
+        self.switch_to(exit);
+        if owns {
+            let cursor = self.release_from(&array_place, Some(taken));
+            self.emit(Statement::DropArray { base: array_place, from: cursor });
+            self.scopes.pop();
+            self.drops.pop();
+        }
+        Ok(Operand::Unit)
+    }
+
     /// `match`, lowered to a chain of tests over one copy of the scrutinee: each
     /// arm's pattern becomes a comparison against the tag or the literal, and the
     /// arm's bindings are read out of the scrutinee's place. A `_` or a binding
@@ -7985,7 +8088,7 @@ pub fn borrow_check(mir: &mut MirBody, diags: &mut Diags) -> bool {
                     read.push(base.local);
                     read.extend(operand_local(value));
                 }
-                Statement::Clear { base, from } | Statement::DropVec { base, from } => {
+                Statement::Clear { base, from } | Statement::DropVec { base, from } | Statement::DropArray { base, from } => {
                     read.push(base.local);
                     read.push(*from);
                 }

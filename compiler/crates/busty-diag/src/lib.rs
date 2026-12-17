@@ -310,6 +310,9 @@ impl Code {
     pub const FRU_NOT_A_STRUCT: Code = Code("E0436");
     /// A field access on a type that has no such field.
     pub const NO_FIELD: Code = Code("E0609");
+    /// `x.method` where `method` is a method of `x`'s type: a method is not a
+    /// field, and its address is written `Type::method`.
+    pub const METHOD_AS_FIELD: Code = Code("E0615");
     /// A method call naming a method the self type does not have.
     pub const NO_METHOD: Code = Code("E0599");
     /// A `match` whose patterns do not cover every value.
@@ -372,6 +375,11 @@ impl Code {
     /// A `Self::A`/`T::A` where more than one trait of the self type's bounds
     /// declares `A`, so the name does not decide which one is meant.
     pub const ASSOC_TYPE_AMBIGUOUS: Code = Code("E0221");
+    /// `<T as A>::B::C::D`: a second type in the tail of a qualified path. rustc
+    /// reads one segment after the associated type as the item the path reads,
+    /// and names a further one `E0223` — the hop needs the trait that declares it
+    /// written as its own qualifier.
+    pub const ASSOC_TYPE_PATH_AMBIGUOUS: Code = Code("E0223");
     /// An instantiation chain that never ends: a generic that asks for a new
     /// instantiation of itself at every step. rustc reports the same condition
     /// uncoded ("reached the recursion limit while instantiating"); a build system
