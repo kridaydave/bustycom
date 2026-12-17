@@ -3,12 +3,13 @@
 // stdout = "6\n"
 // exit = 0
 //
-// The length that is still a parameter: `impl<const N: usize, T: Show> Show for
-// [T; N]`. An array whose element is the impl's parameter is a template this
-// build keys a call on, but its length is part of the key — `[T; 3]`'s impl
-// answers threes and nothing else — and one impl written once for every length
-// has no key at all. Refused at the header, naming both open positions, rather
-// than registered under a shape no call settles.
+// `impl<const N: usize, T: Show> Show for [T; N]` with a `&self` receiver: an array
+// whose *element* and *length* are both the impl's parameters. The header registers
+// — `impl<const N: usize> Tally for [u64; N]` answers `&self` calls, and a `self`
+// receiver on `[T; N]` answers too — but this build reads a `&array` as the slice
+// view (`&[T]`), which carries no length, so a `[T; N]` method that borrows `self`
+// is reached by a receiver `N` can never be settled from. Refused at the method by
+// name rather than carried into codegen as an internal error.
 // ---
 trait Show {
     fn show(&self) -> i64;

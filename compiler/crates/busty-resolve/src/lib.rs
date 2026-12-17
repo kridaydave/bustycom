@@ -1217,6 +1217,10 @@ fn open_head(head: Ty) -> bool {
             | Ty::Assoc(_)
             | Ty::AssocRef { .. }
             | Ty::ConstParam(_)
+            // An array whose length is a parameter covers every length, so no one
+            // head names it: `impl<A, const N: usize> Mk for [A; N]` answers a call
+            // on `[u8; 3]` and on `[i64; 5]` alike.
+            | Ty::ArrayParam { .. }
     ) || matches!(
         head,
         Ty::Array { elem, .. } | Ty::Vec { elem } | Ty::Option { elem } | Ty::RawPtr { elem, .. } | Ty::Slice { elem, .. }
@@ -3834,11 +3838,18 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
             // same way they do in `subst_ty`: a literal builds its field types from
             // this path, so a length has to become a number here too.
             Ty::ConstParam(index) => args.get(index as usize).copied().unwrap_or(ty),
-            Ty::ArrayParam { elem, param } => match args.get(param as usize).copied() {
-                Some(Ty::Const(len)) => Ty::Array { elem, len },
-                Some(Ty::ConstParam(index)) => Ty::ArrayParam { elem, param: index },
-                _ => ty,
-            },
+            // An array whose length is a parameter: the length folds to the
+            // argument at its slot, and the element substitutes like any other —
+            // `[T; N]` under `[u8, 3]` is `[u8; 3]`, and leaving the element alone
+            // read `T` back as a parameter of the instantiation it had none of.
+            Ty::ArrayParam { elem, param } => {
+                let elem = self.subst_elem(store, elem, args);
+                match args.get(param as usize).copied() {
+                    Some(Ty::Const(len)) => Ty::Array { elem, len },
+                    Some(Ty::ConstParam(index)) => Ty::ArrayParam { elem, param: index },
+                    _ => Ty::ArrayParam { elem, param },
+                }
+            }
             Ty::Adt(def) => match self.instance(def).cloned() {
                 Some(row) => {
                     let mapped: Vec<Ty> = row.args.iter().map(|arg| self.subst_shape(store, *arg, args)).collect();
@@ -6208,6 +6219,25 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
                 }
                 _ => false,
             },
+            // `impl<A, const N: usize> Mk for [A; N]`: the header's length is its
+            // own const parameter, so the receiver's length is what that parameter
+            // stands for here — `N = 3` for a `[u8; 3]`, which is the whole of what
+            // a call on an array of that length has to know. The element binds as it
+            // does in the fixed-length arm above.
+            Ty::ArrayParam { elem, param } => match actual {
+                Ty::Array { elem: theirs, len } => {
+                    self.match_template_elem(elem, theirs, binds)
+                        && match binds.get_mut(param as usize) {
+                            Some(slot @ None) => {
+                                *slot = Some(Ty::Const(len));
+                                true
+                            }
+                            Some(Some(bound)) => *bound == Ty::Const(len),
+                            None => false,
+                        }
+                }
+                _ => false,
+            },
             // `impl<T> Serialize for [T]` against a receiver of `&[M]`: the
             // element binds the impl's parameter exactly as a vector's does, the
             // same call and not a slice-shaped special case. The mutability has to
@@ -6380,7 +6410,7 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
             // exception — `[T; 2]`, `Vec<T>`, `Option<T>` — because the element
             // binds its parameter the way an ADT's argument does, so the pair is
             // judged by the same match the call site uses.
-            if !matches!(template, Ty::Array { elem, .. } | Ty::Vec { elem } | Ty::Option { elem } if elem.is_open()) {
+            if !matches!(template, Ty::Array { elem, .. } | Ty::Vec { elem } | Ty::Option { elem } if elem.is_open()) && !matches!(template, Ty::ArrayParam { .. }) {
                 return (template == other).then(|| vec![None; params.len()]);
             }
             let mut binds: Vec<Option<Ty>> = vec![None; params.len()];
@@ -6698,11 +6728,18 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
             // whose length is still a parameter becomes a concrete array once the
             // value arrives: this is the one place a length becomes a number.
             Ty::ConstParam(index) => args.get(index as usize).copied(),
-            Ty::ArrayParam { elem, param } => match args.get(param as usize).copied() {
-                Some(Ty::Const(len)) => Some(Ty::Array { elem, len }),
-                Some(Ty::ConstParam(index)) => Some(Ty::ArrayParam { elem, param: index }),
-                _ => Some(ty),
-            },
+            // An array whose length is a parameter: the length folds to the
+            // argument at its slot and the element substitutes like any other, so
+            // `[T; N]` under `[u8, 3]` is `[u8; 3]`. The element was left alone
+            // here, which read `T` back as a parameter of a scope it belonged to.
+            Ty::ArrayParam { elem, param } => {
+                let elem = self.subst_elem(store, elem, args);
+                match args.get(param as usize).copied() {
+                    Some(Ty::Const(len)) => Some(Ty::Array { elem, len }),
+                    Some(Ty::ConstParam(index)) => Some(Ty::ArrayParam { elem, param: index }),
+                    _ => Some(Ty::ArrayParam { elem, param }),
+                }
+            }
             Ty::Adt(def) => {
                 let row = self.instance(def).cloned();
                 match row {
@@ -13848,23 +13885,6 @@ fn reference_pointee(ty: Ty) -> bool {
     )
 }
 
-/// Whether this type is a container the header cannot key a call against even
-/// though its element is one of the enclosing item's parameters: an array whose
-/// length is that parameter (`[A; N]`, which would need one impl to answer for
-/// every length, and nothing here keys a call on a const).
-///
-/// Nothing else is one any more. A vector, an option or a slice of the parameter
-/// has a template arm in [`Resolution::match_template_in`], so a call settles
-/// which impl it means — `impl<T> Serialize for Option<T>` and `impl<T>
-/// Serialize for [T]` are serde's own headers. The slice needed its receiver
-/// spelled as well as its template arm, because a slice's `&self` is the
-/// two-word view (`Ty::Slice`) rather than a reference to a settled self type. A
-/// box never was one: its pointee is a `Ty` row rather than an element, so
-/// `Box<A>` is keyed by `candidate_fits` like any other pointer.
-fn open_container_element(ty: Ty) -> bool {
-    matches!(ty, Ty::ArrayParam { .. })
-}
-
 /// Whether a reference type names a type parameter anywhere inside it: `S<T>` does,
 /// `S<i32>` does not. It is the structural half of the elision rule — the lifetime a
 /// returned borrow has is the one of the reference whose pointee mentions it.
@@ -20106,13 +20126,30 @@ fn register_impl(
         }
         None => return,
     };
-    // `impl<A> Mk for [A; N]`: a trait impl whose self type is an array whose length
-    // is the impl's own const parameter. One block would have to answer for every
-    // length and nothing here keys a call on a const, so the header is refused by
-    // name rather than registered for a call that can never settle it.
-    if trait_def.is_some() && open_container_element(self_ty) {
-        refusal(diags, tree.self_ty_span, &format!("a trait `impl` for {}", res.ty_name(self_ty)));
-        return;
+    // `impl<A, const N: usize> Mk for [A; N]`: a trait impl whose self type is an
+    // array whose length is the impl's own const parameter. It registers like any
+    // other header — `match_template_in`'s array arm binds `N` to the receiver's
+    // length, so a call on `[u8; 3]` settles the impl at `A = u8, N = 3` — and it
+    // is filed as a blanket impl, because no single head covers every length it is
+    // written for.
+    //
+    // A method that *borrows* `self` is the one shape that does not follow when the
+    // element is also the impl's parameter. This build reads `&array` as the slice
+    // view (`&[u8]`), so a `[A; N]` header with `A` open is met by a *slice*
+    // receiver that carries no length — `N` could never be settled — and the call
+    // reached codegen as an internal error (`BUSTY001`). A concrete element keeps
+    // its borrow (`impl<const N: usize> Mk for [u8; N]` answers `&self`) and a
+    // `self` receiver is a value either way, so what is refused, by name, is the
+    // open element under a reference receiver.
+    if trait_def.is_some() && matches!(self_ty, Ty::ArrayParam { elem, .. } if elem.is_open()) {
+        if let Some(method) = tree.methods.iter().find(|method| matches!(method.receiver, Some(receiver) if receiver.kind != ReceiverKind::Value)) {
+            refusal(
+                diags,
+                method.name_span,
+                "a method that borrows `self` on an impl for an array whose element and length are both parameters (`[T; N]`); a `self` receiver is read here",
+            );
+            return;
+        }
     }
     // `impl<K> Carrier<K> for u64`: the header's own type arguments, resolved in
     // the block's parameter scope so `K` is the impl's parameter. A trait that
@@ -21920,6 +21957,9 @@ fn check_coherence(store: &Store, res: &Resolution, diags: &mut Diags) {
         // accepted silently (rustc's E0119) on both the array and the container
         // arms.
         Ty::Array { elem, .. } | Ty::Vec { elem } | Ty::Option { elem } if elem.is_open() => ImplHead::Blanket,
+        // An array whose length is a parameter reaches every length, so no one
+        // nominal head covers the impls written for it.
+        Ty::ArrayParam { .. } => ImplHead::Blanket,
         other => match res.shape_of(other) {
             Some((def, _)) => ImplHead::Nominal(def),
             None => ImplHead::Plain(other),

@@ -19273,9 +19273,8 @@ self.is_place(base)
             return self.unify(ty, self.str_pointee_of(method.self_ty)).is_some();
         }
         let vars: Vec<Ty> = method.impl_params().iter().map(|_| self.fresh_generic(span)).collect();
-        let expected = self.res.subst_shape(&mut *self.store, method.self_ty, &vars);
-        let expected = self.str_pointee_of(expected);
-        if self.unify(ty, expected).is_none() {
+        let mut vars = vars;
+        if !self.impl_shape_meets(method.self_ty, ty, &mut vars) {
             return false;
         }
         let resolved: Vec<Ty> = vars.iter().map(|var| self.settled(*var)).collect();
@@ -19328,6 +19327,37 @@ self.is_place(base)
         }
     }
 
+    /// Whether `receiver` meets an impl's written self type, settling the fresh
+    /// variables made for the impl's parameters.
+    ///
+    /// Every shape but one is the substitution the call site has always made:
+    /// build the header's type with variables at its parameters and unify the
+    /// receiver with it. An array whose *length* is the impl's own const
+    /// parameter — `impl<A, const N: usize> Rep for [A; N]` — has no room for a
+    /// variable there: `Ty::ArrayParam` names a parameter, not an argument, so
+    /// substituting the header leaves the length spelling it was written with and
+    /// no unification can settle `N`. The receiver's own length is what it stands
+    /// for, and the element binds exactly as it does in an array of fixed length.
+    /// Without this the impl registered and no call ever matched it.
+    fn impl_shape_meets(&mut self, self_ty: Ty, receiver: Ty, vars: &mut [Ty]) -> bool {
+        if let (Ty::ArrayParam { elem, param }, Ty::Array { elem: theirs, len }) = (self_ty, self.representative(receiver)) {
+            let elem_ok = match elem {
+                ElemTy::Param(index) => match vars.get(index as usize) {
+                    Some(slot) => self.unify(*slot, theirs.ty(self.store)).is_some(),
+                    None => false,
+                },
+                other => other == theirs,
+            };
+            let len_ok = match vars.get(param as usize) {
+                Some(slot) => self.unify(*slot, Ty::Const(len)).is_some(),
+                None => false,
+            };
+            return elem_ok && len_ok;
+        }
+        let expected = self.res.subst_shape(&mut *self.store, self_ty, vars);
+        let expected = self.str_pointee_of(expected);
+        self.unify(self.str_pointee_of(receiver), expected).is_some()
+    }
     /// Whether this type is a template named without its arguments — `Outer` rather
     /// than `Outer<i64>`. A concrete struct is an `Adt` too, and must not be read as
     /// something with no arguments to settle.
@@ -19403,10 +19433,9 @@ self.is_place(base)
         if let Some(provided) = method.provided.as_deref() {
             let own = method.own_params().len();
             let vars: Vec<Ty> = method.impl_params().iter().map(|_| self.fresh_generic(span)).collect();
+            let mut vars = vars;
             if !self.is_bare_template(self_ty) {
-                let expected = self.res.subst_shape(&mut *self.store, method.self_ty, &vars);
-                let expected = self.str_pointee_of(expected);
-                let _ = self.unify(self.str_pointee_of(self_ty), expected);
+                let _ = self.impl_shape_meets(method.self_ty, self_ty, &mut vars);
             }
             let settled: Vec<Ty> = vars.iter().map(|var| self.settled(*var)).collect();
             let mut inst: Vec<Ty> = provided
@@ -19433,9 +19462,7 @@ self.is_place(base)
             // settled against that same type. Unifying the reference itself would
             // bind the impl's parameter to `&str`, and the bound it carries is then
             // asked of a type the impl was never written for.
-            let expected = self.res.subst_shape(&mut *self.store, method.self_ty, &vars);
-            let expected = self.str_pointee_of(expected);
-            let _ = self.unify(self.str_pointee_of(self_ty), expected);
+            let _ = self.impl_shape_meets(method.self_ty, self_ty, &mut vars);
         }
         vars.extend((0..own).map(|_| self.fresh_generic(span)));
         vars
