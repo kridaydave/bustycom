@@ -416,7 +416,7 @@ pub fn emit(
         Intrinsic::BTreeKeyTake => {
             let (index, _) = value_of(item, &args[1], temps, ir)?;
             let key_ty = map_parts(item, map_ty)?.0;
-            let (ksize, _) = key_shape(key_ty)?;
+            let (ksize, _) = key_shape(item, key_ty)?;
             if ksize as u64 != size_of(item, match dest_ty {
                 Ty::String => Ty::Str,
                 other => other,
