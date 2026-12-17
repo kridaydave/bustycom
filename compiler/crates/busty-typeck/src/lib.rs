@@ -8241,6 +8241,16 @@ impl<'a> Checker<'a> {
         self.field_of_in(ty, field, span, true)
     }
 
+    /// Whether a type's own declaration carries a field — the question rustc's
+    /// field autoderef asks of each layer before it peels one. A type that is not
+    /// a struct or a union answers `false`, which is what makes a reference a
+    /// layer to peel rather than a place to stop at.
+    fn ty_declares_field(&self, ty: Ty, field: &FieldName) -> bool {
+        let Some((def, _)) = self.decompose(self.representative(ty)) else { return false };
+        let Some(adt) = self.adt(def) else { return false };
+        matches!(adt.kind, AdtKind::Struct | AdtKind::Union) && adt.field_index(0, field).is_some()
+    }
+
     /// One field a write names. A union field is the same place either way, but
     /// only reading one is unsafe: a write initialises the bytes and nothing else
     /// reads them, so rustc's E0133 is about reads and borrows alone.
@@ -30832,45 +30842,39 @@ self.is_place(base)
                 let (mut place, base_ty) = self.check_place(base)?;
                 self.refuse_opaque_field(base_ty, field, *field_span)?;
                 let mut base_ty = self.representative(base_ty);
-                base_ty = match base_ty {
-                    Ty::Ref { def, .. } => {
-                        place.projections.push(TProjection::Deref);
-                        Ty::Adt(def)
-                    }
-                    Ty::AppRef { app, .. } => {
-                        place.projections.push(TProjection::Deref);
-                        Ty::App(app)
-                    }
-                    // `r.0` on a `&(u64, u64)`: a tuple behind a reference reads
-                    // through it exactly as a struct behind one does — ryu's
-                    // `mul` argument is `&(u64, u64)` and reads `mul.0`/`mul.1`.
-                    Ty::RefTo { pointee, .. } => match self.store.pointee_of(pointee) {
-                        Some(pointee) => {
-                            place.projections.push(TProjection::Deref);
-                            pointee
-                        }
-                        None => base_ty,
-                    },
-                    // A written `&(u64, u64)` annotation is a `PrimRef` over
-                    // the tuple element: the same one-step walk.
-                    Ty::PrimRef { elem, .. } => {
-                        place.projections.push(TProjection::Deref);
-                        elem.ty(self.store)
-                    }
-                    // `b.x` on a boxed struct reads the field on the heap: the box
-                    // is dereferenced first.
-                    Ty::Box(id) => match self.store.pointee_of(id) {
-                        Some(pointee) => {
-                            place.projections.push(TProjection::Deref);
-                            pointee
-                        }
-                        None => {
-                            self.diags.error(Code::CANNOT_DEREF, expr.span, "type annotations needed: this box names no pointee");
-                            return Err(());
-                        }
-                    },
-                    other => other,
-                };
+                // rustc's field autoderef: a layer that does not declare the field
+                // is peeled and the field read behind it, however many layers there
+                // are. One layer was the whole of it, which made `filter`'s own
+                // `&&Item` parameter — rustc's `FnMut(&Self::Item)` over an item
+                // that is already a reference — an `E0609` on the `&&Arg`.
+                while !self.ty_declares_field(base_ty, field) {
+                    let peeled = match base_ty {
+                        Ty::Ref { def, .. } => Ty::Adt(def),
+                        Ty::AppRef { app, .. } => Ty::App(app),
+                        // `r.0` on a `&(u64, u64)`: a tuple behind a reference reads
+                        // through it exactly as a struct behind one does — ryu's
+                        // `mul` argument is `&(u64, u64)` and reads `mul.0`/`mul.1`.
+                        Ty::RefTo { pointee, .. } => match self.store.pointee_of(pointee) {
+                            Some(pointee) => pointee,
+                            None => break,
+                        },
+                        // A written `&(u64, u64)` annotation is a `PrimRef` over
+                        // the tuple element: the same one-step walk.
+                        Ty::PrimRef { elem, .. } => elem.ty(self.store),
+                        // `b.x` on a boxed struct reads the field on the heap: the box
+                        // is dereferenced first.
+                        Ty::Box(id) => match self.store.pointee_of(id) {
+                            Some(pointee) => pointee,
+                            None => {
+                                self.diags.error(Code::CANNOT_DEREF, expr.span, "type annotations needed: this box names no pointee");
+                                return Err(());
+                            }
+                        },
+                        _ => break,
+                    };
+                    place.projections.push(TProjection::Deref);
+                    base_ty = self.representative(peeled);
+                }
                 if let Some(target) = self.through_smart_pointer(base_ty, field, &mut place.projections) {
                     base_ty = target;
                 }
