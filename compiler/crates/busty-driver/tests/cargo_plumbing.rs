@@ -1286,6 +1286,46 @@ fn a_macro_from_a_dependency_crosses_the_image() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// An `extern crate dep as other;` rename is how a dependent reaches an exported
+/// macro under a second name, and the arms of one of the dependency's macros
+/// invoking a second of its own by bare name resolve in the crate that wrote them
+/// — at item position inside an `impl`, which is `serde_json`'s
+/// `forward_to_deserialize_any!` in one shape.
+#[test]
+fn an_extern_crate_rename_reaches_a_macros_arms_at_impl_item_position() {
+    let dir = scratch("macro-alias");
+    compile_dependency(
+        &dir,
+        "pub fn one() -> u32 { 1 }\n\
+         #[macro_export(local_inner_macros)]\n\
+         macro_rules! forward_methods {\n\
+             ($($name:ident)*) => { $( forward_helper!{ $name } )* };\n\
+         }\n\
+         #[macro_export(local_inner_macros)]\n\
+         macro_rules! forward_helper {\n\
+             ($name:ident) => { forward_body!{ $name } };\n\
+         }\n\
+         #[macro_export]\n\
+         macro_rules! forward_body {\n\
+             ($name:ident) => {\n\
+                 fn $name(&self) -> u32 { self.0 + $crate::one() }\n\
+             };\n\
+         }\n",
+    );
+    let (code, stderr) = compile_dependent(
+        &dir,
+        "extern crate dep as voice;\n\
+         use voice::forward_methods;\n\
+         struct Pair(u32);\n\
+         impl Pair { forward_methods! { left right } }\n\
+         fn main() { let p = Pair(20); println!(\"{} {}\", p.left(), p.right()); }\n",
+    );
+    assert_eq!(code, Some(0), "a rename reaches the macro and its arms expand in the `impl`:\n{stderr}");
+    let output = Command::new(dir.join("out").join("app")).output().expect("the program runs");
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "21 21\n");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A public function whose signature the image cannot spell is a name the
 /// dependency *does* export: a dependent that calls it is told the shape, not that
 /// the function does not exist.
