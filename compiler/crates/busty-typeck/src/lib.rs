@@ -19286,6 +19286,14 @@ self.is_place(base)
                 return Ok(call);
             }
         }
+        // `r.bytes()`: `std::io::Read`'s other provided method, which hands back
+        // the `Bytes<R>` adaptor — the same shape, lowered to the modelled io
+        // module's constructor so the walk that follows is real source.
+        if name == "bytes" && args.is_empty() && type_args.is_empty() {
+            if let Some(call) = self.io_bytes_call(receiver, span, expected)? {
+                return Ok(call);
+            }
+        }
         if name == "unwrap" && args.is_empty() {
             if let Some(call) = self.slice_try_into_unwrap(receiver, span, expected)? {
                 return Ok(call);
@@ -26005,6 +26013,68 @@ self.is_place(base)
             .iter()
             .find(|decl| decl.name == "Write" && self.res.is_floor(self.res.module_of(decl.def)))
             .map(|decl| decl.def)
+    }
+
+    /// The `std::io::Read` this build splices in, by name among the floor's traits.
+    fn io_read_trait(&self) -> Option<DefId> {
+        self.res
+            .traits
+            .iter()
+            .find(|decl| decl.name == "Read" && self.res.is_floor(self.res.module_of(decl.def)))
+            .map(|decl| decl.def)
+    }
+
+    /// `r.bytes()`: `std::io::Read`'s provided adaptor, written as the modelled
+    /// io module's own constructor.
+    ///
+    /// `None` when the receiver is not a reader this build models, so the
+    /// ordinary lookup still reports a name it does not know. A `dyn Read`
+    /// receiver is refused by name rather than written: `bytes` takes `self`, and
+    /// a trait object has no size to take.
+    fn io_bytes_call(
+        &mut self,
+        receiver: &ExprTree,
+        span: Span,
+        expected: Option<Ty>,
+    ) -> Result<Option<TExpr>, ()> {
+        let Some(read_trait) = self.io_read_trait() else { return Ok(None) };
+        let probed = self.probe_rolled_back(|checker| match checker.is_place(receiver) {
+            true => checker.check_place(receiver).map(|(_, ty)| ty),
+            false => checker.check_expr(receiver, None).map(|value| value.ty),
+        });
+        let Ok(probed) = probed else { return Ok(None) };
+        let receiver_ty = self.representative(probed);
+        // An inherent `bytes` on the receiver wins over the trait's adaptor, the
+        // same way an inherent method wins over any trait method at one step.
+        if self.res.candidates(receiver_ty, "bytes").iter().any(|method| method.trait_def.is_none()) {
+            return Ok(None);
+        }
+        match receiver_ty {
+            Ty::Dyn { def, .. } if def == read_trait => {
+                refusal(
+                    self.diags,
+                    span,
+                    "`bytes` on a `dyn Read`: the method takes `self`, and a trait object has no size to take",
+                );
+                return Err(());
+            }
+            // A body's own type parameter promises the instantiation its call
+            // supplies; `IoRead<R>` writes exactly that, `reader.bytes()` at
+            // `R: io::Read`.
+            Ty::Param(_) | Ty::ParamRef { .. } if self.receiver_bound_args(receiver_ty, read_trait).is_some() => {}
+            other if self.res.impl_method(other, read_trait, "read").is_some() => {}
+            _ => return Ok(None),
+        }
+        let call = ExprTree {
+            span,
+            kind: ExprKind::Call(Box::new(CallExpr {
+                callee: vec!["crate".to_owned(), "std".to_owned(), "io".to_owned(), "bytes_of".to_owned()],
+                callee_span: span,
+                type_args: Vec::new(),
+                args: vec![receiver.clone()],
+            })),
+        };
+        Ok(Some(self.check_expr(&call, expected)?))
     }
 
     /// `w.write_all(buf)`: the body `std::io::Write` provides from `write`, read as
