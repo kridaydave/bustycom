@@ -12129,6 +12129,124 @@ self.is_place(base)
         self.comparison_call(op, left_operand, right_operand, span)
     }
 
+    /// A comparison with exactly one side a *place* of a type the crate declares
+    /// and the other a value of that same type: `*self == E::A`,
+    /// `S { x: 1 } == *self`.
+    ///
+    /// rustc's `==` is `PartialEq::eq(&self, &other)`, so both operands are
+    /// borrowed and neither is read as a value. Here the place side is borrowed
+    /// for the reason `text_pair_comparison` borrows a `String`: reading it as a
+    /// value is this build's refusal for a non-`Copy` dereference (`a value read
+    /// through a reference`), on a program rustc compiles. The value side is a
+    /// temporary the comparison lends.
+    ///
+    /// Only a type this crate declares. A number, a slice, a tuple or a
+    /// reference has its own path in the operator table, and a pair of those
+    /// reaching here would be answered by an impl lookup instead. `None` when the
+    /// pair is not that shape, so every other comparison keeps the path it had.
+    fn place_value_comparison(
+        &mut self,
+        op: BinOp,
+        left: &ExprTree,
+        right: &ExprTree,
+        span: Span,
+    ) -> Option<Result<(Ty, TExprKind), ()>> {
+        if self.is_place(left) == self.is_place(right) {
+            return None;
+        }
+        let mark = self.diags.checkpoint();
+        let (place_expr, value_expr) = match self.is_place(left) {
+            true => (left, right),
+            false => (right, left),
+        };
+        let (place, place_ty) = match self.check_place(place_expr) {
+            Ok(found) => found,
+            Err(()) => {
+                self.diags.rewind(mark);
+                return None;
+            }
+        };
+        let declared = self.representative(place_ty);
+        let Ty::Adt(def) = declared else {
+            self.diags.rewind(mark);
+            return None;
+        };
+        // The value side is checked against the place's own type, so a variant
+        // constructor or a struct literal settles on the type the place holds.
+        let value = match self.check_expr(value_expr, Some(Ty::Adt(def))) {
+            Ok(checked) if self.representative(checked.ty) == declared => checked,
+            _ => {
+                self.diags.rewind(mark);
+                return None;
+            }
+        };
+        let (left_operand, right_operand) = match self.is_place(left) {
+            true => (ComparisonOperand::Place(place, place_ty), ComparisonOperand::Value(value, place_ty)),
+            false => (ComparisonOperand::Value(value, place_ty), ComparisonOperand::Place(place, place_ty)),
+        };
+        match self.comparison_call(op, left_operand, right_operand, span) {
+            Some(made) => Some(made),
+            None => {
+                self.diags.rewind(mark);
+                None
+            }
+        }
+    }
+
+    /// A slice compared with a reference to an array of the same element
+    /// (`&input[..] == b"\xef\xbb\xbf"`): the array's reference is unsized into
+    /// the slice it is — the `MakeSlice` a bare `&arr` already builds where a
+    /// `&[T]` is wanted — and the pair is then two slices, answered by the byte
+    /// walk the slice arm has.
+    ///
+    /// `None` when neither side is that pair, where the operand decides nothing
+    /// and the comparison keeps the path it had.
+    fn slice_array_comparison(
+        &mut self,
+        op: BinOp,
+        left: ComparisonOperand,
+        right: ComparisonOperand,
+        span: Span,
+    ) -> Option<Result<(Ty, TExprKind), ()>> {
+        let split = |checker: &Self, ty: Ty| -> Option<(bool, ElemTy)> {
+            match checker.representative(ty) {
+                Ty::Slice { elem, .. } => Some((true, elem)),
+                other => match checker.reference_pointee(other).map(|inner| checker.representative(inner)) {
+                    Some(Ty::Slice { elem, .. }) => Some((true, elem)),
+                    Some(Ty::Array { elem, .. }) => Some((false, elem)),
+                    _ => None,
+                },
+            }
+        };
+        let (left_slice, left_elem) = split(self, left.ty())?;
+        let (right_slice, right_elem) = split(self, right.ty())?;
+        if left_slice == right_slice {
+            return None;
+        }
+        self.unify_elem(left_elem, right_elem)?;
+        let (slice_operand, array_operand) = match left_slice {
+            true => (left, right),
+            false => (right, left),
+        };
+        let slice_ty = self.representative(slice_operand.ty());
+        let array_ty = array_operand.ty();
+        let coerced = match self.coerce(span, slice_ty, array_operand.value(array_ty, span)) {
+            Ok(coerced) => coerced,
+            Err(()) => return Some(Err(())),
+        };
+        let slice = slice_operand.value(slice_ty, span);
+        let (left, right) = match left_slice {
+            true => (slice, coerced),
+            false => (coerced, slice),
+        };
+        self.comparison_call(
+            op,
+            ComparisonOperand::Value(left, slice_ty),
+            ComparisonOperand::Value(right, slice_ty),
+            span,
+        )
+    }
+
     /// The sentence a slice comparison this build cannot answer is refused with,
     /// or `None` when the pair is not that shape.
     ///
@@ -13260,6 +13378,15 @@ self.is_place(base)
             if let Some(made) = self.text_pair_comparison(op, left, right, span) {
                 return made;
             }
+            // A comparison with one side a place of a type the crate declares and
+            // the other a value of that same type — `*self == E::A`. rustc
+            // autorefs both operands, so the place is borrowed and the value is
+            // compared in a temporary of its own; reading the place *as a value*
+            // is what this build refuses (`a value read through a reference`) on
+            // a program rustc compiles.
+            if let Some(made) = self.place_value_comparison(op, left, right, span) {
+                return made;
+            }
         }
         // A comparison reads what it looks at: an operand checked as a value for
         // the shapes below is put back the way it was, so comparing two structs
@@ -13490,6 +13617,22 @@ self.is_place(base)
         // A `Cow<str>` comparison is `Cow`'s own `PartialEq`, not a declared impl
         // this build can call; `comparison_call` answers it from the two views.
         let cow_side = op.is_comparison() && (self.cow_text(left_ty) || self.cow_text(right_ty));
+        // `&[A] == &[A; N]`: rustc's table has `impl<A, B, const N: usize>
+        // PartialEq<[B; N]> for [A]`, so the array's reference is the slice it
+        // unsizes to and the pair is two slices compared element by element. The
+        // pair table below reads the two types as they were written and admits
+        // neither, so the conversion is made here, where the operands are — the
+        // `MakeSlice` a bare `&arr` already builds for `fn f(x: &[T])`.
+        if op.is_comparison() {
+            if let Some(made) = self.slice_array_comparison(
+                op,
+                ComparisonOperand::Value(left.clone(), left_ty),
+                ComparisonOperand::Value(right.clone(), right_ty),
+                span,
+            ) {
+                return made;
+            }
+        }
         if op.is_comparison() && self.comparable_by_impl(left_ty, right_ty) {
             self.restore_read_operands([&left, &right], saved_moves.as_deref());
             // A pair the predicate admits and the lowering does not answer — an
@@ -25808,7 +25951,13 @@ self.is_place(base)
             unreachable!("check_slice_range is called on a range index only")
         };
         let literal = matches!(base.kind, ExprKind::Array { .. } | ExprKind::Repeat { .. } | ExprKind::ByteStr(_));
-        if !literal || mutable {
+        // A base that is not a literal is a *value* — a call's result, most often —
+        // so what it holds decides: `&mut moving(output)[o..]` is csv-core's
+        // reborrow, and the slot below holds the reference the range reads through.
+        if !literal {
+            return self.slice_a_value_by_range(base, index, mutable, span);
+        }
+        if mutable {
             refusal(self.diags, span, "a slice of a temporary value");
             return Err(());
         }
@@ -25926,6 +26075,73 @@ self.is_place(base)
             span,
             kind: TExprKind::SliceRange { base: place, start, end, inclusive: *inclusive, elem },
         })
+    }
+
+    /// `&mut moving(output)[o..]`: a range over a **value** rather than a place.
+    /// csv-core writes `output = &mut moving(output)[o..]` after every write, and a
+    /// call's result is no place for a projection — but it holds the two words a
+    /// slice is, or the one word a reference to one is, so the value takes the slot
+    /// a literal's array takes (`slice_of_a_temporary`) and the range is taken of
+    /// the place it names.
+    ///
+    /// A reference is one `Deref` further in — `moving(output)` answers `&mut
+    /// [u8]` — and the write goes through that word to the caller's buffer, which
+    /// is why a **reference** base may be sliced mutably where a literal's own
+    /// storage may not.
+    fn slice_a_value_by_range(&mut self, base: &ExprTree, index: &ExprTree, mutable: bool, span: Span) -> Result<TExpr, ()> {
+        let ExprKind::Range { start, end, inclusive } = &index.kind else {
+            unreachable!("check_slice_range is called on a range index only")
+        };
+        let value = self.check_expr(base, None)?;
+        let mut stmts: Vec<TStmt> = Vec::new();
+        let (place, elem) = match self.representative(value.ty) {
+            Ty::Array { elem, .. } | Ty::Vec { elem } | Ty::Slice { elem, .. } => {
+                let ty = value.ty;
+                let local = self.fresh_literal_local(ty, span);
+                stmts.push(TStmt::Let { local, init: Some(value) });
+                (TPlace { local, projections: Vec::new() }, elem)
+            }
+            Ty::RefTo { pointee, .. } => {
+                let Some(inner @ (Ty::Array { elem, .. } | Ty::Slice { elem, .. } | Ty::Vec { elem })) =
+                    self.store.pointee_of(pointee).map(|inner| self.representative(inner))
+                else {
+                    refusal(self.diags, span, "a slice of a temporary value");
+                    return Err(());
+                };
+                let ty = value.ty;
+                let local = self.fresh_literal_local(ty, span);
+                stmts.push(TStmt::Let { local, init: Some(value) });
+                let _ = inner;
+                (TPlace { local, projections: vec![TProjection::Deref] }, elem)
+            }
+            other => {
+                refusal(
+                    self.diags,
+                    span,
+                    &format!(
+                        "a slice of a temporary value (an array, a slice, a vector and a reference to one are the values this build slices, and this one is `{}`)",
+                        self.shown(other)
+                    ),
+                );
+                return Err(());
+            }
+        };
+        let usize_ty = Ty::Int(IntTy::Usize);
+        let start = match start {
+            Some(start) => Some(Box::new(self.check_expr(start, Some(usize_ty))?)),
+            None => None,
+        };
+        let end = match end {
+            Some(end) => Some(Box::new(self.check_expr(end, Some(usize_ty))?)),
+            None => None,
+        };
+        let slice_ty = Ty::Slice { elem, mutable };
+        let sliced = TExpr {
+            ty: slice_ty,
+            span,
+            kind: TExprKind::SliceRange { base: place, start, end, inclusive: *inclusive, elem },
+        };
+        Ok(TExpr { ty: slice_ty, span, kind: TExprKind::Block(TBlock { stmts, tail: Some(Box::new(sliced)), ty: slice_ty, diverges: false }) })
     }
 
     /// Declare a `for` loop's binding in a scope of its own, so it is invisible
@@ -35159,8 +35375,13 @@ self.is_place(base)
                 // of the borrow — and this build refuses it by name rather than
                 // give the bindings a second owner, which is the widening this
                 // arm does not carry. A binding, a wildcard and a tuple pointee
-                // all bind what the borrow names and are matched below.
-                if matches!(self.representative(pointee), Ty::Adt(_)) {
+                // all bind what the borrow names and are matched below, so they
+                // are not this refusal's: `for &state in NFA_STATES` binds a
+                // `Copy` enum value out of a table, and the copy is the read the
+                // `is_copy` step below already takes.
+                if matches!(self.representative(pointee), Ty::Adt(_))
+                    && !matches!(**pattern, PatTree::Binding { .. } | PatTree::Wild)
+                {
                     refusal(
                         self.diags,
                         *span,
