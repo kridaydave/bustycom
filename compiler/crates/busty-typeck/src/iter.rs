@@ -56,8 +56,8 @@ const SOURCES: [&str; 2] = ["iter", "into_iter"];
 /// The calls that transform a sequence into another one.
 const ADAPTERS: [&str; 10] = ["map", "filter", "take", "skip", "rev", "enumerate", "zip", "cloned", "copied", "fuse"];
 /// The calls that end a sequence with a value.
-const CONSUMERS: [&str; 11] = [
-    "collect", "count", "sum", "for_each", "last", "next", "find", "fold", "any", "all", "position",
+const CONSUMERS: [&str; 12] = [
+    "collect", "count", "sum", "product", "for_each", "last", "next", "find", "fold", "any", "all", "position",
 ];
 
 /// Where a chain's elements come from.
@@ -212,6 +212,8 @@ enum Ask {
     Count,
     /// Add it.
     Sum,
+    /// Multiply it.
+    Product,
     /// Call this closure with it.
     ForEach(TExpr),
     /// Remember the last one.
@@ -261,6 +263,8 @@ enum Terminal {
     CollectString { out: LocalId },
     Count { n: LocalId },
     Sum { acc: LocalId },
+    /// `product`: the accumulator `sum` carries, multiplied into instead.
+    Product { acc: LocalId },
     ForEach { f: LocalId, f_ty: Ty },
     Last { r: LocalId },
     Next { r: LocalId },
@@ -1262,18 +1266,24 @@ match name.as_str() {
                 // the closure never received. `find`, a few arms down, declares the
                 // same thing.
                 //
-                // An item that is *already* a reference keeps its own type. rustc
-                // declares `&&Item` there, and a parameter of that type cannot read
-                // a field yet: this build's field place walk reads one reference
-                // layer, so `filter(|a| a.required)` over a slice of structs would
-                // be `E0609` on the `&&Arg` — the shape
-                // `expr/iter_chain_borrowed_element.rs` carries. That is its own
-                // unit (it moves `find` too, which declares `&Item` unconditionally);
-                // until it lands, a reference item keeps the declaration it has.
+                // An item that is *already* an address takes one more layer, as
+                // rustc declares `&&Item`: `|x| **x % 2 == 1` over an `iter()`'s
+                // `&i32` is the same two dereferences it is under rustc. That holds
+                // for an address the chain carries as a *value* in a slot — a
+                // scalar's, which is `Ty::PrimRef`.
+                //
+                // An address of an aggregate is the element's own storage (#815),
+                // and there is no slot holding that address for a `&&Item` to point
+                // at: declaring one hands the predicate the address as though it
+                // were the value, and `filter(|a| a.required)` then keeps nothing
+                // where rustc keeps one. That shape keeps the declaration it has
+                // until the chain lowers a second layer for itself.
                 let item = chain.elem();
-                let param = match item.ty(self.store).is_reference() {
-                    true => item.ty(self.store),
-                    false => reference_to(self.store, item, false),
+                let item_ty = item.ty(self.store);
+                let param = match item_ty {
+                    Ty::PrimRef { .. } => reference_to(self.store, item, false),
+                    other if other.is_reference() => other,
+                    _ => reference_to(self.store, item, false),
                 };
                 let want = FnSig { unsafety: false, params: vec![param], ret: Ty::Bool };
                 let (f, _) = self.iter_closure(&args[0], &want, None, span)?;
@@ -1704,6 +1714,25 @@ match name.as_str() {
 
                 self.chain_block(chain, Ask::Sum, span, expected)
             }
+            "product" => {
+                self.iter_no_args(args, span)?;
+                // `product` is `sum`'s sibling: rustc's `Product<&i64> for i64`
+                // multiplies the number behind the item, and the answer is the
+                // number's own type. The seed is `1`, which is where the two
+                // reductions part company — a caller that multiplied from zero
+                // would answer zero for every sequence.
+                let multiplied = self.behind(chain.elem());
+                if !self.representative(multiplied.ty(self.store)).is_numeric() {
+                    refusal(
+                        self.diags,
+                        span,
+                        &format!("a `product` of `{}`: this build multiplies numbers and has no `Product` trait", self.shown(multiplied.ty(self.store))),
+                    );
+                    return Err(());
+                }
+
+                self.chain_block(chain, Ask::Product, span, expected)
+            }
             "for_each" => {
                 if args.len() != 1 {
                     self.diags.error(
@@ -1859,7 +1888,7 @@ match name.as_str() {
             let item = chain.elem().ty(self.store);
             let target = match (want, &ask) {
                 (Ty::Vec { elem }, Ask::Collect) => Some(elem.ty(self.store)),
-                (Ty::Int(_) | Ty::Float(_), Ask::Sum) => Some(want),
+                (Ty::Int(_) | Ty::Float(_), Ask::Sum | Ask::Product) => Some(want),
                 _ => None,
             };
             // `iter().sum::<i64>()` adds the values *behind* the items: rustc's
@@ -1867,7 +1896,7 @@ match name.as_str() {
             // sequence has, so the demand settles the pointee rather than the
             // reference.
             let item = match ask {
-                Ask::Sum => self.behind(chain.elem()).ty(self.store),
+                Ask::Sum | Ask::Product => self.behind(chain.elem()).ty(self.store),
                 _ => item,
             };
             if let Some(target) = target {
@@ -2036,14 +2065,24 @@ match name.as_str() {
                 block.push(TStmt::Let { local: n, init: Some(int(0, usize_ty(), span)) });
                 (Terminal::Count { n }, usize_ty())
             }
-            Ask::Sum => {
+            Ask::Sum | Ask::Product => {
                 // `iter().sum()` adds the values behind the items: rustc's
                 // `Sum<&i64>` takes the reference and adds the number, and the
                 // answer is the number's own type rather than the reference's.
+                // `product` is the same shape one operator over, seeded at `1`
+                // rather than `0`.
                 let summed = self.behind(item).ty(self.store);
                 let acc = self.mint(summed, true, span);
-                block.push(TStmt::Let { local: acc, init: Some(zero(summed, span)) });
-                (Terminal::Sum { acc }, summed)
+                let seed = match ask {
+                    Ask::Product => one(summed, span),
+                    _ => zero(summed, span),
+                };
+                block.push(TStmt::Let { local: acc, init: Some(seed) });
+                let terminal = match ask {
+                    Ask::Product => Terminal::Product { acc },
+                    _ => Terminal::Sum { acc },
+                };
+                (terminal, summed)
             }
             Ask::ForEach(f) => {
                 let f_ty = f.ty;
@@ -2114,7 +2153,7 @@ match name.as_str() {
                 let result = match terminal {
                     Terminal::Collect { out } | Terminal::CollectString { out } => *out,
                     Terminal::Count { n } => *n,
-                    Terminal::Sum { acc } => *acc,
+                    Terminal::Sum { acc } | Terminal::Product { acc } => *acc,
                     Terminal::Fold { acc, .. } => *acc,
                     Terminal::Last { r } | Terminal::Next { r } | Terminal::Find { r, .. } => *r,
                     Terminal::Any { r, .. } | Terminal::All { r, .. } | Terminal::Position { r, .. } => *r,
@@ -2465,6 +2504,18 @@ match name.as_str() {
                 };
                 let sum = add(read(*acc, acc_ty, span), summed, span);
                 body.push(assign(*acc, sum, span));
+            }
+            Terminal::Product { acc } => {
+                // The same dereference `sum` makes: rustc's `Product<&i64>` reads
+                // the number behind the address, and multiplying the address
+                // would answer a place in this process's memory.
+                let acc_ty = self.locals[*acc as usize].ty;
+                let multiplied = match cur_ty.is_reference() {
+                    true => TExpr { ty: acc_ty, span, kind: TExprKind::Deref(Box::new(value)) },
+                    false => value,
+                };
+                let product = mul(read(*acc, acc_ty, span), multiplied, span);
+                body.push(assign(*acc, product, span));
             }
             Terminal::ForEach { f, f_ty } => {
                 let arg = self.closure_item(*f_ty, cur, cur_ty, span);
@@ -2820,6 +2871,18 @@ fn some(value: TExpr, elem: ElemTy, span: Span) -> TExpr {
 
 fn vec_new(elem: ElemTy, span: Span) -> TExpr {
     TExpr { ty: Ty::Vec { elem }, span, kind: TExprKind::VecNew { elem, capacity: None } }
+}
+
+fn one(ty: Ty, span: Span) -> TExpr {
+    match ty {
+        Ty::Float(_) => TExpr { ty, span, kind: TExprKind::Float(1.0) },
+        _ => int(1, ty, span),
+    }
+}
+
+fn mul(left: TExpr, right: TExpr, span: Span) -> TExpr {
+    let ty = left.ty;
+    TExpr { ty, span, kind: TExprKind::Binary(BinOp::Mul, Box::new(left), Box::new(right)) }
 }
 
 fn add(left: TExpr, right: TExpr, span: Span) -> TExpr {
