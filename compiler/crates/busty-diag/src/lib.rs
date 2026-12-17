@@ -340,6 +340,10 @@ impl Code {
     pub const TRAIT_NOT_FOUND: Code = Code("E0405");
     /// An applied type whose argument count is not the declaration's.
     pub const GENERIC_ARGS: Code = Code("E0107");
+    /// Type arguments written on something that is not a generic item: rustc's
+    /// `type arguments are not allowed on local variable`, for `let f = 3;` then
+    /// `f::<u8>` read, borrowed or called.
+    pub const TYPE_ARGS_ON_A_LOCAL: Code = Code("E0109");
     /// `Self` written where there is no impl or trait to resolve it against.
     pub const SELF_OUTSIDE_IMPL: Code = Code("E0411");
     /// An `impl` that does not provide every item its trait declares.
