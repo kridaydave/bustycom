@@ -942,6 +942,32 @@ pub fn build(store: &Store, res: &Resolution, checked: &CheckedBody, body: BodyI
     let temp_releases = builder.temp_releases.clone();
     let release_cursors = builder.release_cursors.clone();
     let mut mir = builder.mir;
+    // A release cursor starts at "nothing has left this vector" on every path,
+    // not only on the paths that reach the release: a panic before the release's
+    // own store runs walks the frame, and a cursor read from whatever the frame
+    // held would free the elements from an index nobody chose. Zero is the whole
+    // vector, which is the answer for a walk that never took an element — and the
+    // cursor is a temporary of this body, so the entry block is where every path
+    // through it starts.
+    let usize_ty = Ty::Int(IntTy::Usize);
+    for (offset, (_, cursor)) in release_cursors.iter().enumerate() {
+        mir.blocks[0].statements.insert(
+            offset,
+            Statement::Assign(*cursor, Rvalue::Use(Operand::Int(0, usize_ty))),
+        );
+    }
+    // A panic site is a statement's *index*, so the stores just spliced in front of
+    // the entry block move every site that block holds. The rows are the reader's
+    // `file:line:col`, and one left pointing at its old index names the statement
+    // that now sits there instead — or nothing at all.
+    if !release_cursors.is_empty() {
+        let spliced = release_cursors.len() as u32;
+        for site in &mut mir.panics {
+            if site.block == 0 {
+                site.stmt += spliced;
+            }
+        }
+    }
     // A `main` returning `Result<(), E>` hands that value to the report that ends
     // the program — rustc's `Termination` — so every path out of the body leaves
     // through it, the explicit `return`s and the `?`s as well as the end. The
@@ -1746,6 +1772,59 @@ impl Builder<'_> {
         Operand::Copy(value)
     }
 
+    /// Note on `refused` whether a sink's own `write_str` answered `Err`.
+    ///
+    /// The `Err` variant is the one the result enum declares, found by name the
+    /// way [`Self::note_fmt_result`] finds it. A sink whose answers this build
+    /// does not model leaves the flag alone, which is the `Ok` the writes were
+    /// assumed to be.
+    fn mark_sink_refused(&mut self, result: Local, ret: Ty, refused: Local) {
+        let Ty::Adt(def) = ret else { return };
+        let Some(err) = self.res.adt(def).and_then(|adt| adt.variants.iter().position(|variant| variant.name == "Err")).map(|tag| tag as u32) else {
+            return;
+        };
+        let tag = self.temp(Ty::Int(IntTy::I32));
+        self.assign(tag, Rvalue::Discriminant(Place { local: result, projections: Vec::new() }));
+        let failed = self.temp(Ty::Bool);
+        self.assign(failed, Rvalue::Binary(BinOp::Eq, Operand::Copy(tag), Operand::Int(i128::from(err), Ty::Int(IntTy::I32))));
+        let set = self.new_block();
+        let join = self.new_block();
+        self.terminate(Terminator::Switch { cond: Operand::Copy(failed), then_bb: set, else_bb: join });
+        self.switch_to(set);
+        self.assign(refused, Rvalue::Use(Operand::Bool(true)));
+        self.terminate(Terminator::Goto(join));
+        self.switch_to(join);
+    }
+
+    /// The `fmt::Result` a sink's pieces answer: `Ok(())` when none refused, and
+    /// the enum's own `Err` variant when one did — the answer rustc's `write!`
+    /// hands back, since `write!` *is* `write_fmt` there.
+    fn fmt_result(&mut self, ty: Ty, refused: Local) -> Operand {
+        let (ok, err) = match ty {
+            Ty::Adt(def) => match self.res.adt(def) {
+                Some(adt) => (
+                    adt.variants.iter().position(|variant| variant.name == "Ok").unwrap_or(0) as u32,
+                    adt.variants.iter().position(|variant| variant.name == "Err").unwrap_or(0) as u32,
+                ),
+                None => (0, 0),
+            },
+            _ => (0, 0),
+        };
+        let value = self.temp(ty);
+        let refused_bb = self.new_block();
+        let ok_bb = self.new_block();
+        let join = self.new_block();
+        self.terminate(Terminator::Switch { cond: Operand::Copy(refused), then_bb: refused_bb, else_bb: ok_bb });
+        self.switch_to(refused_bb);
+        self.assign(value, Rvalue::Aggregate { variant: Some(err), fields: vec![Operand::Unit] });
+        self.terminate(Terminator::Goto(join));
+        self.switch_to(ok_bb);
+        self.assign(value, Rvalue::Aggregate { variant: Some(ok), fields: vec![Operand::Unit] });
+        self.terminate(Terminator::Goto(join));
+        self.switch_to(join);
+        Operand::Copy(value)
+    }
+
     /// A `&mut Formatter` over a sink of this expression's own: `kind` 0 is the
     /// in-memory buffer `format!` takes its text from, 1 stdout and 2 stderr.
     fn open_sink(&mut self, kind: i64, formatter: Ty) -> Result<Operand, ()> {
@@ -1793,6 +1872,13 @@ impl Builder<'_> {
                     Operand::Copy(reference)
                 }
             };
+            // Whether any piece's `write_str` answered `Err`. The pieces are still
+            // written in full — this build's `Arguments` is one string per piece
+            // rather than rustc's piece-at-a-time adapter, which the corpus README
+            // names — but the *answer* is rustc's: a refused sink makes `write!`
+            // `Err`, and a caller that branches on it reads the truth.
+            let refused = self.temp(Ty::Bool);
+            self.assign(refused, Rvalue::Use(Operand::Bool(false)));
             for part in parts {
                 let buffer = self.open_sink(0, *formatter)?;
                 self.lower_parts(buffer, std::slice::from_ref(part), &mut pending)?;
@@ -1805,8 +1891,9 @@ impl Builder<'_> {
                     result,
                     Rvalue::Call { callee: Callee::Func(*write_str), args: vec![sink.clone(), Operand::Copy(view)] },
                 );
+                self.mark_sink_refused(result, expr.ty, refused);
             }
-            let value = self.fmt_ok(expr.ty);
+            let value = self.fmt_result(expr.ty, refused);
             for drop in pending.into_iter().rev() {
                 match drop {
                     PendingDrop::Value(local) => self.emit(Statement::Drop(Place { local, projections: Vec::new() })),
@@ -3114,6 +3201,13 @@ impl Builder<'_> {
                 let right = self.lower_expr(right)?;
                 let temp = self.temp(expr.ty);
                 self.assign(temp, Rvalue::Binary(*op, left, right));
+                // An integer division or remainder is checked at run time, and the
+                // frame rustc writes names the expression that failed: rustc points
+                // at the binary expression's own start, so that is the span
+                // recorded. A float division is `fdiv` and is never a check.
+                if matches!(op, BinOp::Div | BinOp::Rem) && matches!(expr.ty, Ty::Int(_)) {
+                    self.panics_at(expr.span);
+                }
                 Ok(Operand::Copy(temp))
             }
             TExprKind::Call { callee, args, .. } => {
@@ -3465,6 +3559,28 @@ impl Builder<'_> {
             // `o.as_ref()`: the tag and the payload's address, read where the
             // option already lives. The checker has promised a place, so no copy
             // of the option is made and nothing it owns changes hands.
+            // `o.as_ref()` where the option is a field of a reference the
+            // expression produced: the reference gets a local of its own — the
+            // storage it names belongs to whoever answered it, so nothing but the
+            // word is held here — and the payload's address is read through it.
+            TExprKind::OptionAsRefThrough { base, projections } => {
+                let value = self.lower_expr(base)?;
+                let slot = self.temp(base.ty);
+                self.assign(slot, Rvalue::Use(value));
+                let place = Place {
+                    local: slot,
+                    projections: projections
+                        .iter()
+                        .map(|projection| match projection {
+                            TProjection::Deref => Projection::Deref,
+                            TProjection::Field(index) => Projection::Field(*index),
+                        })
+                        .collect(),
+                };
+                let out = self.temp(expr.ty);
+                self.assign(out, Rvalue::OptionAsRef(place));
+                Ok(Operand::Copy(out))
+            }
             TExprKind::OptionAsRef { place } => {
                 let out = self.temp(expr.ty);
                 self.assign(out, Rvalue::OptionAsRef(self.place(place)));
@@ -3983,6 +4099,50 @@ impl Builder<'_> {
                 self.assign(temp, Rvalue::Borrow(Place { local: slot, projections: Vec::new() }));
                 Ok(Operand::Copy(temp))
             }
+            // The same slot as `TempRef`, but a slot the enclosing **block** owns
+            // rather than the statement: a `let` initialiser's borrow keeps the
+            // temporary alive as long as the binding (rustc's temporary-lifetime
+            // extension), and the read happens after the call that built it has
+            // returned. Registering it on the scope drops it where the block ends,
+            // after the binding, exactly where rustc's temporary dies.
+            TExprKind::TempExtRef { value, shape, mutable: _ } => {
+                let inner_ty = value.ty;
+                let lowered = self.lower_expr(value)?;
+                let slot = self.temp(inner_ty);
+                self.assign(slot, Rvalue::Use(lowered));
+                if releases_on_drop(self.store, inner_ty) {
+                    self.set_flag(slot, true);
+                    if let Some(scope) = self.scopes.last_mut() {
+                        scope.locals.push(slot);
+                    }
+                }
+                let place = Place { local: slot, projections: Vec::new() };
+                // A slot retyped as a slice (`let s: &[i64] = &[3, 9, 4];`): the
+                // slice's two words are made from the slot, as a bare `&arr` makes
+                // them, rather than borrowing the array thin.
+                if let (Ty::Slice { elem, .. }, Ty::Array { len, .. }) = (expr.ty, inner_ty) {
+                    if matches!(shape, busty_typeck::TempShape::Whole) {
+                        let made = self.temp(expr.ty);
+                        self.assign(made, Rvalue::MakeSlice { place, elem, len });
+                        return Ok(Operand::Copy(made));
+                    }
+                }
+                let temp = self.temp(expr.ty);
+                let borrowed = match shape {
+                    busty_typeck::TempShape::Whole => Rvalue::Borrow(place),
+                    busty_typeck::TempShape::Field(index) => {
+                        Rvalue::Borrow(Place { local: slot, projections: vec![Projection::Field(*index)] })
+                    }
+                    // Bounds checked where the borrow is taken, exactly as a
+                    // borrow of an indexed place is.
+                    busty_typeck::TempShape::Element(index) => {
+                        let index = self.lower_expr(index)?;
+                        Rvalue::ElementRef { base: place, index }
+                    }
+                };
+                self.assign(temp, borrowed);
+                Ok(Operand::Copy(temp))
+            }
             TExprKind::SliceGet { base, index, checked, .. } => {
                 let place = self.place(base);
                 let index = self.lower_expr(index)?;
@@ -4159,6 +4319,30 @@ impl Builder<'_> {
                 // end of the enclosing statement, which is where rustc releases
                 // it — after the arms of a `match` on the copied field have run,
                 // not before them. The read only copied the field out.
+                if owns_something(self.store, base.ty) {
+                    self.defer_temp_drop(temp);
+                }
+                Ok(Operand::Copy(dest))
+            }
+            // A field moved out of a temporary. The base gets a local of its own —
+            // rustc's model is that every `f().field` reads a place of the
+            // temporary anyway — the field is read out of it, and the slot it left
+            // is emptied so the temporary's own release at the end of the statement
+            // finds nothing to free there. `deref` is the box's one projection: the
+            // field is the pointee's, behind the address the box holds.
+            TExprKind::FieldMove { base, deref, index } => {
+                let value = self.lower_expr(base)?;
+                let temp = self.temp(base.ty);
+                self.assign(temp, Rvalue::Use(value));
+                let mut projections = Vec::new();
+                if *deref {
+                    projections.push(Projection::Deref);
+                }
+                projections.push(Projection::Field(*index));
+                let source = Place { local: temp, projections };
+                let dest = self.temp(expr.ty);
+                self.assign(dest, Rvalue::Read(source.clone()));
+                self.emit(Statement::Inert(source));
                 if owns_something(self.store, base.ty) {
                     self.defer_temp_drop(temp);
                 }
@@ -4700,7 +4884,8 @@ impl Builder<'_> {
             }
             TExprKind::TryOption { operand } => self.lower_try_option(expr, operand),
             TExprKind::Ok { value } => self.lower_result_ok(expr, value),
-            TExprKind::OptionUnwrap { value } => self.lower_option_unwrap(expr, value),
+            TExprKind::OptionUnwrap { value } => self.lower_option_unwrap(expr, value, None),
+            TExprKind::OptionExpect { value, message } => self.lower_option_unwrap(expr, value, Some(message)),
             TExprKind::OptionUnwrapUnchecked { value } => self.lower_option_unwrap_unchecked(expr, value),
             TExprKind::ResultUnwrapUnchecked { value } => self.lower_result_unwrap_unchecked(expr, value),
             TExprKind::OptionEq { left, right, negated } => self.lower_option_eq(expr, left, right, *negated),
@@ -5368,7 +5553,7 @@ impl Builder<'_> {
     /// this body — the point of the operator.
     /// `o.unwrap()`: the payload, or the panic rustc ends the program with. The
     /// payload is read only on the path that proved the tag is set.
-    fn lower_option_unwrap(&mut self, expr: &TExpr, value: &TExpr) -> Result<Operand, ()> {
+    fn lower_option_unwrap(&mut self, expr: &TExpr, value: &TExpr, message: Option<&str>) -> Result<Operand, ()> {
         let held = self.lower_expr(value)?;
         let local = self.materialise(held, value.ty);
         let set = self.temp(Ty::Bool);
@@ -5383,7 +5568,13 @@ impl Builder<'_> {
 
         self.switch_to(none_bb);
         let index = self.mir.literals.len() as u32;
-        self.mir.literals.push(Literal::text("called `Option::unwrap()` on a `None` value"));
+        // rustc's text for the two is one sentence with the payload's name in it;
+        // an `expect` appends the message the program wrote.
+        let text = match message {
+            Some(message) => format!("called `Option::expect()` on a `None` value: {message}"),
+            None => "called `Option::unwrap()` on a `None` value".to_owned(),
+        };
+        self.mir.literals.push(Literal::text(&text));
         let gone = self.temp(Ty::Unit);
         self.assign(gone, Rvalue::Call { callee: Callee::Panic(index), args: Vec::new() });
         self.panics_at(expr.span);
@@ -8884,6 +9075,41 @@ mod tests {
             refusals > 0,
             "every candidate receiver lowers now, so this fixture exercises nothing: give it a shape the lowerer still refuses"
         );
+    }
+
+    /// A vector binding's release cursor starts at "nothing has left this vector"
+    /// on *every* path through the body, not only on the path that reaches the
+    /// release. The entry block writes that zero before anything else runs, so a
+    /// panic earlier in the body walks a cursor that was never advanced rather
+    /// than whatever the slot held — a garbage index frees the elements from the
+    /// wrong place, and a second free of the buffer is the shape it takes.
+    #[test]
+    fn a_release_cursor_starts_at_zero_on_every_path() {
+        let (store, res) = empty_crate();
+        let elem = ElemTy::Int(IntTy::I64);
+        let vec_ty = Ty::Vec { elem };
+        let binding = TStmt::Let {
+            local: 0,
+            init: Some(TExpr { ty: vec_ty, span: Span::DUMMY, kind: TExprKind::VecNew { elem, capacity: None } }),
+        };
+        let mut checked = body_with(Some(binding), Ty::Unit);
+        // The binding's declared type is what makes its release a vector's, and the
+        // fixture's receiver is a unit: the local is rewritten rather than the
+        // whole body.
+        checked.locals[0] = local("v", vec_ty);
+        let mut diags = Diags::new();
+        let mir = build(&store, &res, &checked, checked.body, &mut diags).expect("a vector binding lowers");
+        assert_eq!(diags.errors(), 0, "{:?}", diags.items());
+        let cursors: Vec<Local> = mir.unwind.iter().filter_map(|entry| entry.from).collect();
+        assert!(!cursors.is_empty(), "the vector binding has a release, so its cursor is in the plan: {:#?}", mir.unwind);
+        for cursor in cursors {
+            let first = mir.blocks.first().and_then(|block| block.statements.first());
+            let zeroed = match first {
+                Some(Statement::Assign(local, Rvalue::Use(Operand::Int(0, _)))) => *local == cursor,
+                _ => false,
+            };
+            assert!(zeroed, "the entry block starts the cursor at zero, and here it starts with {first:?}");
+        }
     }
 
     /// The same body without the statement lowers: the refusal above is the

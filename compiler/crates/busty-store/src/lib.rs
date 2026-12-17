@@ -2913,9 +2913,15 @@ pub struct VTableRow {
     /// The trait the object's type named (`dyn Trait`'s `Trait`), which is what
     /// a reader asking "which trait is this a table of" wants.
     pub trait_def: DefId,
-    /// The concrete type the table is for: a struct or an enum this crate
-    /// declares. It is the type whose glue slot 0 runs.
-    pub concrete: DefId,
+    /// The concrete type the table is for — the pointee behind the borrow that
+    /// was unsized into the object. It is the type whose glue slot 0 runs.
+    ///
+    /// It is a [`Ty`] rather than a [`DefId`] because the borrows that reach an
+    /// object are not all of a struct this crate declares: `&mut String` is
+    /// `Ty::String` behind a [`Ty::RefTo`], a primitive is `Ty::Int` behind a
+    /// [`Ty::PrimRef`], and the impl the entries name is looked up by head like
+    /// any other (`impl fmt::Write for String` is a row this build carries).
+    pub concrete: Ty,
     /// One entry per flattened method, in vtable order: the trait's own methods
     /// in declaration order, then each supertrait's depth first, in the order
     /// its bound was written. Each entry is the impl's method instantiated at

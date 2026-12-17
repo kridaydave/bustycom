@@ -340,6 +340,10 @@ impl Code {
     pub const TRAIT_NOT_FOUND: Code = Code("E0405");
     /// An applied type whose argument count is not the declaration's.
     pub const GENERIC_ARGS: Code = Code("E0107");
+    /// Type arguments written on something that is not a generic item: rustc's
+    /// `type arguments are not allowed on local variable`, for `let f = 3;` then
+    /// `f::<u8>` read, borrowed or called.
+    pub const TYPE_ARGS_ON_A_LOCAL: Code = Code("E0109");
     /// `Self` written where there is no impl or trait to resolve it against.
     pub const SELF_OUTSIDE_IMPL: Code = Code("E0411");
     /// An `impl` that does not provide every item its trait declares.
@@ -463,6 +467,11 @@ impl Code {
     /// borrow checker, so the one shape it knows is the one it emits code for that
     /// cannot survive: a vector written while a slice of its buffer is being read.
     pub const BORROW_CONFLICT: Code = Code("E0502");
+    /// A second mutable borrow of a value one live `&mut` walk already holds:
+    /// rustc's E0499, "cannot borrow `v` as mutable more than once at a time". The
+    /// shape is the one a loop's exclusive borrow reaches — `for x in &mut v { v.push(…) }`
+    /// — where the shared walk's `push` is [`Self::BORROW_CONFLICT`].
+    pub const BORROW_TWICE: Code = Code("E0499");
     /// A value used after it was moved into something else.
     pub const USE_OF_MOVED: Code = Code("E0382");
     /// A binding read before any assignment could have put a value in it: the
