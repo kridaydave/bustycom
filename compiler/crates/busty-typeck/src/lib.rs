@@ -205,9 +205,8 @@ const UNIMPLEMENTED_OPTION_METHODS: [&str; 16] = [
     "copied",
 ];
 
-const UNIMPLEMENTED_VEC_METHODS: [&str; 10] = [
+const UNIMPLEMENTED_VEC_METHODS: [&str; 9] = [
     "resize",
-    "drain",
     "split_off",
     "get_mut",
     "as_mut_slice",
@@ -18848,6 +18847,100 @@ self.is_place(base)
                         let len = self.check_expr(&args[0], Some(Ty::Int(IntTy::Usize)))?;
                         let len = self.coerce(span, Ty::Int(IntTy::Usize), len)?;
                         return Ok(TExpr { ty: Ty::Unit, span, kind: TExprKind::VecTruncate { base: place, len: Box::new(len), elem } });
+                    }
+                    // `v.drain(range)`: rustc hands back a `Drain` that takes the
+                    // elements out of the range as it is walked; this build's
+                    // iterator model is the sequence a chain materialises, so the
+                    // drain is that materialisation written where the call is — a
+                    // vector built by taking the range's front out of `v` one
+                    // element at a time. That is the same buffer, in the same order,
+                    // that a `collect`/`for` over the `Drain` reads, and `v` is left
+                    // holding everything outside the range.
+                    "drain" => {
+                        writer(self)?;
+                        let usize_ty = Ty::Int(IntTy::Usize);
+                        let length = || TExpr {
+                            ty: usize_ty,
+                            span,
+                            kind: TExprKind::Len(Box::new(through(&place, receiver_expr.ty))),
+                        };
+                        let (start, end) = match &args[0].kind {
+                            ExprKind::Range { start, end, inclusive } => {
+                                let start = match start {
+                                    Some(start) => {
+                                        let start = self.check_expr(start, Some(usize_ty))?;
+                                        self.coerce(span, usize_ty, start)?
+                                    }
+                                    None => TExpr { ty: usize_ty, span, kind: TExprKind::Int(0) },
+                                };
+                                let end = match end {
+                                    Some(end) => {
+                                        let end = self.check_expr(end, Some(usize_ty))?;
+                                        let end = self.coerce(span, usize_ty, end)?;
+                                        // `drain(1..=3)` takes the three elements, so
+                                        // the walk's end is one past the last.
+                                        match inclusive {
+                                            true => TExpr {
+                                                ty: usize_ty,
+                                                span,
+                                                kind: TExprKind::Binary(BinOp::Add, Box::new(end), Box::new(TExpr { ty: usize_ty, span, kind: TExprKind::Int(1) })),
+                                            },
+                                            false => end,
+                                        }
+                                    }
+                                    None => length(),
+                                };
+                                (start, end)
+                            }
+                            _ => {
+                                refusal(
+                                    self.diags,
+                                    span,
+                                    "a `drain` of a range this build does not read here (write the range where the call is: `v.drain(1..3)`)",
+                                );
+                                return Err(());
+                            }
+                        };
+                        let taken_ty = receiver_expr.ty;
+                        let taken = self.mint(taken_ty, false, span);
+                        let mut stmts = vec![TStmt::Let { local: taken, init: Some(TExpr { ty: taken_ty, span, kind: TExprKind::VecNew { elem, capacity: None } }) }];
+                        let stepped = self.mint(usize_ty, false, span);
+                        let removed = TExpr {
+                            ty: elem.ty(self.store),
+                            span,
+                            kind: TExprKind::VecRemove { base: place.clone(), index: Box::new(start.clone()), elem },
+                        };
+                        let push = TExpr {
+                            ty: Ty::Unit,
+                            span,
+                            kind: TExprKind::VecPush { base: TPlace { local: taken, projections: Vec::new() }, value: Box::new(removed) },
+                        };
+                        stmts.push(TStmt::Expr(TExpr {
+                            ty: Ty::Unit,
+                            span,
+                            kind: TExprKind::ForRange {
+                                label: None,
+                                var: stepped,
+                                start: Box::new(start),
+                                end: Box::new(end),
+                                inclusive: false,
+                                reversed: false,
+                                body: TBlock { stmts: vec![TStmt::Expr(push)], tail: None, ty: Ty::Unit, diverges: false },
+                            },
+                        }));
+                        // The block's tail is this local, so its buffer leaves with
+                        // the value: the frame must not free it a second time.
+                        self.locals[taken as usize].moved = true;
+                        return Ok(TExpr {
+                            ty: taken_ty,
+                            span,
+                            kind: TExprKind::Block(TBlock {
+                                stmts,
+                                tail: Some(Box::new(TExpr { ty: taken_ty, span, kind: TExprKind::Move { place: TPlace { local: taken, projections: Vec::new() } } })),
+                                ty: taken_ty,
+                                diverges: false,
+                            }),
+                        });
                     }
                     // `v.dedup()` compares neighbours, so it needs the element's
                     // equality. The kinds this build's `v == w` already compares
