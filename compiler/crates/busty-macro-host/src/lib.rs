@@ -68,6 +68,35 @@ pub const DECLS_SYMBOL_PREFIX: &str = "__rustc_proc_macro_decls_";
 pub const BUSTC_DECLS_MARKER: &str = "__busty_proc_macro_decls_v1__";
 pub const BUSTC_DECLS_END: &str = ".end";
 
+/// The three symbols a `bustc`-built proc-macro dylib exports for an expansion, and
+/// the words an answer can carry instead of a length.
+///
+/// A `bustc` dylib speaks no `proc_macro` bridge (`DECLS_SYMBOL_PREFIX` is rustc's
+/// client ABI and this compiler does not implement it), so it carries the
+/// declaration table above for *what* it declares and these three functions for
+/// *how* one is expanded:
+///
+/// - `BUSTC_PUT_SYMBOL`, `fn(usize, usize) -> usize`: store one byte of the pending
+///   request at an index — the derive's name first, then the item's tokens;
+/// - `BUSTC_EXPAND_SYMBOL`, `fn(usize, usize) -> usize`: expand the derive named by
+///   the request's first `usize` bytes over the `usize` bytes after it, answering
+///   the length of the output token text or one of the sentinels below;
+/// - `BUSTC_ANSWER_SYMBOL`, `fn(usize) -> usize`: the byte at an index of that
+///   output, `0` past its end.
+///
+/// Every position is a `usize` because the compiler that generates these functions
+/// refuses `extern "C"` functions: the ABI is `bustc`'s own, scalar-only by
+/// construction. Bytes cross one call at a time in both directions rather than as a
+/// pointer, which keeps every buffer on one allocator's side of the boundary. The
+/// spellings are one definition in `busty_driver::prelude`, and a test in that
+/// crate holds them equal to these.
+pub const BUSTC_PUT_SYMBOL: &str = "busty_proc_macro_put_v1";
+pub const BUSTC_EXPAND_SYMBOL: &str = "busty_proc_macro_expand_v1";
+pub const BUSTC_ANSWER_SYMBOL: &str = "busty_proc_macro_answer_v1";
+pub const BUSTC_NO_SUCH_MACRO: usize = usize::MAX;
+pub const BUSTC_BAD_INPUT: usize = usize::MAX - 1;
+pub const BUSTC_TOO_LARGE: usize = usize::MAX - 2;
+
 /// The prefix of the metadata symbol rustc embeds, whose middle word is the crate
 /// name. The declarations symbol only carries a hash, so this is where the name
 /// a diagnostic quotes comes from.
@@ -159,6 +188,10 @@ pub enum ErrorCode {
     /// find its answer among the lines. Distinct from [`ErrorCode::HostExited`]:
     /// the host is alive, and the macro flooded the pipe the answers share.
     Flooded,
+    /// The expansion is longer than the answer buffer a `bustc`-built dylib carries
+    /// back, so the host has bytes it cannot read. A limit of this build's
+    /// transport, not a failure of the macro: the answer itself was produced.
+    AnswerTooLarge,
 }
 
 impl ErrorCode {
@@ -178,6 +211,7 @@ impl ErrorCode {
             ErrorCode::ProtocolMismatch => "host/protocol-mismatch",
             ErrorCode::HostExited => "host/host-exited",
             ErrorCode::Flooded => "host/flooded",
+            ErrorCode::AnswerTooLarge => "host/answer-too-large",
         }
     }
 
@@ -197,6 +231,7 @@ impl ErrorCode {
             "host/protocol-mismatch" => ErrorCode::ProtocolMismatch,
             "host/host-exited" => ErrorCode::HostExited,
             "host/flooded" => ErrorCode::Flooded,
+            "host/answer-too-large" => ErrorCode::AnswerTooLarge,
             _ => return None,
         })
     }
@@ -254,7 +289,9 @@ pub struct ProcMacroCrate {
     path: PathBuf,
     /// The library is owned here and never unloaded while `decls` is reachable:
     /// the declaration slice points into the dylib's static data. Fields drop in
-    /// declaration order, so `lib` is last for the same reason.
+    /// declaration order, so nothing declared after `lib` may borrow from it —
+    /// `declared` is owned text and `expander` is plain function pointers, which is
+    /// why they are the two that are.
     decls: &'static [proc_macro::bridge::client::ProcMacro],
     /// Held for its lifetime: dropping it unloads the code `decls` points into.
     #[allow(dead_code)]
@@ -265,6 +302,29 @@ pub struct ProcMacroCrate {
     /// of `decls` and `declared` is non-empty — [`ProcMacroCrate::load`] refuses a
     /// file that is neither.
     declared: Vec<MacroInfo>,
+    /// The expander a `bustc`-built dylib exports, when it has one (copied out of
+    /// `lib`, so dropping this field releases nothing):
+    /// [`BUSTC_EXPAND_SYMBOL`] and [`BUSTC_ANSWER_SYMBOL`], read out of the same
+    /// library `lib` holds and copied here as plain function pointers.
+    expander: Option<BustcExpander>,
+}
+
+/// The three entry points of a `bustc`-built dylib, as raw function pointers.
+///
+/// Their signatures are that compiler's own: every position is a `usize`, because
+/// `bustc` refuses `extern "C"` functions and a scalar-only signature is the one
+/// both sides agree on without a header. They are declared `extern "Rust"` here
+/// because that is what the callee is; the symbols were emitted by the same
+/// compiler that generated the functions, and the loader checks their presence,
+/// not their ABI.
+#[derive(Clone, Copy)]
+struct BustcExpander {
+    /// `fn(index, byte) -> stored`: one byte of the pending request.
+    put: unsafe extern "Rust" fn(usize, usize) -> usize,
+    /// `fn(name_len, input_len) -> answer_len_or_sentinel`.
+    expand: unsafe extern "Rust" fn(usize, usize) -> usize,
+    /// `fn(index) -> byte_at_index_or_zero`.
+    answer: unsafe extern "Rust" fn(usize) -> usize,
 }
 
 impl ProcMacroCrate {
@@ -316,15 +376,19 @@ impl ProcMacroCrate {
         // read first and by itself, because a file that carries it is a proc-macro
         // crate however it was built.
         if let Some(declared) = bustc_declarations(path).map_err(read_error)? {
+            // SAFETY: the caller accepted that the dylib's code runs in this process.
+            let lib = unsafe { libloading::Library::new(path) }.map_err(|e| {
+                MacroError::new(ErrorCode::Load, format!("could not load {}: {e}", path.display()))
+                    .in_crate(name.clone())
+            })?;
+            let expander = unsafe { bustc_expander(&lib, path, &name) }?;
             return Ok(ProcMacroCrate {
-                name: name.clone(),
+                name,
                 path: path.to_owned(),
                 decls: &[],
-                lib: unsafe { libloading::Library::new(path) }.map_err(|e| {
-                    MacroError::new(ErrorCode::Load, format!("could not load {}: {e}", path.display()))
-                        .in_crate(name.clone())
-                })?,
+                lib,
                 declared,
+                expander: Some(expander),
             });
         }
         let symbol = find_prefixed_in_file(path, DECLS_SYMBOL_PREFIX).map_err(read_error)?.ok_or_else(|| {
@@ -366,7 +430,7 @@ impl ProcMacroCrate {
             }
             *slot
         };
-        Ok(ProcMacroCrate { name, path: path.to_owned(), decls, lib, declared: Vec::new() })
+        Ok(ProcMacroCrate { name, path: path.to_owned(), decls, lib, declared: Vec::new(), expander: None })
     }
 
     pub fn name(&self) -> &str {
@@ -404,26 +468,28 @@ impl ProcMacroCrate {
     /// It is not parsed here: the compiler that owns the syntax parses it, and a
     /// stream that does not parse is that compiler's coded refusal to make.
     pub fn expand_derive(&self, name: &str, input: &str) -> Result<String, MacroError> {
-        // A `bustc`-built crate was compiled by this compiler, so the expansion it
-        // answers has to be called through this compiler's own entry point rather
-        // than through the bridge — and that entry point does not exist yet: the
-        // generated `__busty_proc_macro_expand` is emitted `internal` under a def-id
-        // symbol, so a loader cannot name it. The refusal says exactly that instead
-        // of reporting a missing declaration, which would be false: the crate
-        // declares this derive, and `macros()` lists it.
+        // A `bustc`-built crate declares its macros in this compiler's own table
+        // and expands them through the entry point this compiler generates into it
+        // (`BUSTC_EXPAND_SYMBOL`), not through the `proc_macro` bridge: the bridge
+        // is rustc's client ABI, and this compiler does not speak it. So the two
+        // routes share nothing below this line but the signature.
         if !self.declared.is_empty() {
-            let declared = self.declared.iter().any(|decl| decl.name == name);
-            let message = match declared {
-                true => format!(
-                    "declares `{name}`, but this crate was built by bustc, and expanding a bustc-built derive needs the compiler's own entry point, which this build does not export yet"
-                ),
-                false => format!("declares no macro named `{name}`"),
+            if !self.declared.iter().any(|decl| decl.name == name) {
+                return Err(MacroError::new(ErrorCode::NoSuchMacro, format!("declares no macro named `{name}`"))
+                    .in_crate(self.name.clone())
+                    .for_macro(name));
+            }
+            let Some(expander) = self.expander else {
+                return Err(MacroError::new(
+                    ErrorCode::BustcAbi,
+                    format!(
+                        "declares `{name}`, but carries no `{BUSTC_EXPAND_SYMBOL}` entry point: it was built by a `bustc` that wrote the declaration table and not the expander, and only a rebuild with this compiler gives one"
+                    ),
+                )
+                .in_crate(self.name.clone())
+                .for_macro(name));
             };
-            let code = match declared {
-                true => ErrorCode::BustcAbi,
-                false => ErrorCode::NoSuchMacro,
-            };
-            return Err(MacroError::new(code, message).in_crate(self.name.clone()).for_macro(name));
+            return bustc_expand(expander, &self.name, name, input);
         }
         let input = input.parse::<proc_macro2::TokenStream>().map_err(|e| {
             MacroError::new(ErrorCode::BadInput, format!("the item tokens do not lex: {e}"))
@@ -456,6 +522,103 @@ impl ProcMacroCrate {
             )
             .in_crate(self.name.clone())
             .for_macro(name)),
+        }
+    }
+}
+
+/// Read a `bustc`-built dylib's two expansion entry points out of its dynamic
+/// symbols.
+///
+/// A file that carries the declaration table but not the expander was built by an
+/// earlier `bustc`: it lists its derives and cannot expand one, and the refusal
+/// says which symbol is missing rather than reporting a declaration this crate
+/// does have.
+///
+/// # Safety
+///
+/// `lib` must be the library `path` was opened from, and it must outlive the
+/// returned pointers: they point into the dylib's text, which is unmapped when the
+/// library drops. The caller of [`ProcMacroCrate::load`] owns the stronger
+/// precondition that the code may run in this process at all.
+unsafe fn bustc_expander(lib: &libloading::Library, path: &Path, name: &str) -> Result<BustcExpander, MacroError> {
+    let missing = |symbol: &str, error: libloading::Error| {
+        MacroError::new(
+            ErrorCode::BustcAbi,
+            format!(
+                "{} carries the `{BUSTC_DECLS_MARKER}` table but exports no `{symbol}` ({error}): it was built by a `bustc` that wrote the declaration table and not the expander, and only a rebuild with this compiler gives one",
+                path.display()
+            ),
+        )
+        .in_crate(name.to_owned())
+    };
+    // SAFETY: the caller vouched that `lib` is this process's copy of `path` and
+    // that its code may run here; a `dlsym` of a function symbol is the same
+    // operation the bridge path does with its declaration slot.
+    let put = unsafe { lib.get::<unsafe extern "Rust" fn(usize, usize) -> usize>(BUSTC_PUT_SYMBOL.as_bytes()) }
+        .map_err(|error| missing(BUSTC_PUT_SYMBOL, error))?;
+    // SAFETY: the same, for the expander.
+    let expand = unsafe { lib.get::<unsafe extern "Rust" fn(usize, usize) -> usize>(BUSTC_EXPAND_SYMBOL.as_bytes()) }
+        .map_err(|error| missing(BUSTC_EXPAND_SYMBOL, error))?;
+    // SAFETY: the same, for the answer reader.
+    let answer = unsafe { lib.get::<unsafe extern "Rust" fn(usize) -> usize>(BUSTC_ANSWER_SYMBOL.as_bytes()) }
+        .map_err(|error| missing(BUSTC_ANSWER_SYMBOL, error))?;
+    Ok(BustcExpander { put: *put, expand: *expand, answer: *answer })
+}
+
+/// One expansion through a `bustc`-built dylib's own entry points.
+///
+/// The answer crosses as a length and then a byte at a time out of the dylib's
+/// static buffer, because this compiler hands no allocated pointer across the
+/// boundary: a pointer the loader freed would be memory two allocators disagree
+/// about, and a scalar is the one shape both sides can promise.
+///
+/// **A panic in the expansion aborts the calling process.** The dylib carries this
+/// compiler's own panic machinery, which aborts rather than unwinds, so nothing
+/// here can catch it: in process mode the compiler reads `host/host-exited` and a
+/// caller that loads a dylib in-process dies with it. That is the same
+/// property the bridge path has and the reason the transport is a process
+/// (`docs/proc-macro-hosting.md`).
+fn bustc_expand(expander: BustcExpander, krate: &str, name: &str, input: &str) -> Result<String, MacroError> {
+    let refusal = |code: ErrorCode, message: &str| {
+        MacroError::new(code, message.to_owned()).in_crate(krate.to_owned()).for_macro(name)
+    };
+    // The request is the name and then the tokens, written a byte at a time: the
+    // dylib owns the buffer and this side never hands it a pointer.
+    let request = || name.bytes().chain(input.bytes());
+    for (index, byte) in request().enumerate() {
+        // SAFETY: index and byte are plain values; the callee stores the byte or
+        // refuses an index past its buffer, and there is no pointer on the wire.
+        if unsafe { (expander.put)(index, byte as usize) } == 0 {
+            return Err(refusal(
+                ErrorCode::AnswerTooLarge,
+                "the item and its derive's name together are longer than the request buffer this compiler carries (65535 bytes)",
+            ));
+        }
+    }
+    // SAFETY: the request above is what the callee reads; the arguments are lengths
+    // into its own buffer, so no memory crosses the boundary.
+    let answer = unsafe { (expander.expand)(name.len(), input.len()) };
+    match answer {
+        BUSTC_NO_SUCH_MACRO => Err(refusal(ErrorCode::NoSuchMacro, &format!("declares no macro named `{name}`"))),
+        BUSTC_BAD_INPUT => Err(refusal(
+            ErrorCode::BadInput,
+            "the item's tokens do not lex, so the derive was never called",
+        )),
+        BUSTC_TOO_LARGE => Err(refusal(
+            ErrorCode::AnswerTooLarge,
+            "the expansion is longer than the answer buffer this compiler carries back (65535 bytes)",
+        )),
+        len => {
+            let mut out = Vec::with_capacity(len);
+            for index in 0..len {
+                // SAFETY: `index` is below the length the expander just reported,
+                // and the answer reader belongs to the same dylib as the expander.
+                out.push(unsafe { (expander.answer)(index) } as u8);
+            }
+            match String::from_utf8(out) {
+                Ok(text) => Ok(text),
+                Err(_) => Err(refusal(ErrorCode::BadInput, "the expansion is not UTF-8 text")),
+            }
         }
     }
 }
