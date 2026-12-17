@@ -1824,6 +1824,20 @@ impl Resolution {
         })
     }
 
+    /// Whether a `use` in `module` imports a *module* under `name` — a leaf with a
+    /// path in it. A single-segment `use dep;` is not one: it names the crate
+    /// itself, and rustc's extern prelude is not an item of the module, so a
+    /// dependency registered under that name is the same name and not a second one.
+    fn imports_module_named(&self, module: ModuleId, name: &str) -> bool {
+        self.module(module).imports.iter().any(|import| {
+            let leaf = &import.leaf;
+            if leaf.glob || leaf.segments.len() < 2 {
+                return false;
+            }
+            leaf.alias.as_deref().or_else(|| leaf.segments.last().map(String::as_str)) == Some(name)
+        })
+    }
+
     /// Whether a module is one the compiler ships rather than one the crate
     /// declares: a name missing inside it is a surface this build has not built
     /// yet, not a typo in the crate.
@@ -8170,9 +8184,10 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
         // A name the crate root already holds — a module of the same name, or the
         // shipped `std` — is a conflict the crate's own tree wins; rustc refuses
         // it, and resolving the dependency under the same name would silently
-        // change what a path means.
+        // change what a path means. A `use dep;` at the root is that same name and
+        // not a rival to it, which is what `imports_module_named` leaves out.
         if res.child(store, CRATE_ROOT, extern_name).is_some()
-            || res.imports_name(CRATE_ROOT, extern_name)
+            || res.imports_module_named(CRATE_ROOT, extern_name)
             || res.floor_root(extern_name).is_some()
         {
             diags.error(
@@ -10063,10 +10078,32 @@ pub fn resolve_leaf(
             return Ok((Target { module: Some(module), defs: Vec::new(), variants: Vec::new() }, alias.clone()));
         }
         let parent = leaf_modules(res, store, from, &path[..path.len() - 1], leaf.leading_colon)?;
-        let child = res.child(store, parent, module_name).ok_or_else(|| PathError {
-            code: Code::UNRESOLVED_IMPORT,
-            message: format!("unresolved import `{}`", segments.join("::")),
-        })?;
+        let child = match res.child(store, parent, module_name) {
+            Some(child) => child,
+            // `use dep::{self}`: the one-segment path before the `self` names a
+            // crate, and a `use` reaches a crate's root from any module — the same
+            // fallback `leaf_modules` makes for `use dep::x;`, which is why the
+            // shape in a dependency's own `src/writer.rs` resolved in rustc and
+            // refused here. A crate root is public to every module, so the privacy
+            // and width tests below have nothing to answer for it and the leaf
+            // binds the root under its own name.
+            None if path.len() == 1 => {
+                let Some(root) = res.crate_root_named(store, module_name) else {
+                    return Err(PathError {
+                        code: Code::UNRESOLVED_IMPORT,
+                        message: format!("unresolved import `{}`", segments.join("::")),
+                    });
+                };
+                let name = leaf.alias.clone().unwrap_or_else(|| module_name.clone());
+                return Ok((Target { module: Some(root), defs: Vec::new(), variants: Vec::new() }, name));
+            }
+            None => {
+                return Err(PathError {
+                    code: Code::UNRESOLVED_IMPORT,
+                    message: format!("unresolved import `{}`", segments.join("::")),
+                });
+            }
+        };
         // `{self}` imports the module itself, so it answers to the same rules in the
         // same order as `use path::name;` written out: privacy at the `use`, then
         // widening, then the import's own reach. Testing the reach first made
@@ -10236,6 +10273,16 @@ pub fn resolve_leaf(
             code: Code::PRIVATE_ITEM,
             message: format!("macro import `{last}` is private"),
         });
+    }
+    // `use dep;` written below the crate root: the one segment names a crate, and a
+    // `use` reaches a crate's root from any module — the fallback `leaf_modules`
+    // makes for the first segment of `use dep::x;`, applied to the leaf itself. A
+    // name the module declares or imports is answered above, so this binds the crate
+    // and nothing it shadows.
+    if path.is_empty() {
+        if let Some(root) = res.crate_root_named(store, last) {
+            return Ok((Target { module: Some(root), defs: Vec::new(), variants: Vec::new() }, name));
+        }
     }
     let mut written: Vec<String> = path.to_vec();
     written.push(last.clone());
@@ -10580,6 +10627,18 @@ fn bind(
     // `use b::x` naming a module is legal, and two imports of one module are E0252.
     if let Some(child) = target.module {
         if let Some(existing) = res.child(store, module, name) {
+            // `use dep;` and `use dep::{self};` at the crate root: the dependency's
+            // root is already a child of this crate's root under that name, and
+            // rustc's extern prelude is not an item of the module, so the import
+            // names what is there and binds nothing. A module the crate *declares*
+            // under the name is rustc's E0255, which is what `crate_root_named`
+            // tells apart — it answers only for a floor root or a loaded image.
+            if !existing.imported
+                && existing.module == child
+                && res.crate_root_named(store, name) == Some(child)
+            {
+                return;
+            }
             let code = collides_existing_child(existing);
             diags.error(code, span, format!("the name `{name}` is defined multiple times"));
             return;
