@@ -4854,7 +4854,9 @@ impl<'a> Checker<'a> {
     }
 
     /// The item a bare value name names in this body: a block's own `use` first,
-    /// then the body's module.
+    /// then the body's module, then rustc's prelude — `drop(x)` and
+    /// `size_of::<T>()` are callable wherever a crate calls them, with no `use`
+    /// to bind them, and a name the crate does declare wins over both.
     fn lookup_value(&self, name: &str) -> Option<DefId> {
         match self.block_value(name) {
             Some(def) => def,
@@ -4863,7 +4865,7 @@ impl<'a> Checker<'a> {
             // here and nowhere else in the crate.
             None => match self.res.nested_name(self.store, self.module, name, Namespace::Value, self.scope_owner, &self.block_scopes) {
                 Some(def) => Some(def),
-                None => self.res.lookup_value(self.store, self.module, name),
+                None => self.res.lookup_value(self.store, self.module, name).or_else(|| self.res.prelude_value(name)),
             },
         }
     }

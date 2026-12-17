@@ -138,6 +138,11 @@ pub struct Builtins {
     pub vecdeque: Option<DefId>,
     /// `core::mem::ManuallyDrop`: the wrapper whose end of scope releases nothing.
     pub manually_drop: Option<DefId>,
+    /// The free functions rustc's prelude puts in every module's scope, by the
+    /// name a program writes and the def the floor declares it at — `drop`,
+    /// `size_of`, `size_of_val`, `align_of`, `align_of_val`. `core::mem` owns
+    /// all five, and [`mem::PRELUDE_FREE_FNS`] is the list.
+    pub prelude_values: Vec<(&'static str, DefId)>,
     /// `std::alloc::borrow::Cow`.
     pub cow: Option<DefId>,
     /// `std::alloc::borrow::from_utf8_lossy`: the body `String::from_utf8_lossy`

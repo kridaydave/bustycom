@@ -243,7 +243,7 @@ loop {}
 // because its body is this module's own.
 "#;
 
-const MEM_REEXPORT: &str = r#"pub use crate::core::mem::{align_of, forget, replace, size_of, size_of_val, swap, take, transmute, ManuallyDrop, MaybeUninit};
+const MEM_REEXPORT: &str = r#"pub use crate::core::mem::{align_of, align_of_val, forget, replace, size_of, size_of_val, swap, take, transmute, ManuallyDrop, MaybeUninit};
 "#;
 
 const ALWAYS_3: &str = r#"}

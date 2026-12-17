@@ -7823,6 +7823,20 @@ fn intrinsic_call(
             }
             store_result(ir, "i64", &size_of(item, pointee).to_string());
         }
+        // `align_of_val` asks the same pointee the same way and reads the other
+        // half of its layout. A reordering does not move an alignment — rustc and
+        // this build agree on a type's alignment whatever order its fields sit
+        // in — so there is no refusal to make here.
+        "__busty_align_of_val" => {
+            let (_, ty) = argument(0, temps, ir)?;
+            let Some(pointee) = pointee_of(item, ty) else {
+                return Err(format!(
+                    "`align_of_val` was handed `{}`, which is not a reference: the prelude's declaration and this call disagree",
+                    ty.name()
+                ));
+            };
+            store_result(ir, "i64", &align_of(item, pointee).to_string());
+        }
         // `core::any::TypeId::of`: the type argument is the whole of the answer,
         // and the number is a fold of the type's identity rather than a call. The
         // value is computed from the mangled symbol a def already carries and the
