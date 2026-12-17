@@ -206,9 +206,9 @@ type_args_both_lists.rs	BUSTY002	writes type arguments on a type
 generic_trait_object.rs	E0107	missing generics for trait `Push`
 const_argument_at_type_slot.rs	BUSTY002	written where the type parameter `T` of `Buf` expects a type
 const_parameter_at_type_slot.rs	BUSTY002	used where a type is expected
-macro_block_fragment.rs	BUSTY002	the fragment specifier `block`
 macro_stmt_fragment.rs	BUSTY002	the fragment specifier `stmt`
-macro_vis_fragment.rs	BUSTY002	the fragment specifier `vis`
+macro_vis_follow.rs	BUSTY002	not allowed for `vis` fragments
+macro_block_not_a_group.rs	BUSTY004	has no rule matching
 alias_cycle.rs	E0391	cycle detected when expanding type alias
 alias_arity.rs	E0107	wrong number of type arguments for type alias
 include_str_missing.rs	BUSTY002	couldn't read
