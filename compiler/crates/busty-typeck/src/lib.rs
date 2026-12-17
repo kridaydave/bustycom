@@ -29572,6 +29572,79 @@ self.is_place(base)
         None
     }
 
+    /// Whether a pattern takes an owned value *out of* the value it matches rather
+    /// than over the whole of it: some binding below the root of the pattern holds
+    /// by value a type that releases something. That is the move rustc refuses with
+    /// E0509 when the matched value's type implements `Drop`, because the
+    /// destructor would run on a value with a hole in it — the rule
+    /// [`Self::parent_with_drop`] already applies to a field read.
+    ///
+    /// A binding at the root moves nothing out of the value (`x => …` takes it
+    /// whole, and `x @ E::A(..)` matches parts it never binds), so neither is one.
+    /// `x @ E::A(s)` is, because `s` takes a field out of the value `x` holds.
+    /// `E::A((_, n))` is not, because the only name it binds is a field of the
+    /// tuple that owns nothing: rustc compiles it on a `Drop` enum.
+    fn pattern_takes_an_owned_part(&self, pattern: &TPat) -> bool {
+        self.pattern_moves_a_part(pattern, true)
+    }
+
+    /// The walk [`Self::pattern_takes_an_owned_part`] is: `at_root` says whether
+    /// this pattern is matched against the scrutinee itself or against a field of
+    /// it, which is the difference between a binding that takes the whole value and
+    /// one that takes a part.
+    fn pattern_moves_a_part(&self, pattern: &TPat, at_root: bool) -> bool {
+        // A binding moves rather than copies when its type is not `Copy` at all: a
+        // payload that owns nothing but has no `Copy` impl is still a move, which is
+        // why this is `Copy` and not [`Self::owns_a_read_value`].
+        let moves = |local: LocalId| {
+            self.locals.get(local as usize).is_some_and(|decl| !self.res.is_copy(self.store, self.representative(decl.ty)))
+        };
+        match pattern {
+            TPat::Variant { bindings, nested, .. } => {
+                bindings.iter().any(|(_, local, by_ref)| !*by_ref && moves(*local))
+                    || nested.iter().any(|field| self.pattern_moves_a_part(&field.inner, false))
+            }
+            TPat::OptionSome { local, by_ref, binds } => *binds && !*by_ref && moves(*local),
+            TPat::OptionTuple { payload, elements, payload_by_ref, binds } => {
+                *binds
+                    && ((!*payload_by_ref && moves(*payload))
+                        || elements.iter().any(|(local, by_ref)| !*by_ref && moves(*local)))
+            }
+            // `Some(P)`: the payload local is a carrier the nested pattern reads
+            // out of, so what it takes is the nested pattern's own answer.
+            TPat::OptionNested { inner, .. } => self.pattern_moves_a_part(inner, at_root),
+            TPat::Slice { bindings, rest, .. } => {
+                bindings.iter().any(|(_, _, local)| moves(*local))
+                    || rest.is_some_and(|(_, _, local)| moves(local))
+            }
+            // `x @ P` binds the whole matched value: at the root that moves the
+            // value out of its place and takes no part of it, and inside a field's
+            // own pattern it moves that field out of the parent.
+            TPat::At { local, inner } => (!at_root && moves(*local)) || self.pattern_moves_a_part(inner, at_root),
+            TPat::Or(alternatives) => alternatives.iter().any(|alternative| self.pattern_moves_a_part(alternative, at_root)),
+            // A reference pattern binds the pointee into a local, and the checker
+            // admits only a `Copy` pointee there, so the reference keeps its owner.
+            TPat::RefDeref { .. } => false,
+            TPat::Wild | TPat::Bind(_) | TPat::Bool(_) | TPat::Str(_) | TPat::Int { .. } | TPat::IntRange { .. } | TPat::OptionNone => false,
+        }
+    }
+
+    /// rustc's E0509 for a pattern that takes an owned part out of a value whose
+    /// type implements `Drop`: the destructor runs on a value with a hole in it and
+    /// cannot know the hole is there. The code and the sentence are the ones a
+    /// field read out of a `Drop` place already reports.
+    fn refuse_partial_move_from_drop(&mut self, root: Ty, pattern: &TPat, span: Span) -> Result<(), ()> {
+        if self.res.drop_method(root).is_none() || !self.pattern_takes_an_owned_part(pattern) {
+            return Ok(());
+        }
+        self.diags.error(
+            Code::MOVE_OUT_OF_DROP,
+            span,
+            format!("cannot move out of type `{}`, which implements the `Drop` trait", self.shown(root)),
+        );
+        Err(())
+    }
+
     /// Whether reading a value of `ty` copies it rather than moving it.
     ///
     /// Every shape decision here is [`Resolution::is_copy`]'s — one predicate over
@@ -33219,7 +33292,11 @@ self.is_place(base)
                     }
                 }
                 let tag = self.res.layout(def).and_then(|layout| layout.variants.get(variant as usize).map(|v| v.tag)).unwrap_or(variant as i128);
-                Ok(TPat::Variant { variant, bindings, nested, tagged, tag })
+                let pattern = TPat::Variant { variant, bindings, nested, tagged, tag };
+                if mode == BindMode::Value {
+                    self.refuse_partial_move_from_drop(scrutinee_ty, &pattern, *path_span)?;
+                }
+                Ok(pattern)
             }
             // `P { x, y: only, .. }`: the named fields of a struct, or of an
             // enum's struct variant. A field the pattern leaves out is left alone
@@ -33355,7 +33432,11 @@ self.is_place(base)
                 }
                 let tagged = self.res.adt(def).is_none_or(|adt| adt.variants.len() > 1);
                 let tag = self.res.layout(def).and_then(|layout| layout.variants.get(variant as usize).map(|v| v.tag)).unwrap_or(variant as i128);
-                Ok(TPat::Variant { variant, bindings, nested, tagged, tag })
+                let pattern = TPat::Variant { variant, bindings, nested, tagged, tag };
+                if mode == BindMode::Value {
+                    self.refuse_partial_move_from_drop(scrutinee_ty, &pattern, *path_span)?;
+                }
+                Ok(pattern)
             }
             // `(a, b)`: a tuple has one shape, so the pattern needs no test —
             // it is the struct arm's one-variant case with the tuple's own
