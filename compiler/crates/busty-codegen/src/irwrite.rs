@@ -12,7 +12,7 @@
 //! `format!` produced, byte for byte: the IR text is what the object was
 //! assembled from, so a difference here is a difference in the artifact.
 
-use busty_store::Ty;
+use busty_store::{ElemTy, Ty};
 
 use super::{elem_ty, CodegenItem};
 
@@ -89,7 +89,12 @@ pub(crate) fn ty(out: &mut String, item: &CodegenItem<'_>, ty: Ty) {
         Ty::Ptr(row) => out.push_str(fat_pointee(item, row).then_some("{ ptr, ptr }").unwrap_or("ptr")),
         Ty::FnPtr(_) | Ty::FnItem(_) | Ty::Box(_) => out.push_str("ptr"),
         Ty::RefTo { .. } => out.push_str("ptr"),
-        // The raw pointer beside it: `*const CStr` is the same pair.
+        // The raw pointer beside it: `*const CStr` is the same pair. A raw
+        // pointer to a *trait object* is the other pair — the value's address
+        // beside its table — because the second word is a vtable and not a
+        // length, and reading one of the two spellings as the other addresses
+        // the wrong word.
+        Ty::RawPtr { elem: ElemTy::Dyn { .. }, .. } => out.push_str("{ ptr, ptr }"),
         Ty::RawPtr { .. } => out.push_str(fat_ref(item, ty).then_some("{ ptr, i64 }").unwrap_or("ptr")),
         Ty::PrimRef { .. } => out.push_str("ptr"),
         // `Option<&T>` is the reference itself, and `Option<&mut T>` the same: the

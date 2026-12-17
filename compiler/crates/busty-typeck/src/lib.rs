@@ -3682,6 +3682,22 @@ fn castable(from: Ty, to: Ty) -> bool {
         // integer is rustc's E0604, refused below with its own sentence.
         (Ty::Int(IntTy::U8), Ty::Char) => true,
         (Ty::Int(_) | Ty::IntVar(_), Ty::RawPtr { .. }) => true,
+        // A raw pointer to a *trait object* is two words, so two of rustc's rules
+        // change: it does not go to an integer (`*const dyn T as usize` is
+        // E0606, the fat pointer has no one address), and it renames only to its
+        // own object — `*const dyn A as *const dyn B` is E0606 because the table
+        // cannot be rewritten by a cast.
+        (Ty::RawPtr { elem: ElemTy::Dyn { .. }, .. }, Ty::Int(_)) => false,
+        (
+            Ty::RawPtr { elem: ElemTy::Dyn { def: got, .. }, .. },
+            Ty::RawPtr { elem: ElemTy::Dyn { def: want, .. }, .. },
+        ) => got == want,
+        // An object value cast to an object pointer: `&dyn T as *const dyn T` is
+        // one pair written twice, and it may shed mutability but never gain it.
+        (
+            Ty::Dyn { def: got, mutable: got_mut, owned: false, .. },
+            Ty::RawPtr { elem: ElemTy::Dyn { def: want, .. }, mutable: want_mut },
+        ) => got == want && (!want_mut || got_mut),
         (Ty::RawPtr { .. }, Ty::Int(_)) => true,
         (Ty::RawPtr { .. }, Ty::RawPtr { .. }) => true,
         // A function's address is a value rustc converts like any other pointer's:
@@ -7329,6 +7345,23 @@ impl<'a> Checker<'a> {
                 // concrete type here and lets the caller rewrite it.
                 if matches!(self.representative(expected), Ty::Dyn { .. })
                     && matches!(self.representative(ty), Ty::Ref { .. } | Ty::AppRef { .. } | Ty::Box(_) | Ty::Dyn { .. })
+                {
+                    return Ok(self.representative(ty));
+                }
+                // The same rule one pointer out: a borrow, a thin raw pointer or
+                // an object value where a *raw pointer to a trait object* is
+                // expected. The pair and its table are `coerce`'s to build, so
+                // the value keeps the type it already has here.
+                if matches!(self.representative(expected), Ty::RawPtr { elem: ElemTy::Dyn { .. }, .. })
+                    && matches!(
+                        self.representative(ty),
+                        Ty::Ref { .. }
+                            | Ty::AppRef { .. }
+                            | Ty::RefTo { .. }
+                            | Ty::PrimRef { .. }
+                            | Ty::RawPtr { .. }
+                            | Ty::Dyn { .. }
+                    )
                 {
                     return Ok(self.representative(ty));
                 }
@@ -11174,6 +11207,16 @@ self.is_place(base)
                 None => None,
             },
             TySrc::Ptr { mutable, of } => match self.ty_of(of, span) {
+                // A pointer to a trait object: the object's own two words, with
+                // the pointer's mood in the element so that a dereference
+                // through it knows what it may write. `*const dyn T` is a *raw
+                // pointer* and not the reference `&dyn T` is, so it is the
+                // `Ty::RawPtr` its casts and its `is_null` are spelled for.
+                Some(Ty::DynPointee { def, markers })
+                | Some(Ty::Dyn { def, markers, owned: false, .. }) => Some(Ty::RawPtr {
+                    elem: ElemTy::Dyn { def, mutable: *mutable, owned: false, markers },
+                    mutable: *mutable,
+                }),
                 // A fat pointer: `*const [T]` is the slice's own pair of words
                 // and `*const str` the string's, so the pointee's type *is* the
                 // pointer's type in this build — the same collapse `&[T]` makes,
@@ -17088,6 +17131,47 @@ self.is_place(base)
             (Ty::Slice { elem: ElemTy::Int(IntTy::U8), mutable: false, raw: false }, Ty::Str) => {
                 Ok(TExpr { ty: expected, ..found })
             }
+            // A raw pointer to a trait object, from anything that already is
+            // that pair or can become it. Three shapes reach here and they are
+            // rustc's own unsizing rules one pointer out:
+            //
+            // - an object value (`&dyn T`, `&mut dyn T`, another object
+            //   pointer): the two words are already the answer, so the
+            //   conversion renames the type and moves nothing;
+            // - a borrow of a concrete value (`&C`, `&mut C`): the address it
+            //   holds is the data word and `C`'s table the second;
+            // - a thin raw pointer to one (`*const C`, `*mut C`): the word it
+            //   holds is the data word, and the table is `C`'s.
+            //
+            // A shared borrow into a `*mut` is the mutability a `&dyn T` does
+            // not have — rustc's E0308, and the same shape its reference rule
+            // refuses.
+            (
+                Ty::RawPtr { elem: ElemTy::Dyn { def: trait_def, mutable: want_mut, owned: false, markers: _ }, mutable: _ },
+                _,
+            ) => {
+                let got = self.representative(found.ty);
+                if let Some((_, got_mut, _)) = self.object_pair(got) {
+                    return match !want_mut || got_mut {
+                        true => Ok(TExpr { ty: expected, ..found }),
+                        false => self.mismatch(span, expected, got),
+                    };
+                }
+                let concrete = match got {
+                    Ty::Ref { def, mutable } => (!want_mut || mutable).then_some(Ty::Adt(def)),
+                    Ty::AppRef { app, mutable } => (!want_mut || mutable).then_some(Ty::App(app)),
+                    Ty::RefTo { pointee, mutable } => self.store.pointee_of(pointee).filter(|_| !want_mut || mutable),
+                    Ty::PrimRef { elem, mutable } => (!want_mut || mutable).then(|| elem.ty(self.store)),
+                    // A thin raw pointer: its own mood is the authority, as it is
+                    // for every other write through one this build has.
+                    Ty::RawPtr { elem, mutable } => (!want_mut || mutable).then(|| elem.ty(self.store)),
+                    _ => None,
+                };
+                match concrete {
+                    Some(concrete) => self.unsize(found, trait_def, concrete, expected, span),
+                    None => self.mismatch(span, expected, got),
+                }
+            }
             // A reference where a raw pointer to its pointee is wanted
             // (`read_at(&x)` for `p: *const u8`): one word either way, and the
             // element is the pointee's own. Every reference spelling is the same
@@ -17228,6 +17312,20 @@ self.is_place(base)
         }
     }
 
+    /// The object a *pointer-shaped* type names, with the mood it carries: the
+    /// trait, its mutability and its auto-trait markers, for `&dyn T`,
+    /// `&mut dyn T`, `*const dyn T` and `*mut dyn T` — the four spellings whose
+    /// value is one pair of words. `&dyn T` and `*const dyn T` differ in what may
+    /// be done with the pair and in nothing about its shape, so a conversion
+    /// between them is a rename.
+    fn object_pair(&self, ty: Ty) -> Option<(DefId, bool, busty_store::AutoTraits)> {
+        match ty {
+            Ty::Dyn { def, mutable, owned: false, markers } => Some((def, mutable, markers)),
+            Ty::RawPtr { elem: ElemTy::Dyn { def, mutable, owned: false, markers }, .. } => Some((def, mutable, markers)),
+            _ => None,
+        }
+    }
+
     /// Whether an object of `have` is the same object under `want`'s name, so the
     /// value can simply be retyped. That is the whole of rustc's `dyn`-to-`dyn`
     /// coercion that needs no table work: `Box<dyn Error + Send>` into a
@@ -17253,6 +17351,10 @@ self.is_place(base)
             && want_owned == have_owned
             && (!want_mut || have_mut)
             && want_markers.bits() & !have_markers.bits() == 0
+    }
+
+            _ => None,
+        }
     }
 
     /// The one unsizing coercion: a value of `concrete` becomes a `dyn` object,
@@ -42129,6 +42231,13 @@ self.function_item_of(segments)
                                 self.shown(to),
                                 self.shown(to)
                             ),
+                        ),
+                        // A raw pointer to a trait object: an integer target
+                        // loses the table, and another object's table is not
+                        // something a cast can write. Both are E0606.
+                        (Ty::RawPtr { elem: ElemTy::Dyn { .. }, .. }, _) => (
+                            Code::CAST_REF_TO_INT,
+                            format!("casting `{}` as `{}` is invalid", self.shown(from), self.shown(to)),
                         ),
                         // A `char` is not a type a reference reaches at all:
                         // rustc's E0606 asks for the dereference

@@ -13363,6 +13363,29 @@ fn cast_value(
             ir.push_str(text);
             ir.push_str(", null\n");
         }
+        // A trait object's pair renamed: `&dyn T` and `*const dyn T` are the same
+        // two words — the value's address beside its table — so the cast moves
+        // nothing, and a cast that *did* move something would be one of the two
+        // words read as the other.
+        (
+            Ty::Dyn { owned: false, .. } | Ty::RawPtr { elem: busty_store::ElemTy::Dyn { .. }, .. },
+            Ty::Dyn { owned: false, .. } | Ty::RawPtr { elem: busty_store::ElemTy::Dyn { .. }, .. },
+        ) => return Ok(text.to_owned()),
+        // A raw pointer to an object cast to an integer is rustc's E0606, and the
+        // checker refuses it; what is left here is the fat pointer's *data* word,
+        // which is what `p as *const u8` is and what `is_null` asks about.
+        (Ty::RawPtr { elem: busty_store::ElemTy::Dyn { .. }, .. }, Ty::RawPtr { .. } | Ty::PrimRef { .. }) => {
+            let data = temps.next();
+            ir.push_str(&format!("  %{data} = extractvalue {{ ptr, ptr }} {text}, 0\n"));
+            return Ok(irwrite::ssa(&data));
+        }
+        (Ty::RawPtr { elem: busty_store::ElemTy::Dyn { .. }, .. }, Ty::Bool) => {
+            let data = temps.next();
+            ir.push_str(&format!("  %{data} = extractvalue {{ ptr, ptr }} {text}, 0\n"));
+            let temp = temps.next();
+            ir.push_str(&format!("  %{temp} = icmp ne ptr %{data}, null\n"));
+            return Ok(irwrite::ssa(&temp));
+        }
         // Every pointer is one opaque word here, so these casts move nothing.
         (Ty::RawPtr { .. } | Ty::PrimRef { .. }, Ty::RawPtr { .. } | Ty::PrimRef { .. }) => {
             return Ok(text.to_owned())

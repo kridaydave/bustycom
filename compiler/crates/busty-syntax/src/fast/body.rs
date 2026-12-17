@@ -1006,6 +1006,26 @@ impl<'a> Parser<'a> {
         }
         if self.at_punct("&") {
             self.bump();
+            // `&raw const place` / `&raw mut place`: rustc's raw borrow. It is a
+            // distinct form from `&place` — the address without a reference in
+            // between — so it is read as the tree `ptr::addr_of!` builds rather
+            // than as a borrow of a place named `raw`.
+            if self.at_kw("raw") {
+                let after = self.tokens.get(self.pos + 1).filter(|next| next.kind == Kind::Ident).map(|next| self.text(*next).to_owned());
+                if after.as_deref() == Some("const") || after.as_deref() == Some("mut") {
+                    self.bump();
+                    let mutable = self.eat_kw("mut");
+                    if !mutable && !self.eat_kw("const") {
+                        return Err(Refusal {
+                            span: self.span_from(start),
+                            message: "`&raw` without `const` or `mut`".to_owned(),
+                        });
+                    }
+                    let inner = self.unary()?;
+                    let span = self.span_from(start);
+                    return Ok(ExprTree { span, kind: ExprKind::AddrOfRaw { mutable, inner: Box::new(inner) } });
+                }
+            }
             let mutable = self.eat_kw("mut");
             let inner = self.unary()?;
             let span = self.span_from(start);

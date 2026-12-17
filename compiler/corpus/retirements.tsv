@@ -46,3 +46,4 @@ compiler/corpus/refusals/generic_trait_two_arguments.rs	compiler/corpus/src/bin/
 compiler/corpus/refusals/float_method_sqrt.rs	compiler/corpus/src/bin/float_rounding.rs
 compiler/corpus/refusals/macro_block_fragment.rs	compiler/corpus/src/bin/macro_block_fragment.rs
 compiler/corpus/refusals/macro_vis_fragment.rs	compiler/corpus/src/bin/macro_vis_fragment.rs
+compiler/corpus/refusals/hashmap_struct_key.rs	compiler/corpus/src/bin/hashmap_byte_shaped_key.rs
