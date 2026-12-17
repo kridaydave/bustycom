@@ -97,6 +97,19 @@ fn the_table_marker_is_the_loaders() {
     assert_eq!(busty_driver_end(), busty_macro_host::BUSTC_DECLS_END);
 }
 
+/// The expander's symbols and its answer sentinels are one definition on both
+/// sides: a name either end spells differently is a dylib the host cannot call, and a
+/// sentinel that differs reads as an answer length of several petabytes.
+#[test]
+fn the_expander_symbols_are_the_loaders() {
+    assert_eq!(busty_driver::prelude::PROC_MACRO_PUT_SYMBOL, busty_macro_host::BUSTC_PUT_SYMBOL);
+    assert_eq!(busty_driver::prelude::PROC_MACRO_EXPAND_SYMBOL, busty_macro_host::BUSTC_EXPAND_SYMBOL);
+    assert_eq!(busty_driver::prelude::PROC_MACRO_ANSWER_SYMBOL, busty_macro_host::BUSTC_ANSWER_SYMBOL);
+    assert_eq!(busty_driver::prelude::PROC_MACRO_NO_SUCH_MACRO, busty_macro_host::BUSTC_NO_SUCH_MACRO);
+    assert_eq!(busty_driver::prelude::PROC_MACRO_BAD_INPUT, busty_macro_host::BUSTC_BAD_INPUT);
+    assert_eq!(busty_driver::prelude::PROC_MACRO_TOO_LARGE, busty_macro_host::BUSTC_TOO_LARGE);
+}
+
 fn busty_driver_marker() -> &'static str {
     busty_driver::prelude::PROC_MACRO_DECLS_MARKER
 }
@@ -187,4 +200,138 @@ pub fn walk(input: TokenStream) -> TokenStream {
 "##;
     let (ok, stderr) = compile(&dir, "walker", source, &["--crate-type", "proc-macro"]);
     assert!(ok, "the token-tree surface did not compile in a proc-macro build:\n{stderr}");
+}
+
+/// The host binary beside the compiler, built on demand when this invocation did
+/// not build the whole workspace's binaries.
+fn host_binary() -> PathBuf {
+    let exe = bustc();
+    let dir = exe.parent().expect("the compiler's directory");
+    let candidate = dir.join("busty-macro-host");
+    if candidate.is_file() {
+        return candidate;
+    }
+    let workspace = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let build = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned()))
+        .args(["build", "--quiet", "-p", "busty-macro-host"])
+        .current_dir(&workspace)
+        .status()
+        .expect("cargo builds the host");
+    assert!(build.success(), "building busty-macro-host failed");
+    assert!(candidate.is_file(), "the host was not built at {}", candidate.display());
+    candidate
+}
+
+/// A derive this compiler built is *expanded* by this compiler: the artifact carries
+/// the three entry points a loader calls, the host reads them out of the dynamic
+/// symbol table, and the consumer compiled against the dylib prints what rustc prints.
+///
+/// That is the whole difference between `serde_derive` compiling and `serde` working:
+/// the declaration table says what the crate declares, and an expansion needs a
+/// function the loader can name. `Greeting` reads the struct's name off the tokens it
+/// is handed, so the line the program prints is evidence of the round trip.
+#[test]
+fn a_bustc_built_derive_expands_and_the_program_runs() {
+    let dir = scratch("expands");
+    let (ok, stderr) = compile(&dir, "greeter", DERIVE, &["--crate-type", "proc-macro"]);
+    assert!(ok, "a proc-macro crate did not compile:\n{stderr}");
+    let dylib = dir.join("libgreeter.so");
+    let bytes = std::fs::read(&dylib).expect("the dylib was written");
+    let text = String::from_utf8_lossy(&bytes);
+    for symbol in [
+        busty_macro_host::BUSTC_PUT_SYMBOL,
+        busty_macro_host::BUSTC_EXPAND_SYMBOL,
+        busty_macro_host::BUSTC_ANSWER_SYMBOL,
+    ] {
+        assert!(text.contains(symbol), "the artifact exports no `{symbol}` entry point");
+    }
+    // The consumer is a separate compilation that links the dylib the first one
+    // produced, exactly as cargo hands a proc-macro dependency back.
+    std::fs::write(dir.join("user.rs"), "#[derive(Greeting)]\nstruct Greeter;\n").expect("the consumer");
+    let build = Command::new(bustc())
+        .current_dir(&dir)
+        .arg("--edition=2024")
+        .arg("--crate-name=user")
+        .arg("--crate-type=bin")
+        .arg("--extern")
+        .arg(format!("greeter={}", dylib.display()))
+        .arg("user.rs")
+        .arg("-o")
+        .arg("user")
+        .env("BUSTY_MACRO_HOST", host_binary())
+        .output()
+        .expect("bustc runs");
+    assert!(build.status.success(), "the consumer did not compile:\n{}", String::from_utf8_lossy(&build.stderr));
+    let run = Command::new(dir.join("user")).output().expect("the program runs");
+    assert!(run.status.success(), "the program exited {:?}", run.status);
+    // `Greeting` answers with a `main` that prints the name it read off its input.
+    assert_eq!(String::from_utf8_lossy(&run.stdout), "Greeter\n");
+}
+
+/// The loader's own view of a `bustc`-built dylib: it lists the derives, expands one
+/// through the generated entry points, and answers a name the table does not hold with
+/// `host/no-such-macro` rather than an empty expansion.
+#[test]
+fn the_loader_expands_through_the_generated_entry_points() {
+    let dir = scratch("loader");
+    let (ok, stderr) = compile(&dir, "greeter", DERIVE, &["--crate-type", "proc-macro"]);
+    assert!(ok, "a proc-macro crate did not compile:\n{stderr}");
+    // SAFETY: this test's own dylib, built from the fixture above in this process's
+    // lifetime; loading it runs only the code that fixture contains.
+    let krate = unsafe { busty_macro_host::ProcMacroCrate::load(&dir.join("libgreeter.so")) }
+        .expect("the dylib loads");
+    let names: Vec<String> = krate.macros().iter().map(|mac| mac.name.clone()).collect();
+    assert_eq!(names, vec!["Greeting".to_owned(), "Counter".to_owned()]);
+    let answer = krate.expand_derive("Greeting", "struct Greeter;").expect("the derive expands");
+    // The answer is token text, and this surface renders every tree separated: the
+    // compiler re-parses it, so the spacing is not the derive's own spelling.
+    assert!(answer.contains("fn main"), "the expansion is not the derive's answer: {answer}");
+    assert!(answer.contains("Greeter"), "the expansion lost the name read off the input: {answer}");
+    let unknown = krate.expand_derive("Nope", "struct Greeter;").expect_err("no such macro");
+    assert_eq!(unknown.code, busty_macro_host::ErrorCode::NoSuchMacro);
+    assert!(unknown.sentence().contains("Nope"), "{}", unknown.sentence());
+}
+
+/// A derive declared inside a module expands too: the `pub` wrapper the dispatcher
+/// calls is generated into the module the `#[proc_macro_derive]` function lives in,
+/// because that function is private as often as not and a root-level dispatcher
+/// cannot name it.
+#[test]
+fn a_derive_in_a_module_is_reached_through_its_own_module() {
+    let dir = scratch("module-derive");
+    let source = r#"
+extern crate proc_macro;
+
+use core::str::FromStr;
+use proc_macro::TokenStream;
+
+mod inner {
+    use core::str::FromStr;
+    use proc_macro::TokenStream;
+
+    #[proc_macro_derive(Deep)]
+    fn deep(_input: TokenStream) -> TokenStream {
+        TokenStream::from_str("fn main() { println!(\"deep\"); }").unwrap_or(TokenStream::new())
+    }
+}
+"#;
+    let (ok, stderr) = compile(&dir, "nested", source, &["--crate-type", "proc-macro"]);
+    assert!(ok, "a proc-macro crate with a derive in a module did not compile:\n{stderr}");
+    std::fs::write(dir.join("user.rs"), "#[derive(Deep)]\nstruct Greeter;\n").expect("the consumer");
+    let build = Command::new(bustc())
+        .current_dir(&dir)
+        .arg("--edition=2024")
+        .arg("--crate-name=user")
+        .arg("--crate-type=bin")
+        .arg("--extern")
+        .arg(format!("nested={}", dir.join("libnested.so").display()))
+        .arg("user.rs")
+        .arg("-o")
+        .arg("user")
+        .env("BUSTY_MACRO_HOST", host_binary())
+        .output()
+        .expect("bustc runs");
+    assert!(build.status.success(), "the consumer did not compile:\n{}", String::from_utf8_lossy(&build.stderr));
+    let run = Command::new(dir.join("user")).output().expect("the program runs");
+    assert_eq!(String::from_utf8_lossy(&run.stdout), "deep\n");
 }
