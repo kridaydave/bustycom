@@ -244,3 +244,89 @@ fn main() {
         "the sentence is rustc's: {stderr}"
     );
 }
+
+/// `Cow::Owned` of a `Vec<u8>` into a `Cow<[u8]>`: the byte `Cow`'s owned half is
+/// rustc's `<[u8] as ToOwned>::Owned`, a vector, where the floor's declaration
+/// writes the one `String` it lays out for text. Every row the corpus case
+/// (`conformance/corpus/crate/cow_bytes_owned.rs`) prints is read here too, so a
+/// build that refuses the construction — `expected `String`, found `Vec<u8>`` —
+/// fails this test at the build rather than at the behaviour.
+const OWNED_BYTES: &str = r#"
+use std::borrow::Cow;
+
+fn truth(name: &str, value: bool) {
+    println!("{} {}", name, value as i32);
+}
+
+fn main() {
+    let want: &[u8] = &[1u8, 2u8];
+    let owned: Cow<[u8]>;
+    {
+        let mut source: Vec<u8> = Vec::new();
+        source.push(1u8);
+        source.push(2u8);
+        owned = Cow::Owned(source);
+    }
+    truth("outlives_its_source", owned == want);
+    let copy = owned.clone();
+    truth("clone_equal", copy == owned);
+    let borrowed: Cow<[u8]> = Cow::Borrowed(want);
+    truth("eq_borrowed", owned == borrowed);
+    match owned {
+        Cow::Borrowed(b) => println!("borrowed {}", b.len()),
+        Cow::Owned(v) => println!("owned {}", v.len()),
+    }
+    let text: Cow<str> = Cow::Owned(String::from("yo"));
+    println!("{}", text);
+}
+"#;
+
+#[test]
+fn a_cow_of_bytes_owns_a_vector() {
+    let dir = scratch("owned-bytes");
+    let built = build(&dir, "owned.rs", OWNED_BYTES);
+    assert!(
+        built.status.success(),
+        "the owned construction is accepted: {}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+    let ran = Command::new(dir.join("owned.rs.out")).output().expect("the program runs");
+    assert_eq!(
+        String::from_utf8_lossy(&ran.stdout),
+        "outlives_its_source 1\nclone_equal 1\neq_borrowed 1\nowned 2\nyo\n",
+        "every row is rustc's answer: {}",
+        String::from_utf8_lossy(&ran.stderr)
+    );
+    assert_eq!(ran.status.code(), Some(0), "the program exited cleanly");
+}
+
+/// The owned payload belongs to the `B` the `Cow` names: a `Vec<u8>` where a
+/// `String` is wanted and a `String` where a `Vec<u8>` is wanted are both
+/// `E0308`, and the sentence names the type the half the program wrote needs.
+#[test]
+fn a_cow_owned_payload_of_the_wrong_type_is_refused() {
+    for (name, source, wanted, found) in [
+        (
+            "owned-text-from-bytes",
+            "let c: Cow<str> = Cow::Owned(vec![1u8, 2u8]);\n    println!(\"{}\", c);",
+            "`String`",
+            "`Vec<u8>`",
+        ),
+        (
+            "owned-bytes-from-text",
+            "let c: Cow<[u8]> = Cow::Owned(String::from(\"x\"));\n    println!(\"{}\", c == &[1u8][..]);",
+            "`Vec<u8>`",
+            "`String`",
+        ),
+    ] {
+        let stderr = refused(
+            name,
+            &format!("use std::borrow::Cow;\n\nfn main() {{\n    {source}\n}}\n"),
+        );
+        assert!(stderr.contains("error[E0308]"), "the payload does not fit: {stderr}");
+        assert!(
+            stderr.contains(&format!("expected {wanted}, found {found}")),
+            "the refusal names the payload type `{wanted}`: {stderr}"
+        );
+    }
+}
