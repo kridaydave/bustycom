@@ -39325,14 +39325,13 @@ fn byte_comparable(elem: ElemTy) -> bool {
     matches!(elem, ElemTy::Int(IntTy::U8) | ElemTy::Int(IntTy::I8) | ElemTy::Bool | ElemTy::Bytes)
 }
 
-/// A container of bytes this build compares a `Cow<[u8]>` against: rustc has an
-/// `impl` for each (`Vec<u8>`, `[u8; N]`), so a refusal here is this build's gap
-/// and not the library's missing impl — the two are said differently.
+/// A container of bytes rustc compares a `Cow<[u8]>` against and this build does
+/// not: `PartialEq<Vec<u8>> for Cow<[u8]>`, so a refusal here names this build's
+/// gap and not a missing library impl. A fixed array by value is *not* one of
+/// these — rustc has no `PartialEq<[u8; N]> for Cow<[u8]>` either, so that pair
+/// keeps its `E0277`.
 fn byte_container(ty: Ty) -> bool {
-    matches!(
-        ty,
-        Ty::Vec { elem: ElemTy::Int(IntTy::U8) } | Ty::Array { elem: ElemTy::Int(IntTy::U8), .. }
-    )
+    matches!(ty, Ty::Vec { elem: ElemTy::Int(IntTy::U8) })
 }
 
 /// Whether a slice element is *ordered* correctly by the unsigned byte order a
