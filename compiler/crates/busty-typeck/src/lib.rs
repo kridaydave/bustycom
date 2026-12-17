@@ -20879,6 +20879,31 @@ self.is_place(base)
             // primitive here and no impl declares these, so they are resolved
             // beside `len()` and a `Vec`'s methods.
             Ty::Str | Ty::StrMut => {
+                // `words.first()` answers `Option<&&str>`, so a `Some(w)` pattern
+                // binds `&&str`: the text's own two words, one reference in.
+                // rustc's autoderef steps through that reference before it finds
+                // `trim` on the text, and this is that step — read through it, so
+                // every method below is the ordinary one on the pair.
+                if let Some(pointee) = self.text_pointee(receiver_expr.ty) {
+                    match self.text_payload(&receiver_expr, span, pointee) {
+                        Some(view) => receiver_expr = view,
+                        // A one-word pointer to the pair that is not held in a
+                        // place — `words.first().unwrap().trim()` — has nowhere the
+                        // two words can be read from, since reading them would name
+                        // a slot the statement does not own. rustc hands the
+                        // dereference's value straight on; this build would have to
+                        // invent the place, so the shape is refused by name rather
+                        // than left to the backend as an internal error.
+                        None => {
+                            refusal(
+                                self.diags,
+                                span,
+                                &format!("`{name}` on a temporary `&&str` (bind the `&str` to a name first, because the text's two words are read through the place that holds them)"),
+                            );
+                            return Err(());
+                        }
+                    }
+                }
                 // `as_bytes_mut` is the one `str` method whose answer is mutable:
                 // rustc takes it only through a `&mut str` (a `&str` is E0596) and
                 // it is how a program writes a string's bytes in place. The value
@@ -24604,6 +24629,41 @@ self.is_place(base)
     /// a[1..3];` is rustc's E0277 and stays refused in the `Index` arm).
     fn is_bare_slice_range(&self, expr: &ExprTree) -> bool {
         matches!(&expr.kind, ExprKind::Index { index, .. } if matches!(index.kind, ExprKind::Range { .. }))
+    }
+
+    /// The text a receiver one reference in from `str` names: `w: &&str` reads
+    /// through the outer reference to the `&str` pair, which is the step rustc's
+    /// autoderef takes before a text method is found (`words.first()` hands back
+    /// `Option<&&str>`, so a pattern's payload is exactly this shape). A receiver
+    /// that is the pair already, or is not text at all, is handed back untouched.
+    fn text_pointee(&self, ty: Ty) -> Option<Ty> {
+        match self.representative(ty) {
+            Ty::PrimRef { elem: ElemTy::Str, mutable } => Some(match mutable {
+                true => Ty::StrMut,
+                false => Ty::Str,
+            }),
+            Ty::RefTo { pointee, .. } => match self.store.pointee_of(pointee) {
+                Some(inner) if matches!(self.representative(inner), Ty::Str | Ty::StrMut) => Some(self.representative(inner)),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    fn text_payload(&mut self, receiver: &TExpr, span: Span, pointee: Ty) -> Option<TExpr> {
+        match &receiver.kind {
+            TExprKind::Local(local) => Some(TExpr {
+                ty: pointee,
+                span,
+                kind: TExprKind::Read { place: TPlace { local: *local, projections: vec![TProjection::Deref] } },
+            }),
+            TExprKind::Read { place } => {
+                let mut place = place.clone();
+                place.projections.push(TProjection::Deref);
+                Some(TExpr { ty: pointee, span, kind: TExprKind::Read { place } })
+            }
+            _ => None,
+        }
     }
 
     /// The text a `str` method or loop reads off its receiver: a place read where
