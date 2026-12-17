@@ -576,6 +576,13 @@ impl Code {
     /// `E0030`, which is its own code because the error is about the pair of
     /// bounds rather than about either one.
     pub const RANGE_BOUND_ORDER: Code = Code("E0030");
+    /// A range pattern whose bounds are neither `char`s nor numbers: rustc's
+    /// `E0029`, "only `char` and numeric types are allowed in range patterns".
+    pub const RANGE_NOT_NUMERIC: Code = Code("E0029");
+    /// `a..=` with no upper bound: rustc's `E0586` "inclusive range with no end",
+    /// which asks for `a..` instead. Distinct from a bound that is out of order,
+    /// because the range is missing the end its spelling promises.
+    pub const INCLUSIVE_RANGE_NO_END: Code = Code("E0586");
     /// A proc macro failed: it panicked, emitted an error diagnostic, produced
     /// tokens that are not items, or the host that was running it died. Distinct
     /// from `BUSTY002`, which is this compiler not implementing what was asked.

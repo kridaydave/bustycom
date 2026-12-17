@@ -219,6 +219,21 @@ impl<'a> Parser<'a> {
         matches!(self.cur().kind, Kind::Close(x) if x == d)
     }
 
+    /// Whether the `..` at the cursor is a rest — `P(a, ..)`, `[.., x]` — and not
+    /// the start of an open range. A rest stands alone, so the token after it
+    /// ends the run with a comma or closes the group; `Some(..=b'7')` and
+    /// `(..5, _)` are ranges whose bound the checker reads.
+    fn at_rest(&self) -> bool {
+        if !self.at_punct("..") {
+            return false;
+        }
+        match self.tok(1).kind {
+            Kind::Punct => self.text(self.tok(1)) == ",",
+            Kind::Close(_) | Kind::Eof => true,
+            _ => false,
+        }
+    }
+
     #[inline]
     fn at_eof(&self) -> bool {
         self.cur().kind == Kind::Eof
@@ -2306,7 +2321,7 @@ impl<'a> Parser<'a> {
             // and why rustc asks for the parentheses around a `let`'s or-pattern.
             let mut comma = false;
             while !self.at_close(Delim::Paren) {
-                if self.at_punct("..") {
+                if self.at_rest() {
                     let tok = self.bump();
                     elems.push(PatTree::Unsupported { what: "the pattern `..`".to_owned(), span: self.tok_span(tok) });
                 } else {
@@ -2339,8 +2354,9 @@ impl<'a> Parser<'a> {
             let mut rest = None;
             while !self.at_close(Delim::Paren) {
                 // `P(a, ..)` / `P(a, .., b)`: a run of fields the pattern leaves
-                // out, counted in the fields bound before it.
-                if self.at_punct("..") {
+                // out, counted in the fields bound before it. `P(..b'7')` is a
+                // range, so the rest is the one that stands alone.
+                if self.at_rest() {
                     self.bump();
                     rest = Some(args.len());
                 } else {
@@ -2442,20 +2458,16 @@ impl<'a> Parser<'a> {
     }
 
     /// `lo ..= hi` / `lo .. hi`: a range pattern. `start` is where the pattern
-    /// began and `lo` is its lower bound when that was a literal; a range with no
-    /// start (`..=5`) is named and refused, because this build's range test needs
-    /// both ends to type.
+    /// began and `lo` is its lower bound when that was a literal; either end may
+    /// be absent — `..=5`, `..5` and `0..` — and the checker reads the absent one
+    /// as the type's own first or last value.
     fn range_tail(&mut self, start: usize, lo: Option<PatTree>) -> Result<Option<PatTree>, Refusal> {
         if !self.at_punct("..") && !self.at_punct("..=") {
             return Ok(None);
         }
         let inclusive = self.at_punct("..=");
         self.bump();
-        let Some(lo) = lo else {
-            self.skip_range_end()?;
-            let span = self.span_from(start);
-            return Ok(Some(PatTree::Unsupported { what: "a range pattern with no start bound".to_owned(), span }));
-        };
+        let lo = lo.map(Box::new);
         let bound_start = self.pos;
         let negative = self.at_punct("-") && self.tokens.get(self.pos + 1).is_some_and(|next| next.kind == Kind::Int);
         if negative {
@@ -2510,11 +2522,23 @@ impl<'a> Parser<'a> {
                 return Ok(Some(PatTree::Unsupported { what: "a range pattern whose bound names a constant".to_owned(), span: self.span_from(start) }));
             }
             _ => {
-                return Ok(Some(PatTree::Unsupported { what: "a range pattern with no end bound".to_owned(), span: self.span_from(start) }));
+                let span = self.span_from(start);
+                match lo {
+                    // `0..`: the type's own last value is the upper end.
+                    Some(lo) => return Ok(Some(PatTree::Range { lo: Some(lo), hi: None, inclusive, span })),
+                    // `..` names no bound at all, which rustc refuses outside a
+                    // tuple, a tuple struct and a slice.
+                    None => {
+                        return Ok(Some(PatTree::Unsupported {
+                            what: "a range pattern with neither bound (`..` is a rest, not a pattern)".to_owned(),
+                            span,
+                        }))
+                    }
+                }
             }
         };
         let span = self.span_from(start);
-        Ok(Some(PatTree::Range { lo: Box::new(lo), hi: Box::new(hi), inclusive, span }))
+        Ok(Some(PatTree::Range { lo, hi: Some(Box::new(hi)), inclusive, span }))
     }
 
     /// The end of a range this layer refuses: the token a reader would call the
@@ -2553,7 +2577,7 @@ impl<'a> Parser<'a> {
         let mut rest = None;
         let mut bound = None;
         while !self.at_close(Delim::Bracket) {
-            if self.at_punct("..") {
+            if self.at_rest() {
                 self.bump();
                 if rest.is_some() {
                     return Err(self.unexpected("`]`"));
@@ -2589,17 +2613,19 @@ impl<'a> Parser<'a> {
     // ---- types --------------------------------------------------------------
 
     fn ty(&mut self) -> Result<TySrc, Refusal> {
+        // `&&T` is `&(&T)`, which is the tree `syn` gives the spelling: the lexer
+        // reads the joint pair as one token, so this arm opens both layers itself
+        // and hands the inner one on as a lone `&` would. A `mut` written after the
+        // pair is the inner reference's — rustc reads `&&mut T` as a shared
+        // reference over a mutable one, not the other way round.
+        if self.at_punct("&&") {
+            self.bump();
+            let of = self.ref_ty()?;
+            return Ok(TySrc::Ref { mutable: false, of: Box::new(of) });
+        }
         if self.at_punct("&") {
             self.bump();
-            let mutable = self.eat_kw("mut");
-            if self.at_open(Delim::Bracket) {
-                self.bump();
-                let elem = self.ty()?;
-                self.expect_close(Delim::Bracket)?;
-                return Ok(TySrc::Slice { mutable, bare: false, of: Box::new(elem) });
-            }
-            let of = self.ty()?;
-            return Ok(TySrc::Ref { mutable, of: Box::new(of) });
+            return self.ref_ty();
         }
         if self.at_punct("*") {
             self.bump();
@@ -2716,6 +2742,21 @@ impl<'a> Parser<'a> {
             return self.qualified_ty();
         }
         self.path_ty()
+    }
+
+    /// One reference's own spelling, after its `&` has been read: the `mut`, a
+    /// slice's brackets, or the pointee. [`Parser::ty`] enters it once for `&T` and
+    /// once for the second layer of `&&T`, whose `&` shares the first one's token.
+    fn ref_ty(&mut self) -> Result<TySrc, Refusal> {
+        let mutable = self.eat_kw("mut");
+        if self.at_open(Delim::Bracket) {
+            self.bump();
+            let elem = self.ty()?;
+            self.expect_close(Delim::Bracket)?;
+            return Ok(TySrc::Slice { mutable, bare: false, of: Box::new(elem) });
+        }
+        let of = self.ty()?;
+        Ok(TySrc::Ref { mutable, of: Box::new(of) })
     }
 
     fn qualified_ty(&mut self) -> Result<TySrc, Refusal> {
@@ -3474,6 +3515,43 @@ mod tests {
             ("{ match s { S { a: ref mut b } => *b } }", "a", true, Some(true)),
         ] {
             assert_eq!(struct_field(body, field), (mutable, by_ref), "{body}");
+        }
+    }
+
+    /// `&&T` is one lexer token and two references. The tree the spelling names is
+    /// `&(&T)`, and the `mut` that may follow the pair is the *inner* one's:
+    /// rustc reads `&&mut T` as a shared reference over a mutable one. The
+    /// differential test sees the same disagreement, but only where a corpus case
+    /// spells one of these, so the shapes are pinned here.
+    #[test]
+    fn a_doubled_reference_annotation_is_two_references() {
+        use crate::{IntTy, StmtForm, TySrc};
+
+        let reference = |mutable: bool, of: TySrc| TySrc::Ref { mutable, of: Box::new(of) };
+        let annotation = |body: &str| -> Result<TySrc, Refusal> {
+            let tree = parse_body(body, FileId(0), 0)?;
+            let stmt = tree.stmts.first().unwrap_or_else(|| panic!("{body}: no statement"));
+            let StmtForm::Let(statement) = &stmt.form else {
+                panic!("{body}: the first statement must be a let: {stmt:?}")
+            };
+            Ok(statement.ty.clone().expect("the let carries an annotation"))
+        };
+        let i32 = || TySrc::Int(IntTy::I32);
+        let bytes = |mutable: bool| TySrc::Slice { mutable, bare: false, of: Box::new(TySrc::Int(IntTy::U8)) };
+
+        for (body, want) in [
+            ("{ let r: &&i32 = &xr; }", reference(false, reference(false, i32()))),
+            ("{ let r: &&mut i32 = &mut xr; }", reference(false, reference(true, i32()))),
+            ("{ let r: &mut &i32 = &mut xr; }", reference(true, reference(false, i32()))),
+            ("{ let r: &&&i32 = &nn; }", reference(false, reference(false, reference(false, i32())))),
+            ("{ let r: &&str = &s; }", reference(false, reference(false, TySrc::Str))),
+            ("{ let r: &&[u8] = &xs; }", reference(false, bytes(false))),
+            ("{ let r: &&mut [u8] = &mut xs; }", reference(false, bytes(true))),
+        ] {
+            match annotation(body) {
+                Ok(got) => assert_eq!(got, want, "{body}"),
+                Err(refusal) => panic!("{body} must parse: {}", refusal.message),
+            }
         }
     }
 

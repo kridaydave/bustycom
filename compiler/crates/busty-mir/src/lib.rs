@@ -1188,7 +1188,12 @@ fn pattern_borrows(pattern: &TPat) -> bool {
             bindings.iter().any(|(_, _, by_ref)| *by_ref) || nested.iter().any(|field| pattern_borrows(&field.inner))
         }
         TPat::OptionNested { by_ref, inner, .. } => *by_ref || pattern_borrows(inner),
-        TPat::RefDeref { inner, .. } | TPat::At { inner, .. } => pattern_borrows(inner),
+        // A dereference pattern reads the value where it lives — a written `&` or
+        // the binding mode's peel one field in — so it is matched against the
+        // place itself and never against a copy of it: a copy of a reference held
+        // by a field is the pointer, and the pattern's own test dereferences it.
+        TPat::RefDeref { .. } => true,
+        TPat::At { inner, .. } => pattern_borrows(inner),
         TPat::Or(alternatives) => alternatives.iter().any(pattern_borrows),
         TPat::Wild
         | TPat::Bind(_)
@@ -3050,6 +3055,30 @@ impl Builder<'_> {
                 let value = self.lower_expr(value)?;
                 let sink = self.temp(Ty::Unit);
                 self.assign(sink, Rvalue::CharPush { base: place, value });
+                Ok(Operand::Unit)
+            }
+            // `words[0].push_str(t)`: the same push through the element's address,
+            // bounds-checked as a read's is. The place is the one `receiver_place`
+            // builds for an indexed receiver — the address dereferenced — so the
+            // bytes are appended where the element sits and the sequence keeps the
+            // one owner it had. Reading the element out and putting a copy back
+            // would give its buffer two owners for the length of the statement.
+            TExprKind::StringPushAtIndex { base, index, value, ch } => {
+                let base = self.place(base);
+                // The receiver's index is evaluated before the pushed value, as
+                // rustc evaluates a method's receiver before its arguments.
+                let index = self.lower_expr(index)?;
+                let Some(elem) = ElemTy::inline_of(Ty::String) else { return Err(()) };
+                let address = self.temp(Ty::PrimRef { elem, mutable: true });
+                self.assign(address, Rvalue::ElementRef { base, index });
+                let place = Place { local: address, projections: vec![Projection::Deref] };
+                let value = self.lower_expr(value)?;
+                let sink = self.temp(Ty::Unit);
+                let pushed = match ch {
+                    false => Rvalue::StrPush { base: place, value },
+                    true => Rvalue::CharPush { base: place, value },
+                };
+                self.assign(sink, pushed);
                 Ok(Operand::Unit)
             }
             TExprKind::StringInsert { base, at, value } => {
@@ -7189,7 +7218,14 @@ impl Builder<'_> {
                         false => Rvalue::OptionPayload(place.clone()),
                     };
                     self.assign(held, watched);
-                    let held_place = Place { local: held, projections: Vec::new() };
+                    // A payload read by reference is tested through the borrow it
+                    // is: the temp holds the payload's address, and `0..=7` there
+                    // compares the byte rather than the pointer.
+                    let through = match by_ref {
+                        true => vec![Projection::Deref],
+                        false => Vec::new(),
+                    };
+                    let held_place = Place { local: held, projections: through };
                     if let Some(cond) = self.pattern_tests_deep(inner, &held_place) {
                         let passed = self.new_block();
                         self.terminate(Terminator::Switch { cond, then_bb: passed, else_bb: on_fail });
@@ -7269,10 +7305,20 @@ impl Builder<'_> {
                     let inner_place = match in_place {
                         true => field_place,
                         false => {
-                            let ty = self.mir.locals.get(field.local as usize).copied().unwrap_or(Ty::Unit);
-                            self.assign(Local(field.local), Rvalue::Read(field_place.clone()));
-                            self.empty_moved_place(&field_place, ty);
-                            Place { local: Local(field.local), projections: Vec::new() }
+                            // The nested pattern stands on a place of the field's
+                            // own type. The binding local holds what the mode lends
+                            // a name, and behind a reference that is a borrow — a
+                            // copy of the field read into it would be tested as a
+                            // pointer — so the copy goes to a temp whenever the two
+                            // types differ.
+                            let test_ty = self.pattern_test_ty(field);
+                            let holder = match self.mir.locals.get(field.local as usize).copied() == Some(test_ty) {
+                                true => Local(field.local),
+                                false => self.temp(test_ty),
+                            };
+                            self.assign(holder, Rvalue::Read(field_place.clone()));
+                            self.empty_moved_place(&field_place, field.ty);
+                            Place { local: holder, projections: Vec::new() }
                         }
                     };
                     self.lower_pattern(&field.inner, &inner_place, next, on_fail)?;
@@ -7321,15 +7367,30 @@ impl Builder<'_> {
                     // operand, and an operand is a whole local here, so a place with
                     // projections is not one. The read is the copy the binding walk
                     // makes for the same field, and this temp is never dropped — the
-                    // scrutinee keeps the value until a bind takes it.
+                    // scrutinee keeps the value until a bind takes it. A field the
+                    // binding walk leaves in place — one whose pattern reads through
+                    // a reference — is tested in place too: its local holds a
+                    // borrow, and a test of the copy would compare the pointer.
                     let mut projections = place.projections.clone();
                     projections.push(Projection::Field(field.slot));
                     let field_place = Place { local: place.local, projections };
-                    let ty = self.mir.locals.get(field.local as usize).copied().unwrap_or(Ty::Unit);
-                    let held = self.temp(ty);
-                    self.assign(held, Rvalue::Read(field_place));
-                    let held_place = Place { local: held, projections: Vec::new() };
-                    let extra = self.pattern_tests_deep(&field.inner, &held_place);
+                    let extra = match pattern_borrows(&field.inner) {
+                        true => self.pattern_tests_deep(&field.inner, &field_place),
+                        false => {
+                            // The temp is the field's own type: `field.local` holds
+                            // what the binding mode lends a name, which behind a
+                            // reference is a borrow, and a copy of the field read
+                            // into it would be tested as a pointer. Where the two
+                            // agree — a field matched by value — the local's type is
+                            // the settled one, and the checker's own copy of the
+                            // field type may still be an integer literal's variable.
+                            let held_ty = self.pattern_test_ty(field);
+                            let held = self.temp(held_ty);
+                            self.assign(held, Rvalue::Read(field_place));
+                            let held_place = Place { local: held, projections: Vec::new() };
+                            self.pattern_tests_deep(&field.inner, &held_place)
+                        }
+                    };
                     cond = self.both_tests(cond, extra);
                 }
             }
@@ -7545,6 +7606,22 @@ impl Builder<'_> {
             TPat::At { local, inner } => takes(local) || self.pattern_takes_payload(inner),
             TPat::Or(alternatives) => alternatives.iter().any(|alternative| self.pattern_takes_payload(alternative)),
             TPat::Wild | TPat::Bool(_) | TPat::Str(_) | TPat::Int { .. } | TPat::IntRange { .. } | TPat::OptionNone => false,
+        }
+    }
+
+    /// The type a test of one variant field compares: the field's own type, which
+    /// is what the place names — never the borrow `field.local` holds. A field type
+    /// the checker left as an inference variable is settled in the body's own
+    /// locals (a scalar matched by value names the same type in both), so the
+    /// local's answer is the one that can be emitted; an open type in a temp is this
+    /// compiler's own bug and codegen refuses it by name.
+    fn pattern_test_ty(&self, field: &busty_typeck::VariantField) -> Ty {
+        match matches!(field.ty, Ty::IntVar(_) | Ty::FloatVar(_) | Ty::GenVar(_) | Ty::Param(_) | Ty::Assoc(_)) {
+            false => field.ty,
+            true => match self.mir.locals.get(field.local as usize).copied() {
+                Some(local) if !local.is_reference() => local,
+                _ => field.ty,
+            },
         }
     }
 
