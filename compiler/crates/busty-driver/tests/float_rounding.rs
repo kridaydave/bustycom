@@ -173,7 +173,10 @@ fn main() {
 /// rustc's, this build does not lower them, and the refusal has to say so.
 #[test]
 fn the_names_the_table_still_lacks_are_refused_by_name() {
-    for name in ["fract", "powi", "round", "trunc"] {
+    // `round` and `trunc` moved out of this list when they were implemented;
+    // what is left is still the table's gaps, and a name that stops being refused
+    // because it was added belongs here only until it is added.
+    for name in ["fract", "powi", "signum"] {
         let source = format!("fn main() {{\n    let x = 1.5_f64.{name}();\n    println!(\"{{}}\", x);\n}}\n");
         let stderr = {
             let dir = scratch("refused");
