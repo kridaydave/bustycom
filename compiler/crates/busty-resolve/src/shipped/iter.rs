@@ -44,9 +44,9 @@ fn locate(store: &Store, res: &Resolution, out: &mut Builtins) {
         .or_else(|| item(store, res, &["__busty_alloc_crate", "vec", "IntoIter"]));
 }
 
-/// The three adaptors a crate may name as a *type*: rustc's `Map<I, F>`,
-/// `Cloned<I>` and `Flatten<I>`, which `clap_builder` holds in struct fields and
-/// steps with `next()`/`next_back()`.
+/// The four adaptors a crate may name as a *type*: rustc's `Map<I, F>`,
+/// `Cloned<I>`, `Copied<I>` and `Flatten<I>`, which a crate holds in struct fields
+/// and steps with `next()`/`next_back()`.
 ///
 /// This build's iterator is the sequence a chain materialised — a chain bound to a
 /// name is a `Vec` of its items, and `next` takes from the front of it — so each
@@ -58,13 +58,19 @@ fn locate(store: &Store, res: &Resolution, out: &mut Builtins) {
 pub enum Adaptor {
     Map,
     Cloned,
+    Copied,
     Flatten,
 }
 
-/// Which adaptor type `def` is, when it is one of the three. A def this build does
+/// Which adaptor type `def` is, when it is one of the four. A def this build does
 /// not declare — a crate's own `Map` — is not one, and keeps its own meaning.
 pub fn adaptor(store: &Store, res: &Resolution, def: DefId) -> Option<Adaptor> {
-    for (name, kind) in [("Map", Adaptor::Map), ("Cloned", Adaptor::Cloned), ("Flatten", Adaptor::Flatten)] {
+    for (name, kind) in [
+        ("Map", Adaptor::Map),
+        ("Cloned", Adaptor::Cloned),
+        ("Copied", Adaptor::Copied),
+        ("Flatten", Adaptor::Flatten),
+    ] {
         if item(store, res, &["core", "iter", name]) == Some(def) {
             return Some(kind);
         }
@@ -72,15 +78,15 @@ pub fn adaptor(store: &Store, res: &Resolution, def: DefId) -> Option<Adaptor> {
     None
 }
 
-/// `Map<I, F>`/`Cloned<I>`/`Flatten<I>` as the type this build has for it: the
-/// sequence the chain produces, `Vec<item>`, with the item read from the written
-/// arguments.
+/// `Map<I, F>`/`Cloned<I>`/`Copied<I>`/`Flatten<I>` as the type this build has
+/// for it: the sequence the chain produces, `Vec<item>`, with the item read from
+/// the written arguments.
 ///
-/// `Map`'s item is the function's answer, `Cloned`'s is the value behind the item
-/// it was handed, and `Flatten`'s is the element of the sequence that item is. The
-/// argument naming the source is only read for the type it *is*: the adaptors
-/// below it in the chain were already read this way, so an inner `Flatten<I>` is
-/// the `Vec` this function answered for it.
+/// `Map`'s item is the function's answer, `Cloned`'s and `Copied`'s the value
+/// behind the item it was handed, and `Flatten`'s is the element of the sequence
+/// that item is. The argument naming the source is only read for the type it *is*:
+/// the adaptors below it in the chain were already read this way, so an inner
+/// `Flatten<I>` is the `Vec` this function answered for it.
 pub fn adaptor_ty(store: &mut Store, res: &Resolution, kind: Adaptor, args: &[Ty]) -> Option<Ty> {
     let source = *args.first()?;
     let elem = match kind {
@@ -92,7 +98,7 @@ pub fn adaptor_ty(store: &mut Store, res: &Resolution, kind: Adaptor, args: &[Ty
             };
             ElemTy::of(store, ret)?
         }
-        Adaptor::Cloned => walk_item(store, res, source)?.pointee(store)?,
+        Adaptor::Cloned | Adaptor::Copied => walk_item(store, res, source)?.pointee(store)?,
         Adaptor::Flatten => {
             let inner = walk_item(store, res, source)?;
             let inner_ty = match inner {
@@ -152,7 +158,7 @@ fn builtin(store: &Store, res: &Resolution, module: &str, name: &str) -> Option<
 /// The def a *shipped* iterator type path names, when the path is one of the
 /// spellings rustc answers and this build's floor declares: `std::vec::IntoIter`
 /// and `alloc::vec::IntoIter` are one declared owned walk, and
-/// `std::iter::{Map, Cloned, Flatten}` are the three adaptor declarations.
+/// `std::iter::{Map, Cloned, Copied, Flatten}` are the four adaptor declarations.
 ///
 /// `std::vec` is not a module this floor carries — a builtin type is reached by
 /// its path through [`crate::builtin_type_spelling`] and not by a walk — so the
@@ -164,7 +170,10 @@ pub fn shipped_iterator_path(store: &Store, res: &Resolution, segments: &[String
     if matches!(root.as_str(), "alloc" | "std" | "__busty_alloc_crate") && module == "vec" && name == "IntoIter" {
         return into_iter(store, res);
     }
-    if matches!(root.as_str(), "core" | "std") && module == "iter" && matches!(name.as_str(), "Map" | "Cloned" | "Flatten") {
+    if matches!(root.as_str(), "core" | "std")
+        && module == "iter"
+        && matches!(name.as_str(), "Map" | "Cloned" | "Copied" | "Flatten")
+    {
         return item(store, res, &["core", "iter", name]);
     }
     None
