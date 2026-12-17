@@ -1240,6 +1240,46 @@ fn box_shaped(ty: Ty) -> bool {
     matches!(ty, Ty::Box(_) | Ty::BoxUnsized(_) | Ty::BoxStr | Ty::BoxSlice { .. } | Ty::Dyn { owned: true, .. })
 }
 
+/// Whether a blanket impl written with self type `written` can answer a call on
+/// `reached`.
+///
+/// A blanket impl reaches the call site by name, never through a head, so without
+/// this question every one of its trait's blanket impls is a candidate for every
+/// call of that member. That is right for a bare parameter (`impl<T> Borrow<T> for
+/// T` answers a receiver of any type) and wrong for a container template: an impl
+/// of `Vec<T>` cannot answer a `FlatMap`, and counting it as though it could made
+/// a bare template name (`FlatMap::default`, with one impl of its own) report two.
+fn blanket_reaches(written: Ty, reached: Ty) -> bool {
+    let Some(written) = open_container(written) else { return true };
+    match container_kind(reached) {
+        Some(reached) => reached == written,
+        // A receiver whose own head is open — a generic body's `T`, a variable
+        // still being settled — may be instantiated as anything, so it keeps every
+        // candidate and `candidate_fits` decides.
+        None => open_head(reached),
+    }
+}
+
+/// The container a blanket impl's self type is, when it is a container whose
+/// element is the impl's own parameter: the one shape that reaches only its own
+/// instantiations. A bare parameter answers `None` here and reaches everything.
+fn open_container(ty: Ty) -> Option<u8> {
+    match ty {
+        Ty::Vec { elem } if elem.is_open() => Some(1),
+        Ty::Option { elem } if elem.is_open() => Some(2),
+        _ => None,
+    }
+}
+
+/// Which container a type is, for the one question that has to tell them apart.
+fn container_kind(ty: Ty) -> Option<u8> {
+    match ty {
+        Ty::Vec { .. } => Some(1),
+        Ty::Option { .. } => Some(2),
+        _ => None,
+    }
+}
+
 impl std::ops::Deref for Methods {
     type Target = [Method];
 
@@ -4014,7 +4054,13 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
         // A blanket impl has no head to be filed under, so a call on a concrete
         // receiver reaches its methods here or nowhere: `impl<T> Borrow<T> for T`
         // answers `String::borrow` only because this list is asked by name.
-        found.extend(self.methods.blanket_named(name).cloned());
+        //
+        // Only the ones whose self type can be this receiver, though. A blanket
+        // impl over a container template is not an impl every type reaches —
+        // `impl<T> Default for Vec<T>` cannot answer a call on `FlatMap` — and
+        // offering it as one made a bare template name (`FlatMap::default`) read
+        // as two impls when the crate declares exactly one.
+        found.extend(self.methods.blanket_named(name).filter(|method| blanket_reaches(method.self_ty, recv)).cloned());
         // A box's own impl — `impl<T> Trait for Box<T>`, serde's `Serialize for
         // Box<T>` — is filed under the pointee row the block wrote, and a call's
         // receiver names another row (`Box<i64>` is not `Box<{type parameter}>`),
