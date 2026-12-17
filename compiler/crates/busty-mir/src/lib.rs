@@ -7213,6 +7213,7 @@ impl Builder<'_> {
                 // buffer instead of the value it names.
                 if *by_ref {
                     self.lower_pattern(inner, &payload_place, on_match, on_fail)?;
+                    self.switch_to(on_fail);
                     return Ok(());
                 }
                 let taken = self.new_block();
@@ -7226,6 +7227,14 @@ impl Builder<'_> {
                     self.set_flag(Local(*payload), true);
                 }
                 self.terminate(Terminator::Goto(on_match));
+                // The failure edge is the caller's, and it is still open: every
+                // test above branched into it, and a `let … else` lowers its clause
+                // in this block. Leaving the builder on `taken` — the block already
+                // terminated — put the clause in a block nothing branched to and
+                // left the fail block with no terminator, which the verifier
+                // reports as `MIR block N has no terminator` for `let Some(0..=9) =
+                // o else { … }`.
+                self.switch_to(on_fail);
                 Ok(())
             }
             _ => {
