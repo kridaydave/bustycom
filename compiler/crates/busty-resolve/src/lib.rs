@@ -8142,6 +8142,123 @@ fn bind_extern_crates(
     }
 }
 
+/// The order the `--extern` images are read in: an image after every image whose
+/// records name one of its types, so a row that hangs a method on another crate's
+/// type (`dep::X`) meets a tree where that type is already declared.
+///
+/// An image that implements **its own** trait for a **dependency's** type spells
+/// that type's path — `quote`'s `impl ToTokens for proc_macro2::Group` carries
+/// `proc_macro2::Group` — and the type is not in the providing crate's own
+/// records, because a crate publishes the declarations it writes and not the ones
+/// it re-used. The providing crate is the authority for the method it defines and
+/// the type's owner for the type, so the owner's image has to be registered
+/// first. The relation is read from the records themselves — every path a record
+/// writes, first segment against the crate names in scope — because cargo's
+/// `--extern` order is alphabetical and says nothing about who declares what. A
+/// cycle is one cargo would not have built; the caller's order is kept for the
+/// crates left in it rather than looping.
+fn image_order(crates: &[(String, busty_meta::MetaIndex)]) -> Vec<usize> {
+    let names: Vec<&str> = crates
+        .iter()
+        .map(|(addressed_as, krate)| match addressed_as.is_empty() {
+            true => krate.name.as_str(),
+            false => addressed_as.as_str(),
+        })
+        .collect();
+    let edges: Vec<Vec<usize>> = crates.iter().map(|(_, krate)| named_images(krate, &names)).collect();
+    let mut order: Vec<usize> = Vec::with_capacity(crates.len());
+    let mut placed = vec![false; crates.len()];
+    while order.len() < crates.len() {
+        let mut progress = false;
+        for index in 0..crates.len() {
+            if placed[index] || edges[index].iter().any(|dep| !placed[*dep] && *dep != index) {
+                continue;
+            }
+            placed[index] = true;
+            order.push(index);
+            progress = true;
+        }
+        if !progress {
+            for index in 0..crates.len() {
+                if !placed[index] {
+                    placed[index] = true;
+                    order.push(index);
+                }
+            }
+        }
+    }
+    order
+}
+
+/// The images whose types one image's records name: the paths it writes whose
+/// first segment is a crate name in scope. A record may name a type of a crate
+/// the providing crate itself depended on, which is exactly the case the read
+/// order has to respect.
+fn named_images(krate: &busty_meta::MetaIndex, names: &[&str]) -> Vec<usize> {
+    let mut paths: Vec<&str> = Vec::new();
+    let mut tys: Vec<&busty_meta::MetaTy> = Vec::new();
+    for function in &krate.fns {
+        paths.push(&function.path);
+        tys.extend(function.params.iter());
+        tys.push(&function.ret);
+    }
+    for method in &krate.methods {
+        paths.push(&method.ty);
+        tys.extend(method.params.iter());
+        tys.push(&method.ret);
+    }
+    for method in &krate.trait_methods {
+        paths.push(&method.trait_path);
+        paths.push(&method.self_ty);
+        tys.extend(method.params.iter());
+        tys.push(&method.ret);
+    }
+    for constant in &krate.assoc_consts {
+        paths.push(&constant.ty);
+        if let Some(path) = &constant.trait_path {
+            paths.push(path);
+        }
+        tys.push(&constant.value_ty);
+    }
+    for constant in &krate.consts {
+        paths.push(&constant.path);
+        tys.push(&constant.ty);
+    }
+    for structure in &krate.structs {
+        paths.push(&structure.path);
+        for variant in &structure.variants {
+            tys.extend(variant.fields.iter().map(|field| &field.ty));
+        }
+    }
+    for trait_item in &krate.traits {
+        paths.push(&trait_item.path);
+    }
+    for reexport in &krate.reexports {
+        paths.push(&reexport.target);
+    }
+    for item in &krate.opaque {
+        paths.push(&item.path);
+    }
+    let mut out: Vec<usize> = Vec::new();
+    let mut note = |path: &str| {
+        let Some((first, _)) = path.split_once("::") else { return };
+        let Some(index) = names.iter().position(|name| *name == first) else { return };
+        if !out.contains(&index) {
+            out.push(index);
+        }
+    };
+    for path in paths {
+        note(path);
+    }
+    for ty in tys {
+        for path in shipped_paths_in(ty) {
+            note(&path);
+        }
+    }
+    drop(note);
+    out
+}
+
 /// Register every `--extern` crate as a module at the crate root, with the
 /// public items its metadata image carries.
 ///
@@ -8155,8 +8272,12 @@ fn bind_extern_crates(
 /// A type the image names but this pass cannot represent is a refusal with the
 /// record quoted: compiling against half an image would resolve a call the
 /// dependency's API does not have.
+///
+/// The images are read in the order [`image_order`] answers, so a row may name a
+/// type another image declares and find it declared.
 fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, diags: &mut Diags) {
-    for (addressed_as, krate) in &externs.crates {
+    for index in image_order(&externs.crates) {
+        let (addressed_as, krate) = &externs.crates[index];
         // The name the dependent spells. `--extern other=libdep.rlib` renames the
         // crate, so the image's own name is not the name in scope.
         let extern_name = match addressed_as.is_empty() {
@@ -8322,7 +8443,7 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
                 let mut fields: Vec<FieldDef> = Vec::new();
                 let mut failed = None;
                 for field in &variant.fields {
-                    match resolve_meta_ty(store, &field.ty, &adts, &mut opaques) {
+                    match resolve_meta_ty(store, res, &field.ty, &adts, &mut opaques) {
                         Some(ty) => fields.push(FieldDef {
                             name: match structure.kind {
                                 busty_meta::MetaKind::Struct if !variant.tuple => Some(field.name.clone()),
@@ -8390,7 +8511,7 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
             if !structure.params.is_empty() {
                 let mut params = Vec::with_capacity(structure.params.len());
                 for (at, default) in structure.params.iter().enumerate() {
-                    let default = default.as_ref().and_then(|ty| resolve_meta_ty(store, ty, &adts, &mut opaques));
+                    let default = default.as_ref().and_then(|ty| resolve_meta_ty(store, res, ty, &adts, &mut opaques));
                     params.push(GenericParam {
                         name: format!("P{at}"),
                         bounds: Vec::new(),
@@ -8421,7 +8542,7 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
             let mut params = Vec::with_capacity(function.params.len());
             let mut failed = None;
             for param in &function.params {
-                match resolve_meta_ty(store, param, &adts, &mut opaques) {
+                match resolve_meta_ty(store, res, param, &adts, &mut opaques) {
                     Some(ty) => params.push(ty),
                     None => {
                         failed = Some(param.encode());
@@ -8429,7 +8550,7 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
                     }
                 }
             }
-            let ret = resolve_meta_ty(store, &function.ret, &adts, &mut opaques);
+            let ret = resolve_meta_ty(store, res, &function.ret, &adts, &mut opaques);
             if failed.is_some() || ret.is_none() {
                 diags.error(
                     Code::UNSUPPORTED,
@@ -8478,7 +8599,7 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
             let mut params = Vec::with_capacity(method.params.len());
             let mut failed = None;
             for param in &method.params {
-                match resolve_meta_ty(store, param, &adts, &mut opaques) {
+                match resolve_meta_ty(store, res, param, &adts, &mut opaques) {
                     Some(ty) => params.push(ty),
                     None => {
                         failed = Some(param.encode());
@@ -8486,7 +8607,7 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
                     }
                 }
             }
-            let ret = resolve_meta_ty(store, &method.ret, &adts, &mut opaques);
+            let ret = resolve_meta_ty(store, res, &method.ret, &adts, &mut opaques);
             if failed.is_some() || ret.is_none() {
                 diags.error(
                     Code::UNSUPPORTED,
@@ -8545,7 +8666,7 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
                 );
                 continue;
             };
-            let Some(ty) = resolve_meta_ty(store, &constant.ty, &adts, &mut opaques) else {
+            let Some(ty) = resolve_meta_ty(store, res, &constant.ty, &adts, &mut opaques) else {
                 diags.error(
                     Code::UNSUPPORTED,
                     Span::DUMMY,
@@ -8692,7 +8813,7 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
                 for (at, default) in trait_item.params.iter().enumerate() {
                     let default = default
                         .as_ref()
-                        .and_then(|ty| resolve_meta_ty(store, ty, &adts, &mut opaques));
+                        .and_then(|ty| resolve_meta_ty(store, res, ty, &adts, &mut opaques));
                     params.push(placeholder(format!("P{at}"), default));
                 }
                 res.push_params(def, params);
@@ -8713,7 +8834,7 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
         // a length, a pattern — so the def is registered on the type (or on the
         // trait's impl of it) exactly where this crate's own `impl` would put it.
         for constant in &krate.assoc_consts {
-            let Some(self_ty) = extern_self_ty(&constant.ty, &adts) else {
+            let Some(self_ty) = extern_self_ty(store, res, &constant.ty, &adts) else {
                 diags.error(
                     Code::UNSUPPORTED,
                     Span::DUMMY,
@@ -8741,7 +8862,7 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
                     }
                 },
             };
-            let Some(ty) = resolve_meta_ty(store, &constant.value_ty, &adts, &mut opaques) else {
+            let Some(ty) = resolve_meta_ty(store, res, &constant.value_ty, &adts, &mut opaques) else {
                 diags.error(
                     Code::UNSUPPORTED,
                     Span::DUMMY,
@@ -8785,7 +8906,7 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
             });
         }
         for method in &krate.trait_methods {
-            let Some(self_ty) = extern_self_ty(&method.self_ty, &adts) else {
+            let Some(self_ty) = extern_self_ty(store, res, &method.self_ty, &adts) else {
                 diags.error(
                     Code::UNSUPPORTED,
                     Span::DUMMY,
@@ -8810,7 +8931,7 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
             let mut params = Vec::with_capacity(method.params.len());
             let mut failed = None;
             for param in &method.params {
-                match resolve_meta_ty(store, param, &adts, &mut opaques) {
+                match resolve_meta_ty(store, res, param, &adts, &mut opaques) {
                     Some(ty) => params.push(ty),
                     None => {
                         failed = Some(param.encode());
@@ -8818,7 +8939,7 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
                     }
                 }
             }
-            let ret = resolve_meta_ty(store, &method.ret, &adts, &mut opaques);
+            let ret = resolve_meta_ty(store, res, &method.ret, &adts, &mut opaques);
             if failed.is_some() || ret.is_none() {
                 diags.error(
                     Code::UNSUPPORTED,
@@ -9002,10 +9123,22 @@ fn bind_extern_reexports(store: &mut Store, res: &mut Resolution, root: ModuleId
 /// `str` an `impl … for str` names, a primitive's own name, `String`, `bool`,
 /// `char`, or the path of a type the image's `struct` records carry.
 ///
-/// `None` is a token the image wrote and this crate did not carry a record for,
-/// which the caller reports: a row whose self type does not exist says so rather
-/// than attaching itself to nothing.
-fn extern_self_ty(token: &str, adts: &std::collections::HashMap<String, DefId>) -> Option<Ty> {
+/// The path may be another image's: a crate that writes `impl ItsTrait for dep::X`
+/// publishes a record whose self type is `dep::X`, and `dep`'s own image is where
+/// that type is declared. The record is the providing crate's claim about a method
+/// it defines; the type stays the owner's, so the token is resolved through the
+/// tree — which is how `quote`'s `impl ToTokens for proc_macro2::Group` reaches
+/// the `Group` that `proc_macro2` declares.
+///
+/// `None` is a token the image wrote and no image carried a record for, which the
+/// caller reports: a row whose self type does not exist says so rather than
+/// attaching itself to nothing.
+fn extern_self_ty(
+    store: &Store,
+    res: &Resolution,
+    token: &str,
+    adts: &std::collections::HashMap<String, DefId>,
+) -> Option<Ty> {
     match token {
         "str" => Some(Ty::StrPointee),
         "String" => Some(Ty::String),
@@ -9013,9 +9146,37 @@ fn extern_self_ty(token: &str, adts: &std::collections::HashMap<String, DefId>) 
         "char" => Some(Ty::Char),
         token => match IntTy::from_name(token).map(Ty::Int).or_else(|| FloatTy::from_name(token).map(Ty::Float)) {
             Some(ty) => Some(ty),
-            None => adts.get(token).copied().map(Ty::Adt),
+            None => extern_adt(store, res, token, adts).map(Ty::Adt),
         },
     }
+}
+
+/// A type's path from an image as the def this compilation made for it: the
+/// providing image's own records first, then the tree, because a path a record
+/// writes may name a type another image declares (`dep::X`) exactly as it names
+/// one of its own (`X`).
+///
+/// The tree is consulted only for a path rooted in a module no `mod` item
+/// declared — an `--extern` crate's root or the floor's. A path that starts at a
+/// module **this** crate declares is a local name, and binding a row to a local
+/// type of the same name would be the wrong answer rather than a refusal.
+fn extern_adt(
+    store: &Store,
+    res: &Resolution,
+    path: &str,
+    adts: &std::collections::HashMap<String, DefId>,
+) -> Option<DefId> {
+    if let Some(def) = adts.get(path) {
+        return Some(*def);
+    }
+    let segments = path_segments(path)?;
+    let root = res.child(store, CRATE_ROOT, &segments[0]).map(|child| child.module)?;
+    if res.module(root).def.is_some() {
+        return None;
+    }
+    res.item_path(store, CRATE_ROOT, &segments, false, Namespace::Type, Span::DUMMY)
+        .ok()
+        .filter(|def| res.adt(*def).is_some())
 }
 
 /// The trait an `impl … for …` in an image names, as the def this compilation
@@ -9139,8 +9300,13 @@ fn shipped_paths_in(ty: &busty_meta::MetaTy) -> Vec<String> {
     }
 }
 
+/// One record's type as a type this compilation holds. A path in a record is the
+/// providing image's own (`X`) or another image's (`dep::X`) — the two spellings
+/// [`extern_adt`] answers — so a dependency's trait impl for a type its own
+/// dependency declares carries its parameters and return as well as its self type.
 fn resolve_meta_ty(
     store: &mut Store,
+    res: &Resolution,
     ty: &busty_meta::MetaTy,
     adts: &HashMap<String, DefId>,
     opaques: &mut Opaques,
@@ -9156,22 +9322,22 @@ fn resolve_meta_ty(
             Some(int) => Some(Ty::Int(int)),
             None => FloatTy::from_name(name).map(Ty::Float),
         },
-        MetaTy::Adt(path) => adts.get(path).copied().map(Ty::Adt),
+        MetaTy::Adt(path) => extern_adt(store, res, path, adts).map(Ty::Adt),
         // A position in the declaration the record describes: the instance's
         // argument, resolved where the instance is built.
         MetaTy::Param(at) => Some(Ty::Param(*at)),
-        MetaTy::Ref { path, mutable } => adts.get(path).copied().map(|def| Ty::Ref { def, mutable: *mutable }),
+        MetaTy::Ref { path, mutable } => extern_adt(store, res, path, adts).map(|def| Ty::Ref { def, mutable: *mutable }),
         MetaTy::Slice { elem, mutable } => {
-            Some(Ty::Slice { elem: resolve_elem_ty(store, elem, adts, opaques)?, mutable: *mutable, raw: false })
+            Some(Ty::Slice { elem: resolve_elem_ty(store, res, elem, adts, opaques)?, mutable: *mutable, raw: false })
         }
-        MetaTy::Array { elem, len } => Some(Ty::Array { elem: resolve_elem_ty(store, elem, adts, opaques)?, len: *len }),
-        MetaTy::Vec { elem } => Some(Ty::Vec { elem: resolve_elem_ty(store, elem, adts, opaques)? }),
-        MetaTy::Option { elem } => Some(Ty::Option { elem: resolve_elem_ty(store, elem, adts, opaques)? }),
+        MetaTy::Array { elem, len } => Some(Ty::Array { elem: resolve_elem_ty(store, res, elem, adts, opaques)?, len: *len }),
+        MetaTy::Vec { elem } => Some(Ty::Vec { elem: resolve_elem_ty(store, res, elem, adts, opaques)? }),
+        MetaTy::Option { elem } => Some(Ty::Option { elem: resolve_elem_ty(store, res, elem, adts, opaques)? }),
         // A raw pointer is one type in this build's store (there is no const/mut
         // distinction in `Ty::Ptr`), so the mood is carried for the reader that
         // would need it and does not change the type it rebuilds.
         MetaTy::Ptr { pointee, mutable } => {
-            Some(Ty::RawPtr { elem: resolve_elem_ty(store, pointee, adts, opaques)?, mutable: *mutable })
+            Some(Ty::RawPtr { elem: resolve_elem_ty(store, res, pointee, adts, opaques)?, mutable: *mutable })
         }
         // A type the image could not name, carried as its layout: a private field's
         // shape. The def made here is a placeholder nobody writes — its name is not
@@ -9240,11 +9406,12 @@ struct Opaques {
 
 fn resolve_elem_ty(
     store: &mut Store,
+    res: &Resolution,
     ty: &busty_meta::MetaTy,
     adts: &HashMap<String, DefId>,
     opaques: &mut Opaques,
 ) -> Option<ElemTy> {
-    let ty = resolve_meta_ty(store, ty, adts, opaques)?;
+    let ty = resolve_meta_ty(store, res, ty, adts, opaques)?;
     ElemTy::of(store, ty)
 }
 

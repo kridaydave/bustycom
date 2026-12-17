@@ -1,0 +1,14 @@
+[package]
+name = "trait_method_for_foreign_type"
+version = "0.0.0"
+edition = "2024"
+
+[[bin]]
+name = "trait_method_for_foreign_type"
+path = "main.rs"
+
+[dependencies]
+inner = { path = "inner" }
+leaf = { path = "leaf" }
+
+[workspace]
