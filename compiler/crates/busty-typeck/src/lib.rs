@@ -2011,10 +2011,53 @@ fn uncovered_value(
                 }
             }
         }
+        // A slice, a vector or an array is covered by the lengths its arms admit:
+        // `[]`, `[only]` and `[first, .., last]` leave no length out, which is
+        // exhaustive for a slice and says nothing false about the program. An
+        // array has one length, so one arm admitting it covers the type.
+        Ty::Slice { .. } | Ty::Vec { .. } | Ty::Array { .. } => {
+            if slice_covers_all(covered, ty) {
+                None
+            } else {
+                Some("_".to_owned())
+            }
+        }
         // An integer has a range this build cannot enumerate, and no other type
         // has a literal or a variant to name: a `_` is what covers them.
         _ => Some("_".to_owned()),
     }
+}
+
+/// Whether a set of slice-pattern covers leaves no length out. A fixed count is the
+/// one length it names; a `..` rest is every length from its own minimum up, so the
+/// lengths an arm admits are an interval and the arms together cover the type when
+/// their intervals tile it from zero. An array has a single length, and is covered
+/// by the interval that admits it.
+fn slice_covers_all(covered: &[Cover], ty: Ty) -> bool {
+    let fixed = match ty {
+        Ty::Array { len, .. } => Some(len),
+        _ => None,
+    };
+    let mut intervals: Vec<(u32, bool)> = covered
+        .iter()
+        .filter_map(|cover| match cover {
+            Cover::Slice { least, more } => Some((*least, *more)),
+            _ => None,
+        })
+        .collect();
+    intervals.sort_unstable();
+    let mut next = 0u32;
+    for (least, more) in intervals {
+        if least > next {
+            // A length no arm names: the run from `next` is uncovered.
+            return false;
+        }
+        if more {
+            return fixed.map_or(true, |len| len >= u64::from(least));
+        }
+        next = next.max(least.saturating_add(1));
+    }
+    fixed.is_some_and(|len| len < u64::from(next))
 }
 
 /// The value a `Some` pattern binds for an option-shaped scrutinee: the payload
@@ -2158,7 +2201,11 @@ fn note_cover(covered: &mut Vec<Cover>, pattern: &TPat) {
         TPat::Slice { test: SliceTest::Always, .. } | TPat::Slice { test: SliceTest::AtLeast(0), .. } => {
             covered.push(Cover::All)
         }
-        TPat::Slice { .. } => {}
+        // A length test covers the lengths it admits and no others, which is a
+        // question about one arm; whether the arms together cover every length is
+        // [`slice_covers_all`]'s.
+        TPat::Slice { test: SliceTest::Exact(len), .. } => covered.push(Cover::Slice { least: *len as u32, more: false }),
+        TPat::Slice { test: SliceTest::AtLeast(len), .. } => covered.push(Cover::Slice { least: *len as u32, more: true }),
         TPat::Bool(value) => covered.push(Cover::Bool(*value)),
         // A tuple pattern binds every element, so it matches every value of
         // its type. A tuple pattern holding a literal in a slot is refused by
@@ -3595,6 +3642,7 @@ fn clone_cover(cover: &Cover) -> Cover {
         Cover::Tuple(columns) => Cover::Tuple(
             columns.iter().map(|column| column.iter().map(clone_cover).collect()).collect(),
         ),
+        Cover::Slice { least, more } => Cover::Slice { least: *least, more: *more },
     }
 }
 
@@ -3615,6 +3663,11 @@ enum Cover {
     /// shape a one-field variant takes — would read `(A, A)` and `(B, B)` as
     /// covering `(A, B)`.
     Tuple(Vec<Vec<Cover>>),
+    /// A slice pattern's lengths: `[a, b]` covers exactly `least` and nothing else
+    /// (`more` false), and `[a, b, ..]` covers every length from `least` up. The
+    /// arm's elements are bindings or wilds by construction, so the length is the
+    /// whole of what it covers.
+    Slice { least: u32, more: bool },
 }
 
 
@@ -24333,17 +24386,24 @@ self.is_place(base)
     /// asked of the array: one `Deref` projection is the referent's own place, which
     /// is what codegen already loads a `RefTo` through.
     fn read_through_reference(&mut self, base: &ExprTree) -> Result<(TPlace, Ty), ()> {
-        let (mut place, ty) = self.check_place(base)?;
-        let ty = match self.representative(ty) {
-            Ty::RefTo { pointee, .. } => match self.store.pointee_of(pointee) {
-                Some(pointee) => {
-                    place.projections.push(TProjection::Deref);
-                    pointee
-                }
-                None => ty,
-            },
-            _ => ty,
-        };
+        let (mut place, mut ty) = self.check_place(base)?;
+        // A field is read through as many references as it was written behind, and
+        // an index is too: `second[1]` on a `&&Vec<i32>` is `(*second)[1]` applied
+        // twice. One level here refused such a program with "only an array, a
+        // slice and a vector have an index", naming a `&Vec` that rustc indexes
+        // fine.
+        loop {
+            let next = match self.representative(ty) {
+                Ty::RefTo { pointee, .. } => match self.store.pointee_of(pointee) {
+                    Some(pointee) => pointee,
+                    None => break,
+                },
+                Ty::Ref { def, .. } => Ty::Adt(def),
+                _ => break,
+            };
+            place.projections.push(TProjection::Deref);
+            ty = next;
+        }
         // A boxed slice is read through the same way a slice is: its pair *is*
         // what it owns, so `boxed.len()`, `boxed[i]` and `&boxed[1..]` are the
         // slice's shapes over a second deref. A `&Box<[T]>` — the `ref x` a

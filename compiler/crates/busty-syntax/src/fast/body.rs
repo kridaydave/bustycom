@@ -869,14 +869,23 @@ impl<'a> Parser<'a> {
         // is remembered here for both decisions.
         let lhs_from_paren = matches!(self.tokens.get(self.pos).map(|t| t.kind), Some(Kind::Open(Delim::Paren)));
         let spine_start = self.expr_depth;
+        // `stmt_pos` is this expression's own, read before `postfix` consumes it:
+        // the boundary rule below is about a *statement* that opens with a
+        // block-like, and it must not fire anywhere else. It is read, not taken —
+        // `postfix` needs the same answer for its trailer rule.
+        let at_statement = self.stmt_pos;
         let mut lhs = self.cast()?;;
-        // A block-like primary (`if`/`match`/loop/… or a bare block) ends the
-        // enclosing expression: no infix operator may attach to it — the grammar
+        // A statement that opens with a block-like primary (`if`/`match`/loop/… or a
+        // bare block) ends there: no infix operator may attach to it — the grammar
         // that makes `if … { … } -100` a statement followed by a tail, exactly as
         // the `syn` front end reads it. Only the leftmost primary counts, so a
         // parenthesized block-like still takes an operator, and `a + if …` is
         // unaffected (the `if` is that call's right operand).
-        if is_block_like(&lhs) {
+        //
+        // Anywhere but a statement the rule does not apply: a macro's argument list
+        // is a plain expression list, so `println!("{}", unsafe { *p } + 1)` is one
+        // expression and reading it as two refused a program rustc compiles.
+        if at_statement && is_block_like(&lhs) {
             return Ok(lhs);
         }
         loop {
@@ -3480,6 +3489,24 @@ mod tests {
             let body_tree = parse_body(body, FileId(0), 0).unwrap_or_else(|e| panic!("{body} must parse: {}", e.message));
             let tail = body_tree.tail.as_ref().unwrap_or_else(|| panic!("{body} must have a tail"));
             assert!(matches!(&tail.kind, ExprKind::Tuple(_)), "{body}: the tail must be the tuple, not a call on the block-like");
+        }
+    }
+
+    /// The statement boundary is a *statement* rule. A macro's argument list is a
+    /// plain expression list, so a block-like there takes its operator: reading it
+    /// as two values refused `println!("{}", unsafe { *p } + 1)` with "expected the
+    /// end of the macro arguments at `+`", on a program rustc runs.
+    #[test]
+    fn a_macro_argument_keeps_the_operator_after_a_block_like() {
+        for body in [
+            "{ println!(\"{}\", unsafe { v } + 1) }",
+            "{ println!(\"{} {}\", v, unsafe { v } * 2) }",
+        ] {
+            let body_tree = parse_body(body, FileId(0), 0).unwrap_or_else(|e| panic!("{body} must parse: {}", e.message));
+            let tail = body_tree.tail.as_ref().unwrap_or_else(|| panic!("{body} must have a tail"));
+            let ExprKind::Macro(invoked) = &tail.kind else { panic!("{body}: the tail must be the invocation: {tail:?}") };
+            let last = invoked.args.last().unwrap_or_else(|| panic!("{body} must have an argument"));
+            assert!(matches!(&last.kind, ExprKind::Binary(..)), "{body}: the argument must be one binary expression: {last:?}");
         }
     }
 
