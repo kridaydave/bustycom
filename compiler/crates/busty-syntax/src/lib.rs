@@ -6406,6 +6406,16 @@ fn bound_tree(bound: &syn::TypeParamBound, cfg: Option<&CfgSet>) -> BoundTree {
                             syn::GenericArgument::AssocType(binding) => {
                                 bindings.push((binding.ident.to_string(), ty_src(&binding.ty, cfg)))
                             }
+                            // A trait with a const parameter: `B: CheckHasIterator<true>`
+                            // carries a value in a value slot, and the positional list
+                            // holds types *and* values — the same list `arg_of` reads by
+                            // slot when the bound is applied. Read here as a type it made
+                            // the whole bound unsupported, which is how `quote`'s
+                            // `CheckHasIterator<true>` bounds were refused.
+                            syn::GenericArgument::Const(expr) => match const_arg_src(expr, cfg) {
+                                Some(src) => types.push(src),
+                                None => read = false,
+                            },
                             _ => read = false,
                         }
                     }
