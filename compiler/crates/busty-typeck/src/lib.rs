@@ -26264,7 +26264,7 @@ self.is_place(base)
             Some(end) => Some(Box::new(self.check_expr(end, Some(usize_ty))?)),
             None => None,
         };
-        let slice_ty = Ty::Slice { elem, mutable };
+        let slice_ty = Ty::Slice { elem, mutable, raw: false };
         let sliced = TExpr {
             ty: slice_ty,
             span,
