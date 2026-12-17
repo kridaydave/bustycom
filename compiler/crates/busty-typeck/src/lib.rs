@@ -186,11 +186,10 @@ const UNIMPLEMENTED_TEXT_METHODS: [&str; 16] = [
 /// these are named so a call is `BUSTY002`, "not built yet" — which a build system
 /// reads as a gap — rather than `E0599`, which would say no such method exists on
 /// a type that has it in rustc's library.
-const UNIMPLEMENTED_OPTION_METHODS: [&str; 16] = [
+const UNIMPLEMENTED_OPTION_METHODS: [&str; 15] = [
     "or",
     "filter_map",
     "flatten",
-    "take",
     "replace",
     "insert",
     "get_or_insert",
@@ -287,6 +286,18 @@ pub struct CheckedBody {
     /// `?` leave the same way the end of the body does — MIR reads this field
     /// where it terminates a return.
     pub report: Option<DefId>,
+}
+
+/// What a meeting of two types answers when one of them is an opaque `impl
+/// Trait` return type the current body does not own: the caller's view of the
+/// type its callee hides.
+enum OpaqueMeet {
+    /// Neither side is such an opaque: the ordinary unification decides.
+    NotOpaque,
+    /// They agree — on the opaque itself, or on the open slot that takes it.
+    Agree(Ty),
+    /// They do not, and the mismatch is rustc's E0308.
+    Refuse,
 }
 
 #[derive(Clone, Debug)]
@@ -5707,9 +5718,108 @@ impl<'a> Checker<'a> {
         }
     }
 
+    /// A type with its inference variables followed to the end and an opaque
+    /// `impl Trait` return type left opaque. [`Self::representative`] resolves
+    /// an opaque to the type behind it — a method call and a layout need that —
+    /// but identity does not, so this is the reading that asks only the first
+    /// question.
+    fn identity(&self, ty: Ty) -> Ty {
+        let mut seen = ty;
+        for _ in 0..64 {
+            let next = match seen {
+                Ty::IntVar(index) | Ty::FloatVar(index) => self.vars.get(index as usize).and_then(|cell| cell.bound),
+                Ty::GenVar(index) => self.generic.get(index as usize).and_then(|(bound, _)| *bound),
+                _ => None,
+            };
+            match next {
+                Some(next) => seen = next,
+                None => break,
+            }
+        }
+        seen
+    }
+
+    /// Whether two types agree when one of them is an opaque `impl Trait` return
+    /// type the current body does not own — the caller's view of what its callee
+    /// hides. The views of two declarations are two types, and neither is the
+    /// type behind it, so only the opaque itself or an open variable may meet
+    /// one. The owner's own tail is not this question at all: [`Self::unify`]
+    /// settles the opaque on it.
+    fn opaque_meet(&mut self, a: Ty, b: Ty) -> OpaqueMeet {
+        let (id, other) = match (self.identity(a), self.identity(b)) {
+            (Ty::Opaque(id), other) => (id, other),
+            (other, Ty::Opaque(id)) => (id, other),
+            _ => return OpaqueMeet::NotOpaque,
+        };
+        if self.res.opaques.get(id as usize).map(|info| info.owner) == Some(self.owner) {
+            return OpaqueMeet::NotOpaque;
+        }
+        let opaque = Ty::Opaque(id);
+        match other {
+            Ty::Opaque(same) if same == id => OpaqueMeet::Agree(opaque),
+            // An open slot takes the caller's view of the type, never the
+            // concrete type behind it: `let it = g();` holds `impl Trait`, and
+            // the bound it was written with is what the slot may then call. An
+            // opaque whose owner has not been checked yet has no bound answers to
+            // give, so the slot keeps its variable and the body is checked again
+            // once the owner has settled — the deferral an unsettled opaque has
+            // always had, and the item pass's own order.
+            Ty::GenVar(var) => {
+                if self.opaque_waits_for_its_owner(id) {
+                    return OpaqueMeet::Agree(opaque);
+                }
+                match self.generic.get_mut(var as usize) {
+                    Some(cell) if cell.0.is_none() => {
+                        cell.0 = Some(opaque);
+                        OpaqueMeet::Agree(opaque)
+                    }
+                    _ => OpaqueMeet::NotOpaque,
+                }
+            }
+            Ty::IntVar(var) | Ty::FloatVar(var) => {
+                if self.opaque_waits_for_its_owner(id) {
+                    return OpaqueMeet::Agree(opaque);
+                }
+                match self.vars.get_mut(var as usize) {
+                    Some(cell) if cell.bound.is_none() => {
+                        cell.bound = Some(opaque);
+                        OpaqueMeet::Agree(opaque)
+                    }
+                    _ => OpaqueMeet::NotOpaque,
+                }
+            }
+            Ty::Never => OpaqueMeet::Agree(opaque),
+            _ => OpaqueMeet::Refuse,
+        }
+    }
+
+    /// Whether an opaque return type still has no bound answers, because the body
+    /// that declares it has not been checked. Meeting one is not a failure: the
+    /// open slot keeps its variable and the item pass checks this body again once
+    /// the owner has settled, which is what `opaque_needed` asks for.
+    fn opaque_waits_for_its_owner(&mut self, id: u32) -> bool {
+        let unsettled = self.res.opaques.get(id as usize).is_some_and(|info| info.settled.is_none());
+        if unsettled {
+            self.opaque_needed = true;
+        }
+        unsettled
+    }
+
     /// Unify two types, returning the type they agree on. `None` is a mismatch,
     /// and the caller reports it where it knows what it expected.
     fn unify(&mut self, a: Ty, b: Ty) -> Option<Ty> {
+        // An opaque `impl Trait` return type is a type of its own, and rustc
+        // unifies it with itself, with an open variable, or with its own owner's
+        // tail — never with the concrete type behind it. The question has to be
+        // asked before the resolution below, because that resolution turns the
+        // opaque into that concrete type, which is what let a caller name what
+        // `-> impl Trait` hides (`let v: Vec<i32> = g();`) and what made two
+        // declarations' opaques one type (`if c { a() } else { b() }`).
+        match self.opaque_meet(a, b) {
+            OpaqueMeet::NotOpaque => {}
+            OpaqueMeet::Agree(ty) => return Some(ty),
+            OpaqueMeet::Refuse => return None,
+        }
         let a = self.projection(self.representative(a));
         let a = self.option_assoc(a);
         let b = self.projection(self.representative(b));
@@ -6115,6 +6225,13 @@ impl<'a> Checker<'a> {
     }
 
     fn shown(&self, ty: Ty) -> String {
+        // An opaque `impl Trait` return type reads as what the declaration wrote,
+        // never as the type behind it: that type is the one thing the signature
+        // promises not to name, and printing it would describe a type the caller
+        // does not have.
+        if let Ty::Opaque(id) = self.identity(ty) {
+            return self.opaque_text(id);
+        }
         match self.representative(ty) {
             Ty::IntVar(_) => IntTy::I32.name().to_owned(),
             Ty::FloatVar(_) => "f64".to_owned(),
@@ -6203,7 +6320,17 @@ impl<'a> Checker<'a> {
             refusal(self.diags, span, "a type parameter inferred from a vector, slice or array element");
             return Err(());
         }
-        let message = format!("mismatched types: expected `{}`, found `{}`", self.shown(expected), self.shown(found));
+        let message = match (self.identity(expected), self.identity(found)) {
+            // Two declarations' opaque return types are two types however alike
+            // their bounds read, and rustc names them that way rather than
+            // printing one spelling against itself.
+            (Ty::Opaque(left), Ty::Opaque(right)) if left != right => format!(
+                "mismatched types: expected the opaque type `{}`, found the different opaque type `{}`",
+                self.opaque_text(left),
+                self.opaque_text(right)
+            ),
+            _ => format!("mismatched types: expected `{}`, found `{}`", self.shown(expected), self.shown(found)),
+        };
         self.diags.error(Code::TYPE_MISMATCH, span, message);
         Err(())
     }
@@ -6286,6 +6413,14 @@ impl<'a> Checker<'a> {
                 _ => Ok(self.representative(ty)),
             },
             Some(expected) => {
+                // A `collect`'s receiver is handed the collection that call builds
+                // so the chain written at it settles its item; an opaque receiver
+                // is already an iterator whose item is fixed, and rustc unifies
+                // the collection with that item rather than the other way round
+                // (`h.make().collect()` where `make` answers `impl Iterator`).
+                if self.collect_receiver && matches!(self.identity(ty), Ty::Opaque(_)) {
+                    return Ok(ty);
+                }
                 // A diverging expression keeps `!` where the position has no type of
                 // its own yet — an open slot, which is what a closure that declared
                 // no return type holds — so that slot settles on `!` instead of
@@ -14441,28 +14576,37 @@ self.is_place(base)
         written: &[TySrc],
         span: Span,
     ) -> Result<Vec<Ty>, ()> {
-        if written.len() != params.len() {
+        // A turbofish names every parameter itself: rustc's E0107 is the arity,
+        // and an instantiation from the source is used as written rather than
+        // inferred from the arguments. An `impl Trait` argument is a parameter of
+        // its own but never one the source can name, so the arity counted here
+        // and the slots filled below are the written ones; the anonymous slots
+        // keep the open variable the argument settles, exactly as they do with no
+        // turbofish at all.
+        let nameable: Vec<usize> =
+            (0..params.len()).filter(|index| !busty_resolve::Resolution::is_anonymous_param(&params[*index])).collect();
+        if written.len() != nameable.len() {
             self.diags.error(
                 Code::GENERIC_ARGS,
                 span,
                 format!(
                     "this function takes {} type argument{} but {} {} supplied",
-                    params.len(),
-                    if params.len() == 1 { "" } else { "s" },
+                    nameable.len(),
+                    if nameable.len() == 1 { "" } else { "s" },
                     written.len(),
                     if written.len() == 1 { "was" } else { "were" }
                 ),
             );
             return Err(());
         }
-        let mut inst = Vec::with_capacity(written.len());
+        let mut inst: Vec<Ty> = params.iter().map(|_| self.fresh_generic(span)).collect();
         // Each written argument is read at the slot the template declared for it,
         // so a const argument (`enc::<{ N - 16 }>`) in a const parameter's slot
         // folds to its value rather than being read as a type and refused.
         let owner = self.store.def_name(def).unwrap_or("this function").to_owned();
-        for (src, slot) in written.iter().zip(params.iter()) {
-            match self.arg_of(src, slot, &owner, span) {
-                Some(ty) => inst.push(ty),
+        for (src, slot) in written.iter().zip(nameable.iter()) {
+            match self.arg_of(src, &params[*slot], &owner, span) {
+                Some(ty) => inst[*slot] = ty,
                 None => return Err(()),
             }
         }
@@ -16754,6 +16898,35 @@ self.is_place(base)
         debug_assert!(fits, "the chosen candidate applies");
         let inst = self.instance_of(&chosen, ty, span);
         Lookup::Found(chosen, inst)
+    }
+
+    /// The argument list this body's `where` clause gave `trait_def` on the type a
+    /// receiver holds, when the receiver is one of the body's own type parameters
+    /// or the type one settled to. `fn f<B: Borrow<str>>` promises the instantiation
+    /// its call will supply, and that promise is the answer to a call whose two impl
+    /// candidates are one trait at two argument lists.
+    fn receiver_bound_args(&mut self, ty: Ty, trait_def: DefId) -> Option<Vec<Ty>> {
+        let ty = self.representative(ty);
+        let index = match ty {
+            Ty::Param(index) => Some(index),
+            Ty::ParamRef { index, .. } => Some(index),
+            _ => None,
+        };
+        let written: Vec<Ty> = {
+            let params = self.res.params(self.param_owner);
+            let param = match index {
+                Some(index) => params.get(index as usize)?,
+                None => params
+                    .iter()
+                    .enumerate()
+                    .find(|(index, _)| self.subst.get(*index).is_some_and(|settled| self.representative(*settled) == ty))
+                    .map(|(_, param)| param)?,
+            };
+            let (_, args) = self.res.param_bounds(param).into_iter().find(|(bound, _)| *bound == trait_def)?;
+            args.to_vec()
+        };
+        let subst = self.subst.clone();
+        Some(written.into_iter().map(|arg| self.res.subst_shape(&mut self.store, arg, &subst)).collect())
     }
 
     /// The one generic trait that provides every candidate `name` on `ty`, when
@@ -20632,6 +20805,48 @@ self.is_place(base)
                         kind: TExprKind::OptionOrElse { option: Box::new(receiver_expr), closure: Box::new(closure) },
                     });
                 }
+                // `o.take()`: rustc's body is `self.replace(None)` — the payload
+                // moves out to the caller and the place is left holding `None`. The
+                // explicit `None` rather than a zero-filled slot is what makes this
+                // right for every payload: `Option<char>` and `Option<&T>` keep
+                // their tag in a niche value (`0x11_0000`, a null word), which is
+                // not the all-zero bytes a `mem::take` would write. So the call is
+                // the prelude's own `core::mem::replace` with the two arguments the
+                // body passes, and there is one rule for replace and take.
+                if let ("take", 0) = (name, args.len()) {
+                    let opt_ty = Ty::Option { elem };
+                    // A place is taken through the place itself; a temporary —
+                    // `Some(String::from("x")).take()` — through the slot the
+                    // statement gives it, which is the borrow rustc's own temporary
+                    // being `&mut`-borrowed is, and it is released where the
+                    // statement ends exactly as rustc's is.
+                    let reference = match option_ref_place(&receiver_expr) {
+                        Some(place) => {
+                            self.check_place_can_write(&place, span, false)?;
+                            TExpr {
+                                ty: self.reference_of(opt_ty, true),
+                                span: receiver_expr.span,
+                                kind: TExprKind::Borrow { place, mutable: true },
+                            }
+                        }
+                        None => TExpr {
+                            ty: self.reference_of(opt_ty, true),
+                            span: receiver_expr.span,
+                            kind: TExprKind::TempRef { value: Box::new(receiver_expr), mutable: true },
+                        },
+                    };
+                    let path = ["core".to_owned(), "mem".to_owned(), "replace".to_owned()];
+                    let Ok(callee) = self.res.item_path(self.store, busty_resolve::CRATE_ROOT, &path, false, Namespace::Value, span) else {
+                        refusal(self.diags, span, "`Option::take`, whose body is `core::mem::replace`, which this surface did not splice");
+                        return Err(());
+                    };
+                    let none = TExpr { ty: opt_ty, span, kind: TExprKind::None { elem } };
+                    return Ok(TExpr {
+                        ty: opt_ty,
+                        span,
+                        kind: TExprKind::Call { callee, inst: vec![opt_ty], args: vec![reference, none] },
+                    });
+                }
                 if UNIMPLEMENTED_OPTION_METHODS.contains(&name) {
                     refusal(self.diags, span, &format!("an `Option` method this build does not implement (`{name}`)"));
                     return Err(());
@@ -21206,6 +21421,20 @@ self.is_place(base)
                                 let method = picked.expect("one matching return");
                                 let inst = self.instance_of(&method, base_ty, span);
                                 break (method, inst, base_ty);
+                            }
+                        }
+                    }
+                    // The receiver itself may promise the instantiation: `fn
+                    // f<B: Borrow<str>>` asks `Borrow<str>` of whatever `B` became,
+                    // and rustc's probe prefers that where-clause over every impl.
+                    // The body is checked per instantiation, so the bound's own
+                    // argument list is read through `subst`.
+                    if let Some(trait_def) = self.one_generic_trait_at_args(base_ty, name) {
+                        if let Some(want) = self.receiver_bound_args(base_ty, trait_def) {
+                            if let Some((method, inst)) = self.res.method_at_trait_args(&self.store, base_ty, trait_def, name, &want) {
+                                if fitting.iter().any(|candidate| candidate.def == method.def) {
+                                    break (method, inst, base_ty);
+                                }
                             }
                         }
                     }
@@ -24278,8 +24507,25 @@ self.is_place(base)
     /// — a field, an index, a call's answer — has no bound of its own, so the
     /// question has no answer rather than a guessed one.
     fn into_bound_target(&mut self, receiver: &busty_syntax::ExprTree, span: Span) -> Result<Option<Ty>, ()> {
+        self.conversion_bound_target(receiver, span, "Into")
+    }
+
+    /// The same question for `TryInto`: `fn twice<T: TryInto<i64>>(v: T)` makes
+    /// `v.try_into()` convert to `i64` and to nothing else, which is what rustc
+    /// answers and what the integer conversion below needs in order to know which
+    /// width the range check is against.
+    fn try_into_bound_target(&mut self, receiver: &busty_syntax::ExprTree, span: Span) -> Result<Option<Ty>, ()> {
+        self.conversion_bound_target(receiver, span, "TryInto")
+    }
+
+    fn conversion_bound_target(
+        &mut self,
+        receiver: &busty_syntax::ExprTree,
+        span: Span,
+        trait_name: &str,
+    ) -> Result<Option<Ty>, ()> {
         let Some(local) = self.receiver_param(receiver) else { return Ok(None) };
-        let Some(into_def) = self.res.builtin_trait_def("Into") else { return Ok(None) };
+        let Some(into_def) = self.res.builtin_trait_def(trait_name) else { return Ok(None) };
         let Some(declared) = self.declared_param_ty(local) else { return Ok(None) };
         // The traits the declaration promises, and the ones it promises with
         // arguments: `T: UInt` fills the first, `T: Into<u64>` and `C: Carrier<u8>`
@@ -25369,11 +25615,24 @@ self.is_place(base)
             },
             _ => None,
         };
+        // A position that names no `Result` — a `match` arm group, an `.ok()`, a
+        // `?` — reads the target from the receiver's own declaration instead:
+        // `fn twice<T: TryInto<i64>>(v: T)` converts `v` to `i64` and to nothing
+        // else, which is the one target rustc has too. A `TryInto` of something
+        // that is not an integer is not this conversion at all, so the ordinary
+        // lookup answers it.
+        let target_ty = match target_ty {
+            Some(found) => Some(found),
+            None => match self.try_into_bound_target(receiver, span)? {
+                Some(Ty::Int(found)) => Some(found),
+                _ => None,
+            },
+        };
         let Some(target_ty) = target_ty else {
             refusal(
                 self.diags,
                 span,
-                "a `try_into` on an integer whose target type this build cannot read from the expected type",
+                "a `try_into` on an integer whose target type this build cannot read from the expected type or the receiver's own `TryInto` bound",
             );
             return Err(());
         };
@@ -29322,6 +29581,17 @@ self.is_place(base)
         }
         let params = self.res.params(def).to_vec();
         let inst = self.written_inst(def, &params, written, span)?;
+        // An `impl Trait` parameter is one the turbofish cannot name, so its slot
+        // is still open here — and a value has no arguments to settle it, which is
+        // rustc's E0282 rather than an address at an uninstantiated body.
+        if inst.iter().any(|ty| matches!(ty, Ty::GenVar(_))) {
+            refusal(
+                self.diags,
+                span,
+                &format!("a value of `{shown}`, whose `impl Trait` argument no written type argument settles"),
+            );
+            return Err(());
+        }
         let mut callee = def;
         let mut inst = inst;
         if !instantiate_item(self.store, self.res, self.diags, &mut callee, &mut inst, span) {
@@ -40263,6 +40533,28 @@ fn finalize_body(
         }
     }
     body.ty = ctx.resolve(body.ty);
+    // An opaque return type this body owns settled to a type written in this
+    // body's own variables, which no caller's body has a row for: resolving it
+    // here is where the fallbacks that make a tail of `41 + 1` an `i32` apply, and
+    // it is the same step the body's own signature and locals go through above.
+    let owned: Vec<u32> = ctx
+        .res
+        .opaques
+        .iter()
+        .enumerate()
+        .filter(|(_, info)| info.owner == body.owner && info.settled.is_some())
+        .map(|(index, _)| index as u32)
+        .collect();
+    for id in owned {
+        let Some(settled) = ctx.res.opaques[id as usize].settled else { continue };
+        let settled = ctx.resolve(settled);
+        ctx.res.opaques[id as usize].settled = Some(settled);
+        if let Some(sig) = ctx.res.sigs.get_mut(body.owner) {
+            if sig.ret == Ty::Opaque(id) {
+                sig.ret = settled;
+            }
+        }
+    }
     ctx.ok
 }
 
@@ -40436,10 +40728,15 @@ impl Finalize<'_> {
         // declaration settled to: opacity was enforced where it matters, at the
         // field access that would have looked inside it, and MIR and codegen read
         // the type this body actually holds.
-        if let Ty::Opaque(id) = ty {
+        // Asked of the type the variables have followed, not of the one written:
+        // a call's argument slot can settle on an opaque (`take(thing())` where
+        // `thing` answers `impl Trait`), and the slot's own spelling is an index
+        // into this body's variables rather than the opaque.
+        if let Ty::Opaque(id) = self.representative(ty) {
             if let Some(settled) = self.res.opaques.get(id as usize).and_then(|info| info.settled) {
                 return self.resolve(settled);
             }
+            return Ty::Opaque(id);
         }
         match self.representative(ty) {
             // An array or a slice whose element the checker left open settles on
