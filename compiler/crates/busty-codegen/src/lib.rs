@@ -6428,6 +6428,33 @@ fn pointee_of(item: &CodegenItem<'_>, ty: Ty) -> Option<Ty> {
     }
 }
 
+/// The length word of a fat pointer — a slice's element count, or a `str`'s byte
+/// count — read out of the `{ ptr, i64 }` pair the reference is lowered as.
+fn fat_pointer_length(value: &str, temps: &mut TempCounter, ir: &mut String) -> String {
+    let len = temps.next();
+    ir.push_str(&format!("  %{len} = extractvalue {{ ptr, i64 }} {value}, 1\n"));
+    irwrite::ssa(&len)
+}
+
+/// The refusal for a `size_of_val`/`align_of_val` whose argument is a reference
+/// this build cannot take an answer from.
+///
+/// A trait object is the one: rustc reads its width and its alignment out of the
+/// vtable's own first two words, and this build's vtable is a dropper beside the
+/// methods with neither word in it. Answering the width of the *reference* would
+/// be a number rustc never gives, so the call refuses and names the object. The
+/// message carries [`CODEGEN_REFUSAL`] because it describes a construct rather
+/// than a broken invariant — the type checker refuses the same call where it can
+/// name the trait, and this is the arm that keeps a route it did not see from
+/// reading as a defect of the compiler.
+fn val_of_refusal(name: &str, ty: Ty) -> String {
+    let what = match ty {
+        Ty::Dyn { .. } => "a trait object: rustc reads the width and the alignment out of the vtable's own first two words, and this build's vtable carries neither",
+        _ => return format!("`{name}` was handed `{}`, which is not a reference: the prelude's declaration and this call disagree", ty.name()),
+    };
+    format!("{CODEGEN_REFUSAL}`{name}` of {what}")
+}
+
 /// Whether a parameter or an argument of `ty` carries a byte. `void` is legal
 /// only as a function result, so a zero-sized parameter written into a
 /// signature is a module LLVM's parser rejects outright — `declare void
@@ -7812,16 +7839,31 @@ fn intrinsic_call(
             store_result(ir, "i64", &align_of(item, ty).to_string());
         }
         "__busty_size_of_val" => {
-            // The parameter is `&T`, and this build's `&T` is always a reference to
-            // a *sized* type: a slice and a `str` have no pointee type here, so the
-            // type checker never hands this arm one. That is rustc's `size_of_val`
-            // on every sized type and a refusal, not a wrong number, on the rest.
-            let (_, ty) = argument(0, temps, ir)?;
+            // The parameter is `&T`, and `T` is read off the argument's own type,
+            // because it is the argument that says which shape the reference has: a
+            // `&[T; N]` coerces to the fat `&[T]`, whose length word is the number
+            // of elements, and a `&str` is the same pair measured one byte at a
+            // time. Every other reference names a sized pointee, whose width is the
+            // constant `size_of` of it.
+            let (value, ty) = argument(0, temps, ir)?;
+            if let Ty::Slice { elem, .. } = ty {
+                let element = elem_ty(item, elem);
+                if let Some(disagreement) = size_answer_reorders_a_tuple(item, element) {
+                    return Err(disagreement);
+                }
+                let len = fat_pointer_length(&value, temps, ir);
+                let total = temps.next();
+                ir.push_str(&format!("  %{total} = mul i64 {len}, {}\n", size_of(item, element)));
+                store_result(ir, "i64", &irwrite::ssa(&total));
+                return Ok(());
+            }
+            if matches!(ty, Ty::Str | Ty::StrMut) {
+                let len = fat_pointer_length(&value, temps, ir);
+                store_result(ir, "i64", &len);
+                return Ok(());
+            }
             let Some(pointee) = pointee_of(item, ty) else {
-                return Err(format!(
-                    "`size_of_val` was handed `{}`, which is not a reference: the prelude's declaration and this call disagree",
-                    ty.name()
-                ));
+                return Err(val_of_refusal("size_of_val", ty));
             };
             if let Some(disagreement) = size_answer_reorders_a_tuple(item, pointee) {
                 return Err(disagreement);
@@ -7831,16 +7873,19 @@ fn intrinsic_call(
         // `align_of_val` asks the same pointee the same way and reads the other
         // half of its layout. A reordering does not move an alignment — rustc and
         // this build agree on a type's alignment whatever order its fields sit
-        // in — so there is no refusal to make here.
+        // in — so there is no refusal to make here. A slice or a `str` is aligned
+        // as its element is, whatever its length.
         "__busty_align_of_val" => {
             let (_, ty) = argument(0, temps, ir)?;
-            let Some(pointee) = pointee_of(item, ty) else {
-                return Err(format!(
-                    "`align_of_val` was handed `{}`, which is not a reference: the prelude's declaration and this call disagree",
-                    ty.name()
-                ));
+            let align = match ty {
+                Ty::Slice { elem, .. } => align_of(item, elem_ty(item, elem)),
+                Ty::Str | Ty::StrMut => 1,
+                _ => match pointee_of(item, ty) {
+                    Some(pointee) => align_of(item, pointee),
+                    None => return Err(val_of_refusal("align_of_val", ty)),
+                },
             };
-            store_result(ir, "i64", &align_of(item, pointee).to_string());
+            store_result(ir, "i64", &align.to_string());
         }
         // `core::any::TypeId::of`: the type argument is the whole of the answer,
         // and the number is a fold of the type's identity rather than a call. The

@@ -14875,6 +14875,9 @@ self.is_place(base)
         if !self.judge_intrinsic_call(def, &settled.0, span) {
             return Err(());
         }
+        if !self.refuse_val_of_trait_object(def, &settled.0, span) {
+            return Err(());
+        }
         if !self.refuse_unordered_tuple_size(def, &settled_inst, span) {
             return Err(());
         }
@@ -15027,9 +15030,15 @@ self.is_place(base)
         let Some(ty) = inst.first().copied() else { return true };
         let ty = self.settled(ty);
         // `size_of_val` takes `&T`, and the intrinsic's table is read by the size
-        // this call asks for: the pointee is the type being sized.
-        let sized = match self.reference_pointee(ty) {
-            Some(pointee) if name == "size_of_val" => pointee,
+        // this call asks for: the pointee is the type being sized. A `&[T; N]`
+        // arrives here already coerced to the fat `&[T]`, so the answer is the
+        // element's size repeated, and the element is what has to be laid out.
+        let sized = match (name.as_str(), self.representative(ty)) {
+            ("size_of_val", Ty::Slice { elem, .. }) => elem.ty(self.store),
+            ("size_of_val", _) => match self.reference_pointee(ty) {
+                Some(pointee) => pointee,
+                None => ty,
+            },
             _ => ty,
         };
         let layouts = &self.res.layouts;
@@ -15081,6 +15090,41 @@ self.is_place(base)
             span,
             format!(
                 "`core::mem::take` of `{shown}`: this build fills the destination with zeros rather than calling `T::default()`, and a number, a `bool`, a `char`, a `String` and a `Vec` are the types whose all-zero bytes are their default — an array place is read here as a slice of its elements, which has none, and `core::mem::replace` writes the value you choose instead"
+            ),
+        );
+        false
+    }
+
+    /// `size_of_val`/`align_of_val` over a trait object.
+    ///
+    /// rustc reads a trait object's width and its alignment out of the vtable's
+    /// first two words. This build's vtable is a dropper beside the trait's
+    /// methods and carries neither, so the call is refused by the name of the
+    /// object rather than answered from the two-word reference, which is a number
+    /// rustc gives for no payload.
+    fn refuse_val_of_trait_object(&mut self, def: DefId, shape: &FnSig, span: Span) -> bool {
+        let name = self.store.def_name(def).unwrap_or_default().to_owned();
+        let in_prelude = self.store.defs.get(def as usize).is_some_and(|row| self.prelude.contains(&row.file));
+        if !in_prelude || !matches!(name.as_str(), "size_of_val" | "align_of_val") {
+            return true;
+        }
+        let Some(first) = shape.params.first().copied() else { return true };
+        let object = self.reference_pointee(first).unwrap_or(first);
+        let object = self.representative(object);
+        let shown = match object {
+            Ty::DynPointee { .. } => format!("&{}", self.shown(object)),
+            _ if matches!(object, Ty::Dyn { .. }) => self.shown(object),
+            _ => return true,
+        };
+        let asked = match name.as_str() {
+            "align_of_val" => "alignment",
+            _ => "size",
+        };
+        self.diags.error(
+            Code::UNSUPPORTED,
+            span,
+            format!(
+                "`{name}` of `{shown}`: a trait object's {asked} is a word of its vtable in rustc, and this build's vtable holds the value's dropper and the trait's methods with no {asked} beside them, so the answer here would be the two-word reference's own rather than the value's. The concrete type is what `size_of` and `align_of` answer as a constant"
             ),
         );
         false

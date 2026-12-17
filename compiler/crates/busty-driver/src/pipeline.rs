@@ -4086,24 +4086,29 @@ AtomicU8, AtomicUsize, Ordering,
 /// decide for: the floor may not name a module the demand rule can elide, so each
 /// of these is spliced exactly when the crate's own words say it is wanted.
 ///
-/// `core::mem`, spliced only when the crate reaches it: 5067 bytes of floor that a
+/// `core::mem`, spliced only when the crate reaches it: 5597 bytes of floor that a
 /// program naming none of it should not parse. Cut out of the floor by the demand
 /// split; the text is unchanged.
+///
+/// `size_of_val` and `align_of_val` carry rustc's `T: ?Sized`, and nothing else
+/// here does: the width of a value reached through a slice or a `str` is read off
+/// the fat pointer's length word, so the type argument never has to be a sized
+/// one — and without the relaxation `size_of_val("abc")`, a program rustc runs,
+/// is `E0277` in this build.
 pub(crate) const CORE_MEM: &str = r#"pub mod mem {
 pub fn size_of<T>() -> usize {
 __busty_size_of::<T>()
 }
-pub fn size_of_val<T>(value: &T) -> usize {
+pub fn size_of_val<T: ?Sized>(value: &T) -> usize {
 __busty_size_of_val(value)
 }
 pub fn align_of<T>() -> usize {
 __busty_align_of::<T>()
 }
-/// `mem::align_of_val`: the alignment of the value's own type. This build's
-/// `&T` is always a reference to a *sized* type, so the pointee is the type
-/// being asked about and the answer is `align_of` of it — the same stand-in
-/// `size_of_val` uses, and rustc's answer on every sized type.
-pub fn align_of_val<T>(value: &T) -> usize {
+/// `mem::align_of_val`: the alignment of the value's own type. A slice and a
+/// `str` are aligned as their element or their byte is, so the type argument
+/// is allowed the relaxation rustc's signature carries.
+pub fn align_of_val<T: ?Sized>(value: &T) -> usize {
 __busty_align_of_val(value)
 }
 /// `mem::transmute`: a value's bytes read back as a type of the same
@@ -4223,13 +4228,13 @@ loop {}
 fn __busty_size_of<T>() -> usize {
 loop {}
 }
-fn __busty_size_of_val<T>(value: &T) -> usize {
+fn __busty_size_of_val<T: ?Sized>(value: &T) -> usize {
 loop {}
 }
 fn __busty_align_of<T>() -> usize {
 loop {}
 }
-fn __busty_align_of_val<T>(value: &T) -> usize {
+fn __busty_align_of_val<T: ?Sized>(value: &T) -> usize {
 loop {}
 }
 fn __busty_transmute<T, U>(value: T) -> U {
