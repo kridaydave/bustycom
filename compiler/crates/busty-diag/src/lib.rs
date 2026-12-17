@@ -375,6 +375,12 @@ impl Code {
     /// A `Self::A`/`T::A` where more than one trait of the self type's bounds
     /// declares `A`, so the name does not decide which one is meant.
     pub const ASSOC_TYPE_AMBIGUOUS: Code = Code("E0221");
+    /// `<S as Trait>::missing`: a qualified path whose trait is in scope and does
+    /// not declare the item the path names. rustc's E0576, which is about the
+    /// trait — the type may well have a function of that name through another
+    /// trait, and reporting the item as missing *from the type* names a different
+    /// question.
+    pub const NAME_NOT_IN_TRAIT: Code = Code("E0576");
     /// `<T as A>::B::C::D`: a second type in the tail of a qualified path. rustc
     /// reads one segment after the associated type as the item the path reads,
     /// and names a further one `E0223` — the hop needs the trait that declares it

@@ -16250,6 +16250,145 @@ self.is_place(base)
         })
     }
 
+    /// `<S as Trait>::f(…)` dispatched through the trait's own impl for `S`, which
+    /// is what rustc reads when the type's name lookup cannot decide. `None` for an
+    /// impl this build has no row for, for a member with a receiver (a method is
+    /// reached with the receiver written as an argument, which is the other
+    /// dispatcher's shape), and for a shape its argument list does not check.
+    fn trait_item_call(
+        &mut self,
+        self_ty: Ty,
+        trait_def: DefId,
+        item: &str,
+        args: &[ExprTree],
+        span: Span,
+        callee_span: Span,
+    ) -> Result<Option<TExpr>, ()> {
+        let Some((callee, inst)) = self.res.impl_method(self_ty, trait_def, item) else { return Ok(None) };
+        let Some(found) = self.res.methods.iter().find(|method| method.def == callee).cloned() else {
+            return Ok(None);
+        };
+        if self.res.trait_member_receiver(self.store, trait_def, item).is_some_and(|receiver| receiver.is_some()) {
+            return Ok(None);
+        }
+        let shape = self.shape_of_sig(&found.sig, &inst);
+        let checked = self.check_args(&shape, args, span, &[], None)?;
+        self.check_own_bounds(&found, &inst, callee_span)?;
+        Ok(Some(TExpr { ty: shape.ret, span, kind: TExprKind::Call { callee, inst, args: checked } }))
+    }
+
+    /// The path segments the bare spelling of a qualified item would write:
+    /// `<i32 as TryFrom<i64>>::try_from` is `i32::try_from`, and `<shapes::Point as
+    /// Trait>::new` is `shapes::Point::new`. `None` for a `Self` type no path names.
+    fn spell_type_path(&self, self_ty: &busty_syntax::TySrc, item: &str) -> Option<Vec<String>> {
+        let mut segments = match self_ty {
+            busty_syntax::TySrc::Named(name) => vec![name.clone()],
+            busty_syntax::TySrc::Path(segments) => segments.clone(),
+            busty_syntax::TySrc::Int(int) => vec![int.name().to_owned()],
+            busty_syntax::TySrc::Float(float) => vec![float.name().to_owned()],
+            busty_syntax::TySrc::Bool => vec!["bool".to_owned()],
+            busty_syntax::TySrc::Char => vec!["char".to_owned()],
+            busty_syntax::TySrc::Str => vec!["str".to_owned()],
+            _ => return None,
+        };
+        segments.push(item.to_owned());
+        Some(segments)
+    }
+
+    /// The trait a qualified path names, by the rules a type position reads one:
+    /// a declared or `use`d trait first, then rustc's prelude, whose rows this
+    /// build materialises on first mention. `<i32 as TryFrom<i64>>::try_from(v)` is
+    /// written with no `use` in every crate that spells it, and the type position
+    /// (`<i32 as TryFrom<i64>>::Error`) already answered it that way.
+    fn qualified_trait(&mut self, trait_path: &[String]) -> Option<DefId> {
+        let written = trait_path.join("::");
+        if let Some(def) = self.res.trait_path(self.store, self.module, &written) {
+            return Some(def);
+        }
+        let last = trait_path.last()?;
+        let qualifier = &trait_path[..trait_path.len().saturating_sub(1)];
+        if !busty_resolve::builtin_trait(last)
+            || (!qualifier.is_empty() && !busty_resolve::builtin_trait_module(&qualifier.join("::")))
+        {
+            return None;
+        }
+        self.res.ensure_builtin_trait(self.store, last)
+    }
+
+    /// `<S as Trait>::item(…)`: the qualified spelling of an associated function,
+    /// dispatched through the same lookup `S::item(…)` takes. `Ok(None)` when the
+    /// path is not this shape — a tail of more than one item, no trait written, a
+    /// trait this build does not know, or a name the trait does not declare — so
+    /// the ordinary value lookup answers and reports what the path really is.
+    fn qualified_path_call(
+        &mut self,
+        payload: &busty_syntax::QualifiedPathExpr,
+        callee_span: Span,
+        args: &[ExprTree],
+        span: Span,
+    ) -> Result<Option<TExpr>, ()> {
+        let [item] = payload.items.as_slice() else { return Ok(None) };
+        if payload.trait_path.is_empty() {
+            return Ok(None);
+        }
+        let written = payload.trait_path.join("::");
+        let Some(trait_def) = self.qualified_trait(&payload.trait_path) else { return Ok(None) };
+        if self.res.trait_member_receiver(self.store, trait_def, item).is_none() {
+            // The trait is this path's qualifier and it does not declare the name:
+            // rustc's `E0576`, which is about the trait, not about the type the
+            // qself wrote. Falling through would report the name as missing from
+            // the type, which is a sentence about a different question.
+            let trait_name = self.res.trait_name(self.store, trait_def).to_owned();
+            self.diags.error(
+                Code::NAME_NOT_IN_TRAIT,
+                callee_span,
+                format!("cannot find method or associated constant `{item}` in trait `{trait_name}`"),
+            );
+            return Err(());
+        }
+        // The call is the bare spelling's: rustc resolves `<S as Trait>::f(…)` and
+        // `S::f(…)` to one item, and every spelling this build answers for a type's
+        // associated function — `i32::try_from(x)`, `Vec::new()`, an impl's own —
+        // is reached through `check_call`'s path lookup. A self type whose spelling
+        // is not a path (`<&S as Trait>::f(…)`) has no such lookup and falls through
+        // to the refusal rather than to a guessed one.
+        // Two traits providing one name to one type is the program the qualified
+        // spelling exists for: `<S as A>::go()` beside `<S as B>::go()` is rustc's
+        // two calls, and the bare spelling of either is its E0034. So when the type
+        // offers more than one item by this name, the call is the written trait's
+        // own impl for the written type, and nothing has to be guessed.
+        if let Some(self_ty) = self.ty_of(&payload.self_ty, callee_span) {
+            let mut owners: Vec<Option<DefId>> =
+                self.res.candidates(self_ty, item).iter().map(|method| method.trait_def).collect();
+            owners.sort_unstable();
+            owners.dedup();
+            if owners.len() > 1 {
+                return self.trait_item_call(self_ty, trait_def, item, args, span, callee_span);
+            }
+        }
+        let Some(callee) = self.spell_type_path(&payload.self_ty, item) else { return Ok(None) };
+        let call = self.check_call(&callee, callee_span, &[], args, None, span)?;
+        // The bare spelling picks by name, and a type that also has this name
+        // through another trait would be this build's guess at which one the path
+        // meant rather than the answer the path wrote. rustc dispatches the trait
+        // the qself names; where the call landed somewhere else, refusing is the
+        // direction that cannot ship a wrong function.
+        if let TExprKind::Call { callee: landed, .. } = &call.kind {
+            let elsewhere = self
+                .res
+                .methods
+                .iter()
+                .find(|method| method.def == *landed)
+                .and_then(|method| method.trait_def)
+                .is_some_and(|found| found != trait_def);
+            if elsewhere {
+                refusal(self.diags, span, &format!("`<{} as {written}>::{item}` where the type has a `{item}` through another trait", payload.self_ty.spelling()));
+                return Err(());
+            }
+        }
+        Ok(Some(call))
+    }
+
     fn check_assoc_on(
         &mut self,
         self_ty: Ty,
@@ -28373,6 +28512,18 @@ self.is_place(base)
     /// `f(…)` where `f` is a binding rather than a name: a closure, a function
     /// pointer, or a function item held in a local.
     fn check_value_call(&mut self, callee: &ExprTree, args: &[ExprTree], span: Span) -> Result<TExpr, ()> {
+        // `<i32 as TryFrom<i64>>::try_from(value)`: a qualified path in call
+        // position names an associated function of the type its `Self` writes, read
+        // through the trait that must provide it. It dispatches as the bare
+        // spelling does — `i32::try_from(value)` — because rustc resolve the same
+        // item either way; the written trait is answered first, so a path naming a
+        // trait that does not declare the item is still a refusal rather than a
+        // silent pick of whatever else the type has by that name.
+        if let ExprKind::QualifiedPath(payload) = &callee.kind {
+            if let Some(call) = self.qualified_path_call(payload, callee.span, args, span)? {
+                return Ok(call);
+            }
+        }
         // The call's own kind decides whether reading the callee moves it: a `Fn` or
         // `FnMut` call borrows the closure, and only a `FnOnce` one consumes it.
         let local = match &callee.kind {

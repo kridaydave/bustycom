@@ -7170,12 +7170,14 @@ fn qualified_path_src(path: &syn::ExprPath, cfg: Option<&CfgSet>) -> Option<(TyS
     // `position` is how many leading segments name the trait, so everything after
     // it is the tail the path walks.
     let position = qself.position;
-    let lifetime_only = |segment: &syn::PathSegment| match &segment.arguments {
-        syn::PathArguments::None => true,
-        syn::PathArguments::AngleBracketed(args) => args.args.iter().all(|arg| matches!(arg, syn::GenericArgument::Lifetime(_))),
-        syn::PathArguments::Parenthesized(_) => false,
-    };
-    if segments.iter().take(position).any(|segment| !lifetime_only(segment)) {
+    // The trait a qualified path names may write its own generic arguments —
+    // `<i32 as TryFrom<i64>>::try_from(value)` is how clap_builder's value parser
+    // converts — and this layer carries a trait by *name*, the spelling
+    // `trait_path` has everywhere else and the one the fast front end produces, so
+    // the arguments are read and not carried. What has no name here is `Fn(A) -> B`
+    // sugar, whose argument list is a signature rather than a name.
+    let nameable = |segment: &syn::PathSegment| !matches!(segment.arguments, syn::PathArguments::Parenthesized(_));
+    if segments.iter().take(position).any(|segment| !nameable(segment)) {
         return None;
     }
     let mut items = Vec::new();
