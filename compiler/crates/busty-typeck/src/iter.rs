@@ -511,6 +511,19 @@ impl<'a> Checker<'a> {
                 return Ok(Some(value));
             }
         }
+        // A range held in a binding (`let s = 1..5; s.sum()`): rustc's `Range<T>`
+        // is an `Iterator`, so every adapter and consumer answers on it as it does
+        // on the range written at the receiver. `iter` and `iter_mut` are not
+        // `Iterator` names and `next` advances a binding, which a walk over two
+        // read endpoints cannot, so those three stay with the lookup below — which
+        // is what rustc reports for the first two.
+        if name != "iter" && name != "next" && (name == "into_iter" || is_adapter(name) || is_consumer(name)) {
+            if let Some(source) = self.range_value_source(&receiver, span)? {
+                let item = self.item_of(&source, span)?;
+                let chain = Chain { source, item, steps: Vec::new(), prelude: Vec::new(), bound: None };
+                return self.apply_iter(name, chain, written, args, span, expected).map(Some);
+            }
+        }
         let mut prelude = Vec::new();
         let chain = match name {
             "iter" | "into_iter" => match self.sequence_source(&mut prelude, receiver, name == "into_iter", span)? {
@@ -930,6 +943,64 @@ match name.as_str() {
             Ty::Vec { elem } => self.vec_source(prelude, &value, elem, by_move, span).map(Some),
             _ => Ok(None),
         }
+    }
+
+    /// A `Range<T>` held in a binding as a chain's source: `let s = 1..5; s.sum()`.
+    ///
+    /// rustc's `Range<T>` is an `Iterator`, and this build already walks one
+    /// written at the receiver (`(1..5).sum()`) and one in a `for`'s `in`
+    /// position. In all three the value is the struct of two fields it is, so a
+    /// binding is read from its own fields, by name and in the walk's order: a
+    /// layout's order is not the source's. Reading the *place* rather than a copy
+    /// of it is what makes the walk see the endpoints the binding actually holds,
+    /// `let start = 1; let s = start..4;` included.
+    ///
+    /// Only a place answers. A range this expression builds is
+    /// [`Self::range_chain_call`]'s, above, and one reached through a field or an
+    /// element has no binding for a consumer to spend.
+    fn range_value_source(&mut self, value: &TExpr, span: Span) -> Result<Option<Source>, ()> {
+        let Some((def, args)) = self.res.decompose(self.representative(value.ty)) else { return Ok(None) };
+        if args.len() != 1 || self.res.adt_name(def) != Some("Range") || !self.res.is_floor(self.res.module_of(def)) {
+            return Ok(None);
+        }
+        let read = match &value.kind {
+            TExprKind::Local(local) => place(*local),
+            TExprKind::Read { place: read } if read.projections.is_empty() => read.clone(),
+            _ => return Ok(None),
+        };
+        let fields = self
+            .res
+            .adt(def)
+            .and_then(|adt| adt.variants.first())
+            .map(|variant| variant.fields.clone())
+            .unwrap_or_default();
+        let index = |name: &str| fields.iter().position(|field| field.name.as_deref() == Some(name)).map(|at| at as u32);
+        let (Some(start_field), Some(end_field)) = (index("start"), index("end")) else { return Ok(None) };
+        let element = args[0];
+        // A range walks only its own integer bounds — rustc's `Step` is what makes
+        // `Range<f64>` refuse as an iterator — so the binding is held to the same
+        // sentence the range written at a receiver is.
+        if !matches!(self.representative(element), Ty::Int(_) | Ty::IntVar(_)) {
+            refusal(self.diags, span, &format!("an iterator over a range of `{}`", self.shown(element)));
+            return Err(());
+        }
+        let Some(elem) = ElemTy::of(self.store, self.representative(element)) else {
+            refusal(self.diags, span, &format!("an iterator over a range of `{}`", self.shown(element)));
+            return Err(());
+        };
+        let elem_ty = elem.ty(self.store);
+        let field = |index: u32| TExpr {
+            ty: elem_ty,
+            span,
+            kind: TExprKind::Read {
+                place: TPlace { local: read.local, projections: [read.projections.clone(), vec![TProjection::Field(index)]].concat() },
+            },
+        };
+        // rustc's `Range` is not `Copy`, and every `Iterator` call takes `self` by
+        // value: the binding is spent, so a second use is rustc's E0382 rather
+        // than a second walk over endpoints the first call already answered.
+        self.move_out(read.local, span)?;
+        Ok(Some(Source::Range { start: field(start_field), end: field(end_field), inclusive: false, elem }))
     }
 
     /// A vector as a source: borrowed through a slice, so a chain never takes the
