@@ -18896,7 +18896,7 @@ self.is_place(base)
                                 refusal(
                                     self.diags,
                                     span,
-                                    "a `drain` of a range this build does not read here (write the range where the call is: `v.drain(1..3)`)",
+                                    "a `drain` of a range this build does not read here (a range bound to a name: write the range where the call is)",
                                 );
                                 return Err(());
                             }
@@ -22286,11 +22286,13 @@ self.is_place(base)
     }
 
     /// Why an expression cannot be an array's element, for a refusal that names
-    /// the actual problem rather than every element rule at once.
-    fn element_refusal(&mut self, ty: Ty) -> &'static str {
-        match self.representative(ty) {
-            _ => "an array whose element is not a number, a bool, a char, a `&str`, a `String`, a struct or an enum",
-        }
+    /// the actual problem rather than every element rule at once: the type the
+    /// program wrote, beside the shapes a slot here can hold.
+    fn element_refusal(&mut self, ty: Ty) -> String {
+        format!(
+            "an array whose element is `{}`, which is not a shape this build holds in a sequence (numbers, `bool`, `char`, `&str`, `String`, structs, enums, tuples, containers and pointers are)",
+            self.shown(ty)
+        )
     }
 
     /// The element type of an expression that will sit inside an array or a slice.
@@ -22565,7 +22567,7 @@ self.is_place(base)
             Ok((ty, TExprKind::Array(checked)))
         } else {
             let what = self.element_refusal(checked[0].ty);
-            refusal(self.diags, span, what);
+            refusal(self.diags, span, &what);
             Err(())
         }
     }
@@ -22619,7 +22621,7 @@ self.is_place(base)
             let count = self.check_expr(count, Some(Ty::Int(IntTy::Usize)))?;
             let Some(elem) = self.element_of(value.ty).map(|e| self.settled_elem(e)) else {
                 let what = self.element_refusal(value.ty);
-                refusal(self.diags, span, what);
+                refusal(self.diags, span, &what);
                 return Err(());
             };
             let elem = match elem {
@@ -22655,7 +22657,7 @@ self.is_place(base)
         let first = self.check_expr(&elements[0], expected_elem.clone())?;
         let Some(mut elem) = self.element_of(first.ty).map(|e| self.settled_elem(e)) else {
             let what = self.element_refusal(first.ty);
-            refusal(self.diags, span, what);
+            refusal(self.diags, span, &what);
             return Err(());
         };
         let mut checked = Vec::with_capacity(elements.len());
@@ -37943,7 +37945,7 @@ self.function_item_of(segments)
                 // `usize` the index wants.
                 let Some(elem) = self.element_of(value.ty) else {
                     let what = self.element_refusal(value.ty);
-                    refusal(self.diags, span, what);
+                    refusal(self.diags, span, &what);
                     return Err(());
                 };
                 // What the repeat costs is its bytes, not its count: the backend
