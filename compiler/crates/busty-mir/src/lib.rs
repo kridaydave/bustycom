@@ -536,6 +536,13 @@ pub enum Rvalue {
     /// `m.entry(k)`: the block and the key, held until `or_insert` writes in
     /// sorted position.
     BTreeEntryNew { map: Place, key: Operand },
+    /// `map.keys()` and its six siblings: the walk's three words — the table's
+    /// block, the front cursor at zero and the back cursor at the length. Built
+    /// here rather than as three field stores because the block is a `ptr` and the
+    /// value it comes from is the map's own aggregate: a store of one into a slot
+    /// of the other is a type mismatch to an assembler, which is the whole of what
+    /// the second backend said about it.
+    BTreeWalkNew { map: Place },
     /// `e.or_insert(v)`: the stored value's address.
     BTreeOrInsert { entry: Operand, value: Operand },
     /// `m.iter()`'s running index: the `i`th entry in key order.
@@ -717,6 +724,7 @@ fn operands_of(rvalue: &Rvalue) -> Vec<&Operand> {
         Rvalue::BTreeInsert { key, value, .. } => vec![key, value],
         Rvalue::BTreeGet { key, .. } | Rvalue::BTreeContains { key, .. } | Rvalue::BTreeRemove { key, .. } => vec![key],
         Rvalue::BTreeEntryNew { key, .. } => vec![key],
+        Rvalue::BTreeWalkNew { .. } => Vec::new(),
         Rvalue::BTreeSetInsert { elem, .. }
         | Rvalue::BTreeSetContains { elem, .. }
         | Rvalue::BTreeSetRemove { elem, .. } => vec![elem],
@@ -4713,21 +4721,10 @@ impl Builder<'_> {
                 // that release gives back only what the walk never reached. A second
                 // owner here was a second `free` — the walk's block and the map's are
                 // one block.
-                let _ = own;
-                let block = self.map_block(map, *map_ty);
-                let usize_ty = Ty::Int(IntTy::Usize);
-                let end = self.temp(usize_ty);
-                self.assign(end, Rvalue::Call { callee: Callee::Intrinsic(Intrinsic::BTreeLen), args: vec![block.clone()] });
-                let walk = self.temp(expr.ty);
-                let field = |index: u32| busty_typeck::TPlace { local: walk.0, projections: vec![busty_typeck::TProjection::Field(index)] };
-                let zero = self.temp(usize_ty);
-                self.assign(zero, Rvalue::Use(Operand::Int(0, usize_ty)));
-                let words = [block, Operand::Copy(zero)];
-                for (index, operand) in words.into_iter().enumerate() {
-                    self.emit(Statement::Store { place: self.place(&field(index as u32)), value: operand });
-                }
-                self.emit(Statement::Store { place: self.place(&field(2)), value: Operand::Copy(end) });
-                Ok(Operand::Copy(walk))
+                let _ = (map_ty, own);
+                let dest = self.temp(expr.ty);
+                self.assign(dest, Rvalue::BTreeWalkNew { map: self.place(map) });
+                Ok(Operand::Copy(dest))
             }
             // One entry a walk hands out: the key or the value at the cursor's
             // index, read where the table holds it or taken out of it.
@@ -8877,6 +8874,7 @@ pub fn borrow_check(mir: &mut MirBody, diags: &mut Diags) -> bool {
                             read.extend(operand_local(key));
                         }
                         Rvalue::BTreeLen(place) => read.push(place.local),
+                        Rvalue::BTreeWalkNew { map } => read.push(map.local),
                         Rvalue::BTreeEntryNew { map, key } => {
                             read.push(map.local);
                             read.extend(operand_local(key));
