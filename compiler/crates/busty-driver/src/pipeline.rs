@@ -9191,6 +9191,15 @@ fn meta_struct_of<F: Fn(DefId) -> Option<String>>(
     let mut structure = busty_meta::MetaStruct {
         path: path.to_owned(),
         symbol: String::new(),
+        // The parameters the declaration writes, in order — a lifetime is an
+        // entry like any other because it occupies an argument position, and a
+        // default the image cannot spell is written as none so that a use omitting
+        // it is `E0107` rather than a substitution of a type the image invented.
+        params: res
+            .params(def)
+            .iter()
+            .map(|param| param.default.and_then(|ty| ty_to_meta(ty, adt_name, store)))
+            .collect(),
         kind: match adt.kind {
             busty_store::AdtKind::Struct => busty_meta::MetaKind::Struct,
             busty_store::AdtKind::Enum => busty_meta::MetaKind::Enum,
@@ -9317,6 +9326,13 @@ fn ty_to_meta(
         Ty::RawPtr { elem: element, mutable } => {
             Some(MetaTy::Ptr { mutable, pointee: Box::new(elem(element)?) })
         }
+        // A generic parameter of the declaration being written, by its position:
+        // a `struct Impossible<T, E> { t: T, e: E }` crosses as its two positions,
+        // so a dependent's instantiation is that shape's size and not eight bytes
+        // per parameter. A parameter *bound* (`T: Clone`) does not cross: a
+        // dependent's instantiation is held to the arguments it writes, and a
+        // bound this image cannot judge would be a promise nothing keeps.
+        Ty::Param(at) => Some(MetaTy::Param(at)),
         _ => None,
     }
 }

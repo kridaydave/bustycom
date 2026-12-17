@@ -141,6 +141,16 @@ pub enum MetaTy {
     /// dependent could write, and answering it with a shape that has no name would
     /// be an answer to a different question.
     Opaque { size: u64, align: u64 },
+    /// A generic parameter of the type this record declares, by its position in
+    /// that declaration's list: `0` is the first parameter written.
+    ///
+    /// A struct with a parameter carries its *shape* when it can spell it, so
+    /// `struct Impossible<T, E> { t: T, e: E }` crosses as `param:0` and
+    /// `param:1` and a dependent's instantiation is two bytes for `(u8, u8)` —
+    /// rustc's answer — rather than the eight-plus-eight an [`MetaTy::Opaque`]
+    /// would fix for every instance. A field whose type mentions no parameter is
+    /// spelled as it always was.
+    Param(u32),
     /// `&T` / `&mut T` where `T` is one of that crate's ADTs.
     Ref { path: String, mutable: bool },
     /// `*mut T` / `*const T`: a raw pointer by its pointee and mood.
@@ -173,6 +183,7 @@ impl MetaTy {
             MetaTy::Option { elem } => format!("Option<{}>", elem.encode()),
             MetaTy::Adt(path) => path.clone(),
             MetaTy::Opaque { size, align } => format!("opaque:{size}/{align}"),
+            MetaTy::Param(at) => format!("param:{at}"),
             MetaTy::Ref { path, mutable: false } => format!("&{path}"),
             MetaTy::Ref { path, mutable: true } => format!("&mut {path}"),
             MetaTy::Ptr { mutable: false, pointee } => format!("*const {}", pointee.encode()),
@@ -217,6 +228,9 @@ fn decode_ty(text: &str) -> Option<MetaTy> {
                     return Some(MetaTy::Array { elem: Box::new(decode_ty(elem)?), len: len.trim().parse().ok()? });
                 }
                 return Some(MetaTy::Slice { elem: Box::new(decode_ty(inner)?), mutable: false });
+            }
+            if let Some(rest) = text.strip_prefix("param:") {
+                return Some(MetaTy::Param(rest.parse().ok()?));
             }
             if let Some(rest) = text.strip_prefix("opaque:") {
                 let (size, align) = rest.split_once('/')?;
@@ -436,6 +450,12 @@ pub struct MetaStruct {
     pub symbol: String,
     /// `struct` or `enum`.
     pub kind: MetaKind,
+    /// The parameters the declaration writes, in order: `None` for one that
+    /// declares no default, `Some(ty)` for one that does. The count is what an
+    /// `E0107` is asked about; a foreign generic's shape is its size, which its
+    /// members carry as [`MetaTy::Opaque`], so a parameter is an arity and a
+    /// default here and nothing a name resolves to.
+    pub params: Vec<Option<MetaTy>>,
     /// For a struct, the one variant's fields. For an enum, one entry per variant.
     pub variants: Vec<MetaVariant>,
 }
@@ -875,6 +895,21 @@ pub fn write_meta(index: &MetaIndex) -> Vec<u8> {
         // is `[A-Za-z0-9_]`, so it can never be read as a variant record.
         out.push('\t');
         out.push_str(&structure.symbol);
+        // The parameters, ahead of the variants: `-` is one that declares no
+        // default and the rest are the default's own spelling, the same encoding
+        // the `trait` record uses. Empty is `""`, not a trailing field.
+        out.push('\t');
+        out.push_str(
+            &structure
+                .params
+                .iter()
+                .map(|param| match param {
+                    None => "-".to_owned(),
+                    Some(ty) => ty.encode(),
+                })
+                .collect::<Vec<String>>()
+                .join("|"),
+        );
         for variant in &structure.variants {
             out.push('\t');
             out.push_str(&variant.name);
@@ -1164,9 +1199,21 @@ pub fn read_meta(bytes: &[u8]) -> Result<MetaIndex, MetaError> {
             Some(kind @ ("struct" | "enum")) => {
                 let path = parts.next().ok_or_else(|| MetaError::Record(line.to_owned()))?;
                 let symbol = parts.next().ok_or_else(|| MetaError::Record(line.to_owned()))?;
+                let params = match parts.next().unwrap_or("") {
+                    "" => Vec::new(),
+                    text => text
+                        .split('|')
+                        .map(|param| match param {
+                            "-" => Some(None),
+                            spelling => MetaTy::decode(spelling).map(Some),
+                        })
+                        .collect::<Option<Vec<Option<MetaTy>>>>()
+                        .ok_or_else(|| MetaError::Record(line.to_owned()))?,
+                };
                 let mut structure = MetaStruct {
                     path: path.to_owned(),
                     symbol: symbol.to_owned(),
+                    params,
                     kind: match kind {
                         "struct" => MetaKind::Struct,
                         _ => MetaKind::Enum,
