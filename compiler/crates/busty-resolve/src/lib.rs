@@ -1505,6 +1505,12 @@ pub struct Resolution {
     /// asks on every read, answered in one lookup rather than a scan of every impl
     /// in the crate.
     pub copies: std::collections::HashSet<DefId>,
+    /// The same fact for a type a dependency declared: its image says a `Copy`
+    /// impl covers it at every instantiation, and there is no impl row here to
+    /// walk — an impl of a marker trait has no methods, so it cannot cross as a
+    /// `trait-method` record. Kept apart from `copies` because every entry there
+    /// has a local row behind it and every entry here has a foreign one.
+    pub foreign_copies: std::collections::HashSet<DefId>,
     /// Every `Deref`/`DerefMut` impl: the type it is for, the `Target` it names
     /// and the method that produces the reference. Method lookup walks one of
     /// these when the receiver's own type has no such method, which is the
@@ -3242,7 +3248,11 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
                 Some(elements) => elements.iter().all(|member| self.is_copy(store, *member)),
                 None => false,
             },
+            // A type a dependency declared answers from that crate's image: its
+            // `Copy` impl is not a row here to walk, and the record's bit is the
+            // whole answer — `Span` read twice in a dependent is a copy.
             Ty::Adt(_) | Ty::App(_) => match (self.builtin_trait_def("Copy"), self.head(ty)) {
+                (Some(_), Ty::Adt(def)) if self.foreign_copies.contains(&def) => true,
                 (Some(copy_marker), Ty::Adt(def)) => self.copies.contains(&def) && self.implements(store, ty, copy_marker),
                 _ => false,
             },
@@ -5063,6 +5073,16 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
             && self.trait_of(trait_def).is_some_and(|decl| decl.builtin && decl.name == "Copy")
             && !matches!(ty, Ty::Adt(_) | Ty::App(_))
             && self.is_copy(store, ty)
+        {
+            return true;
+        }
+        // A named type from a dependency is the one subject the line above leaves
+        // to the rows, and a marker trait's impl has no row to leave it to — its
+        // `Copy` crossed as a bit on the type's own record, which is what
+        // `foreign_copies` holds. `T: Copy` given a `Span` is this question.
+        if args.is_empty()
+            && self.trait_of(trait_def).is_some_and(|decl| decl.builtin && decl.name == "Copy")
+            && matches!(self.head(ty), Ty::Adt(def) if self.foreign_copies.contains(&def))
         {
             return true;
         }
@@ -8274,6 +8294,14 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
                 owner: None,
             });
             adts.insert(structure.path.clone(), def);
+            // A `Copy` impl the image states. The type's record carries one bit
+            // because a marker trait has no method for a `trait-method` row to hang
+            // from, and this table is what a read of a foreign value consults
+            // instead of an impl row: the dependency's impl is not here to walk,
+            // and nothing in this crate could have written one for a foreign type.
+            if structure.copy {
+                res.foreign_copies.insert(def);
+            }
             // The type's own symbol, which the image carries for the same reason a
             // `fn` record carries one: a def id is this compilation's, so a
             // dependent that has to name the type's identity — `TypeId`'s fold —
@@ -11463,6 +11491,7 @@ impl Resolution {
         self.projections.shrink_to_fit();
         self.values.shrink_to_fit();
         self.copies.shrink_to_fit();
+        self.foreign_copies.shrink_to_fit();
         for module in &mut self.modules.modules {
             module.values.shrink_to_fit();
             module.types.shrink_to_fit();
@@ -11567,6 +11596,7 @@ pub fn register(
         inherent_impls: Vec::new(),
         projections: Vec::new(),
         copies: std::collections::HashSet::new(),
+        foreign_copies: std::collections::HashSet::new(),
         derefs: Vec::new(),
         drops: Vec::new(),
         consts: Vec::new(),

@@ -6,7 +6,7 @@
 //! (`RUSTC_META_VERSION`). That lock is why the reader is its own crate: it is the
 //! only place in the tree where a rustc upgrade is a code change.
 //!
-//! Our own image is a line-oriented text format, `BUSTYMETA10`, because the one
+//! Our own image is a line-oriented text format, `BUSTYMETA12`, because the one
 //! thing a metadata reader has to be is readable when it goes wrong: a crate that
 //! cannot read its dependency says which record it stopped at, and a byte dump
 //! says nothing. It carries the public surface a dependent crate can name — the
@@ -25,9 +25,10 @@
 //! could not spell and the shape that stopped it (a generic, an unspellable
 //! signature, a `type` alias), and a `macro` record names a macro whose arms this
 //! build could not read. Generic parameters are not in it at all, and neither is
-//! an `impl` of a trait: a method a dependent can call is an *inherent* one, and
-//! a call through a trait is refused by name — both stated limits, not silent
-//! drops.
+//! a method of an `impl` a dependent cannot reach by name. The one trait fact it
+//! does carry is `Copy`, as a bit on the type's own record: a marker trait has no
+//! method for a `trait-method` row to hang from, and a dependent that cannot see
+//! the impl reads a value twice and refuses the second read as a move.
 //!
 //! The memory rule is the measured one. A decoded image is **not** a fixed share
 //! of its file: `libcore.rmeta` is 63.2 MB and costs +8.5 MB resident when
@@ -43,6 +44,18 @@ pub const RUSTC_META_VERSION: &str = "1.99.0";
 
 /// Our image's magic, version included: a v1 image and a v2 image are different
 /// formats, and a reader that guessed would decode one as the other.
+///
+/// `BUSTYMETA12` is the first whose `struct`/`enum` record carries whether a
+/// **`Copy` impl covers every instantiation of the type** — one bit, because a
+/// marker trait has no method for a `trait-method` record to hang from and a
+/// dependent's move rules cannot otherwise see it: `proc_macro2::Span` is `Copy`,
+/// and a dependent that read it twice got `E0382: use of moved value`. The bit is
+/// set only for an `impl Copy for S` whose block declares no parameters, which is
+/// the only shape where one bit answers for every instantiation; a generic type's
+/// `impl<T: Copy> Copy for W<T>` covers `W<u64>` and not `W<String>`, so it stays
+/// uncarried and a read of a foreign `W` is still a move. A `BUSTYMETA11` reader
+/// would read the bit as a variant record — a fieldless variant named `copy` in a
+/// type that has none — so the version is what keeps the two apart.
 ///
 /// `BUSTYMETA11` is the first whose `struct` and `enum` record carries the
 /// declaration's **parameters**: one entry per parameter written, in order, each
@@ -103,7 +116,7 @@ pub const RUSTC_META_VERSION: &str = "1.99.0";
 /// not what that image says. So a v3 image is refused by name ([`MetaError::Version`])
 /// and the driver turns that into "rebuild the dependency": the dependency is
 /// recompiled, and its new image carries the bodies.
-pub const MAGIC: &str = "BUSTYMETA11";
+pub const MAGIC: &str = "BUSTYMETA12";
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum MetaError {
@@ -468,6 +481,12 @@ pub struct MetaStruct {
     /// members carry as [`MetaTy::Opaque`], so a parameter is an arity and a
     /// default here and nothing a name resolves to.
     pub params: Vec<Option<MetaTy>>,
+    /// Whether a `Copy` impl covers this type at **every** instantiation, which
+    /// one bit answers only for a type an `impl Copy for S` names whole. A
+    /// dependent's move rules ask it: without it a foreign `Copy` value read twice
+    /// is `E0382`, and `Span` — the type every proc-macro crate passes around by
+    /// value — is exactly that shape.
+    pub copy: bool,
     /// For a struct, the one variant's fields. For an enum, one entry per variant.
     pub variants: Vec<MetaVariant>,
 }
@@ -922,6 +941,11 @@ pub fn write_meta(index: &MetaIndex) -> Vec<u8> {
                 .collect::<Vec<String>>()
                 .join("|"),
         );
+        // The `Copy` bit, ahead of the variants: a dependent's move rules need it
+        // and nothing else in the record says it — a marker trait has no method a
+        // `trait-method` row could hang from.
+        out.push('\t');
+        out.push_str(if structure.copy { "copy" } else { "-" });
         for variant in &structure.variants {
             out.push('\t');
             out.push_str(&variant.name);
@@ -1222,10 +1246,16 @@ pub fn read_meta(bytes: &[u8]) -> Result<MetaIndex, MetaError> {
                         .collect::<Option<Vec<Option<MetaTy>>>>()
                         .ok_or_else(|| MetaError::Record(line.to_owned()))?,
                 };
+                let copy = match parts.next().unwrap_or("-") {
+                    "copy" => true,
+                    "-" => false,
+                    _ => return Err(MetaError::Record(line.to_owned())),
+                };
                 let mut structure = MetaStruct {
                     path: path.to_owned(),
                     symbol: symbol.to_owned(),
                     params,
+                    copy,
                     kind: match kind {
                         "struct" => MetaKind::Struct,
                         _ => MetaKind::Enum,
@@ -1383,6 +1413,7 @@ mod tests {
             symbol: "busty_test".to_owned(),
             params: Vec::new(),
             kind: MetaKind::Struct,
+            copy: false,
             variants: vec![MetaVariant {
                 name: "Point".to_owned(),
                 tuple: false,
@@ -1395,6 +1426,34 @@ mod tests {
         });
         let bytes = write_meta(&index);
         assert_eq!(read_meta(&bytes).unwrap(), index);
+    }
+
+    /// The `Copy` bit is a field of the type's own record, and both answers
+    /// survive the round trip: a dependent's move rules read it, so a bit lost on
+    /// the way through is a `Span` read twice refused as a move.
+    #[test]
+    fn the_copy_bit_round_trips_beside_the_parameters() {
+        let mut index = MetaIndex { name: "dep".to_owned(), ..MetaIndex::default() };
+        for (path, copy) in [("Span", true), ("TokenStream", false)] {
+            index.structs.push(MetaStruct {
+                path: path.to_owned(),
+                symbol: format!("busty_dep_{path}"),
+                params: vec![Some(MetaTy::Primitive("i64".to_owned()))],
+                kind: MetaKind::Struct,
+                copy,
+                variants: vec![MetaVariant {
+                    name: path.to_owned(),
+                    tuple: true,
+                    named: false,
+                    fields: vec![MetaField { name: String::new(), ty: MetaTy::Primitive("i64".to_owned()), public: false }],
+                }],
+            });
+        }
+        let bytes = write_meta(&index);
+        let read = read_meta(&bytes).unwrap();
+        assert_eq!(read, index);
+        assert!(read.structure("Span").is_some_and(|structure| structure.copy));
+        assert!(read.structure("TokenStream").is_some_and(|structure| !structure.copy));
     }
 
     /// A type's inherent methods cross the image as their own record, keyed by
@@ -1481,6 +1540,7 @@ mod tests {
             symbol: "busty_test".to_owned(),
             params: Vec::new(),
             kind: MetaKind::Struct,
+            copy: false,
             variants: vec![MetaVariant {
                 name: "Buffer".to_owned(),
                 tuple: false,
@@ -1511,6 +1571,7 @@ mod tests {
             symbol: "busty_test".to_owned(),
             params: Vec::new(),
             kind: MetaKind::Struct,
+            copy: false,
             variants: vec![MetaVariant {
                 name: "Quad".to_owned(),
                 tuple: false,

@@ -9289,6 +9289,24 @@ fn publish_methods(
     }
 }
 
+/// Whether a `Copy` impl covers *every* instantiation of `def`, which is the one
+/// shape the image's single bit can answer. An `impl Copy for S` declares no
+/// parameters and names the type whole, so the impl is the same subject as the
+/// declaration. Anything narrower is left uncarried rather than written down as
+/// something wider: `impl<T: Copy> Copy for W<T>` covers `W<u64>` and not
+/// `W<String>`, and a dependent reading the bit would copy a `String` twice, so a
+/// read of a foreign `W` stays a move — a refusal of correct code, which is the
+/// side of that trade this build always takes. The `copies` lookup runs first
+/// because it is one hash and false for nearly every type a crate publishes;
+/// scanning the `Copy` impls alone would make publishing quadratic in them.
+fn copy_covers_all_instantiations(res: &busty_resolve::Resolution, def: DefId) -> bool {
+    let Some(copy_marker) = res.builtin_trait_def("Copy") else { return false };
+    res.copies.contains(&def)
+        && res
+            .impls_of(copy_marker)
+            .any(|header| header.self_ty == Ty::Adt(def) && header.params().is_empty())
+}
+
 /// One struct or enum as the image spells it, under `path`. `None` is a type with
 /// a field the image cannot spell: the caller withholds it by name rather than
 /// writing down a shape the reader could not build.
@@ -9312,6 +9330,11 @@ fn meta_struct_of<F: Fn(DefId) -> Option<String>>(
             .iter()
             .map(|param| param.default.and_then(|ty| ty_to_meta(ty, adt_name, store)))
             .collect(),
+        // Whether a `Copy` impl covers every instantiation of this type: the one
+        // fact about a trait a dependent's move rules need, and one nothing else
+        // in the record carries — a marker trait has no method for a
+        // `trait-method` row to hang from.
+        copy: copy_covers_all_instantiations(res, def),
         kind: match adt.kind {
             busty_store::AdtKind::Struct => busty_meta::MetaKind::Struct,
             busty_store::AdtKind::Enum => busty_meta::MetaKind::Enum,
