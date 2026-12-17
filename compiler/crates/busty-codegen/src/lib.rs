@@ -10368,8 +10368,12 @@ fn emit_vec_extend(
     ir.push_str(&format!("{done}:\n"));
     // Each element the loop copied into `v` is now `v`'s, so the sequence they
     // came from gives up its words: its release runs over an empty vector rather
-    // than freeing the buffers the copy's new owner still holds.
-    if sequence_element_glue(item, elem_ty) {
+    // than freeing the buffers the copy's new owner still holds. The buffer is let
+    // go for every element, not only one with glue: an `i32` owns nothing inside it,
+    // but the block the elements sat in is still the allocator's until somebody
+    // frees it, and leaving that to the source's own release is what leaked the
+    // eight bytes of `v.extend(vec![10, 12])`.
+    {
         let pointer = place_address(item, other, temps, ir)?.0;
         let (data_slot, len_slot, cap_slot) = vec_words_at(&pointer, temps, ir);
         let data = temps.next();
