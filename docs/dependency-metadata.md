@@ -15,12 +15,12 @@ format to be useful: cargo hands the dependent the artifact the first invocation
 wrote, so this compiler writes its own image beside that artifact and reads it
 back.
 
-The image is `BUSTYMETA7`, line-oriented text. Text because a reader has to be
+The image is `BUSTYMETA10`, line-oriented text. Text because a reader has to be
 readable when it goes wrong: a build that cannot read a dependency names the
 record it stopped at, and a byte dump names nothing.
 
 ```
-BUSTYMETA7
+BUSTYMETA10
 crate	dep
 fn	origin	busty_dep_<hash>_55		Point
 fn	add	busty_dep_<hash>_58	i64,i64	i64
@@ -32,7 +32,8 @@ struct	Slot	busty_dep_<hash>_65	Slot{-bytes=opaque:24/1}
 link	libleaf-1a2b3c4d.rlib
 struct	Point	busty_dep_<hash>_66	Point{+x=i64|+y=i64}
 mod	geo
-trait	Named	name|title	title	Item	whole
+trait	Named	-	name|title	title	Item	whole
+trait	Reader	-|geo::Point	name	-	-	whole
 reexport	Token	geo::Token
 macro	twice
 withheld	pair	unspellable
@@ -269,11 +270,22 @@ the dependency's backend emitted, ahead of its variants:
 
     struct	dep::E	busty_dep-<hash>_<def>
 
-(`BUSTYMETA7`, the first with this field — a v6 reader would read the symbol as a
+(the first version with this field — an older reader would read the symbol as a
 variant record.) The dependent registers it with the def, so both crates spelling
 `T`'s identity read one string and fold one number. That is what makes
 `dep::e_id() == TypeId::of::<dep::E>()` true across the boundary rather than a
 typing coincidence, and it is the row the corpus case and the driver test assert.
+
+**A trait's declaration carries its parameters**, one entry per parameter after
+`Self`, in the order written: `-` for one that declares no default and the default's
+own `MetaTy` spelling for one that does, joined by `|`. A lifetime is an entry like
+any other, because it occupies an argument position. The count is what an `E0107` is
+asked about — a dependent that wrote `dep::Into<'de, Error>` against a record with no
+parameters was told *"trait takes 0 generic arguments"* — and the first defaulted
+position is what says a use may write fewer arguments than the declaration has, which
+is `trait IntoDeserializer<'de, E = Error>`. A default the image cannot spell is
+written as none, so a use that omits that argument is an `E0107` rather than a
+substitution of a type the image invented.
 
 An `impl` of a dependency's trait for a type **in this crate** is registered on its
 own terms: the methods and constants it declares are taken as written, because the

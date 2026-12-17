@@ -7850,12 +7850,36 @@ fn shipped_def(store: &Store, preludes: &[FileId], def: DefId) -> bool {
 /// against — the methods, which of them are provided, the associated types, and
 /// whether the declaration was read whole — and not one signature: a call through
 /// a foreign trait runs an impl that lives in the crate this image belongs to.
-fn meta_trait(path: String, declaration: Option<&busty_resolve::TraitDef>) -> busty_meta::MetaTrait {
+fn meta_trait(
+    path: String,
+    def: DefId,
+    declaration: Option<&busty_resolve::TraitDef>,
+    res: &busty_resolve::Resolution,
+    adt_name: &impl Fn(DefId) -> Option<String>,
+    store: &Store,
+) -> busty_meta::MetaTrait {
     let Some(declaration) = declaration else {
-        return busty_meta::MetaTrait { path, methods: Vec::new(), provided: Vec::new(), assoc_types: Vec::new(), whole: false };
+        return busty_meta::MetaTrait {
+            path,
+            params: Vec::new(),
+            methods: Vec::new(),
+            provided: Vec::new(),
+            assoc_types: Vec::new(),
+            whole: false,
+        };
     };
     busty_meta::MetaTrait {
         path,
+        // `Self` holds position 0 of a trait's parameter list, so the written
+        // parameters are the rest, in order. A default the image cannot spell is
+        // written as none: a use that omits that argument is then `E0107` rather
+        // than a substitution of a type the image invented.
+        params: res
+            .params(def)
+            .iter()
+            .skip(1)
+            .map(|param| param.default.and_then(|ty| ty_to_meta(ty, adt_name, store)))
+            .collect(),
         methods: declaration.methods.iter().map(|method| method.name.clone()).collect(),
         provided: declaration
             .methods
@@ -8332,7 +8356,7 @@ fn metadata_image(
             let kind = store.defs.get(entry.def as usize).map(|row| row.kind);
             match kind {
                 Some(busty_store::def_kind::TRAIT) => {
-                    index.traits.push(meta_trait(item_path.join("::"), res.trait_of(entry.def)));
+                    index.traits.push(meta_trait(item_path.join("::"), entry.def, res.trait_of(entry.def), res, &published_name, store));
                 }
                 // A `type` alias is a name in the type namespace this image has no
                 // record for: carried as withheld, so a dependent that names one is
@@ -8707,7 +8731,7 @@ fn publish_reexports(
                 };
                 match kind {
                     busty_store::def_kind::TRAIT => {
-                        new_traits.push(meta_trait(path.clone(), res.trait_of(*def)));
+                        new_traits.push(meta_trait(path.clone(), *def, res.trait_of(*def), res, &published_name, store));
                         published.push((*def, path));
                     }
                     busty_store::def_kind::STRUCT | busty_store::def_kind::ENUM => match carried.iter().find(|(id, _)| id == def) {
