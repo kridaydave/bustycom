@@ -12037,6 +12037,18 @@ fn ty_shape(item: &CodegenItem<'_>, ty: Ty) -> (u64, u64) {
 
 /// The address of a place, and the type living there: a local's own address, then
 /// a `load ptr` for every `&` walked and a `getelementptr` for every field.
+/// The shape a type has for this backend: a sequence an iterator adaptor named
+/// (`Ty::ChainSeq`) *is* the vector a chain materialises — the same three words,
+/// the same element, the same release — and the checker keeps the name only to
+/// tell a collection demand from an adapter one. Every question below is about the
+/// value, so it is asked of the vector.
+pub(crate) fn shape(ty: Ty) -> Ty {
+    match ty {
+        Ty::ChainSeq { elem } => Ty::Vec { elem },
+        other => other,
+    }
+}
+
 fn place_address(
     item: &CodegenItem<'_>,
     place: &Place,
@@ -12246,12 +12258,14 @@ fn place_address(
                 // the aggregate's own: with opaque pointers the type of the load or
                 // store through it is all that says which field this is.
                 if layout.union {
-                    ty = layout
-                        .variants
-                        .first()
-                        .and_then(|variant| variant.fields.get(*index as usize))
-                        .copied()
-                        .ok_or_else(|| format!("union def {def} has no field {index}"))?;
+                    ty = shape(
+                        layout
+                            .variants
+                            .first()
+                            .and_then(|variant| variant.fields.get(*index as usize))
+                            .copied()
+                            .ok_or_else(|| format!("union def {def} has no field {index}"))?,
+                    );
                     continue;
                 }
                 // The place names the field by its **declared** index, which is
@@ -12278,7 +12292,7 @@ fn place_address(
                 ir.push('\n');
                 pointer = irwrite::ssa(&temp);
                 // The tag is an `i32`; every other slot has its payload's type.
-                ty = layout.field_ty(member, item.layouts, item.tuples, item.pointees).unwrap_or(Ty::Int(busty_store::IntTy::I32));
+                ty = shape(layout.field_ty(member, item.layouts, item.tuples, item.pointees).unwrap_or(Ty::Int(busty_store::IntTy::I32)));
             }
         }
     }

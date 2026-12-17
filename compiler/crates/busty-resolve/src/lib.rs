@@ -48,6 +48,7 @@ pub use shipped::{
     Builtins, arch_intrinsic_message, arch_missing, builtin_trait, builtin_trait_alternatives,
     builtin_trait_module, builtin_trait_required, trait_provided_members,
 };
+pub use shipped::iter::{Adaptor, adaptor, adaptor_ty, shipped_iterator_path};
 use shipped::{
     arch_intrinsic, locate_builtins, mark_floor, materialisable_builtin_bound, mirror_floor_items,
     not_built_reason, prelude_trait_name, push_floor_module, register_floor, trait_member_signature,
@@ -3116,6 +3117,7 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
             // One buffer behind these words; a copy hands it to a second owner.
             Ty::String
             | Ty::Vec { .. }
+            | Ty::ChainSeq { .. }
             | Ty::Box(_)
             | Ty::BoxUnsized(_)
             | Ty::BoxSlice { .. }
@@ -3724,6 +3726,15 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
             // The object type names its trait and its markers; neither is one of
             // this list's parameters.
             Ty::DynPointee { .. } => ty,
+            // A sequence an adaptor named is a vector's element list with a name:
+            // `Bag<T>`'s field `Map<…, fn(u8) -> T>` holds `T` exactly as
+            // `Vec<T>` would, so the element goes through the declared-type
+            // substitution and the sequence is rebuilt at the argument's element.
+            Ty::ChainSeq { elem } if elem.is_open() => match self.subst_ty(store, elem.ty(store), args) {
+                Some(mapped) => ElemTy::of(store, mapped).map(|elem| Ty::ChainSeq { elem }).unwrap_or(ty),
+                None => ty,
+            },
+            Ty::ChainSeq { .. } => ty,
             Ty::Param(index) => args.get(index as usize).copied().unwrap_or(ty),
             // A const parameter's value, and an array whose length is one, fold the
             // same way they do in `subst_ty`: a literal builds its field types from
@@ -12843,6 +12854,9 @@ fn copyable_field(store: &Store, res: &Resolution, def: DefId, ty: Ty, args: &[T
         // An owning block is never `Copy`, and `Box<str>` owns one exactly as
         // `Box<[T]>` does.
         Ty::Box(_) | Ty::BoxUnsized(_) | Ty::BoxSlice { .. } | Ty::BoxStr => FieldCopy::NotCopy,
+        // A sequence an adaptor named is the vector it materialised, and a vector
+        // owns its block.
+        Ty::ChainSeq { .. } => FieldCopy::NotCopy,
         // A parameter is `Copy` where the instantiation gave it a type, and
         // otherwise only where the impl's own bound says so: `impl<T: Copy> Copy
         // for W<T>` is rustc's accepted program, and `impl<T> Copy for W<T>` is its
@@ -16063,11 +16077,19 @@ fn ty_of(
             // name from the module's own type namespace.
             let resolved = if name.contains("::") {
                 let segments: Vec<String> = name.split("::").map(str::to_owned).collect();
-                match res.item_path(store, module, &segments, false, Namespace::Type, span) {
-                    Ok(def) => Some(def),
-                    Err(error) => {
-                        diags.error(error.code, span, format!("{}: {what}", error.message));
-                        return None;
+                // `std::vec::IntoIter` and `std::iter::{Map, Cloned, Flatten}`: the
+                // spellings rustc answers through a module this floor does not
+                // carry as a walk. The def they name goes through the same
+                // instantiation this arm gives every other application.
+                if let Some(def) = shipped_iterator_path(store, res, &segments) {
+                    Some(def)
+                } else {
+                    match res.item_path(store, module, &segments, false, Namespace::Type, span) {
+                        Ok(def) => Some(def),
+                        Err(error) => {
+                            diags.error(error.code, span, format!("{}: {what}", error.message));
+                            return None;
+                        }
                     }
                 }
             } else {
@@ -16100,6 +16122,29 @@ fn ty_of(
             // name.
             if res.is_option_def(def) {
                 return option_ty(store, res, module, args, scope, what, span, diags);
+            }
+            // `core::iter::{Map, Cloned, Flatten}`: the three adaptors a crate
+            // may name as a type. This build's iterator is the sequence a chain
+            // materialised, so each name is the `Vec` of the items it hands — see
+            // [`shipped::iter::adaptor_ty`], which the checker asks the same
+            // question of, so a declaration's field and a body's annotation cannot
+            // disagree about what the name is.
+            if let Some(kind) = shipped::iter::adaptor(store, res, def) {
+                let mut concrete = Vec::with_capacity(args.len());
+                for arg in args {
+                    concrete.push(ty_of(store, res, module, arg, scope, what, span, diags)?);
+                }
+                return match shipped::iter::adaptor_ty(store, res, kind, &concrete) {
+                    Some(ty) => Some(ty),
+                    None => {
+                        refusal(
+                            diags,
+                            span,
+                            &format!("an iterator adaptor type whose item this build cannot name from its arguments: {what}"),
+                        );
+                        None
+                    }
+                };
             }
             if !matches!(store.defs.get(def as usize).map(|row| row.kind), Some(def_kind::STRUCT | def_kind::UNION | def_kind::ENUM)) {
                 refusal(diags, span, &format!("`{name}` applied to type arguments (it is not a struct, a union or an enum)"));

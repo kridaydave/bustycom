@@ -3106,6 +3106,41 @@ fn next_back(&mut self) -> Option<Self::Item>;
 }
 "#;
 
+/// `core::iter::{Map, Cloned, Copied, Flatten}`: the four adaptors a crate may
+/// name as a *type*, spliced only for a crate that writes one of them.
+///
+/// `clap_builder` holds `Map<Flatten<vec::IntoIter<Vec<AnyValue>>>, fn(AnyValue) ->
+/// T>` in a struct field and steps it with `next()`/`next_back()`, so the names have
+/// to resolve and the values have to be storable, movable and steppable. This
+/// build's iterator is the sequence a chain materialised — a chain bound to a name
+/// is already a `Vec` of its items, `next` takes from the front of it and
+/// `next_back` from the end — so each name *is* that vector, and the declarations
+/// below are only what makes the name resolve in an import and a type path. The
+/// item is read from the written arguments by `busty-resolve`'s `adaptor_ty`, which
+/// a declaration's field type and a body's annotation both ask.
+///
+/// A `Struct`'s definition cannot be a `type` item, and a field of `Vec<I::Item>`
+/// is a projection this build refuses, so the declarations carry no fields: the
+/// layout every use of them has is the materialised sequence's own.
+const CORE_ITER_ADAPTORS: &str = r#"/// `core::iter::Map`: rustc's `map` adapter, a source iterator and the function
+/// applied to each item. The value this build builds for the name is the sequence
+/// the chain produces.
+pub struct Map<I, F> {
+}
+/// `core::iter::Cloned`: rustc's `cloned` adapter, a walk over `&T` items that
+/// hands `T`.
+pub struct Cloned<I> {
+}
+/// `core::iter::Copied`: rustc's `copied` adapter, a walk over `&T` items that
+/// hands `T` where the element is copyable rather than cloneable.
+pub struct Copied<I> {
+}
+/// `core::iter::Flatten`: rustc's `flatten` adapter, a walk whose item is itself a
+/// sequence, handing that sequence's elements.
+pub struct Flatten<I> {
+}
+"#;
+
 /// `core::iter::ExactSizeIterator`, spliced only for a crate that names it.
 ///
 /// It sits between `DoubleEndedIterator` and `FusedIterator` in `core::iter`, so
@@ -4525,6 +4560,10 @@ pub(crate) struct Floor {
     /// 40 paired reps (8/40 negative) and two floor rows in the phase stamps; the
     /// splice takes both back.
     pub exact_size: bool,
+    /// `core::iter::{Map, Cloned, Copied, Flatten}`, the four adaptors a crate may
+    /// name as a type: a crate holds one in a struct field, and no crate that does
+    /// not write one of the names parses them.
+    pub iter_adaptors: bool,
     /// `alloc::vec::IntoIter`, the owned walk of a vector: only a crate that writes
     /// the type parses it.
     pub vec_into_iter: bool,
@@ -4584,6 +4623,7 @@ impl Floor {
             box_rows: true,
             proc_macro: true,
             exact_size: true,
+            iter_adaptors: true,
             slice_iter: true,
             slice_parts: true,
             vec_into_iter: true,
@@ -4625,6 +4665,7 @@ fn floor_parts(wants: Floor) -> Vec<(&'static str, &'static str, bool)> {
         ("marker", CORE_MARKER, wants.marker),
         ("debug", CORE_DEBUG_IMPLS, wants.builders || wants.debug_format),
         ("box_rows", CORE_BOX_ROWS, wants.box_rows),
+        ("iter_adaptors", CORE_ITER_ADAPTORS, wants.iter_adaptors),
         ("exact_size", CORE_EXACT_SIZE_ITER, wants.exact_size),
         ("slice", CORE_SLICE, wants.slice_iter || wants.slice_parts),
         ("hashers", CORE_HASHERS, wants.hash),
@@ -4688,6 +4729,7 @@ fn splice_floor(wants: Floor) -> String {
             + if wants.hint { stripped(CORE_HINT) } else { 0 }
             + if wants.marker { stripped(CORE_MARKER) } else { 0 }
             + stripped(CORE_PRELUDE_AFTER_MARKER)
+            + if wants.iter_adaptors { stripped(CORE_ITER_ADAPTORS) } else { 0 }
             + if wants.exact_size { stripped(CORE_EXACT_SIZE_ITER) } else { 0 }
             + stripped(CORE_PRELUDE_AFTER_EXACT_SIZE_ITER)
             + if wants.text { stripped(CORE_STR) } else { 0 }
@@ -4781,6 +4823,9 @@ fn splice_floor(wants: Floor) -> String {
         crate::prelude::push_without_comment_lines(&mut text, CORE_MARKER);
     }
     crate::prelude::push_without_comment_lines(&mut text, CORE_PRELUDE_AFTER_MARKER);
+    if wants.iter_adaptors {
+        crate::prelude::push_without_comment_lines(&mut text, CORE_ITER_ADAPTORS);
+    }
     if wants.exact_size {
         crate::prelude::push_without_comment_lines(&mut text, CORE_EXACT_SIZE_ITER);
     }
@@ -6378,6 +6423,7 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
                     // `core::str` and the surface's `std::str` are one decision.
                     text: false,
                     exact_size: crate::prelude::names_exact_size(texts.clone()),
+                    iter_adaptors: crate::prelude::names_iter_adaptors(texts.clone()),
                     slice_iter: crate::prelude::names_slice_iter(texts.clone()),
                     slice_parts: crate::prelude::names_slice_parts(texts.clone()),
                     char_predicates: crate::prelude::names_char_predicates(texts.clone()),

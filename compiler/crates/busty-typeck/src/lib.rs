@@ -5604,6 +5604,13 @@ impl<'a> Checker<'a> {
         if let Some(Some(def)) = self.self_head(segments) {
             return Some(def);
         }
+        // `std::vec::IntoIter` and `std::iter::{Map, Cloned, Flatten}`: the shipped
+        // spellings answered by their def rather than by a module walk, because
+        // `std::vec` is a name this floor does not carry as a module and each
+        // adaptor is the sequence `adaptor_ty` names rather than a struct body.
+        if let Some(def) = busty_resolve::shipped_iterator_path(self.store, self.res, segments) {
+            return Some(def);
+        }
         let (from, rest) = self.path_root(segments);
         if segments.len() == 1 {
             return self.bare_type(segments, span);
@@ -5762,6 +5769,14 @@ impl<'a> Checker<'a> {
                 Some(bound) => self.representative(bound),
                 None => ty,
             },
+            // A sequence an adaptor type named *is* the vector a chain
+            // materialises: `Map<I, F>`, `Cloned<I>` and `Flatten<I>` are that
+            // sequence with a name, so every question about the value — its
+            // layout, its element, `next`, `next_back`, a clone — reads the same
+            // answer a `Vec` gives. Only the collection-demand rule
+            // (`refuse_collection_demand_on_chain`) reads the *written* type, which
+            // is why the distinction survives at all.
+            Ty::ChainSeq { elem } => Ty::Vec { elem },
             // A settled opaque reads as the concrete type its tail answered;
             // an unsettled one stays opaque, and the match arms below it
             // refuse by name rather than guess a layout.
@@ -10736,6 +10751,28 @@ self.is_place(base)
         // the one `Some`/`None` build, not a second enum with the same name.
         if self.res.is_option_def(def) {
             return self.option_ty(args, span);
+        }
+        // `core::iter::{Map, Cloned, Flatten}` named as a type: this build's
+        // iterator is the sequence a chain materialised, so the name is the `Vec`
+        // of the items it hands. The item is read from the written arguments by the
+        // same function a declaration's field type asks, so a field and a body's
+        // annotation cannot disagree about what the name is.
+        if let Some(kind) = busty_resolve::adaptor(self.store, self.res, def) {
+            let mut concrete = Vec::with_capacity(args.len());
+            for arg in args {
+                concrete.push(self.ty_of(arg, span)?);
+            }
+            return match busty_resolve::adaptor_ty(self.store, self.res, kind, &concrete) {
+                Some(ty) => Some(ty),
+                None => {
+                    refusal(
+                        self.diags,
+                        span,
+                        "an iterator adaptor type whose item this build cannot name from its arguments",
+                    );
+                    None
+                }
+            };
         }
         let expected = self.res.params(def).len();
         // A trailing parameter the declaration gives a default may be omitted:
@@ -23748,7 +23785,21 @@ self.is_place(base)
             },
             TProjection::Field(index) => {
                 let (def, _) = self.decompose(self.representative(ty))?;
-                self.res.layout(def)?.variants.first()?.fields.get(index as usize).copied()
+                // A field an adaptor type declared reads as the vector it is: the
+                // layout is the same three words, and every walk, encoder and
+                // release below a place reads a vector. The name is kept only for
+                // the rule that has to tell a collection demand from an adapter one.
+                self.res
+                    .layout(def)?
+                    .variants
+                    .first()?
+                    .fields
+                    .get(index as usize)
+                    .copied()
+                    .map(|field| match field {
+                        Ty::ChainSeq { elem } => Ty::Vec { elem },
+                        other => other,
+                    })
             }
         }
     }
@@ -42867,6 +42918,9 @@ impl Finalize<'_> {
                 Some(bound) => self.representative(bound),
                 None => ty,
             },
+            // See the checker's `representative`: an adaptor's sequence is the
+            // vector a chain materialises.
+            Ty::ChainSeq { elem } => Ty::Vec { elem },
             other => other,
         }
     }
@@ -42910,6 +42964,11 @@ impl Finalize<'_> {
             },
             Ty::Array { elem, len } => Ty::Array { elem: self.resolve_elem(elem), len },
             Ty::Vec { elem } => Ty::Vec { elem: self.resolve_elem(elem) },
+            // A sequence an adaptor type named settles into the vector it *is* —
+            // the two draw the same three words, and every encoder, place walk and
+            // release below reads a vector. The name survives only as long as the
+            // checker needs to tell a collection demand from an adapter one.
+            Ty::ChainSeq { elem } => Ty::Vec { elem: self.resolve_elem(elem) },
             Ty::Slice { elem, mutable } => Ty::Slice { elem: self.resolve_elem(elem), mutable },
             Ty::PrimRef { elem, mutable } => Ty::PrimRef { elem: self.resolve_elem(elem), mutable },
             Ty::RawPtr { elem, mutable } => Ty::RawPtr { elem: self.resolve_elem(elem), mutable },

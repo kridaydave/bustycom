@@ -199,7 +199,7 @@ impl Builder<'_, '_> {
         // An empty container is zeroed in the prologue by the text path; a body
         // that holds one is out of this family until that prologue is ported.
         for ty in &item.mir.locals {
-            if matches!(ty, Ty::Vec { .. } | Ty::String | Ty::Option { .. }) {
+            if matches!(ty, Ty::Vec { .. } | Ty::ChainSeq { .. } | Ty::String | Ty::Option { .. }) {
                 return Err("an owned local");
             }
             if matches!(ty, Ty::Slice { .. } | Ty::BoxSlice { .. } | Ty::Str | Ty::StrMut | Ty::Box(_) | Ty::Dyn { .. } | Ty::Closure(_) | Ty::Float(_)) {
@@ -1072,7 +1072,7 @@ impl Builder<'_, '_> {
                                     .llvm_index(0, *index, self.item.layouts, self.item.tuples, self.item.pointees)
                                     .ok_or_else(|| format!("def {def} has no field {index}"))?,
                             };
-                            let field_ty = layout.field_ty(member, self.item.layouts, self.item.tuples, self.item.pointees).unwrap_or(Ty::Int(busty_store::IntTy::I32));
+                            let field_ty = crate::shape(layout.field_ty(member, self.item.layouts, self.item.tuples, self.item.pointees).unwrap_or(Ty::Int(busty_store::IntTy::I32)));
                             let temp = self.temps.new();
                             self.emit(Instr::Gep {
                                 dest: temp.clone(),
@@ -1438,7 +1438,9 @@ impl Builder<'_, '_> {
             Ty::Slice { .. } | Ty::Str | Ty::StrMut | Ty::BoxSlice { .. } | Ty::BoxStr | Ty::BoxUnsized(_) => {
                 IrTy::Struct(vec![IrTy::Ptr, IrTy::I64])
             }
-            Ty::Vec { .. } | Ty::String => IrTy::Struct(vec![IrTy::Ptr, IrTy::I64, IrTy::I64]),
+            // A sequence an adaptor named is the vector it materialised: three
+            // words, the same pair `irwrite::ty` spells for a `Vec`.
+            Ty::Vec { .. } | Ty::ChainSeq { .. } | Ty::String => IrTy::Struct(vec![IrTy::Ptr, IrTy::I64, IrTy::I64]),
             // An option whose payload leaves a bit pattern unused is that payload:
             // `None` is the pattern, so no tag sits beside it.
             Ty::Option { elem } => match busty_store::elem_niche(elem) {

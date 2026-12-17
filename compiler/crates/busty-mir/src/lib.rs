@@ -1052,6 +1052,17 @@ pub fn build(store: &Store, res: &Resolution, checked: &CheckedBody, body: BodyI
         );
         return None;
     }
+    // A sequence an iterator adaptor named (`Ty::ChainSeq`) is the vector a chain
+    // materialises: it draws the same three words and every encoder, place walk and
+    // release below reads a vector. The checker keeps the name only for the one rule
+    // that has to tell a collection demand from an adapter one, so the body is read
+    // out here as the vector it is — one normalisation where codegen can see it,
+    // rather than a `Ty::Vec` arm beside every match that means "a vector".
+    for local in &mut mir.locals {
+        if let Ty::ChainSeq { elem } = *local {
+            *local = Ty::Vec { elem };
+        }
+    }
     Some(mir)
 }
 

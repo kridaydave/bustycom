@@ -1,7 +1,7 @@
 //! `core::iter`: the trait a `for` loop calls and the adapters an impl may
 //! override.
 
-use busty_store::{ElemTy, IntTy, Store, Ty};
+use busty_store::{DefId, ElemTy, IntTy, Store, Ty};
 use busty_syntax::ReceiverKind;
 
 use super::{item, Area, Builtins, TraitRow};
@@ -42,6 +42,167 @@ fn locate(store: &Store, res: &Resolution, out: &mut Builtins) {
     out.slice_iter = item(store, res, &["core", "slice", "Iter"]);
     out.vec_into_iter = item(store, res, &["alloc", "vec", "IntoIter"])
         .or_else(|| item(store, res, &["__busty_alloc_crate", "vec", "IntoIter"]));
+}
+
+/// The four adaptors a crate may name as a *type*: rustc's `Map<I, F>`,
+/// `Cloned<I>`, `Copied<I>` and `Flatten<I>`, which a crate holds in struct fields
+/// and steps with `next()`/`next_back()`.
+///
+/// This build's iterator is the sequence a chain materialised — a chain bound to a
+/// name is a `Vec` of its items, and `next` takes from the front of it — so each
+/// of these names resolves to `Vec<item>`, the value a chain already is. The
+/// declarations in the prelude exist so the name resolves in an import; the type
+/// behind it is [`adaptor_ty`], which computes the item from the arguments rustc's
+/// adaptor carries.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Adaptor {
+    Map,
+    Cloned,
+    Copied,
+    Flatten,
+}
+
+/// Which adaptor type `def` is, when it is one of the four. A def this build does
+/// not declare — a crate's own `Map` — is not one, and keeps its own meaning.
+pub fn adaptor(store: &Store, res: &Resolution, def: DefId) -> Option<Adaptor> {
+    for (name, kind) in [
+        ("Map", Adaptor::Map),
+        ("Cloned", Adaptor::Cloned),
+        ("Copied", Adaptor::Copied),
+        ("Flatten", Adaptor::Flatten),
+    ] {
+        if item(store, res, &["core", "iter", name]) == Some(def) {
+            return Some(kind);
+        }
+    }
+    None
+}
+
+/// `Map<I, F>`/`Cloned<I>`/`Copied<I>`/`Flatten<I>` as the type this build has
+/// for it: the sequence the chain produces, `Vec<item>`, with the item read from
+/// the written arguments.
+///
+/// `Map`'s item is the function's answer, `Cloned`'s and `Copied`'s the value
+/// behind the item it was handed, and `Flatten`'s is the element of the sequence
+/// that item is. The argument naming the source is only read for the type it *is*:
+/// the adaptors below it in the chain were already read this way, so an inner
+/// `Flatten<I>` is the `Vec` this function answered for it.
+pub fn adaptor_ty(store: &mut Store, res: &Resolution, kind: Adaptor, args: &[Ty]) -> Option<Ty> {
+    let source = *args.first()?;
+    let elem = match kind {
+        Adaptor::Map => {
+            let ret = match *args.get(1)? {
+                Ty::FnPtr(id) => store.fn_ptrs.get(id as usize)?.ret,
+                Ty::FnItem(def) => res.sig(def)?.ret,
+                _ => return None,
+            };
+            ElemTy::of(store, ret)?
+        }
+        Adaptor::Cloned | Adaptor::Copied => walk_item(store, res, source)?.pointee(store)?,
+        Adaptor::Flatten => {
+            let inner = walk_item(store, res, source)?;
+            let inner_ty = match inner {
+                ElemTy::Ref { def, .. } => Ty::Adt(def),
+                other => match other.pointee(store) {
+                    Some(behind) => behind.ty(store),
+                    None => other.ty(store),
+                },
+            };
+            match inner_ty {
+                // An owned inner sequence hands its elements as values.
+                Ty::Vec { elem } => elem,
+                // A borrowed one hands them as addresses, exactly as
+                // `slice::Iter<T>` hands `&T`, so the flattened item is `&T`.
+                Ty::PrimRef { elem, mutable } | Ty::Slice { elem, mutable } => {
+                    reference_elem(store, elem, mutable)?
+                }
+                Ty::RefTo { pointee, mutable } => {
+                    let behind = store.pointee_of(pointee)?;
+                    match behind {
+                        Ty::Vec { elem } => reference_elem(store, elem, mutable)?,
+                        Ty::Slice { elem, mutable } => reference_elem(store, elem, mutable)?,
+                        _ => return None,
+                    }
+                }
+                _ => return None,
+            }
+        }
+    };
+    Some(Ty::ChainSeq { elem })
+}
+
+/// The item the sequence a converter was handed yields: `Vec<T>` and a materialised
+/// adaptor value hand `T`, `slice::Iter<T>` hands `&T`, and `vec::IntoIter<T>`
+/// hands `T`.
+fn walk_item(store: &mut Store, res: &Resolution, ty: Ty) -> Option<ElemTy> {
+    if let Ty::Vec { elem } = ty {
+        return Some(elem);
+    }
+    let (template, args) = res.decompose(ty)?;
+    let argument = *args.first()?;
+    if builtin(store, res, "slice", "Iter") == Some(template) {
+        let element = ElemTy::of(store, argument)?;
+        return reference_elem(store, element, false);
+    }
+    if into_iter(store, res) == Some(template) {
+        return ElemTy::of(store, argument);
+    }
+    None
+}
+
+/// A shipped item by path, under the two roots a program spells `core` by.
+fn builtin(store: &Store, res: &Resolution, module: &str, name: &str) -> Option<DefId> {
+    item(store, res, &["core", module, name])
+}
+
+/// The def a *shipped* iterator type path names, when the path is one of the
+/// spellings rustc answers and this build's floor declares: `std::vec::IntoIter`
+/// and `alloc::vec::IntoIter` are one declared owned walk, and
+/// `std::iter::{Map, Cloned, Copied, Flatten}` are the four adaptor declarations.
+///
+/// `std::vec` is not a module this floor carries — a builtin type is reached by
+/// its path through [`crate::builtin_type_spelling`] and not by a walk — so the
+/// owned walk has to be answered here rather than by the ordinary module walk.
+/// A crate's own module of either name is not a root this compiler ships, so it
+/// does not answer here and its own `IntoIter` stays its own.
+pub fn shipped_iterator_path(store: &Store, res: &Resolution, segments: &[String]) -> Option<DefId> {
+    let [root, module, name] = segments else { return None };
+    if matches!(root.as_str(), "alloc" | "std" | "__busty_alloc_crate") && module == "vec" && name == "IntoIter" {
+        return into_iter(store, res);
+    }
+    if matches!(root.as_str(), "core" | "std")
+        && module == "iter"
+        && matches!(name.as_str(), "Map" | "Cloned" | "Copied" | "Flatten")
+    {
+        return item(store, res, &["core", "iter", name]);
+    }
+    None
+}
+
+fn into_iter(store: &Store, res: &Resolution) -> Option<DefId> {
+    item(store, res, &["alloc", "vec", "IntoIter"])
+        .or_else(|| item(store, res, &["__busty_alloc_crate", "vec", "IntoIter"]))
+}
+
+/// The element a `&T` is, for a `T` that is one: what a `Cloned` hands behind its
+/// reference and what a `Flatten` over a borrowed sequence hands.
+fn reference_elem(store: &mut Store, elem: ElemTy, mutable: bool) -> Option<ElemTy> {
+    let reference = reference_to(store, elem, mutable);
+    ElemTy::of(store, reference)
+}
+
+/// `&T` for an element: the same rule `busty-typeck`'s chain writes (a struct is
+/// `Ty::Ref`, a scalar `Ty::PrimRef`, everything else its row in `Ty::RefTo`), kept
+/// beside the reader above because a declaration's field type and a body's
+/// annotation must answer it the same way.
+fn reference_to(store: &mut Store, elem: ElemTy, mutable: bool) -> Ty {
+    match elem {
+        ElemTy::Adt(def) => Ty::Ref { def, mutable },
+        ElemTy::Int(_) | ElemTy::Float(_) | ElemTy::Bool | ElemTy::Char | ElemTy::IntVar(_) | ElemTy::FloatVar(_) | ElemTy::GenVar(_) => {
+            Ty::PrimRef { elem, mutable }
+        }
+        other => Ty::RefTo { pointee: store.intern_pointee(other.ty(store)), mutable },
+    }
 }
 
 fn signature(store: &mut Store, _res: &mut Resolution, trait_name: &str, method: &str) -> Option<(Option<ReceiverKind>, Vec<Ty>, Ty)> {
