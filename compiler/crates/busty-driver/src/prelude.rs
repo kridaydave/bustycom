@@ -1496,6 +1496,15 @@ Result::Ok(value) => value,
 Result::Err(_) => __busty_panic(),
 }
 }
+// `unwrap_err` is `unwrap`'s mirror: the `Err` payload, and a panic on the
+// `Ok` side. rustc's own body is that pair of arms, so writing it here is the
+// same rule read the other way rather than a second mechanism.
+pub fn unwrap_err(self) -> E {
+match self {
+Result::Err(error) => error,
+Result::Ok(_) => __busty_panic(),
+}
+}
 }
 fn __busty_panic<T>() -> T {
 loop {}
