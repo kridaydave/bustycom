@@ -1553,6 +1553,12 @@ match name.as_str() {
         expected: Option<Ty>,
         span: Span,
     ) -> Result<(), ()> {
+        // The one position that hands a chain a collection without demanding one:
+        // the receiver of `collect`, which this build checks with the type the call
+        // builds so the item settles. rustc's receiver there is the iterator.
+        if self.collect_receiver {
+            return Ok(());
+        }
         let Some(want) = expected else { return Ok(()) };
         if !matches!(self.representative(want), Ty::Vec { .. }) {
             return Ok(());

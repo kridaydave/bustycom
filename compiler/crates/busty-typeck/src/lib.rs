@@ -3862,6 +3862,15 @@ struct Checker<'a> {
     /// copies it — so the read is lowered as a place walk rather than refused as
     /// the copy a value use would make. A by-value receiver is refused below.
     receiver_borrow: u32,
+    /// Set while the receiver of a `collect` is being checked with the collection
+    /// the call builds. That type is this build's model of item settling — rustc
+    /// unifies `collect`'s collection with the iterator's item, and the chain at
+    /// the receiver materialises into it — so it is not a demand on the
+    /// receiver's own type, and the `Vec`-demanded-of-an-iterator refusal stays
+    /// off: `let v: Vec<i64> = xs.iter().copied().collect();` is a program rustc
+    /// runs, and `nums.iter().copied().enumerate().collect()` reaches this check
+    /// too, through the ordinary `collect` surface rather than the chain's.
+    collect_receiver: bool,
     /// How many field reads are currently checking their base because the base is
     /// a place they will project into. An index of a container whose element owns
     /// a buffer is not a value to copy there — rustc projects it in place — and
@@ -4642,6 +4651,7 @@ impl<'a> Checker<'a> {
             next_frame: 1,
             stmt_borrows: Vec::new(),
             in_format_arg: false,
+            collect_receiver: false,
             borrow_place: false,
             receiver_borrow: 0,
             place_base: 0,
@@ -17889,7 +17899,14 @@ self.is_place(base)
                     let (place, ty) = self.check_place(receiver)?;
                     (TExpr { ty, span: receiver.span, kind: TExprKind::Read { place } }, None)
                 }
-                false => (self.check_borrowed(receiver, receiver_expected)?, None),
+                false => {
+                    // `receiver_expected` is the collection `collect` will build, not a
+                    // demand on the receiver's own type: see `collect_receiver`.
+                    let outer = std::mem::replace(&mut self.collect_receiver, receiver_expected.is_some());
+                    let checked = self.check_borrowed(receiver, receiver_expected);
+                    self.collect_receiver = outer;
+                    (checked?, None)
+                }
             },
         };
         // A receiver that is a reference to a container reads through it: `out.push(v)`
@@ -28270,6 +28287,7 @@ self.is_place(base)
             next_frame: 1,
             stmt_borrows: Vec::new(),
             in_format_arg: false,
+            collect_receiver: false,
             borrow_place: false,
             receiver_borrow: 0,
             place_base: 0,
