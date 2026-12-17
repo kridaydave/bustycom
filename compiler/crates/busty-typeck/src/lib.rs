@@ -6336,6 +6336,24 @@ impl<'a> Checker<'a> {
                 if let Some(raw) = self.raw_pointer_from_reference(expected, ty) {
                     return Ok(raw);
                 }
+                // A function item where a `fn` pointer is expected: the
+                // signature is what `expect` can check, and the value keeps its
+                // own type so `coerce` writes the pointer — the same pair it
+                // makes of an item written in the position. Reached through a
+                // binding (`let call = prefilter_kind_fallback; S { call }`),
+                // where no arm of the expression walk sees the item itself.
+                if matches!(self.representative(expected), Ty::FnPtr(_)) {
+                    match self.representative(ty) {
+                        Ty::FnItem(def) => {
+                            self.pointer_admits_item(expected, def, span)?;
+                            return Ok(self.representative(ty));
+                        }
+                        Ty::Closure(id) if self.store.closures.get(id as usize).is_some_and(|row| row.captures.is_empty()) => {
+                            return Ok(self.representative(ty));
+                        }
+                        _ => {}
+                    }
+                }
                 let diverges = matches!(self.representative(ty), Ty::Never);
                 let open = matches!(
                     self.representative(expected),
