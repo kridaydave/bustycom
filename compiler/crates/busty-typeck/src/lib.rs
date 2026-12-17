@@ -25105,8 +25105,29 @@ self.is_place(base)
                     // `&str` is the same two words a slice is — a pointer to the
                     // bytes and their count — so `s.as_ptr()` is the data word,
                     // which is rustc's answer byte for byte. `str::as_mut_ptr`
-                    // reaches the same word: the pointer is not the write.
-                    Ty::Str | Ty::StrMut => {
+                    // takes `&mut self`, so a shared `&str` is rustc's E0596
+                    // rather than the same address: the pointer is not the write,
+                    // and the answer there would hand out a write to text nothing
+                    // may change.
+                    Ty::Str => {
+                        if mutable {
+                            // A `&str` is text someone else owns, so the mutable
+                            // address is rustc's E0596 whatever the binding's own
+                            // `mut` says: the reference is the shared one.
+                            self.diags.error(
+                                Code::BORROW_AS_MUTABLE,
+                                span,
+                                "cannot borrow the text as mutable, as it is behind a `&` reference",
+                            );
+                            return Err(());
+                        }
+                        let read = TExpr { ty, span: receiver.span, kind: TExprKind::Read { place } };
+                        let to = Ty::RawPtr { elem: ElemTy::Int(IntTy::U8), mutable };
+                        let data = TExpr { ty: to, span, kind: TExprKind::SliceDataPtr { value: Box::new(read) } };
+                        let ty = self.expect(span, to, expected)?;
+                        return Ok(Some(TExpr { ty, ..data }));
+                    }
+                    Ty::StrMut => {
                         let read = TExpr { ty, span: receiver.span, kind: TExprKind::Read { place } };
                         let to = Ty::RawPtr { elem: ElemTy::Int(IntTy::U8), mutable };
                         let data = TExpr { ty: to, span, kind: TExprKind::SliceDataPtr { value: Box::new(read) } };
@@ -25116,7 +25137,13 @@ self.is_place(base)
                     // A vector's buffer is the first of its three words, and a
                     // `String`'s is the same word over `u8`: `v.as_ptr()` is the
                     // data word of the pair a slice's fat pointer holds.
+                    // `as_mut_ptr` is that word behind a writable binding, so a
+                    // `Vec` or a `String` bound without `mut` is rustc's E0596 and
+                    // is checked here rather than answered with the address.
                     Ty::Vec { elem } => {
+                        if mutable {
+                            self.check_place_can_write(&place, span, false)?;
+                        }
                         let read = TExpr { ty, span: receiver.span, kind: TExprKind::Read { place } };
                         let to = Ty::RawPtr { elem, mutable };
                         let data = TExpr { ty: to, span, kind: TExprKind::SliceDataPtr { value: Box::new(read) } };
@@ -25124,6 +25151,9 @@ self.is_place(base)
                         return Ok(Some(TExpr { ty, ..data }));
                     }
                     Ty::String => {
+                        if mutable {
+                            self.check_place_can_write(&place, span, false)?;
+                        }
                         let read = TExpr { ty, span: receiver.span, kind: TExprKind::Read { place } };
                         let to = Ty::RawPtr { elem: ElemTy::Int(IntTy::U8), mutable };
                         let data = TExpr { ty: to, span, kind: TExprKind::SliceDataPtr { value: Box::new(read) } };
