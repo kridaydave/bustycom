@@ -13107,7 +13107,13 @@ fn copy_impls_are_plain(store: &Store, res: &mut Resolution, diags: &mut Diags) 
     for header in &res.impls {
         let Some(trait_def) = header.trait_def else { continue };
         let Some(decl) = res.trait_of(trait_def) else { continue };
-        if !decl.builtin || decl.name != "Copy" {
+        // The floor's `Copy`, and only it: the synthesised builtin row this build
+        // materialises by name, or the declaration the floor splices under `core`
+        // — an image may spell either, and a dependency's own `trait Copy` is
+        // neither. Matching the bare name alone would let a crate's `trait Copy`
+        // make its types copyable in a dependent, which is a move rule nothing
+        // keeps.
+        if decl.name != "Copy" || !(decl.builtin || shipped_module(res, res.module_of(trait_def))) {
             continue;
         }
         // An impl this crate did not write: one carried out of a dependency's

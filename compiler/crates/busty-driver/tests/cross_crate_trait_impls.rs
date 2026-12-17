@@ -277,3 +277,54 @@ fn main() {
         "the unsatisfied bound is rustc's own code:\n{stderr}"
     );
 }
+
+/// The other direction, which the `Copy` record must not blur: a dependency's
+/// **own** `trait Copy` is not rustc's. A type it marks with that name is not
+/// copyable in a dependent, so a value taken by value twice is `E0382` — the
+/// `Copy` gate reads the floor's trait by module, not the bare word.
+#[test]
+fn a_dependencys_own_copy_trait_does_not_make_its_type_copyable() {
+    let dir = scratch("own-copy-trait");
+    let (ok, stderr) = build_dep(
+        &bustc(),
+        &dir,
+        r#"
+pub trait Copy {}
+
+pub struct S {
+    v: u32,
+}
+
+impl Copy for S {}
+
+impl S {
+    pub fn new(v: u32) -> S {
+        S { v }
+    }
+
+    pub fn width(self) -> u32 {
+        self.v
+    }
+}
+"#,
+    );
+    assert!(ok, "the dependency did not build:\n{stderr}");
+    let out = build_user(
+        &bustc(),
+        &dir,
+        r#"
+use dep::S;
+
+fn main() {
+    let s = S::new(5);
+    let a = s.width();
+    let b = s.width();
+    println!("{} {}", a, b);
+}
+"#,
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(!out.status.success(), "a program rustc refuses compiled");
+    assert!(stderr.contains("E0382"), "the move is rustc's own code:\n{stderr}");
+}
