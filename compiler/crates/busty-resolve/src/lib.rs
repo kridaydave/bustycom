@@ -2989,6 +2989,12 @@ impl Resolution {
     /// A provided member the row does not declare still belongs to the trait, and
     /// the area carrying the trait writes rustc's own signature for it — the same
     /// table an `impl` override is judged against. `ToString::to_string` is one.
+    ///
+    /// A trait a dependency declares carries its members as *names*, not as
+    /// signatures, so nothing above answers for one of its members. An `impl` of
+    /// it that this image does carry wrote the receiver the declaration declares —
+    /// one member has one receiver shape across every impl of the trait — so the
+    /// carried row answers it. `heck::ToKebabCase::to_kebab_case(…)` is that call.
     pub fn trait_member_receiver(
         &mut self,
         store: &mut Store,
@@ -2996,7 +3002,27 @@ impl Resolution {
         item: &str,
     ) -> Option<Option<ReceiverKind>> {
         let decl = self.trait_of(trait_def)?.clone();
-        trait_member_signature(store, self, &decl, item).map(|(receiver, _, _)| receiver)
+        if let Some((receiver, _, _)) = trait_member_signature(store, self, &decl, item) {
+            return Some(receiver);
+        }
+        if !self.foreign_member_required(trait_def, item) {
+            return None;
+        }
+        self.methods
+            .iter()
+            .find(|method| method.trait_def == Some(trait_def) && method.name == item)
+            .map(|method| method.receiver)
+    }
+
+    /// Whether a dependency's declaration of `trait_def` *requires* `item`: it
+    /// writes the name and provides no body for it, so the call that runs is an
+    /// impl's and that impl's row is what a dependent reaches. A member the
+    /// declaration gives a body is the declaration's own, and a call to one is
+    /// still refused by name — the same stated limit as its missing signature.
+    pub fn foreign_member_required(&self, trait_def: DefId, item: &str) -> bool {
+        let Some(decl) = self.trait_of(trait_def) else { return false };
+        let Some(members) = decl.foreign_members.as_ref() else { return false };
+        members.methods.iter().any(|name| name == item) && !members.provided.iter().any(|name| name == item)
     }
 
     /// What a subject yields under `IntoIterator`, for the shapes this build's `for`

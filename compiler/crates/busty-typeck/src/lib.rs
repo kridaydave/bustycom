@@ -17749,6 +17749,22 @@ self.is_place(base)
             );
             return Err(());
         }
+        // A dependency's declaration carries its members by name and not their
+        // signatures, so the bare spelling below has no row for this type to land
+        // in. The impl the written type names does — the row the method spelling
+        // already dispatches through — and each of this build's two dispatchers
+        // reads it: a member with a receiver is the call that writes the receiver
+        // as its first argument, and one without is the associated function.
+        if self.res.foreign_member_required(trait_def, item) {
+            if self.res.trait_member_receiver(self.store, trait_def, item).flatten().is_some() {
+                return self.check_trait_qualified_call(trait_def, item, callee_span, args, None, span).map(Some);
+            }
+            if let Some(self_ty) = self.ty_of(&payload.self_ty, callee_span) {
+                if let Some(call) = self.trait_item_call(self_ty, trait_def, item, args, span, callee_span)? {
+                    return Ok(Some(call));
+                }
+            }
+        }
         // The call is the bare spelling's: rustc resolves `<S as Trait>::f(…)` and
         // `S::f(…)` to one item, and every spelling this build answers for a type's
         // associated function — `i32::try_from(x)`, `Vec::new()`, an impl's own —
