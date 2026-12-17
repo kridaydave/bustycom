@@ -21014,9 +21014,46 @@ self.is_place(base)
                         (0, Some(written)) => Some(written),
                         _ => None,
                     };
+                    // A `Result` expectation names the payload one level in. The
+                    // place a `parse` goes is rarely the payload itself: `let v:
+                    // f64 = s.parse()?` and `…parse().unwrap()` both write their
+                    // width on the `Result`, and rustc settles the width from
+                    // there the same way this reads it back out.
+                    let named = named.and_then(|written| match self.res.decompose(written) {
+                        Some((template, args)) if template == prelude.result && args.len() == 2 => Some(args[0]),
+                        _ => Some(written),
+                    });
                     if let Some(written) = named {
                         let target = self.representative(written);
                         if !matches!(target, Ty::Int(_)) {
+                            // A float target is rustc's `FromStr` impl for the
+                            // width, and this build has no such impl to select:
+                            // the conversion is one exact decimal-to-binary
+                            // routine the prelude carries, told which width to
+                            // round into. Its body is the answer's own, so a
+                            // surface that spliced no text refuses by name rather
+                            // than answering an approximate number.
+                            if let Ty::Float(float) = target {
+                                let body = prelude.parse_float[float.parse_slot()];
+                                if body == 0 {
+                                    refusal(
+                                        self.diags,
+                                        span,
+                                        &format!("`{}::parse`, whose body the prelude did not register", float.name()),
+                                    );
+                                    return Err(());
+                                }
+                                let digits = self.coerce(span, Ty::Str, receiver_expr)?;
+                                let answer = self.res.app(
+                                    prelude.result,
+                                    vec![Ty::Float(float), Ty::Adt(prelude.parse_float_error)],
+                                );
+                                return Ok(TExpr {
+                                    ty: answer,
+                                    span,
+                                    kind: TExprKind::Call { callee: body, inst: Vec::new(), args: vec![digits] },
+                                });
+                            }
                             if let Some(method) = self.from_str_impl(target) {
                                 let inst = self.instance_of(&method, target, span);
                                 let sig = self.shape_of_sig(&method.sig, &inst);

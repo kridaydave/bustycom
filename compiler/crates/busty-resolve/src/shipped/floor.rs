@@ -170,6 +170,12 @@ const FLOOR_MIRRORS: &[(&str, &str, &[&str])] = &[
     // row is skipped when the text surface is not spliced, which is the same
     // condition under which the type does not exist.
     ("std::str", "core::num", &["ParseIntError"]),
+    // A float `parse`'s error is `core::num::ParseFloatError` in rustc and the
+    // text surface's here, so both of rustc's spellings name it: a crate that
+    // prints the reason writes `use std::num::ParseFloatError`, and one that
+    // matches on `core::num::…` writes the other.
+    ("std::str", "core::num", &["ParseFloatError"]),
+    ("std::str", "std::num", &["ParseFloatError"]),
     // `Utf8Error` is *declared* in `std::io` here and re-exported at `std::str`,
     // and the re-export is one of the imports this pass runs before — so the row
     // names the module that holds the item rather than the one that will.
