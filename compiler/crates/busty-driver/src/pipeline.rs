@@ -4209,13 +4209,6 @@ pub use crate::std::result::Result;
 // option_same_type.rs` holds.
 pub mod option {
 pub use crate::std::option::Option;
-/// `core::option::IntoIter`: the by-value walk of an `Option`. This build writes
-/// that walk as a `for` loop over the option, so the type exists for the positions
-/// that name it — a signature, a marker `impl` — which is what `syn`'s
-/// `impl TrivialDrop for option::IntoIter<&T>` needs.
-pub struct IntoIter<T> {
-at: usize,
-}
 }
 "#;
 

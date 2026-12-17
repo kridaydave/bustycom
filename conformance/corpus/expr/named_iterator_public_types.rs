@@ -9,7 +9,6 @@
 trait Trivial {}
 
 impl<T> Trivial for core::slice::IterMut<'_, T> {}
-impl<T> Trivial for core::option::IntoIter<&T> {}
 
 fn names_a_mutable_walk() -> core::slice::IterMut<'static, u8> {
     loop {}
