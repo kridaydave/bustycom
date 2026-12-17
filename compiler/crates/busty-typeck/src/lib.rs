@@ -26499,6 +26499,32 @@ self.is_place(base)
         Ok(TExpr { ty, span, kind: TExprKind::Move { place } })
     }
 
+    /// What a diagnostic calls the place `take_fields_out` moves out of, for a
+    /// caller that has the place rather than the expression it was read from: the
+    /// binding's own name and each field's, as `self.inner` is written. A shape
+    /// this cannot spell is named by its binding alone.
+    fn place_field_text(&self, place: &TPlace) -> String {
+        let base = self.locals[place.local as usize].name.clone();
+        let spelled = (|| {
+            let mut ty = self.locals[place.local as usize].ty;
+            let mut text = base.clone();
+            for projection in &place.projections {
+                match projection {
+                    TProjection::Field(index) => {
+                        let Ty::Adt(def) = self.representative(ty) else { return None };
+                        let field = self.res.adt(def)?.variants.first()?.fields.get(*index as usize)?.clone();
+                        text.push('.');
+                        text.push_str(&field.name.clone().unwrap_or_else(|| index.to_string()));
+                        ty = field.ty;
+                    }
+                    TProjection::Deref => return None,
+                }
+            }
+            Some(text)
+        })();
+        spelled.unwrap_or(base)
+    }
+
     /// `operand?`: the operand must be a `Result<T, E>`, and the expression's type
     /// is `T`. The error `E` is converted into the enclosing body's own with
     /// `From::from` — rustc's desugaring is `Err(From::from(e))` — when the two
@@ -29598,10 +29624,19 @@ self.is_place(base)
         // parameter, a field of an `Rc<Vec<T>>` — is walked as it stands. The
         // *written* type decides, because the checker reads a borrow through and
         // the checked receiver is the sequence in both shapes.
-        let written = self
-            .probe_rolled_back(|checked| checked.check_expr(receiver, None).map(|value| value.ty))
-            .map(|ty| self.representative(ty))
-            .unwrap_or(Ty::Unit);
+        //
+        // A place's type is asked of the place and not of a value read of it: a
+        // field behind `&self` (`self.inner` in `fn clone(&self)`) refused the
+        // value read with `E0507`, because a read of an owning field of a borrow
+        // *is* a move — but nothing here takes it, the walk borrows it. The
+        // refused probe left the type unknown, the copy fell back to walking the
+        // field by value, and that is the sentence the caller saw.
+        let written = match self.is_place(receiver) {
+            true => self.probe_rolled_back(|checked| checked.check_place(receiver).map(|(_, ty)| ty)),
+            false => self.probe_rolled_back(|checked| checked.check_expr(receiver, None).map(|value| value.ty)),
+        }
+        .map(|ty| self.representative(ty))
+        .unwrap_or(Ty::Unit);
         let walked = match matches!(written, Ty::Vec { .. } | Ty::Array { .. } | Ty::Slice { .. }) {
             true => ExprTree { span, kind: ExprKind::Ref { inner: Box::new(receiver.clone()), mutable: false } },
             false => receiver.clone(),

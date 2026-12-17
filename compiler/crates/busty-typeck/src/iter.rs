@@ -490,6 +490,25 @@ impl<'a> Checker<'a> {
         // point, so what arrives here is the chain spelling. A method of the same
         // name on the program's own type is not one of these, which is why the
         // refusal asks what the receiver is first.
+        // A sequence behind a counted handle — `self.inner.iter()` on an
+        // `Rc<Vec<T>>`, which is proc-macro2's `RcVec::iter` — is the value the
+        // handle's pointer word names: `(*rc).iter()`, read where the value lives
+        // rather than copied out of it. `iter` alone takes this door, because it
+        // is the one name the *sequence* declares: an adapter or a consumer
+        // (`r.count()`, `r.map(f)`) is an `Iterator` method, and an `Rc<Vec<T>>`
+        // is not an iterator — rustc's `E0599` is the right answer to those, and
+        // answering them as a walk over the pointee accepted programs rustc
+        // refuses. `into_iter()` is the same kind of name in the other direction:
+        // it is rustc's `E0507`, and a borrowed walk would hand `&T` where rustc
+        // refuses the program.
+        if name == "iter" {
+            if let Some((place, target)) = self.behind_smart_pointer(&receiver) {
+                if matches!(self.representative(target), Ty::Slice { .. } | Ty::Array { .. } | Ty::Vec { .. }) {
+                    let value = TExpr { ty: target, span, kind: TExprKind::Read { place } };
+                    return self.iter_value_call(value, name, written, args, span, expected);
+                }
+            }
+        }
         let sequence = matches!(
             self.representative(receiver.ty),
             Ty::Slice { .. } | Ty::Array { .. } | Ty::Vec { .. }
@@ -530,6 +549,21 @@ impl<'a> Checker<'a> {
                 let chain = Chain { source, item, steps: Vec::new(), prelude: Vec::new(), bound: None };
                 return self.apply_iter(name, chain, written, args, span, expected).map(Some);
             }
+        }
+        // `it.into_iter()` where `it` is an iterator: rustc's blanket
+        // `impl<I: Iterator> IntoIterator for I` answers the value itself, and that
+        // is the rule `Resolution::implements` already applies to the *bound*
+        // (`I: IntoIterator` holds of a type that is `Iterator`). The bound and the
+        // call are one rule and only the bound side was written, so proc-macro2's
+        // `Debug for IntoIter` — `f.debug_list().entries(self.clone())`, whose body
+        // asks `iterable.into_iter()` of its `I` — refused a method rustc has.
+        // Every sequence is answered above; what reaches here is a type whose own
+        // `Iterator` impl is the whole of it.
+        if name == "into_iter"
+            && !matches!(self.representative(receiver.ty), Ty::Slice { .. } | Ty::Array { .. } | Ty::Vec { .. })
+            && self.answers_into_iter(&receiver)
+        {
+            return Ok(Some(receiver));
         }
         let mut prelude = Vec::new();
         let chain = match name {
@@ -771,6 +805,19 @@ impl<'a> Checker<'a> {
                 let local = place.local;
                 self.move_out(local, span)?;
                 Some(TExpr { ty: Ty::Vec { elem }, span, kind: TExprKind::Local(local) })
+            }
+            // A vector that is a *field* of a place — `self.inner.into_iter()` in a
+            // method that takes `self` by value. A method's receiver is read without
+            // moving it (the method is not chosen yet), so what arrives here is a
+            // read of the field; the call's own receiver is by value, so the field is
+            // the thing that moves. `take_fields_out` is the pair `let v = self.inner;`
+            // lowers to — the read, then the cut that leaves the slot naming nothing,
+            // with the parent's glue stepping over it — and it refuses the shapes
+            // rustc refuses: a field behind a reference (`E0507`) and a field of a
+            // type with a `Drop` (`E0509`).
+            TExprKind::Read { place } if matches!(place.projections.first(), Some(TProjection::Field(_))) => {
+                let written = self.place_field_text(place);
+                Some(self.take_fields_out(&mut place.clone(), receiver.ty, &written, span)?)
             }
             // A vector this expression *builds* is nobody else's, so the walk takes
             // the value the expression answers with no binding to empty.
@@ -1038,6 +1085,40 @@ match name.as_str() {
         // than a second walk over endpoints the first call already answered.
         self.move_out(read.local, span)?;
         Ok(Some(Source::Range { start: field(start_field), end: field(end_field), inclusive: false, elem }))
+    }
+
+    /// Whether `ty` is one of rustc's iterators, which is what its blanket
+    /// `impl<I: Iterator> IntoIterator for I` makes an `IntoIterator`: the same
+    /// question, asked of the same rows, that a written `I: IntoIterator` bound is
+    /// answered by. A type with an `IntoIterator` impl of its own is *that* impl's
+    /// answer and must not be taken here — `for x in b` over a crate's own
+    /// `IntoIterator` walks `b.into_iter()`, not `b`.
+    fn answers_into_iter(&self, receiver: &TExpr) -> bool {
+        let Some(def) = self.res.traits.iter().find(|decl| decl.name == "Iterator").map(|decl| decl.def) else {
+            return false;
+        };
+        self.res.implements(&self.store, receiver.ty, def)
+    }
+
+    /// The place a counted handle's value lives at — `(*rc)` — when the receiver
+    /// is one and names storage of its own. The handle keeps its pointer in a
+    /// field (at the layout's index, which is not always nought), so the place is
+    /// that field and then the read through it. A handle this expression *builds*
+    /// (`Rc::new(vec![…]).iter()`) has no place: the view would borrow a value
+    /// whose only owner dies with the statement, which is why rustc refuses the
+    /// same shape at a `for` head.
+    fn behind_smart_pointer(&self, value: &TExpr) -> Option<(TPlace, Ty)> {
+        let (word, target) = self.smart_pointer_word(self.representative(value.ty))?;
+        let mut place = match &value.kind {
+            TExprKind::Local(local) => place(*local),
+            TExprKind::Read { place } => place.clone(),
+            _ => return None,
+        };
+        let (def, _) = self.decompose(self.representative(value.ty))?;
+        let slot = self.layout_index(def, 0, word)?;
+        place.projections.push(TProjection::Field(slot));
+        place.projections.push(TProjection::Deref);
+        Some((place, target))
     }
 
     /// A vector as a source: borrowed through a slice, so a chain never takes the
