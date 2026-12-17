@@ -666,6 +666,18 @@ fn fmt(&self, f: &mut Formatter) -> Result {
 f.write_str(self)
 }
 }
+/// `impl Debug for str`: rustc's own, and the row a `Debug` body reaches when
+/// it hands the formatter a `&str` it already holds — clap_builder's
+/// `Escape` writes `Debug::fmt(self.0, f)` with `self.0: &str`, so `Self` is
+/// `str` and the impl is the answer. Its body is `String`'s, because rustc's
+/// `str` impl and `String`'s forwarding one print the same quoted, escaped
+/// text; without the row the call was refused as `str: Debug` not satisfied.
+impl Debug for str {
+fn fmt(&self, f: &mut Formatter) -> Result {
+f.write_str_debug(self.as_bytes());
+Result::Ok(())
+}
+}
 // `fmt::Error` is an error type a program carries around: rustc derives
 // `Debug`, writes `Display` and implements `std::error::Error` for it, so a
 // trait whose supertrait is `Error` — every data format's own error trait is
