@@ -291,3 +291,47 @@ fn the_loader_expands_through_the_generated_entry_points() {
     assert_eq!(unknown.code, busty_macro_host::ErrorCode::NoSuchMacro);
     assert!(unknown.sentence().contains("Nope"), "{}", unknown.sentence());
 }
+
+/// A derive declared inside a module expands too: the `pub` wrapper the dispatcher
+/// calls is generated into the module the `#[proc_macro_derive]` function lives in,
+/// because that function is private as often as not and a root-level dispatcher
+/// cannot name it.
+#[test]
+fn a_derive_in_a_module_is_reached_through_its_own_module() {
+    let dir = scratch("module-derive");
+    let source = r#"
+extern crate proc_macro;
+
+use core::str::FromStr;
+use proc_macro::TokenStream;
+
+mod inner {
+    use core::str::FromStr;
+    use proc_macro::TokenStream;
+
+    #[proc_macro_derive(Deep)]
+    fn deep(_input: TokenStream) -> TokenStream {
+        TokenStream::from_str("fn main() { println!(\"deep\"); }").unwrap_or(TokenStream::new())
+    }
+}
+"#;
+    let (ok, stderr) = compile(&dir, "nested", source, &["--crate-type", "proc-macro"]);
+    assert!(ok, "a proc-macro crate with a derive in a module did not compile:\n{stderr}");
+    std::fs::write(dir.join("user.rs"), "#[derive(Deep)]\nstruct Greeter;\n").expect("the consumer");
+    let build = Command::new(bustc())
+        .current_dir(&dir)
+        .arg("--edition=2024")
+        .arg("--crate-name=user")
+        .arg("--crate-type=bin")
+        .arg("--extern")
+        .arg(format!("nested={}", dir.join("libnested.so").display()))
+        .arg("user.rs")
+        .arg("-o")
+        .arg("user")
+        .env("BUSTY_MACRO_HOST", host_binary())
+        .output()
+        .expect("bustc runs");
+    assert!(build.status.success(), "the consumer did not compile:\n{}", String::from_utf8_lossy(&build.stderr));
+    let run = Command::new(dir.join("user")).output().expect("the program runs");
+    assert_eq!(String::from_utf8_lossy(&run.stdout), "deep\n");
+}

@@ -9801,9 +9801,17 @@ fn proc_macro_expander_source(declared: &[ProcMacroDecl]) -> String {
         bad_input = crate::prelude::PROC_MACRO_BAD_INPUT,
     );
     for (index, decl) in declared.iter().enumerate() {
+        // The wrapper is in the derive's own module, so the call is written with the
+        // same path the wrapper was inserted at.
+        let mut invoke = String::from("crate");
+        for segment in &decl.module {
+            invoke.push_str("::");
+            invoke.push_str(segment);
+        }
+        invoke.push_str(&format!("::busty_proc_macro_invoke_{index}"));
         source.push_str(&format!(
             "    if busty_proc_macro_named(name_len, b\"{}\") {{\n        \
-                 let answer = format!(\"{{}}\", crate::busty_proc_macro_invoke_{index}(stream));\n        \
+                 let answer = format!(\"{{}}\", {invoke}(stream));\n        \
                  return busty_proc_macro_stow(&answer);\n    \
              }}\n",
             decl.name
