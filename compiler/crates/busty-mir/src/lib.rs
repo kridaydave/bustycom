@@ -3735,6 +3735,16 @@ impl Builder<'_> {
                     }
                 }
                 let place = Place { local: slot, projections: Vec::new() };
+                // A slot retyped as a slice (`let s: &[i64] = &[3, 9, 4];`): the
+                // slice's two words are made from the slot, as a bare `&arr` makes
+                // them, rather than borrowing the array thin.
+                if let (Ty::Slice { elem, .. }, Ty::Array { len, .. }) = (expr.ty, inner_ty) {
+                    if matches!(shape, busty_typeck::TempShape::Whole) {
+                        let made = self.temp(expr.ty);
+                        self.assign(made, Rvalue::MakeSlice { place, elem, len });
+                        return Ok(Operand::Copy(made));
+                    }
+                }
                 let temp = self.temp(expr.ty);
                 let borrowed = match shape {
                     busty_typeck::TempShape::Whole => Rvalue::Borrow(place),
