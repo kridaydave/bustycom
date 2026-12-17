@@ -142,11 +142,15 @@ fn main() {
     );
 }
 
+/// The item behind the path is a *function*, and this build now takes its
+/// address: `Mask::first_offset` is a method of the associated type the path
+/// settles to, so the item is a `fn(Mask) -> usize` and calling it prints what
+/// the impl returns. Before that, the whole shape was refused as "an associated
+/// function read as a value" — the wall `#1210` was allowed to leave standing.
 #[test]
-fn an_associated_function_used_as_a_value_is_refused_by_name() {
-    let stderr = refused(
-        "function",
-        r#"
+fn an_associated_function_used_as_a_value_is_its_address() {
+    let dir = scratch("function");
+    let built = build(&dir, "function.rs", r#"
 trait MoveMask: Copy { fn first_offset(self) -> usize; }
 trait CmpEq: Copy { type Mask: MoveMask; }
 trait Vector { type Eq: CmpEq; }
@@ -163,15 +167,13 @@ fn main() {
     let f = <<Wide as Vector>::Eq as CmpEq>::Mask::first_offset;
     println!("{}", f(WideMask));
 }
-"#,
-    );
-    assert!(stderr.contains("error[BUSTY002]"), "the shape is a named refusal: {stderr}");
-    assert!(
-        stderr.contains("<<Wide as Vector>::Eq as CmpEq>::Mask::first_offset"),
-        "the refusal quotes the path the program wrote: {stderr}"
-    );
-    assert!(
-        !stderr.contains("no associated function or constant named"),
-        "the function exists, so the refusal may not claim it does not: {stderr}"
+"#);
+    assert!(built.status.success(), "the method's address is a value: {}", String::from_utf8_lossy(&built.stderr));
+    let ran = Command::new(dir.join("function.rs.out")).output().expect("the program runs");
+    assert_eq!(
+        String::from_utf8_lossy(&ran.stdout),
+        "5\n",
+        "the item calls the impl's own body: {}",
+        String::from_utf8_lossy(&ran.stderr)
     );
 }

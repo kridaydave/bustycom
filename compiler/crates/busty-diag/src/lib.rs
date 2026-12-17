@@ -310,6 +310,9 @@ impl Code {
     pub const FRU_NOT_A_STRUCT: Code = Code("E0436");
     /// A field access on a type that has no such field.
     pub const NO_FIELD: Code = Code("E0609");
+    /// `x.method` where `method` is a method of `x`'s type: a method is not a
+    /// field, and its address is written `Type::method`.
+    pub const METHOD_AS_FIELD: Code = Code("E0615");
     /// A method call naming a method the self type does not have.
     pub const NO_METHOD: Code = Code("E0599");
     /// A `match` whose patterns do not cover every value.

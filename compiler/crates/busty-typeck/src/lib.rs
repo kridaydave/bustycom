@@ -8175,6 +8175,21 @@ impl<'a> Checker<'a> {
                 refusal(self.diags, span, "a field access through a user `Deref`");
                 return Err(());
             }
+            // A name that is a method of the type is rustc's E0615, not a missing
+            // field: `x.get` asks for a value and a method is not one — the
+            // address of a method is `S::get`, and a call here is `x.get()`.
+            let named = match field {
+                FieldName::Named(name) => Some(name.as_str()),
+                FieldName::Index(_) => None,
+            };
+            if let Some(name) = named.filter(|name| self.res.any_named(ty, name)) {
+                self.diags.error(
+                    Code::METHOD_AS_FIELD,
+                    span,
+                    format!("attempted to take value of method `{name}` on type `{}`", self.shown(ty)),
+                );
+                return Err(());
+            }
             self.diags.error(
                 Code::NO_FIELD,
                 span,
@@ -28611,6 +28626,88 @@ self.is_place(base)
         }
     }
 
+    /// A method read as a value: `S::get`, `<S as Get>::get`, and memchr's
+    /// `<<V as Vector>::Eq as CmpEq>::Mask::first_offset`. Its type is a function
+    /// item whose first parameter is the receiver the method declared, so
+    /// `S::get` for `fn get(&self)` is callable as `fn(&S) -> _` and passes
+    /// wherever that pointer is wanted.
+    ///
+    /// `Ok(None)` when no method of that name is on the type at all, so the
+    /// caller keeps its own sentence for a name that does not exist; `Err` when
+    /// one is there and this build will not take its address, with the reason
+    /// said. A method with type parameters — its own or its impl's — stands for
+    /// every instantiation, and one address cannot: rustc takes `S::<u8>::get`
+    /// because the turbofish names the instantiation, and a bare name is its
+    /// `E0283` rather than a value.
+    fn method_item_value(
+        &mut self,
+        self_ty: Ty,
+        trait_def: Option<DefId>,
+        name: &str,
+        written: &str,
+        span: Span,
+    ) -> Result<Option<TExpr>, ()> {
+        let mut candidates: Vec<busty_resolve::Method> = self
+            .res
+            .candidates(self_ty, name)
+            .into_iter()
+            .filter(|method| trait_def.is_none_or(|wanted| method.trait_def == Some(wanted)))
+            .filter(|method| self.res.method_visible(method, self.module))
+            .collect();
+        if candidates.is_empty() {
+            return Ok(None);
+        }
+        // An inherent method wins over a trait method of the same name, the rule
+        // a call follows. Two traits' methods leave the name ambiguous, and the
+        // caller's own refusal says so rather than picking one.
+        if let Some(inherent) = candidates.iter().position(|method| method.trait_def.is_none()) {
+            let inherent = candidates.swap_remove(inherent);
+            candidates = vec![inherent];
+        }
+        let [method] = candidates.as_slice() else { return Ok(None) };
+        // A method takes a receiver and an associated function does not; the
+        // refusal says which of the two the program wrote.
+        let what = match method.receiver.is_some() {
+            true => "a generic method",
+            false => "a generic associated function",
+        };
+        if !method.impl_params().is_empty() || !method.own_params().is_empty() {
+            refusal(
+                self.diags,
+                span,
+                &format!("{what} used as a value (`{written}`): its address is one instantiation's, and the written name has no type arguments to settle which"),
+            );
+            return Err(());
+        }
+        // A method an impl left out runs the trait's own body, shared by every
+        // implementing type: one address would be one `Self`'s body for all of
+        // them, so the value is the impl's method or nothing.
+        if method.provided.is_some() {
+            refusal(
+                self.diags,
+                span,
+                &format!("a method a trait provides, read as a value (`{written}`): no impl wrote this body, so one address cannot stand for the `Self` each call would use"),
+            );
+            return Err(());
+        }
+        Ok(Some(TExpr { ty: Ty::FnItem(method.def), span, kind: TExprKind::FnItem(method.def) }))
+    }
+
+    /// A function item in a position that wants a function pointer is the address
+    /// it already names, so the value is retyped rather than compared. The
+    /// position's own check is asked here because a qualified path answers from
+    /// inside the expression walk and never reaches the coercion at its end.
+    fn item_value_at(&mut self, item: TExpr, span: Span, expected: Option<Ty>) -> Result<TExpr, ()> {
+        let Some(want) = expected.map(|ty| self.representative(ty)) else { return Ok(item) };
+        if !matches!(want, Ty::FnPtr(_)) {
+            return Ok(item);
+        }
+        let TExprKind::FnItem(def) = &item.kind else { return Ok(item) };
+        self.pointer_admits_item(want, *def, span)?;
+        let inner = TExpr { ty: item.ty, span, ..item };
+        Ok(TExpr { ty: want, span, kind: TExprKind::CoerceFnPtr(Box::new(inner)) })
+    }
+
     /// The signature an expression of this type must have to be usable as a
     /// callable: a `fn(..)` type, or a parameter carrying an `Fn(..)` bound.
     fn expected_sig(&self, ty: Ty) -> Option<FnSig> {
@@ -35957,6 +36054,13 @@ self.function_item_of(segments)
                 let found = match self.assoc_const_read(current, item_trait, name, &written, span)? {
                     Some(found) => found,
                     None => {
+                        // A method is a value: `<<V as Vector>::Eq as CmpEq>::
+                        // Mask::first_offset` is the address of the one method
+                        // the settled type's impl declares, whose first
+                        // parameter is the receiver.
+                        if let Some(item) = self.method_item_value(current, item_trait, name, &written, span)? {
+                            return self.item_value_at(item, span, expected);
+                        }
                         // A name that is a function of the type is rustc's
                         // function item, which this build has no value for
                         // through a trait: it is refused by name rather than
@@ -36200,12 +36304,21 @@ self.function_item_of(segments)
                                     && self.res.params(method.def).is_empty()
                                     && self.res.method_visible(method, self.module)
                                 {
-                                    return Ok(TExpr {
+                                    let item = TExpr {
                                         ty: Ty::FnItem(method.def),
                                         span,
                                         kind: TExprKind::FnItem(method.def),
-                                    });
+                                    };
+                                    return self.item_value_at(item, span, expected);
                                 }
+                            }
+                            // `Point::take` is a *method*: its address is a
+                            // function whose first parameter is the receiver
+                            // the method declared, so `S::get` is a
+                            // `fn(&S) -> _` and `S::into_inner` a `fn(S) -> _`.
+                            let written = format!("{def}::{name}");
+                            if let Some(item) = self.method_item_value(path_ty, None, &name, &written, span)? {
+                                return self.item_value_at(item, span, expected);
                             }
                             refusal(self.diags, span, &format!("using `{def}::{name}` as a value (a function pointer)"));
                             return Err(());
