@@ -8065,11 +8065,24 @@ impl<'a> Checker<'a> {
     /// boundary `char` instead of comparing bytes. `None` when the argument is
     /// not a closure — a `char` or a `&str` is `pattern_arg`'s.
     fn pattern_pred(&mut self, arg: &ExprTree, span: Span) -> Result<Option<TExpr>, ()> {
+        let want = Ty::FnPtr(self.store.intern_fn_ptr(FnSig { unsafety: false, params: vec![Ty::Char], ret: Ty::Bool }));
+        // A named predicate — `s.contains(is_space)`, a function this crate
+        // wrote — is the same callable a closure is: a `fn(char) -> bool` value,
+        // which `coerce` writes from the item. Anything that is not one keeps
+        // the string-pattern path below, so this asks the question rather than
+        // demanding an answer.
+        if let ExprKind::Path(_) | ExprKind::MethodCall(_) = &arg.kind {
+            let value = self.check_expr(arg, None)?;
+            if matches!(self.representative(value.ty), Ty::FnPtr(_) | Ty::FnItem(_) | Ty::Closure(_)) {
+                let pred = self.coerce(span, want, value)?;
+                return Ok(Some(pred));
+            }
+            return Ok(None);
+        }
         let ExprKind::Closure(payload) = &arg.kind else {
             return Ok(None);
         };
         let ClosureExpr { params, body, by_move, ret } = &**payload;
-        let want = Ty::FnPtr(self.store.intern_fn_ptr(FnSig { unsafety: false, params: vec![Ty::Char], ret: Ty::Bool }));
         // The signature is the hint `Pattern`'s bound gives the closure's
         // parameter, checked the way a call argument's is — but by `check_closure`
         // directly, because a closure that captured something is still a `Pattern`
@@ -17500,6 +17513,45 @@ self.is_place(base)
                     let ty = self.expect(span, borrowed, hint)?;
                     return Ok(TExpr { ty, span, kind: TExprKind::OsStrFromBytes { bytes: Box::new(bytes), pointee } });
                 }
+            }
+        }
+        // `char::is_whitespace(c)` and the rest of the classes in their
+        // associated-function form: rustc declares every class on the scalar
+        // itself, and the method form is the table this build already lowers —
+        // the call is that table read with its argument as the receiver, so a
+        // program that writes `char::is_whitespace(c)` (or hands the call to a
+        // predicate position) answers what `c.is_whitespace()` answers.
+        // The ASCII classes are declared `&self` by rustc (`char::is_ascii_digit`
+        // is `fn(&char) -> bool`), so they are not this arm's: taking a `char`
+        // there would accept a call rustc refuses.
+        if args.len() == 1 && self.representative(self_ty) == Ty::Char && !item.starts_with("is_ascii_") {
+            let ranges = char_class(item).or_else(|| match item {
+                "is_control" => Some(&[(0x0, 0x1f), (0x7f, 0x9f)][..]),
+                _ => None,
+            });
+            if let Some(ranges) = ranges {
+                let value = self.check_expr(&args[0], Some(Ty::Char))?;
+                let value = self.coerce(span, Ty::Char, value)?;
+                return Ok(self.char_in_ranges(value, span, ranges));
+            }
+            // `is_alphanumeric`, `is_lowercase` and `is_uppercase` are the three
+            // classes that are a property table rather than a range list, and
+            // the floor's own predicates answer them: the call is the same call
+            // the method form makes, with its argument as the receiver.
+            let callee = match item {
+                "is_lowercase" => self.res.builtins.char_is_lower,
+                "is_uppercase" => self.res.builtins.char_is_upper,
+                "is_alphanumeric" => self.res.builtins.char_is_alphanumeric,
+                _ => None,
+            };
+            if let Some(callee) = callee {
+                let value = self.check_expr(&args[0], Some(Ty::Char))?;
+                let value = self.coerce(span, Ty::Char, value)?;
+                return Ok(TExpr {
+                    ty: Ty::Bool,
+                    span,
+                    kind: TExprKind::Call { callee, inst: Vec::new(), args: vec![value] },
+                });
             }
         }
         // `char::from_u32(x)`: a scalar value out of a number, `None` outside
