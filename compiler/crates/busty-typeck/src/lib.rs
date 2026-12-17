@@ -1592,6 +1592,10 @@ pub enum TPat {
 pub struct VariantField {
     pub slot: u32,
     pub local: LocalId,
+    /// The field's own type, which is what a test of it reads: `local` holds the
+    /// type the binding mode lends it, and a field behind a reference binds a
+    /// borrow while its test compares the value the borrow names.
+    pub ty: Ty,
     pub inner: Box<TPat>,
     pub covers_all: bool,
 }
@@ -2951,7 +2955,9 @@ fn pattern_takes_a_borrow(pattern: &PatTree) -> bool {
         PatTree::Binding { by_ref, .. } => by_ref.is_some(),
         PatTree::At { by_ref, pattern, .. } => by_ref.is_some() || pattern_takes_a_borrow(pattern),
         PatTree::Reference { pattern, .. } => pattern_takes_a_borrow(pattern),
-        PatTree::Range { lo, hi, .. } => pattern_takes_a_borrow(lo) || pattern_takes_a_borrow(hi),
+        PatTree::Range { lo, hi, .. } => {
+            lo.as_deref().is_some_and(pattern_takes_a_borrow) || hi.as_deref().is_some_and(pattern_takes_a_borrow)
+        }
         PatTree::Variant { args, .. } | PatTree::Tuple { elems: args, .. } | PatTree::Slice { elems: args, .. } => {
             args.iter().any(pattern_takes_a_borrow)
         }
@@ -2972,13 +2978,35 @@ fn pattern_borrows_mutably(pattern: &PatTree) -> bool {
         PatTree::Binding { by_ref, .. } => *by_ref == Some(true),
         PatTree::At { by_ref, pattern, .. } => *by_ref == Some(true) || pattern_borrows_mutably(pattern),
         PatTree::Reference { pattern, .. } => pattern_borrows_mutably(pattern),
-        PatTree::Range { lo, hi, .. } => pattern_borrows_mutably(lo) || pattern_borrows_mutably(hi),
+        PatTree::Range { lo, hi, .. } => {
+            lo.as_deref().is_some_and(pattern_borrows_mutably) || hi.as_deref().is_some_and(pattern_borrows_mutably)
+        }
         PatTree::Variant { args, .. } | PatTree::Tuple { elems: args, .. } | PatTree::Slice { elems: args, .. } => {
             args.iter().any(pattern_borrows_mutably)
         }
         PatTree::Struct { fields, .. } => fields.iter().any(|(_, field)| pattern_borrows_mutably(field)),
         PatTree::Or { alternatives, .. } => alternatives.iter().any(pattern_borrows_mutably),
         PatTree::Wild | PatTree::Literal(_) | PatTree::Unsupported { .. } => false,
+    }
+}
+
+/// Where a pattern is written: the span a diagnostic about the pattern as a whole
+/// is reported at. A range carries its own, a `&` pattern its own, and the rest
+/// take the outermost span they hold.
+fn pattern_span(pattern: &PatTree) -> Span {
+    match pattern {
+        PatTree::Wild => Span::DUMMY,
+        PatTree::Binding { span, .. }
+        | PatTree::At { span, .. }
+        | PatTree::Range { span, .. }
+        | PatTree::Slice { span, .. }
+        | PatTree::Struct { path_span: span, .. }
+        | PatTree::Tuple { span, .. }
+        | PatTree::Reference { span, .. }
+        | PatTree::Or { span, .. }
+        | PatTree::Unsupported { span, .. }
+        | PatTree::Variant { path_span: span, .. } => *span,
+        PatTree::Literal(expr) => expr.span,
     }
 }
 
@@ -31546,11 +31574,59 @@ self.is_place(base)
             untyped: false,
         });
         let local = (self.locals.len() - 1) as LocalId;
-        let inner = self.check_pattern(arg, held_ty, held_ty, local, held_mode, None);
+        // The pattern is tested against the field's own type and binds the type
+        // the mode gives: `Hit { n: b'0'..=b'7' }` over a `&Hit` compares a `u8`
+        // where the field is, and `Hit { n }` binds the `&u8` the mode lends it.
+        // MIR matches the field in place, so a scrutinee type naming the borrow
+        // would make the pattern dereference the field itself.
+        let inner = self.check_pattern(arg, ty, held_ty, local, held_mode, None);
         self.pattern_scrutinee = before_scrutinee;
         let inner = inner?;
-        let covers_all = covers_every_value(self.res, self.store, &inner, held_ty);
-        Ok(VariantField { slot, local, inner: Box::new(inner), covers_all })
+        let covers_all = covers_every_value(self.res, self.store, &inner, ty);
+        Ok(VariantField { slot, local, ty, inner: Box::new(inner), covers_all })
+    }
+
+    /// One reference layer this pattern reads through, and whether it is a
+    /// `&mut`, for rustc's default binding mode.
+    ///
+    /// rustc peels for every pattern that cannot match a reference as written — a
+    /// literal, a range, a variant, a tuple, a struct, a slice, a box, an
+    /// or-pattern — and not for a `_`, a binding, an `@` name or a written `&`:
+    /// those match the reference itself, which is why `Some(ref x)` over an
+    /// `Option<&u8>` binds `x: &&u8` and `Some(&b)` wants a payload that already
+    /// is a reference. [`pattern_layers`](busty_store::Store::pattern_layers) is
+    /// the same walk the scrutinee is peeled with, so a view a pattern may not
+    /// match through (`&str`, a `&Vec<T>`'s buffer) keeps its own answer here.
+    ///
+    /// The chain has to end at a scalar: a range or a literal compares one value,
+    /// and a layer is read into a local the inner pattern matches. A pointee that
+    /// owns a buffer is a copy out of a borrow, and a structure (`&Point`,
+    /// `&Option<T>`) has its own lowering for matching fields where they are —
+    /// both keep whatever this build answered before the peel, which is a refusal
+    /// and never a wrong answer.
+    fn ergonomic_scrutinee(&self, pattern: &PatTree, scrutinee_ty: Ty) -> Option<(Ty, bool)> {
+        match pattern {
+            PatTree::Wild
+            | PatTree::Binding { .. }
+            | PatTree::At { .. }
+            | PatTree::Reference { .. }
+            | PatTree::Unsupported { .. } => return None,
+            _ => {}
+        }
+        let layers = self.store.pattern_layers(self.representative(scrutinee_ty));
+        let layer = *layers.first()?;
+        // A scalar is the whole of what this peel exists for: a range or a literal
+        // compares one value, and the outermost layer is read into a local the
+        // inner pattern matches, one layer per turn. A pointee that owns a buffer
+        // is a copy out of a borrow, and a structure (`&Point`, `&Option<T>`) is a
+        // shape that has its own lowering for matching fields where they are —
+        // both keep whatever this build answered before the peel, which is a
+        // refusal and never a wrong answer. What the chain ends at decides, so
+        // `&&u8` peels twice and a `&String` behind one more reference does not.
+        match self.representative(layers.last()?.ty) {
+            Ty::Int(_) | Ty::Char | Ty::Bool => Some((self.representative(layer.ty), layer.mutable)),
+            _ => None,
+        }
     }
 
     fn check_pattern(
@@ -31562,6 +31638,33 @@ self.is_place(base)
         mode: BindMode,
         known_len: Option<u64>,
     ) -> Result<TPat, ()> {
+        // rustc's default binding mode, one layer at a time: a pattern that cannot
+        // match a reference as written reads it through, so `Some(b'0'..=b'7')`
+        // over an `Option<&u8>` compares the byte the option names and `&&u8`
+        // takes two peels. `check_match` already peels the scrutinee's own layers
+        // before the first pattern; this peels the layer that a *field*, a payload
+        // or a tuple element is a reference by, which is where a range pattern
+        // written inside a variant arm meets one.
+        if let Some((pointee, mutable)) = self.ergonomic_scrutinee(pattern, scrutinee_ty) {
+            self.locals.push(LocalDecl {
+                name: String::new(),
+                ty: pointee,
+                mutable: false,
+                param: false,
+                span: pattern_span(pattern),
+                scope: *self.scopes.last().unwrap_or(&0),
+                moved: false,
+                moved_paths: Vec::new(),
+                init: true,
+                assigned: true,
+                untyped: false,
+            });
+            let local = (self.locals.len() - 1) as LocalId;
+            let inner_mode = mode.and(BindMode::of(mutable));
+            let inner = self.check_pattern(pattern, pointee, pointee, local, inner_mode, known_len)?;
+            let covers_all = covers_every_value(self.res, self.store, &inner, pointee);
+            return Ok(TPat::RefDeref { local, inner: Box::new(inner), covers_all });
+        }
         match pattern {
             PatTree::Wild => Ok(TPat::Wild),
             PatTree::Unsupported { what, span } => {
@@ -31915,6 +32018,21 @@ self.is_place(base)
             // test is a pair of comparisons. Only the literal ends are read here —
             // a bound that names a constant is a pattern this build does not type.
             PatTree::Range { lo, hi, inclusive, span } => {
+                // `0..=` promises an end and names none: rustc's `E0586` asks for
+                // `0..`, and the range it describes has no upper bound to test.
+                if hi.is_none() && *inclusive {
+                    self.diags.error(Code::INCLUSIVE_RANGE_NO_END, *span, "inclusive range with no end");
+                    return Err(());
+                }
+                // A range's bounds are scalars: rustc answers a string bound with
+                // its own code before it looks at the scrutinee at all.
+                let text_bound = |pat: &Option<Box<PatTree>>| {
+                    matches!(pat.as_deref(), Some(PatTree::Literal(ExprTree { kind: ExprKind::Str(_), .. })))
+                };
+                if text_bound(lo) || text_bound(hi) {
+                    self.diags.error(Code::RANGE_NOT_NUMERIC, *span, "only `char` and numeric types are allowed in range patterns");
+                    return Err(());
+                }
                 let end = |_this: &Self, pat: &PatTree| -> Option<i128> {
                     match pat {
                         PatTree::Literal(ExprTree { kind: ExprKind::Int { value, .. }, .. }) => Some(value.get()),
@@ -31922,27 +32040,43 @@ self.is_place(base)
                         _ => None,
                     }
                 };
-                let Some(low) = end(self, lo) else {
-                    refusal(
-                        self.diags,
-                        *span,
-                        "a range pattern whose lower bound is not a literal (this build reads `0..=9`, `-1..=1` and `'a'..='z'`)",
-                    );
-                    return Err(());
+                // An end that is absent is the type's own first or last value:
+                // `0..`, `..=b'7'` and `..b'7'` name one bound each, and the test
+                // the other end makes is against the extreme the type has.
+                let low_written = match lo {
+                    None => None,
+                    Some(lo) => match end(self, lo) {
+                        Some(value) => Some(value),
+                        None => {
+                            refusal(
+                                self.diags,
+                                *span,
+                                "a range pattern whose lower bound is not a literal (this build reads `0..=9`, `-1..=1` and `'a'..='z'`)",
+                            );
+                            return Err(());
+                        }
+                    },
                 };
-                let Some(high) = end(self, hi) else {
-                    refusal(
-                        self.diags,
-                        *span,
-                        "a range pattern whose upper bound is not a literal (this build reads `0..=9`, `-1..=1` and `'a'..='z'`)",
-                    );
-                    return Err(());
+                let high_written = match hi {
+                    None => None,
+                    Some(hi) => match end(self, hi) {
+                        Some(value) => Some(value),
+                        None => {
+                            refusal(
+                                self.diags,
+                                *span,
+                                "a range pattern whose upper bound is not a literal (this build reads `0..=9`, `-1..=1` and `'a'..='z'`)",
+                            );
+                            return Err(());
+                        }
+                    },
                 };
                 // rustc settles an open scrutinee by the bounds' own type: a
                 // character range is a `char`, an integer one falls back with the
                 // literal's width as any other integer pattern does.
-                let char_bounds = matches!(&**lo, PatTree::Literal(ExprTree { kind: ExprKind::Char(_), .. }))
-                    || matches!(&**hi, PatTree::Literal(ExprTree { kind: ExprKind::Char(_), .. }));
+                let is_char =
+                    |pat: &Option<Box<PatTree>>| matches!(pat.as_deref(), Some(PatTree::Literal(ExprTree { kind: ExprKind::Char(_), .. })));
+                let char_bounds = is_char(lo) || is_char(hi);
                 if char_bounds {
                     self.unify(scrutinee_ty, Ty::Char);
                 }
@@ -31952,8 +32086,19 @@ self.is_place(base)
                     // An open integer settles later, and the lint that checks a
                     // settled type's literals reads the bounds out of the pattern.
                     Ty::IntVar(_) => (i128::MIN, i128::MAX),
+                    // A range against a type with no scalar to compare is rustc's
+                    // mismatch: "expected `Option<u8>`, found integer", the same
+                    // shape a literal pattern against that type gives.
                     other => {
-                        refusal(self.diags, *span, &format!("a range pattern against `{}`", self.shown(other)));
+                        let found = match char_bounds {
+                            true => "`char`",
+                            false => "integer",
+                        };
+                        self.diags.error(
+                            Code::TYPE_MISMATCH,
+                            *span,
+                            format!("mismatched types: expected `{}`, found {found}", self.shown(other)),
+                        );
                         return Err(());
                     }
                 };
@@ -31965,7 +32110,7 @@ self.is_place(base)
                     );
                     return Err(());
                 }
-                for bound in [low, high] {
+                for bound in [low_written, high_written].into_iter().flatten() {
                     if bound < min || bound > max {
                         self.diags.error(
                             Code::LITERAL_OUT_OF_RANGE,
@@ -31975,11 +32120,16 @@ self.is_place(base)
                         return Err(());
                     }
                 }
+                let low = low_written.unwrap_or(min);
+                let high = high_written.unwrap_or(max);
                 if low > high {
                     self.diags.error(Code::RANGE_BOUND_ORDER, *span, "lower bound for range pattern must be less than or equal to upper bound");
                     return Err(());
                 }
-                Ok(TPat::IntRange { lo: low, hi: high, inclusive: *inclusive, span: *span })
+                // `0..` has no upper end to exclude: the absent end is the last
+                // value the type has, so the range is inclusive there whatever
+                // `..` was written.
+                Ok(TPat::IntRange { lo: low, hi: high, inclusive: *inclusive || high_written.is_none(), span: *span })
             }
             PatTree::Variant { path, path_span, args, parens, rest } => {
                 let name = path.last().cloned().unwrap_or_default();
