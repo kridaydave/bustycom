@@ -16853,6 +16853,35 @@ self.is_place(base)
         Lookup::Found(chosen, inst)
     }
 
+    /// The argument list this body's `where` clause gave `trait_def` on the type a
+    /// receiver holds, when the receiver is one of the body's own type parameters
+    /// or the type one settled to. `fn f<B: Borrow<str>>` promises the instantiation
+    /// its call will supply, and that promise is the answer to a call whose two impl
+    /// candidates are one trait at two argument lists.
+    fn receiver_bound_args(&mut self, ty: Ty, trait_def: DefId) -> Option<Vec<Ty>> {
+        let ty = self.representative(ty);
+        let index = match ty {
+            Ty::Param(index) => Some(index),
+            Ty::ParamRef { index, .. } => Some(index),
+            _ => None,
+        };
+        let written: Vec<Ty> = {
+            let params = self.res.params(self.param_owner);
+            let param = match index {
+                Some(index) => params.get(index as usize)?,
+                None => params
+                    .iter()
+                    .enumerate()
+                    .find(|(index, _)| self.subst.get(*index).is_some_and(|settled| self.representative(*settled) == ty))
+                    .map(|(_, param)| param)?,
+            };
+            let (_, args) = self.res.param_bounds(param).into_iter().find(|(bound, _)| *bound == trait_def)?;
+            args.to_vec()
+        };
+        let subst = self.subst.clone();
+        Some(written.into_iter().map(|arg| self.res.subst_shape(&mut self.store, arg, &subst)).collect())
+    }
+
     /// The one generic trait that provides every candidate `name` on `ty`, when
     /// those candidates differ only in the type arguments they were implemented at.
     fn one_generic_trait_at_args(&self, ty: Ty, name: &str) -> Option<DefId> {
@@ -21293,6 +21322,20 @@ self.is_place(base)
                                 let method = picked.expect("one matching return");
                                 let inst = self.instance_of(&method, base_ty, span);
                                 break (method, inst, base_ty);
+                            }
+                        }
+                    }
+                    // The receiver itself may promise the instantiation: `fn
+                    // f<B: Borrow<str>>` asks `Borrow<str>` of whatever `B` became,
+                    // and rustc's probe prefers that where-clause over every impl.
+                    // The body is checked per instantiation, so the bound's own
+                    // argument list is read through `subst`.
+                    if let Some(trait_def) = self.one_generic_trait_at_args(base_ty, name) {
+                        if let Some(want) = self.receiver_bound_args(base_ty, trait_def) {
+                            if let Some((method, inst)) = self.res.method_at_trait_args(&self.store, base_ty, trait_def, name, &want) {
+                                if fitting.iter().any(|candidate| candidate.def == method.def) {
+                                    break (method, inst, base_ty);
+                                }
                             }
                         }
                     }

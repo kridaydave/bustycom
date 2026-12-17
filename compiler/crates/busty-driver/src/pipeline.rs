@@ -4808,18 +4808,18 @@ fn clone_into(&self, target: &mut String) {
 *target = String::from(self);
 }
 }
-/// `impl ToOwned for String`: rustc's answer is `Self`, and the value it
-/// writes is this build's `String` copy — which is what a `String` already
-/// is, one owned buffer. It stays in this module rather than in a block of
-/// its own: the demand closure reads calls, and `self.clone()` is a method
-/// call on a named receiver, so this body no longer turns the scalar rows on
-/// for a crate that cannot reach it.
-impl ToOwned for String {
-type Owned = String;
-fn to_owned(&self) -> String {
+/// `impl<T: Clone> ToOwned for T`: rustc's blanket impl, and the only one for
+/// sized types — `impl ToOwned for String` would overlap it. It is what makes
+/// `x.to_owned()` on any `Clone` value answer the value's own type: a `&u8`
+/// owns a `u8`, a `&String` owns a `String`, and a `&T` in a body bounded by
+/// `T: Clone` owns whatever the instantiation supplied. The body is the clone
+/// this build already lowers for every type it clones.
+impl<T: Clone> ToOwned for T {
+type Owned = T;
+fn to_owned(&self) -> T {
 self.clone()
 }
-fn clone_into(&self, target: &mut String) {
+fn clone_into(&self, target: &mut T) {
 *target = self.clone();
 }
 }

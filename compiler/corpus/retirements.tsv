@@ -42,3 +42,4 @@ compiler/corpus/refusals/sync_rwlock_read_refused.rs	compiler/corpus/src/bin/syn
 compiler/corpus/refusals/sync_rwlock_write_refused.rs	compiler/corpus/src/bin/sync_rwlock.rs
 compiler/corpus/refusals/derive_clone_nested_container.rs	compiler/corpus/src/bin/p_derive_nested_container.rs
 compiler/corpus/refusals/std_slice_from_raw_parts.rs	compiler/corpus/src/bin/p_slice_from_raw_parts.rs
+compiler/corpus/refusals/generic_trait_two_arguments.rs	compiler/corpus/src/bin/p_generic_trait_bound_selects_impl.rs

@@ -4070,7 +4070,9 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
             // IntoIterator` desugars to that call. A crate that declares its *own*
             // `trait IntoIterator` is a different def outside the floor and is not in
             // scope until it is imported, exactly as before.
-            if prelude_trait_name(&declared.name) && self.is_floor(self.module_of(trait_def)) {
+            if prelude_trait_name(&declared.name)
+                && (self.is_floor(self.module_of(trait_def)) || self.in_alloc_crate(store, self.module_of(trait_def)))
+            {
                 return true;
             }
         }
@@ -4084,6 +4086,24 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
                 return true;
             }
             module = row.parent.and_then(|parent| self.modules.get(parent));
+        }
+        false
+    }
+
+    /// Whether `module` is the shipped `alloc` surface — `__busty_alloc_crate` — or
+    /// sits inside it. That fragment is spliced for a crate that names something it
+    /// holds and is reached through the `std` re-exports, so `mark_floor` never
+    /// walks it: a prelude trait declared there (`ToOwned`, `ToString`) would
+    /// otherwise need an import rustc does not, while the same trait declared in
+    /// `core` or `std` needs none.
+    fn in_alloc_crate(&self, store: &Store, module: ModuleId) -> bool {
+        let Some(root) = self.child_module(store, CRATE_ROOT, "__busty_alloc_crate") else { return false };
+        let mut at = Some(module);
+        while let Some(id) = at {
+            if id == root {
+                return true;
+            }
+            at = self.module(id).parent;
         }
         false
     }
@@ -4321,6 +4341,35 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
             };
             let inst: Vec<Ty> = binds.into_iter().map(|bind| bind.unwrap_or(Ty::Unit)).collect();
             return Some((method.def, inst));
+        }
+        None
+    }
+
+    /// The method `name` of `trait_def` on `ty` whose impl header wrote `want` as
+    /// the trait's own arguments, with the instantiation to call it at.
+    ///
+    /// A `where` clause on one of a body's type parameters names one instantiation
+    /// — `B: Borrow<str>` — and rustc's probe prefers that candidate over every
+    /// impl. Where two impls of one trait are both candidates for a receiver
+    /// (`impl Borrow<str> for String` beside the blanket `impl<T> Borrow<T> for T`)
+    /// this is what picks between them.
+    pub fn method_at_trait_args(&self, store: &Store, ty: Ty, trait_def: DefId, name: &str, want: &[Ty]) -> Option<(Method, Vec<Ty>)> {
+        let ty = ty_matched(self, ty);
+        for header in self.impls_of(trait_def) {
+            if header.trait_args().len() != want.len() {
+                continue;
+            }
+            let Some(mut binds) = self.header_binds(header, ty) else { continue };
+            if !self.trait_args_match(store, header.trait_args(), want, &mut binds, &[]) {
+                continue;
+            }
+            let Some(method) = self.methods.iter().find(|method| {
+                method.trait_def == Some(trait_def) && method.name == name && method.impl_def == header.def
+            }) else {
+                continue;
+            };
+            let inst: Vec<Ty> = binds.into_iter().map(|bind| bind.unwrap_or(Ty::Unit)).collect();
+            return Some((method.clone(), inst));
         }
         None
     }
@@ -13520,13 +13569,27 @@ fn apply_bound(
                 let scope = Scope::plain(all, self_ty);
                 let mut concrete = Vec::with_capacity(args.len().max(expected));
                 let mut read = true;
-                for arg in args {
+                // The positions the declaration relaxed with `?Sized`, read the
+                // same way an `impl` header reads them: `B: Borrow<str>` is the
+                // unsized pointee, not the `&str` view the same word names
+                // elsewhere, and a bound that recorded the view asked
+                // `String: Borrow<&str>` of the only impl that answers it.
+                let relaxed: Vec<bool> = res
+                    .params(def)
+                    .iter()
+                    .skip(1)
+                    .map(|param| param.markers.iter().any(|marker| marker == "?Sized"))
+                    .collect();
+                for (index, arg) in args.iter().enumerate() {
                     // A bare `str` as a bound argument (`T: AsRef<str>`) is the
-                    // `&str` view this build spells `Ty::Str`: unsized as a
-                    // value, nameable as an argument, exactly as rustc allows
-                    // the type argument.
+                    // trait's own argument: the pointee where the declaration
+                    // relaxed it with `?Sized`, and the `&str` view this build
+                    // spells `Ty::Str` where it did not.
                     if matches!(arg, TySrc::Str) {
-                        concrete.push(Ty::Str);
+                        concrete.push(match relaxed.get(index).copied().unwrap_or(false) {
+                            true => Ty::StrPointee,
+                            false => Ty::Str,
+                        });
                         continue;
                     }
                     let what = format!("a type argument of the bound `{name}`");
