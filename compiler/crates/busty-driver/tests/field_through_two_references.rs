@@ -137,3 +137,83 @@ fn the_llvm_text_arm_reads_the_same_fields() {
     assert_eq!(run(&dir), EXPECTED, "the LLVM text arm printed the wrong fields");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The same read where the pointee is a *generic instantiation*: `&&Pair<i64>`.
+///
+/// `&T` goes through one function, `busty_resolve::referenced`, and it answered a
+/// reference-valued argument two ways — the written `&&Pair<i64>` as the thin `RefTo`
+/// row it is, and `&(&value)` as `PrimRef` over an `ElemTy::RefTo` row, because the
+/// value's own type had already settled to a generic application. Two spellings of
+/// one word, and no arm decided the pair, so the call refused `E0308 expected
+/// &&Pair, found &{ref}` on a program rustc runs.
+const GENERIC: &str = r#"struct Pair<T> {
+    first: T,
+    second: T,
+}
+
+struct Inner {
+    x: u64,
+}
+
+fn second(p: &&Pair<i64>) -> i64 {
+    (**p).second
+}
+
+fn first_of_inner(p: &&Pair<Inner>) -> u64 {
+    (**p).first.x
+}
+
+fn main() {
+    let g = Pair { first: 10i64, second: 20i64 };
+    let r = &g;
+    let rr = &r;
+    println!("{}", second(rr));
+
+    let h = Pair { first: Inner { x: 11 }, second: Inner { x: 21 } };
+    let hr = &h;
+    let hrr = &hr;
+    println!("{}", first_of_inner(hrr));
+}
+"#;
+
+const GENERIC_EXPECTED: &str = "20\n11\n";
+
+fn build_generic(dir: &std::path::Path, backend: Option<&str>) -> (bool, String) {
+    let file = dir.join("main.rs");
+    std::fs::write(&file, GENERIC).expect("the program");
+    let out = dir.join("out");
+    std::fs::create_dir_all(&out).expect("an output directory");
+    let mut command = Command::new(bustc());
+    command
+        .args(["--crate-name", "probe", "--edition=2021", "--crate-type", "bin", "--emit=link"])
+        .arg("--out-dir")
+        .arg(&out)
+        .arg(&file);
+    if let Some(backend) = backend {
+        command.env("BUSTY_BACKEND", backend);
+    }
+    let built = command.output().expect("bustc runs");
+    (built.status.success(), String::from_utf8_lossy(&built.stderr).into_owned())
+}
+
+#[test]
+fn a_field_two_references_behind_a_generic_reads_the_field_its_pattern_names() {
+    let dir = scratch("generic-native");
+    let (ok, stderr) = build_generic(&dir, None);
+    assert!(ok, "the native backend refused the program:\n{stderr}");
+    assert_eq!(run(&dir), GENERIC_EXPECTED, "the native backend printed the wrong fields");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_llvm_text_arm_reads_the_generic_fields() {
+    let dir = scratch("generic-llvm");
+    let (ok, stderr) = build_generic(&dir, Some("llvm"));
+    if !ok && (stderr.contains("no LLVM IR assembler found") || stderr.contains("the `llvm` feature")) {
+        eprintln!("no LLVM assembler on this host, so the LLVM backend's text was not exercised:\n{stderr}");
+        return;
+    }
+    assert!(ok, "the LLVM text arm refused the program:\n{stderr}");
+    assert_eq!(run(&dir), GENERIC_EXPECTED, "the LLVM text arm printed the wrong fields");
+    let _ = std::fs::remove_dir_all(&dir);
+}
