@@ -13498,6 +13498,19 @@ self.is_place(base)
             if type_args.is_empty() {
                 return true;
             }
+            // A binding is not an item: rustc refuses type arguments on one with its
+            // own `E0109`, and the sentence this build wrote before named the surface
+            // it lacked rather than what the program did.
+            if let [name] = callee {
+                if checker.lookup_local(name).is_some() {
+                    checker.diags.error(
+                        Code::TYPE_ARGS_ON_A_LOCAL,
+                        at,
+                        "type arguments are not allowed on local variable".to_owned(),
+                    );
+                    return false;
+                }
+            }
             let written = type_args.iter().map(TySrc::describe).collect::<Vec<_>>().join(", ");
             checker.diags.error(
                 Code::UNSUPPORTED,
@@ -14468,6 +14481,67 @@ self.is_place(base)
         }
         let inst: Vec<Ty> = inst.iter().map(|ty| self.settled(*ty)).collect();
         self.instantiate_checked(def, &inst, span)
+    }
+
+    /// A turbofish where the name is not a generic function: rustc's `E0109` for a
+    /// binding, its `E0107` for a plain function, and this build's refusal by name
+    /// for anything else a path can name — a variant, a constant, `None`.
+    ///
+    /// A path is read at more than one door: the value arm, the place a borrow or a
+    /// write goes to, and a formatting argument. A guard at one of them leaves the
+    /// others accepting `let f = 3;` then `&f::<u8>` or `println!("{}", f::<u8>)`
+    /// with the written types dropped on the floor, which is a program rustc
+    /// refuses (E0109) answering `3` — so the rule is written once and asked at
+    /// each door.
+    fn refuse_written_type_args(&mut self, segments: &[String], written: &[TySrc], span: Span) -> Result<(), ()> {
+        if written.is_empty() {
+            return Ok(());
+        }
+        // `None::<T>` is the built-in option's empty value at the payload the
+        // turbofish names: a variant, not a function, and a spelling rustc accepts.
+        // Its own arm answers it, so it is not a name to refuse here.
+        if segments.len() == 1
+            && segments[0] == "None"
+            && self.res.lookup_value(self.store, self.module, "None").is_none()
+        {
+            return Ok(());
+        }
+        let name = segments.last().cloned().unwrap_or_default();
+        if segments.len() == 1 && self.lookup_local(&name).is_some() {
+            self.diags.error(
+                Code::TYPE_ARGS_ON_A_LOCAL,
+                span,
+                "type arguments are not allowed on local variable".to_owned(),
+            );
+            return Err(());
+        }
+        if let Some(def) = self.try_value_path(segments, span) {
+            if self.res.adt(def).is_none() && self.res.sig(def).is_some() {
+                if self.res.params(def).is_empty() {
+                    self.diags.error(
+                        Code::GENERIC_ARGS,
+                        span,
+                        format!(
+                            "function takes 0 generic arguments but {} generic argument{} {} supplied",
+                            written.len(),
+                            if written.len() == 1 { "" } else { "s" },
+                            if written.len() == 1 { "was" } else { "were" }
+                        ),
+                    );
+                    return Err(());
+                }
+                return Ok(());
+            }
+        }
+        refusal(
+            self.diags,
+            span,
+            &format!(
+                "the path `{}::<…>` (type arguments where the name is not a generic function)",
+                segments.join("::")
+            ),
+        );
+        Err(())
     }
 
     /// Whether a call is one of the constructors this build reads itself rather
@@ -18102,6 +18176,10 @@ self.is_place(base)
     fn check_format_arg_inner(&mut self, expr: &ExprTree) -> Result<TExpr, ()> {
         if let ExprKind::Path(payload) = &expr.kind {
             let segments = &payload.segments;
+            // A formatting argument borrows the binding it names without going
+            // through the value arm: `println!("{}", f::<u8>)` is the fourth door a
+            // turbofish reaches a local through.
+            self.refuse_written_type_args(segments, &payload.type_args, expr.span)?;
             if segments.len() == 1 {
                 if let Some(local) = self.lookup_local(&segments[0]) {
                     // The argument is borrowed, not moved — but a binding that gave
@@ -31097,6 +31175,34 @@ self.is_place(base)
     }
 
     /// `None`: its payload's type is the expected option's.
+    /// `None::<T>`: the empty option at the payload the turbofish names. The
+    /// written argument is the element, so it is the place it is used that it has
+    /// to agree with; a count other than the one parameter the option declares is
+    /// rustc's E0107.
+    fn check_none_written(&mut self, written: &[TySrc], expected: Option<Ty>, span: Span) -> Result<TExpr, ()> {
+        if written.len() != 1 {
+            self.diags.error(
+                Code::GENERIC_ARGS,
+                span,
+                format!(
+                    "enum takes 1 generic argument but {} generic argument{} {} supplied",
+                    written.len(),
+                    if written.len() == 1 { "" } else { "s" },
+                    if written.len() == 1 { "was" } else { "were" }
+                ),
+            );
+            return Err(());
+        }
+        let Some(elem_ty) = self.ty_of(&written[0], span) else { return Err(()) };
+        let Some(elem) = ElemTy::of(self.store, self.representative(elem_ty)) else {
+            refusal(self.diags, span, &format!("an `Option` of a `{}`", self.shown(elem_ty)));
+            return Err(());
+        };
+        let none = TExpr { ty: Ty::Option { elem }, span, kind: TExprKind::None { elem } };
+        let ty = self.expect(span, none.ty, expected)?;
+        Ok(TExpr { ty, ..none })
+    }
+
     fn check_none(&mut self, expected: Option<Ty>, span: Span) -> Result<TExpr, ()> {
         if let Some(open @ (Ty::GenVar(_) | Ty::IntVar(_) | Ty::FloatVar(_))) = expected.map(|ty| self.representative(ty)) {
             let payload_ty = self.fresh_var(false);
@@ -31494,6 +31600,10 @@ self.is_place(base)
     fn check_place(&mut self, expr: &ExprTree) -> Result<(TPlace, Ty), ()> {
         if let ExprKind::Path(payload) = &expr.kind {
             let segments = &payload.segments;
+            // A turbofish names an instantiation, and an instantiation is not a
+            // place: `&f::<u8>` and `f::<u8> = 3` read the binding here rather than
+            // through the value arm, which is why the rule is asked at this door too.
+            self.refuse_written_type_args(segments, &payload.type_args, expr.span)?;
             if let Some((_, local)) = self.qualified_consts.iter().find(|(seen, _)| seen == segments) {
                 let ty = self.locals[*local as usize].ty;
                 return Ok((TPlace { local: *local, projections: Vec::new() }, ty));
@@ -37740,37 +37850,20 @@ self.function_item_of(segments)
                 // `let f = 3; f::<u8>` (rustc's E0109) and `None::<u8>` at an
                 // `Option<String>` (its E0308). One rule, ahead of every arm below
                 // that would otherwise answer without it.
-                if !type_args.is_empty() {
-                    let generic = match segments.len() {
-                        1 => {
-                            let name = &segments[0];
-                            self.lookup_local(name).is_none()
-                                && self
-                                    .lookup_value(name)
-                                    .is_some_and(|def| self.res.sig(def).is_some() && !self.res.params(def).is_empty())
-                        }
-                        _ => self
-                            .try_value_path(segments, span)
-                            .is_some_and(|def| self.res.sig(def).is_some() && !self.res.params(def).is_empty()),
-                    };
-                    if !generic {
-                        refusal(
-                            self.diags,
-                            span,
-                            &format!(
-                                "the path `{}::<…>` (type arguments where the name is not a generic function)",
-                                segments.join("::")
-                            ),
-                        );
-                        return Err(());
-                    }
-                }
+                self.refuse_written_type_args(segments, type_args, span)?;
                 // `None` is the built-in option's other constructor, and its
                 // payload's type is the expected one's.
                 if segments.len() == 1
                     && segments[0] == "None"
                     && self.res.lookup_value(self.store, self.module, "None").is_none()
                 {
+                    // `None::<T>` is the empty option at the payload the turbofish
+                    // names, so the place it is used is what it has to agree with:
+                    // `let x: Option<String> = None::<u8>` is rustc's E0308, not a
+                    // name this build could not find.
+                    if !type_args.is_empty() {
+                        return self.check_none_written(type_args, expected, span);
+                    }
                     return self.check_none(expected, span);
                 }
                 if segments.len() > 1 {
