@@ -45,11 +45,22 @@ import argparse
 import json
 import sys
 
+import conformance
+
 # The prefixes of the two rules `--write` is the answer to: `record_covers_corpus` and
 # `reference_problems`, both in scripts/conformance.py. `harness/tests/test_derive_admit.py`
 # builds each message from that module and requires this file to admit it, so a rule
 # reworded on the other side fails there instead of turning into a silent refusal here.
 MINE = ("the corpus at ", "the reference compiler here is ")
+
+# The third rule is a sentence with the case's path in front of it, so it is matched on
+# its tail instead of its prefix: a `refuse` row that passes now. `--write` is the answer
+# here too — `promote_outgrown` rewrites the case file from the observation the run took —
+# and refusing it was the last leg of the cycle that kept every cut from running: master's
+# `selftest` went red on the outgrown row, the writer declined the red tree for it, and the
+# row could only be promoted by the writer. The tail is imported rather than copied, so
+# this file cannot drift from the rule it recognises.
+MINE_TAIL = conformance.promotion_reason("").lstrip()
 
 
 def admit(document):
@@ -63,7 +74,8 @@ def admit(document):
                        "the record does not name — an absent or empty record cannot tell the record "
                        "drift this writer repairs from a tree that is red"]
     refused = [str(problem) for problem in problems
-               if not any(str(problem).startswith(prefix) for prefix in MINE)]
+               if not any(str(problem).startswith(prefix) for prefix in MINE)
+               and not str(problem).endswith(MINE_TAIL)]
     if refused:
         return False, refused
     return True, [str(problem) for problem in problems]
