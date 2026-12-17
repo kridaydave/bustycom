@@ -407,10 +407,11 @@ jobs:
           # declares the box dead: what the box is doing is asked of the queue from
           # `PROBE_AFTER` on, and a box that is working passes there. 240 s on the image so
           # the hosted runner is not held for a verdict the queue already gave, and so a box
-          # that is really gone is named in four minutes rather than in twenty; 120 s on the
-          # box, where the budget is a runner rather than a minute and a free runner answers
-          # in seconds.
-          WATCH_S: ${{ runner.environment == 'self-hosted' && '120' || '240' }}
+          # that is really gone is named in four minutes rather than in twenty. The step
+          # shortens it to 120 s on the box, where the budget is a runner rather than a
+          # minute and a free runner answers in seconds; the literal stays here so the
+          # window a reader finds is the one the image uses.
+          WATCH_S: '240'
           # Whether this job is standing on the host it watches. Every verdict it reaches
           # is then a notice: a preflight on the box cannot be the alarm for the box, and a
           # runner held to make that point is one the lanes it watches do not get.
@@ -461,6 +462,12 @@ jobs:
           # here so a caller that leaves it out (the step's own test does) gets the hosted
           # shape, which is the one that must not weaken.
           WATCH_ON_BOX=${WATCH_ON_BOX:-0}
+          # The same window, told what a runner costs. On the image a held minute is a minute;
+          # on the box it is a third of the fleet, and a box that is answering answers in
+          # seconds (`build` here is picked up 6 s after dispatch).
+          if [ "$WATCH_ON_BOX" = "1" ] && [ "$WATCH_S" -gt 120 ]; then
+            WATCH_S=120
+          fi
           # Which lanes this job is about, asked of the run rather than kept in a string.
           #
           # A hand-written list is a second copy of the routing decision, and it drifts in

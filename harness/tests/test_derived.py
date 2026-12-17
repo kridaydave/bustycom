@@ -1798,21 +1798,33 @@ class SelfHostedLaneTest(unittest.TestCase):
     subject, and the trunk keeps the image because a landing's or the nightly's verdict must
     not need a laptop awake.
 
+    Round five, on 17 Dec, is the same measurement a third time and it is why `selftest`,
+    `in-process` and `preflight` are on the anchor: fifteen pull-request runs queued
+    `selftest` on the image between 09:20Z and 10:10Z and not one started, while the box's
+    three runners reported `busy=false` and served the same runs' `build` in 34-92 s. The two
+    reasons that had kept those lanes on the image were re-measured on the box rather than
+    inherited: it carries LLVM 23.1.3's development headers and selects the LLVM backend
+    under `BUSTY_BACKEND=llvm`, and its harness image test is green six times out of six at
+    load 6.2-7.2. `memory` is the lane that cannot move, and it is the only one left on the
+    graded anchor.
+
     What this class reads out of the workflow, in the currency a reader can check: that the
     lane anchor resolves to the box for a pull request and the image otherwise, that no other
-    lane names a non-hosted label, that the two lanes whose *subject* is
-    the host keep their own anchor, and that `preflight` derives the lanes it watches from
+    lane names a non-hosted label, that the one lane whose *subject* is
+    the host keeps its own anchor, and that `preflight` derives the lanes it watches from
     the labels a run actually asked for instead of a list that can drift, holding the run
     open past `SLOW_S` when the label answers everybody but it.
     """
 
-    GRADED = ("in-process", "memory", "selftest")
+    GRADED = ("memory",)
     ANCHOR = "pr-lane-runner"
     GRADED_ANCHOR = "graded-runner"
-    # The lanes whose every instrument is a function of the tree. `selftest` is deliberately
-    # not one of them: one of its harness tests reads the running process's own image pages,
-    # so its verdict is a host reading and it takes the graded anchor.
-    LANES = ("build", "refuse-freshness")
+    # The lanes whose every instrument is a function of the tree. `selftest` joined them at
+    # round five on its own measurement, and `preflight` is here because a watchdog that
+    # stands on the pool it watches makes the queue worse: on 17 Dec eight of them sat
+    # queued behind the lanes they were reporting on, each holding a hosted slot when it
+    # finally started.
+    LANES = ("build", "refuse-freshness", "preflight", "selftest", "in-process")
 
     def read(self, path):
         with open(os.path.join(ROOT, path), encoding="utf-8") as f:
@@ -1890,19 +1902,18 @@ class SelfHostedLaneTest(unittest.TestCase):
                                                      self.GRADED_ANCHOR))
 
     def test_the_lanes_the_machine_is_the_subject_of_keep_their_own_anchor(self):
-        """`in-process` needs LLVM 23's headers; `memory` grades a number; `selftest` reads pages.
+        """`memory` grades a number, and it is the one lane no idle box can take.
 
-        Every reason is in the workflow, not in a run's history. The `llvm` feature links
-        LLVM 23's development headers, which the box does not have — no `--features llvm`
-        build there has been green. `memory` ran there — 503-614 s — and the row it produced
-        is the problem: the 10x block is a claim about a host class, and the same binary read
-        9.82x on a busy box and 10.46x on a quiet one. Those minutes bought a weaker number,
-        which is worse than no number. `selftest` is here for its narrowest instrument: one
-        harness test reads the running process's own image pages and windows and asserts on
-        them, so on a contended box its verdict stops being about the tree — run 49833200241
-        failed that one test of 1021 with the compiler lane and the corpus (2003 cases, 0
-        failed) green. `selftest` also keeps saying what it needs from a host, so the next box
-        without valgrind fails by naming the tool.
+        The reason is in the workflow, not in a run's history. `memory` ran on the box —
+        503-614 s — and the row it produced is the problem: the 10x block is a claim about a
+        host class, and the same binary read 9.82x on a busy box and 10.46x on a quiet one.
+        Those minutes bought a weaker number, which is worse than no number.
+
+        The two lanes that were here for host reasons are not any more, and each left on a
+        measurement rather than a preference: the box carries LLVM 23's development headers
+        and builds and selects the LLVM backend, and its harness image test is green six
+        times out of six at load 6.2-7.2. A host that stops being a host for a reason is a
+        host the lane should leave.
         """
         jobs = self.jobs()
         for name in self.GRADED:
@@ -1915,7 +1926,8 @@ class SelfHostedLaneTest(unittest.TestCase):
                          "this machine cannot produce a comparable reading for")
         text = self.read(".github/workflows/busty.yml")
         self.assertIn("development headers", text,
-                      "the workflow no longer says why `in-process` cannot use the box")
+                      "the workflow no longer names the headers the LLVM arm links, so the next "
+                      "runner without them fails as a codegen bug in the pull request")
         self.assertIn("graded class", text,
                       "the workflow no longer says why `memory` is not a candidate for the box: "
                       "a ratio measured on a laptop is a different claim")
