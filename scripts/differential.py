@@ -35,7 +35,12 @@ Four comparisons, each of which cost a defect:
            would have called it a pass.
 
 The command line of each arm is as close to the same as the two compilers allow:
-`bustc prog.rs -o prog` and `rustc -C overflow-checks=off prog.rs -o prog`. Both
+`bustc --edition 2021 prog.rs -o prog` and
+`rustc --edition 2021 -C overflow-checks=off prog.rs -o prog`. The edition is named on
+both arms because the two compilers do not default to the same one -- `rustc` 1.99 is
+2015 and this build is 2021 -- and a program whose meaning turns on the edition
+(`array.into_iter()`, for one) otherwise reads as a divergence of the program rather
+than as a difference between two languages. Both
 link through the system `cc` in process (`bustc` itself, never a hand `cc` of
 the object alone -- that object has no `main`, and a hand link reports
 `undefined reference` that reads as a codegen bug). `overflow-checks=off` is
@@ -69,6 +74,12 @@ import sys
 import tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+# The one edition both arms are compiled at. It is written down rather than left
+# to each compiler's default because those defaults differ: `rustc` 1.99 is 2015
+# and this build is 2021, and an unstated edition makes an edition-sensitive
+# program read as a divergence of the program instead of a difference between two
+# languages. 2021 is what a `bustc` user gets when they pass nothing.
+EDITION = "2021"
 RELEASE_BUSTC = os.path.join(ROOT, "compiler", "target", "release", "bustc")
 PROBE = os.path.join(ROOT, "compiler", "probe")
 
@@ -614,12 +625,24 @@ def main():
 
     compiler = {
         "bustc": args.bustc,
-        # The same work on both sides: one source, one output, and the one
-        # documented gap (this build wraps where debug rustc panics) turned off
-        # so that it cannot wear a divergence's shape.
-        "bustc_args": [],
+        # The same work on both sides: one source, one output, one edition, and
+        # the one documented gap (this build wraps where debug rustc panics)
+        # turned off so that it cannot wear a divergence's shape.
+        #
+        # The edition has to be written down. Both compilers default to their
+        # own: `rustc` 1.99 is 2015 and this build is 2021, so an unstated
+        # edition compares two languages and reports the difference as a
+        # divergence of the program. `array.into_iter()` is the shape that
+        # teaches it: 2015 resolves it through `&[T]`, which borrows and drops
+        # at the end of the block, and 2021 consumes the array, which drops
+        # each binding at the end of its own turn -- so one program prints
+        # `own p, drop p, own q, drop q` under one arm and `own p, own q,
+        # drop p, drop q` under the other, with nothing wrong on either side.
+        # 2021 is the edition written here because it is the one this build
+        # defaults to, so every program's meaning is what a `bustc` user gets.
+        "bustc_args": ["--edition", EDITION],
         "rustc": args.rustc,
-        "rustc_args": ["-C", "overflow-checks=off"],
+        "rustc_args": ["--edition", EDITION, "-C", "overflow-checks=off"],
     }
 
     divergences, compared, observations = [], 0, {}
