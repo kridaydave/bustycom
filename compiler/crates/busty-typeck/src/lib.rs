@@ -566,6 +566,11 @@ pub enum TExprKind {
     /// buffer first when it is full. The same three words a `Vec` is.
     StringPushStr { base: TPlace, value: Box<TExpr> },
     StringPushChar { base: TPlace, value: Box<TExpr> },
+    /// `words[0].push_str(t)` / `words[0].push(c)`: the same two words appended
+    /// where the element sits. An indexed element is not a place this build
+    /// projects into, so the three words are reached through the element's own
+    /// address — bounds-checked as a read is — rather than through a place.
+    StringPushAtIndex { base: TPlace, index: Box<TExpr>, value: Box<TExpr>, ch: bool },
     /// `s.insert(at, c)`: the bytes from `at` moved right by the scalar's width
     /// and the scalar encoded into the hole. `at` is a byte offset that must be
     /// a character boundary; the check is the code generator's, because it is a
@@ -739,6 +744,13 @@ pub enum TExprKind {
     /// `s.starts_with(p)` / `ends_with(p)` / `contains(p)`: a byte-wise test
     /// over the `&str`'s bytes. `kind` is 0, 1, 2 respectively.
     StrTest { base: Box<TExpr>, pat: Box<TExpr>, kind: u8 },
+    /// The same three tests where the pattern is a predicate rather than text:
+    /// rustc's `P: Pattern` is implemented for any `FnMut(char) -> bool`, so
+    /// `s.starts_with(|c| …)` asks the closure about the boundary char instead of
+    /// comparing bytes. `kind` is 0, 1, 2 as above; `pred` is the function
+    /// pointer a non-capturing closure coerces to, or the closure value itself
+    /// when it captured something — both are the bound rustc's `Pattern` takes.
+    StrTestBy { base: Box<TExpr>, pred: Box<TExpr>, kind: u8 },
     /// `v.extend(o)`: every element of `o` pushed onto `v`.
     VecExtend { base: TPlace, other: Box<TExpr> },
     /// `v.sort()`: the live elements bubble-sorted in place (primitive order).
@@ -809,7 +821,7 @@ pub enum TExprKind {
     /// `d.iter()`: a borrow of the ring, which a `for` loop walks front to back.
     DequeIter { deque: TPlace, deque_ty: Ty },
     /// `for v in &deque { body }`: one turn per element, front to back.
-    ForDeque { var: LocalId, deque: Box<TExpr>, label: Option<String>, body: TBlock },
+    ForDeque { var: LocalId, deque: Box<TExpr>, label: Option<String>, body: TBlock, by_value: bool },
     /// `s.insert(v)`: `true` when the value was not there.
     BTreeSetInsert { set: TPlace, set_ty: Ty, elem: Box<TExpr> },
     /// `s.contains(&v)`.
@@ -1672,6 +1684,21 @@ impl BindMode {
     }
 }
 
+impl PatternScrutinee {
+    /// The same answer for a scrutinee whose temporary the lowering keeps alive
+    /// past the pattern's bindings: a `match`, `if let` or `while let` scrutinee is
+    /// materialised by `lower_match` into a local whose drop is deferred to the end
+    /// of the statement, after the arms have run. `Temporary` is the answer for a
+    /// storage that dies where the statement's *value* is produced; promoted here it
+    /// names storage that outlives the arm, so a `ref` into it is not refused.
+    fn deferred(self) -> Self {
+        match self {
+            PatternScrutinee::Temporary => PatternScrutinee::Deferred,
+            other => other,
+        }
+    }
+}
+
 /// What an explicit `ref mut` binding may borrow, read off the scrutinee the
 /// pattern is matched against.
 ///
@@ -1697,7 +1724,19 @@ enum PatternScrutinee {
     /// borrow of it does not outlive that statement, so the binding would name
     /// freed storage; keeping the temporary alive for the binding's scope is a
     /// lifetime rule this build does not have yet.
+    ///
+    /// A `let` statement's temporary is this one: MIR releases it where the
+    /// pattern has finished binding, so a `ref` binding into it would name freed
+    /// storage.
     Temporary,
+    /// A value with no place behind it whose storage MIR keeps alive past the
+    /// pattern's bindings: a `match`, `if let` or `while let` scrutinee, which
+    /// `lower_match` materialises into a local and hands to
+    /// [`Lowering::defer_temp_drop`] so the statement's end releases it *after* the
+    /// arms have run — rustc's rule for a scrutinee temporary. A `ref` binding into
+    /// it is a borrow of storage that outlives the arm, which is why this is not
+    /// [`PatternScrutinee::Temporary`].
+    Deferred,
     /// A field read out of the scrutinee into a local of its own, which is how a
     /// pattern with structure inside a field is matched. The local is a copy, so a
     /// `&mut` into it would name the copy and a write through the binding would
@@ -2456,6 +2495,11 @@ fn shift_expr(expr: &mut TExpr) {
             shift_place(base);
             shift_expr(value);
         }
+        TExprKind::StringPushAtIndex { base, index, value, .. } => {
+            shift_place(base);
+            shift_expr(index);
+            shift_expr(value);
+        }
         TExprKind::StringInsert { base, at, value } => {
             shift_place(base);
             shift_expr(at);
@@ -2601,7 +2645,7 @@ fn shift_expr(expr: &mut TExpr) {
             shift_expr(additional);
         }
         TExprKind::DequeIter { deque, .. } => shift_place(deque),
-        TExprKind::ForDeque { label: _, var, deque, body } => {
+        TExprKind::ForDeque { label: _, var, deque, body, .. } => {
             shift_local(var);
             shift_expr(deque);
             shift_block(body);
@@ -2642,6 +2686,7 @@ fn shift_expr(expr: &mut TExpr) {
         }
         TExprKind::StrTrim { base, .. } | TExprKind::CowIntoOwned(base) => shift_expr(base),
         TExprKind::StrTest { base, pat, .. } => { shift_expr(base); shift_expr(pat); }
+        TExprKind::StrTestBy { base, pred, .. } => { shift_expr(base); shift_expr(pred); }
         TExprKind::VecExtend { base, other } => { shift_place(base); shift_expr(other); }
         TExprKind::VecSort { base, .. } => shift_place(base),
         TExprKind::StrReplace { base, from, to } => {
@@ -3502,6 +3547,28 @@ fn refusal(diags: &mut Diags, span: Span, what: &str) {
     diags.error(Code::UNSUPPORTED, span, format!("{what} is not implemented in this build"));
 }
 
+/// A generic function read as a value where nothing names the instantiation. rustc
+/// defers the decision to a later use and answers `cannot infer type of the type
+/// parameter` (E0283) when none comes; this build settles every use at the
+/// expression that reads it, so the sentence is rustc's and the parameter it names
+/// is the one nothing pinned.
+fn refusal_unpinned(diags: &mut Diags, span: Span, name: &str, params: &[String]) {
+    let subject = match params {
+        [one] => format!("type of the type parameter `{one}`"),
+        many => {
+            let list: Vec<String> = many.iter().map(|param| format!("`{param}`")).collect();
+            format!("type of the type parameters {}", list.join(", "))
+        }
+    };
+    diags.error(
+        Code::CANNOT_INFER_FN_PARAM,
+        span,
+        format!(
+            "type annotations needed: cannot infer {subject} declared on the function `{name}`, which is read here as a value — one address is one instantiation's, so the expected type has to name it"
+        ),
+    );
+}
+
 /// The `core::fmt` trait a spec's type character names, as `rustc` spells it in a
 /// diagnostic: `{:x}` of an `f64` is `the trait bound `f64: LowerHex` is not
 /// satisfied`.
@@ -3966,6 +4033,11 @@ struct Checker<'a> {
     /// there. Without the split, `let a = r; let b = r;` compiled into two live
     /// `&mut` naming one place.
     reborrow_read: bool,
+    /// The signature a call's `Fn(..)` bound gives the argument being checked.
+    /// The parameter's own type is still an open variable at that point, so the
+    /// bound is the only place a generic function named as the argument can read
+    /// the instantiation it stands for: `map(twice)` is `twice::<Item>`.
+    fn_item_hint: Option<FnSig>,
     /// Every read of a by-value type parameter that declares no `Copy`, as the
     /// binding it reads and the span it is read at. The span is what keeps one
     /// occurrence counted once: a single read is walked more than once by this
@@ -4718,6 +4790,7 @@ impl<'a> Checker<'a> {
             bound_failure: None,
             no_move: false,
             reborrow_read: false,
+            fn_item_hint: None,
             param_reads: Vec::new(),
             suppress_borrow_note: false,
             guard_bindings: Vec::new(),
@@ -7525,6 +7598,30 @@ impl<'a> Checker<'a> {
         })
     }
 
+    /// The pattern a `str` method's `P: Pattern` position names as a *predicate*
+    /// rather than as text: rustc implements `Pattern` for any
+    /// `FnMut(char) -> bool`, so `s.starts_with(|c| …)` asks a closure about the
+    /// boundary `char` instead of comparing bytes. `None` when the argument is
+    /// not a closure — a `char` or a `&str` is `pattern_arg`'s.
+    fn pattern_pred(&mut self, arg: &ExprTree, span: Span) -> Result<Option<TExpr>, ()> {
+        let ExprKind::Closure(payload) = &arg.kind else {
+            return Ok(None);
+        };
+        let ClosureExpr { params, body, by_move, ret } = &**payload;
+        let want = Ty::FnPtr(self.store.intern_fn_ptr(FnSig { unsafety: false, params: vec![Ty::Char], ret: Ty::Bool }));
+        // The signature is the hint `Pattern`'s bound gives the closure's
+        // parameter, checked the way a call argument's is — but by `check_closure`
+        // directly, because a closure that captured something is still a `Pattern`
+        // and asking `check_expr` for a function pointer would refuse it.
+        let hint = self.expected_sig(want);
+        let closure = self.check_closure(arg.span, params, body, *by_move, ret, hint.as_ref())?;
+        if !self.captures_nothing(closure.ty) {
+            return Ok(Some(closure));
+        }
+        let pred = self.coerce(span, want, closure)?;
+        Ok(Some(pred))
+    }
+
     /// The pattern a `str` method's `P: Pattern` position names, as the `&str`
     /// the byte kernels below compare: rustc's `strip_prefix`, `strip_suffix`,
     /// `starts_with`, `ends_with`, `contains` and `find` take a `char` as well as
@@ -8171,6 +8268,16 @@ impl<'a> Checker<'a> {
     /// and its type, with the type's own instantiation substituted in.
     fn field_of(&mut self, ty: Ty, field: &FieldName, span: Span) -> Result<(u32, Ty), ()> {
         self.field_of_in(ty, field, span, true)
+    }
+
+    /// Whether a type's own declaration carries a field — the question rustc's
+    /// field autoderef asks of each layer before it peels one. A type that is not
+    /// a struct or a union answers `false`, which is what makes a reference a
+    /// layer to peel rather than a place to stop at.
+    fn ty_declares_field(&self, ty: Ty, field: &FieldName) -> bool {
+        let Some((def, _)) = self.decompose(self.representative(ty)) else { return false };
+        let Some(adt) = self.adt(def) else { return false };
+        matches!(adt.kind, AdtKind::Struct | AdtKind::Union) && adt.field_index(0, field).is_some()
     }
 
     /// One field a write names. A union field is the same place either way, but
@@ -10220,6 +10327,15 @@ self.is_place(base)
     fn comparable_by_impl(&self, left: Ty, right: Ty) -> bool {
         let left = self.representative(left);
         let right = self.representative(right);
+        // A `Cow` of bytes is admitted for every pair it can be one side of, and
+        // the pair table lives in `comparison_call`: rustc has `PartialEq` between
+        // two `Cow<[u8]>` and between one and the `&[u8]` it views, and no impl for
+        // the reverse or for a text or scalar on the other side, which is `E0277`
+        // and not "the operator does not apply". A crate's own
+        // `impl PartialEq<Cow<[u8]>> for MyType` is the impl lookup's, below.
+        if (self.cow_bytes(left) || self.cow_bytes(right)) && !self.operand_impl_exists(left, right) {
+            return true;
+        }
         match (left, right) {
             (Ty::Str, Ty::Str) | (Ty::Str, Ty::String) | (Ty::String, Ty::Str) | (Ty::String, Ty::String) => true,
             // Two slices of a byte-comparable element are compared by their bytes,
@@ -10345,12 +10461,76 @@ self.is_place(base)
     ) -> Option<Result<(Ty, TExprKind), ()>> {
         let left_ty = self.representative(left.ty());
         let right_ty = self.representative(right.ty());
+        // A `Cow<[u8]>` compares with another `Cow<[u8]>` and with the `&[u8]` it
+        // views. The answer is the byte run whichever half of the `Cow` is live,
+        // which is the walk a slice pair takes: two words, and `memcmp` under a
+        // length check. Where rustc's table has no impl — the reverse
+        // `&[u8] == Cow<[u8]>`, a text on the other side, a scalar — the code is
+        // its `E0277` and the sentence is this build's; where rustc does have one
+        // this build cannot answer yet (`Vec<u8>`, a fixed array of bytes, a
+        // `Cow` of one) the refusal names that gap instead, because telling a
+        // reader the library has no impl there would be false.
+        if (self.cow_bytes(left_ty) || self.cow_bytes(right_ty)) && !self.operand_impl_exists(left_ty, right_ty) {
+            let left_bytes = self.cow_bytes(left_ty);
+            let right_bytes = self.cow_bytes(right_ty);
+            let right_run = matches!(
+                right_ty,
+                Ty::Slice { elem: ElemTy::Int(IntTy::U8), .. }
+            );
+            if !(left_bytes && (right_bytes || right_run)) {
+                let other = match left_bytes {
+                    true => right_ty,
+                    false => left_ty,
+                };
+                if byte_container(other) || self.cow_of_byte_array(other) {
+                    refusal(
+                        self.diags,
+                        span,
+                        &format!(
+                            "a comparison between `{}` and `{}` (this build compares a `Cow` of bytes with another `Cow` of bytes or with the `&[u8]` it views)",
+                            self.cow_name(left_ty),
+                            self.cow_name(right_ty)
+                        ),
+                    );
+                    return Some(Err(()));
+                }
+                let message = format!(
+                    "can't compare `{}` with `{}`: the standard library has no `{}` impl for that pair",
+                    self.cow_name(left_ty),
+                    self.cow_name(right_ty),
+                    if matches!(op, BinOp::Eq | BinOp::Ne) { "PartialEq" } else { "PartialOrd" }
+                );
+                self.diags.error(Code::BAD_OPERATOR_OPERAND, span, message);
+                return Some(Err(()));
+            }
+            if !matches!(op, BinOp::Eq | BinOp::Ne) {
+                refusal(
+                    self.diags,
+                    span,
+                    &format!(
+                        "an ordering comparison between `{}` and `{}` (this build compares that pair for equality only)",
+                        self.cow_name(left_ty),
+                        self.cow_name(right_ty)
+                    ),
+                );
+                return Some(Err(()));
+            }
+            let left = self.byte_cow_operand(span, left);
+            let right = match right_bytes {
+                true => self.byte_cow_operand(span, right),
+                false => right.value(right_ty, span),
+            };
+            // The same `memcmp`-under-a-length-check walk a `&str` pair is:
+            // `StrEq` reads two `{ptr, len}` pairs and the bytes' meaning is the
+            // caller's, so a byte run needs no second instruction.
+            return Some(Ok(self.text_comparison(op, left, right, span)));
+        }
         // A `Cow<str>` on either side is `Cow`'s own `PartialEq`: the two texts
         // compared, with no declared `eq` this build can call. The pair table has
         // already refused the shapes rustc has no impl for (`c == &OsStr`), and an
-        // ordering is left to the caller's refusal by name. A `Cow` under any other
-        // argument (`Cow<[u8]>`) is refused here rather than told it has no
-        // `PartialEq` impl, which is a claim about the library and not true.
+        // ordering is left to the caller's refusal by name. The byte form of the
+        // same comparison (`Cow<[u8]>`) is answered above, so a `Cow` reaching
+        // here carries text on at least one side.
         let text_side = |this: &Self, ty: Ty| this.is_cow(ty) || this.text_kind_of(ty).is_some();
         if matches!(op, BinOp::Eq | BinOp::Ne)
             && (self.is_cow(left_ty) || self.is_cow(right_ty))
@@ -14426,7 +14606,21 @@ self.is_place(base)
                         Err(()) => Err(()),
                     }
                 }
-                _ => self.check_expr(arg, Some(param)),
+                _ => {
+                    // A generic function named as the argument stands for one
+                    // instantiation, and a parameter written with an `Fn(..)` bound
+                    // is what names it: `map(twice)` is `twice::<Item>`. The
+                    // parameter's own type is still an open variable here, so the
+                    // bound's signature is the only place that instantiation can be
+                    // read from.
+                    let saved_hint = self.fn_item_hint.take();
+                    if let (Some(hint), true) = (hints.get(index).and_then(|hint| hint.as_ref()), self.names_generic_fn(arg)) {
+                        self.fn_item_hint = Some(hint.clone());
+                    }
+                    let answer = self.check_expr(arg, Some(param));
+                    self.fn_item_hint = saved_hint;
+                    answer
+                }
             };
             self.temp_ref_ok = saved;
             self.reborrow_read = saved_reborrow;
@@ -19396,6 +19590,9 @@ self.is_place(base)
                 }
                 if let ("starts_with" | "ends_with" | "contains", 1) = (name, args.len()) {
                     let kind = match name { "starts_with" => 0u8, "ends_with" => 1u8, _ => 2u8 };
+                    if let Some(pred) = self.pattern_pred(&args[0], span)? {
+                        return Ok(TExpr { ty: Ty::Bool, span, kind: TExprKind::StrTestBy { base: Box::new(receiver_expr), pred: Box::new(pred), kind } });
+                    }
                     let pat = self.pattern_arg(&args[0], span)?;
                     return Ok(TExpr { ty: Ty::Bool, span, kind: TExprKind::StrTest { base: Box::new(receiver_expr), pat: Box::new(pat), kind } });
                 }
@@ -19878,36 +20075,37 @@ self.is_place(base)
                         // writes through the reference, whose mutability the place
                         // walk reads from the `Deref` projection rather than from the
                         // binding.
+                        let ch = name == "push";
+                        // `words[0].push_str(..)` takes its receiver by `&mut`, and
+                        // an indexed element is not a place this build projects into
+                        // — the index carries a bounds check, which a projection
+                        // cannot. It is the same three words written where the
+                        // element sits, reached through the element's address.
+                        if view_of(&receiver_expr).is_none() {
+                            if let ExprKind::Index { base, index } = &receiver.kind {
+                                let (base, index) = self.indexed_write_base(base, index, span)?;
+                                let value = self.string_push_value(ch, &args[0], span)?;
+                                return Ok(TExpr {
+                                    ty: Ty::Unit,
+                                    span,
+                                    kind: TExprKind::StringPushAtIndex {
+                                        base,
+                                        index: Box::new(index),
+                                        value: Box::new(value),
+                                        ch,
+                                    },
+                                });
+                            }
+                        }
                         let place = match view_of(&receiver_expr) {
                             Some(place) => place,
                             None => self.check_place(receiver)?.0,
                         };
                         self.check_place_can_write(&place, span, false)?;
-                        let pushed = match name {
-                            "push_str" => {
-                                let value = self.str_arg(&args[0], span)?;
-                                if self.representative(value.ty) != Ty::Str {
-                                    self.diags.error(
-                                        Code::TYPE_MISMATCH,
-                                        span,
-                                        format!("mismatched types: expected `&str`, found `{}`", self.shown(value.ty)),
-                                    );
-                                    return Err(());
-                                }
-                                TExprKind::StringPushStr { base: place, value: Box::new(value) }
-                            }
-                            _ => {
-                                let value = self.check_expr(&args[0], Some(Ty::Char))?;
-                                if self.representative(value.ty) != Ty::Char {
-                                    self.diags.error(
-                                        Code::TYPE_MISMATCH,
-                                        span,
-                                        format!("mismatched types: expected `char`, found `{}`", self.shown(value.ty)),
-                                    );
-                                    return Err(());
-                                }
-                                TExprKind::StringPushChar { base: place, value: Box::new(value) }
-                            }
+                        let value = self.string_push_value(ch, &args[0], span)?;
+                        let pushed = match ch {
+                            false => TExprKind::StringPushStr { base: place, value: Box::new(value) },
+                            true => TExprKind::StringPushChar { base: place, value: Box::new(value) },
                         };
                         return Ok(TExpr { ty: Ty::Unit, span, kind: pushed });
                     }
@@ -22885,6 +23083,46 @@ self.is_place(base)
         Ok(TExpr { ty: output, span, kind: TExprKind::Deref(Box::new(call)) })
     }
 
+    /// The sequence place and the `usize` index a write through an index names —
+    /// `words[0]` in `words[0].push_str(..)`. The place has to be writable: rustc
+    /// reports a `&mut` borrow of a frozen binding as `E0596`, which is the
+    /// `writing: false` form of the check.
+    fn indexed_write_base(&mut self, base: &ExprTree, index: &ExprTree, span: Span) -> Result<(TPlace, TExpr), ()> {
+        let (place, _, _) = self.check_index_base(base, span)?;
+        self.check_place_can_write(&place, span, false)?;
+        let index_ty = Ty::Int(IntTy::Usize);
+        let index = self.check_expr(index, Some(index_ty))?;
+        let index = self.coerce(span, index_ty, index)?;
+        Ok((place, index))
+    }
+
+    /// The argument of `s.push_str(t)` / `s.push(c)`: the text of a `&str`, or one
+    /// scalar, refused with rustc's own mismatch when it is neither.
+    fn string_push_value(&mut self, ch: bool, arg: &ExprTree, span: Span) -> Result<TExpr, ()> {
+        if ch {
+            let value = self.check_expr(arg, Some(Ty::Char))?;
+            if self.representative(value.ty) != Ty::Char {
+                self.diags.error(
+                    Code::TYPE_MISMATCH,
+                    span,
+                    format!("mismatched types: expected `char`, found `{}`", self.shown(value.ty)),
+                );
+                return Err(());
+            }
+            return Ok(value);
+        }
+        let value = self.str_arg(arg, span)?;
+        if self.representative(value.ty) != Ty::Str {
+            self.diags.error(
+                Code::TYPE_MISMATCH,
+                span,
+                format!("mismatched types: expected `&str`, found `{}`", self.shown(value.ty)),
+            );
+            return Err(());
+        }
+        Ok(value)
+    }
+
     /// The place an index reads and the element type it produces.
     fn check_index_base(&mut self, base: &ExprTree, span: Span) -> Result<(TPlace, ElemTy, Ty), ()> {
         if !self.is_place(base) {
@@ -25208,8 +25446,27 @@ self.is_place(base)
         expected: Option<Ty>,
     ) -> Result<Option<TExpr>, ()> {
         if self.is_place(receiver) {
-            if let Ok((place, ty)) = self.check_place(receiver) {
-                let ty = self.representative(ty);
+            if let Ok((mut place, ty)) = self.check_place(receiver) {
+                let mut ty = self.representative(ty);
+                // A sequence read through a reference: rustc autoderefs the
+                // receiver, and the address is the *pointee's* — `v.as_ptr()`
+                // with `v: &Vec<T>` answers the block's first word, never the
+                // address of the slot that holds the reference to it. One
+                // deref reaches those words for each sequence this build can
+                // put behind a reference: a vector's three, a `String`'s
+                // three, a `&str`'s two.
+                let pointee = match ty {
+                    Ty::RefTo { pointee, .. } => self.store.pointee_of(pointee),
+                    Ty::PrimRef { elem: ElemTy::Vec(row), .. } => self.store.pointee_of(row),
+                    Ty::PrimRef { elem: ElemTy::String, .. } => Some(Ty::String),
+                    _ => None,
+                };
+                if let Some(inner) = pointee.map(|inner| self.representative(inner)) {
+                    if matches!(inner, Ty::Vec { .. } | Ty::String | Ty::Str | Ty::StrMut) {
+                        place.projections.push(TProjection::Deref);
+                        ty = inner;
+                    }
+                }
                 match ty {
                     Ty::Array { elem, .. } => {
                         let to = Ty::RawPtr { elem, mutable };
@@ -25231,8 +25488,29 @@ self.is_place(base)
                     // `&str` is the same two words a slice is — a pointer to the
                     // bytes and their count — so `s.as_ptr()` is the data word,
                     // which is rustc's answer byte for byte. `str::as_mut_ptr`
-                    // reaches the same word: the pointer is not the write.
-                    Ty::Str | Ty::StrMut => {
+                    // takes `&mut self`, so a shared `&str` is rustc's E0596
+                    // rather than the same address: the pointer is not the write,
+                    // and the answer there would hand out a write to text nothing
+                    // may change.
+                    Ty::Str => {
+                        if mutable {
+                            // A `&str` is text someone else owns, so the mutable
+                            // address is rustc's E0596 whatever the binding's own
+                            // `mut` says: the reference is the shared one.
+                            self.diags.error(
+                                Code::BORROW_AS_MUTABLE,
+                                span,
+                                "cannot borrow the text as mutable, as it is behind a `&` reference",
+                            );
+                            return Err(());
+                        }
+                        let read = TExpr { ty, span: receiver.span, kind: TExprKind::Read { place } };
+                        let to = Ty::RawPtr { elem: ElemTy::Int(IntTy::U8), mutable };
+                        let data = TExpr { ty: to, span, kind: TExprKind::SliceDataPtr { value: Box::new(read) } };
+                        let ty = self.expect(span, to, expected)?;
+                        return Ok(Some(TExpr { ty, ..data }));
+                    }
+                    Ty::StrMut => {
                         let read = TExpr { ty, span: receiver.span, kind: TExprKind::Read { place } };
                         let to = Ty::RawPtr { elem: ElemTy::Int(IntTy::U8), mutable };
                         let data = TExpr { ty: to, span, kind: TExprKind::SliceDataPtr { value: Box::new(read) } };
@@ -25242,7 +25520,13 @@ self.is_place(base)
                     // A vector's buffer is the first of its three words, and a
                     // `String`'s is the same word over `u8`: `v.as_ptr()` is the
                     // data word of the pair a slice's fat pointer holds.
+                    // `as_mut_ptr` is that word behind a writable binding, so a
+                    // `Vec` or a `String` bound without `mut` is rustc's E0596 and
+                    // is checked here rather than answered with the address.
                     Ty::Vec { elem } => {
+                        if mutable {
+                            self.check_place_can_write(&place, span, false)?;
+                        }
                         let read = TExpr { ty, span: receiver.span, kind: TExprKind::Read { place } };
                         let to = Ty::RawPtr { elem, mutable };
                         let data = TExpr { ty: to, span, kind: TExprKind::SliceDataPtr { value: Box::new(read) } };
@@ -25250,6 +25534,9 @@ self.is_place(base)
                         return Ok(Some(TExpr { ty, ..data }));
                     }
                     Ty::String => {
+                        if mutable {
+                            self.check_place_can_write(&place, span, false)?;
+                        }
                         let read = TExpr { ty, span: receiver.span, kind: TExprKind::Read { place } };
                         let to = Ty::RawPtr { elem: ElemTy::Int(IntTy::U8), mutable };
                         let data = TExpr { ty: to, span, kind: TExprKind::SliceDataPtr { value: Box::new(read) } };
@@ -26731,13 +27018,25 @@ self.is_place(base)
         value: &TExpr,
         span: Span,
     ) -> Result<Option<TExpr>, ()> {
+        // A deque walked by value: rustc's `IntoIterator for VecDeque<T>` moves the
+        // ring into the loop and hands each element out front to back. The value is
+        // its own walk — there is no place to read from, because the ring goes to
+        // the loop — so the arm is taken on the type alone.
+        let by_value = match &value.kind {
+            TExprKind::Borrow { .. } | TExprKind::DequeIter { .. } => false,
+            _ => matches!(self.representative(value.ty), Ty::Adt(def) if matches!(self.res.builtin_kind(def), Some((busty_store::BuiltinKind::VecDeque, _)))),
+        };
         let (place, def) = match &value.kind {
             TExprKind::Borrow { place, .. } => match self.representative(value.ty) {
-                Ty::Ref { def, .. } => (place.clone(), def),
+                Ty::Ref { def, .. } => (Some(place.clone()), def),
                 _ => return Ok(None),
             },
             TExprKind::DequeIter { deque, deque_ty } => match self.representative(*deque_ty) {
-                Ty::Adt(def) => (deque.clone(), def),
+                Ty::Adt(def) => (Some(deque.clone()), def),
+                _ => return Ok(None),
+            },
+            _ if by_value => match self.representative(value.ty) {
+                Ty::Adt(def) => (None, def),
                 _ => return Ok(None),
             },
             _ => return Ok(None),
@@ -26751,19 +27050,28 @@ self.is_place(base)
         };
         let Some(elem) = self.deque_elem(elem_ty, span) else { return Err(()) };
         let (var_ty, by_ref) = match elem {
+            // A by-value walk hands the element over: there is no borrow of the
+            // ring's storage for the body to read, because the ring belongs to the
+            // loop and the element is a copy of bytes nobody owns.
+            _ if by_value => (elem.ty(self.store), false),
             ElemTy::Adt(def) => (Ty::Ref { def, mutable: false }, true),
             ElemTy::Str => (Ty::Str, true),
             ElemTy::Bytes => (Ty::Slice { elem: ElemTy::Int(IntTy::U8), mutable: false }, true),
             other => (Ty::PrimRef { elem: other, mutable: false }, true),
         };
         let var = self.open_loop_binding(binding, var_ty, span, by_ref);
+        let deque = match place {
+            Some(place) => TExpr { ty: Ty::Adt(def), span: value.span, kind: TExprKind::Read { place } },
+            None => value.clone(),
+        };
         Ok(Some(TExpr {
             ty: Ty::Unit,
             span,
             kind: TExprKind::ForDeque {label: None, 
                 var,
-                deque: Box::new(TExpr { ty: Ty::Adt(def), span: value.span, kind: TExprKind::Read { place } }),
+                deque: Box::new(deque),
                 body: TBlock { stmts: Vec::new(), tail: None, ty: Ty::Unit, diverges: false },
+                by_value,
             },
         }))
     }
@@ -26986,6 +27294,41 @@ self.is_place(base)
         }
     }
 
+    /// `for (k, v) in map`: rustc's `IntoIterator for BTreeMap<K, V>`, every entry
+    /// moved out of the table in key order. Both names bind by value — a `String`
+    /// key owns its buffer here, where the borrowed walk hands out a `&str` view of
+    /// it — so the table gives each key away exactly once and its own release takes
+    /// back only what the loop never reached.
+    fn for_over_btree_by_value(
+        &mut self,
+        iter: &ExprTree,
+        binding: &Option<(String, Span, bool)>,
+        second: &(String, Span, bool),
+        span: Span,
+    ) -> Result<Option<TExprKind>, ()> {
+        // The question is asked on a rolled-back probe because the iterable is read
+        // again by the walk itself: a map bound to a name must not be moved twice.
+        let probed = self.probe_rolled_back(|checker| checker.check_expr(iter, None));
+        let Ok(probed) = probed else { return Ok(None) };
+        let Ty::Adt(def) = self.representative(probed.ty) else { return Ok(None) };
+        let Some((busty_store::BuiltinKind::BTreeMap, params)) = self.res.builtin_kind(def) else {
+            return Ok(None);
+        };
+        let (Some(&key), Some(&value)) = (params.first(), params.get(1)) else {
+            refusal(self.diags, span, "a `BTreeMap` instantiation with no key or no value");
+            return Err(());
+        };
+        let iterable = self.check_expr(iter, None)?;
+        let key_var = self.open_loop_binding(binding, key, span, false);
+        let value_var = self.open_loop_binding(&Some(second.clone()), value, span, false);
+        Ok(Some(TExprKind::ForBTree {label: None,
+            key_var,
+            value_var,
+            map: Box::new(iterable),
+            body: TBlock { stmts: Vec::new(), tail: None, ty: Ty::Unit, diverges: false },
+        }))
+    }
+
     /// `for (k, v) in &map` and `for (k, v) in map.iter()`: a table is the one
     /// iterable whose element is already a pair, and the pair is bound as two
     /// references into it, read where the table holds them rather than copied out
@@ -27019,9 +27362,12 @@ self.is_place(base)
             };
             // A `String` key is bound as the borrowed view of its text, as rustc
             // binds `&String`: the binding owns nothing, so ending a turn cannot
-            // free the buffer the table still holds.
+            // free the buffer the table still holds. A `&String` key is bound the
+            // same way — rustc's `&&String` is a reference this build does not
+            // carry, and the text is the half of it a program reads.
             let key_ty = match self.representative(key) {
                 Ty::Str | Ty::String => Ty::Str,
+                Ty::RefTo { pointee, mutable: false } if self.points_to_a_string(pointee) => Ty::Str,
                 other => match ElemTy::of(self.store, other) {
                     Some(elem) => Ty::PrimRef { elem, mutable: false },
                     None => {
@@ -27451,6 +27797,8 @@ self.is_place(base)
                 pair_kind
             } else if let Some(pair_kind) = self.for_over_map_pair(iter, binding, second, span)? {
                 pair_kind
+            } else if let Some(pair_kind) = self.for_over_btree_by_value(iter, binding, second, span)? {
+                pair_kind
             } else {
                 // A pair in the head is not a table's privilege. rustc's loop binds
                 // the item to one name and the head becomes the `match` arm over it,
@@ -27616,6 +27964,14 @@ self.is_place(base)
                     _ => None,
                 }
                 .filter(|(_, def)| matches!(self.res.builtin_kind(*def), Some((busty_store::BuiltinKind::BTreeSet, _))));
+                // `for v in set` by value: rustc's `IntoIterator for BTreeSet<T>`
+                // moves each element out of the table in key order. The binding owns
+                // what it is handed, so the table's slots are emptied as the walk
+                // passes and what the loop never reached is released with the table.
+                let owned_set = match self.representative(slice.ty) {
+                    Ty::Adt(def) if matches!(self.res.builtin_kind(def), Some((busty_store::BuiltinKind::BTreeSet, _))) => Some(def),
+                    _ => None,
+                };
                 // `for i in r` where `r` holds a range value: rustc's `Range<i32>` is
                 // an `Iterator`, so the loop walks the counter the range names — the
                 // same walk `0..4` in the `in` position builds, read out of the
@@ -27652,6 +28008,21 @@ self.is_place(base)
                     TExprKind::ForBTreeSet {label: None, 
                         var,
                         set: Box::new(walk),
+                        body: TBlock { stmts: Vec::new(), tail: None, ty: Ty::Unit, diverges: false },
+                    }
+                } else if let Some(def) = owned_set {
+                    let Some((busty_store::BuiltinKind::BTreeSet, params)) = self.res.builtin_kind(def) else {
+                        refusal(self.diags, span, "a `BTreeSet` instantiation that did not close");
+                        return Err(());
+                    };
+                    let Some(&elem) = params.first() else {
+                        refusal(self.diags, span, "a `BTreeSet` instantiation with no element");
+                        return Err(());
+                    };
+                    let var = self.open_loop_binding(binding, elem, span, false);
+                    TExprKind::ForBTreeSet {label: None, 
+                        var,
+                        set: Box::new(slice),
                         body: TBlock { stmts: Vec::new(), tail: None, ty: Ty::Unit, diverges: false },
                     }
                 } else if let Some(walk) = value_walk {
@@ -28303,16 +28674,34 @@ self.is_place(base)
         if let Some(expected) = expected {
             if expected.params.len() != sig.params.len() {
                 self.diags.error(
-                    Code::TYPE_MISMATCH,
+                    Code::CLOSURE_WRONG_PARAMS,
                     span,
                     format!(
-                        "mismatched types: this closure takes {} parameter{} but `fn` with {} was expected",
+                        "closure is expected to take {} argument{}, but it takes {} argument{}",
+                        expected.params.len(),
+                        if expected.params.len() == 1 { "" } else { "s" },
                         sig.params.len(),
-                        if sig.params.len() == 1 { "" } else { "s" },
-                        expected.params.len()
+                        if sig.params.len() == 1 { "" } else { "s" }
                     ),
                 );
                 return Err(());
+            }
+            // A parameter the source wrote a type for is measured against the
+            // signature the closure is handed: `fn(u8) -> u8` does not take a
+            // `|x: i32|` closure, and admitting it laid the shim out for the
+            // written width while every caller passed the pointer's — `fn(i64) ->
+            // i64` over `|x: i32|` printed a value read out of the wrong half of
+            // the register. A parameter nothing wrote already took its type from
+            // the hint, so it agrees by construction.
+            for (index, param) in params.iter().enumerate() {
+                if param.ty.is_none() {
+                    continue;
+                }
+                let want = expected.params[index];
+                let written = sig.params[index];
+                if self.unify(want, written).is_none() {
+                    self.mismatch(param.span, want, written)?;
+                }
             }
         }
         let declared_ret = match annotated {
@@ -28504,6 +28893,7 @@ self.is_place(base)
             bound_failure: None,
             no_move: false,
             reborrow_read: false,
+            fn_item_hint: None,
             param_reads: self.param_reads.clone(),
             created_closures: Vec::new(),
             expanding_consts: Vec::new(),
@@ -29037,6 +29427,80 @@ self.is_place(base)
         Ok(TExpr { ty: want, span, kind: TExprKind::CoerceFnPtr(Box::new(inner)) })
     }
 
+    /// A generic function's item where the position names the instantiation:
+    /// `let f: fn(u32) -> u32 = generic_fn` and `apply(generic_fn, 3)` settle
+    /// every parameter from the signature the expected type has, exactly as rustc
+    /// reads one there. `None` when nothing in the position pins them — the caller
+    /// reports that as rustc's `type annotations needed` rather than taking one
+    /// instantiation's address for every `T`.
+    fn instantiated_fn_item(&mut self, def: DefId, expected: Option<Ty>, span: Span) -> Result<Option<DefId>, ()> {
+        let params = self.res.params(def).to_vec();
+        let Some(sig) = self.res.sig(def).cloned() else { return Ok(None) };
+        let inst: Vec<Ty> = params.iter().map(|_| self.fresh_generic(span)).collect();
+        let mut shape = FnSig {
+            unsafety: sig.unsafety,
+            params: sig.params.iter().map(|param| self.res.subst_shape(&mut *self.store, *param, &inst)).collect(),
+            ret: self.res.subst_shape(&mut *self.store, sig.ret, &inst),
+        };
+        let Some(pin) = expected.and_then(|ty| self.expected_sig(ty)).or_else(|| self.fn_item_hint.clone()) else {
+            return Ok(None);
+        };
+        let same = pin.params.len() == shape.params.len()
+            && shape.params.iter().zip(pin.params.iter()).all(|(got, want)| self.unify(*got, *want).is_some())
+            && self.unify(shape.ret, pin.ret).is_some();
+        if !same {
+            let name = self.store.def_name(def).unwrap_or("this function").to_owned();
+            self.fn_item_mismatch(&pin, &shape, &name, span);
+            return Err(());
+        }
+        let settled: Vec<Ty> = inst.iter().map(|ty| self.settled(*ty)).collect();
+        if settled
+            .iter()
+            .any(|ty| matches!(self.representative(*ty), Ty::GenVar(_) | Ty::IntVar(_) | Ty::FloatVar(_)))
+        {
+            return Ok(None);
+        }
+        match self.instantiate_checked(def, &settled, span) {
+            Some(clone) => Ok(Some(clone)),
+            None => Err(()),
+        }
+    }
+
+    /// The names a generic function declares, for a diagnostic that has to say
+    /// which parameter nothing settled.
+    fn params_named(&self, def: DefId) -> Vec<String> {
+        self.res.params(def).iter().map(|param| param.name.clone()).collect()
+    }
+
+    /// Whether an argument is written as the name of a generic function, the one
+    /// expression a call's `Fn(..)` bound has to instantiate.
+    fn names_generic_fn(&mut self, arg: &ExprTree) -> bool {
+        let ExprKind::Path(payload) = &arg.kind else { return false };
+        let PathExpr { segments, span } = &**payload;
+        let def = match segments.as_slice() {
+            [name] => self.lookup_value(name),
+            _ => self.try_value_path(segments, *span),
+        };
+        def.is_some_and(|def| self.res.sig(def).is_some() && !self.res.params(def).is_empty())
+    }
+
+    /// The sentence a generic function's item gets where the position's signature
+    /// is not the one it declares: rustc's E0308, worded as the same mismatch a
+    /// non-generic item's address is refused with.
+    fn fn_item_mismatch(&mut self, pin: &FnSig, shape: &FnSig, name: &str, span: Span) {
+        let spell = |sig: &FnSig, checker: &mut Self| -> String {
+            let params: Vec<String> = sig.params.iter().map(|ty| checker.ty_text(*ty)).collect();
+            format!("fn({}) -> {}", params.join(", "), checker.ty_text(sig.ret))
+        };
+        let wanted = spell(pin, self);
+        let declared = spell(shape, self);
+        self.diags.error(
+            Code::TYPE_MISMATCH,
+            span,
+            format!("mismatched types: expected fn pointer `{wanted}`, found the function `{name}` with `{declared}`"),
+        );
+    }
+
     /// The signature an expression of this type must have to be usable as a
     /// callable: a `fn(..)` type, or a parameter carrying an `Fn(..)` bound.
     fn expected_sig(&self, ty: Ty) -> Option<FnSig> {
@@ -29333,6 +29797,79 @@ self.is_place(base)
             ty = self.project_type(ty, projection.clone())?;
         }
         None
+    }
+
+    /// Whether a pattern takes an owned value *out of* the value it matches rather
+    /// than over the whole of it: some binding below the root of the pattern holds
+    /// by value a type that releases something. That is the move rustc refuses with
+    /// E0509 when the matched value's type implements `Drop`, because the
+    /// destructor would run on a value with a hole in it — the rule
+    /// [`Self::parent_with_drop`] already applies to a field read.
+    ///
+    /// A binding at the root moves nothing out of the value (`x => …` takes it
+    /// whole, and `x @ E::A(..)` matches parts it never binds), so neither is one.
+    /// `x @ E::A(s)` is, because `s` takes a field out of the value `x` holds.
+    /// `E::A((_, n))` is not, because the only name it binds is a field of the
+    /// tuple that owns nothing: rustc compiles it on a `Drop` enum.
+    fn pattern_takes_an_owned_part(&self, pattern: &TPat) -> bool {
+        self.pattern_moves_a_part(pattern, true)
+    }
+
+    /// The walk [`Self::pattern_takes_an_owned_part`] is: `at_root` says whether
+    /// this pattern is matched against the scrutinee itself or against a field of
+    /// it, which is the difference between a binding that takes the whole value and
+    /// one that takes a part.
+    fn pattern_moves_a_part(&self, pattern: &TPat, at_root: bool) -> bool {
+        // A binding moves rather than copies when its type is not `Copy` at all: a
+        // payload that owns nothing but has no `Copy` impl is still a move, which is
+        // why this is `Copy` and not [`Self::owns_a_read_value`].
+        let moves = |local: LocalId| {
+            self.locals.get(local as usize).is_some_and(|decl| !self.res.is_copy(self.store, self.representative(decl.ty)))
+        };
+        match pattern {
+            TPat::Variant { bindings, nested, .. } => {
+                bindings.iter().any(|(_, local, by_ref)| !*by_ref && moves(*local))
+                    || nested.iter().any(|field| self.pattern_moves_a_part(&field.inner, false))
+            }
+            TPat::OptionSome { local, by_ref, binds } => *binds && !*by_ref && moves(*local),
+            TPat::OptionTuple { payload, elements, payload_by_ref, binds } => {
+                *binds
+                    && ((!*payload_by_ref && moves(*payload))
+                        || elements.iter().any(|(local, by_ref)| !*by_ref && moves(*local)))
+            }
+            // `Some(P)`: the payload local is a carrier the nested pattern reads
+            // out of, so what it takes is the nested pattern's own answer.
+            TPat::OptionNested { inner, .. } => self.pattern_moves_a_part(inner, at_root),
+            TPat::Slice { bindings, rest, .. } => {
+                bindings.iter().any(|(_, _, local)| moves(*local))
+                    || rest.is_some_and(|(_, _, local)| moves(local))
+            }
+            // `x @ P` binds the whole matched value: at the root that moves the
+            // value out of its place and takes no part of it, and inside a field's
+            // own pattern it moves that field out of the parent.
+            TPat::At { local, inner } => (!at_root && moves(*local)) || self.pattern_moves_a_part(inner, at_root),
+            TPat::Or(alternatives) => alternatives.iter().any(|alternative| self.pattern_moves_a_part(alternative, at_root)),
+            // A reference pattern binds the pointee into a local, and the checker
+            // admits only a `Copy` pointee there, so the reference keeps its owner.
+            TPat::RefDeref { .. } => false,
+            TPat::Wild | TPat::Bind(_) | TPat::Bool(_) | TPat::Str(_) | TPat::Int { .. } | TPat::IntRange { .. } | TPat::OptionNone => false,
+        }
+    }
+
+    /// rustc's E0509 for a pattern that takes an owned part out of a value whose
+    /// type implements `Drop`: the destructor runs on a value with a hole in it and
+    /// cannot know the hole is there. The code and the sentence are the ones a
+    /// field read out of a `Drop` place already reports.
+    fn refuse_partial_move_from_drop(&mut self, root: Ty, pattern: &TPat, span: Span) -> Result<(), ()> {
+        if self.res.drop_method(root).is_none() || !self.pattern_takes_an_owned_part(pattern) {
+            return Ok(());
+        }
+        self.diags.error(
+            Code::MOVE_OUT_OF_DROP,
+            span,
+            format!("cannot move out of type `{}`, which implements the `Drop` trait", self.shown(root)),
+        );
+        Err(())
     }
 
     /// Whether reading a value of `ty` copies it rather than moving it.
@@ -30522,45 +31059,39 @@ self.is_place(base)
                 let (mut place, base_ty) = self.check_place(base)?;
                 self.refuse_opaque_field(base_ty, field, *field_span)?;
                 let mut base_ty = self.representative(base_ty);
-                base_ty = match base_ty {
-                    Ty::Ref { def, .. } => {
-                        place.projections.push(TProjection::Deref);
-                        Ty::Adt(def)
-                    }
-                    Ty::AppRef { app, .. } => {
-                        place.projections.push(TProjection::Deref);
-                        Ty::App(app)
-                    }
-                    // `r.0` on a `&(u64, u64)`: a tuple behind a reference reads
-                    // through it exactly as a struct behind one does — ryu's
-                    // `mul` argument is `&(u64, u64)` and reads `mul.0`/`mul.1`.
-                    Ty::RefTo { pointee, .. } => match self.store.pointee_of(pointee) {
-                        Some(pointee) => {
-                            place.projections.push(TProjection::Deref);
-                            pointee
-                        }
-                        None => base_ty,
-                    },
-                    // A written `&(u64, u64)` annotation is a `PrimRef` over
-                    // the tuple element: the same one-step walk.
-                    Ty::PrimRef { elem, .. } => {
-                        place.projections.push(TProjection::Deref);
-                        elem.ty(self.store)
-                    }
-                    // `b.x` on a boxed struct reads the field on the heap: the box
-                    // is dereferenced first.
-                    Ty::Box(id) => match self.store.pointee_of(id) {
-                        Some(pointee) => {
-                            place.projections.push(TProjection::Deref);
-                            pointee
-                        }
-                        None => {
-                            self.diags.error(Code::CANNOT_DEREF, expr.span, "type annotations needed: this box names no pointee");
-                            return Err(());
-                        }
-                    },
-                    other => other,
-                };
+                // rustc's field autoderef: a layer that does not declare the field
+                // is peeled and the field read behind it, however many layers there
+                // are. One layer was the whole of it, which made `filter`'s own
+                // `&&Item` parameter — rustc's `FnMut(&Self::Item)` over an item
+                // that is already a reference — an `E0609` on the `&&Arg`.
+                while !self.ty_declares_field(base_ty, field) {
+                    let peeled = match base_ty {
+                        Ty::Ref { def, .. } => Ty::Adt(def),
+                        Ty::AppRef { app, .. } => Ty::App(app),
+                        // `r.0` on a `&(u64, u64)`: a tuple behind a reference reads
+                        // through it exactly as a struct behind one does — ryu's
+                        // `mul` argument is `&(u64, u64)` and reads `mul.0`/`mul.1`.
+                        Ty::RefTo { pointee, .. } => match self.store.pointee_of(pointee) {
+                            Some(pointee) => pointee,
+                            None => break,
+                        },
+                        // A written `&(u64, u64)` annotation is a `PrimRef` over
+                        // the tuple element: the same one-step walk.
+                        Ty::PrimRef { elem, .. } => elem.ty(self.store),
+                        // `b.x` on a boxed struct reads the field on the heap: the box
+                        // is dereferenced first.
+                        Ty::Box(id) => match self.store.pointee_of(id) {
+                            Some(pointee) => pointee,
+                            None => {
+                                self.diags.error(Code::CANNOT_DEREF, expr.span, "type annotations needed: this box names no pointee");
+                                return Err(());
+                            }
+                        },
+                        _ => break,
+                    };
+                    place.projections.push(TProjection::Deref);
+                    base_ty = self.representative(peeled);
+                }
                 if let Some(target) = self.through_smart_pointer(base_ty, field, &mut place.projections) {
                     base_ty = target;
                 }
@@ -31167,6 +31698,13 @@ self.is_place(base)
                 (false, true) => self.borrow_scrutinee(&scrutinee, mode),
                 (false, false) => PatternScrutinee::Write,
             };
+            // A `match` scrutinee temporary is not a `let` statement's: `lower_match`
+            // materialises a value with no place into a local and defers its drop to
+            // the end of the statement, after the arms have run. A `ref` into it is a
+            // borrow of storage still alive, which is rustc's rule for a scrutininee
+            // temporary — so the one `Temporary` answer that means "freed at the arm's
+            // start" is not this path's.
+            let scrutinee_state = scrutinee_state.deferred();
             let before_scrutinee = std::mem::replace(&mut self.pattern_scrutinee, scrutinee_state);
             let checked = self.check_pattern(&arm.pattern, scrutinee_ty, whole_ty, scrutinee_local, mode, known_len);
             self.pattern_scrutinee = before_scrutinee;
@@ -31574,6 +32112,9 @@ self.is_place(base)
                         );
                         return None;
                     }
+                    // A match's scrutinee temporary is released after its arms, so a
+                    // `&mut` into it names storage that outlives the arm.
+                    PatternScrutinee::Deferred => {}
                     PatternScrutinee::Copied => {
                         refusal(
                             self.diags,
@@ -31701,7 +32242,8 @@ self.is_place(base)
                 PatternScrutinee::Write
                 | PatternScrutinee::NotMutable(_)
                 | PatternScrutinee::BehindShared
-                | PatternScrutinee::Frozen(_) => {}
+                | PatternScrutinee::Frozen(_)
+                | PatternScrutinee::Deferred => {}
                 PatternScrutinee::Temporary => {
                     refusal(
                         self.diags,
@@ -32971,7 +33513,11 @@ self.is_place(base)
                     }
                 }
                 let tag = self.res.layout(def).and_then(|layout| layout.variants.get(variant as usize).map(|v| v.tag)).unwrap_or(variant as i128);
-                Ok(TPat::Variant { variant, bindings, nested, tagged, tag })
+                let pattern = TPat::Variant { variant, bindings, nested, tagged, tag };
+                if mode == BindMode::Value {
+                    self.refuse_partial_move_from_drop(scrutinee_ty, &pattern, *path_span)?;
+                }
+                Ok(pattern)
             }
             // `P { x, y: only, .. }`: the named fields of a struct, or of an
             // enum's struct variant. A field the pattern leaves out is left alone
@@ -33107,7 +33653,11 @@ self.is_place(base)
                 }
                 let tagged = self.res.adt(def).is_none_or(|adt| adt.variants.len() > 1);
                 let tag = self.res.layout(def).and_then(|layout| layout.variants.get(variant as usize).map(|v| v.tag)).unwrap_or(variant as i128);
-                Ok(TPat::Variant { variant, bindings, nested, tagged, tag })
+                let pattern = TPat::Variant { variant, bindings, nested, tagged, tag };
+                if mode == BindMode::Value {
+                    self.refuse_partial_move_from_drop(scrutinee_ty, &pattern, *path_span)?;
+                }
+                Ok(pattern)
             }
             // `(a, b)`: a tuple has one shape, so the pattern needs no test —
             // it is the struct arm's one-variant case with the tuple's own
@@ -33673,10 +34223,14 @@ self.is_place(base)
 
     /// The type a lookup hands its key over as. rustc's `get` is generic over the
     /// borrowed key, so `m.get("a")` on a `HashMap<&str, _>` passes a `&str`; here
-    /// a `&str` key is passed as one and every other key by reference.
+    /// a `&str` key is passed as one and every other key by reference. A
+    /// `&String` key is passed as the reference itself — rustc's `Q = String`
+    /// reaches `Borrow` through `&String`, and `m.get("a")` on that key is
+    /// `E0277` there and a type mismatch here rather than a wider lookup.
     fn map_key_arg(&self, key: Ty) -> Option<Ty> {
         match self.representative(key) {
             Ty::Str | Ty::String => Some(Ty::Str),
+            Ty::RefTo { pointee, mutable: false } if self.points_to_a_string(pointee) => Some(key),
             other => ElemTy::inline_of(other).map(|elem| Ty::PrimRef { elem, mutable: false }),
         }
     }
@@ -34112,16 +34666,59 @@ self.is_place(base)
         Some(Ok(TExpr { ty, span, kind: TExprKind::MapNew { key, value } }))
     }
 
-    /// The width a `BTreeMap` key orders by: its size for a scalar, 0 for a
-    /// `&str` (content order), and 0 for a `String` (content order, the same
-    /// words as a `&str` in its map slot).
+    /// The width a `BTreeMap` key is stored in, by the order the table reads it
+    /// with: its size for a scalar, 0 for a `&str` (content order), 0 for a
+    /// `String` (content order, the same words as a `&str` in its map slot), and
+    /// 8 for a `&String`, whose slot is one pointer and whose order is the text
+    /// that pointer names.
     fn btree_key_width(&self, key: Ty) -> Option<usize> {
         match self.representative(key) {
             Ty::Str | Ty::String => Some(0),
+            Ty::RefTo { pointee, mutable: false } if self.points_to_a_string(pointee) => Some(8),
             Ty::Bool => Some(1),
             Ty::Char => Some(4),
             Ty::Int(int) => Some((int.bits() / 8) as usize),
             _ => None,
+        }
+    }
+
+    /// Whether a `RefTo` row's pointee is the built-in `String`: the one text
+    /// type whose reference the table reads through. A `&str` is already a key
+    /// under `Ty::Str`, so the borrowed text key the table grows beyond it is
+    /// the borrow of the owner, which orders by the same content.
+    fn points_to_a_string(&self, pointee: u32) -> bool {
+        matches!(self.store.pointee_of(pointee).map(|ty| self.representative(ty)), Some(Ty::String))
+    }
+
+    /// The sentence a key this table cannot order is refused with: one for a
+    /// map's key and a set's element alike, so the three callers cannot drift.
+    ///
+    /// The list is the set of orders the table reads off a key's *shape* — never
+    /// off an `Ord` implementation, which is not a bound the checker can
+    /// instantiate. A text key's borrowed form is the one it reads through,
+    /// because `&str` was always a reference to text; a reference to anything
+    /// else waits on an order this build does not define for the value it points
+    /// at, and a path's is named because rustc's is a path's — by component,
+    /// where `a//b` and `a/b` compare equal — so a text order read through the
+    /// pointer would be a wrong table rather than a missing one.
+    fn btree_key_refusal(&self, container: &str, key: Ty) -> String {
+        let key_text = self.shown(key);
+        let behind = match self.representative(key) {
+            Ty::Ref { def, mutable: false } => Some(Ty::Adt(def)),
+            Ty::RefTo { pointee, .. } => self.store.pointee_of(pointee),
+            _ => None,
+        };
+        let Some(pointee) = behind.map(|ty| self.representative(ty)) else {
+            return format!(
+                "{container}`{key_text}` (this build orders an integer, a `bool`, a `char`, a `&str`, a `String` or a `&String`; an `Ord` implementation is not a bound it can check)"
+            );
+        };
+        let pointee_text = self.shown(pointee);
+        let path_shaped = matches!(pointee, Ty::Adt(def) if self.store.prelude.is_some_and(|prelude| def == prelude.path || def == prelude.path_buf));
+        if path_shaped {
+            format!("{container}`{key_text}` (a reference orders as the text it points at, and a `{pointee_text}` has none here: rustc's path order is by component — `a//b` compares equal to `a/b` — so a text order read through the pointer would be a wrong table rather than a missing one)")
+        } else {
+            format!("{container}`{key_text}` (a reference orders as the text it points at, and a `{pointee_text}` is not a text key: the only order this build reads through a reference is a `String`'s)")
         }
     }
 
@@ -34172,7 +34769,7 @@ self.is_place(base)
             }
         };
         if self.btree_key_width(key).is_none() {
-            refusal(self.diags, span, &format!("a `BTreeMap` keyed by `{}` (this build orders an integer, a `bool`, a `char`, a `&str` or a `String`; an `Ord` implementation is not a bound it can check)", self.shown(key)));
+            refusal(self.diags, span, &self.btree_key_refusal("a `BTreeMap` keyed by ", key));
             return Some(Err(()));
         }
         if ElemTy::of(self.store, self.representative(value)).is_none() {
@@ -34231,7 +34828,7 @@ self.is_place(base)
             return Some(Err(()));
         };
         if self.btree_key_width(elem).is_none() {
-            refusal(self.diags, span, &format!("a `BTreeSet` of `{}` (this build orders an integer, a `bool`, a `char`, a `&str` or a `String`; an `Ord` implementation is not a bound it can check)", self.shown(elem)));
+            refusal(self.diags, span, &self.btree_key_refusal("a `BTreeSet` of ", elem));
             return Some(Err(()));
         }
         // The map's block at value width 0: the table is the same one, and a
@@ -34301,21 +34898,64 @@ self.is_place(base)
         Some(Ok(TExpr { ty, span, kind: TExprKind::HashSetNew { elem } }))
     }
 
-    /// Whether `ty` is a `Cow` of text: the one `B` this build lays out
-    /// (`crate::__busty_alloc_crate`'s `Cow<'a, B: ?Sized>` with a text
-    /// argument), for a type that may still be an open application in a body.
+    /// Whether `ty` is a `Cow` of text (`crate::__busty_alloc_crate`'s
+    /// `Cow<'a, B: ?Sized>` with a text argument), for a type that may still be
+    /// an open application in a body. The other laid-out `B` is `[u8]`, which
+    /// `cow_bytes` answers.
     fn cow_text(&self, ty: Ty) -> bool {
         let Some(cow) = self.res.builtins.cow else { return false };
         let Some((template, args)) = self.res.decompose(self.representative(ty)) else { return false };
         template == cow && args.len() == 1 && self.representative(args[0]).is_text()
     }
 
-    /// Whether `ty` is a `Cow` of anything at all — `Cow<[u8]>` is a `Cow` this
-    /// build does not compare, and naming that is not the same as naming a
+    /// Whether `ty` is a `Cow` of anything at all — `Cow<str>` and `Cow<[u8]>` are
+    /// the two this build lays out, and naming a `Cow` is not the same as naming a
     /// missing `PartialEq`.
     fn is_cow(&self, ty: Ty) -> bool {
         let Some(cow) = self.res.builtins.cow else { return false };
         self.res.decompose(self.representative(ty)).is_some_and(|(template, _)| template == cow)
+    }
+
+    /// Whether `ty` is a `Cow` of bytes: `Cow<'a, [u8]>`, the second `B` this
+    /// build lays out. Its layout is the text one's — the borrowed half is the
+    /// same two words whatever `B` is, and the owned half is the same buffer — so
+    /// a pair of them compares as the byte run the live half names.
+    fn cow_bytes(&self, ty: Ty) -> bool {
+        let Some(cow) = self.res.builtins.cow else { return false };
+        let Some((template, args)) = self.res.decompose(self.representative(ty)) else { return false };
+        template == cow
+            && args.len() == 1
+            && matches!(self.representative(args[0]), Ty::Slice { elem: ElemTy::Int(IntTy::U8), .. })
+    }
+
+    /// Whether `ty` is a `Cow` of a fixed byte array (`Cow<[u8; N]>`): rustc reads
+    /// a pair with a `Cow<[u8]>` through `[u8]: PartialEq<[u8; N]>`, which this
+    /// build has no two-word view for — a `&[u8; N]` is one word — so the refusal
+    /// names the gap rather than the library.
+    fn cow_of_byte_array(&self, ty: Ty) -> bool {
+        let Some(cow) = self.res.builtins.cow else { return false };
+        let Some((template, args)) = self.res.decompose(self.representative(ty)) else { return false };
+        template == cow
+            && args.len() == 1
+            && matches!(self.representative(args[0]), Ty::Array { elem: ElemTy::Int(IntTy::U8), .. })
+    }
+
+    /// How a `Cow` reads in a comparison's refusal: `Cow<[u8]>` rather than the
+    /// template's name alone, because `shown` names an instantiation by its
+    /// template and "a comparison between `Cow` and `Cow`" does not say which
+    /// two. `str` and a bare slice spell as rustc spells them.
+    fn cow_name(&self, ty: Ty) -> String {
+        let Some((template, args)) = self.res.decompose(self.representative(ty)) else {
+            return self.shown(ty);
+        };
+        if self.res.builtins.cow != Some(template) || args.len() != 1 {
+            return self.shown(ty);
+        }
+        let arg = match self.representative(args[0]) {
+            Ty::Slice { elem, .. } => format!("[{}]", self.shown(elem.ty(self.store))),
+            other => self.shown(other),
+        };
+        format!("Cow<{arg}>")
     }
 
     /// The text view of a `Cow<str>` place: the two words `as_ref` answers, built
@@ -34338,6 +34978,20 @@ self.is_place(base)
             }
         } else {
             operand.text(span)
+        }
+    }
+
+    /// A comparison operand as the byte run it compares as: a `Cow<[u8]>` is the
+    /// two words of whichever half is live, which is the same `{ptr, len}` pair a
+    /// `&[u8]` operand already is.
+    fn byte_cow_operand(&mut self, span: Span, operand: ComparisonOperand) -> TExpr {
+        let ty = Ty::Slice { elem: ElemTy::Int(IntTy::U8), mutable: false };
+        match operand {
+            ComparisonOperand::Place(place, cow) => {
+                let value = TExpr { ty: cow, span, kind: TExprKind::Read { place } };
+                TExpr { ty, span, kind: TExprKind::CowView { value: Box::new(value) } }
+            }
+            ComparisonOperand::Value(expr, _) => TExpr { ty, span, kind: TExprKind::CowView { value: Box::new(expr) } },
         }
     }
 
@@ -34530,7 +35184,7 @@ self.is_place(base)
             }
         };
         if self.btree_key_width(key).is_none() {
-            refusal(self.diags, span, &format!("a `BTreeMap` keyed by `{}` (this build orders an integer, a `bool`, a `char`, a `&str` or a `String`; an `Ord` implementation is not a bound it can check)", self.shown(key)));
+            refusal(self.diags, span, &self.btree_key_refusal("a `BTreeMap` keyed by ", key));
             return Some(Err(()));
         }
         let arity = |expected: usize, checker: &mut Self| -> bool {
@@ -34706,7 +35360,7 @@ self.is_place(base)
             return Some(Err(()));
         };
         if self.btree_key_width(elem).is_none() {
-            refusal(self.diags, span, &format!("a `BTreeSet` of `{}` (this build orders an integer, a `bool`, a `char`, a `&str` or a `String`; an `Ord` implementation is not a bound it can check)", self.shown(elem)));
+            refusal(self.diags, span, &self.btree_key_refusal("a `BTreeSet` of ", elem));
             return Some(Err(()));
         }
         let arity = |expected: usize, checker: &mut Self| -> bool {
@@ -36623,12 +37277,21 @@ self.function_item_of(segments)
                             // item is a function pointer, which this build refuses by
                             // name. `m::S` and `S` therefore answer the same thing.
                             if self.res.adt(value).is_none() && self.res.sig(value).is_some() {
-                                // `m::helper` as a value: the function itself, unless it
-                                // is generic — one address cannot stand for every
-                                // instantiation.
+                                // `m::helper` as a value: the function itself, or —
+                                // where it is generic — the instantiation the expected
+                                // type names, exactly as the bare spelling reads it.
                                 if !self.res.params(value).is_empty() {
-                                    refusal(self.diags, span, &format!("a generic function used as a value (`{}`)", segments.join("::")));
-                                    return Err(());
+                                    match self.instantiated_fn_item(value, expected, span) {
+                                        Ok(Some(clone)) => {
+                                            return Ok(TExpr { ty: Ty::FnItem(clone), span, kind: TExprKind::FnItem(clone) });
+                                        }
+                                        Ok(None) => {
+                                            let params = self.params_named(value);
+                                            refusal_unpinned(self.diags, span, &segments.join("::"), &params);
+                                            return Err(());
+                                        }
+                                        Err(()) => return Err(()),
+                                    }
                                 }
                                 return Ok(TExpr { ty: Ty::FnItem(value), span, kind: TExprKind::FnItem(value) });
                             }
@@ -36930,22 +37593,30 @@ self.function_item_of(segments)
                     } else if let Some(def) = self
                         .lookup_value(&name)
                         .filter(|def| self.res.sig(*def).is_some())
-                        .filter(|def| {
-                            let generic = !self.res.params(*def).is_empty();
-                            if generic {
-                                refusal(
-                                    self.diags,
-                                    span,
-                                    &format!("a generic function used as a value (`{name}`)"),
-                                );
-                                self.suppressed = true;
-                            }
-                            !generic
-                        })
+                        .filter(|def| self.res.params(*def).is_empty())
                     {
                         // `let f = helper;` — a function item used as a value. Its
                         // type is the function's own and its value is its address.
                         (Ty::FnItem(def), TExprKind::FnItem(def))
+                    } else if let Some(def) = self
+                        .lookup_value(&name)
+                        .filter(|def| self.res.sig(*def).is_some())
+                    {
+                        // `let f: fn(u32) -> u32 = generic_fn;` — a generic function
+                        // whose instantiation the expected type names. One address
+                        // is one instantiation's, so a position that pins every
+                        // parameter takes that address and a position that pins none
+                        // is rustc's `type annotations needed` rather than a value
+                        // this build invents.
+                        match self.instantiated_fn_item(def, expected, span) {
+                            Ok(Some(clone)) => (Ty::FnItem(clone), TExprKind::FnItem(clone)),
+                            Ok(None) => {
+                                let params = self.params_named(def);
+                                refusal_unpinned(self.diags, span, &name, &params);
+                                return Err(());
+                            }
+                            Err(()) => return Err(()),
+                        }
                     } else if let Some(value) = self.const_param_value(&name) {
                         // `N` as a value: the instantiation's own constant, of the
                         // type the parameter declared (`usize` for a length,
@@ -39448,6 +40119,15 @@ fn byte_comparable(elem: ElemTy) -> bool {
     matches!(elem, ElemTy::Int(IntTy::U8) | ElemTy::Int(IntTy::I8) | ElemTy::Bool | ElemTy::Bytes)
 }
 
+/// A container of bytes rustc compares a `Cow<[u8]>` against and this build does
+/// not: `PartialEq<Vec<u8>> for Cow<[u8]>`, so a refusal here names this build's
+/// gap and not a missing library impl. A fixed array by value is *not* one of
+/// these — rustc has no `PartialEq<[u8; N]> for Cow<[u8]>` either, so that pair
+/// keeps its `E0277`.
+fn byte_container(ty: Ty) -> bool {
+    matches!(ty, Ty::Vec { elem: ElemTy::Int(IntTy::U8) })
+}
+
 /// Whether a slice element is *ordered* correctly by the unsigned byte order a
 /// `memcmp` reports: `u8`, and `bool`, whose bytes are `0` and `1`. Every other
 /// element `byte_comparable` admits is excluded here, because equality reads a
@@ -40972,6 +41652,10 @@ impl Finalize<'_> {
             TExprKind::StringPushStr { value, .. } | TExprKind::StringPushChar { value, .. } => {
                 self.expr(value, false)
             }
+            TExprKind::StringPushAtIndex { index, value, .. } => {
+                self.expr(index, false);
+                self.expr(value, false)
+            }
             TExprKind::StringInsert { at, value, .. } => {
                 self.expr(at, false);
                 self.expr(value, false)
@@ -41123,6 +41807,7 @@ impl Finalize<'_> {
             }
             TExprKind::StrTrim { base: inner, .. } | TExprKind::CowIntoOwned(inner) => self.expr(inner, false),
             TExprKind::StrTest { base, pat, .. } => { self.expr(base, false); self.expr(pat, false); }
+            TExprKind::StrTestBy { base, pred, .. } => { self.expr(base, false); self.expr(pred, false); }
             TExprKind::VecExtend { other, .. } => self.expr(other, false),
             TExprKind::VecSort { .. } => {}
             TExprKind::StrReplace { base, from, to } => {

@@ -170,3 +170,64 @@ fn main() {
     let message = String::from_utf8_lossy(&built.stderr).into_owned();
     assert!(message.contains("as_ptr"), "the refusal does not name `as_ptr`:\n{message}");
 }
+
+/// A sequence *behind a reference*: rustc autoderefs the receiver, so
+/// `v.as_ptr()` with `v: &Vec<u32>` answers the block's first word. Without the
+/// deref the address would be the slot holding the reference, and the stride
+/// line below is what tells the two apart — a pointer into the reference itself
+/// cannot read 10 and 30 four bytes apart.
+#[test]
+fn a_borrowed_vector_addresses_the_vectors_own_block() {
+    let out = same_as_rustc(
+        r#"
+fn first_and_last(v: &Vec<u32>) -> usize {
+    let p = v.as_ptr();
+    unsafe { (*p as usize) + (*p.add(2) as usize) }
+}
+
+fn overwrite(v: &mut Vec<u8>) {
+    let p = v.as_mut_ptr();
+    unsafe { *p.add(1) = 7 };
+}
+
+fn main() {
+    let w: Vec<u32> = vec![10, 20, 30];
+    println!("{}", first_and_last(&w));
+    println!("{}", unsafe { w.as_ptr().add(1) as usize - w.as_ptr() as usize });
+    let mut v: Vec<u8> = vec![1, 2, 3];
+    overwrite(&mut v);
+    println!("{}", v[1]);
+}
+"#,
+        "borrowed-vector",
+    );
+    assert_eq!(out, "40\n4\n7\n", "a `&Vec<u32>`'s pointer did not name the vector's block");
+}
+
+/// The same deref on the other two sequences this build can put behind a
+/// reference: a `&String` answers its bytes, and a `&&str` the bytes of what it
+/// points at.
+#[test]
+fn a_borrowed_string_and_str_address_their_bytes() {
+    let out = same_as_rustc(
+        r#"
+fn byte_at(s: &String, i: usize) -> u8 {
+    unsafe { *s.as_ptr().add(i) }
+}
+
+fn first_of_inner(s: &&str) -> u8 {
+    unsafe { *s.as_ptr().add(1) }
+}
+
+fn main() {
+    let t = String::from("abc");
+    println!("{}", byte_at(&t, 2));
+    println!("{}", byte_at(&t, 0));
+    println!("{}", first_of_inner(&"xyz"));
+    println!("{}", t.as_ptr() as usize == t.as_bytes().as_ptr() as usize);
+}
+"#,
+        "borrowed-text",
+    );
+    assert_eq!(out, "99\n97\n121\ntrue\n", "a `&String` or a `&&str` answered something but its bytes");
+}

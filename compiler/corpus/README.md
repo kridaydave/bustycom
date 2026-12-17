@@ -574,8 +574,12 @@ because they are runtime behaviour this layer deliberately does not implement:
   out on the path that panicked is not released again — and then ends the process
   with rustc's status, 101. The message goes out before any glue runs, which is
   also rustc's order: a destructor that prints appears after the panic text. The
-  bytes on stderr are this build's (`bad 3`) and not rustc's
-  `thread 'main' panicked at …` frame, so no rig compares them.
+  frame around the message is rustc 1.99's —
+  `thread 'main' (<tid>) panicked at <file>:<line>:<col>:`, the message, then the
+  backtrace note, with the tid the process's own — and
+  `crates/busty-driver/tests/panic_frames.rs` compares it byte for byte against
+  rustc for `assert!`, `panic!`, an index read and a subslice. No case here
+  records stderr, so the corpus still compares the exit status and the stdout.
 
   The mechanism is a chain of per-frame records rather than LLVM's
   `invoke`/`landingpad`: a body that owns something pushes a record — the previous
