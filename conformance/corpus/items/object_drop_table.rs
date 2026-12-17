@@ -17,12 +17,17 @@
 //
 // `Marker` has no bytes, so its box holds the alignment word rather than a block:
 // the zero-sized payload in the same table is the release that must be nothing at
-// all. Verified under valgrind's full leak check against the build that passes it:
-// 11 allocs, 11 frees, 0 errors. The same program under rustc prints these bytes
-// and exits 0.
+// all. The object is held as a raw pointer rather than `NonNull` so the row reads
+// the same under both backends: `Option<NonNull<..>>` names two instantiations of
+// the option's def under the LLVM text arm and clang rejects the module for it —
+// a wall of that arm's own, reproduced by master's own binary, and not what this
+// row is about.
+//
+// Verified under valgrind's full leak check against the build that passes it: 11
+// allocs, 11 frees, 0 errors, 0 bytes in use at exit. The same program under rustc
+// prints these bytes and exits 0, and the LLVM text arm prints them too.
 // ---
 use std::mem::size_of;
-use std::ptr::NonNull;
 
 struct Slot<E> {
     value: E,
@@ -30,7 +35,7 @@ struct Slot<E> {
 
 #[repr(transparent)]
 struct Own {
-    ptr: NonNull<Slot<()>>,
+    ptr: *mut Slot<()>,
 }
 
 impl Copy for Own {}
@@ -63,19 +68,19 @@ struct Marker;
 
 impl Released for Dial {
     unsafe fn release(own: Own) {
-        let _ = Box::from_raw(own.ptr.as_ptr().cast::<Slot<Dial>>());
+        let _ = Box::from_raw(own.ptr.cast::<Slot<Dial>>());
     }
 }
 
 impl Released for Gauge {
     unsafe fn release(own: Own) {
-        let _ = Box::from_raw(own.ptr.as_ptr().cast::<Slot<Gauge>>());
+        let _ = Box::from_raw(own.ptr.cast::<Slot<Gauge>>());
     }
 }
 
 impl Released for Marker {
     unsafe fn release(own: Own) {
-        let _ = Box::from_raw(own.ptr.as_ptr().cast::<Slot<Marker>>());
+        let _ = Box::from_raw(own.ptr.cast::<Slot<Marker>>());
     }
 }
 
@@ -100,16 +105,18 @@ unsafe fn width_of<E>(own: Own) -> i64 {
     size_of::<E>() as i64
 }
 
+fn own_of<E>(value: E) -> Own {
+    let slot: Box<Slot<E>> = Box::new(Slot { value });
+    Own { ptr: Box::into_raw(slot).cast::<Slot<()>>() }
+}
+
 fn main() {
     let dial = &VTable { object_drop: object_drop::<Dial>, width: width_of::<Dial> };
     let gauge = &VTable { object_drop: object_drop::<Gauge>, width: width_of::<Gauge> };
     let marker = &VTable { object_drop: object_drop::<Marker>, width: width_of::<Marker> };
-    let a: Box<Slot<Dial>> = Box::new(Slot { value: Dial { degrees: 9 } });
-    let b: Box<Slot<Gauge>> = Box::new(Slot { value: Gauge { reading: 4, scale: 2 } });
-    let c: Box<Slot<Marker>> = Box::new(Slot { value: Marker });
-    let own_a = Own { ptr: NonNull::new(Box::into_raw(a).cast::<Slot<()>>()).unwrap() };
-    let own_b = Own { ptr: NonNull::new(Box::into_raw(b).cast::<Slot<()>>()).unwrap() };
-    let own_c = Own { ptr: NonNull::new(Box::into_raw(c).cast::<Slot<()>>()).unwrap() };
+    let own_a = own_of(Dial { degrees: 9 });
+    let own_b = own_of(Gauge { reading: 4, scale: 2 });
+    let own_c = own_of(Marker);
     let widths = unsafe { ((dial.width)(own_a), (gauge.width)(own_b), (marker.width)(own_c)) };
     println!("{} {} {}", widths.0, widths.1, widths.2);
     unsafe { (dial.object_drop)(own_a) };
