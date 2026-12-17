@@ -186,11 +186,10 @@ const UNIMPLEMENTED_TEXT_METHODS: [&str; 16] = [
 /// these are named so a call is `BUSTY002`, "not built yet" — which a build system
 /// reads as a gap — rather than `E0599`, which would say no such method exists on
 /// a type that has it in rustc's library.
-const UNIMPLEMENTED_OPTION_METHODS: [&str; 16] = [
+const UNIMPLEMENTED_OPTION_METHODS: [&str; 15] = [
     "or",
     "filter_map",
     "flatten",
-    "take",
     "replace",
     "insert",
     "get_or_insert",
@@ -20356,6 +20355,48 @@ self.is_place(base)
                         ty: opt_ty,
                         span,
                         kind: TExprKind::OptionOrElse { option: Box::new(receiver_expr), closure: Box::new(closure) },
+                    });
+                }
+                // `o.take()`: rustc's body is `self.replace(None)` — the payload
+                // moves out to the caller and the place is left holding `None`. The
+                // explicit `None` rather than a zero-filled slot is what makes this
+                // right for every payload: `Option<char>` and `Option<&T>` keep
+                // their tag in a niche value (`0x11_0000`, a null word), which is
+                // not the all-zero bytes a `mem::take` would write. So the call is
+                // the prelude's own `core::mem::replace` with the two arguments the
+                // body passes, and there is one rule for replace and take.
+                if let ("take", 0) = (name, args.len()) {
+                    let opt_ty = Ty::Option { elem };
+                    // A place is taken through the place itself; a temporary —
+                    // `Some(String::from("x")).take()` — through the slot the
+                    // statement gives it, which is the borrow rustc's own temporary
+                    // being `&mut`-borrowed is, and it is released where the
+                    // statement ends exactly as rustc's is.
+                    let reference = match option_ref_place(&receiver_expr) {
+                        Some(place) => {
+                            self.check_place_can_write(&place, span, false)?;
+                            TExpr {
+                                ty: self.reference_of(opt_ty, true),
+                                span: receiver_expr.span,
+                                kind: TExprKind::Borrow { place, mutable: true },
+                            }
+                        }
+                        None => TExpr {
+                            ty: self.reference_of(opt_ty, true),
+                            span: receiver_expr.span,
+                            kind: TExprKind::TempRef { value: Box::new(receiver_expr), mutable: true },
+                        },
+                    };
+                    let path = ["core".to_owned(), "mem".to_owned(), "replace".to_owned()];
+                    let Ok(callee) = self.res.item_path(self.store, busty_resolve::CRATE_ROOT, &path, false, Namespace::Value, span) else {
+                        refusal(self.diags, span, "`Option::take`, whose body is `core::mem::replace`, which this surface did not splice");
+                        return Err(());
+                    };
+                    let none = TExpr { ty: opt_ty, span, kind: TExprKind::None { elem } };
+                    return Ok(TExpr {
+                        ty: opt_ty,
+                        span,
+                        kind: TExprKind::Call { callee, inst: vec![opt_ty], args: vec![reference, none] },
                     });
                 }
                 if UNIMPLEMENTED_OPTION_METHODS.contains(&name) {
