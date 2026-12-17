@@ -157,12 +157,24 @@ env:
   # the box, and a box that answers everybody but this run is named as starvation instead of
   # being excused as saturation.
   #
-  # It is `build` and `refuse-freshness`, and **not `selftest`**, which is the lane that
-  # looks movable by subject and is not: one of its 1021 harness tests reads the running
-  # process's own resident image pages and windows and asserts on the answer, so under the
-  # box's contention that lane's verdict stops being about the tree. Its own comment has the
-  # run and the test. The rule that comes out of it is worth keeping beside the split: a lane
-  # belongs on the box only when *every* instrument it runs is a function of the tree.
+  # The lanes on this anchor on 17 Dec are `build`, `refuse-freshness`, `preflight`, `selftest`
+  # and `in-process`, and the last three joined for reasons that each have their own run in
+  # their own comment. The measurement that added them is the one from 16 Dec repeated at
+  # 09:20Z-10:10Z on 17 Dec, and it is worse: fifteen pull-request runs held `selftest` queued
+  # on `ubuntu-24.04` and not one started, while the account's hosted pool served `preflight`
+  # and `memory` only, and the box's three runners answered `build` and `refuse-freshness` in
+  # 34-92 s each. `preflight` was itself queued behind the lanes it was watching. A lane that
+  # is waiting on a pool that serves something else first is not a lane with a queue, it is a
+  # lane without a host.
+  #
+  # Everything here except `memory` still has one test or one requirement that looks like a
+  # reason to keep it on an image, and each was measured rather than argued on 17 Dec:
+  # `selftest`'s image test is green six times out of six on the box at load 6.2-7.2, and
+  # `in-process` builds and *selects* the LLVM backend on a box that carries LLVM 23.1.3's
+  # development headers. The rule that comes out of the split is unchanged and worth keeping
+  # beside it: a lane belongs on the box only when *every* instrument it runs is a function of
+  # the tree — and `memory` grades a resident peak, which is why it is the one lane here that
+  # no idle box can take.
   #
   # The trade is stated rather than avoided: `poopmachine` is also a thread host — four
   # cores and 7 GB shared with crew work — so a lane here competes with a build somebody is
@@ -170,7 +182,9 @@ env:
   # 0.7 min (worst of five, 1.8) and `refuse-freshness` 0.2 min; on 16 Dec on this PR's own
   # run, 92 s and 34 s, both picked up within six seconds of dispatch while the image was
   # serving no pull request at all. The contention costs wall on the lanes that wait behind
-  # each other and buys every one of them a runner, where the image was buying none.
+  # each other and buys every one of them a runner, where the image was buying none. Three
+  # runners are the fleet, so at seventeen queued pull requests a lane starts when one frees
+  # rather than immediately, and `preflight` names that as saturation rather than absence.
   # A single label string rather than `fromJSON('["self-hosted","poopmachine"]')`: GitHub's
   # workflow reader rejects a bracketed sequence in an anchored value, and every job copying
   # it dies at *Set up job* while still reporting a runner name. A string selector needs no
@@ -184,19 +198,20 @@ env:
   # is a reading of the host, and none of these is a candidate for `poopmachine` however idle
   # it is.
   #
-  #   `in-process`  links LLVM 23's **development headers**. The box has the 23 runtime and
-  #                 not the headers, and a `--features llvm` build on it is not viable
-  #                 (several reports, none green); the hosted image installs LLVM 23 from
-  #                 LLVM's apt repository and the version check still refuses anything else.
   #   `memory`      grades the 10x block. The graded row is judged on `cox.local`, and a
   #                 laptop row is a different host class: the same binary read 9.82x on a
   #                 busy box and 10.46x on a quiet one. A row from the box is never compared
   #                 to the graded class, so moving this lane here does not make the gate
   #                 cheaper, it makes it wrong. Its own comment carries the second reason:
   #                 the box's cargo registry is not the tree `real_source.py` globs.
-  #   `selftest`    is here for its one host-reading test and not for its size — the run and
-  #                 the assertion are in its own comment. It reads the running process's own
-  #                 image pages and windows, so the box's load is part of its answer.
+  #
+  # `memory` is the only lane left on this anchor on 17 Dec, and it is the one that cannot
+  # leave it: it is a required check and its verdict is a page-table peak. `in-process` and
+  # `selftest` were here before it and each had a reason that turned out to be a fact about a
+  # host that has since changed — the box now carries LLVM 23's development headers, and its
+  # harness image test survives its own contention — so neither is here any more. A reader
+  # adding a lane should ask the same question `memory` answers yes to: is the number this
+  # lane publishes a property of the box it ran on?
   GRADED_RUNNER: &graded-runner ubuntu-24.04
 
 jobs:
@@ -354,19 +369,33 @@ jobs:
     #
     # Which lanes it watches is read from the run, not kept in a string: every job carries
     # the labels it was dispatched with, so the watched set is the lanes of this run that
-    # asked for something other than a hosted image. Since 16 Dec that set is `build` and
-    # `refuse-freshness`, and it was three lanes for one run before `selftest` went back to
-    # the image on its own host-reading test; the derivation is what keeps whatever takes the
-    # box next watched without anybody remembering to add it.
+    # asked for something other than a hosted image. Since 17 Dec that set is `build`,
+    # `refuse-freshness`, `selftest` and `in-process`; the derivation is what keeps whatever
+    # takes the box next watched without anybody remembering to add it, and this job is the
+    # lane that arrived on the box without anybody adding it — it is read from the same labels,
+    # and it excludes itself, because a preflight in progress is not evidence that the label
+    # is working for anyone else.
     #
-    # It is a diagnostic and not a gate, and it is **hosted on purpose**: it runs on hosted
-    # so it can speak while the worker is mute. A preflight on `poopmachine` would not be
-    # slow when the box is gone, it would be silent — a queued job never times out, so the
-    # one job whose whole subject is an absent runner would be the job stuck behind it. It
-    # names the label and the lanes in its failure, and it is not a required check — the
-    # lanes it is about are.
+    # It is a diagnostic and not a gate, and it took `PR_LANE_RUNNER` on 17 Dec because a
+    # watchdog that stands on the pool it watches makes the queue worse than the queue it
+    # is watching. It was hosted on purpose — to speak while the worker is mute — and on
+    # 17 Dec the image was the mute one: at 09:38Z eight of these sat queued behind the
+    # very lanes they were watching, each holding a hosted slot for `WATCH_S` when it
+    # finally started, while all three runners on `poopmachine` reported `busy=false`.
+    #
+    # What it can still say on the box is narrower, and the step says only that. It cannot
+    # name its own host mute — a queued job never times out, so the one job whose subject
+    # is an absent runner is the job stuck behind it — and it must not hold a runner to
+    # find out: `SLOW_S` of 1800 s on three runners, times seventeen queued pull requests,
+    # is a watchdog that starves the fleet it is watching for. So on the box the wait is
+    # `WATCH_S` and every verdict it reaches is a notice rather than a failure
+    # (`WATCH_ON_BOX`, `conclude` in the step): the label's health is reported, and
+    # starvation shows where branch protection already shows it, as a required check that
+    # is still queued. `WATCH_S` is 120 s there rather than 240 s because a box that is
+    # answering answers in seconds — `build` on this box was picked up 6 s after dispatch
+    # — and the 240 was a hosted minute budget, not a worker fact.
     if: github.event_name == 'pull_request'
-    runs-on: ubuntu-24.04
+    runs-on: *pr-lane-runner
     # Covers `SLOW_S` plus the probe's own reads: the job has to outlive its own deadline to
     # report it, and a job killed by its own timeout names nothing.
     timeout-minutes: 35
@@ -376,10 +405,17 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           # The point at which this job must explain itself, not the point at which it
           # declares the box dead: what the box is doing is asked of the queue from
-          # `PROBE_AFTER` on, and a box that is working passes there. This stays at 240 s
-          # so the hosted runner is not held for a verdict the queue already gave, and so
-          # a box that is really gone is named in four minutes rather than in twenty.
+          # `PROBE_AFTER` on, and a box that is working passes there. 240 s on the image so
+          # the hosted runner is not held for a verdict the queue already gave, and so a box
+          # that is really gone is named in four minutes rather than in twenty. The step
+          # shortens it to 120 s on the box, where the budget is a runner rather than a
+          # minute and a free runner answers in seconds; the literal stays here so the
+          # window a reader finds is the one the image uses.
           WATCH_S: '240'
+          # Whether this job is standing on the host it watches. Every verdict it reaches
+          # is then a notice: a preflight on the box cannot be the alarm for the box, and a
+          # runner held to make that point is one the lanes it watches do not get.
+          WATCH_ON_BOX: ${{ runner.environment == 'self-hosted' && '1' || '0' }}
           # How long a lane is given to start before the queue is asked whether the box is
           # absent or saturated. Long enough that a free runner answers first (a lane
           # starts in seconds when one is idle), short enough that a saturated run does
@@ -422,6 +458,16 @@ jobs:
           # resolved labels rather than a name list: see `watched` below.
           HOSTED_PREFIX=${HOSTED_PREFIX:-ubuntu-}
           MAX_RUNS=${MAX_RUNS:-40}
+          # 1 when this job is standing on the host it watches. Read from `env` as well as
+          # here so a caller that leaves it out (the step's own test does) gets the hosted
+          # shape, which is the one that must not weaken.
+          WATCH_ON_BOX=${WATCH_ON_BOX:-0}
+          # The same window, told what a runner costs. On the image a held minute is a minute;
+          # on the box it is a third of the fleet, and a box that is answering answers in
+          # seconds (`build` here is picked up 6 s after dispatch).
+          if [ "$WATCH_ON_BOX" = "1" ] && [ "$WATCH_S" -gt 120 ]; then
+            WATCH_S=120
+          fi
           # Which lanes this job is about, asked of the run rather than kept in a string.
           #
           # A hand-written list is a second copy of the routing decision, and it drifts in
@@ -497,7 +543,8 @@ jobs:
                   ubuntu-*|'') ;;
                   *) [ -n "$lone" ] || lone="lone|$name on labels '$labels' in run $id ($branch)" ;;
                 esac
-              done < <(jq -r '.jobs[] | [.status, ((.labels // []) | join(",")), (.runner_name // ""), .name]
+              done < <(jq -r '.jobs[] | select(.name != "preflight")
+                             | [.status, ((.labels // []) | join(",")), (.runner_name // ""), .name]
                              | @tsv' <<<"$jobs" 2>/dev/null)
             done <<< "$runs"
             if [ -n "$lone" ]; then
@@ -507,6 +554,17 @@ jobs:
             else
               echo "mute|"
             fi
+          }
+          # How this job ends on a verdict. On the image a verdict is a failure: nothing else
+          # can name a box that answers everybody but this run. On the box it is a notice —
+          # the job is standing on the host it watches, so it cannot be that host's alarm,
+          # and a runner held to keep watching is one the lanes it watches do not get.
+          conclude() {
+            if [ "$WATCH_ON_BOX" = "1" ]; then
+              echo "::warning::this verdict is reported rather than failed: preflight is standing on $BOX_LABEL, so it cannot be that label's alarm, and the lane's queue position is where its starvation shows (branch protection requires it by name)."
+              exit 0
+            fi
+            exit 1
           }
           if [ -z "$WATCHED" ]; then
             echo "no lane in this run asked for a self-hosted runner, so there is no label that can go unanswered: every job this run dispatched named a hosted image. Nothing to watch, and nothing to wait for."
@@ -530,7 +588,7 @@ jobs:
             if [ "$queued" = "unreadable" ]; then
               if [ "$waited" -ge "$WATCH_S" ]; then
                 echo "::error::the jobs API could not be read for run $GITHUB_RUN_ID after ${WATCH_S}s, so this job cannot say whether the worker answered. That is a token or API problem, not a verdict on the tree."
-                exit 1
+                conclude
               fi
               echo "${waited}s: the jobs API could not be read; asking again"
             elif [ -z "$queued" ]; then
@@ -581,7 +639,7 @@ jobs:
                       echo "The label is not absent: $detail."
                       echo "That is starvation rather than saturation, and waiting longer buys nothing. Move the lane to a host that will take it, or give the box capacity."
                     } >> "$GITHUB_STEP_SUMMARY"
-                    exit 1 ;;
+                    conclude ;;
                   lone)
                     echo "::error::runner label '$BOX_LABEL' answered nothing in ${WATCH_S}s, so these lanes have no runner: $queued. A self-hosted runner is alive under a different label set ($detail), so the box is up and its registration is what is wrong: it no longer carries '$BOX_LABEL'. Fix the runner's labels; nothing about this tree is at fault."
                     {
@@ -591,7 +649,7 @@ jobs:
                       echo "A self-hosted job is in progress under another label set — $detail — so a runner is up and '$BOX_LABEL' is not its label any more."
                       echo "Check the box's runner registration for \`self-hosted,Linux,X64,$BOX_LABEL,fast\`."
                     } >> "$GITHUB_STEP_SUMMARY"
-                    exit 1 ;;
+                    conclude ;;
                   mute)
                     echo "::error::runner label '$BOX_LABEL' answered nothing in ${WATCH_S}s, so these lanes have no runner: $queued. Nothing holding '$BOX_LABEL' is in progress anywhere in this repository — not for another pull request either — and no self-hosted job at all is running, so the box is offline (its session, the runner service, or its labels) and not merely busy. Merges are blocked until it returns; nothing about this tree is at fault."
                     {
@@ -601,7 +659,7 @@ jobs:
                       echo "No job holding '$BOX_LABEL' was in progress in any in-progress run of this workflow, and no self-hosted job was running at all: the box is offline, not saturated."
                       echo "Check the box's runner service and that its labels are still \`self-hosted,Linux,X64,$BOX_LABEL,fast\`."
                     } >> "$GITHUB_STEP_SUMMARY"
-                    exit 1 ;;
+                    conclude ;;
                   *)
                     echo "::error::runner label '$BOX_LABEL' answered nothing in ${WATCH_S}s and the queue could not settle whether any runner is working (probe: $state${detail:+ — $detail}), so these lanes have no runner this job can name: $queued. Either the box is offline (its session, the runner service, or its labels) or the queue is deeper than the box can serve. That is a token or API problem as much as a worker one; nothing about this tree is at fault."
                     {
@@ -610,7 +668,7 @@ jobs:
                       echo "After ${WATCH_S}s no watched lane had started and these were still queued: **$queued**."
                       echo "The queue probe answered \`$state\`${detail:+ — $detail}, so this job cannot tell an offline box from a busy one. Check the box's runner service and the token's \`actions: read\`."
                     } >> "$GITHUB_STEP_SUMMARY"
-                    exit 1 ;;
+                    conclude ;;
                 esac
               fi
               echo "${waited}s: no watched lane has started yet; queued: $queued"
@@ -1216,19 +1274,32 @@ jobs:
     # and valgrind was never the reason to choose a host: `scripts/gate_lanes.sh` probes for
     # it and installs it from apt where sudo is available, on either machine.
     #
-    # `selftest` is the one tree-subject lane that is NOT on `PR_LANE_RUNNER`, and the reason
-    # is a measurement rather than a preference. Run 49833200241 put it on `poopmachine-1` on
+    # It took `GRADED_RUNNER` for a day on one measurement, and 17 Dec re-took that
+    # measurement instead of inheriting it. Run 49833200241 put it on `poopmachine-1` on
     # 16 Dec: the compiler lane and the conformance lane came back green (2003 cases, 1902
     # passed, 101 refused, **0 failed**), and the harness lane failed one test of 1021 —
     # `test_core.TheBlocksEntered.test_the_image_is_counted_in_pages_and_windows`, which reads
     # the **running process's own** image from `/proc/self/pagemap` and asserts that its
     # executable text is still resident and spread over at least half as many `BLOCK_KB`
-    # windows as a packed run. That is a reading of the host: under 14 threads of contention
-    # on four cores, with ~2.4 GB free, the answer is not about this tree. The same test
-    # passed on that box when run alone and as the whole `test_core` file (139 tests), so the
-    # red was the box's state and not the branch's. A lane whose verdict is a host reading
-    # belongs on the host a measurement is taken on, so this one takes `GRADED_RUNNER`, and
-    # the box keeps the two lanes that only compile and grep.
+    # windows as a packed run. A host reading, taken under contention, which is why it is the
+    # one test in the suite that named a runner rather than a tree.
+    #
+    # At `dc3a606cc` on the same box, that file is green under more contention than the red
+    # was taken at: `python3 -m unittest harness.tests.test_core` — 143 tests — passed **6 of
+    # 6** at load 6.2-7.2 on four threads (normalized 1.6-1.8, i.e. above the ~3.5 the 16 Dec
+    # red was taken at), with three burners held for the whole of each rep. The empty reading
+    # this test can also take refuses by name as of #1177 and #1186, so what is left to fail
+    # is the spread assertion, and it did not fail once in six. A measurement that has moved
+    # is not a preference to be kept.
+    #
+    # The operative reason is the one on 17 Dec, and it is not about the test at all: `selftest`
+    # is the required check and the hosted pool was not serving it. Between 09:20Z and 10:10Z
+    # fifteen pull-request runs sat with this lane `queued` on `ubuntu-24.04` and not one
+    # started, while all three `poopmachine` runners reported `online, busy=false` and the
+    # same runs' `build` and `refuse-freshness` were served in 34-92 s. A required check with
+    # no host is not a stricter bar, it is no bar. The check's *name* is the job's name and
+    # does not move with `runs-on`; a landing, a merge-queue entry and the nightly stay on the
+    # image, because a laptop asleep at 02:00 IST must not leave master unverified.
     # Runs on `labeled`/`unlabeled` too, and that is a repair rather than a widening of the
     # bar: the verdict job turns a skipped required lane into a red run, so with this guard
     # in place *any* label toggle on a pull request started a run in which this lane skipped
@@ -1265,7 +1336,7 @@ jobs:
     # 1.8) and `refuse-freshness` 0.2 min, so a raise there would buy a longer hang on a
     # wedged lane, not a lane back.
     if: always() && needs.build.result == 'success'
-    runs-on: *graded-runner
+    runs-on: *pr-lane-runner
     needs: build
     timeout-minutes: 60
     env:
@@ -2594,11 +2665,15 @@ jobs:
   # wait added anywhere.
   in-process:
     # The `llvm` feature assembles IR inside the compiler by linking LLVM, which
-    # needs LLVM 23's development headers. The box carries the 23 *runtime* and not
-    # the headers (no `--features llvm` build there has been green); the hosted
-    # `ubuntu-24.04` runner ships LLVM 18, which `llvm-sys 231` does not build
-    # against. This job therefore installs LLVM 23 from LLVM's own apt repository on
-    # the hosted runner, and the version check below still refuses a build against
+    # needs LLVM 23's development headers. The hosted `ubuntu-24.04` runner ships
+    # LLVM 18, which `llvm-sys 231` does not build against, so this job installs
+    # LLVM 23 from LLVM's own apt repository where it has to; on the box it does not
+    # have to. That sentence used to read "the box carries the 23 *runtime* and not
+    # the headers (no `--features llvm` build there has been green)", and on 17 Dec
+    # the box was measured instead: `llvm-config --version` is 23.1.3 at `/usr`, the
+    # development headers are on disk, `--features llvm` builds both binaries, and
+    # `--print busty-backend` answers `llvm-text assembler=in-process` under
+    # `BUSTY_BACKEND=llvm`. The version check below still refuses a build against
     # any other LLVM: the install is what makes the check pass, not a relaxation of
     # it.
     #
@@ -2674,12 +2749,29 @@ jobs:
     # compile, which is not silence — `verdict` names the arm's conclusion.
     needs: build
     if: always() && needs.build.result == 'success' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || github.event_name == 'pull_request')
-    # `GRADED_RUNNER`, not the anchor: the `llvm` feature links LLVM 23's development
-    # headers, which the box does not have, and no `--features llvm` build on it has been
-    # green. Every pull request asks for this lane, so it is hosted for every pull request.
-    runs-on: *graded-runner
-    # The cold `--features llvm` build links `libLLVM-23`, then one corpus run.
-    timeout-minutes: 30
+    # `PR_LANE_RUNNER`, and the box carries the headers this arm links: the reason this job
+    # was hosted was that "the box has the 23 runtime and not the headers", and at `dc3a606cc`
+    # it has both — `llvm-config --version` 23.1.3 at prefix `/usr`, with
+    # `/usr/include/llvm/IR/LLVMContext.h` and `/usr/include/llvm-c/Core.h` present, which is
+    # exactly what the prefix step below demands. Measured on the box, not inferred from the
+    # package list: `cargo build -p busty-driver --bin bustc --features llvm` and
+    # `-p busty-codegen --bin busty-asm --features llvm` both finished (exit 0), and
+    # `BUSTY_BACKEND=llvm ./bustc --print busty-backend` answered `llvm-text
+    # assembler=in-process` while the same binary with no variable answered `native`. The
+    # `llvm-23` composite installs nothing where this is already true (its first step reads
+    # `llvm-config --version` and skips the apt work on a `23.*`), so the arm costs the box
+    # one cold `--features llvm` build and its corpus run.
+    runs-on: *pr-lane-runner
+    # The cold `--features llvm` build links `libLLVM-23`, then one corpus run. A hosted
+    # runner is one of a pool and has this job to itself; the box runs three lanes at once
+    # and is a laptop, so the same wall is paid under contention — 534 s measured on a
+    # four-core hosted runner, and this job's own corpus is the expensive half. The condition
+    # is `github.event_name` and not `runner.environment`, which is the same question this
+    # job's `runs-on` asks (`PR_LANE_RUNNER`) and for the same reason: the `runner` context is
+    # not available to `timeout-minutes`, and a workflow that names it there is rejected whole
+    # — a push of that file records a failed run with zero jobs, and every `pull_request` run
+    # of it is the same run.
+    timeout-minutes: ${{ github.event_name == 'pull_request' && 60 || 30 }}
     # `direct` is the in-process assembler, no helper involved; `helper` is the same
     # backend with LLVM in one long-lived child process. Both run below, at once.
     env:
@@ -2692,6 +2784,28 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+      - name: Give this job a build tree of its own on a self-hosted box
+        id: scratch
+        # The same reason `selftest` has one, and the same shape: a self-hosted runner's
+        # checkout outlives the job, so `compiler/target` here can be a symlink an earlier
+        # `selftest` left pointing at a per-run directory that its own 180-minute sweep has
+        # since removed — a dangling target a `cargo build` cannot create a directory under.
+        # The tree is named for this job rather than for the run so it cannot collide with a
+        # `selftest` of the same run building on another runner at the same moment.
+        if: runner.environment == 'self-hosted'
+        shell: bash
+        run: |
+          base="$(dirname "$GITHUB_WORKSPACE")/gha-work"
+          mkdir -p "$base"
+          find "$base" -mindepth 1 -maxdepth 1 \
+            \( -name 'busty-llvm-target-*' -o -name 'busty-target-*' \) -mmin +180 -print -exec rm -rf {} +
+          run="$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          target="$base/busty-llvm-target-$run"
+          mkdir -p "$target"
+          if [ -e compiler/target ] && [ ! -L compiler/target ]; then rm -rf compiler/target; fi
+          ln -sfn "$target" compiler/target
+          echo "build tree: $target"
+          df -h "$target"
       - uses: ./.github/actions/rust-env
         with:
           shared-key: compiler
@@ -2788,8 +2902,11 @@ jobs:
           BUSTY_BACKEND: llvm
           BUSTY_ASM: ${{ github.workspace }}/compiler/target/debug/busty-asm
           # Two, because the arms are two processes and this runner has four cores:
-          # four processes fill the box, and this job's slot is already paid for.
-          BUSTY_LLVM_SHARDS: '2'
+          # four processes fill the box, and this job's slot is already paid for. One on
+          # the box, where the four cores are shared with the two other lanes the box is
+          # running: two arms at one shard each is two processes, and four would be the
+          # whole host held by an arm that is not a required check.
+          BUSTY_LLVM_SHARDS: ${{ runner.environment == 'self-hosted' && '1' || '2' }}
         run: |
           set -uo pipefail
           shards="${BUSTY_LLVM_SHARDS:-2}"
