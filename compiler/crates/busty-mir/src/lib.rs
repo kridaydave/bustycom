@@ -3785,6 +3785,40 @@ impl Builder<'_> {
                 self.assign(temp, Rvalue::Borrow(Place { local: slot, projections: Vec::new() }));
                 Ok(Operand::Copy(temp))
             }
+            // The same slot as `TempRef`, but a slot the enclosing **block** owns
+            // rather than the statement: a `let` initialiser's borrow keeps the
+            // temporary alive as long as the binding (rustc's temporary-lifetime
+            // extension), and the read happens after the call that built it has
+            // returned. Registering it on the scope drops it where the block ends,
+            // after the binding, exactly where rustc's temporary dies.
+            TExprKind::TempExtRef { value, shape, mutable: _ } => {
+                let inner_ty = value.ty;
+                let lowered = self.lower_expr(value)?;
+                let slot = self.temp(inner_ty);
+                self.assign(slot, Rvalue::Use(lowered));
+                if releases_on_drop(self.store, inner_ty) {
+                    self.set_flag(slot, true);
+                    if let Some(scope) = self.scopes.last_mut() {
+                        scope.locals.push(slot);
+                    }
+                }
+                let place = Place { local: slot, projections: Vec::new() };
+                let temp = self.temp(expr.ty);
+                let borrowed = match shape {
+                    busty_typeck::TempShape::Whole => Rvalue::Borrow(place),
+                    busty_typeck::TempShape::Field(index) => {
+                        Rvalue::Borrow(Place { local: slot, projections: vec![Projection::Field(*index)] })
+                    }
+                    // Bounds checked where the borrow is taken, exactly as a
+                    // borrow of an indexed place is.
+                    busty_typeck::TempShape::Element(index) => {
+                        let index = self.lower_expr(index)?;
+                        Rvalue::ElementRef { base: place, index }
+                    }
+                };
+                self.assign(temp, borrowed);
+                Ok(Operand::Copy(temp))
+            }
             TExprKind::SliceGet { base, index, checked, .. } => {
                 let place = self.place(base);
                 let index = self.lower_expr(index)?;
