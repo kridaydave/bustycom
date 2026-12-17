@@ -1606,6 +1606,16 @@ impl ElemTy {
             other if other.is_reference() && !matches!(other, Ty::Ref { .. }) => {
                 Some(ElemTy::RefTo(store.intern_pointee(other)))
             }
+            // A reference whose pointee is a parameter — `fn(&AnyValue) -> &T`,
+            // which is the item of clap_builder's `ValuesRef` — is one word like
+            // every other reference, and it has to be an element: the adaptor's
+            // item type is asked of the *declaration*, before any instantiation
+            // supplies `T`, and a chain whose element cannot be named is a type
+            // this build cannot spell. It is outside `is_reference`'s four shapes
+            // because nothing dereferences it before substitution; the row the
+            // element names is the reference itself, and the substitution replaces
+            // it exactly as it replaces the field's own type.
+            Ty::ParamRef { .. } | Ty::GenRef { .. } => Some(ElemTy::RefTo(store.intern_pointee(ty))),
             // A raw pointer's element is its own row in the pointee table: an
             // element carries no second element, and the pointee is a `Ty` the
             // table already names.
