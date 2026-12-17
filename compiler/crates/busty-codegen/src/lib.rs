@@ -8404,11 +8404,22 @@ pub(crate) fn emit_drop(
         // A trait object that owns its value: slot 0 of the table the value carries
         // is the dropper for the concrete type, and it is the only thing at this
         // site that knows how big the allocation is.
+        //
+        // The data word is read before the table, as a box's own word is, so zeroes
+        // mean the value is gone: a slot this build emptied — the field a partial
+        // move took out of it, which is what `Statement::Inert` writes — names no
+        // allocation and no table, and reading the table first would call a null
+        // table as a dropper. An owning box never holds a null address otherwise.
         Ty::Dyn { owned: true, .. } => {
             let pair = temps.next();
             ir.push_str(&format!("  %{pair} = load {{ ptr, ptr }}, ptr {pointer}\n"));
             let data = temps.next();
             ir.push_str(&format!("  %{data} = extractvalue {{ ptr, ptr }} %{pair}, 0\n"));
+            let gone = temps.next();
+            let done = temps.next();
+            let live = temps.next();
+            ir.push_str(&format!("  %{gone} = icmp eq ptr %{data}, null\n"));
+            ir.push_str(&format!("  br i1 %{gone}, label %{done}, label %{live}\n{live}:\n"));
             let table = temps.next();
             ir.push_str(&format!("  %{table} = extractvalue {{ ptr, ptr }} %{pair}, 1\n"));
             let entry = temps.next();
@@ -8416,6 +8427,7 @@ pub(crate) fn emit_drop(
             let dropper = temps.next();
             irwrite::load_ty(ir, &dropper, "ptr", &irwrite::ssa(&entry));
             ir.push_str(&format!("  call void %{dropper}(ptr noundef %{data})\n"));
+            ir.push_str(&format!("  br label %{done}\n{done}:\n"));
         }
         Ty::Dyn { owned: false, .. } => {}
         // An `Option` releases its payload only where the tag says it holds one:

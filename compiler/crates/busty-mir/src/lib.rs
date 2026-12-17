@@ -3498,6 +3498,28 @@ impl Builder<'_> {
             // `o.as_ref()`: the tag and the payload's address, read where the
             // option already lives. The checker has promised a place, so no copy
             // of the option is made and nothing it owns changes hands.
+            // `o.as_ref()` where the option is a field of a reference the
+            // expression produced: the reference gets a local of its own — the
+            // storage it names belongs to whoever answered it, so nothing but the
+            // word is held here — and the payload's address is read through it.
+            TExprKind::OptionAsRefThrough { base, projections } => {
+                let value = self.lower_expr(base)?;
+                let slot = self.temp(base.ty);
+                self.assign(slot, Rvalue::Use(value));
+                let place = Place {
+                    local: slot,
+                    projections: projections
+                        .iter()
+                        .map(|projection| match projection {
+                            TProjection::Deref => Projection::Deref,
+                            TProjection::Field(index) => Projection::Field(*index),
+                        })
+                        .collect(),
+                };
+                let out = self.temp(expr.ty);
+                self.assign(out, Rvalue::OptionAsRef(place));
+                Ok(Operand::Copy(out))
+            }
             TExprKind::OptionAsRef { place } => {
                 let out = self.temp(expr.ty);
                 self.assign(out, Rvalue::OptionAsRef(self.place(place)));
@@ -4241,6 +4263,30 @@ impl Builder<'_> {
                 }
                 Ok(Operand::Copy(dest))
             }
+            // A field moved out of a temporary. The base gets a local of its own —
+            // rustc's model is that every `f().field` reads a place of the
+            // temporary anyway — the field is read out of it, and the slot it left
+            // is emptied so the temporary's own release at the end of the statement
+            // finds nothing to free there. `deref` is the box's one projection: the
+            // field is the pointee's, behind the address the box holds.
+            TExprKind::FieldMove { base, deref, index } => {
+                let value = self.lower_expr(base)?;
+                let temp = self.temp(base.ty);
+                self.assign(temp, Rvalue::Use(value));
+                let mut projections = Vec::new();
+                if *deref {
+                    projections.push(Projection::Deref);
+                }
+                projections.push(Projection::Field(*index));
+                let source = Place { local: temp, projections };
+                let dest = self.temp(expr.ty);
+                self.assign(dest, Rvalue::Read(source.clone()));
+                self.emit(Statement::Inert(source));
+                if owns_something(self.store, base.ty) {
+                    self.defer_temp_drop(temp);
+                }
+                Ok(Operand::Copy(dest))
+            }
             TExprKind::Some(value) => {
                 let value = self.lower_expr(value)?;
                 let dest = self.temp(expr.ty);
@@ -4777,7 +4823,8 @@ impl Builder<'_> {
             }
             TExprKind::TryOption { operand } => self.lower_try_option(expr, operand),
             TExprKind::Ok { value } => self.lower_result_ok(expr, value),
-            TExprKind::OptionUnwrap { value } => self.lower_option_unwrap(expr, value),
+            TExprKind::OptionUnwrap { value } => self.lower_option_unwrap(expr, value, None),
+            TExprKind::OptionExpect { value, message } => self.lower_option_unwrap(expr, value, Some(message)),
             TExprKind::OptionUnwrapUnchecked { value } => self.lower_option_unwrap_unchecked(expr, value),
             TExprKind::ResultUnwrapUnchecked { value } => self.lower_result_unwrap_unchecked(expr, value),
             TExprKind::OptionEq { left, right, negated } => self.lower_option_eq(expr, left, right, *negated),
@@ -5445,7 +5492,7 @@ impl Builder<'_> {
     /// this body — the point of the operator.
     /// `o.unwrap()`: the payload, or the panic rustc ends the program with. The
     /// payload is read only on the path that proved the tag is set.
-    fn lower_option_unwrap(&mut self, expr: &TExpr, value: &TExpr) -> Result<Operand, ()> {
+    fn lower_option_unwrap(&mut self, expr: &TExpr, value: &TExpr, message: Option<&str>) -> Result<Operand, ()> {
         let held = self.lower_expr(value)?;
         let local = self.materialise(held, value.ty);
         let set = self.temp(Ty::Bool);
@@ -5460,7 +5507,13 @@ impl Builder<'_> {
 
         self.switch_to(none_bb);
         let index = self.mir.literals.len() as u32;
-        self.mir.literals.push(Literal::text("called `Option::unwrap()` on a `None` value"));
+        // rustc's text for the two is one sentence with the payload's name in it;
+        // an `expect` appends the message the program wrote.
+        let text = match message {
+            Some(message) => format!("called `Option::expect()` on a `None` value: {message}"),
+            None => "called `Option::unwrap()` on a `None` value".to_owned(),
+        };
+        self.mir.literals.push(Literal::text(&text));
         let gone = self.temp(Ty::Unit);
         self.assign(gone, Rvalue::Call { callee: Callee::Panic(index), args: Vec::new() });
         self.panics_at(expr.span);
