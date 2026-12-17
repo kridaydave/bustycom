@@ -6463,6 +6463,9 @@ fn const_arg_src(expr: &syn::Expr, cfg: Option<&CfgSet>) -> Option<TySrc> {
     match expr {
         syn::Expr::Lit(lit) => match &lit.lit {
             syn::Lit::Int(int) => int.base10_parse::<u64>().ok().map(TySrc::Const),
+            // `HasIterator<true>`: a bool literal is a const argument, and `false`
+            // is the value zero in the slot.
+            syn::Lit::Bool(b) => Some(TySrc::Const(u64::from(b.value()))),
             _ => None,
         },
         syn::Expr::Path(path) if path.qself.is_none() => {
