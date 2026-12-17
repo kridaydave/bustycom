@@ -569,11 +569,11 @@ Ok(()),
 Err(Error),
 }
 // rustc's `fmt::Result` is `Result<(), Error>`, a type alias, so a caller
-// reads it with every method the generic `Result` carries. This build has no
-// type aliases, so the enum is nominal and the read methods are written out —
-// the same three the generic `Result` declares, answering the same way. A
-// `Display` body that ends in `f.write_str(..)` hands one back, and `anyhow`
-// asks `fmt::write(..).is_ok()` before trusting the buffer it wrote into.
+// reads it with the generic `Result`'s methods. This build has no type
+// aliases, so the enum is nominal and the two `Copy` reads are written out —
+// the ones a `Display` body that ends in `f.write_str(..)` and a caller that
+// asks `fmt::write(..).is_ok()` before trusting the buffer it wrote into need
+// (`anyhow`'s `ensure`, `src/ensure.rs:83`).
 impl Result {
 pub fn is_ok(&self) -> bool {
 match self {
@@ -587,15 +587,6 @@ Result::Ok(_) => false,
 Result::Err(_) => true,
 }
 }
-pub fn unwrap(self) {
-match self {
-Result::Ok(()) => {}
-Result::Err(_) => __busty_fmt_panic(),
-}
-}
-}
-fn __busty_fmt_panic() {
-loop {}
 }
 /// `core::fmt::Error`: rustc's unit struct, the value `fmt::Result`'s `Err`
 /// carries and the one a program writes as `fmt::Error`. It was declared

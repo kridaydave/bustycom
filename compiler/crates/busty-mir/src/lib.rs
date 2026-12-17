@@ -3895,6 +3895,30 @@ impl Builder<'_> {
                 }
                 Ok(Operand::Copy(dest))
             }
+            // A field moved out of a temporary. The base gets a local of its own —
+            // rustc's model is that every `f().field` reads a place of the
+            // temporary anyway — the field is read out of it, and the slot it left
+            // is emptied so the temporary's own release at the end of the statement
+            // finds nothing to free there. `deref` is the box's one projection: the
+            // field is the pointee's, behind the address the box holds.
+            TExprKind::FieldMove { base, deref, index } => {
+                let value = self.lower_expr(base)?;
+                let temp = self.temp(base.ty);
+                self.assign(temp, Rvalue::Use(value));
+                let mut projections = Vec::new();
+                if *deref {
+                    projections.push(Projection::Deref);
+                }
+                projections.push(Projection::Field(*index));
+                let source = Place { local: temp, projections };
+                let dest = self.temp(expr.ty);
+                self.assign(dest, Rvalue::Read(source.clone()));
+                self.emit(Statement::Inert(source));
+                if owns_something(self.store, base.ty) {
+                    self.defer_temp_drop(temp);
+                }
+                Ok(Operand::Copy(dest))
+            }
             TExprKind::Some(value) => {
                 let value = self.lower_expr(value)?;
                 let dest = self.temp(expr.ty);

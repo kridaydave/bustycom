@@ -1032,6 +1032,13 @@ pub enum TExprKind {
     /// `CStr::to_bytes(&self)`: the pair's address beside its length less the
     /// terminator, as the `&[u8]` a serialiser reads.
     CStrBytes { place: TPlace },
+    /// A field **moved** out of a temporary: `w.n` where `w` is `f()`'s value, or
+    /// `mk().s` where `mk` answers a `Box`. rustc reads a field of a temporary as
+    /// a place of it — E0509 refuses only a type that implements `Drop` — so the
+    /// field leaves and what the temporary still holds is released at the end of
+    /// the statement. The `deref` flag is the box's one projection: a `Box`'s
+    /// field is its pointee's, read through the address the box holds.
+    FieldMove { base: Box<TExpr>, deref: bool, index: u32 },
     /// `*b` where the pointee is not `Copy`: the value is moved out of the
     /// allocation and a new binding owns it, so the box is released without
     /// running the pointee's glue a second time.
@@ -2228,6 +2235,7 @@ fn shift_expr(expr: &mut TExpr) {
         | TExprKind::VecFromSlice(inner) => shift_expr(inner),
         TExprKind::BoxUnsize { value, .. } => shift_expr(value),
         TExprKind::BoxTake { place } => shift_place(place),
+        TExprKind::FieldMove { base, .. } => shift_expr(base),
         TExprKind::Call { args, .. } => args.iter_mut().for_each(shift_expr),
         TExprKind::CallValue { callee, args } => {
             shift_expr(callee);
@@ -29092,6 +29100,10 @@ self.is_place(base)
             // pointee's own release included. A boxed slice and a box of a
             // type with no size are the same block behind the same null word.
             Ty::Box(_) | Ty::BoxSlice { .. } | Ty::BoxUnsized(_) => true,
+            // An owning trait object is the same two words — data beside table —
+            // and its glue reads the data word first for the same reason: a null
+            // address names neither an allocation nor a table to call.
+            Ty::Dyn { owned: true, .. } => true,
             Ty::Array { elem, len } => len == 0 || self.cut_from_place(elem.ty(self.store)),
             Ty::Tuple(index) => match self.store.tuple_of(index).map(|elements| elements.to_vec()) {
                 Some(elements) => elements.iter().all(|element| self.cut_from_place(*element)),
@@ -37100,6 +37112,16 @@ self.function_item_of(segments)
                     // the copy rustc refuses (E0507), which is why the flag is the
                     // receiver's and not the statement's.
                     if self.owns_a_read_value(ty) && !(smart.is_some() && self.receiver_borrow > 0) {
+                        // rustc reads a field of a temporary as a place of it and
+                        // moves the field out; what the temporary still holds is
+                        // released at the end of the statement (E0509 refuses only
+                        // a type that implements `Drop`). The move is only sound
+                        // here when the slot it leaves can be emptied, which is what
+                        // promises the temporary's own glue that the field is no
+                        // longer its to release.
+                        if self.cut_from_place(ty) {
+                            return Ok(TExpr { ty, span, kind: TExprKind::FieldMove { base: Box::new(base), deref, index } });
+                        }
                         refusal(
                             self.diags,
                             span,
@@ -40615,6 +40637,7 @@ impl Finalize<'_> {
             TExprKind::BoxNew(inner) | TExprKind::BoxRetype(inner) | TExprKind::BoxSliceFrom(inner) | TExprKind::BoxStrFrom(inner) | TExprKind::VecFromSlice(inner) => self.expr(inner, false),
             TExprKind::BoxUnsize { value, .. } => self.expr(value, false),
             TExprKind::BoxTake { .. } => {}
+            TExprKind::FieldMove { base, .. } => self.expr(base, false),
             TExprKind::CoerceFnPtr(inner) => self.expr(inner, false),
             TExprKind::CallValue { callee, args } => {
                 self.expr(callee, false);
