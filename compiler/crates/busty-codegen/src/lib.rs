@@ -634,11 +634,19 @@ impl<'a> CodegenItem<'a> {
         }
         seen.push(def);
         let Some(layout) = self.layout(def) else { return };
-        if layout.is_zst() {
-            return;
-        }
         for member in layout.members(self.layouts, self.tuples, self.pointees) {
             self.collect_adts_into(member, order, seen);
+        }
+        if layout.is_zst() {
+            // A zero-sized type declares no `%adt` — `void` is its whole LLVM
+            // spelling — but its destructor is still a function this module calls,
+            // and a scope guard (`struct Guard;` with a `Drop` impl) is exactly
+            // that shape. So the walk records one whose release it defines, and
+            // stops here rather than in the rows above.
+            if needs_glue(self, Ty::Adt(def)) {
+                order.push(def);
+            }
+            return;
         }
         // A `LinkedList`'s element is not one of its members — the value is three
         // words (head, tail, len) — but it is a type this module names all the same:
@@ -1639,6 +1647,12 @@ impl LlvmBackend {
         let adts = item.adt_defs();
         for def in adts.iter().copied() {
             let Some(layout) = item.layout(def).cloned() else { continue };
+            // A zero-sized type is no LLVM type at all — `void` is what every read
+            // and write of it is spelled with — so it has no row here even when the
+            // walk recorded it for its destructor.
+            if layout.is_zst() {
+                continue;
+            }
             // A payload field of type `()` is a member with no value — `Ok(())`
             // is `{ i32, {}, %adtError }` — because a `void` member is not a
             // struct type at all.
@@ -2247,18 +2261,22 @@ impl LlvmBackend {
         let panics = panic_kinds(item);
         // What a panic unwinding through this frame releases, and the record the
         // walker finds it by. A local whose type has no glue has nothing to
-        // release, and a zero-sized one has no storage to point at.
+        // release; a zero-sized one has no storage, but its destructor is still
+        // what an unwind owes — a guard that only runs on the normal path is
+        // missing exactly where it matters most.
         let unwind: Vec<(Local, Option<Local>, Option<Local>)> = item
             .mir
             .unwind
             .iter()
             .filter(|entry| {
                 let ty = item.mir.locals[entry.local.0 as usize];
-                !irwrite::is_void(item, ty)
-                    && match entry.flag {
+                match irwrite::is_void(item, ty) {
+                    true => entry.flag.is_some() && needs_glue(item, ty),
+                    false => match entry.flag {
                         Some(_) => needs_glue(item, ty),
                         None => matches!(ty, Ty::Vec { .. }),
-                    }
+                    },
+                }
             })
             .map(|entry| (entry.local, entry.flag, entry.from))
             .collect();
@@ -2793,7 +2811,22 @@ impl LlvmBackend {
                 ir.push_str(&format!(
                     "  %uwv{index} = getelementptr inbounds %uw.rec, ptr %uwrec, i32 0, i32 2, i32 {index}\n"
                 ));
-                ir.push_str(&format!("  store ptr %l{}, ptr %uwv{index}\n", local.0));
+                // A zero-sized binding has no slot: the address its release takes
+                // is rustc's dangling one, at the type's own alignment. The entry
+                // names it the same way the drop statement does, so the walker can
+                // call the glue with an address that names nothing and is read by
+                // nobody.
+                let address = match irwrite::is_void(item, item.mir.locals[local.0 as usize]) {
+                    true => {
+                        ir.push_str(&format!(
+                            "  %uwz{index} = inttoptr i64 {} to ptr\n",
+                            align_of(item, item.mir.locals[local.0 as usize]).max(1)
+                        ));
+                        format!("%uwz{index}")
+                    }
+                    false => format!("%l{}", local.0),
+                };
+                ir.push_str(&format!("  store ptr {address}, ptr %uwv{index}\n"));
                 ir.push_str(&format!(
                     "  %uwf{index} = getelementptr inbounds %uw.rec, ptr %uwrec, i32 0, i32 3, i32 {index}\n"
                 ));
@@ -2895,10 +2928,18 @@ impl LlvmBackend {
                     // The value's glue, read from the place's address: a box frees
                     // its allocation, and owned fields are released through it.
                     Statement::Drop(place) => {
-                        // A value with no storage — a zero-sized struct — owns
-                        // nothing: there is no address to drop and no glue to run.
+                        // A value with no storage has no address to drop *through*,
+                        // but it can still own a destructor: a zero-sized type with
+                        // a `Drop` impl is the scope-guard shape, and rustc runs it
+                        // at the end of the scope and at an explicit `drop`. Every
+                        // projection out of a zero-sized place is zero-sized too, so
+                        // the type dropped here is the root's.
                         let root = item.mir.locals.get(place.local.0 as usize).copied().unwrap_or(Ty::Unit);
                         if irwrite::is_void(item, root) {
+                            if needs_glue(item, root) {
+                                let pointer = dangling_address(item, root, &mut temps, &mut ir);
+                                emit_drop(item, root, pointer, &mut temps, &mut ir, &mut glues)?;
+                            }
                             continue;
                         }
                         // The type dropped is the place's, not its root local's: a
@@ -6077,7 +6118,9 @@ fn emit_refcount_release(
         let data = temps.next();
         irwrite::load_ty(ir, &data, "ptr", &irwrite::ssa(&block));
         ir.push_str(&format!("  call void @free(ptr noundef %{data})\n"));
-    } else if needs_glue(item, value_ty) && size_of(item, value_ty) > 0 {
+    } else if needs_glue(item, value_ty) {
+        // A payload with no bytes still owes its destructor, at the block's own
+        // address: that is the address rustc hands `Rc<Guard>` and `Arc<Guard>`.
         let entry = plan.and_then(|plan| plan.counted_value());
         emit_field_release(item, RecordRelease::Value(value_ty), &irwrite::ssa(&block), entry, temps, ir, glues)?;
     }
@@ -6141,7 +6184,9 @@ fn emit_arc_release(
         let data = temps.next();
         irwrite::load_ty(ir, &data, "ptr", &irwrite::ssa(&block));
         ir.push_str(&format!("  call void @free(ptr noundef %{data})\n"));
-    } else if needs_glue(item, value_ty) && size_of(item, value_ty) > 0 {
+    } else if needs_glue(item, value_ty) {
+        // A payload with no bytes still owes its destructor, at the block's own
+        // address: that is the address rustc hands `Rc<Guard>` and `Arc<Guard>`.
         let entry = plan.and_then(|plan| plan.counted_value());
         emit_field_release(item, RecordRelease::Value(value_ty), &irwrite::ssa(&block), entry, temps, ir, glues)?;
     }
@@ -7723,12 +7768,18 @@ fn intrinsic_call(
             }
             let (value, _) = argument(0, temps, ir)?;
             let text = item.llvm(value_ty);
-            if size_of(item, value_ty) > 0 {
-                let slot = temps.next();
-                ir.push_str(&format!("  %{slot} = alloca {text}, align {}\n", align_of(item, value_ty)));
-                ir.push_str(&format!("  store {text} {value}, ptr %{slot}\n"));
-                emit_drop(item, value_ty, irwrite::ssa(&slot), temps, ir, glues)?;
+            if irwrite::is_void(item, value_ty) {
+                // A zero-sized value reaches `drop` with nothing to store, and its
+                // destructor still runs: `mem::drop(Guard)` releases the guard at
+                // the dangling address rustc hands it.
+                let pointer = dangling_address(item, value_ty, temps, ir);
+                emit_drop(item, value_ty, pointer, temps, ir, glues)?;
+                return Ok(());
             }
+            let slot = temps.next();
+            ir.push_str(&format!("  %{slot} = alloca {text}, align {}\n", align_of(item, value_ty)));
+            ir.push_str(&format!("  store {text} {value}, ptr %{slot}\n"));
+            emit_drop(item, value_ty, irwrite::ssa(&slot), temps, ir, glues)?;
         }
         // A `Mutex`/`RwLock` is a block holding the value, beside the word that says
         // whether it is taken. The word is a field of the handle, not of the block, so
@@ -8189,6 +8240,17 @@ fn zero_sized_align(item: &CodegenItem<'_>, ty: Ty) -> Option<u64> {
     }
 }
 
+/// The address a release of a zero-sized value is handed: rustc's dangling one,
+/// the type's own alignment as an integer. A value with no bytes has no storage to
+/// point at, but its destructor still takes `&mut self`, and `inttoptr` is an
+/// instruction here rather than a constant expression — a store of a constant
+/// `inttoptr` is a module LLVM refuses.
+fn dangling_address(item: &CodegenItem<'_>, ty: Ty, temps: &mut TempCounter, ir: &mut String) -> String {
+    let address = temps.next();
+    ir.push_str(&format!("  %{address} = inttoptr i64 {} to ptr\n", align_of(item, ty).max(1)));
+    irwrite::ssa(&address)
+}
+
 fn needs_glue(item: &CodegenItem<'_>, ty: Ty) -> bool {
     match ty {
         Ty::Box(_) => true,
@@ -8388,12 +8450,13 @@ pub(crate) fn emit_drop(
             let Some(pointee) = item.pointees.get(id as usize).copied() else {
                 return Err(format!("a box of pointee {id}, which is not declared"));
             };
-            // A zero-sized pointee was never allocated, so its release is the `free`
-            // of nothing at all: the address the box holds is the alignment word,
-            // not a block, and freeing it is the one way this goes wrong loudly.
-            if zero_sized_align(item, pointee).is_some() {
-                return Ok(());
-            }
+            // A zero-sized pointee was never allocated, so its release frees
+            // nothing: the address the box holds is the alignment word, not a
+            // block, and freeing it is the one way this goes wrong loudly. Its
+            // *destructor* still runs — a `Box<Guard>` runs `Guard::drop` at the
+            // alignment word rustc hands it — which is the difference #1183 draws
+            // between a value's storage and its release.
+            let zero_sized = zero_sized_align(item, pointee).is_some();
             let loaded = temps.next();
             irwrite::load_ty(ir, &loaded, "ptr", &pointer);
             // A box a move emptied is all zeroes, and zero is the address no
@@ -8408,7 +8471,9 @@ pub(crate) fn emit_drop(
             if needs_glue(item, pointee) {
                 emit_drop(item, pointee, irwrite::ssa(&loaded), temps, ir, glues)?;
             }
-            ir.push_str(&format!("  call void @free(ptr %{loaded})\n"));
+            if !zero_sized {
+                ir.push_str(&format!("  call void @free(ptr %{loaded})\n"));
+            }
             ir.push_str(&format!("  br label %{done}\n{done}:\n"));
         }
         // A boxed slice owns one block: the data word is what `free` takes, and
@@ -8876,7 +8941,7 @@ fn shape_fields(item: &CodegenItem<'_>, shape: GlueShape) -> Result<Vec<GlueFiel
             let value_ty = item.builtin_row(def).and_then(|row| row.args.first().copied()).unwrap_or(Ty::Unit);
             let weak_at = refcount_offsets(item, value_ty).1;
             let mut fields = Vec::new();
-            if !matches!(value_ty, Ty::String) && needs_glue(item, value_ty) && size_of(item, value_ty) > 0 {
+            if !matches!(value_ty, Ty::String) && needs_glue(item, value_ty) {
                 fields.push(GlueField { variant: 0, slot: None, release: RecordRelease::Value(value_ty) });
             }
             fields.push(GlueField { variant: 0, slot: None, release: RecordRelease::HandleTail { weak_at } });
@@ -8897,11 +8962,18 @@ fn shape_fields(item: &CodegenItem<'_>, shape: GlueShape) -> Result<Vec<GlueFiel
                     }
                     // The field's slot, not its declared index: a repr(Rust)
                     // payload's members sit in rustc's order, so field 3 of a
-                    // struct may be member 0 of the aggregate.
-                    let slot = layout
-                        .llvm_index(variant as u32, field as u32, item.layouts, item.tuples, item.pointees)
-                        .ok_or_else(|| format!("no slot for field {field} of variant {variant}"))?;
-                    fields.push(GlueField { variant, slot: Some(slot), release: RecordRelease::Value(*field_ty) });
+                    // struct may be member 0 of the aggregate. A zero-sized value
+                    // has no members at all — every field of it is at its own
+                    // address — so its release is handed the pointer and no slot.
+                    let slot = match layout.is_zst() {
+                        true => None,
+                        false => Some(
+                            layout
+                                .llvm_index(variant as u32, field as u32, item.layouts, item.tuples, item.pointees)
+                                .ok_or_else(|| format!("no slot for field {field} of variant {variant}"))?,
+                        ),
+                    };
+                    fields.push(GlueField { variant, slot, release: RecordRelease::Value(*field_ty) });
                 }
                 // A struct has one variant to walk; an enum's other arms are
                 // reached only by the switch the tag drives.
@@ -9106,8 +9178,10 @@ fn emit_adt_glue(
     // value's own `Drop::drop`: rustc drops the fields of a value whose destructor
     // panicked, which is the difference between releasing a `Box` field and losing
     // it. An enum waits for the tag, because which payload is live is what the tag
-    // says and a panic before that read leaves it unanswered.
-    if let Some(plan) = plan.filter(|_| !layout.has_tag && !layout.is_zst()) {
+    // says and a panic before that read leaves it unanswered. A zero-sized value has
+    // fields to give up in the same way — they are zero-sized too — and its release
+    // is just as interruptible.
+    if let Some(plan) = plan.filter(|_| !layout.has_tag) {
         for (_, entry) in plan.fields.iter().filter(|(field, _)| field.variant == 0) {
             ir.push_str(&format!("  store i1 true, ptr %{}\n", entry.flag));
         }
@@ -9222,7 +9296,9 @@ fn emit_adt_glue(
                 let data = temps.next();
                 irwrite::load_ty(ir, &data, "ptr", &irwrite::ssa(&block));
                 ir.push_str(&format!("  call void @free(ptr noundef %{data})\n"));
-            } else if needs_glue(item, value_ty) && size_of(item, value_ty) > 0 {
+            } else if needs_glue(item, value_ty) {
+                // A zero-sized payload's destructor runs at the cell's address: the
+                // cell is a real block even when the value in it has no bytes.
                 emit_drop(item, value_ty, irwrite::ssa(&block), temps, ir, glues)?;
             }
             ir.push_str(&format!("  call void @free(ptr %{block})\n"));
@@ -9254,7 +9330,9 @@ fn emit_adt_glue(
                 let data = temps.next();
                 irwrite::load_ty(ir, &data, "ptr", &irwrite::ssa(&block));
                 ir.push_str(&format!("  call void @free(ptr noundef %{data})\n"));
-            } else if needs_glue(item, value_ty) && size_of(item, value_ty) > 0 {
+            } else if needs_glue(item, value_ty) {
+                // A zero-sized payload's destructor runs at the cell's address: the
+                // cell is a real block even when the value in it has no bytes.
                 emit_drop(item, value_ty, irwrite::ssa(&block), temps, ir, glues)?;
             }
             ir.push_str(&format!("  call void @free(ptr %{block})\n"));
@@ -9266,6 +9344,18 @@ fn emit_adt_glue(
         }
     }
     if layout.is_zst() {
+        // A zero-sized value's fields have no bytes either, so every one of them
+        // sits at the address this glue was handed — the dangling one rustc passes
+        // — and a field that owns a destructor runs there, after the value's own
+        // `Drop::drop` above and in declaration order. `struct Pair(Guard, Guard);`
+        // runs both.
+        for field_ty in layout.variants.first().map(|variant| variant.fields.clone()).unwrap_or_default().iter() {
+            if !needs_glue(item, *field_ty) {
+                continue;
+            }
+            let entry = plan.and_then(|plan| plan.entry(&GlueField { variant: 0, slot: None, release: RecordRelease::Value(*field_ty) }));
+            emit_field_release(item, RecordRelease::Value(*field_ty), pointer, entry, temps, ir, glues)?;
+        }
         return Ok(());
     }
     if !layout.has_tag {
