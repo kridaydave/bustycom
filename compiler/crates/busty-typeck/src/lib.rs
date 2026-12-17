@@ -29476,7 +29476,12 @@ self.is_place(base)
     /// expression a call's `Fn(..)` bound has to instantiate.
     fn names_generic_fn(&mut self, arg: &ExprTree) -> bool {
         let ExprKind::Path(payload) = &arg.kind else { return false };
-        let PathExpr { segments, span } = &**payload;
+        // A turbofish names the instantiation itself, so the name is not one the
+        // position has to settle; `generic_fn_value` has already read it.
+        if !payload.type_args.is_empty() {
+            return false;
+        }
+        let PathExpr { segments, span, .. } = &**payload;
         let def = match segments.as_slice() {
             [name] => self.lookup_value(name),
             _ => self.try_value_path(segments, *span),
