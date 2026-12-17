@@ -408,6 +408,16 @@ pub struct TPlace {
     pub projections: Vec<TProjection>,
 }
 
+/// What inside a temporary's slot an extended borrow names: the whole value
+/// (`let r = &make();`), one field of it (`let r = &make().n;`), or one element
+/// of it (`let r = &make()[i]`, bounds checked where the borrow is taken).
+#[derive(Clone, Debug)]
+pub enum TempShape {
+    Whole,
+    Field(u32),
+    Element(Box<TExpr>),
+}
+
 #[derive(Clone, Debug)]
 pub enum TExprKind {
     /// An integer literal, kept at full width so a range check against its
@@ -455,6 +465,14 @@ pub enum TExprKind {
     Cast { value: Box<TExpr>, to: Ty },
     /// `&literal`: the value in a slot of its own, whose address is the borrow.
     TempRef { value: Box<TExpr>, mutable: bool },
+    /// `&temporary` in the initialiser of a `let`: rustc's temporary-lifetime
+    /// extension, where the slot the value is built in lives as long as the
+    /// binding rather than to the end of the statement. `shape` says what inside
+    /// that slot the reference names — the value itself, one of its fields, or one
+    /// of its elements. A temporary borrowed into a call argument or a `match`
+    /// scrutinee is [`Self::TempRef`] instead: its slot still ends with the
+    /// statement.
+    TempExtRef { value: Box<TExpr>, shape: TempShape, mutable: bool },
     /// A constant read whose value is placed in read-only data rather than built
     /// in a slot: `const NAMES: &[&str] = &["a", "b"]` read in a body. A `const`
     /// has no storage — rustc promotes a copy of its value at every use — and this
@@ -2209,6 +2227,12 @@ fn shift_expr(expr: &mut TExpr) {
             shift_expr(value);
         }
         TExprKind::ReadField { base, .. } | TExprKind::FieldRef { base, .. } | TExprKind::DerefRead { base, .. } => shift_expr(base),
+        TExprKind::TempExtRef { value, shape, .. } => {
+            shift_expr(value);
+            if let TempShape::Element(index) = shape {
+                shift_expr(index);
+            }
+        }
         TExprKind::IndexTemporary { base, index, .. } => {
             shift_expr(base);
             shift_expr(index);
@@ -8338,6 +8362,149 @@ self.is_place(base)
         unit && self.res.layout(def).is_some_and(|layout| layout.is_zst())
     }
 
+    /// rustc's temporary-lifetime extension for a `let` initialiser: a borrow of
+    /// a *value* rather than a place — `&make()`, `&make().n`, `&make()[i]`,
+    /// `&mut make()` — keeps the value's slot alive as long as the binding, so
+    /// reading the reference after the statement is the read of storage that is
+    /// still there.
+    ///
+    /// Only the initialiser's own outermost borrow extends, and only through
+    /// field and index projections: rustc's rule is grammatical, and a temporary
+    /// borrowed into a call argument or a `match` scrutinee is still the
+    /// statement's. Literals, array literals and a unit struct's own value are
+    /// answered by the ordinary path — they are promoted to read-only data or
+    /// hold no bytes — so this returns `None` for them.
+    fn check_extending_borrow(&mut self, init: &ExprTree, expected: Option<Ty>) -> Result<Option<TExpr>, ()> {
+        let ExprKind::Ref { mutable, inner } = &init.kind else { return Ok(None) };
+        if self.is_place(inner) {
+            return Ok(None);
+        }
+        if matches!(
+            inner.kind,
+            ExprKind::Int { .. }
+                | ExprKind::Float { .. }
+                | ExprKind::Bool(_)
+                | ExprKind::Char(_)
+                | ExprKind::Str(_)
+                | ExprKind::ByteStr(_)
+                | ExprKind::Unit
+                | ExprKind::Array { .. }
+                | ExprKind::Repeat { .. }
+        ) || self.zero_sized_value_path(inner)
+        {
+            return Ok(None);
+        }
+        let span = init.span;
+        let mark = self.diags.checkpoint();
+        // `&make().n`: the field inside the temporary's slot. A field behind a
+        // smart pointer's or a box's address word is a dereference as well, and
+        // that walk is the ordinary refusal's.
+        if let ExprKind::Field(payload) = &inner.kind {
+            let FieldExpr { base, field, field_span } = &**payload;
+            if !self.is_place(base) {
+                let probed = self.probe_without_moving(|checker| {
+                    let value = checker.check_expr(base, None)?;
+                    let base_ty = checker.representative(value.ty);
+                    if checker.smart_pointer_word(base_ty).is_some() || matches!(base_ty, Ty::Box(_)) {
+                        return Ok(None);
+                    }
+                    let (index, member) = checker.field_of(base_ty, field, *field_span)?;
+                    Ok(Some((value, index, member)))
+                })?;
+                if let Some((value, index, member)) = probed {
+                    let Some(borrowed) = self.extension_reference(&value, member, *mutable) else {
+                        self.diags.rewind(mark);
+                        return Ok(None);
+                    };
+                    let ty = self.expect(span, borrowed, expected)?;
+                    return Ok(Some(TExpr {
+                        ty,
+                        span,
+                        kind: TExprKind::TempExtRef { value: Box::new(value), shape: TempShape::Field(index), mutable: *mutable },
+                    }));
+                }
+            }
+        }
+        // `&make()[i]` / `&mut make()[i]`: one element of the temporary's slot,
+        // written through where the borrow is exclusive. An indexed *place* has no
+        // projection for this build to name, but the element address of a slot is
+        // what `ElementRef` computes, so the index is checked against the slot's
+        // own length exactly as a place borrow's is.
+        if let ExprKind::Index { base, index } = &inner.kind {
+            if !matches!(index.kind, ExprKind::Range { .. }) && !self.is_place(base) {
+                let probed = self.probe_without_moving(|checker| {
+                    let value = checker.check_expr(base, None)?;
+                    let sequence = checker.representative(value.ty);
+                    let elem = match sequence {
+                        Ty::Array { elem, .. } | Ty::Slice { elem, .. } | Ty::Vec { elem } => Some(checker.generic_elem(elem)),
+                        _ => None,
+                    };
+                    let Some(elem) = elem else { return Ok(None) };
+                    let at = checker.check_expr(index, Some(Ty::Int(IntTy::Usize)))?;
+                    Ok(Some((value, at, elem)))
+                })?;
+                if let Some((value, at, elem)) = probed {
+                    let Some(borrowed) = self.extension_reference(&value, elem.ty(self.store), *mutable) else {
+                        self.diags.rewind(mark);
+                        return Ok(None);
+                    };
+                    let ty = self.expect(span, borrowed, expected)?;
+                    return Ok(Some(TExpr {
+                        ty,
+                        span,
+                        kind: TExprKind::TempExtRef { value: Box::new(value), shape: TempShape::Element(Box::new(at)), mutable: *mutable },
+                    }));
+                }
+            }
+        }
+        // `&make()` / `&mut make()`: the whole value in the slot.
+        let value = self.check_expr(inner, None)?;
+        let Some(borrowed) = self.extension_reference(&value, value.ty, *mutable) else {
+            self.diags.rewind(mark);
+            return Ok(None);
+        };
+        let ty = self.expect(span, borrowed, expected)?;
+        Ok(Some(TExpr {
+            ty,
+            span,
+            kind: TExprKind::TempExtRef { value: Box::new(value), shape: TempShape::Whole, mutable: *mutable },
+        }))
+    }
+
+    /// The reference an extended borrow names, when the slot can hold what it
+    /// points into whole. A value that is itself a borrow or a view — the `&str`
+    /// of `String::from("ab").trim()`, whose words name a buffer the statement
+    /// frees — is refused: the slot would keep the view and the view would
+    /// outlive what it names, which is rustc's E0716 and stays this build's
+    /// refusal. Only a value that owns its own storage is the temporary rustc's
+    /// rule extends.
+    fn extension_reference(&mut self, value: &TExpr, referent: Ty, mutable: bool) -> Option<Ty> {
+        if is_reference(self.representative(value.ty)) {
+            return None;
+        }
+        self.reference_to_value(referent, mutable)
+    }
+
+    /// The reference a borrow of a *value* of this type has: the value's own
+    /// reference for a struct or an enum, a smart pointer's, and whatever
+    /// [`busty_resolve::referenced`] names for everything else — a pointer-sized
+    /// word over a number, a text or a sequence that owns a block, and the value
+    /// itself for a slice or a trait object, which are their own reference here.
+    fn reference_to_value(&mut self, referent: Ty, mutable: bool) -> Option<Ty> {
+        let referent = self.representative(referent);
+        match busty_resolve::referenced(self.store, referent, mutable) {
+            Some(Ty::PrimRef { elem, mutable }) => {
+                let settled = self.settle_elem(elem);
+                let _ = self.unify(elem.ty(self.store), settled.ty(self.store));
+                Some(Ty::PrimRef { elem: settled, mutable })
+            }
+            // A slice and a trait object have no second reference spelling here,
+            // so `&&[T]` is refused rather than aliased to the value.
+            Some(reference) if matches!(reference, Ty::Slice { .. } | Ty::Dyn { owned: false, .. }) => None,
+            other => other,
+        }
+    }
+
     /// Whether the enclosing body declares this name, which is what makes it a
     /// capture inside a closure.
     fn captured_name(&self, name: &str) -> bool {
@@ -8819,7 +8986,14 @@ self.is_place(base)
                     });
                     return Ok(TStmt::Let { local: (self.locals.len() - 1) as LocalId, init: None });
                 };
-                let init = self.check_expr(init, declared)?;
+                // A borrow of a temporary in the initialiser keeps the temporary
+                // alive as long as the binding — rustc's temporary-lifetime
+                // extension, which the ordinary borrow walk refuses outside a call
+                // argument because that slot ends with the statement.
+                let init = match self.check_extending_borrow(init, declared)? {
+                    Some(extended) => extended,
+                    None => self.check_expr(init, declared)?,
+                };
                 // A `let` that writes a type is a coercion site: `let r: &mut str =
                 // &mut s` holds a `&mut str`, not the `&mut String` the initializer
                 // had. rustc reads the annotation as the binding's type, and so does
@@ -40308,7 +40482,10 @@ impl Finalize<'_> {
     /// borrow or merely carries it through a branch or a binding.
     fn temporary_reference(&self, expr: &TExpr) -> Option<(Span, bool)> {
         match &expr.kind {
-            TExprKind::TempRef { .. } => Some((expr.span, true)),
+            // The slot an extended borrow names is the block's, not the caller's:
+            // a body that hands the reference back is returning a pointer into its
+            // own frame, which is rustc's E0515.
+            TExprKind::TempRef { .. } | TExprKind::TempExtRef { .. } => Some((expr.span, true)),
             TExprKind::Local(local) => match self.temporary.get(*local as usize).copied() {
                 Some(true) => Some((expr.span, false)),
                 _ => None,
@@ -40388,7 +40565,7 @@ impl Finalize<'_> {
             // reference may not leave. A value rustc *promotes* never reaches
             // here — it is placed in read-only data and its borrow is a `Borrow`
             // rooted at that storage, which is a source below.
-            TExprKind::TempRef { .. } => false,
+            TExprKind::TempRef { .. } | TExprKind::TempExtRef { .. } => false,
             TExprKind::StrViewOf { value, .. } | TExprKind::StringViewTemporary { value, .. } => match &value.kind {
                 TExprKind::Read { place } => self.place_sourced(place),
                 TExprKind::Local(local) => self.local_sourced(*local),
@@ -40457,6 +40634,12 @@ impl Finalize<'_> {
             }
             TExprKind::SliceGetTemporary { base, .. } => self.expr(base, false),
             TExprKind::StringViewTemporary { value, .. } => self.expr(value, false),
+            TExprKind::TempExtRef { value, shape, .. } => {
+                self.expr(value, false);
+                if let TempShape::Element(index) = shape {
+                    self.expr(index, false);
+                }
+            }
             TExprKind::Discriminant { value } => self.expr(value, false),
             TExprKind::Try { operand, convert, .. } => {
                 // The conversion is a call like any other: its arguments settle the
