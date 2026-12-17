@@ -18179,7 +18179,22 @@ self.is_place(base)
 
     fn variant_field_tys(&mut self, def: DefId, inst: &[Ty], variant: u32) -> Option<Vec<Ty>> {
         let fields: Vec<Ty> = self.res.adt(def)?.variants.get(variant as usize)?.fields.iter().map(|f| f.ty).collect();
-        Some(fields.into_iter().map(|ty| self.res.subst_shape(&mut *self.store, ty, inst)).collect())
+        let fields: Vec<Ty> = fields.into_iter().map(|ty| self.res.subst_shape(&mut *self.store, ty, inst)).collect();
+        // `Cow::Owned`'s payload is rustc's `<B as ToOwned>::Owned`, and the floor
+        // declares it as the one `String` it lays out for text. A `Cow` of bytes
+        // owns the `Vec<u8>` that `<[u8] as ToOwned>::Owned` is, and the two are one
+        // layout — three words over the same allocator — so the byte `Cow`'s owned
+        // half is the vector here rather than the `String` the program never wrote.
+        // A `Cow` of anything else keeps the declared payload and refuses a value
+        // that does not fit it.
+        if self.res.builtins.cow == Some(def) && self.variant_name(def, variant).as_deref() == Some("Owned") {
+            if let [arg] = inst {
+                if matches!(self.representative(*arg), Ty::Slice { elem: ElemTy::Int(IntTy::U8), .. }) {
+                    return Some(vec![Ty::Vec { elem: ElemTy::Int(IntTy::U8) }]);
+                }
+            }
+        }
+        Some(fields)
     }
 
     /// Check one placeholder's spec against the type its argument has: which
