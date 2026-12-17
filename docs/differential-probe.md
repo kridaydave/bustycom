@@ -121,7 +121,7 @@ a group is named `<group>/<file>` in every report row:
 | group | programs | the surface it sweeps |
 | --- | --- | --- |
 | `collections/` | 8 | `Vec`, `String`, `BTreeMap`, `HashMap`, `collect` targets, `retain`, `drain`, `get_mut`, a `Vec<String>`, a `&[u8]` slice literal, a byte `Cow` |
-| `iteration/` | 10 | adaptor chains, an iterator reused and one dropped mid-way, `enumerate`, `zip`, `flat_map`, `sum`/`product`, an array by value in a `for` loop, and that array of a `Copy` enum |
+| `iteration/` | 11 | adaptor chains, an iterator reused and one dropped mid-way, `enumerate`, `zip`, `flat_map`, `sum`/`product`, an array by value in a `for` loop, that array of a `Copy` enum, and a range kept in a binding |
 | `patterns/` | 8 | `@`, `ref`, `ref mut`, or-patterns, ranges, guards, tuple/struct/slice patterns, unused bindings, arm order |
 | `derives/` | 6 | `Clone`/`Debug`/`PartialEq`/`Ord`/`Hash`/`Default` over scalars, containers, generics, tuples, enum payloads |
 | `ownership/` | 7 | partial moves, reborrows, `mem::{swap, replace, take}`, destructor and field drop order |
