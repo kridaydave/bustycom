@@ -2215,21 +2215,27 @@ impl LlvmBackend {
         for declaration in intrinsics {
             declares.push_str(&declaration);
         }
-        // The one float method emitted as an LLVM intrinsic: `fabs`, at the
-        // width of the value it is called on. A module that uses it declares it,
-        // the same way the integer methods above do.
+        // The float methods emitted as LLVM intrinsics — `fabs`, `floor`, `ceil`
+        // and `sqrt` — at the width of the value they are called on. A module that
+        // uses one declares it, the same way the integer methods above do.
         for block in &item.mir.blocks {
             for statement in &block.statements {
-                let Statement::Assign(_, Rvalue::FloatMethod { op: busty_mir::FloatMethod::Abs, value }) = statement
-                else {
+                let Statement::Assign(_, Rvalue::FloatMethod { op, value }) = statement else {
                     continue;
                 };
-                let declaration = match operand_ty(item, value) {
-                    Some(Ty::Float(FloatTy::F32)) => "declare float @llvm.fabs.f32(float)\n",
-                    _ => "declare double @llvm.fabs.f64(double)\n",
+                let name = match op {
+                    busty_mir::FloatMethod::Abs => "fabs",
+                    busty_mir::FloatMethod::Floor => "floor",
+                    busty_mir::FloatMethod::Ceil => "ceil",
+                    busty_mir::FloatMethod::Sqrt => "sqrt",
+                    _ => continue,
                 };
-                if !declares.contains(declaration) {
-                    declares.push_str(declaration);
+                let declaration = match operand_ty(item, value) {
+                    Some(Ty::Float(FloatTy::F32)) => format!("declare float @llvm.{name}.f32(float)\n"),
+                    _ => format!("declare double @llvm.{name}.f64(double)\n"),
+                };
+                if !declares.contains(&declaration) {
+                    declares.push_str(&declaration);
                 }
             }
         }
@@ -11120,6 +11126,24 @@ fn emit_float_method(
                 ir.push_str(&format!("  %{mag} = call double @llvm.fabs.f64(double {v})\n"));
                 ir.push_str(&format!("  store double %{mag}, ptr %l{}\n", dest.0));
             }
+        }
+        busty_mir::FloatMethod::Floor
+        | busty_mir::FloatMethod::Ceil
+        | busty_mir::FloatMethod::Sqrt => {
+            // The rounding and the root are LLVM's own intrinsics, at the width
+            // of the value: each is the IEEE-754 answer exactly, so a `NaN` and an
+            // infinity pass through untouched and `sqrt` of a negative is a `NaN`.
+            let (intrinsic, float_ty) = match (op, is_f32) {
+                (busty_mir::FloatMethod::Floor, true) => ("llvm.floor.f32", "float"),
+                (busty_mir::FloatMethod::Floor, false) => ("llvm.floor.f64", "double"),
+                (busty_mir::FloatMethod::Ceil, true) => ("llvm.ceil.f32", "float"),
+                (busty_mir::FloatMethod::Ceil, false) => ("llvm.ceil.f64", "double"),
+                (_, true) => ("llvm.sqrt.f32", "float"),
+                (_, false) => ("llvm.sqrt.f64", "double"),
+            };
+            let rounded = temps.next();
+            ir.push_str(&format!("  %{rounded} = call {float_ty} @{intrinsic}({float_ty} {v})\n"));
+            ir.push_str(&format!("  store {float_ty} %{rounded}, ptr %l{}\n", dest.0));
         }
         busty_mir::FloatMethod::IsNan => {
             // `x != x` is the answer, and `fcmp uno` is that comparison: unordered

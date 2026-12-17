@@ -1505,11 +1505,14 @@ enum TextKind {
 /// into, `is_nan` the one comparison no ordered test answers, and `is_finite`
 /// the exponent's every-bit-set read in the integer domain — which is the same
 /// read `classify` makes, so a `NaN` needs no ordered comparison that would be
-/// false for it on both sides; the arithmetic a
-/// float method would name (`fract`, `sqrt`, …) is refused by name where it is
-/// written. An inherent method wins over a trait's, so this table is read first
-/// and a name it does not carry falls through to the impls in scope — that is how
-/// ryu's `Float::is_nonfinite` is reached.
+/// false for it on both sides. `floor`, `ceil` and `sqrt` are the rounding and
+/// the root the IEEE format answers exactly: a `NaN` stays the `NaN` it was, an
+/// infinity stays itself, `-0.0` keeps its sign under `ceil`, and `sqrt` of a
+/// negative is the `NaN` rustc answers too. The arithmetic a float method would
+/// name (`fract`, `powi`, …) is refused by name where it is written. An inherent
+/// method wins over a trait's, so this table is read first and a name it does not
+/// carry falls through to the impls in scope — that is how ryu's
+/// `Float::is_nonfinite` is reached.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum FloatMethod {
     ToBits,
@@ -1517,6 +1520,9 @@ pub enum FloatMethod {
     Classify,
     IsNan,
     IsFinite,
+    Floor,
+    Ceil,
+    Sqrt,
 }
 
 impl FloatMethod {
@@ -1527,6 +1533,9 @@ impl FloatMethod {
             "classify" => FloatMethod::Classify,
             "is_nan" => FloatMethod::IsNan,
             "is_finite" => FloatMethod::IsFinite,
+            "floor" => FloatMethod::Floor,
+            "ceil" => FloatMethod::Ceil,
+            "sqrt" => FloatMethod::Sqrt,
             _ => return None,
         })
     }
@@ -22337,7 +22346,10 @@ self.is_place(base)
                             busty_store::FloatTy::F32 => IntTy::U32,
                             busty_store::FloatTy::F64 => IntTy::U64,
                         }),
-                        FloatMethod::Abs => Ty::Float(float),
+                        FloatMethod::Abs
+                        | FloatMethod::Floor
+                        | FloatMethod::Ceil
+                        | FloatMethod::Sqrt => Ty::Float(float),
                         FloatMethod::Classify => {
                             let Some(prelude) = self.store.prelude.filter(|prelude| prelude.fp_category != 0) else {
                                 refusal(self.diags, span, "`classify` answers a `core::num::FpCategory` this build does not declare");
