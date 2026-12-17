@@ -25133,8 +25133,27 @@ self.is_place(base)
         expected: Option<Ty>,
     ) -> Result<Option<TExpr>, ()> {
         if self.is_place(receiver) {
-            if let Ok((place, ty)) = self.check_place(receiver) {
-                let ty = self.representative(ty);
+            if let Ok((mut place, ty)) = self.check_place(receiver) {
+                let mut ty = self.representative(ty);
+                // A sequence read through a reference: rustc autoderefs the
+                // receiver, and the address is the *pointee's* — `v.as_ptr()`
+                // with `v: &Vec<T>` answers the block's first word, never the
+                // address of the slot that holds the reference to it. One
+                // deref reaches those words for each sequence this build can
+                // put behind a reference: a vector's three, a `String`'s
+                // three, a `&str`'s two.
+                let pointee = match ty {
+                    Ty::RefTo { pointee, .. } => self.store.pointee_of(pointee),
+                    Ty::PrimRef { elem: ElemTy::Vec(row), .. } => self.store.pointee_of(row),
+                    Ty::PrimRef { elem: ElemTy::String, .. } => Some(Ty::String),
+                    _ => None,
+                };
+                if let Some(inner) = pointee.map(|inner| self.representative(inner)) {
+                    if matches!(inner, Ty::Vec { .. } | Ty::String | Ty::Str | Ty::StrMut) {
+                        place.projections.push(TProjection::Deref);
+                        ty = inner;
+                    }
+                }
                 match ty {
                     Ty::Array { elem, .. } => {
                         let to = Ty::RawPtr { elem, mutable };
