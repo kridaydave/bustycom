@@ -410,6 +410,10 @@ pub enum Rvalue {
     /// and the scalar encoded into the hole. The offset must be a character
     /// boundary no further than the length, which is a run-time check.
     StrInsert { base: Place, at: Operand, value: Operand },
+    /// `s.remove(at)`: the scalar that starts at `at`, with the bytes after it
+    /// moved back over it and the length shortened by its width. The offset must
+    /// be a character boundary below the length, which is a run-time check.
+    StrRemove { base: Place, at: Operand },
     /// `s.as_str()` / `s.as_bytes()`: the buffer and its length, as the fat
     /// pointer a `&str` and a `&[u8]` already are.
     StringView(Place),
@@ -697,6 +701,7 @@ fn operands_of(rvalue: &Rvalue) -> Vec<&Operand> {
         Rvalue::StringWithCapacity(operand) => vec![operand],
         Rvalue::StrPush { value, .. } | Rvalue::CharPush { value, .. } => vec![value],
         Rvalue::StrInsert { at, value, .. } => vec![at, value],
+        Rvalue::StrRemove { at, .. } => vec![at],
         Rvalue::OptionUnwrapOr { option, default } => vec![option, default],
         Rvalue::FloatMethod { value, .. } | Rvalue::FloatFromBits { value, .. } => vec![value],
         Rvalue::StrReplace { base, from, to } => vec![base, from, to],
@@ -2634,6 +2639,38 @@ impl Builder<'_> {
             // value is copied out of it without moving, so the owner behind the
             // place drops it and the dispatch here must not.
             TExprKind::Read { .. } => Ok((self.lower_expr(expr)?, None)),
+            // A receiver the checker walked through the boxes that hold its object
+            // (`Box<Box<dyn T>>`, whose pair sits a word deeper): each step is a
+            // read of the pointee, and what sits at the bottom of the chain owns
+            // the boxes. A value this statement made is copied into a temporary of
+            // its own and released when the statement ends — after the dispatch,
+            // as an owned object handed to the call would be — while a place's
+            // words belong to whoever owns the place, so the reads copy them and
+            // nothing here frees them.
+            TExprKind::DerefRead { .. } => {
+                let mut nodes: Vec<&TExpr> = Vec::new();
+                let mut node = expr;
+                while let TExprKind::DerefRead { base } = &node.kind {
+                    nodes.push(node);
+                    node = base;
+                }
+                nodes.reverse();
+                let mut value = self.lower_expr(node)?;
+                let mut owned = None;
+                let holds_nothing = matches!(node.kind, TExprKind::Local(_) | TExprKind::Read { .. } | TExprKind::Borrow { .. });
+                if !holds_nothing && owns_something(self.store, node.ty) {
+                    let temp = self.temp(node.ty);
+                    self.assign(temp, Rvalue::Use(value));
+                    value = Operand::Copy(temp);
+                    owned = Some(temp);
+                }
+                for step in nodes {
+                    let temp = self.temp(step.ty);
+                    self.assign(temp, Rvalue::Deref(value));
+                    value = Operand::Copy(temp);
+                }
+                Ok((value, owned))
+            }
             _ => {
                 let value = self.lower_expr(expr)?;
                 if !matches!(expr.ty, Ty::Dyn { owned: true, .. }) {
@@ -3320,6 +3357,13 @@ impl Builder<'_> {
                 self.assign(sink, Rvalue::StrInsert { base: place, at, value });
                 self.panics_at(expr.span);
                 Ok(Operand::Unit)
+            }
+            TExprKind::StringRemove { base, at } => {
+                let place = self.place(base);
+                let at = self.lower_expr(at)?;
+                let temp = self.temp(Ty::Char);
+                self.assign(temp, Rvalue::StrRemove { base: place, at });
+                Ok(Operand::Copy(temp))
             }
             TExprKind::StrViewOf { value, field } => {
                 let lowered = self.lower_expr(value)?;
@@ -8600,6 +8644,10 @@ pub fn borrow_check(mir: &mut MirBody, diags: &mut Diags) -> bool {
                             read.push(base.local);
                             read.extend(operand_local(at));
                             read.extend(operand_local(value));
+                        }
+                        Rvalue::StrRemove { base, at } => {
+                            read.push(base.local);
+                            read.extend(operand_local(at));
                         }
                         Rvalue::StringView(place) => read.push(place.local),
                         Rvalue::StrLit { .. } | Rvalue::BytesLit { .. } | Rvalue::ConstLit { .. } => {}

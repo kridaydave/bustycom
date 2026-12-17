@@ -528,6 +528,7 @@ impl Tree {
             Node::Int { value, suffix } => ExprKind::Int { value: value.into(), suffix },
             Node::Path { segments } => ExprKind::Path(Box::new(PathExpr {
                 segments: segments.into_iter().map(|segment| segment.to_owned()).collect(),
+                type_args: Vec::new(),
                 span,
             })),
             Node::Binary { op, lhs, rhs } => {
