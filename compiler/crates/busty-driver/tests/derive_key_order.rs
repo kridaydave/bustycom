@@ -256,3 +256,65 @@ fn a_handwritten_order_is_refused_by_name_rather_than_ordered_by_its_bytes() {
     );
     assert!(stderr.contains("BUSTY002"), "the refusal carries its code: {stderr}");
 }
+
+const NO_TRAITS: &str = r#"
+use std::collections::HashMap;
+
+struct Point {
+    x: i64,
+}
+
+fn main() {
+    let mut table: HashMap<Point, i64> = HashMap::new();
+    table.insert(Point { x: 1 }, 2);
+    println!("{}", table.len());
+}
+"#;
+
+/// The one acceptance this file exists to keep honest: a key whose layout is
+/// padding-free is not a key whose bytes *are* its value unless the derivation the
+/// byte comparison stands in for is there. rustc refuses the first `insert` with
+/// `E0599` — `Point: Eq` and `Point: Hash` are not satisfied — and this build
+/// refuses the map by name, which is the divergence `compiler/corpus/refusals/
+/// hashmap_struct_key.rs` pins.
+#[test]
+fn a_key_with_no_hash_or_eq_at_all_is_refused_rather_than_compared_by_its_bytes() {
+    let (status, _, stderr) = build(NO_TRAITS, "no-traits");
+    assert_eq!(status, Some(1), "a bare struct key is refused; stderr: {stderr}");
+    assert!(stderr.contains("a `HashMap` keyed by `Point`"), "the refusal names the map and the key: {stderr}");
+    assert!(stderr.contains("BUSTY002"), "the refusal carries its code: {stderr}");
+}
+
+const HAND_EQ: &str = r#"
+use std::collections::HashMap;
+
+#[derive(Hash)]
+struct Wide {
+    x: i64,
+    y: i64,
+}
+
+impl PartialEq for Wide {
+    fn eq(&self, other: &Wide) -> bool {
+        self.x == other.x
+    }
+}
+
+impl Eq for Wide {}
+
+fn main() {
+    let mut table: HashMap<Wide, i64> = HashMap::new();
+    table.insert(Wide { x: 1, y: 2 }, 3);
+    println!("{}", table.len());
+}
+"#;
+
+/// A hand-written `Eq` that compares fewer fields than the layout holds is the
+/// same hole from the other side: the bytes are not its equality. The marker is
+/// written by the derive, so this key has none and the table refuses it.
+#[test]
+fn a_key_whose_equality_was_written_by_hand_is_refused() {
+    let (status, _, stderr) = build(HAND_EQ, "hand-eq");
+    assert_eq!(status, Some(1), "a hand-written equality is refused; stderr: {stderr}");
+    assert!(stderr.contains("a `HashMap` keyed by `Wide`"), "the refusal names the map and the key: {stderr}");
+}
