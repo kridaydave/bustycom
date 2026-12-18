@@ -15,31 +15,35 @@ format to be useful: cargo hands the dependent the artifact the first invocation
 wrote, so this compiler writes its own image beside that artifact and reads it
 back.
 
-The image is `BUSTYMETA10`, line-oriented text. Text because a reader has to be
+The image is `BUSTYMETA13`, line-oriented text. Text because a reader has to be
 readable when it goes wrong: a build that cannot read a dependency names the
 record it stopped at, and a byte dump names nothing.
 
 ```
-BUSTYMETA12
-crate	dep
-fn	origin	busty_dep_<hash>_55		Point
-fn	add	busty_dep_<hash>_58	i64,i64	i64
-method	Point	new	busty_dep_<hash>_61	-		Point
-method	Point	norm1	busty_dep_<hash>_62	&self	&Point	i64
-trait-impl	Named	Point		Item=String
-trait-method	0	Named	Point	title	busty_dep_<hash>_63	&self	String
-trait-impl	ToKebabCase	str		
-trait-method	1	ToKebabCase	str	to_kebab_case	busty_dep_<hash>_64	&self	String
-struct	Slot	busty_dep_<hash>_65	Slot{-bytes=opaque:24/1}
+BUSTYMETA13
+crate	helper
+fn	poke	busty_helper_<hash>_1425		i64	unsafe
+method	Point	new	busty_helper_<hash>_1427	-	i64,i64	Point	safe
+method	Point	raw	busty_helper_<hash>_1428	&self	&Point	i64	unsafe
+trait-impl	Base	Point		
+trait-method	1	Named	Point	name	busty_helper_<hash>_1431	&self		str	safe
+struct	Point	busty_helper_<hash>_1421		c	Point=0{+x=i64|+y=i64}
+struct	Aligned	busty_helper_<hash>_1422		a16	Aligned=0{+n=u8}
+union	Bits	busty_helper_<hash>_1423		c	Bits=0{+whole=u64}
+enum	Code	busty_helper_<hash>_1424		-	Ok=200	Moved=301
 link	libleaf-1a2b3c4d.rlib
-struct	Point	busty_dep_<hash>_66	Point{+x=i64|+y=i64}
 mod	geo
-trait	Named	-	name|title	title	Item	whole
-trait	Reader	-|geo::Point	name	-	-	whole
+trait	Base					whole		
+trait	Named		name|title	title		whole	Base	
 reexport	Token	geo::Token
 macro	twice
 withheld	pair	unspellable
 ```
+
+Those five lines are the whole of one crate's surface for the shape they describe,
+and every field in them is read positionally — a record's field count is part of
+the version, which is why adding one is a `BUSTYMETA` bump and never a quiet
+trailing field.
 
 A field is `+name=type` for a public field and `-name=type` for a private one,
 joined by `|`: none of `+ - = |` occurs in the type grammar, so a field's type
@@ -56,7 +60,12 @@ whole type out of the image: a dependent could have written that name, and
 answering it with a shape that has no name would be an answer to something else.
 
 Each `fn` record is the path a dependent spells, the **symbol** the dependency
-exported, and the registered signature. Types are one token each (`i64`, `str`,
+exported, the registered signature, and whether the declaration was written
+`unsafe` (`safe` or `unsafe`, last and never empty). The safety is the dependent's
+whole question at a call site: it is the bit the callee's def row carries and the
+one an `unsafe`-block check asks, so a dependency's `pub unsafe fn` used to be
+callable from a dependent with no block at all. `method` and `trait-method` records
+end in the same field. Types are one token each (`i64`, `str`,
 `[u8]`, `[mut u8]`, `Vec<T>`, `Option<T>`, `[T;N]`, `&a::B`, `a::B`). `struct` and
 `enum` records carry field names, types and visibility so a dependent can build a
 local def row, layout and field table, and — since `BUSTYMETA11` — the
@@ -75,6 +84,27 @@ two fields are its two parameters. The opaque spelling keeps its own job — a f
 whose type the image cannot spell at all — and the parameter list is what an
 `E0107` is answered from, so a dependent writing the wrong number of arguments is
 told the number the declaration declares.
+
+The field after the parameters is the type's **`#[repr]`**, and it is what a
+dependent builds the layout from: `-` for a declaration that wrote none, else
+`c` (`repr(C)`, declaration order), `t` (`repr(transparent)`) and `a<N>`
+(`repr(align(N))`) joined by `.` — `c`, `t.a16`. It is the one field in this record
+that is not about what the type *is* but about where its bytes are, and without it
+a dependent re-derived the layout from field order: a `#[repr(C)]` struct was
+reordered by its dependent, and a `#[repr(align(16))]` type was refused outright
+(see below).
+
+Each variant carries its **discriminant** as `name=<value>` before its brackets —
+`Ok=200`, `Moved=301`, `A(u8)=0`. It is written for every variant, not only for an
+enum that writes some, because a dependent that numbered the variants itself was
+right only until one of them was written `= 200`, and `E::Moved as i64` reads that
+number.
+
+A **union** is its own record kind with a struct's field list: every field starts
+at offset 0, and a read of one is `unsafe`. It was dropped from the image until
+`BUSTYMETA13` — silently, because the withheld walk covers types the image
+*excludes* and a union was in the kept set — so a dependent met `E0432 cannot find
+type` about a type its dependency exports.
 
 The symbol is in the image because it cannot be derived: it is
 `busty_<artifact stem>_<def>`, and `<def>` belongs to the compilation that produced
@@ -152,8 +182,14 @@ A `mod` record is a public module path a dependent's `use` may pass *through* �
 carries no items of its own, and without it `use dep::geo;` is a name that does not
 exist however public the module is. A `trait` record is a public trait's path and
 the **shape** of its declaration: the methods it writes, which of those it provides
-a body for, the associated types it names, and whether the defining crate read the
-declaration whole. The shape is what an `impl` of the trait **in a dependent** is
+a body for, the associated types it names, whether the defining crate read the
+declaration whole, the bounds written after its colon, and the *marker* bounds by
+name (`Copy`). The two lists after `whole` are what hold a dependent's
+`impl DepTrait for Local` to the declaration's supertraits, and what makes a bound
+`T: DepTrait` imply them: a bound is spelled `path`, `path?` when its arguments
+were a shape the image could not spell, or `path(arg,Name=ty)` — `Self` written as
+the declaring trait's own `param:0`. Without them a program rustc refuses with
+`E0277` compiled, ran and printed the right answer. The shape is what an `impl` of the trait **in a dependent** is
 judged against — a method the declaration never wrote is `E0407`, one it requires
 and the block leaves out is `E0046` (a provided one may be left out), and a binding
 for an associated type is a member (`E0437`) rather than a name the declaration does

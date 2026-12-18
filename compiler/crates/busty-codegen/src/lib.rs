@@ -2535,7 +2535,7 @@ impl LlvmBackend {
             declared.push(*method);
             declares.push_str(&format!(
                 "declare void @{}(ptr noundef)\n",
-                item_symbol(item.prefix, *method)
+                drop_symbol(item, *method)
             ));
         }
         needed_libc.sort_unstable();
@@ -8393,6 +8393,20 @@ fn drop_method(item: &CodegenItem<'_>, def: DefId) -> Option<DefId> {
     item.drops.get(def).copied()
 }
 
+/// The symbol a `Drop::drop` body answers to: its own mangled name, or the one the
+/// image of the crate that defined it gave.
+///
+/// A destructor is the one method whose body a dependent calls from *glue* rather
+/// than from a resolved call site, so it is the one that never passes through the
+/// extern-symbol lookup every other imported item does. Calling the local mangling
+/// of a def another crate defines is an undefined reference at link time.
+fn drop_symbol(item: &CodegenItem<'_>, method: DefId) -> String {
+    match item.externs.get(method) {
+        Some(symbol) => symbol.clone(),
+        None => item_symbol(item.prefix, method),
+    }
+}
+
 /// Whether a value of this type owns anything a drop has to release: a box, or a
 /// struct or enum with a `Drop` impl or a field that has one.
 /// The type a container element is, read out of the item's own pointee table: the
@@ -9413,7 +9427,7 @@ fn emit_adt_glue(
         // `Drop::drop(&mut self)`: the value's own address is the receiver.
         ir.push_str(&format!(
             "  call void @{}(ptr noundef {pointer})\n",
-            item_symbol(item.prefix, method)
+            drop_symbol(item, method)
         ));
     }
     // A map's glue frees the table: the block is the struct's one word, and the
