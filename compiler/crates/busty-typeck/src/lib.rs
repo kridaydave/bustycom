@@ -15145,10 +15145,12 @@ self.is_place(base)
             }
             if let Some(def) = self.try_type_path(qualifier, callee_span) {
                 if let Some(variant) = self.variant_of(def, item) {
-                    if !type_args_ok(self, callee_span) {
-                        return Err(());
-                    }
-                    return self.check_variant_ctor(def, Vec::new(), variant, args, hint, span);
+                    // A written list on the enum's path is the enum's own:
+                    // `E::<u8>::V(1)` is `<E<u8>>::V`, a program rustc accepts and
+                    // this build refused with a sentence about the function-item
+                    // turbofish it did not need.
+                    let inst = self.constructor_inst(def, &qualifier.join("::"), type_args, callee_span)?;
+                    return self.check_variant_ctor(def, inst, variant, args, hint, span);
                 }
                 // A list written on the type is the type's own: `MaybeUninit::<u8>::uninit(…)`
                 // is `<MaybeUninit<u8>>::uninit`, so the function resolves on that
@@ -15204,10 +15206,10 @@ self.is_place(base)
                     // where a function of that name exists, the call is that
                     // function's, exactly as the bare spelling does it.
                     Some((AdtKind::Struct, true)) => {
-                        if !type_args_ok(self, callee_span) {
-                            return Err(());
-                        }
-                        return self.check_variant_ctor(def, Vec::new(), 0, args, hint, span);
+                        // `m::S::<u8>(1)`: the list is the struct's, as it is on
+                        // the bare spelling below.
+                        let inst = self.constructor_inst(def, &callee.join("::"), type_args, callee_span)?;
+                        return self.check_variant_ctor(def, inst, 0, args, hint, span);
                     }
                     Some((AdtKind::Struct, false) | (AdtKind::Union, _)) => {
                         // A value of that path decides: a function of the same name
@@ -15336,10 +15338,11 @@ self.is_place(base)
         // A tuple variant a glob brought into scope is a constructor like any
         // other: `use a::E::*;` then `V(1)`.
         if let Some((def, variant)) = self.variant_binding_of(callee) {
-            if !type_args_ok(self, callee_span) {
-                return Err(());
-            }
-            return self.check_variant_ctor(def, Vec::new(), variant, args, hint, span);
+            // `use E::V; V::<u8>(1)`: a variant brought in by a `use` carries the
+            // enum's turbofish, which rustc resolves to the enum's own arguments.
+            let name = self.res.adt_name(def).unwrap_or_default().to_owned();
+            let inst = self.constructor_inst(def, &name, type_args, callee_span)?;
+            return self.check_variant_ctor(def, inst, variant, args, hint, span);
         }
         // A tuple `struct`'s constructor is named like a function and is not one:
         // its fields are their own types, checked positionally.
@@ -15370,9 +15373,13 @@ self.is_place(base)
             // no fields (`struct P(); P()`), while `struct P;` is a value that
             // cannot be called.
             if adt.kind == AdtKind::Struct && adt.variants[0].tuple {
-                if !type_args_ok(self, callee_span) {
-                    return Err(());
-                }
+                // `S::<u8>(1)`: a tuple struct's own written list names the
+                // instantiation its constructor builds, exactly as the qualified
+                // spelling above does.
+                let inst = match type_args.is_empty() {
+                    true => inst,
+                    false => self.constructor_inst(def, callee, type_args, callee_span)?,
+                };
                 return self.check_variant_ctor(def, inst, 0, args, hint, span);
             }
             // A braced struct or an enum is not a constructor, so `x()` may still be
@@ -19524,6 +19531,25 @@ self.is_place(base)
         }
         let ret = self.res.subst_shape(&mut *self.store, sig.ret, inst);
         FnSig { unsafety: sig.unsafety, params, ret }
+    }
+
+    /// The instantiation a constructor's own written type arguments name.
+    ///
+    /// `E::<u8>::V(1)`, `m::E::<u8>::V(1)` and `S::<u8>(1)` write the list on the
+    /// *type's* path, so it is the type's: rustc's `E::<u8>::V` is `<E<u8>>::V`
+    /// and `S::<u8>` is the constructor of that instantiation. A list on a type
+    /// that declares no parameters is a count rustc refuses (`E0107`), which
+    /// [`Self::written_type_args`] reports. The list a variant carries itself
+    /// (`E::V::<u8>`) takes the enum's parameters the same way — rustc resolves
+    /// both spellings to the enum's arguments — and a list written in both places
+    /// (`E::<u8>::V::<u16>`) never reaches here, because the syntax layer refuses
+    /// the two lists.
+    fn constructor_inst(&mut self, def: DefId, name: &str, type_args: &[TySrc], span: Span) -> Result<Vec<Ty>, ()> {
+        if type_args.is_empty() {
+            return Ok(Vec::new());
+        }
+        let Some(ty) = self.written_type_args(def, name, type_args, span) else { return Err(()) };
+        Ok(self.decompose(ty).map(|(_, args)| args).unwrap_or_default())
     }
 
     /// A struct literal or an enum-variant constructor's arguments, positionally
@@ -32421,6 +32447,26 @@ self.is_place(base)
         }
     }
 
+    /// The function item a reference to one stands for, following the reference
+    /// layers: `&g::<u8>` is a `&fn item` and `&&g` a reference to that.
+    ///
+    /// A function item is a zero-sized value of its own type and its address is
+    /// known statically, so a reference to one names exactly that item — which is
+    /// why rustc's `&F: Fn` can be read here as a call of the item rather than as
+    /// a dispatch through memory. A reference to a function pointer or to a
+    /// closure answers `None`: each of those needs a load this build's call door
+    /// does not make, and they keep the refusal they have.
+    fn function_item_through_reference(&self, ty: Ty) -> Option<DefId> {
+        match ty {
+            Ty::RefTo { pointee, .. } => match self.store.pointee_of(pointee) {
+                Some(Ty::FnItem(def)) => Some(def),
+                Some(inner) => self.function_item_through_reference(inner),
+                None => None,
+            },
+            _ => None,
+        }
+    }
+
     /// `f(…)` where `f` is a binding rather than a name: a closure, a function
     /// pointer, or a function item held in a local.
     fn check_value_call(&mut self, callee: &ExprTree, args: &[ExprTree], span: Span) -> Result<TExpr, ()> {
@@ -32461,6 +32507,36 @@ self.is_place(base)
         })?;
         self.no_move = was;
         let ty = self.representative(checked.ty);
+        // A reference to a function item is a call of that item. rustc's `&F: Fn`
+        // reaches the item by dereferencing the reference, and the item here is
+        // one specific `def` whose address is known at this point, so the call is
+        // the item's own: `let f = &g::<u8>; f(3)` read `&fn item` and refused
+        // with rustc's `E0618` on a program rustc compiles. A reference to a
+        // function *pointer* or to a closure is not this shape — each needs a load
+        // this door does not make — and keeps its refusal.
+        if let Some(def) = self.function_item_through_reference(ty) {
+            self.require_unsafe_callee(def, span)?;
+            let Some(sig) = self.res.sig(def).cloned() else {
+                self.diags.error(Code::NOT_CALLABLE, span, format!("expected function, found `{}`", self.shown(ty)));
+                return Err(());
+            };
+            if args.len() != sig.params.len() {
+                self.diags.error(
+                    Code::WRONG_ARG_COUNT,
+                    span,
+                    format!(
+                        "this function takes {} argument{} but {} {} supplied",
+                        sig.params.len(),
+                        if sig.params.len() == 1 { "" } else { "s" },
+                        args.len(),
+                        if args.len() == 1 { "was" } else { "were" }
+                    ),
+                );
+                return Err(());
+            }
+            let checked_args = self.check_args(&sig, args, span, &[], None)?;
+            return Ok(TExpr { ty: sig.ret, span, kind: TExprKind::Call { callee: def, inst: Vec::new(), args: checked_args } });
+        }
         let sig = match ty {
             Ty::Closure(id) => {
                 let Some(row) = self.store.closures.get(id as usize) else { return Err(()) };
