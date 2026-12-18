@@ -749,6 +749,14 @@ jobs:
     # Its own host is the image, for the same reason: an anchor that decides what a required
     # lane measures must never be the queue that lane is in. Measured work: one `git diff`
     # on a two-commit checkout.
+    #
+    # Not on a landing: a push measures the trunk, which the decider answers `run` for without
+    # reading the change set, and a landing's lanes are pinned by
+    # `test_a_landing_pays_for_the_build_and_the_corpus_gate_and_nothing_else` — a job that
+    # runs on every push has to be argued for in runner slots, and this one would buy nothing
+    # there. A skipped `peak` does not take `build` or `verdict` with it: both carry
+    # `always()`, and `memory` does not run on a push at all.
+    if: github.event_name != 'push'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
