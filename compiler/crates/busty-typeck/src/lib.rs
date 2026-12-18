@@ -12091,6 +12091,14 @@ self.is_place(base)
             // leaves the subject the left side's own shape; the argument is
             // borrowed as that impl declares it, below.
             (Ty::Adt(a), _) => (Ty::Adt(a), Ty::Ref { def: a, mutable: false }),
+            // The same rule for an applied left side: `Wrap<i64>` open at the
+            // comparison is the template its generic impl is keyed on, and the right
+            // operand names the argument that impl takes. Reaching the shape check
+            // below instead read the right side's shape, which a scalar has none of,
+            // and answered `can't compare` for `Spanned<T> == u8` — the comparison
+            // clap_derive's `Spanned` is built for.
+            (Ty::App(app), _) => (Ty::App(app), Ty::AppRef { app, mutable: false }),
+            (Ty::AppRef { app, .. }, _) => (Ty::App(app), Ty::AppRef { app, mutable: false }),
             (Ty::Ref { def, .. }, Ty::Adt(a)) if a == def => (Ty::Adt(a), Ty::Ref { def: a, mutable: false }),
             (Ty::Ref { def: a, .. }, Ty::Ref { def: b, .. }) if a == b => {
                 (Ty::Adt(a), Ty::Ref { def: a, mutable: false })
