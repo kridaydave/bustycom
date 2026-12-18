@@ -3121,6 +3121,41 @@ impl Resolution {
         self.foreign_member_row(trait_def, item).is_some()
     }
 
+    /// Whether `ty` is one of the floor's sorted-table walk structs, which rustc
+    /// declares as an `Iterator` and this build carries no impl row for.
+    ///
+    /// The floor cannot write the row: a walk's `next` reads the entry at its cursor
+    /// through `busty_btree_key_at`/`busty_btree_val_at`, "which no prelude body can
+    /// call" (`busty-driver/src/prelude.rs:1646`), and it is the *checker* that steps
+    /// these types — `btree_walk_of` (`busty-typeck`) answers `next`, `next_back`,
+    /// `len` and `size_hint` on the type itself. So the trait answer belongs here, by
+    /// shape, the way `Vec`'s and the ranges' do, and a bound `type Iter: Iterator`
+    /// over one of them stops reading `E0277`.
+    ///
+    /// quote 1.0.47's `RepAsIteratorExt` is the shape: `type Iter = btree_set::Iter<'q, T>`
+    /// under a declaration that promises only `Iterator` — no `Item` binding, so
+    /// nothing here has to build the item tuple this build's `&self` answers cannot
+    /// intern.
+    fn walk_iterates(&self, ty: Ty) -> bool {
+        let Some((def, _)) = self.shape(ty) else { return false };
+        let module = self.module_of(def);
+        if !self.is_floor(module) {
+            return false;
+        }
+        let Some(adt) = self.adt(def) else { return false };
+        // `module_name` is the whole path (`std::collections::btree_map`), and the
+        // walk's is the last segment of it.
+        let path = self.module_name(module);
+        match path.rsplit("::").next().unwrap_or_default() {
+            "btree_map" => matches!(
+                adt.name.as_str(),
+                "Iter" | "IterMut" | "IntoIter" | "Keys" | "Values" | "ValuesMut" | "IntoValues"
+            ),
+            "btree_set" => adt.name == "Iter",
+            _ => false,
+        }
+    }
+
     /// What a subject yields under `IntoIterator`, for the shapes this build's `for`
     /// lowering walks directly: a `Vec<T>` and a `[T; N]` yield their element. Those
     /// shapes are the trait's impls here — there is no `impl` block to write them in,
@@ -5354,7 +5389,7 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
         // only the first: a type with its own `impl Iterator` is asked of the
         // impls below rather than refused because it is not a vector.
         if self.traits.iter().any(|decl| decl.def == trait_def && decl.name == "Iterator")
-            && (self.builtin_iter_item(ty).is_some() || matches!(ty, Ty::Vec { .. }))
+            && (self.builtin_iter_item(ty).is_some() || matches!(ty, Ty::Vec { .. }) || self.walk_iterates(ty))
         {
             return true;
         }
