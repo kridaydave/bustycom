@@ -632,7 +632,17 @@ impl<'a> CodegenItem<'a> {
             // element's members are written into the module inline, and the adt
             // they hold is named nowhere else either — `(*t).0.b` on a
             // `t: &(S, u8)` is such a read.
-            Ty::Array { elem, .. }
+            //
+            // A raw pointer is the same question with no reference in it: a field
+            // read through `*p` names the pointee in its `getelementptr`, so a body
+            // whose only sight of an aggregate is `p: *const S` names `%adtS` and
+            // nothing else does. Left out of this walk, the module named a type it
+            // did not declare — which LLVM reads as an opaque struct and rejects
+            // (`base element of getelementptr must be sized`), while the native
+            // encoder sized it as no bytes at all and answered every field at
+            // offset zero.
+            Ty::RawPtr { elem, .. }
+            | Ty::Array { elem, .. }
             | Ty::Slice { elem, .. }
             | Ty::Vec { elem }
             | Ty::Option { elem }
@@ -3623,7 +3633,30 @@ impl LlvmBackend {
                     // address of its table. Nothing is allocated and nothing moves;
                     // only the second word is new.
                     Rvalue::MakeDyn { value, vtable } => {
-                        let (word, _) = value_of(item, value, &mut temps, &mut ir)?;
+                        let (word, ty) = value_of(item, value, &mut temps, &mut ir)?;
+                        // The pair's data word is one `ptr`, and the value the
+                        // coercion names is one word already — but it may *spell*
+                        // that word as a one-field aggregate, which is the handle an
+                        // `Arc<dyn T>`/`Rc<dyn T>` carries, and an aggregate cannot
+                        // be inserted where a `ptr` is expected (`LLVM rejected the
+                        // module: '%t1' defined with type '%adt = type { ptr }' but
+                        // expected 'ptr'`). The word is read out of it; a value that
+                        // is already a `ptr` is used as it stands, and any other
+                        // spelling is refused rather than guessed.
+                        let word = match ty {
+                            // A one-word *aggregate* — the handle a counted pointer
+                            // carries — is not a `ptr`, and an aggregate cannot be
+                            // inserted where the pair wants one, so its word is read
+                            // out of it.
+                            Ty::Adt(_) if size_of(item, ty) == 8 => {
+                                let read = temps.next();
+                                ir.push_str(&format!("  %{read} = extractvalue {} {word}, 0\n", item.llvm(ty)));
+                                format!("%{read}")
+                            }
+                            // A `ptr`, and every other word this pass already inserts
+                            // as it stands.
+                            _ => word,
+                        };
                         let pair = temps.next();
                         ir.push_str(&format!("  %{pair} = insertvalue {{ ptr, ptr }} poison, ptr {word}, 0\n"));
                         let table = vtable_symbol(item.prefix, *vtable);
@@ -7645,11 +7678,14 @@ fn intrinsic_call(
             let (count_at, weak_at) = refcount_offsets(item, value_ty);
             let bytes = (weak_at + 8).next_multiple_of(align_of(item, value_ty).max(8));
             ir.push_str(&format!("  %{block} = call ptr @malloc(i64 {bytes})\n"));
-            ir.push_str(&format!(
-                "  store {} {value}, ptr %{block}, align {}\n",
-                item.llvm(value_ty),
-                align_of(item, value_ty)
-            ));
+            // A zero-sized payload has no LLVM type and no bytes to write, so the
+            // block is the counts (or the word) alone: `store void 0` is a module
+            // `llc` refuses — "void type only allowed for function results" — and
+            // the block rustc makes for a `()`-shaped value is that same block with
+            // nothing in it.
+            if let Some((text, align)) = sized_llvm(item, value_ty) {
+                ir.push_str(&format!("  store {text} {value}, ptr %{block}, align {align}\n"));
+            }
             let count = temps.next();
             ir.push_str(&format!("  %{count} = getelementptr i8, ptr %{block}, i64 {count_at}\n"));
             ir.push_str(&format!("  store i64 1, ptr %{count}, align 8\n"));
@@ -7989,11 +8025,14 @@ fn intrinsic_call(
             let word_llvm = item.llvm(word_ty);
             let bytes = size_of(item, value_ty).max(1);
             ir.push_str(&format!("  %{block} = call ptr @malloc(i64 {bytes})\n"));
-            ir.push_str(&format!(
-                "  store {} {value}, ptr %{block}, align {}\n",
-                item.llvm(value_ty),
-                align_of(item, value_ty)
-            ));
+            // A zero-sized payload has no LLVM type and no bytes to write, so the
+            // block is the counts (or the word) alone: `store void 0` is a module
+            // `llc` refuses — "void type only allowed for function results" — and
+            // the block rustc makes for a `()`-shaped value is that same block with
+            // nothing in it.
+            if let Some((text, align)) = sized_llvm(item, value_ty) {
+                ir.push_str(&format!("  store {text} {value}, ptr %{block}, align {align}\n"));
+            }
             let held = temps.next();
             let lock = temps.next();
             ir.push_str(&format!("  %{held} = insertvalue {lock_ty} undef, ptr %{block}, 0\n"));
