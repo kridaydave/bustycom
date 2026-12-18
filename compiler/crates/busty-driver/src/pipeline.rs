@@ -8365,6 +8365,17 @@ fn withheld_shape(res: &busty_resolve::Resolution, def: DefId) -> busty_meta::Me
     }
 }
 
+/// Whether a def was declared `unsafe fn`, from the bit its own def row carries.
+///
+/// It is the same bit a call site asks for — `require_unsafe_callee` reads
+/// `row.sig & def_sig::UNSAFE` — so a record written from it and a reader that
+/// sets it back are the two halves of one question. The registered `FnSig` does
+/// not carry it for a function *item*: a signature is unsafe only when it is a
+/// function pointer's, which is why the def row is where this is asked.
+fn unsafe_def(store: &Store, def: DefId) -> bool {
+    store.defs.get(def as usize).is_some_and(|row| row.sig & busty_store::def_sig::UNSAFE != 0)
+}
+
 /// Whether a def belongs to the compiler's own shipped surface rather than the
 /// crate being compiled: the splice's prelude files, and the rows synthesised with
 /// a dummy file.
@@ -8387,6 +8398,7 @@ fn meta_trait(
     declaration: Option<&busty_resolve::TraitDef>,
     res: &busty_resolve::Resolution,
     adt_name: &impl Fn(DefId) -> Option<String>,
+    bound_path: &impl Fn(DefId) -> Option<String>,
     store: &Store,
 ) -> busty_meta::MetaTrait {
     let Some(declaration) = declaration else {
@@ -8396,6 +8408,8 @@ fn meta_trait(
             methods: Vec::new(),
             provided: Vec::new(),
             assoc_types: Vec::new(),
+            supertraits: Vec::new(),
+            markers: Vec::new(),
             whole: false,
         };
     };
@@ -8419,6 +8433,32 @@ fn meta_trait(
             .map(|method| method.name.clone())
             .collect(),
         assoc_types: declaration.assoc_types.iter().map(|assoc| assoc.name.clone()).collect(),
+        // The bounds after the colon: what a dependent's `impl` of this trait is
+        // now held to, and what a bound `T: ThisTrait` implies. An argument the
+        // image cannot spell makes the whole bound an unknown one — the supertrait
+        // is stated, and the obligation is not asked on arguments this image
+        // invented.
+        supertraits: declaration
+            .supertraits
+            .iter()
+            .filter_map(|bound| {
+                let path = bound_path(bound.def)?;
+                let args = match &bound.args {
+                    Some(args) => args.iter().map(|ty| ty_to_meta(*ty, adt_name, store)).collect::<Option<Vec<_>>>(),
+                    None => None,
+                };
+                let bindings = bound
+                    .bindings
+                    .iter()
+                    .map(|(name, ty)| ty_to_meta(*ty, adt_name, store).map(|ty| (name.clone(), ty)))
+                    .collect::<Option<Vec<_>>>();
+                Some(match (args, bindings) {
+                    (Some(args), Some(bindings)) => busty_meta::MetaBound { path, args: Some(args), bindings },
+                    _ => busty_meta::MetaBound { path, args: None, bindings: Vec::new() },
+                })
+            })
+            .collect(),
+        markers: declaration.markers.clone(),
         whole: declaration.methods_read,
     }
 }
@@ -8581,21 +8621,6 @@ fn metadata_image(
             }
         }
     }
-    // An ADT whose declared alignment is greater than its members' cannot cross
-    // this boundary: the image carries the field types and not the alignment, so a
-    // dependent would lay the type out with its natural alignment and `align_of`
-    // would answer a number that is not the layout's. Dropped here, so the
-    // dependent meets a `cannot find type` rather than a wrong number.
-    let aligned_beyond_natural = |def: DefId| -> bool {
-        let Some(layout) = res.layouts.get(def) else { return false };
-        let natural = layout
-            .members(&res.layouts, &store.tuples, &store.pointees)
-            .iter()
-            .map(|member| busty_store::align_of(*member, &res.layouts, &store.tuples, &store.pointees))
-            .max()
-            .unwrap_or(1);
-        layout.align > natural
-    };
     // The floor's own types, by the path a program writes them with. A signature or
     // a public field may name one — this crate's `TypeId` is the floor's — and the
     // dependent resolves the path through its own floor, so the row costs no new
@@ -8635,7 +8660,11 @@ fn metadata_image(
             .collect()
     };
     let shipped_name = |def: DefId| shipped_paths.iter().find(|(id, _)| *id == def).map(|(_, path)| path.clone());
-    let mut kept: Vec<(DefId, String)> = candidates.iter().filter(|(def, _)| !aligned_beyond_natural(*def)).cloned().collect();
+    // Every candidate is kept to begin with: a `#[repr(align(N))]` type used to be
+    // dropped here because the image had no field to carry the alignment, and v13
+    // carries all three `#[repr]` facts — so the type crosses and its dependent
+    // lays it out as its declaring crate did.
+    let mut kept: Vec<(DefId, String)> = candidates.clone();
     loop {
         let snapshot = kept.clone();
         let name = |def: DefId| snapshot.iter().find(|(id, _)| *id == def).map(|(_, path)| path.clone()).or_else(|| shipped_name(def));
@@ -8696,14 +8725,12 @@ fn metadata_image(
             // withholds is one a crate exports, so "cannot find type" would claim
             // the export is not there.
             index.opaque.push(busty_meta::MetaOpaque { path: path.clone(), shape: withheld_shape(res, *def) });
-            let why = match aligned_beyond_natural(*def) {
-                true => "it carries a `#[repr(align(N))]` larger than its members' and this build's metadata image has no field to carry an alignment, so a dependent would lay it out with its natural alignment",
-                false => "a field's type is not a type this image can spell (only local, carried types are)",
-            };
             diags.push(busty_diag::Diagnostic::warning(
                 Some(Code::UNSUPPORTED),
                 Span::DUMMY,
-                format!("the public type `{path}` is not in this crate's metadata image: {why}, so a dependent cannot name it"),
+                format!(
+                    "the public type `{path}` is not in this crate's metadata image: a field's type is not a type this image can spell (only local, carried types are), so a dependent cannot name it"
+                ),
             ));
         }
     }
@@ -8788,6 +8815,7 @@ fn metadata_image(
                 symbol: busty_codegen::item_symbol(&prefix, def),
                 params,
                 ret,
+                unsafety: unsafe_def(store, def),
             });
         }
     }
@@ -8871,12 +8899,60 @@ fn metadata_image(
         };
         index.consts.push(busty_meta::MetaConst { path: path.clone(), ty, value });
     }
-    // The modules a dependent's path can pass through, and the traits it can name.
-    // Both are the same public-surface rule as an item's: a module is reachable
-    // when every `mod` on its chain is public, and a trait when it sits in one.
     // Re-borrowed after the constant loop: that loop reads `res` mutably, so the
     // borrow taken at the top of this function cannot still be live here.
     let modules = &res.modules.modules;
+    // The public path each item of this crate answers to: its own module when that
+    // module is public, and the path a `pub use` gave it when it is not — a trait
+    // written in a private module and re-exported (`mod kebab; pub use
+    // kebab::ToKebabCase;`) has no path of its own a dependent may name, so the
+    // re-export is the only one its impl — or its *supertrait list* — can be
+    // carried under.
+    let mut public_paths: Vec<(busty_store::DefId, String)> = Vec::new();
+    for (id, (module, path)) in modules.iter().zip(module_paths.iter()).enumerate() {
+        let Some(module_path) = path else { continue };
+        let spliced = match module.def {
+            Some(def) => shipped_def(store, preludes, def),
+            None => id != 0,
+        };
+        if !public_module[id] || spliced {
+            continue;
+        }
+        for reexport in res.public_reexports(store, id as busty_resolve::ModuleId) {
+            let mut published_path = module_path.clone();
+            published_path.push(reexport.name.clone());
+            let published_path = published_path.join("::");
+            for def in &reexport.defs {
+                if !public_paths.iter().any(|(id, _)| id == def) {
+                    public_paths.push((*def, published_path.clone()));
+                }
+            }
+        }
+    }
+    let public_path = |def: busty_store::DefId| -> Option<String> {
+        let module = res.module_of(def);
+        let path = module_paths.get(module as usize).cloned().flatten();
+        let name = store.defs.get(def as usize).and_then(|row| store.get_str(row.name))?;
+        match path.filter(|_| public_module.get(module as usize).copied().unwrap_or(false)) {
+            Some(mut inner) if public_module[module as usize] && !shipped_def(store, preludes, def) => {
+                inner.push(name.to_owned());
+                Some(inner.join("::"))
+            }
+            _ => public_paths.iter().find(|(id, _)| *id == def).map(|(_, path)| path.clone()),
+        }
+    };
+    // The path a trait is spelled by, in an image a dependent reads: a trait the
+    // floor declares keeps the shipped crate's own root (`core::ops::Add`), and a
+    // trait this crate declares answers to its public path or the alias a `pub use`
+    // gave it. A bound that names a trait with no such path is a bound this image
+    // cannot spell — it is carried as one whose arguments are unknown rather than
+    // written under a path that resolves to nothing.
+    let bound_path = |def: busty_store::DefId| -> Option<String> {
+        match shipped_def(store, preludes, def) {
+            true => res.item_path_of(store, def),
+            false => public_path(def),
+        }
+    };
     for (id, (module, path)) in modules.iter().zip(module_paths.iter()).enumerate() {
         let Some(module_path) = path else { continue };
         if !public_module[id] {
@@ -8902,7 +8978,15 @@ fn metadata_image(
             let kind = store.defs.get(entry.def as usize).map(|row| row.kind);
             match kind {
                 Some(busty_store::def_kind::TRAIT) => {
-                    index.traits.push(meta_trait(item_path.join("::"), entry.def, res.trait_of(entry.def), res, &published_name, store));
+                    index.traits.push(meta_trait(
+                        item_path.join("::"),
+                        entry.def,
+                        res.trait_of(entry.def),
+                        res,
+                        &published_name,
+                        &bound_path,
+                        store,
+                    ));
                 }
                 // A `type` alias is a name in the type namespace this image has no
                 // record for: carried as withheld, so a dependent that names one is
@@ -8961,44 +9045,6 @@ fn metadata_image(
     // including an associated type the floor cannot answer. A trait's *provided*
     // method is left out too: its body is the declaration's, and a dependent that
     // needs one keeps the refusal it has.
-    // The public path each item of this crate answers to: its own module when that
-    // module is public, and the path a `pub use` gave it when it is not — a trait
-    // written in a private module and re-exported (`mod kebab; pub use
-    // kebab::ToKebabCase;`) has no path of its own a dependent may name, so the
-    // re-export is the only one its impl can be carried under.
-    let mut public_paths: Vec<(busty_store::DefId, String)> = Vec::new();
-    for (id, (module, path)) in modules.iter().zip(module_paths.iter()).enumerate() {
-        let Some(module_path) = path else { continue };
-        let spliced = match module.def {
-            Some(def) => shipped_def(store, preludes, def),
-            None => id != 0,
-        };
-        if !public_module[id] || spliced {
-            continue;
-        }
-        for reexport in res.public_reexports(store, id as busty_resolve::ModuleId) {
-            let mut published_path = module_path.clone();
-            published_path.push(reexport.name.clone());
-            let published_path = published_path.join("::");
-            for def in &reexport.defs {
-                if !public_paths.iter().any(|(id, _)| id == def) {
-                    public_paths.push((*def, published_path.clone()));
-                }
-            }
-        }
-    }
-    let public_path = |def: busty_store::DefId| -> Option<String> {
-        let module = res.module_of(def);
-        let path = module_paths.get(module as usize).cloned().flatten();
-        let name = store.defs.get(def as usize).and_then(|row| store.get_str(row.name))?;
-        match path.filter(|_| public_module.get(module as usize).copied().unwrap_or(false)) {
-            Some(mut inner) if public_module[module as usize] && !shipped_def(store, preludes, def) => {
-                inner.push(name.to_owned());
-                Some(inner.join("::"))
-            }
-            _ => public_paths.iter().find(|(id, _)| *id == def).map(|(_, path)| path.clone()),
-        }
-    };
     let self_token = |ty: Ty| -> Option<String> {
         match ty {
             Ty::StrPointee => Some("str".to_owned()),
@@ -9124,6 +9170,7 @@ fn metadata_image(
                 },
                 params,
                 ret,
+                unsafety: unsafe_def(store, method.def),
             });
         }
     }
@@ -9227,7 +9274,10 @@ fn publish_reexports(
                 let kind = store.defs.get(*def as usize).map(|row| row.kind).unwrap_or(busty_store::def_kind::OTHER);
                 let is_type = matches!(
                     kind,
-                    busty_store::def_kind::STRUCT | busty_store::def_kind::ENUM | busty_store::def_kind::TRAIT
+                    busty_store::def_kind::STRUCT
+                        | busty_store::def_kind::ENUM
+                        | busty_store::def_kind::UNION
+                        | busty_store::def_kind::TRAIT
                 );
                 if is_type != kind_first {
                     continue;
@@ -9286,12 +9336,31 @@ fn publish_reexports(
                         .or_else(|| published.iter().find(|(id, _)| *id == def).map(|(_, path)| path.clone()))
                         .or_else(|| shipped_paths.iter().find(|(id, _)| *id == def).map(|(_, path)| path.clone()))
                 };
+                // A supertrait is spelled by the path a dependent resolves: the
+                // one this image carries it under, or — for a trait the floor
+                // declares — the shipped crate's own.
+                let bound_path = |bound: busty_store::DefId| -> Option<String> {
+                    published_name(bound).or_else(|| match shipped_def(store, preludes, bound) {
+                        true => res.item_path_of(store, bound),
+                        false => None,
+                    })
+                };
                 match kind {
                     busty_store::def_kind::TRAIT => {
-                        new_traits.push(meta_trait(path.clone(), *def, res.trait_of(*def), res, &published_name, store));
+                        new_traits.push(meta_trait(
+                            path.clone(),
+                            *def,
+                            res.trait_of(*def),
+                            res,
+                            &published_name,
+                            &bound_path,
+                            store,
+                        ));
                         published.push((*def, path));
                     }
-                    busty_store::def_kind::STRUCT | busty_store::def_kind::ENUM => match carried.iter().find(|(id, _)| id == def) {
+                    busty_store::def_kind::STRUCT
+                    | busty_store::def_kind::ENUM
+                    | busty_store::def_kind::UNION => match carried.iter().find(|(id, _)| id == def) {
                         // The type walk already wrote this type's record — under its
                         // own module when that module is public, and under this very
                         // re-export path when it is not. An alias is the only record
@@ -9335,6 +9404,7 @@ fn publish_reexports(
                                         symbol: busty_codegen::item_symbol(prefix, *def),
                                         params,
                                         ret,
+                                        unsafety: unsafe_def(store, *def),
                                     });
                                 }
                                 _ => index.opaque.push(busty_meta::MetaOpaque {
@@ -9574,6 +9644,7 @@ fn publish_methods(
                 },
                 params,
                 ret,
+                unsafety: unsafe_def(store, method.def),
             });
         }
     }
@@ -9605,14 +9676,20 @@ fn meta_struct_of<F: Fn(DefId) -> Option<String>>(
         kind: match adt.kind {
             busty_store::AdtKind::Struct => busty_meta::MetaKind::Struct,
             busty_store::AdtKind::Enum => busty_meta::MetaKind::Enum,
-            // A union does not cross this boundary. The image carries a struct's
-            // member list and an enum's tag, and a union is neither: its readers
-            // need "every field at offset 0" and the rule that reading one is
-            // unsafe, so a dependent that found it here would lay it out as a
-            // struct. Withholding it makes a use of the type a `cannot find type`,
-            // which is this build's word for a surface it does not have.
-            busty_store::AdtKind::Union => return None,
+            // A union crosses as its own record kind. It was dropped for the
+            // reason it has to be carried: its readers need "every field at
+            // offset 0" and the rule that reading one is unsafe, and a dependent
+            // that read it as a struct would do neither. The kind is what says
+            // both — `AdtKind` carries them on this build's side already — and a
+            // record that was written for no kind at all left a dependent with
+            // `cannot find type` about a type the crate exports.
+            busty_store::AdtKind::Union => busty_meta::MetaKind::Union,
         },
+        // The layout attributes the declaration wrote, which a dependent's
+        // `layout_of` reads before it places a single field: without them a
+        // `#[repr(align(16))]` type was refused outright and a `#[repr(C)]` one
+        // was reordered by its dependent.
+        repr: busty_meta::MetaRepr { c_order: adt.c_order, transparent: adt.transparent, align: adt.align },
         variants: Vec::new(),
     };
     for variant in &adt.variants {
@@ -9640,6 +9717,11 @@ fn meta_struct_of<F: Fn(DefId) -> Option<String>>(
             tuple: variant.tuple,
             named: variant.named,
             fields,
+            // The tag value the declaration gives this variant — written or
+            // implied. A dependent that reads `E::B as i64` reads this number, and
+            // one that counts from its own order is right only until a preceding
+            // variant is written explicitly.
+            discriminant: variant.value,
         });
     }
     Some(structure)
