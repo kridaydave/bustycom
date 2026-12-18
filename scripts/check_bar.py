@@ -35,6 +35,19 @@ minimum with no exceptions (Kriday, 14 Dec 13:04Z): the clause that let a correc
 land on a short row is withdrawn, and so is every other way a reading under the bar could
 pass. Point estimate under the bar, on every rep or across a spread, is a failed row.
 
+Which processes count as the compiler's. The bar is a claim about memory, and a
+compiler that writes its output in a helper spends the same machine in another address
+space: `store_peak` and `VmHWM` both stop at the process boundary, so before this clause
+"make it a helper" passed a bar that read only the parent. Every rung now records which
+programs its tree held, and any one of them that is not the host's toolchain (`cc`, `ld`
+and the rest of `HOST_CHILDREN`) is charged to the compiler: the row is judged a second
+time on the reference peak over the compiler's peak plus everything it spawned outside
+itself, and a reading that clears the bar only because a helper holds the rest is a
+failed row. An artifact that cannot name its children and whose tree peak is above the
+compiler's own by more than a page is also a failed row, because a bar read off a process
+is not a bar read off the machine. The charge is printed beside every row whether it
+passes or fails, so a reader sees what was in the tree even when the number clears.
+
 What the paired question is still for. `--against <base bustc>` measures this tree against
 its base, interleaved and paired rep to rep on this host, and it is how a red lane says *who*
 to fix rather than only that something is short: a base under the bar too means the shortfall
@@ -96,6 +109,39 @@ TIERS = ("10k",)
 # `head_to_head.py` into the sweep's own directory, and on a lib rung the whole tree is
 # the compiler, so the own basis carries them without a link-path caveat.
 PORTABLE = ("2k", "20k")
+
+# The programs whose pages a rung may carry without the peak being about the compiler:
+# the host's own toolchain. A rung that links cannot avoid `cc` and `ld`, and the doc
+# above says why that child is the host's rather than ours. Everything else in the tree
+# was started by the compiler on purpose, and those pages are the compiler's pages --
+# moving work into a helper is the one way to take memory out of this process and spend
+# it on the machine, and before this list existed it was also the one way to pass a bar
+# that reads the process only.
+HOST_CHILDREN = frozenset({
+    "cc", "gcc", "g++", "cc1", "cc1plus", "clang", "clang++", "collect2",
+    "ld", "ld.bfd", "ld.gold", "ld.lld", "lld", "rust-lld", "mold", "as", "objcopy",
+    "ar", "ranlib",
+})
+
+# A host tool usually carries a target triple and a version: this box's linker is
+# `x86_64-linux-gnu-ld.bfd` behind `x86_64-linux-gnu-gcc-13`, and matching the bare
+# names alone would charge the linker to the compiler on every rung that links.
+_HOST_TOOL = re.compile(
+    r"(?:^|-)(?:cc|gcc|g\+\+|cc1|cc1plus|clang\+\+|clang|collect2|ld|ld\.bfd|ld\.gold|"
+    r"ld\.lld|lld|rust-lld|mold|as|objcopy|ar|ranlib)(?:-\d+(?:\.\d+)*)?$")
+
+
+def is_host_child(name):
+    """Whether a program in the tree is the host's toolchain rather than the compiler's.
+
+    A linker is a program whose memory no change to this compiler can move, so its
+    pages are excluded; anything else was started by the compiler on purpose.
+    """
+    return bool(name) and (name in HOST_CHILDREN or bool(_HOST_TOOL.search(name)))
+
+# Below this a child's pages are inside one rep's own spread, so charging it would be
+# charging the sampler. Above it there is a process to attribute.
+CHILD_FLOOR_KB = 64
 
 # The rungs a link-including build's *whole-tree* figure is explained for. This is not
 # an exemption from the bar -- the own basis is asserted for every priced rung -- it is
@@ -256,6 +302,18 @@ def _two_classes(row):
     return ""
 
 
+def _child_phrase(row):
+    """What the tree held, and how much of it the compiler has to pay for."""
+    names = child_names(row)
+    if not names:
+        return ""
+    charged = charged_children_kb(row) or 0.0
+    return "; tree held %s (%s)" % (
+        ", ".join(names),
+        "the host's toolchain" if charged == 0 else "%.1f MB charged to the compiler"
+        % (charged / 1000.0))
+
+
 def _row_line(row):
     """The rung, both bases, both arms' medians, the reps, and the basis judged.
 
@@ -283,7 +341,7 @@ def _row_line(row):
                _mb(((row.get("arms") or {}).get("rustc") or {}).get("median_kb")),
                _mb(((row.get("arms") or {}).get("bustc") or {}).get("median_kb")),
                _reps_phrase(row, own), BASIS, class_sentence(row.get("_class")),
-               gap + _two_classes(row)))
+               gap + _two_classes(row) + _child_phrase(row)))
 
 
 def _recorded_elsewhere(row, rec):
@@ -1006,6 +1064,50 @@ def judge(payload, recorded=None, exempt=None, bar=BAR, against=None):
                                    _row_line(row)))
                 verdict = "failed"
                 rule = "straddles the bar, paired, and the difference is inside the floor"
+        # The child clause, last and independent: the reading above priced the
+        # compiler's own address space, and this one asks what the rung really costs the
+        # machine. A tree that handed work to a helper keeps its own peak and spends the
+        # host's, and on an artifact that could not name its children the difference is
+        # charged whole rather than assumed to be the linker.
+        kids = child_names(row)
+        charged_kb = charged_children_kb(row)
+        charged_value = charged_ratio(row)
+        if verdict != "failed" and kids is None:
+            gap_kb = (_tree_kb(row) or 0) - (_own_kb(row, "bustc") or 0)
+            if gap_kb > CHILD_FLOOR_KB:
+                problems.append(
+                    "%s: the tree peak is %.1f MB above the compiler's own and the artifact "
+                    "cannot name what was in it, so the bar is reading a process and not the "
+                    "machine. Re-measure with an instrument that records the tree's programs "
+                    "(`head_to_head.py` keeps them as `children_comms`). %s"
+                    % (name, gap_kb / 1000.0, _row_line(row)))
+                verdict = "failed"
+                clause = "children"
+                rule = "a child is in the peak and nothing recorded which"
+        elif verdict != "failed" and charged_value is not None and charged_value < bar:
+            problems.append(
+                "%s: **%.2fx** on the compiler's own peak, but **%.2fx** once the process it "
+                "spawned is charged (%.1f MB outside the compiler's address space, spent by "
+                "%s). The bar is about the machine, and work moved into a helper is the same "
+                "cost in another process. %s"
+                % (name, own["value"], charged_value, charged_kb / 1000.0,
+                   ", ".join(n for n in (kids or []) if not is_host_child(n)),
+                   _row_line(row)))
+            verdict = "failed"
+            clause = "children"
+            rule = "under the bar once the process it spawned is charged"
+        if charged_kb:
+            kid_sentence = ("%.1f MB charged to %s"
+                            % (charged_kb / 1000.0,
+                               ", ".join(sorted(n for n in (kids or [])
+                                                if not is_host_child(n))) or "an unnamed child"))
+        elif kids:
+            kid_sentence = "%.1f MB in %s, the host's" % (
+                (_children_mb(row) or 0.0), ", ".join(sorted(kids)))
+        else:
+            kid_sentence = None
+        if kid_sentence:
+            note = kid_sentence if not note else "%s; %s" % (note, kid_sentence)
         out_rows.append({"input": name, "own": own.get("value"),
                          "tree": (row.get("ratio") or {}).get("value"),
                          "rustc": reference,
@@ -1020,6 +1122,11 @@ def judge(payload, recorded=None, exempt=None, bar=BAR, against=None):
                          "spread": [low, high], "against": change,
                          "exempt": name in exempt,
                          "children_mb": _children_mb(row),
+                         # What was in the tree, and the ratio with it charged.
+                         "children_comms": kids,
+                         "children_charged_mb": (charged_kb / 1000.0
+                                                 if charged_kb is not None else None),
+                         "charged": charged_value,
                          "recorded": recorded.get(name)})
 
     # The recorded link-path figures, checked against what this run measured. A figure
@@ -1084,6 +1191,57 @@ def _record_problems(priced, recorded, bar=None):
                 "%.1f MB -- a linking rung with no child cannot be explained by one."
                 % (name, rec.get("children_mb") or 0.0, children))
     return problems
+
+
+def child_names(row):
+    """The programs this row's compiler tree held, or None when the artifact cannot say.
+
+    None is not the empty list: an artifact written before the sampler kept names is a
+    reading this clause cannot make, and saying "no children" about it would be the
+    instrument reporting a measurement it never took.
+    """
+    names = row.get("children_comms")
+    return None if names is None else [n for n in names if n]
+
+
+def charged_children_kb(row):
+    """The kilobytes above this compiler's own peak that it must pay for.
+
+    Zero when every process in the tree is the host's toolchain, and the whole
+    tree-minus-process difference when any of them is not: a helper's own pages cannot
+    be separated from `ld`'s by a number, and the safe direction for a bar is to charge
+    all of it. None when the artifact never recorded who was in the tree.
+    """
+    names = child_names(row)
+    if names is None:
+        return None
+    if all(is_host_child(name) for name in names):
+        return 0.0
+    return max(0.0, (_tree_kb(row) or 0) - (_own_kb(row, "bustc") or 0))
+
+
+def _tree_kb(row):
+    return ((row.get("arms") or {}).get("bustc") or {}).get("median_kb")
+
+
+def charged_ratio(row):
+    """The bar's ratio with a compiler-spawned child charged to the compiler.
+
+    `own_ratio` asks what the compiler's own address space costs, which is the claim
+    the bar is stated on. A compiler that hands work to a child costs the same machine
+    in a different address space, and this reading is that cost: the reference peak
+    over the compiler's peak *plus* the child's. Median arithmetic rather than a paired
+    per-rep ratio, because the question is attribution and a child is not a 2% effect.
+    Returns None when there is nothing to charge.
+    """
+    extra = charged_children_kb(row)
+    if not extra:
+        return None
+    own_bustc = _own_kb(row, "bustc")
+    own_rustc = _own_kb(row, "rustc")
+    if not own_bustc or not own_rustc:
+        return None
+    return own_rustc / (own_bustc + extra)
 
 
 def _children_mb(row):
@@ -1281,7 +1439,8 @@ def main(argv=None):
 
 CLAUSES = {"own": "the own reading", "paired": "the paired window",
            "inherited": "the base it lands on", "exempt": "an exemption",
-           "classes": "a ratio between two host classes"}
+           "classes": "a ratio between two host classes",
+           "children": "a process the compiler spawned"}
 
 
 def _summary(ok, problems, extra):

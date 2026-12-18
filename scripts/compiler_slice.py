@@ -195,13 +195,36 @@ def render(subject, artifact):
     lines.extend(textwrap.wrap(
         subject.intro.format(stdout=program["stdout"].rstrip("\n"), exit=program["exit"]), width=100))
     lines.append("")
-    lines.append("| phase | VmHWM (kB) | VmRSS (kB) | defs | hir | bodies |")
-    lines.append("|---|---:|---:|---:|---:|---:|")
-    for stamp in stamps:
-        lines.append("| %s | %d | %d | %d | %d | %d |" % (
-            stamp["phase"], stamp["vm_hwm_kb"], stamp["vm_rss_kb"],
-            stamp["defs"], stamp["hir"], stamp["bodies"]))
+    # The clock column appears only when the driver wrote one. An artifact measured
+    # before `BUSTY_PHASE_STAMPS` carried `ms` is a real measurement of memory and no
+    # measurement of time, and a column of dashes would be a table claiming a reading
+    # it does not have. The width of this table is therefore a property of the
+    # artifact, and a re-measure adds the column to every row at once.
+    timed = any("ms" in stamp for stamp in stamps)
+    if timed:
+        lines.append("| phase | ms | VmHWM (kB) | VmRSS (kB) | defs | hir | bodies |")
+        lines.append("|---|---:|---:|---:|---:|---:|---:|")
+        for stamp in stamps:
+            lines.append("| %s | %d | %d | %d | %d | %d | %d |" % (
+                stamp["phase"], stamp["ms"], stamp["vm_hwm_kb"], stamp["vm_rss_kb"],
+                stamp["defs"], stamp["hir"], stamp["bodies"]))
+    else:
+        lines.append("| phase | VmHWM (kB) | VmRSS (kB) | defs | hir | bodies |")
+        lines.append("|---|---:|---:|---:|---:|---:|")
+        for stamp in stamps:
+            lines.append("| %s | %d | %d | %d | %d | %d |" % (
+                stamp["phase"], stamp["vm_hwm_kb"], stamp["vm_rss_kb"],
+                stamp["defs"], stamp["hir"], stamp["bodies"]))
     lines.append("")
+    if timed:
+        lines.extend(textwrap.wrap(
+            "The `ms` column is the driver's own clock at each boundary, measured from the "
+            "first boundary, so it charges no child process: on a rung that links, the "
+            "linker's seconds are in the wall a harness measured and not here. The last row "
+            "is the whole of the compile as this process spent it, minus whatever the "
+            "harness paid before the first boundary.",
+            width=100))
+        lines.append("")
     lines.extend(textwrap.wrap(
         "The defs, hir and bodies columns are the store rows of the program itself: the synthesised "
         "`std` prelude is spliced into the crate root before lowering and sits in the same store, so "

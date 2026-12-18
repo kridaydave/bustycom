@@ -3223,6 +3223,65 @@ jobs:
           ./busty stats "$RUN" --text | tee summary.txt
           { echo '### busty'; echo '```'; cat summary.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
 
+  wall:
+    # The only lane in this file that fails a change for being slower.
+    #
+    # Compile speed is the project's second claim and it had no instrument on the merge
+    # path: `benchmark` below summarizes a plan on a schedule, its noise step is
+    # `continue-on-error`, and nothing compares a wall with a recorded value the way
+    # `check_bar.py` compares a peak. `scripts/wall_time.py` is that instrument, and this
+    # job is where it runs.
+    #
+    # Two rungs, three reps each, both arms timed: `tier:10k` at ~1.1 s and `tier:100k` at
+    # ~14 s of compiler time per rep, so the measurement is ~95 s beside a release build.
+    #
+    # A pull request and nothing else. Not a push, for the reason `memory` is not: landings
+    # arrive every 2-3 minutes, `cancel-in-progress` discards most of them, and a cancelled
+    # runner publishes nothing. And not a merge-queue entry either: branch protection does
+    # not require this check, and `test_derived.py`'s merge-queue rule is that an entry pays
+    # for the lanes the merge is gated on and the jobs those need -- so a lane nobody gates
+    # on has no business in a batch's runner budget. A regression it would have caught is
+    # caught on the pull request that carried it.
+    #
+    # What it judges. A wall belongs to a host class, so the floor is recorded per class
+    # and, for any class the record has never seen, as this tree's time over rustc's on
+    # the same rung in the same session -- the quotient the host cancels out of. A rung
+    # the session could not resolve (its own rep spread wider than the ratchet's band) is
+    # exit 5 and a red job, not a pass: a lane that cannot decide has not decided.
+    if: always() && needs.build.result == 'success' && github.event_name == 'pull_request'
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/rust-env
+        with:
+          shared-key: wall
+          workspaces: compiler -> target
+          cache-targets: "false"
+          ir-assembler: false
+
+      - name: Ask the host
+        run: |
+          sudo cpupower frequency-set -g performance 2>/dev/null || true
+          ./busty doctor --json | tee doctor.json
+
+      - name: Build the compiler a wall is a claim about
+        # The whole workspace, not `--bin bustc`: a partial build leaves
+        # `target/release/busty-macro-host` older than the tree, and the driver spawns it.
+        env:
+          CARGO_INCREMENTAL: '0'
+        run: |
+          (cd compiler && cargo build --release)
+          python3 scripts/build_manifest.py write --target compiler/target \
+            --out compiler/target/build-manifest-wall.json --binary release/bustc
+          md5sum compiler/target/release/bustc
+
+      - name: Ratchet the wall-time rows
+        # The floor is `bench/wall-floor.json`, recorded by this instrument on a class it
+        # named. A run on another class judges the ratio to rustc instead, and says so.
+        run: python3 scripts/wall_time.py --bustc compiler/target/release/bustc --reps 3 --text
+
   coverage:
     # A merge-queue entry is a pull request's question asked again, not a landing's: none of
     # these lanes decides the merge, and the push run that follows the landing measures them.

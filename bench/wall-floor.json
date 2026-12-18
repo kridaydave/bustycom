@@ -1,0 +1,35 @@
+{
+  "classes": {
+    "AMD EPYC; kernel 6.1.158+": {
+      "cpu": "AMD EPYC",
+      "kernel": "6.1.158+",
+      "rungs": {
+        "tier:100k": {
+          "binary_md5": "f2bbc295c3e6552f8ac93b373a54c2e7",
+          "measured_at": "2026-12-18T14:16:05Z",
+          "ms": 13339.8,
+          "ratio": 1.5552,
+          "reference_ms": 8577.4,
+          "reps": 3,
+          "spread_ms": 464.5,
+          "why": "recorded from this session"
+        },
+        "tier:10k": {
+          "binary_md5": "f2bbc295c3e6552f8ac93b373a54c2e7",
+          "measured_at": "2026-12-18T14:16:05Z",
+          "ms": 1123.6,
+          "ratio": 1.571,
+          "reference_ms": 715.2,
+          "reps": 3,
+          "spread_ms": 77.6,
+          "why": "recorded from this session"
+        }
+      }
+    }
+  },
+  "rungs_known": [
+    "tier:10k",
+    "tier:100k"
+  ],
+  "schema": 1
+}

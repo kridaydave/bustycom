@@ -5400,6 +5400,14 @@ impl Phase {
 #[derive(Clone, Debug)]
 pub struct Stamp {
     pub phase: Phase,
+    /// Milliseconds from this run's first stamp boundary to this one.
+    ///
+    /// The memory rows say what a phase holds; this says what it spends, and until it
+    /// existed no artifact here could say which phase a wall came from. It is the
+    /// driver's own clock read at the boundary, so it charges no child: on a rung that
+    /// links, the linker's seconds are in the wall the harness measured and not here.
+    /// Zero on a run that asked for no stamps and therefore read no clock.
+    pub ms: u64,
     /// `VmHWM` in kB: the kernel's peak resident set for this process.
     pub vm_hwm_kb: u64,
     /// `VmRSS` in kB: what happened to be resident when the phase ended.
@@ -5440,6 +5448,9 @@ pub struct PhaseStamps {
     /// reached, written beside the readings so a stopped run can never be read as
     /// a finished one.
     pub stop: Option<(String, bool)>,
+    /// The origin every `Stamp::ms` is measured from. `None` on a run that asked for no
+    /// stamps, where no clock is read at all.
+    pub t0: Option<std::time::Instant>,
     /// The synthesised preludes' own `(defs, hir, bodies)`, read with the first
     /// stamp: the library's share of a store whose rows are otherwise the
     /// program's. There are two preludes — `core`'s formatting floor and this
@@ -5455,9 +5466,11 @@ pub struct PhaseStamps {
 impl PhaseStamps {
     /// The stamps a run was asked for, if it was asked at all.
     pub fn from_env() -> PhaseStamps {
+        let path = std::env::var_os("BUSTY_PHASE_STAMPS").map(PathBuf::from);
         PhaseStamps {
             stamps: Vec::new(),
-            path: std::env::var_os("BUSTY_PHASE_STAMPS").map(PathBuf::from),
+            t0: path.as_ref().map(|_| std::time::Instant::now()),
+            path,
             stop: None,
             prelude_rows: None,
             heap: Vec::new(),
@@ -5487,7 +5500,8 @@ impl PhaseStamps {
         if prelude != (0, 0, 0) {
             self.prelude_rows = Some(prelude);
         }
-        self.stamps.push(Stamp { phase, vm_hwm_kb, vm_rss_kb, counts: program });
+        let ms = self.t0.map(|t0| t0.elapsed().as_millis() as u64).unwrap_or(0);
+        self.stamps.push(Stamp { phase, ms, vm_hwm_kb, vm_rss_kb, counts: program });
         if crate::accounting::enabled() {
             self.heap.push(crate::accounting::boundary(phase.name()));
         }
@@ -5511,7 +5525,7 @@ impl PhaseStamps {
             "  \"input\": {},\n",
             json_string(&input.map(|p| p.display().to_string()).unwrap_or_default())
         ));
-        json.push_str("  \"units\": \"kB; VmHWM and VmRSS from /proc/self/status\",\n");
+        json.push_str("  \"units\": \"kB; VmHWM and VmRSS from /proc/self/status; ms is this process's clock at the boundary\",\n");
         json.push_str(
             "  \"counts\": \"the program's own store rows; the synthesised prelude's are excluded and reported as prelude_rows\",\n",
         );
@@ -5530,8 +5544,9 @@ impl PhaseStamps {
     json.push_str("  \"stamps\": [\n");
         for (i, stamp) in self.stamps.iter().enumerate() {
             json.push_str(&format!(
-                "    {{\"phase\": \"{}\", \"vm_hwm_kb\": {}, \"vm_rss_kb\": {}, \"defs\": {}, \"hir\": {}, \"bodies\": {}}}",
+                "    {{\"phase\": \"{}\", \"ms\": {}, \"vm_hwm_kb\": {}, \"vm_rss_kb\": {}, \"defs\": {}, \"hir\": {}, \"bodies\": {}}}",
                 stamp.phase.name(),
+                stamp.ms,
                 stamp.vm_hwm_kb,
                 stamp.vm_rss_kb,
                 stamp.counts.defs,
@@ -15075,7 +15090,16 @@ mod tests {
         let inv = inv_for(&path, "--emit=link");
         let mut s = session_with(&inv);
         let stamp_path = std::env::temp_dir().join(format!("bustc-stamps-{}.json", std::process::id()));
-        s.stamps = PhaseStamps { stamps: Vec::new(), path: Some(stamp_path.clone()), stop: None, prelude_rows: None, heap: Vec::new() };
+        s.stamps = PhaseStamps {
+            stamps: Vec::new(),
+            path: Some(stamp_path.clone()),
+            // The clock the `ms` column is measured from: `from_env` sets it, and a
+            // fixture that builds the struct by hand has to say so itself.
+            t0: Some(std::time::Instant::now()),
+            stop: None,
+            prelude_rows: None,
+            heap: Vec::new(),
+        };
         assert_eq!(compile(&inv, &mut s), Status::Success);
         let text = std::fs::read_to_string(&stamp_path).expect("the run wrote its stamps");
         let _ = std::fs::remove_file(&stamp_path);
