@@ -61,13 +61,18 @@ that pin and not to whatever is first on `PATH`. The same rung reads ~10.1x agai
 rustc 1.96.1 at ~84 MB and ~12.5x against 1.99.0 at ~116 MB.
 
 The starts recorded in `SHORT_START` were taken on a two-thread AMD EPYC cloud box
-(kernel 6.1.158+, `transparent_hugepage` `madvise`) with the release build
-`md5 c90687fbc1aa8de9b160fd1e176c6db4` at trunk `89968ab60`, 18 Dec:
+(`cox.local`, kernel 6.1.158+, `transparent_hugepage` `madvise`) with the release build
+`md5 596280c529e69c5530ade90f7396b5b7` at the merge of `be0e2f2` into the coverage branch
+(manifest head `4e403e87`, 810 sources, `sources.sha256 2fbf0be96af114f8`), 18 Dec — host
+`quiet` before the sweep, 3 interleaved reps + 1 warmup:
 
-| row | bustc own | rustc own | ratio | misses 10x by |
-|---|---:|---:|---:|---:|
-| `crate:unicode-ident` | 15,340 kB | 90,592 kB | **6.76x** | 5,721 kB |
-| `portable:200k` | 70,104 kB | 668,536 kB | **9.29x** | 3,749 kB |
+| row | bustc own | rustc own | ratio | spread | misses 10x by |
+|---|---:|---:|---:|---|---:|
+| `crate:unicode-ident` | 13,608 kB | 92,676 kB | **6.79x** | 6.34–6.81x | 5,948 kB |
+| `portable:200k` | 71,640 kB | 674,164 kB | **9.41x** | 9.41–9.43x | 4,766 kB |
+
+The same session read `tier:200k` at **15.86x** [15.77–16.02] — 121,200 kB against
+1,946,500 kB — which clears the bar and is therefore a bar row, asserted absolutely.
 
 Read on any **other** class, both rows are still measured and printed, and the ratchet
 says *unverified* rather than comparing across machines. Recording a class's start is
