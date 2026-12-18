@@ -11540,11 +11540,13 @@ self.is_place(base)
         }
         match (left, right) {
             (Ty::Str, Ty::Str) | (Ty::Str, Ty::String) | (Ty::String, Ty::Str) | (Ty::String, Ty::String) => true,
-            // Two slices of a byte-comparable element are compared by their bytes,
-            // the same walk a `&str` comparison is: rustc's `PartialEq for [A]`
-            // answers equality element by element, and for the integers, `bool`
-            // and `char` an element's bytes are the element.
-            (Ty::Slice { elem: a, .. }, Ty::Slice { elem: b, .. }) => byte_comparable(a) && byte_comparable(b),
+            // Two slices of **one** byte-comparable element are compared by their
+            // bytes, the same walk a `&str` comparison is: rustc's `PartialEq for
+            // [A]` needs an `A: PartialEq<B>`, so `&[u8] == &[i8]` is its `E0277`
+            // and not a walk — the two elements being the same width is not the
+            // two elements being one type. A pair of different elements is refused
+            // by name in `wide_slice_comparison`, before this predicate is asked.
+            (Ty::Slice { elem: a, .. }, Ty::Slice { elem: b, .. }) => a == b && byte_comparable(a),
             // Two vectors of one element type are an equality and an order the
             // sequence kernel answers, from places or from the temporaries a
             // literal pair writes: `vec![1, 2] < vec![1, 2, 3]` is read into a slot
@@ -11956,9 +11958,10 @@ self.is_place(base)
             return Some(Ok(self.text_comparison(op, left.text(span), right.text(span), span)));
         }
         // A slice pair is the same byte walk: `&[u8] == &[u8]` is what a byte
-        // view is read against, and equality of the integers, `bool` and `char`
-        // is equality of their bytes. `byte_comparable` is what admitted the pair,
-        // so an element whose bytes are not the element keeps rustc's `E0277`.
+        // view is read against, and equality of a one-byte integer or `bool` is
+        // equality of its bytes. `byte_comparable` is what admitted the pair, and
+        // it admits only one element type on both sides, so a wider element or a
+        // second element type keeps rustc's `E0277`.
         // An ordering is the same walk with the answer read as a sign — rustc's
         // `Ord for [A]` is lexicographic, which is `memcmp` over the shorter run
         // and then the length — and it is answered only for the elements whose
@@ -12341,11 +12344,8 @@ self.is_place(base)
             self.diags.error(Code::BAD_OPERATOR_OPERAND, span, message);
             return Some(Err(()));
         }
-        if op.is_comparison() {
-            if let Some(message) = self.wide_slice_comparison(left_ty, right_ty) {
-                refusal(self.diags, span, &message);
-                return Some(Err(()));
-            }
+        if op.is_comparison() && self.wide_slice_comparison(left_ty, right_ty, span) {
+            return Some(Err(()));
         }
         self.comparison_call(
             op,
@@ -12572,32 +12572,47 @@ self.is_place(base)
         )
     }
 
-    /// The sentence a slice comparison this build cannot answer is refused with,
-    /// or `None` when the pair is not that shape.
+    /// Refuses — naming the cause — a slice comparison this build cannot answer,
+    /// and answers `false` when the pair is not that shape. Two causes, and the
+    /// sentence names which:
     ///
-    /// `Intrinsic::StrEq` walks `len` **bytes** and a slice's `len` counts
-    /// **elements**, so a pair whose element is wider than a byte is decided by
-    /// the leading bytes of each element: `[1i32]` against `[257i32]` compares
-    /// `01 00 00 00` with `01 01 00 00` for one byte and answers equal, where
-    /// rustc answers false. Only a byte-wide element makes `len` bytes the whole
-    /// answer, and `&[u8]` was right by that accident alone. Refused by name
-    /// rather than answered wrongly; the fix that lets the rest through is the
-    /// comparison's byte count scaled by the element size at the intrinsic call.
-    fn wide_slice_comparison(&self, left: Ty, right: Ty) -> Option<String> {
+    /// * Two **different** elements. rustc's `PartialEq for [A]` wants an
+    ///   `A: PartialEq<B>`, so `&[u8] == &[i8]` is its `E0277` on the element
+    ///   pair; a width alone admitted it here and the byte walk answered `true`
+    ///   on a program rustc refuses. The code and the subject are rustc's.
+    /// * One byte-comparable element, but wider than a byte. `Intrinsic::StrEq`
+    ///   walks `len` **bytes** and a slice's `len` counts **elements**, so a pair
+    ///   whose element is wider than a byte is decided by the leading bytes of
+    ///   each element: `[1i32]` against `[257i32]` compares `01 00 00 00` with
+    ///   `01 01 00 00` for one byte and answers equal, where rustc answers false.
+    ///   Only a byte-wide element makes `len` bytes the whole answer. Refused by
+    ///   name rather than answered wrongly; the fix that lets the rest through is
+    ///   the comparison's byte count scaled by the element size at the intrinsic
+    ///   call.
+    fn wide_slice_comparison(&mut self, left: Ty, right: Ty, span: Span) -> bool {
         let (Ty::Slice { elem: left_elem, .. }, Ty::Slice { elem: right_elem, .. }) =
             (self.representative(left), self.representative(right))
         else {
-            return None;
+            return false;
         };
-        // A pair of two *different* elements is rustc's own `E0277`, and the
-        // ordinary operator path already names it.
-        if left_elem != right_elem || byte_comparable(left_elem) {
-            return None;
+        if left_elem != right_elem {
+            let message = format!(
+                "can't compare `{}` with `{}`",
+                self.shown(left_elem.ty(self.store)),
+                self.shown(right_elem.ty(self.store))
+            );
+            self.diags.error(Code::BAD_OPERATOR_OPERAND, span, message);
+            return true;
         }
-        Some(format!(
-            "a comparison of slices whose element is wider than a byte (`{}`)",
-            self.shown(left)
-        ))
+        if byte_comparable(left_elem) {
+            return false;
+        }
+        refusal(
+            self.diags,
+            span,
+            &format!("a comparison of slices whose element is wider than a byte (`{}`)", self.shown(left)),
+        );
+        true
     }
 
 
@@ -13921,11 +13936,8 @@ self.is_place(base)
         }
         // A slice pair this build cannot answer — an element wider than a byte —
         // is refused by name before anything tries to answer it.
-        if op.is_comparison() {
-            if let Some(message) = self.wide_slice_comparison(left_ty, right_ty) {
-                refusal(self.diags, span, &message);
-                return Err(());
-            }
+        if op.is_comparison() && self.wide_slice_comparison(left_ty, right_ty, span) {
+            return Err(());
         }
         // A comparison of two text types is decided by rustc's `PartialEq` table,
         // not by `comparable_by_impl`, which pairs `&OsString` with `OsString` as
@@ -44708,16 +44720,19 @@ self.function_item_of(segments)
 }
 
 /// Whether a slice element is compared correctly by comparing `len` bytes of it:
-/// the one-byte integers, `bool` and the byte view.
+/// the one-byte integers and `bool`.
 ///
 /// One byte wide is the whole requirement, and it is a requirement because the
 /// comparison walks `len` bytes: a wider element is read only in part, which is
 /// how `[1i32] == [257i32]` answered true. `char` is four bytes and is out for
 /// the same reason; a float's `NaN` and `-0.0` would answer differently from
 /// their bytes even at the right width, and a struct's `PartialEq` is a method
-/// this build would have to call.
+/// this build would have to call. The byte view (`&[u8]`) is out for the same
+/// reason and is the one this predicate got wrong: an element is a `{ptr, len}`
+/// pair, two words, so a walk over `len` bytes compared the addresses —
+/// `&[&a[..]] == &[&b[..]]` for two equal runs answered false.
 fn byte_comparable(elem: ElemTy) -> bool {
-    matches!(elem, ElemTy::Int(IntTy::U8) | ElemTy::Int(IntTy::I8) | ElemTy::Bool | ElemTy::Bytes)
+    matches!(elem, ElemTy::Int(IntTy::U8) | ElemTy::Int(IntTy::I8) | ElemTy::Bool)
 }
 
 /// A container of bytes rustc compares a `Cow<[u8]>` against and this build does
