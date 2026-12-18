@@ -15,10 +15,11 @@
 // keep the byte walk they had.
 //
 // The element is one whose bytes are its order — `u8`, and `bool` in the last line, whose
-// bytes are `0` and `1` — because the walk reads bytes. A signed or wider element's
-// slices are refused by name instead: a `-1i8` is the byte `255`, and a slice of an
-// element wider than a byte is refused before this arm at all, since a slice's `len`
-// counts elements and the walk counts bytes (`errors/slice_compare_u16_refused.rs`).
+// bytes are `0` and `1` — because this arm is the `memcmp` walk, which is the shorter of
+// the two for a one-byte element. A signed or wider element's slices take the sequence
+// kernel instead: an `i8`'s `-1` is the byte `255`, and a `u16`'s `256` is `00 01`, which
+// a byte order reads as less than `2` — `items/slice_scalar_order_widths.rs` pins those
+// widths and both signs against rustc.
 // ---
 struct Bytes {
     data: [u8; 4],

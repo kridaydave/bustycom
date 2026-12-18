@@ -8587,6 +8587,7 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
             let kind = match structure.kind {
                 busty_meta::MetaKind::Struct => def_kind::STRUCT,
                 busty_meta::MetaKind::Enum => def_kind::ENUM,
+                busty_meta::MetaKind::Union => def_kind::UNION,
             };
             let def = push_extern_def(store, name, kind);
             res.places.push((def, module));
@@ -8605,6 +8606,12 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
             if !structure.symbol.is_empty() {
                 res.extern_symbols.push((def, structure.symbol.clone()));
             }
+            // The layout attributes the declaring crate wrote, carried by the
+            // record: a dependent's `layout_of` reads exactly these three, so an
+            // imported type is placed as its own crate placed it. Before v13 they
+            // were false/0/false here and a `#[repr(align(N))]` type was dropped
+            // by the writer instead of crossing.
+            let repr = structure.repr;
             res.adts.push(
                 def,
                 AdtDef {
@@ -8612,26 +8619,12 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
                     kind: match structure.kind {
                         busty_meta::MetaKind::Struct => AdtKind::Struct,
                         busty_meta::MetaKind::Enum => AdtKind::Enum,
+                        busty_meta::MetaKind::Union => AdtKind::Union,
                     },
                     variants: Vec::new(),
-                    // A metadata image carries no attributes, so a struct written
-                    // by this build keeps the layout its fields give it — which is
-                    // the field's own when `#[repr(transparent)]` asked for it.
-                    transparent: false,
-                    // A metadata image carries no attributes: an alignment this
-                    // build has to promise is one the dependent's own `align_of`
-                    // would then read differently from the library's, so the
-                    // image's structs keep their natural alignment.
-                    align: 0,
-                    // A `repr(C)` promise is not in the image either, so this
-                    // struct takes rustc's default order — which is what the
-                    // library this image came from produced for every struct that
-                    // did not ask for `repr(C)`. A `repr(C)` struct that crosses a
-                    // crate boundary is therefore laid out in rustc's order by its
-                    // dependent, where the library laid it out in declaration
-                    // order: a known gap, and the repair is a `repr(C)` bit in the
-                    // image beside the symbol, not a guess here.
-                    c_order: false,
+                    transparent: repr.transparent,
+                    align: repr.align,
+                    c_order: repr.c_order,
                 },
             );
         }
@@ -8655,8 +8648,10 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
                     match resolve_meta_ty(store, res, &field.ty, &adts, &mut opaques) {
                         Some(ty) => fields.push(FieldDef {
                             name: match structure.kind {
-                                busty_meta::MetaKind::Struct if !variant.tuple => Some(field.name.clone()),
-                                busty_meta::MetaKind::Struct => None,
+                                busty_meta::MetaKind::Struct | busty_meta::MetaKind::Union if !variant.tuple => {
+                                    Some(field.name.clone())
+                                }
+                                busty_meta::MetaKind::Struct | busty_meta::MetaKind::Union => None,
                                 busty_meta::MetaKind::Enum => match variant.tuple {
                                     true => None,
                                     false => Some(field.name.clone()),
@@ -8691,20 +8686,26 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
                     fields,
                     tuple: variant.tuple,
                     named: variant.named,
-                    value: variants.len() as i128,
+                    // The tag the declaring crate gave this variant. Counting from
+                    // this dependent's own order was right only until one variant
+                    // was written `= 7`, and `E::B as i64` read the wrong number
+                    // from there on.
+                    value: variant.discriminant,
                 });
             }
             let kind = match structure.kind {
                 busty_meta::MetaKind::Struct => AdtKind::Struct,
                 busty_meta::MetaKind::Enum => AdtKind::Enum,
+                busty_meta::MetaKind::Union => AdtKind::Union,
             };
+            let repr = structure.repr;
             let adt = AdtDef {
                 name: store.get_str(store.defs[def as usize].name).unwrap_or_default().to_owned(),
                 kind,
                 variants,
-                transparent: false,
-                align: 0,
-                c_order: false,
+                transparent: repr.transparent,
+                align: repr.align,
+                c_order: repr.c_order,
             };
             if kind == AdtKind::Struct && adt.variants.first().is_some_and(|variant| variant.fields.is_empty()) {
                 res.unit_structs.push(def);
@@ -8783,6 +8784,12 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
             });
             res.sigs.push(def, FnSig { unsafety: false, params, ret: ret.unwrap() });
             res.extern_symbols.push((def, function.symbol.clone()));
+            // A function *item*'s safety is its def row's bit, not its `FnSig`'s —
+            // the same rule a locally declared function is registered under, and
+            // the bit `require_unsafe_callee` reads at the call site.
+            if function.unsafety {
+                store.defs[def as usize].sig |= busty_store::def_sig::UNSAFE;
+            }
         }
         // A carried type's inherent methods: the dependency's own `impl` rows,
         // attached here to the def the dependent made for that type so that
@@ -8837,6 +8844,9 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
             let sig = FnSig { unsafety: false, params, ret };
             let at = res.module_of(adt);
             res.sigs.push(def, sig.clone());
+            if method.unsafety {
+                store.defs[def as usize].sig |= busty_store::def_sig::UNSAFE;
+            }
             res.extern_symbols.push((def, method.symbol.clone()));
             res.push_method(Method {
                 self_ty: Ty::Adt(adt),
@@ -8931,6 +8941,9 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
         // this trait cannot be typed against them — what `foreign_members` and
         // `assoc_types` answer is only which names the declaration writes, which
         // is what `E0407`, `E0046` and `E0437` are asked about.
+        // The bounds each declaration wrote after its colon, resolved after the
+        // loop: a bound may name a trait whose own record comes later in the image.
+        let mut pending_bounds: Vec<(DefId, &[busty_meta::MetaBound])> = Vec::new();
         for trait_item in &krate.traits {
             let Some((module_path, name)) = split_item_path(&trait_item.path) else {
                 diags.error(
@@ -8971,8 +8984,11 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
                 methods: Vec::new(),
                 consts: Vec::new(),
                 assoc_types,
+                // Filled in below, once every trait the image carries has a def:
+                // a bound may name a trait whose own record comes later in the
+                // image, and resolving it here would depend on the writer's order.
                 supertraits: Vec::new(),
-                markers: Vec::new(),
+                markers: trait_item.markers.clone(),
                 prelude: false,
                 builtin: false,
                 auto: false,
@@ -9021,6 +9037,56 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
             }
             for method in &trait_item.methods {
                 res.foreign_methods.push((def, method.clone(), krate.name.clone()));
+            }
+            if !trait_item.supertraits.is_empty() {
+                pending_bounds.push((def, &trait_item.supertraits));
+            }
+        }
+        // The supertraits, now that every trait this image carries has a def. This
+        // is what holds a dependent's `impl DepTrait for Local` to `trait DepTrait:
+        // Base` and what makes a bound `T: DepTrait` imply `Base` — both were
+        // silently accepted while the declaration's colon carried nothing.
+        for (def, bounds) in pending_bounds {
+            let mut resolved: Vec<SuperTrait> = Vec::with_capacity(bounds.len());
+            for bound in bounds {
+                let Some((_, bound_def)) = extern_trait_def(store, res, root, &bound.path) else {
+                    diags.push(busty_diag::Diagnostic::warning(
+                        Some(Code::UNSUPPORTED),
+                        Span::DUMMY,
+                        format!(
+                            "`{}` declares the supertrait `{}`, which this build cannot resolve from that image: the bound is not carried, so an `impl` here is not held to it",
+                            krate.name, bound.path
+                        ),
+                    ));
+                    continue;
+                };
+                let args = match &bound.args {
+                    None => None,
+                    Some(args) => args
+                        .iter()
+                        .map(|ty| resolve_meta_ty(store, res, ty, &adts, &mut opaques))
+                        .collect::<Option<Vec<_>>>(),
+                };
+                let bindings = bound
+                    .bindings
+                    .iter()
+                    .map(|(name, ty)| resolve_meta_ty(store, res, ty, &adts, &mut opaques).map(|ty| (name.clone(), ty)))
+                    .collect::<Option<Vec<_>>>();
+                // A binding this build cannot spell makes the whole bound an
+                // unknown one rather than one asked without what it binds.
+                let (args, bindings) = match bindings {
+                    Some(bindings) if args.is_some() => (args, bindings),
+                    _ => (None, Vec::new()),
+                };
+                resolved.push(SuperTrait {
+                    def: bound_def,
+                    written: args.as_ref().map_or(0, Vec::len),
+                    args,
+                    bindings,
+                });
+            }
+            if let Some(row) = res.traits.iter_mut().find(|row| row.def == def) {
+                row.supertraits = resolved;
             }
         }
         // A carried trait impl's methods: `impl ToKebabCase for str` in a
@@ -9232,6 +9298,9 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
             let sig = FnSig { unsafety: false, params, ret };
             res.sigs.push(def, sig.clone());
             res.extern_symbols.push((def, method.symbol.clone()));
+            if method.unsafety {
+                store.defs[def as usize].sig |= busty_store::def_sig::UNSAFE;
+            }
             // Hung off the impl it came from, when the image carried one: a
             // projection or a vtable reaches the body through the impl it
             // selected (`impl_method_args` asks by `header.def`), which is the
@@ -9251,6 +9320,20 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
                 sig,
                 provided: None,
             });
+            // A destructor crosses as this row and nothing else. The glue a
+            // dependent emits for a value is built from `drops`, which until now
+            // only an `impl` read from *source* filled — so a carried `Drop` was a
+            // method nothing called and the value leaked: the symbol was in the
+            // dependency's object, the row named it, and `released()` still read 0
+            // after the value's scope ended.
+            let drops = res
+                .trait_of(trait_def)
+                .is_some_and(|declaration| declaration.prelude && declaration.name == "Drop");
+            if drops {
+                if let Ty::Adt(head) = res.head(self_ty) {
+                    res.drops.push((head, def));
+                }
+            }
         }
         for (def, adt) in opaques.pending {
             res.set_adt(def, adt);
@@ -9449,6 +9532,22 @@ fn extern_trait_def(
     }
     if builtin_trait(trait_name) {
         return Some((trait_module, ensure_builtin_trait(store, res, trait_name)));
+    }
+    // The language's own glue traits — `Drop`, `Deref`, `DerefMut` — are
+    // synthesised by this build rather than declared in a module, so the `item_path`
+    // lookup below cannot find one and the row a dependency writes for its
+    // `impl Drop for T` was refused with "its own trait records do not carry" a
+    // trait the floor has: a destructor could not cross a crate boundary at all.
+    //
+    // Accepting the bare name is safe because of the order: a dependency's *own*
+    // `trait Drop` is a `trait` record in its image and was found in the module
+    // above, so a bare name that reaches this point can only be the language's.
+    let in_ops = trait_module_path.iter().map(String::as_str).eq(["core", "ops"])
+        || trait_module_path.iter().map(String::as_str).eq(["std", "ops"]);
+    if (matches!(trait_name, "Drop" | "Deref" | "DerefMut") || in_ops)
+        && let Some(def) = prelude_trait(store, res, trait_path)
+    {
+        return Some((trait_module, def));
     }
     if let Some(def) = operator_trait(store, res, trait_name) {
         return Some((trait_module, def));
