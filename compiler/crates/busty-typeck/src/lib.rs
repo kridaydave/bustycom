@@ -18232,6 +18232,13 @@ self.is_place(base)
         if let Some(call) = self.display_fmt_call(&trait_name, item, subject, receiver_arg, rest, span)? {
             return Ok(call);
         }
+        // `PartialEq::eq(a, b)` and the three beside it over text: rustc reaches
+        // `impl PartialEq for str` and its `Ord`/`PartialOrd` twins, and no row
+        // carries those here — the comparison is the byte walk the operators on
+        // text already lower (see `text_cmp_answer`).
+        if let Some(call) = self.text_cmp_trait_call(&trait_name, item, subject, receiver_arg, rest, span)? {
+            return Ok(call);
+        }
         // The impl first: a written `impl Trait for T` is the lowering the rest of
         // the checker already knows — a declared iterator's `next` is the chain's
         // own call and not a method row — and only a shape this build answers
@@ -20078,43 +20085,50 @@ self.is_place(base)
         let Some(Ok((_, above))) = self.comparison_call(BinOp::Gt, left, right, span) else {
             return Ok(None);
         };
-        let ordering_path = ["core".to_owned(), "cmp".to_owned(), "Ordering".to_owned()];
-        let Some(ordering) = self
-            .res
-            .builtin_trait_def("Ord")
-            .and_then(|_| self.res.item_path(self.store, self.module, &ordering_path, false, Namespace::Type, Span::DUMMY).ok())
-        else {
+        let Some(ordering) = self.ordering_value(below, above, span) else {
             return Ok(None);
         };
-        // All three answers must exist: a `core::cmp::Ordering` that is missing one
-        // is a surface this build got wrong, and answering `Less` for it would be a
-        // wrong value rather than a diagnostic. The fall-through leaves the method to
-        // the ordinary lookup, which reports it missing.
+        Ok(Some(self.in_operand_slots(stmts, ordering, span)))
+    }
+
+    /// `core::cmp::Ordering`'s three values from the two questions `<` and `>` ask,
+    /// in `Ordering`'s own order. Two shapes share it because they share the walk:
+    /// an aggregate whose order is the operator (`aggregate_cmp_call`) and text,
+    /// whose `Ord::cmp` is the byte comparison the `<` and `>` on two `&str`s
+    /// already lowers.
+    ///
+    /// `None` when the crate's `Ordering` does not carry all three variants: that
+    /// is a surface this build got wrong, and answering `Less` for it would be a
+    /// wrong value rather than a diagnostic, so the caller leaves the method to the
+    /// ordinary lookup, which reports it missing.
+    fn ordering_value(&mut self, below: TExprKind, above: TExprKind, span: Span) -> Option<TExpr> {
+        let ordering_path = ["core".to_owned(), "cmp".to_owned(), "Ordering".to_owned()];
+        let ordering = self
+            .res
+            .builtin_trait_def("Ord")
+            .and_then(|_| self.res.item_path(self.store, self.module, &ordering_path, false, Namespace::Type, Span::DUMMY).ok())?;
         let named = |this: &Self, name: &str| this.variant_index(ordering, name);
         let (Some(less), Some(equal), Some(greater)) = (named(self, "Less"), named(self, "Equal"), named(self, "Greater"))
         else {
-            return Ok(None);
+            return None;
         };
-        let variant = |which: u32, name: &str| TExpr {
+        let variant = |which: u32| TExpr {
             ty: Ty::Adt(ordering),
             span,
             kind: TExprKind::Struct { def: ordering, inst: Vec::new(), variant: Some(which), fields: Vec::new() },
         };
-        let (less_value, equal_value, greater_value) =
-            (variant(less, "Less"), variant(equal, "Equal"), variant(greater, "Greater"));
-        let is_below = TExpr { ty: Ty::Bool, span, kind: below };
-        let is_above = TExpr { ty: Ty::Bool, span, kind: above };
-        let answer = TExpr {
+        let (less_value, equal_value, greater_value) = (variant(less), variant(equal), variant(greater));
+        Some(TExpr {
             ty: Ty::Adt(ordering),
             span,
             kind: TExprKind::If {
-                cond: Box::new(is_below),
+                cond: Box::new(TExpr { ty: Ty::Bool, span, kind: below }),
                 then: TBlock { stmts: Vec::new(), tail: Some(Box::new(less_value)), ty: Ty::Adt(ordering), diverges: false },
                 otherwise: Some(Box::new(TExpr {
                     ty: Ty::Adt(ordering),
                     span,
                     kind: TExprKind::If {
-                        cond: Box::new(is_above),
+                        cond: Box::new(TExpr { ty: Ty::Bool, span, kind: above }),
                         then: TBlock {
                             stmts: Vec::new(),
                             tail: Some(Box::new(greater_value)),
@@ -20125,16 +20139,138 @@ self.is_place(base)
                     },
                 })),
             },
-        };
-        let answer = match stmts.is_empty() {
+        })
+    }
+
+    /// An answer whose operands were bound into slots of their own — the block
+    /// those `let`s open, so a receiver written as a call runs once.
+    fn in_operand_slots(&self, stmts: Vec<TStmt>, answer: TExpr, span: Span) -> TExpr {
+        let ty = answer.ty;
+        match stmts.is_empty() {
             true => answer,
-            false => TExpr {
-                ty: Ty::Adt(ordering),
-                span,
-                kind: TExprKind::Block(TBlock { stmts, tail: Some(Box::new(answer)), ty: Ty::Adt(ordering), diverges: false }),
-            },
+            false => TExpr { ty, span, kind: TExprKind::Block(TBlock { stmts, tail: Some(Box::new(answer)), ty, diverges: false }) },
+        }
+    }
+
+    /// `eq`, `ne`, `cmp` and `partial_cmp` over two `&str`s: the method spellings
+    /// (`a.eq(b)`, `a.cmp(&b)`) and, through the qualified hook below,
+    /// `PartialEq::eq(a, b)`, `PartialEq::ne(a, b)`, `Ord::cmp(a, b)` and
+    /// `PartialOrd::partial_cmp(a, b)`.
+    ///
+    /// rustc answers all four from `impl PartialEq for str`, `impl Ord for str` and
+    /// `impl PartialOrd for str`, and every one of those is a byte comparison — the
+    /// walk the `<`, `>` and `==` operators over text already lower here
+    /// (`text_comparison`). The methods are that answer in a call's shape, not a
+    /// second one, so a build cannot disagree with itself about which of two texts
+    /// is below the other.
+    ///
+    /// A prelude row cannot serve them. `&str` and `str` share one head, so an
+    /// `impl PartialEq for str` written in the floor is what the method lookup for
+    /// a text receiver finds, and its body would have to write `self == other` —
+    /// which is this same answer, one call deep in itself.
+    ///
+    /// `None` for an operand that is not text, so a crate's own types keep the
+    /// ordinary lookup.
+    fn text_cmp_answer(&mut self, name: &str, left: TExpr, right: TExpr, span: Span) -> Result<Option<TExpr>, ()> {
+        let text = |this: &Self, ty: Ty| matches!(this.representative(ty), Ty::Str | Ty::StrMut);
+        if !text(self, left.ty) || !text(self, right.ty) {
+            return Ok(None);
+        }
+        if matches!(name, "eq" | "ne") {
+            let op = match name {
+                "eq" => BinOp::Eq,
+                _ => BinOp::Ne,
+            };
+            let (ty, kind) = self.text_comparison(op, left, right, span);
+            return Ok(Some(TExpr { ty, span, kind }));
+        }
+        // An ordering is two questions about one value each, so both operands are
+        // bound once before either is asked: `f().cmp(&g())` runs each call once.
+        let mut stmts = Vec::new();
+        let left_ty = self.representative(left.ty);
+        let right_ty = self.representative(right.ty);
+        let left = self.materialise_operand(ComparisonOperand::Value(left, left_ty), left_ty, span, &mut stmts);
+        let right = self.materialise_operand(ComparisonOperand::Value(right, right_ty), right_ty, span, &mut stmts);
+        let read = |place: &TPlace, ty: Ty| TExpr { ty, span, kind: TExprKind::Read { place: place.clone() } };
+        let (_, below) = self.text_comparison(BinOp::Lt, read(&left, left_ty), read(&right, right_ty), span);
+        let (_, above) = self.text_comparison(BinOp::Gt, read(&left, left_ty), read(&right, right_ty), span);
+        let Some(ordering) = self.ordering_value(below, above, span) else {
+            return Ok(None);
         };
-        Ok(Some(answer))
+        let answer = match name {
+            "cmp" => ordering,
+            _ => {
+                let ty = match ordering.ty {
+                    Ty::Adt(def) => Ty::Option { elem: ElemTy::Adt(def) },
+                    _ => return Ok(None),
+                };
+                TExpr { ty, span, kind: TExprKind::Some(Box::new(ordering)) }
+            }
+        };
+        Ok(Some(self.in_operand_slots(stmts, answer, span)))
+    }
+
+    /// `PartialEq::eq(a, b)`, `PartialEq::ne(a, b)`, `Ord::cmp(a, b)` and
+    /// `PartialOrd::partial_cmp(a, b)` over text, the trait-qualified spellings
+    /// [`Self::text_cmp_answer`] answers for the method forms.
+    ///
+    /// `Self` is the text the receiver argument points at, so the two shapes are
+    /// the two spellings of that argument: `PartialEq::eq(a, b)` with `a: &str`
+    /// names `Self = str` (the argument *is* the `&Self` the method declares), and
+    /// `PartialEq::eq(&a, &b)` names `Self = &str` — the blanket impl rustc writes
+    /// for a reference — whose comparison is the same two texts, read through the
+    /// written `&`.
+    fn text_cmp_trait_call(
+        &mut self,
+        trait_name: &str,
+        item: &str,
+        subject: Ty,
+        receiver: &ExprTree,
+        rest: &[ExprTree],
+        span: Span,
+    ) -> Result<Option<TExpr>, ()> {
+        let name = match (trait_name, item) {
+            ("PartialEq", "eq") => "eq",
+            ("PartialEq", "ne") => "ne",
+            ("Ord", "cmp") => "cmp",
+            ("PartialOrd", "partial_cmp") => "partial_cmp",
+            _ => return Ok(None),
+        };
+        if rest.len() != 1 {
+            return Ok(None);
+        }
+        let unobserved = self.diags.checkpoint();
+        // A written `&` is read through: under a `&str` subject the argument spells
+        // the reference rustc's blanket impl takes, and the texts compared are the
+        // ones behind it.
+        let through = |expr: &ExprTree| match &expr.kind {
+            ExprKind::Ref { inner, mutable: false } => (**inner).clone(),
+            _ => expr.clone(),
+        };
+        let (left_expr, right_expr) = match self.representative(subject) {
+            Ty::StrPointee => (receiver.clone(), rest[0].clone()),
+            Ty::Str | Ty::StrMut => (through(receiver), through(&rest[0])),
+            _ => return Ok(None),
+        };
+        let left = match self.check_borrowed(&left_expr, Some(Ty::Str)) {
+            Ok(left) => left,
+            Err(()) => {
+                self.diags.rewind(unobserved);
+                return Ok(None);
+            }
+        };
+        let right = match self.check_borrowed(&right_expr, Some(Ty::Str)) {
+            Ok(right) => right,
+            Err(()) => {
+                self.diags.rewind(unobserved);
+                return Ok(None);
+            }
+        };
+        let Some(call) = self.text_cmp_answer(name, left, right, span)? else {
+            self.diags.rewind(unobserved);
+            return Ok(None);
+        };
+        Ok(Some(call))
     }
 
     fn check_method_call(
@@ -20187,6 +20323,40 @@ self.is_place(base)
         if name == "cmp" && args.len() == 1 && type_args.is_empty() {
             if let Some(call) = self.aggregate_cmp_call(receiver, &args[0], span)? {
                 return Ok(call);
+            }
+        }
+        // `a.eq(b)`, `a.ne(b)`, `a.cmp(&b)` and `a.partial_cmp(&b)` over text: no
+        // impl row names these here (see `text_cmp_answer`), and the text's own
+        // byte comparison is the answer. A receiver that is not text leaves the
+        // call to the ordinary lookup untouched.
+        if matches!(name, "eq" | "ne" | "cmp" | "partial_cmp") && args.len() == 1 && type_args.is_empty() {
+            // Whether the receiver is text is asked as a probe, never as the call's
+            // own read: a `Duration` reaching this arm for `a.ne(&b)` would have its
+            // move recorded here and be refused at the next line, and the ordinary
+            // lookup below reads it anyway.
+            let text_receiver = self.probe_rolled_back(|c| {
+                c.check_borrowed(receiver, None).ok().map(|left| matches!(c.representative(left.ty), Ty::Str | Ty::StrMut))
+            });
+            match text_receiver {
+                Some(false) | None => {}
+                Some(true) => {
+                    let left = self.check_borrowed(receiver, Some(Ty::Str))?;
+                    // The argument is the reference the method declares, so a
+                    // written `&` is the `&str` the receiver already is and is
+                    // unwrapped. `cmp` is the one that reads that way — rustc's
+                    // `impl<A: Ord + ?Sized> Ord for &A` makes `Self` the reference
+                    // — while `eq`/`ne` take `&Self` with `Self = str`, so
+                    // `a.eq(&b)` is rustc's `E0277` and the written `&` is left
+                    // where it is, which is the `E0308` for it here.
+                    let inner = match (&args[0].kind, name) {
+                        (ExprKind::Ref { inner, mutable: false }, "cmp" | "partial_cmp") => inner.as_ref(),
+                        _ => &args[0],
+                    };
+                    let right = self.check_borrowed(inner, Some(Ty::Str))?;
+                    if let Some(call) = self.text_cmp_answer(name, left, right, span)? {
+                        return Ok(call);
+                    }
+                }
             }
         }
         // `len()` on an array or a slice is built in: the length is the array's
