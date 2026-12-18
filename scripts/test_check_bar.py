@@ -204,11 +204,45 @@ class TheWiring(unittest.TestCase):
         end = text.index("\n\n      - name:", start)
         return text, text[start:end]
 
+    def memory_job(self):
+        """The `memory` job alone: the whole file also builds a release driver for the
+        base tree the straddle A/B reads, and a search over the file can be answered by
+        that one instead of by the build this lane measures."""
+        with open(self.WORKFLOW) as f:
+            text = f.read()
+        start = text.index("\n  memory:\n")
+        return text[start:text.index("\n  in-process:\n", start)]
+
+    BUILD = "- name: Build both profiles this row reads, and record what it built"
+    BAR = "- name: Assert the 10x bar on the compiler's own peak"
+
     def test_the_bar_runs_after_the_release_build_it_measures(self):
-        text, _ = self.step()
-        build = text.index("cargo build --release -p busty-driver --bin bustc")
-        bar = text.index("- name: Assert the 10x bar on the compiler's own peak")
-        self.assertLess(build, bar, "the bar would measure a compiler built later, or none")
+        """The binary the bar grades is one this job built, earlier in this job.
+
+        The assertion used to compare two offsets into the whole file — the release build
+        and the bar — which since 18 Dec can be satisfied by the *base tree's* release build
+        (the straddle A/B reads one) whether or not this job built its own. So it names the
+        step now, and assertLess on the two step offsets is the property itself: a bar above
+        the build measures a binary the job has not made yet. Both clauses are proved to
+        fail in the PR description by moving the build step below the bar, and by dropping
+        `--binary release/bustc` from it.
+        """
+        job = self.memory_job()
+        self.assertIn(self.BUILD, job,
+                      "`memory` no longer has a step that builds the profiles it reads")
+        self.assertIn(self.BAR, job, "`memory` no longer has the 10x bar step")
+        self.assertLess(job.index(self.BUILD), job.index(self.BAR),
+                        "the bar would measure a compiler built later, or none: it runs above "
+                        "the step that makes the binary it grades")
+        step = job[job.index(self.BUILD):job.index("\n\n      - name:", job.index(self.BUILD))]
+        self.assertIn("cargo build --release -p busty-driver -p busty-macro-host", step,
+                      "the step the bar is ordered behind does not build the release driver "
+                      "`release/bustc` — `busty-macro-host` beside it, because a release driver "
+                      "without one refuses a proc-macro input (BUST-710)")
+        self.assertIn("--binary release/bustc", step,
+                      "the release build the bar measures is not held to "
+                      "`build_manifest.py write`'s stale-binary refusal, which is what says the "
+                      "binary came from this checkout")
 
     def test_it_measures_the_release_binary_by_absolute_path(self):
         _, step = self.step()
