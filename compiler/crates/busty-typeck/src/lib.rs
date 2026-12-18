@@ -3440,26 +3440,41 @@ fn pattern_literals(pattern: &TPat) -> Vec<(i128, Span)> {
     }
 }
 
-/// The loop surfaces take a `for` head as the one name (or the two names of a
+/// One binding a `for` walk makes in the head: a name with its span and whether
+/// it is written `mut`, or `None` for `_`, which binds nothing and prints
+/// nothing — a local with no name, so the body cannot reach it.
+type LoopBinding = Option<(String, Span, bool)>;
+
+/// The loop surfaces take a `for` head as the one name (or the two sides of a
 /// pair) they bind while they walk. This is the head shape that answers them —
-/// a bare name, a `mut` one, `_`, or a tuple of two bare names — and `None` for
-/// every other head, which is a pattern the binder in `check_pattern` lowers.
-/// A `ref x` head is not one of these, because a binding by reference is a
-/// pattern question and not a name the loop can bind by value.
-fn simple_for_head(
-    head: &PatTree,
-) -> Option<(Option<(String, Span, bool)>, Option<(String, Span, bool)>)> {
-    fn name(pattern: &PatTree) -> Option<(String, Span, bool)> {
+/// a bare name, a `mut` one, `_`, or a tuple whose two sides are each a bare
+/// name or `_` — and `None` for every other head, which is a pattern the binder
+/// in `check_pattern` lowers. A `ref x` head is not one of these, because a
+/// binding by reference is a pattern question and not a name the loop can bind
+/// by value.
+fn simple_for_head(head: &PatTree) -> Option<(LoopBinding, Option<LoopBinding>)> {
+    fn name(pattern: &PatTree) -> LoopBinding {
         match pattern {
             PatTree::Binding { name, mutable, by_ref: None, span } => Some((name.clone(), *span, *mutable)),
             _ => None,
         }
     }
+    fn binds_or_ignores(pattern: &PatTree) -> bool {
+        matches!(pattern, PatTree::Wild | PatTree::Binding { by_ref: None, .. })
+    }
     match head {
         PatTree::Wild => Some((None, None)),
-        PatTree::Binding { by_ref: None, .. } => name(head).map(|binding| (Some(binding), None)),
-        PatTree::Tuple { elems, .. } if elems.len() == 2 => {
-            Some((Some(name(&elems[0])?), Some(name(&elems[1])?)))
+        PatTree::Binding { by_ref: None, .. } => Some((name(head), None)),
+        // `for (k, v) in …` — and `for (k, _) in …`: what the walk hands over is
+        // the pair, and `_` is the half of it the head does not name. Asking
+        // whether *both* sides are names is what refused a wildcard head as a
+        // shape the iterable does not carry, which read as a `for` loop over a
+        // map being unimplemented when the loop with `v` beside it compiled.
+        //
+        // A side that is a *pattern* — `for (&k, v) in …`, `for (a, (b, c)) in …`
+        // — is not this shape: it keeps the binder `match` gives it.
+        PatTree::Tuple { elems, .. } if elems.len() == 2 && elems.iter().all(binds_or_ignores) => {
+            Some((name(&elems[0]), Some(name(&elems[1]))))
         }
         _ => None,
     }
@@ -26915,6 +26930,23 @@ self.is_place(base)
         Ok(TExpr { ty: slice_ty, span, kind: TExprKind::Block(TBlock { stmts, tail: Some(Box::new(sliced)), ty: slice_ty, diverges: false }) })
     }
 
+    /// The map a type names — a `BTreeMap` or a `HashMap`, on its own or behind a
+    /// reference to it — for the questions a `for` head asks about one.
+    fn map_type(&self, ty: Ty) -> Option<DefId> {
+        let mut ty = self.representative(ty);
+        if let Ty::RefTo { pointee, .. } = ty {
+            ty = self.store.pointee_of(pointee).map(|inner| self.representative(inner))?;
+        }
+        let def = match ty {
+            Ty::Adt(def) | Ty::Ref { def, .. } => def,
+            _ => return None,
+        };
+        match self.res.builtin_kind(def) {
+            Some((busty_store::BuiltinKind::BTreeMap, _)) | Some((busty_store::BuiltinKind::HashMap, _)) => Some(def),
+            _ => None,
+        }
+    }
+
     /// Declare a `for` loop's binding in a scope of its own, so it is invisible
     /// after the loop, and push that scope while the body is checked.
     fn open_loop_binding(&mut self, binding: &Option<(String, Span, bool)>, ty: Ty, span: Span, honour_mut: bool) -> LocalId {
@@ -29921,8 +29953,8 @@ self.is_place(base)
     fn for_over_enumerate_value(
         &mut self,
         label: Option<String>,
-        binding: &Option<(String, Span, bool)>,
-        second: Option<&(String, Span, bool)>,
+        binding: &LoopBinding,
+        second: Option<&LoopBinding>,
         iter: &ExprTree,
         body: &BodyTree,
         span: Span,
@@ -29969,18 +30001,24 @@ self.is_place(base)
             form: StmtForm::Let(Box::new(LetStmt { name: name.to_owned(), name_span: at, mutable, ty: None, init: Some(init) })),
         };
         let mut stmts = Vec::new();
-        match (binding, second) {
+        match second {
             // `for p in it.enumerate()`: the pair is the tuple rustc's adapter
             // would have carried, and the binding owns it.
-            (Some((name, at, mutable)), None) => {
-                let pair = ExprTree {
-                    span,
-                    kind: ExprKind::Tuple(vec![read(count_name), read(item_name)]),
-                };
-                stmts.push(bind(name, *at, *mutable, pair));
+            None => {
+                if let Some((name, at, mutable)) = binding {
+                    let pair = ExprTree {
+                        span,
+                        kind: ExprKind::Tuple(vec![read(count_name), read(item_name)]),
+                    };
+                    stmts.push(bind(name, *at, *mutable, pair));
+                }
             }
-            (first, second) => {
-                if let Some((name, at, mutable)) = first {
+            // `for (i, b) in it.enumerate()`, and `for (i, _)` / `for (_, b)`
+            // beside it: each side that has a name is bound, and a `_` side binds
+            // nothing. The pair itself is not built at all when neither side names
+            // anything, which is what `for (_, _)` asks for.
+            Some(second) => {
+                if let Some((name, at, mutable)) = binding {
                     stmts.push(bind(name, *at, *mutable, read(count_name)));
                 }
                 if let Some((name, at, mutable)) = second {
@@ -30769,8 +30807,8 @@ self.is_place(base)
     fn for_over_pair_sequence(
         &mut self,
         iter: &ExprTree,
-        binding: &Option<(String, Span, bool)>,
-        second: &(String, Span, bool),
+        binding: &LoopBinding,
+        second: &LoopBinding,
         span: Span,
     ) -> Result<Option<(TExprKind, Vec<TStmt>)>, ()> {
         let probed = self.probe_rolled_back(|checker| checker.check_expr(iter, None));
@@ -30795,7 +30833,7 @@ self.is_place(base)
         let value = self.check_expr(iter, None)?;
         let pair = self.open_loop_binding(&None, Ty::Tuple(row), span, false);
         let first_var = self.open_loop_binding(binding, first_ty, span, false);
-        let second_var = self.open_loop_binding(&Some(second.clone()), second_ty, span, false);
+        let second_var = self.open_loop_binding(second, second_ty, span, false);
         self.item_views.push(second_var);
         let field = |at: u32, ty: Ty| TExpr {
             ty,
@@ -30853,8 +30891,8 @@ self.is_place(base)
     fn for_over_btree_by_value(
         &mut self,
         iter: &ExprTree,
-        binding: &Option<(String, Span, bool)>,
-        second: &(String, Span, bool),
+        binding: &LoopBinding,
+        second: &LoopBinding,
         span: Span,
     ) -> Result<Option<TExprKind>, ()> {
         // The question is asked on a rolled-back probe because the iterable is read
@@ -30871,7 +30909,7 @@ self.is_place(base)
         };
         let iterable = self.check_expr(iter, None)?;
         let key_var = self.open_loop_binding(binding, key, span, false);
-        let value_var = self.open_loop_binding(&Some(second.clone()), value, span, false);
+        let value_var = self.open_loop_binding(second, value, span, false);
         Ok(Some(TExprKind::ForBTree {label: None,
             key_var,
             value_var,
@@ -30895,8 +30933,8 @@ self.is_place(base)
     fn for_over_map_pair(
         &mut self,
         iter: &ExprTree,
-        binding: &Option<(String, Span, bool)>,
-        second: &(String, Span, bool),
+        binding: &LoopBinding,
+        second: &LoopBinding,
         span: Span,
     ) -> Result<Option<TExprKind>, ()> {
         let probed = self.probe_rolled_back(|checker| checker.check_expr(iter, None));
@@ -30938,7 +30976,7 @@ self.is_place(base)
                 },
             };
             let key_var = self.open_loop_binding(binding, key_ty, span, true);
-            let value_var = self.open_loop_binding(&Some(second.clone()), value_ty, span, true);
+            let value_var = self.open_loop_binding(second, value_ty, span, true);
             TExprKind::ForBTree {label: None,
                 key_var,
                 value_var,
@@ -30974,7 +31012,7 @@ self.is_place(base)
                 },
             };
             let key_var = self.open_loop_binding(binding, key_ty, span, true);
-            let value_var = self.open_loop_binding(&Some(second.clone()), value_ty, span, true);
+            let value_var = self.open_loop_binding(second, value_ty, span, true);
             TExprKind::ForMap {label: None,
                 key_var,
                 value_var,
@@ -31069,8 +31107,8 @@ self.is_place(base)
     fn for_over_char_indices(
         &mut self,
         iter: &ExprTree,
-        binding: &Option<(String, Span, bool)>,
-        second: &(String, Span, bool),
+        binding: &LoopBinding,
+        second: &LoopBinding,
         span: Span,
     ) -> Result<Option<TExprKind>, ()> {
         let ExprKind::MethodCall(payload) = &iter.kind else { return Ok(None) };
@@ -31091,7 +31129,7 @@ self.is_place(base)
             return Err(());
         }
         let index_var = self.open_loop_binding(binding, Ty::Int(IntTy::Usize), span, true);
-        let char_var = self.open_loop_binding(&Some(second.clone()), Ty::Char, span, true);
+        let char_var = self.open_loop_binding(second, Ty::Char, span, true);
         let body = TBlock { stmts: Vec::new(), tail: None, ty: Ty::Unit, diverges: false };
         Ok(Some(TExprKind::ForCharIndices { label: None, index_var, char_var, string: Box::new(string), body }))
     }
@@ -31725,6 +31763,25 @@ self.is_place(base)
                         // stopped being a builtin and started being treated as a
                         // declared type, which turned a by-name refusal into E0277
                         // for a program rustc accepts and runs.
+                        // A map is iterable here only when its head takes the entry
+                        // apart: the walk reads the key and the value side by side,
+                        // where one name asks for the entry itself — rustc's
+                        // `(&K, &V)` — and this build has no pair value to hand it.
+                        // Refused as the head shape it is, because the sentence used
+                        // to blame the map: `for e in map.iter()` and
+                        // `for (k, _) in map.iter()` drew the same "a `for` loop over
+                        // `&BTreeMap`", and one of them compiles.
+                        if self.map_type(other).is_some() {
+                            refusal(
+                                self.diags,
+                                span,
+                                &format!(
+                                    "a `for` loop whose head binds one name over `{}` (this build iterates a map when the head takes the entry apart: `for (k, v) in map.iter()`, and `_` for the half it does not name)",
+                                    self.shown(other)
+                                ),
+                            );
+                            return Err(());
+                        }
                         let declared = self.res.decompose(other).is_some_and(|(def, _)| {
                             self.res.builtin_kind(def).is_none()
                                 && !self.res.is_floor(self.res.module_of(def))
