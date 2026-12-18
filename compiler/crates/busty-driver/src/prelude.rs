@@ -3887,6 +3887,50 @@ crate::core::fmt::Result::Ok(())
 }
 }
 impl crate::core::error::Error for ParseFloatError {}
+/// `std::str::ParseBoolError`: what a bool `parse` answers when the text is
+/// neither `true` nor `false`. rustc's is a unit struct, and its `Debug` is the
+/// type's own name while its `Display` is the sentence — which is the pair an
+/// enum that carries one by value (`csv`'s `DeserializeErrorKind::ParseBool`)
+/// derives over and prints.
+pub struct ParseBoolError;
+impl Clone for ParseBoolError {
+fn clone(&self) -> ParseBoolError {
+ParseBoolError
+}
+}
+impl PartialEq for ParseBoolError {
+fn eq(&self, other: &ParseBoolError) -> bool {
+let _ = other;
+true
+}
+}
+impl Eq for ParseBoolError {}
+impl crate::core::fmt::Debug for ParseBoolError {
+fn fmt(&self, f: &mut crate::core::fmt::Formatter) -> crate::core::fmt::Result {
+f.write_str("ParseBoolError")
+}
+}
+impl crate::core::fmt::Display for ParseBoolError {
+fn fmt(&self, f: &mut crate::core::fmt::Formatter) -> crate::core::fmt::Result {
+f.write_str("provided string was not `true` or `false`")
+}
+}
+impl crate::core::error::Error for ParseBoolError {}
+/// `impl FromStr for bool`: rustc's, which reads exactly `true` and `false` and
+/// nothing else — `True` is the error, not a spelling of `true` — and is what
+/// makes `"false".parse::<bool>()` answer `Result<bool, ParseBoolError>` instead
+/// of the width parse `parse` falls back to for a target this build has no impl
+/// for.
+impl FromStr for bool {
+type Err = ParseBoolError;
+fn from_str(s: &str) -> Result<bool, ParseBoolError> {
+match s {
+"true" => Result::Ok(true),
+"false" => Result::Ok(false),
+_ => Result::Err(ParseBoolError),
+}
+}
+}
 /// The decimal-to-binary conversion behind `str::parse` into a float.
 ///
 /// rustc's `parse` is correctly rounded: the decimal text is read as the exact
