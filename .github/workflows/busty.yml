@@ -146,8 +146,26 @@ env:
   # laptop asleep at 02:00 IST, when the nightly's cron runs, would leave master with no
   # verdict at all, which this repository has already paid for once. A merge-queue entry is
   # held to a pull request's shape everywhere else in this file but stays on the image too:
-  # `memory` is one of the two required checks and it cannot be served anywhere else. So the
-  # expression gives the queue to the box and keeps the merge path on the image.
+  # `memory` is one of the two required checks and it cannot be served anywhere else. So
+  # exactly one event names the box — `pull_request` — and every other event, a landing and
+  # the nightly and a queue entry and a dispatch alike, takes a hosted runner.
+  #
+  # That second half is the **trunk rule**, and it is the reason this anchor is written as an
+  # equality rather than as a list of the events that are *not* a pull request: nobody waits
+  # on a trunk run, so no lane of a landing may hold one of the box's three runners, because
+  # that capacity is the only thing a pull-request head can be queued behind. Measured on
+  # 18 Dec, over the 12h40m to 21:43Z (170 runs, 921 jobs): the box served **141 jobs and
+  # every one of them was a `pull_request`** — none on `push`, none on `workflow_run`, none
+  # on a dispatch. The same window's landings took 98 hosted jobs and their `derive` children
+  # 17, picked up at a median 0.1 min against the box's 113, so the trunk really is on the
+  # pool that answers and the box really is the queue a pull-request head sits in.
+  #
+  # The rule is checked by reading the job objects of one event at a time, never this file:
+  #
+  #   gh api "repos/$REPO/actions/runs/<id>/jobs" --jq '.jobs[] | [.name, .runner_name] | @tsv'
+  #
+  # A trunk run whose jobs name a `poopmachine` runner is that rule broken; a `pull_request`
+  # run whose lanes name one is this anchor working.
   #
   # Nothing either of these two lanes needs is a property of that host: the toolchain is the
   # pin `rust-env` installs on either machine, valgrind is on the box (`valgrind-3.28.1`) and
