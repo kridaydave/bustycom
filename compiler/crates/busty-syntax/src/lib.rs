@@ -6463,6 +6463,11 @@ fn const_arg_src(expr: &syn::Expr, cfg: Option<&CfgSet>) -> Option<TySrc> {
     match expr {
         syn::Expr::Lit(lit) => match &lit.lit {
             syn::Lit::Int(int) => int.base10_parse::<u64>().ok().map(TySrc::Const),
+            // `HasIterator<true>` — `quote`'s `runtime.rs:25` and 40 more — is a
+            // `bool` const parameter applied to a literal. The value space
+            // downstream is one `u64` per parameter (`const_param_type` admits
+            // `bool` for exactly this), so the two literals are 1 and 0.
+            syn::Lit::Bool(b) => Some(TySrc::Const(b.value as u64)),
             _ => None,
         },
         syn::Expr::Path(path) if path.qself.is_none() => {

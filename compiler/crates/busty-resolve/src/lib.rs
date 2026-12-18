@@ -20379,10 +20379,33 @@ fn register_impl(
                 .skip(1)
                 .map(|param| param.markers.iter().any(|marker| marker == "?Sized"))
                 .collect();
+            // A trait's const parameter takes a *value* at its slot, not a type:
+            // `trait CheckHasIterator<const B: bool>` is implemented by
+            // `impl CheckHasIterator<true> for HasIterator<true>` — quote's
+            // `runtime.rs:65` — and the argument is read by the slot the
+            // declaration wrote, which is the same reader a struct's arguments go
+            // through. Without it the header's `true` was read as a type and
+            // refused with "a constant written where a type is expected".
+            let slots: Vec<GenericParam> = res.params(def).to_vec();
             for (index, arg) in tree.trait_args.iter().enumerate() {
                 let what = format!("a type argument of the trait `{name}` in an `impl` header");
-                let read = match arg {
-                    TySrc::Str if relaxed.get(index).copied().unwrap_or(false) => Some(Ty::StrPointee),
+                let slot = slots.get(index + 1);
+                let read = match (arg, slot) {
+                    (TySrc::Str, Some(slot)) if !slot.is_const && relaxed.get(index).copied().unwrap_or(false) => {
+                        Some(Ty::StrPointee)
+                    }
+                    (_, Some(slot)) if slot.is_const => arg_of(
+                        store,
+                        res,
+                        module,
+                        arg,
+                        slot,
+                        &format!("the trait `{name}`"),
+                        &header_scope,
+                        &what,
+                        tree.self_ty_span,
+                        diags,
+                    ),
                     _ => ty_of(store, res, module, arg, &header_scope, &what, tree.self_ty_span, diags),
                 };
                 match read {

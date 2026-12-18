@@ -1805,26 +1805,37 @@ class SelfHostedLaneTest(unittest.TestCase):
     reasons that had kept those lanes on the image were re-measured on the box rather than
     inherited: it carries LLVM 23.1.3's development headers and selects the LLVM backend
     under `BUSTY_BACKEND=llvm`, and its harness image test is green six times out of six at
-    load 6.2-7.2. `memory` is the lane that cannot move, and it is the only one left on the
-    graded anchor.
+    load 6.2-7.2.
+
+    Round six is `in-process` leaving again, hours later, on a different measurement. Round
+    five asked whether the box can *build* the arm, and it can; nobody asked whether it can
+    *finish* it. Job 154650953844 built both binaries in 53 s on `poopmachine-3` and spent
+    58m41s in the corpus step before its own 60-minute cap killed it, while the same corpus on
+    `ubuntu-24.04` takes 18m09s (run 50186065590) — the box's four cores are shared with two
+    other lanes and with crew work, and the arm held a third of the fleet for an hour at a
+    time. So the two anchors are now: the lanes whose verdict reads the host (`memory`), and
+    the lanes that do not fit in the box's share of it (`in-process`). A busier box makes the
+    second kind worse, not better, which is what separates them from the lanes that joined in
+    round five.
 
     What this class reads out of the workflow, in the currency a reader can check: that the
     lane anchor resolves to the box for a pull request and the image otherwise, that no other
-    lane names a non-hosted label, that the one lane whose *subject* is
-    the host keeps its own anchor, and that `preflight` derives the lanes it watches from
+    lane names a non-hosted label, that the lanes with a host reason or a wall of their own
+    keep their own anchor, and that `preflight` derives the lanes it watches from
     the labels a run actually asked for instead of a list that can drift, holding the run
     open past `SLOW_S` when the label answers everybody but it.
     """
 
-    GRADED = ("memory",)
+    GRADED = ("memory", "in-process")
     ANCHOR = "pr-lane-runner"
     GRADED_ANCHOR = "graded-runner"
-    # The lanes whose every instrument is a function of the tree. `selftest` joined them at
-    # round five on its own measurement, and `preflight` is here because a watchdog that
-    # stands on the pool it watches makes the queue worse: on 17 Dec eight of them sat
-    # queued behind the lanes they were reporting on, each holding a hosted slot when it
-    # finally started.
-    LANES = ("build", "refuse-freshness", "preflight", "selftest", "in-process")
+    # The lanes whose every instrument is a function of the tree and whose wall fits in the
+    # box: `selftest` joined them at round five on its own measurement, and `preflight` is here
+    # because a watchdog that stands on the pool it watches makes the queue worse — on 17 Dec
+    # eight of them sat queued behind the lanes they were reporting on, each holding a hosted
+    # slot when it finally started. `in-process` is deliberately absent: it was here from round
+    # five to round six and left on its wall, not on its subject.
+    LANES = ("build", "refuse-freshness", "preflight", "selftest")
 
     def read(self, path):
         with open(os.path.join(ROOT, path), encoding="utf-8") as f:
@@ -1902,25 +1913,32 @@ class SelfHostedLaneTest(unittest.TestCase):
                                                      self.GRADED_ANCHOR))
 
     def test_the_lanes_the_machine_is_the_subject_of_keep_their_own_anchor(self):
-        """`memory` grades a number, and it is the one lane no idle box can take.
+        """`memory` grades a number, and `in-process` does not fit in an hour on the box.
 
-        The reason is in the workflow, not in a run's history. `memory` ran on the box —
+        `memory`'s reason is in the workflow, not in a run's history. `memory` ran on the box —
         503-614 s — and the row it produced is the problem: the 10x block is a claim about a
         host class, and the same binary read 9.82x on a busy box and 10.46x on a quiet one.
         Those minutes bought a weaker number, which is worse than no number.
 
-        The two lanes that were here for host reasons are not any more, and each left on a
-        measurement rather than a preference: the box carries LLVM 23's development headers
-        and builds and selects the LLVM backend, and its harness image test is green six
-        times out of six at load 6.2-7.2. A host that stops being a host for a reason is a
-        host the lane should leave.
+        `in-process`'s reason is its wall. It was put on the box on 17 Dec on the argument that
+        the box builds and selects the LLVM backend, which it does; what it does not do is
+        finish the arm's corpus. Job 154650953844 built both binaries in 53 s and was killed by
+        its own 60-minute cap with the corpus step at 58m41s, at one shard an arm, against
+        18m09s for the same corpus on `ubuntu-24.04` at two. Four cores shared with two other
+        lanes are not four cores, and an hour of them is a third of the fleet. So the anchor a
+        lane leaves for is not only the one whose numbers it cannot claim but the one whose
+        share of the box it cannot fit in.
+
+        `selftest` is the lane that stayed: its host reason was re-measured and its harness
+        image test is green six times out of six at load 6.2-7.2.
         """
         jobs = self.jobs()
         for name in self.GRADED:
             self.assertIn(name, jobs, "the workflow no longer has a `%s` job" % name)
             self.assertEqual(self.value(jobs[name], "runs-on"), "*%s" % self.GRADED_ANCHOR,
-                             "`%s` left the graded anchor: it needs something the image decides, "
-                             "or grades a number another host cannot claim" % name)
+                             "`%s` left the graded anchor: it grades a number another host "
+                             "cannot claim, or its wall does not fit in the box's share of it"
+                             % name)
         self.assertEqual(self.anchor(self.GRADED_ANCHOR), "ubuntu-24.04",
                          "the graded anchor is not the hosted image: `memory` grades a number "
                          "this machine cannot produce a comparable reading for")
