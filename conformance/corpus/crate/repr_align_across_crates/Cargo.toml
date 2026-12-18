@@ -1,0 +1,13 @@
+[package]
+name = "repr_align_across_crates"
+version = "0.0.0"
+edition = "2024"
+
+[[bin]]
+name = "repr_align_across_crates"
+path = "main.rs"
+
+[dependencies]
+helper = { path = "helper" }
+
+[workspace]

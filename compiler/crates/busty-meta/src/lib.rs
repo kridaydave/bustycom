@@ -6,7 +6,8 @@
 //! (`RUSTC_META_VERSION`). That lock is why the reader is its own crate: it is the
 //! only place in the tree where a rustc upgrade is a code change.
 //!
-//! Our own image is a line-oriented text format, `BUSTYMETA10`, because the one
+//! Our own image is a line-oriented text format, [`MAGIC`] and the version in
+//! it, because the one
 //! thing a metadata reader has to be is readable when it goes wrong: a crate that
 //! cannot read its dependency says which record it stopped at, and a byte dump
 //! says nothing. It carries the public surface a dependent crate can name — the
@@ -46,6 +47,44 @@ pub const RUSTC_META_VERSION: &str = "1.99.0";
 
 /// Our image's magic, version included: a v1 image and a v2 image are different
 /// formats, and a reader that guessed would decode one as the other.
+///
+/// `BUSTYMETA13` is the first that carries **properties of a declaration** and
+/// not only its shape. Six of them, each a field on a record that already
+/// existed, and five of the six were silent accepts — a program rustc refuses
+/// compiled here, so no census of refusals could ever have named them:
+///
+/// - `unsafe` on a `fn`, a `method` and a `trait-method` record. A
+///   `pub unsafe fn f()` in a dependency compiled as `pub fn f()` in a
+///   dependent: the reader registered every import with `unsafety: false` and a
+///   def row with no `UNSAFE` bit, so the check that asks for a block read a bit
+///   nothing set.
+/// - a `trait` record's **supertraits** and **marker bounds**. `impl DepTrait
+///   for Local` in a dependent was never held to `trait DepTrait: Base`, and a
+///   bound `T: DepTrait` implied no `Base` — a program rustc rejects with
+///   `E0277` compiled here.
+/// - a `struct`/`enum` record's **`#[repr]`**: `repr(C)`, `repr(transparent)`
+///   and `repr(align(N))`. The reader built every imported type with
+///   `transparent: false, align: 0, c_order: false`, and the writer compensated
+///   by *dropping* any over-aligned type — so a `#[repr(align(16))]` type was
+///   refused in a dependent with a sentence about its fields.
+/// - a variant's **discriminant**, whose absence made `E::B as i64` in a
+///   dependent compute from its own enumeration order.
+/// - and a **`union`** record kind. `meta_struct_of` answered `None` for a union
+///   and the withheld walk only covered types outside `kept`, where the union
+///   was, so an exported union left no trace: the dependent got `E0432` for a
+///   type the crate exports.
+///
+/// A `BUSTYMETA12` reader meets `union` and answers [`MetaError::Record`], and
+/// every record this version writes carries fields a v12 reader would read as
+/// something else — a `struct` line's fourth field is a repr token where v12
+/// expects its first variant. So the number is the difference between a version
+/// refusal and a rebuild.
+///
+/// The two properties v13 still does not carry, and why: `needs_drop` (a
+/// destructor is a symbol per instantiation, and a bit saying "this type drops"
+/// with no symbol to call would be a link error rather than a refusal), and the
+/// **symbol of a provided trait member** (the body belongs to the declaration
+/// and is instantiated per `Self`).
 ///
 /// `BUSTYMETA12` is the first whose image carries **trait impls** as rows of
 /// their own (`trait-impl` records, with the arguments the header wrote after
@@ -119,7 +158,7 @@ pub const RUSTC_META_VERSION: &str = "1.99.0";
 /// not what that image says. So a v3 image is refused by name ([`MetaError::Version`])
 /// and the driver turns that into "rebuild the dependency": the dependency is
 /// recompiled, and its new image carries the bodies.
-pub const MAGIC: &str = "BUSTYMETA12";
+pub const MAGIC: &str = "BUSTYMETA13";
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum MetaError {
@@ -333,6 +372,11 @@ pub struct MetaFn {
     pub symbol: String,
     pub params: Vec<MetaTy>,
     pub ret: MetaTy,
+    /// Whether the declaration was written `unsafe fn`. A call to one needs an
+    /// `unsafe` block, and the dependent's check asks the *def row* of the callee
+    /// for it — so the reader sets that bit from this field, and a v13 image is
+    /// the first that can say a dependency's function is unsafe at all.
+    pub unsafety: bool,
 }
 
 /// One inherent method or associated function of a type the image carries: the
@@ -359,6 +403,9 @@ pub struct MetaMethod {
     /// The parameters as written, receiver first when `receiver` is not `None`.
     pub params: Vec<MetaTy>,
     pub ret: MetaTy,
+    /// Whether the method was written `unsafe fn`: the same fact a `fn` record
+    /// carries, for a method reached through its type.
+    pub unsafety: bool,
 }
 
 /// One associated constant of a type the image carries: the name a dependent
@@ -462,6 +509,8 @@ pub struct MetaTraitMethod {
     /// which is still answerable by the trait and the self type, the way every
     /// trait method was before the impl records existed.
     pub impl_ix: Option<usize>,
+    /// Whether the method's body was written `unsafe fn`.
+    pub unsafety: bool,
 }
 
 /// One trait impl the image carries: the trait, the arguments its header wrote
@@ -521,13 +570,87 @@ pub struct MetaStruct {
     /// default here and nothing a name resolves to.
     pub params: Vec<Option<MetaTy>>,
     /// For a struct, the one variant's fields. For an enum, one entry per variant.
+    /// For a union, the one variant's fields — every one of them at offset 0.
     pub variants: Vec<MetaVariant>,
+    /// The layout attributes the declaration wrote: `#[repr(C)]`,
+    /// `#[repr(transparent)]` and `#[repr(align(N))]`. Absent from a v13 image
+    /// means none of the three, which is what every type crosses as when it wrote
+    /// none.
+    pub repr: MetaRepr,
+}
+
+/// The `#[repr]` facts a dependent's layout is built from. All three are things
+/// this build already produces for a type it declares itself — [`AdtDef`] holds
+/// exactly these three — so crossing them is what makes an imported type's layout
+/// the declaring crate's rather than a re-derivation from field order.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MetaRepr {
+    /// `#[repr(C)]`: fields in declaration order, and no reordering by alignment.
+    pub c_order: bool,
+    /// `#[repr(transparent)]`: the layout of the one field with a size.
+    pub transparent: bool,
+    /// `#[repr(align(N))]`: a floor on the type's alignment, or 0 for the
+    /// natural one.
+    pub align: u64,
+}
+
+impl MetaRepr {
+    /// The wire spelling: `-` for a type that wrote no `#[repr]`, else the flags
+    /// a type can carry joined by `.` — `c`, `t`, `a16`. A `.` cannot appear in a
+    /// path or a type, so the field is one token like every other.
+    pub fn encode(self) -> String {
+        let mut parts: Vec<String> = Vec::new();
+        if self.c_order {
+            parts.push("c".to_owned());
+        }
+        if self.transparent {
+            parts.push("t".to_owned());
+        }
+        if self.align != 0 {
+            parts.push(format!("a{}", self.align));
+        }
+        match parts.is_empty() {
+            true => "-".to_owned(),
+            false => parts.join("."),
+        }
+    }
+
+    /// Parse one token written by [`MetaRepr::encode`]. `None` is a token this
+    /// reader does not know, refused by the caller with the record quoted — a
+    /// layout attribute it guessed would be a wrong size.
+    pub fn decode(text: &str) -> Option<MetaRepr> {
+        if text == "-" {
+            return Some(MetaRepr::default());
+        }
+        let mut repr = MetaRepr::default();
+        for part in text.split('.') {
+            match part {
+                "c" => repr.c_order = true,
+                "t" => repr.transparent = true,
+                _ => repr.align = part.strip_prefix('a')?.parse().ok()?,
+            }
+        }
+        Some(repr)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MetaKind {
     Struct,
     Enum,
+    /// A union: one variant's fields, every one of them at offset 0, and a read
+    /// of any of them is `unsafe`. A v12 image had no spelling for one and the
+    /// writer dropped it silently, so a dependent was told `cannot find type`
+    /// about a type the crate exports.
+    Union,
+}
+
+impl MetaKind {
+    /// Whether the type's fields are written in braces. A union's are, because a
+    /// union is declared with named fields and this build has no tuple union.
+    pub fn braces(self) -> bool {
+        matches!(self, MetaKind::Struct | MetaKind::Union)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -537,6 +660,14 @@ pub struct MetaVariant {
     pub tuple: bool,
     pub named: bool,
     pub fields: Vec<MetaField>,
+    /// The value the variant's tag holds: the discriminant the declaration wrote
+    /// (`A = 7`) or the previous variant's value plus one.
+    ///
+    /// Carried for every variant and not only for an enum that writes some,
+    /// because the number a dependent computes from its own enumeration order is
+    /// right only until one variant is written explicitly — and `E::B as i64`
+    /// reads this number where the variant is named.
+    pub discriminant: i128,
 }
 
 /// One public module: a path segment a dependent's `use` passes through. It
@@ -674,12 +805,84 @@ pub struct MetaTrait {
     pub provided: Vec<String>,
     /// The associated types the declaration names, in the order written.
     pub assoc_types: Vec<String>,
+    /// The bounds written after the declaration's colon, in the order written:
+    /// `trait Reader: Base + Into<u8>` carries two.
+    ///
+    /// This is what holds a dependent's `impl DepTrait for Local` to the
+    /// supertraits, and what lets a bound `T: DepTrait` imply one. Without it both
+    /// were silently accepted — the one gap in this list that a program rustc
+    /// rejects with `E0277` compiled through.
+    pub supertraits: Vec<MetaBound>,
+    /// The *marker* bounds the supertrait list named, by name: `trait Num: Copy`
+    /// records `Copy`. A marker is carried by name rather than as a bound because
+    /// whether a `Copy` row existed when the declaration was read must not decide
+    /// what the declaration promised.
+    pub markers: Vec<String>,
     /// Whether the defining crate read the declaration whole. A declaration it
     /// stopped reading part way carries the members it reached and no others, and
     /// a dependent that judged an `impl` against that list would call every
     /// method it never reached a name the trait does not have — so a partial list
     /// is a list no dependent judges against.
     pub whole: bool,
+}
+
+/// One bound a trait declaration wrote after its colon: the supertrait's path,
+/// the arguments it was written with, and the associated types it binds.
+///
+/// It is not a [`MetaTy`]: a bound's arguments may name `Self`, and `Self` is
+/// position 0 of the declaring trait's own parameter list, so the argument is
+/// spelled as the position ([`MetaTy::Param`]) the reader rebuilds in the scope
+/// the bound was written in.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MetaBound {
+    /// The trait's public path, spelled as a dependent can resolve it.
+    pub path: String,
+    /// The arguments written after the trait's name, in order. `None` is a bound
+    /// whose arguments this image could not spell: the dependent knows the
+    /// supertrait exists and does not ask an obligation it would fail on the
+    /// wrong arguments.
+    pub args: Option<Vec<MetaTy>>,
+    /// `trait UInt: Add<Output = Self>`: the associated types the bound binds.
+    pub bindings: Vec<(String, MetaTy)>,
+}
+
+impl MetaBound {
+    /// The wire spelling: `path` for a bound with no arguments, `path?` for one
+    /// whose arguments the image could not spell, and `path(args)` otherwise,
+    /// with a binding written `Name=ty` after the arguments. Nothing inside a
+    /// type spells `,` or `=`, so the two separators cannot split one.
+    pub fn encode(&self) -> String {
+        match &self.args {
+            None => format!("{}?", self.path),
+            Some(args) if args.is_empty() && self.bindings.is_empty() => self.path.clone(),
+            Some(args) => {
+                let mut parts: Vec<String> = args.iter().map(MetaTy::encode).collect();
+                parts.extend(self.bindings.iter().map(|(name, ty)| format!("{name}={}", ty.encode())));
+                format!("{}({})", self.path, parts.join(","))
+            }
+        }
+    }
+
+    pub fn decode(text: &str) -> Option<MetaBound> {
+        if let Some(path) = text.strip_suffix('?') {
+            return Some(MetaBound { path: path.to_owned(), args: None, bindings: Vec::new() });
+        }
+        let Some(inner) = text.strip_suffix(')') else {
+            return Some(MetaBound { path: text.to_owned(), args: Some(Vec::new()), bindings: Vec::new() });
+        };
+        let (path, inner) = inner.split_once('(')?;
+        let mut args = Vec::new();
+        let mut bindings = Vec::new();
+        if !inner.is_empty() {
+            for part in inner.split(',') {
+                match part.split_once('=') {
+                    Some((name, ty)) => bindings.push((name.to_owned(), MetaTy::decode(ty)?)),
+                    None => args.push(MetaTy::decode(part)?),
+                }
+            }
+        }
+        Some(MetaBound { path: path.to_owned(), args: Some(args), bindings })
+    }
 }
 
 impl MetaTrait {
@@ -907,6 +1110,10 @@ pub fn write_meta(index: &MetaIndex) -> Vec<u8> {
         out.push_str(&function.params.iter().map(MetaTy::encode).collect::<Vec<_>>().join(","));
         out.push('\t');
         out.push_str(&function.ret.encode());
+        // The safety, last: `safe`/`unsafe` and never empty, so a reader cannot
+        // lose it to the trailing-tab trim a record with an empty last field has.
+        out.push('\t');
+        out.push_str(if function.unsafety { "unsafe" } else { "safe" });
         out.push('\n');
     }
     for method in &index.methods {
@@ -922,6 +1129,8 @@ pub fn write_meta(index: &MetaIndex) -> Vec<u8> {
         out.push_str(&method.params.iter().map(MetaTy::encode).collect::<Vec<_>>().join(","));
         out.push('\t');
         out.push_str(&method.ret.encode());
+        out.push('\t');
+        out.push_str(if method.unsafety { "unsafe" } else { "safe" });
         out.push('\n');
     }
     for item in &index.trait_impls {
@@ -964,6 +1173,8 @@ pub fn write_meta(index: &MetaIndex) -> Vec<u8> {
         out.push_str(&method.params.iter().map(MetaTy::encode).collect::<Vec<_>>().join(","));
         out.push('\t');
         out.push_str(&method.ret.encode());
+        out.push('\t');
+        out.push_str(if method.unsafety { "unsafe" } else { "safe" });
         out.push('\n');
     }
     for constant in &index.assoc_consts {
@@ -997,6 +1208,7 @@ pub fn write_meta(index: &MetaIndex) -> Vec<u8> {
         out.push_str(match structure.kind {
             MetaKind::Struct => "struct\t",
             MetaKind::Enum => "enum\t",
+            MetaKind::Union => "union\t",
         });
         out.push_str(&structure.path);
         // The symbol is a record field of its own, ahead of the variants: a symbol
@@ -1018,12 +1230,23 @@ pub fn write_meta(index: &MetaIndex) -> Vec<u8> {
                 .collect::<Vec<String>>()
                 .join("|"),
         );
+        // The layout attributes, ahead of the variants: `-` for a type that wrote
+        // no `#[repr]`, else `c`, `t`, `a16` joined by `.`. A dependent builds the
+        // type's layout from these, and a v12 record has no field here — its first
+        // variant is what a v13 reader would take for one.
+        out.push('\t');
+        out.push_str(&structure.repr.encode());
         for variant in &structure.variants {
             out.push('\t');
             out.push_str(&variant.name);
+            // The tag value, before the brackets: `A=7`, `B=8(u8)`. An `=` cannot
+            // appear in a variant name, and the fields' own `=` are inside the
+            // brackets, so the name ends at the first `=`.
+            out.push('=');
+            out.push_str(&variant.discriminant.to_string());
             if variant.tuple {
                 out.push('(');
-            } else if variant.named || structure.kind == MetaKind::Struct {
+            } else if variant.named || structure.kind.braces() {
                 out.push('{');
             }
             // `+name=type|-name=type`: the three separators are outside the type
@@ -1044,7 +1267,7 @@ pub fn write_meta(index: &MetaIndex) -> Vec<u8> {
             out.push_str(&fields.join("|"));
             if variant.tuple {
                 out.push(')');
-            } else if variant.named || structure.kind == MetaKind::Struct {
+            } else if variant.named || structure.kind.braces() {
                 out.push('}');
             }
         }
@@ -1088,6 +1311,13 @@ pub fn write_meta(index: &MetaIndex) -> Vec<u8> {
         out.push_str(&trait_item.assoc_types.join("|"));
         out.push('\t');
         out.push_str(if trait_item.whole { "whole" } else { "partial" });
+        // The bounds written after the colon, then the marker bounds by name: the
+        // two facts an `impl` of this trait in a dependent is now held to. A
+        // bound's own encoding holds no `|`, so the list separator is safe.
+        out.push('\t');
+        out.push_str(&trait_item.supertraits.iter().map(MetaBound::encode).collect::<Vec<_>>().join("|"));
+        out.push('\t');
+        out.push_str(&trait_item.markers.join("|"));
         out.push('\n');
     }
     for item in &index.opaque {
@@ -1170,6 +1400,7 @@ pub fn read_meta(bytes: &[u8]) -> Result<MetaIndex, MetaError> {
                     symbol: symbol.to_owned(),
                     params,
                     ret: MetaTy::decode(ret).ok_or_else(|| MetaError::Record(line.to_owned()))?,
+                    unsafety: read_safety(parts.next(), line)?,
                 });
             }
             Some("method") => {
@@ -1193,6 +1424,7 @@ pub fn read_meta(bytes: &[u8]) -> Result<MetaIndex, MetaError> {
                     receiver: MetaReceiver::decode(receiver).ok_or_else(|| MetaError::Record(line.to_owned()))?,
                     params,
                     ret: MetaTy::decode(ret).ok_or_else(|| MetaError::Record(line.to_owned()))?,
+                    unsafety: read_safety(parts.next(), line)?,
                 });
             }
             Some("assoc-const") => {
@@ -1264,6 +1496,7 @@ pub fn read_meta(bytes: &[u8]) -> Result<MetaIndex, MetaError> {
                     receiver: MetaReceiver::decode(receiver).ok_or_else(|| MetaError::Record(line.to_owned()))?,
                     params,
                     ret: MetaTy::decode(ret).ok_or_else(|| MetaError::Record(line.to_owned()))?,
+                    unsafety: read_safety(parts.next(), line)?,
                 });
             }
             Some("const") => {
@@ -1310,7 +1543,27 @@ pub fn read_meta(bytes: &[u8]) -> Result<MetaIndex, MetaError> {
                     "partial" => false,
                     _ => return Err(MetaError::Record(line.to_owned())),
                 };
-                index.traits.push(MetaTrait { path: path.to_owned(), params, methods, provided, assoc_types, whole });
+                // The bounds after the colon. A v13 record always writes both
+                // fields, so an absent one is a record this reader cannot answer
+                // for rather than a trait that promised nothing.
+                let supertraits = match parts.next() {
+                    Some("") | None => Vec::new(),
+                    Some(text) => text
+                        .split('|')
+                        .map(|bound| MetaBound::decode(bound).ok_or_else(|| MetaError::Record(line.to_owned())))
+                        .collect::<Result<Vec<_>, _>>()?,
+                };
+                let markers = list(parts.next());
+                index.traits.push(MetaTrait {
+                    path: path.to_owned(),
+                    params,
+                    methods,
+                    provided,
+                    assoc_types,
+                    supertraits,
+                    markers,
+                    whole,
+                });
             }
             Some("withheld") => {
                 let path = parts.next().ok_or_else(|| MetaError::Record(line.to_owned()))?;
@@ -1333,7 +1586,7 @@ pub fn read_meta(bytes: &[u8]) -> Result<MetaIndex, MetaError> {
                 let target = parts.next().ok_or_else(|| MetaError::Record(line.to_owned()))?;
                 index.reexports.push(MetaReexport { path: path.to_owned(), target: target.to_owned() });
             }
-            Some(kind @ ("struct" | "enum")) => {
+            Some(kind @ ("struct" | "enum" | "union")) => {
                 let path = parts.next().ok_or_else(|| MetaError::Record(line.to_owned()))?;
                 let symbol = parts.next().ok_or_else(|| MetaError::Record(line.to_owned()))?;
                 let params = match parts.next().unwrap_or("") {
@@ -1347,13 +1600,19 @@ pub fn read_meta(bytes: &[u8]) -> Result<MetaIndex, MetaError> {
                         .collect::<Option<Vec<Option<MetaTy>>>>()
                         .ok_or_else(|| MetaError::Record(line.to_owned()))?,
                 };
+                let repr = parts
+                    .next()
+                    .and_then(MetaRepr::decode)
+                    .ok_or_else(|| MetaError::Record(line.to_owned()))?;
                 let mut structure = MetaStruct {
                     path: path.to_owned(),
                     symbol: symbol.to_owned(),
                     params,
+                    repr,
                     kind: match kind {
                         "struct" => MetaKind::Struct,
-                        _ => MetaKind::Enum,
+                        "enum" => MetaKind::Enum,
+                        _ => MetaKind::Union,
                     },
                     variants: Vec::new(),
                 };
@@ -1414,6 +1673,18 @@ fn unescape(text: &str) -> String {
     out
 }
 
+/// The safety field a `fn`, `method` or `trait-method` record ends with. `safe`
+/// and `unsafe` are the only two spellings, and anything else is a record this
+/// reader cannot answer for: a call the image does not say is unsafe must not be
+/// taken as one that is safe by accident.
+fn read_safety(field: Option<&str>, line: &str) -> Result<bool, MetaError> {
+    match field {
+        Some("safe") => Ok(false),
+        Some("unsafe") => Ok(true),
+        _ => Err(MetaError::Record(line.to_owned())),
+    }
+}
+
 fn read_variant(text: &str) -> Option<MetaVariant> {
     // The name runs to the first bracket, whichever it is; the bracket chooses the
     // shape and the body runs to the matching close. A field *type* may contain a
@@ -1426,14 +1697,20 @@ fn read_variant(text: &str) -> Option<MetaVariant> {
         (None, Some(p)) => (p, ')', true, false),
         (None, None) => (text.len(), '\0', false, false),
     };
+    // Every variant record carries its tag value: `A=7`, `B=8(u8)`. A record
+    // without one is a shape this reader does not know — v13 writes it for every
+    // variant, so its absence is not a variant whose value can be guessed from its
+    // position.
+    let (name, discriminant) = text[..open].rsplit_once('=')?;
+    let discriminant = discriminant.parse::<i128>().ok()?;
     if open == text.len() {
-        return Some(MetaVariant { name: text.to_owned(), tuple: false, named: false, fields: Vec::new() });
+        return Some(MetaVariant { name: name.to_owned(), tuple: false, named: false, fields: Vec::new(), discriminant });
     }
-    let (name, body) = (&text[..open], text.get(open + 1..text.len().checked_sub(1)?)?);
+    let body = text.get(open + 1..text.len().checked_sub(1)?)?;
     if !text.ends_with(close) {
         return None;
     }
-    let mut variant = MetaVariant { name: name.to_owned(), tuple, named, fields: Vec::new() };
+    let mut variant = MetaVariant { name: name.to_owned(), tuple, named, fields: Vec::new(), discriminant };
     if body.is_empty() {
         return Some(variant);
     }
@@ -1463,6 +1740,7 @@ mod tests {
             symbol: "busty_dep_4".to_owned(),
             params: vec![MetaTy::Primitive("i64".to_owned()), MetaTy::Str, MetaTy::Slice { elem: Box::new(MetaTy::Primitive("u8".to_owned())), mutable: true }],
             ret: MetaTy::Adt("Point".to_owned()),
+            unsafety: true,
         }
     }
 
@@ -1482,6 +1760,7 @@ mod tests {
             receiver: MetaReceiver::Ref,
             params: vec![MetaTy::Str],
             ret: MetaTy::String,
+            unsafety: false,
         });
         index.trait_methods.push(MetaTraitMethod {
             impl_ix: None,
@@ -1492,6 +1771,7 @@ mod tests {
             receiver: MetaReceiver::Ref,
             params: vec![MetaTy::Str],
             ret: MetaTy::Primitive("u32".to_owned()),
+            unsafety: false,
         });
         let bytes = write_meta(&index);
         let read = read_meta(&bytes).unwrap();
@@ -1550,6 +1830,7 @@ mod tests {
             symbol: "busty_test".to_owned(),
             params: Vec::new(),
             kind: MetaKind::Struct,
+            repr: MetaRepr::default(),
             variants: vec![MetaVariant {
                 name: "Point".to_owned(),
                 tuple: false,
@@ -1558,6 +1839,7 @@ mod tests {
                     MetaField { name: "x".to_owned(), ty: MetaTy::Primitive("i64".to_owned()), public: true },
                     MetaField { name: "y".to_owned(), ty: MetaTy::Primitive("i64".to_owned()), public: false },
                 ],
+                discriminant: 0,
             }],
         });
         let bytes = write_meta(&index);
@@ -1580,6 +1862,7 @@ mod tests {
             receiver: MetaReceiver::None,
             params: vec![MetaTy::Primitive("i64".to_owned()), MetaTy::Primitive("i64".to_owned())],
             ret: point.clone(),
+            unsafety: false,
         });
         index.methods.push(MetaMethod {
             ty: "Point".to_owned(),
@@ -1588,6 +1871,7 @@ mod tests {
             receiver: MetaReceiver::Ref,
             params: vec![point_ref.clone()],
             ret: MetaTy::Primitive("i64".to_owned()),
+            unsafety: false,
         });
         index.methods.push(MetaMethod {
             ty: "Point".to_owned(),
@@ -1596,6 +1880,7 @@ mod tests {
             receiver: MetaReceiver::MutRef,
             params: vec![MetaTy::Ref { path: "Point".to_owned(), mutable: true }, MetaTy::Primitive("i64".to_owned())],
             ret: point.clone(),
+            unsafety: false,
         });
         // An associated function whose first argument is the type it hangs from:
         // it carries no receiver, and a reader that guessed one from the first
@@ -1607,6 +1892,7 @@ mod tests {
             receiver: MetaReceiver::None,
             params: vec![point.clone()],
             ret: point.clone(),
+            unsafety: false,
         });
         let bytes = write_meta(&index);
         assert_eq!(read_meta(&bytes).unwrap(), index);
@@ -1648,6 +1934,7 @@ mod tests {
             symbol: "busty_test".to_owned(),
             params: Vec::new(),
             kind: MetaKind::Struct,
+            repr: MetaRepr::default(),
             variants: vec![MetaVariant {
                 name: "Buffer".to_owned(),
                 tuple: false,
@@ -1657,6 +1944,7 @@ mod tests {
                     ty: MetaTy::Opaque { size: 24, align: 1 },
                     public: false,
                 }],
+                discriminant: 0,
             }],
         });
         let bytes = write_meta(&index);
@@ -1678,6 +1966,7 @@ mod tests {
             symbol: "busty_test".to_owned(),
             params: Vec::new(),
             kind: MetaKind::Struct,
+            repr: MetaRepr::default(),
             variants: vec![MetaVariant {
                 name: "Quad".to_owned(),
                 tuple: false,
@@ -1695,6 +1984,7 @@ mod tests {
                     },
                     MetaField { name: "u".to_owned(), ty: MetaTy::Unit, public: true },
                 ],
+                discriminant: 0,
             }],
         });
         let bytes = write_meta(&index);
@@ -1752,6 +2042,20 @@ mod tests {
             methods: vec!["name".to_owned(), "title".to_owned()],
             provided: vec!["title".to_owned()],
             assoc_types: vec!["Item".to_owned()],
+            // A bound with no arguments, one whose arguments name the declaring
+            // trait's own `Self` and bind an associated type, and one whose
+            // arguments the image could not spell: the three spellings a bound has
+            // to round-trip.
+            supertraits: vec![
+                MetaBound { path: "core::marker::Sized".to_owned(), args: Some(Vec::new()), bindings: Vec::new() },
+                MetaBound {
+                    path: "core::ops::Add".to_owned(),
+                    args: Some(vec![MetaTy::Param(0)]),
+                    bindings: vec![("Output".to_owned(), MetaTy::Param(0))],
+                },
+                MetaBound { path: "de::Unknown".to_owned(), args: None, bindings: Vec::new() },
+            ],
+            markers: vec!["Copy".to_owned()],
             whole: true,
         });
         index.traits.push(MetaTrait {
@@ -1760,6 +2064,8 @@ mod tests {
             methods: Vec::new(),
             provided: Vec::new(),
             assoc_types: Vec::new(),
+            supertraits: Vec::new(),
+            markers: Vec::new(),
             whole: false,
         });
         index.opaque.push(MetaOpaque { path: "id".to_owned(), shape: MetaShape::Generic });
@@ -1838,5 +2144,184 @@ mod tests {
             read_meta(b"BUSTYMETA4\ncrate\tdep\n").err(),
             Some(MetaError::Version { found: "BUSTYMETA4".to_owned() })
         );
+    }
+
+    /// The image immediately before this one is refused by name, not read as its
+    /// successor. `BUSTYMETA12`'s `struct` record has no repr field, so a v13
+    /// reader would take its first variant for one — the version is the difference
+    /// between a rebuild and a layout built from a variant name.
+    #[test]
+    fn the_previous_image_is_refused_by_name_rather_than_read() {
+        for older in ["BUSTYMETA11", "BUSTYMETA12"] {
+            assert_eq!(
+                read_meta(format!("{older}\ncrate\tdep\n").as_bytes()).err(),
+                Some(MetaError::Version { found: older.to_owned() })
+            );
+        }
+    }
+
+    /// A `union` crosses as its own record kind: a dependent that reads it lays
+    /// every field at offset 0 and requires an `unsafe` block to read one. A v12
+    /// image dropped it silently, and the dependent was told `cannot find type`
+    /// about a type the crate exports.
+    #[test]
+    fn a_union_crosses_as_a_union_and_not_as_a_struct() {
+        let mut index = MetaIndex { name: "dep".to_owned(), ..MetaIndex::default() };
+        index.structs.push(MetaStruct {
+            path: "Bits".to_owned(),
+            symbol: "busty_dep_9".to_owned(),
+            params: Vec::new(),
+            kind: MetaKind::Union,
+            repr: MetaRepr { c_order: true, transparent: false, align: 0 },
+            variants: vec![MetaVariant {
+                name: "Bits".to_owned(),
+                tuple: false,
+                named: true,
+                discriminant: 0,
+                fields: vec![
+                    MetaField { name: "whole".to_owned(), ty: MetaTy::Primitive("u64".to_owned()), public: true },
+                    MetaField { name: "half".to_owned(), ty: MetaTy::Primitive("u32".to_owned()), public: true },
+                ],
+            }],
+        });
+        let bytes = write_meta(&index);
+        assert!(
+            String::from_utf8_lossy(&bytes).contains("\nunion\tBits\tbusty_dep_9\t\tc\tBits=0{+whole=u64|+half=u32}\n"),
+            "the union record spells its kind and its repr: {}",
+            String::from_utf8_lossy(&bytes)
+        );
+        let read = read_meta(&bytes).unwrap();
+        assert_eq!(read.structure("Bits").map(|structure| structure.kind), Some(MetaKind::Union));
+        assert_eq!(read, index);
+    }
+
+    /// A `#[repr]` a type declared is a layout a dependent builds, and the three
+    /// spellings a type can write — none, `repr(C)`, and `align(16)` beside
+    /// `transparent` — all round-trip. The alignment is the one the writer used to
+    /// *drop* the type for carrying no field.
+    #[test]
+    fn a_repr_crosses_so_a_dependent_lays_the_type_out_as_its_crate_did() {
+        let spellings = [
+            (MetaRepr::default(), "-"),
+            (MetaRepr { c_order: true, transparent: false, align: 0 }, "c"),
+            (MetaRepr { c_order: false, transparent: true, align: 16 }, "t.a16"),
+            (MetaRepr { c_order: true, transparent: true, align: 8 }, "c.t.a8"),
+        ];
+        for (repr, spelled) in spellings {
+            assert_eq!(repr.encode(), spelled);
+            assert_eq!(MetaRepr::decode(spelled), Some(repr));
+        }
+        // A layout token this reader does not know is refused rather than guessed:
+        // an alignment it invented is a wrong size in every struct that holds it.
+        assert_eq!(MetaRepr::decode("bogus"), None);
+        assert_eq!(MetaRepr::decode("a16x"), None);
+    }
+
+    /// An enum's discriminants cross with the variants, so `E::B as i64` in a
+    /// dependent reads the number the declaring crate wrote and not the dependent's
+    /// own enumeration order.
+    #[test]
+    fn discriminants_cross_so_a_tag_is_the_declaring_crates_number() {
+        let mut index = MetaIndex { name: "dep".to_owned(), ..MetaIndex::default() };
+        let variant = |name: &str, discriminant: i128| MetaVariant {
+            name: name.to_owned(),
+            tuple: false,
+            named: false,
+            fields: Vec::new(),
+            discriminant,
+        };
+        index.structs.push(MetaStruct {
+            path: "Code".to_owned(),
+            symbol: "busty_dep_7".to_owned(),
+            params: Vec::new(),
+            kind: MetaKind::Enum,
+            repr: MetaRepr::default(),
+            variants: vec![variant("Ok", 200), variant("Moved", 301), variant("Teapot", 418)],
+        });
+        let bytes = write_meta(&index);
+        assert!(String::from_utf8_lossy(&bytes).contains("\tOk=200\tMoved=301\tTeapot=418\n"));
+        let read = read_meta(&bytes).unwrap();
+        assert_eq!(
+            read.structure("Code").map(|structure| structure.variants.iter().map(|variant| variant.discriminant).collect::<Vec<_>>()),
+            Some(vec![200, 301, 418])
+        );
+        // A variant record with no tag value is a shape this reader does not know:
+        // guessing it from the variant's position is the wrong number this field
+        // exists to prevent.
+        assert!(matches!(
+            read_meta(format!("{MAGIC}\nenum\tE\tsym\t\t-\tA=0\tB\n").as_bytes()),
+            Err(MetaError::Record(_))
+        ));
+    }
+
+    /// `unsafe` on a function, a method and a trait impl's method: the fact a
+    /// dependent's call site asks the callee's def row for. A record without the
+    /// field is refused rather than read as safe.
+    #[test]
+    fn unsafe_crosses_on_all_three_callable_records() {
+        let mut index = MetaIndex { name: "dep".to_owned(), ..MetaIndex::default() };
+        index.fns.push(function("dangerous"));
+        index.methods.push(MetaMethod {
+            ty: "Point".to_owned(),
+            name: "also_dangerous".to_owned(),
+            symbol: "busty_dep_2".to_owned(),
+            receiver: MetaReceiver::Ref,
+            params: vec![MetaTy::Ref { path: "Point".to_owned(), mutable: false }],
+            ret: MetaTy::Unit,
+            unsafety: true,
+        });
+        index.trait_methods.push(MetaTraitMethod {
+            impl_ix: None,
+            trait_path: "core::cmp::Ord".to_owned(),
+            self_ty: "Point".to_owned(),
+            name: "cmp".to_owned(),
+            symbol: "busty_dep_3".to_owned(),
+            receiver: MetaReceiver::Ref,
+            params: vec![MetaTy::Ref { path: "Point".to_owned(), mutable: false }],
+            ret: MetaTy::Primitive("i64".to_owned()),
+            unsafety: true,
+        });
+        let bytes = write_meta(&index);
+        let read = read_meta(&bytes).unwrap();
+        assert_eq!(read, index);
+        assert_eq!(read.function("dangerous").map(|function| function.unsafety), Some(true));
+        assert_eq!(read.methods_of("Point").next().map(|method| method.unsafety), Some(true));
+        assert_eq!(read.trait_methods_of("Point").next().map(|method| method.unsafety), Some(true));
+        // `safe` and `unsafe` are the only two spellings a v13 record has: a
+        // third is a record this reader cannot answer for.
+        assert!(matches!(
+            read_meta(format!("{MAGIC}\nfn\tf\tsym\t\ti64\tmaybe\n").as_bytes()),
+            Err(MetaError::Record(_))
+        ));
+    }
+
+    /// A bound's three spellings: no arguments, arguments that name the declaring
+    /// trait's own `Self` position and bind an associated type, and arguments the
+    /// image could not spell — which a dependent reads as a supertrait it knows
+    /// exists and an obligation it does not ask.
+    #[test]
+    fn a_trait_bound_round_trips_with_its_arguments_and_bindings() {
+        let bound = MetaBound {
+            path: "core::ops::Add".to_owned(),
+            args: Some(vec![MetaTy::Param(0)]),
+            bindings: vec![("Output".to_owned(), MetaTy::Param(0))],
+        };
+        assert_eq!(bound.encode(), "core::ops::Add(param:0,Output=param:0)");
+        assert_eq!(MetaBound::decode(&bound.encode()), Some(bound));
+        let bare = MetaBound { path: "core::marker::Sized".to_owned(), args: Some(Vec::new()), bindings: Vec::new() };
+        assert_eq!(bare.encode(), "core::marker::Sized");
+        assert_eq!(MetaBound::decode("core::marker::Sized"), Some(bare));
+        let unknown = MetaBound { path: "de::Unknown".to_owned(), args: None, bindings: Vec::new() };
+        assert_eq!(unknown.encode(), "de::Unknown?");
+        assert_eq!(MetaBound::decode("de::Unknown?"), Some(unknown));
+        // A bound two arguments wide, one of them a raw pointer whose spelling has
+        // a space in it: the separator is `,`, which no type spells.
+        let wide = MetaBound {
+            path: "core::ops::Add".to_owned(),
+            args: Some(vec![MetaTy::Ptr { mutable: true, pointee: Box::new(MetaTy::Primitive("u8".to_owned())) }]),
+            bindings: Vec::new(),
+        };
+        assert_eq!(wide.encode(), "core::ops::Add(*mut u8)");
+        assert_eq!(MetaBound::decode(&wide.encode()), Some(wide));
     }
 }
