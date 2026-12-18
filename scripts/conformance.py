@@ -2490,7 +2490,7 @@ def lost_cases(artifact, committed):
 
 
 def record_covers_corpus(artifact, committed, corpus=CORPUS, ref="origin/master", record=ARTIFACT,
-                         on_master=False):
+                         on_master=False, writer=""):
     """The one rule stated over the *set* of cases rather than over a row.
 
     Every other rule here is stated over a row: `regressions()` iterates the record's
@@ -2534,15 +2534,28 @@ def record_covers_corpus(artifact, committed, corpus=CORPUS, ref="origin/master"
     missing = unrecorded_cases(artifact, committed)
     if missing and on_master:
         one = len(missing) == 1
+        # Whose red this is, in the message rather than in a reader's head. The trunk
+        # went red on the six cases this names for six hours on 18 Dec and three
+        # threads went looking for the defect in their own diffs, because nothing here
+        # said that a change set cannot produce this red and only the writer clears it.
+        # `writer` is the pull request that carries the repair, when one is open.
+        whose = (" This is the record's red and not this change set's: a branch holding the same %s "
+                 "reads them as `unrecorded`, which no rule here fails." % ("case" if one else "cases"))
+        if writer:
+            whose += (" The writer's record pull request is open at %s — merging it clears this, and "
+                      "nothing in a change set can." % writer)
+        else:
+            whose += (" No record pull request is open: the next writer cut opens one on `capy/derive` "
+                      "(`gh pr list --head capy/derive --state open`).")
         problems.append("the corpus at %s holds %s and %s on %s records %s: the %d %s the record does not name %s "
                         "measured and no rule holds %s, and this head is the revision the writer records, so a "
                         "record behind the corpus here is a writer that has not run — it adds the row and raises "
                         "the rungs in one commit (`./scripts/conformance.py --write --as-writer`): %s. On a "
-                        "branch the same %s %s in `unrecorded`, which no rule here fails"
+                        "branch the same %s %s in `unrecorded`, which no rule here fails.%s"
                         % (repo_path(corpus), cases_said, name, ref, rows_said, len(missing),
                            "case" if one else "cases", "is" if one else "are", "it" if one else "them",
                            ", ".join(missing[:6]) + (", …" if len(missing) > 6 else ""),
-                           "case" if one else "cases", "is" if one else "are"))
+                           "case" if one else "cases", "is" if one else "are", whose))
     return problems
 
 
@@ -2749,7 +2762,7 @@ def union_of(paths, corpus=CORPUS):
 
 
 def gate(artifact, committed, floor, floor_path=FLOOR, fresh=True, tight=False, page_text=None, corpus=CORPUS,
-         ref="origin/master", record=ARTIFACT, on_master=False):
+         ref="origin/master", record=ARTIFACT, on_master=False, writer=""):
     """The live run against the floor, and — for the writer — against the record.
 
     Two modes, because they ask two questions and only one of them can be asked on a
@@ -2779,7 +2792,7 @@ def gate(artifact, committed, floor, floor_path=FLOOR, fresh=True, tight=False, 
     problems = list(stale_records(artifact, committed)) if fresh else []
     problems.extend(reference_problems(artifact, committed, ref, record))
     if not fresh:
-        problems.extend(record_covers_corpus(artifact, committed, corpus, ref, record, on_master))
+        problems.extend(record_covers_corpus(artifact, committed, corpus, ref, record, on_master, writer))
     if not fresh and page_text is not None:
         # Not the run against the record — that is the writer's — but the record
         # against what it publishes, which no branch may make untrue.
@@ -3065,6 +3078,36 @@ def stale_base_problems(ref="origin/master", root=ROOT):
             "this gate reads are older than the base it is testing, which is a weaker bar than master's. "
             "Fetch the base, or pass `--master-ref HEAD^1`"
             % (base[:12], ref, behind or "an unknown number of")]
+
+
+def writer_pull_request(ref="origin/master"):
+    """The writer's open record pull request, as one phrase, or `` when none can be read.
+
+    Only master's red ever asks the question — a branch reads the same cases as
+    `unrecorded` and is not failing — so this is a read of the account's own pull
+    requests taken only where the answer changes a sentence. Tolerant by design: no
+    `gh`, no token or a rate limit leaves the sentence naming the branch instead of the
+    number, because a gate that refuses to report because it cannot reach GitHub is a
+    worse instrument than one that says less.
+    """
+    try:
+        done = subprocess.run(["gh", "pr", "list", "--head", "capy/derive", "--state", "open",
+                               "--json", "number,headRefOid"],
+                              cwd=ROOT, capture_output=True, text=True)
+    except OSError:
+        return ""
+    if done.returncode != 0:
+        return ""
+    try:
+        rows = json.loads(done.stdout or "[]")
+    except ValueError:
+        return ""
+    if not isinstance(rows, list) or not rows or not isinstance(rows[0], dict):
+        return ""
+    number, head = rows[0].get("number"), rows[0].get("headRefOid") or ""
+    if not number:
+        return ""
+    return "#%s on `%s`" % (number, head[:9]) if head else "#%s" % number
 
 
 def on_masters_history(ref="origin/master"):
@@ -3366,7 +3409,8 @@ def main(argv=None):
                 on_master = False if args.as_writer else on_masters_history(args.master_ref)
                 problems += gate(artifact, committed, floor, args.floor, fresh=args.as_writer,
                                  tight=args.as_writer, page_text=page_text, corpus=args.corpus,
-                                 ref=args.master_ref, record=args.artifact, on_master=on_master)
+                                 ref=args.master_ref, record=args.artifact, on_master=on_master,
+                                 writer=writer_pull_request(args.master_ref) if on_master else "")
                 if not args.as_writer:
                     # A branch is judged on master's guarantees rather than on its
                     # own copies of the artifacts: the record in its tree is its

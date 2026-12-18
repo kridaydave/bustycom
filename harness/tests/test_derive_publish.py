@@ -24,7 +24,8 @@ class Shell:
 
     def __init__(self, push_master=(0, ""), existing_pr="", status=" M conformance/scoreboard.json\n",
                  ls_remote="0123456789abcdef", pr_create=(0, "https://github.com/o/r/pull/41\n"),
-                 rebase=(0, ""), fetch=(0, ""), master_sha="fedcba9876543210"):
+                 rebase=(0, ""), fetch=(0, ""), master_sha="fedcba9876543210",
+                 open_pr=None, checks="", pr_parent="0123456789abcdef"):
         self.push_master = push_master
         self.existing_pr = existing_pr
         self.status = status
@@ -33,6 +34,12 @@ class Shell:
         self.rebase = rebase
         self.fetch = fetch
         self.master_sha = master_sha
+        # What the open record pull request answers: the state read, its gate, and the
+        # parent of its head. `None` is "nothing answers", which is where every test
+        # written before the supersede rule sits.
+        self.open_pr = open_pr
+        self.checks = checks
+        self.pr_parent = pr_parent
         self.pushes = 0
         self.calls = []
 
@@ -61,11 +68,19 @@ class Shell:
         if argv[:2] == ["git", "rev-parse"]:
             if argv[-1] == "origin/master":
                 return 0, self.master_sha + "\n"
+            if argv[-1].endswith("^"):
+                return 0, self.pr_parent + "\n"
             return 0, "0123456789abcdef\n"
         if argv[:2] == ["git", "show"]:
             return 0, "{}"
         if argv[:2] == ["gh", "pr"] and argv[2] == "list":
+            if self.open_pr is not None and any("number,headRefOid" in part for part in argv):
+                return 0, self.open_pr
             return 0, self.existing_pr
+        if argv[:2] == ["gh", "pr"] and argv[2] == "checks":
+            return (0, self.checks) if self.checks is not None else (1, "gh: not authenticated\n")
+        if argv[:2] == ["gh", "pr"] and argv[2] == "close":
+            return 0, ""
         if argv[:2] == ["gh", "pr"] and argv[2] == "create":
             return self.pr_create
         return 0, ""
@@ -154,6 +169,51 @@ class PublishTest(unittest.TestCase):
         self.assertEqual(shell.ran("gh", "pr", "create"), [], "a second PR is the bug this guards")
         self.assertEqual(len(shell.ran("gh", "pr", "comment")), 1)
         self.assertTrue(any(note.startswith("updated PR #41") for note in notes), notes)
+
+    def test_an_open_cut_master_has_not_overtaken_is_not_superseded(self):
+        """The race that turned six merges into six hours: a cut is not published over a gate.
+
+        The pull request's `busty` run is keyed on the ref, so the cut that arrives while
+        the previous gate is still queued *cancels* it — measured on #1390 on 18 Dec, whose
+        three cuts each evicted the gate before it, so the head a person was asked to merge
+        carried no `selftest` row and merged with the required checks pending. While master
+        has not moved the record says nothing the open cut does not, so nothing is published.
+        """
+        shell = Shell(push_master=(1, "GH006"),
+                      open_pr='[{"number": 1390, "headRefOid": "aaaabbbbccccddddeeee"}]',
+                      checks='[{"name": "selftest", "state": "PENDING"}, {"name": "build", "state": "SUCCESS"}]',
+                      pr_parent="fedcba9876543210")
+        code, notes = self.run_publish(shell)
+        self.assertEqual(code, 0, notes)
+        self.assertEqual(shell.pushed("capy/derive"), [], "a gated cut was superseded by this run")
+        self.assertEqual(shell.ran("gh", "pr", "create"), [])
+        self.assertEqual(shell.ran("gh", "pr", "close"), [])
+        self.assertTrue(any(note.startswith("PR #1390 is the record's target") for note in notes), notes)
+        self.assertTrue(any("selftest PENDING" in note for note in notes),
+                        "the line has to say what the gate on that head has done: %s" % notes)
+
+    def test_an_open_cut_master_has_overtaken_is_closed_before_the_new_one(self):
+        """A cut describing a tree nobody is on is not a target: it is closed first."""
+        shell = Shell(push_master=(1, "GH006"),
+                      open_pr='[{"number": 1390, "headRefOid": "aaaabbbbccccddddeeee"}]',
+                      pr_parent="0000000000000000")
+        code, notes = self.run_publish(shell)
+        self.assertEqual(code, 0, notes)
+        closes = shell.ran("gh", "pr", "close")
+        self.assertEqual(len(closes), 1, shell.calls)
+        self.assertIn("1390", closes[0])
+        self.assertTrue(any(note.startswith("closed PR #1390") for note in notes), notes)
+        self.assertEqual(len(shell.pushed("capy/derive", force=True)), 1,
+                         "the new cut is the target once the old one is closed")
+        self.assertEqual(len(shell.ran("gh", "pr", "create")), 1)
+
+    def test_a_state_it_cannot_read_does_not_withhold_the_cut(self):
+        """No `gh`, no token, no JSON: publishing is the safer failure, not skipping."""
+        shell = Shell(push_master=(1, "GH006"), open_pr="not json at all\n")
+        code, notes = self.run_publish(shell)
+        self.assertEqual(code, 0, notes)
+        self.assertEqual(len(shell.pushed("capy/derive", force=True)), 1)
+        self.assertEqual(len(shell.ran("gh", "pr", "create")), 1)
 
     def test_the_branch_is_based_on_the_tree_that_was_measured(self):
         """The base of the writer's branch is the commit it measured, not its own last tip.
