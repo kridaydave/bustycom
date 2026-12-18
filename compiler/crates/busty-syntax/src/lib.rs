@@ -2472,6 +2472,11 @@ impl Default for FmtSpec {
 pub struct PlaceTree {
     pub base: String,
     pub base_span: Span,
+    /// Written type arguments on the base: `f::<u8> = 4`. A place is storage and
+    /// an instantiation of a function is not, so the door that writes refuses
+    /// them, with rustc's `E0109`. The tree keeps them rather than dropping them
+    /// at the name, which is what let the write door accept the program.
+    pub type_args: Vec<TySrc>,
     /// Leading `*`s: `*b = v` writes the value `b` points at, and `(*b).x` its
     /// field. A box and a reference both dereference this way.
     pub derefs: u32,
@@ -9042,15 +9047,28 @@ fn place_tree<S: SpanSource>(expr: &syn::Expr, lines: &S, file: FileId) -> Optio
     }
     loop {
         match cursor {
-            syn::Expr::Path(path)
-                if path.qself.is_none()
-                    && path.path.segments.len() == 1
-                    && matches!(path.path.segments[0].arguments, syn::PathArguments::None) =>
-            {
+            syn::Expr::Path(path) if path.qself.is_none() && path.path.segments.len() == 1 => {
+                // Written type arguments are kept, not dropped: `f::<u8> = 4` is a
+                // place this layer reads and the write door refuses (rustc's
+                // `E0109`). Reading past them is what let the write door accept it.
+                let mut type_args: Vec<TySrc> = Vec::new();
+                match &path.path.segments[0].arguments {
+                    syn::PathArguments::None => {}
+                    syn::PathArguments::AngleBracketed(written) => {
+                        for arg in &written.args {
+                            match arg {
+                                syn::GenericArgument::Lifetime(_) => {}
+                                _ => type_args.push(generic_arg_src(arg, None)?),
+                            }
+                        }
+                    }
+                    _ => return None,
+                }
                 fields.reverse();
                 return Some(PlaceTree {
                     base: path.path.segments[0].ident.to_string(),
                     base_span: lines.span_of(path.span(), file),
+                    type_args,
                     derefs,
                     fields,
                     span: lines.span_of(expr.span(), file),
