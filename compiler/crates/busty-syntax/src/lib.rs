@@ -15039,7 +15039,11 @@ mod tests {
             // `*p` parses now: the checker lowers a dereference as a place read,
             // so the tree carries the operator rather than a named refusal.
             ("fn main() { let x = *p; }", "Unary(Deref"),
-            ("fn main() { let p = 1; let y = &raw const p; }", "a raw borrow (`&raw"),
+            // `&raw const p` / `&raw mut p` parse now, as the tree
+            // `ptr::addr_of!` already built: rustc's raw borrow is the address
+            // of a place without a reference in between, so the tree carries
+            // the operator rather than a named refusal.
+            ("fn main() { let p = 1; let y = &raw const p; }", "AddrOfRaw"),
             // `for (k, v) in …` and `for (a, b, c) in …` both parse now: a `for`
             // head is a pattern and the checker is what holds it to the item.
             ("fn main() { let x = -1i8; }", ""),
