@@ -1,7 +1,7 @@
 // kind = "pass"
 // stdout = "alpha\n"
 // exit = 0
-//
+// ---
 // The passing end of the scale beside
 // `display_forwarding_over_a_boxed_string_three_impls.rs`: one `Display` impl
 // over a `Box<String>` compiled on master `5269f4a4`, where the same crate with

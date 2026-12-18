@@ -1,7 +1,7 @@
 // kind = "pass"
 // stdout = "alpha\nbeta:2\ngamma:3\n"
 // exit = 0
-//
+// ---
 // Three `Display` impls over `Box<String>` in one crate, each forwarding to the
 // text its box owns. Every one of them is a shape the corpus already carries
 // alone, and every one alone compiles: what this file pins is the *count*.
