@@ -11512,15 +11512,26 @@ self.is_place(base)
             // An applied type (`Wrap<i64>` still open at the comparison) reads
             // as its template with its arguments, the instance def's shape:
             // comparable exactly when both sides name the same instantiation.
-            _ => match (self.comparison_shape(left), self.comparison_shape(right)) {
-                (Some((ldef, largs)), Some((rdef, rargs))) => {
-                    (ldef == rdef
-                        && largs.len() == rargs.len()
-                        && largs.iter().zip(rargs.iter()).all(|(a, b)| self.representative(*a) == self.representative(*b)))
-                        || self.operand_impl_exists(left, right)
+            // A pair of two *different* shapes is still compared by one side's own
+            // impl when it declares one: `impl PartialEq<&str> for Id` is
+            // `id == "port"`, exactly as `impl PartialEq<Mask> for Flag` is
+            // `flag == mask`. Text is the pair the shape test cannot see at all — a
+            // `&str` names no template — so without asking the impl here the text
+            // branch refused a program rustc runs, and clap_builder writes this
+            // shape on seven lines (`arg.get_id() == ""`, `sc.get_name() == "help"`).
+            _ => {
+                if self.operand_impl_exists(left, right) {
+                    return true;
                 }
-                _ => false,
-            },
+                match (self.comparison_shape(left), self.comparison_shape(right)) {
+                    (Some((ldef, largs)), Some((rdef, rargs))) => {
+                        ldef == rdef
+                            && largs.len() == rargs.len()
+                            && largs.iter().zip(rargs.iter()).all(|(a, b)| self.representative(*a) == self.representative(*b))
+                    }
+                    _ => false,
+                }
+            }
         }
     }
 
@@ -11963,8 +11974,28 @@ self.is_place(base)
         // (`Wrap<i64>` open at the comparison) keeps its arguments into the
         // lookup and the borrow, where the instance def alone would lose the
         // template its generic impl is keyed on.
+        // Which `str` the *operand* selects, where a text operand is one: `str` and
+        // `&str` are one `Ty`, so `impl PartialEq<str> for T` and
+        // `impl PartialEq<&str> for T` are told apart only by the record of which
+        // spelling each header wrote, and rustc picks by the operand —
+        // `t == "x"` is `PartialEq<&str>`, and `&t == "x"` is its blanket over
+        // `PartialEq<str>` (clap_builder's `Str` and `Id` write both).
+        let mut operand_str: Option<bool> = None;
         let (subject, borrowed) = match (left_ty, right_ty) {
             (Ty::Adt(a), Ty::Adt(b)) if a == b => (Ty::Adt(a), Ty::Ref { def: a, mutable: false }),
+            // A value compared with text: its own `impl PartialEq<&str>`, which is
+            // the operand's spelling — the `&str` it was written as.
+            (Ty::Adt(a), Ty::Str) => {
+                operand_str = Some(false);
+                (Ty::Adt(a), Ty::Ref { def: a, mutable: false })
+            }
+            // A reference compared with text is rustc's blanket
+            // `impl<A: ?Sized, B: ?Sized> PartialEq<&B> for &A`: the pointee's own
+            // `impl PartialEq<str>`, read through the reference the left already is.
+            (Ty::Ref { def: a, mutable: false }, Ty::Str) => {
+                operand_str = Some(true);
+                (Ty::Adt(a), Ty::Ref { def: a, mutable: false })
+            }
             // A right operand of another type — `impl PartialEq<Mask> for Flag` —
             // leaves the subject the left side's own shape; the argument is
             // borrowed as that impl declares it, below.
@@ -12026,7 +12057,7 @@ self.is_place(base)
                     Ty::AppRef { app, .. } => Ty::App(app),
                     other => other,
                 };
-                self.res.impl_method_for_operand(subject, trait_def, method, operand)
+                self.res.impl_method_for_operand_written(subject, trait_def, method, operand, operand_str)
             })
             .and_then(|(callee, inst)| self.res.method_by_def(callee).map(|row| (row.clone(), inst)));
         let Some((found, inst)) = found else {
