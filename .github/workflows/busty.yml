@@ -2282,8 +2282,9 @@ jobs:
         # measurement that did not happen too, and it is red on purpose: a green check
         # over a busy-host row is a merge block clearing on a number the crew rules
         # forbid quoting, so the lane asks for a re-run instead. 7 (the binary is older
-        # than the tree) is red for the same reason: the row is about a compiler this
-        # checkout did not produce, so a re-run is the answer. Any other code is this
+        # than the tree, or the artifact carries no freshness reading at all) is red for
+        # the same reason: the row is about a compiler this checkout did not produce, so
+        # a re-run is the answer. Any other code is this
         # job's own bug. `memory/bar` is inside the `memory/` upload below ('Keep the
         # peaks'), so a red bar can be read without re-running anything.
         #
@@ -2364,7 +2365,7 @@ jobs:
             # compiler this checkout did not produce. The step above already built it: a
             # red here means that build handed back a stale binary, or that the build
             # step was skipped, and either is a defect in the job rather than in the tree.
-            7) echo "::error::the compiler is older than this tree, so the row describes a different compiler -- rebuild and re-run; see memory/bar/report.txt" ; exit 7 ;;
+            7) echo "::error::the row cannot be shown to be about a build of this tree -- either the compiler is older than this tree, or the artifact carries no freshness reading at all -- so it describes a different compiler; rebuild and re-run; see memory/bar/report.txt" ; exit 7 ;;
             *) echo "::error::check_bar.py exited $code, which is this job's own fault" ; exit "$code" ;;
           esac
 

@@ -49,11 +49,18 @@ def _row(name="bin:hello", own=13.26, tree=7.04, own_reps=5, status="measured",
 
 
 def _payload(rows, cpu="AMD EPYC 9V74 80-Core Processor", noise="quiet"):
+    # `stale: False` and a `head_sha` sit on every fixture because they are now what a
+    # row has to carry to be judged at all: freshness is read out of the artifact, and a
+    # missing field is no longer read as "fresh"; and a row that names no tree is not
+    # publishable.
     return {"ok": True, "reps": 5, "warmup": 1, "rows": rows,
             "host": {"hostname": "here", "kernel": "6.1.0", "cpu": cpu,
                      "noise": {"level": noise,
                                "can_claim_differences": noise == "quiet"}},
-            "bustc": {"path": "/nonexistent/bustc", "md5": "06c927c578a39408938571d341f72e52"},
+            "bustc": {"path": "/nonexistent/bustc", "md5": "06c927c578a39408938571d341f72e52",
+                      "stale": False, "written": "2026-12-18T05:00:00Z",
+                      "newest_source": "2026-12-18T04:00:00Z"},
+            "head_sha": "89968ab60c1f4e5b8f2a1d3c9e7b6a5d4c3b2a19", "head_dirty": False,
             "rustc": {"vV": "rustc 1.96.1 (31fca3adb 2026-06-26)\n"}}
 
 
@@ -1048,11 +1055,31 @@ class TheBinaryIsThisTreesBinary(unittest.TestCase):
         payload["bustc"]["stale"] = False
         self.assertTrue(check_bar.judge(payload)["ok"])
 
-    def test_an_artifact_with_no_identity_is_not_treated_as_stale(self):
-        # Older artifacts carry no identity at all; the provenance check names the md5,
-        # and inventing staleness from an absence would fail rows nobody can rebuild.
-        verdict = check_bar.judge(_payload([_row(own=10.81)]))
-        self.assertTrue(verdict["ok"])
+    def test_an_artifact_with_no_freshness_reading_is_not_judged(self):
+        # This test used to assert the opposite, and it was this file's own statement of
+        # the defect: "inventing staleness from an absence would fail rows nobody can
+        # rebuild". The artifacts it protected are exactly the ones the check was written
+        # for -- every row measured before 15 Dec -- so the field's absence skipped its
+        # target and `--artifact` exited 0 over a row 464 commits old. An artifact that
+        # says nothing about which compiler it measured is not a row about this tree.
+        payload = _payload([_row(own=12.0)])
+        payload["bustc"] = {"path": "/x/compiler/target/release/bustc",
+                            "md5": "443bca104c8176a9a53c309457b829ad"}
+        verdict = check_bar.judge(payload)
+        self.assertFalse(verdict["ok"], "an artifact of unknown age was priced")
+        self.assertTrue(verdict.get("unmeasured_binary"))
+        message = " ".join(verdict["problems"])
+        self.assertIn("freshness unknown", message)
+        self.assertIn("Re-measure", message)
+        self.assertEqual(check_bar._report(False, verdict["problems"], False, dict(verdict)), 7)
+
+    def test_a_row_that_names_no_tree_is_not_publishable(self):
+        payload = _payload([_row(own=10.81)])
+        payload.pop("head_sha")
+        verdict = check_bar.judge(payload)
+        self.assertFalse(verdict["ok"], "a row that named no tree was published")
+        self.assertIn("head_sha", " ".join(verdict["problems"]))
+        self.assertEqual(check_bar._report(False, verdict["problems"], False, dict(verdict)), 5)
 
     def test_the_lane_goes_red_on_a_stale_binary(self):
         with open(TheWiring.WORKFLOW) as f:
