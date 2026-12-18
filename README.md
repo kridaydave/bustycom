@@ -181,10 +181,10 @@ each exits or is killed with. A case that busty refuses under `BUSTY002`, the co
 implemented yet, is counted `refused`: a result, not a failure. A `pass` case that busty compiles
 into a different program, crashes on, or refuses under any other code — `BUSTY001` and a compiler
 error code included — is `failed`, a bug; an `error` case is the one place a refusal is a pass,
-because rejection is what it asks for. Of 2402 cases, 2300 pass, 102 are refusals and 0 fail. The
+because rejection is what it asks for. Of 2410 cases, 2300 pass, 110 are refusals and 0 fail. The
 2300 passes are of two kinds: 1795 are programs that wrote the bytes rustc's binary wrote, and 505
 are invalid programs both compilers refused with the same code — a refusal is never counted as a
-pass of a program that must run. The floor is a minimum of 2300 cases passing of 2402 cases in the
+pass of a program that must run. The floor is a minimum of 2300 cases passing of 2410 cases in the
 corpus, and this run sits 0 pass and 0 cases above those rungs; the corpus cannot shrink, and the
 scheduled writer raises the rungs to what master measures, so a branch that adds a case states no
 count and edits no line of the floor.
@@ -195,7 +195,7 @@ count and edits no line of the floor.
 | borrow | 6 | 6 | 0 | 0 |
 | box | 4 | 4 | 0 | 0 |
 | bytes | 12 | 12 | 0 | 0 |
-| collections | 33 | 29 | 4 | 0 |
+| collections | 41 | 29 | 12 | 0 |
 | crate | 274 | 260 | 14 | 0 |
 | errors | 303 | 287 | 16 | 0 |
 | expr | 525 | 505 | 20 | 0 |
@@ -216,9 +216,9 @@ count and edits no line of the floor.
 | unions | 4 | 4 | 0 | 0 |
 | unsafe | 56 | 55 | 1 | 0 |
 | vec | 82 | 77 | 5 | 0 |
-| **total** | **2402** | **2300** | **102** | **0** |
+| **total** | **2410** | **2300** | **110** | **0** |
 
-The corpus is `conformance/corpus` at sha256 `86f38162deb18b49`, 2402 cases — one file each, or a
+The corpus is `conformance/corpus` at sha256 `cb5bc80cb899257c`, 2410 cases — one file each, or a
 directory of files for a crate with modules: a header naming the behaviour the case demands, then
 the source. This scoreboard was written with `bustc` (which answers `rustc 1.99.0 (busty compiler
 0.1.0)`) against `rustc 1.100.1 (20ddd0171 2026-11-25)`; the gate re-derives every case against
