@@ -1092,6 +1092,15 @@ jobs:
     # is red, the summary names the sha that superseded it and the lanes that did not run,
     # and the run list says "this landing was not verified" instead of a green tick.
     #
+    # `cancelled` was the same hole in a different conclusion, and it stayed open after the
+    # stand-down was closed: a cancelled `build` exited 0 as though a red build had already
+    # reddened the run, and `cancelled` sat in every accepted set as though it had reported
+    # a verdict. It is neither. Nothing failed, so the run is not red; nothing reported, so
+    # it is not green; and the lanes behind a cancelled build are `skipped`, so the aggregate
+    # said `success` over a gate that never ran — measured twice on 17 Dec. A cancelled
+    # required lane now fails this job by name, on every event, and `cancelled` is no longer
+    # one of the conclusions this job calls a verdict.
+    #
     # The evidence is read from two places on purpose. `needs` reports what the workflow's
     # graph implies; the run's own job list, from the API, reports what this run actually
     # contains. A lane renamed, removed, or resolved away by a matrix is `skipped` in the
@@ -1122,13 +1131,30 @@ jobs:
           # because it may skip by declaration, which the block below reads together with the
           # declaration itself; these two are the trunk's own gate on every event.
           must='build selftest'
-          if [ "$LANE_BUILD" = "failure" ] || [ "$LANE_BUILD" = "cancelled" ]; then
-            echo "the build did not pass ($LANE_BUILD): the run is already red for a real reason, and the lanes behind a red build are skipped by design rather than by accident"
+          # A `failure` is already this run's own red: the lanes behind it are skipped by
+          # design, the run's conclusion says `failure`, and there is nothing left for this
+          # job to add. `cancelled` is the opposite and was the hole — nothing failed, so the
+          # run is not red, and nothing reported, so it is not green either. Exiting 0 over a
+          # cancelled build hands a reader a green aggregate over a gate that never ran,
+          # which is the one thing this job exists to prevent; it read `success` over a
+          # cancelled `build` and `selftest` twice on 17 Dec. So it falls through to `cancelled`
+          # below, which fails the run and names the lane.
+          if [ "$LANE_BUILD" = "failure" ]; then
+            echo "the build failed: the run is already red for a real reason, and the lanes behind a red build are skipped by design rather than by accident"
             exit 0
           fi
           bad=''
-          case "$LANE_BUILD" in success|failure|cancelled) ;; *) bad="$bad build=$LANE_BUILD" ;; esac
-          case "$LANE_SELFTEST" in success|failure|cancelled) ;; *) bad="$bad selftest=$LANE_SELFTEST" ;; esac
+          cancelled=''
+          case "$LANE_BUILD" in
+            success|failure) ;;
+            cancelled) cancelled="$cancelled build" ;;
+            *) bad="$bad build=$LANE_BUILD" ;;
+          esac
+          case "$LANE_SELFTEST" in
+            success|failure) ;;
+            cancelled) cancelled="$cancelled selftest" ;;
+            *) bad="$bad selftest=$LANE_SELFTEST" ;;
+          esac
           # `memory` is a nightly's lane: it is off a landing by design and required everywhere else.
           #
           # A `skipped` memory is a pass only when `build` declared it: the lane is scoped to
@@ -1136,6 +1162,11 @@ jobs:
           # behind it is the failure this job exists for — so the two are read together and
           # the declared one is printed rather than swallowed. `peak` empty (a build that
           # produced no decision, a re-run of an old attempt) lands in the fail branch.
+          # A cancelled `memory` is not the landing's exemption and not a skip by
+          # declaration: it measured nothing, on any event, so it is named on all of them.
+          if [ "$LANE_MEMORY" = "cancelled" ]; then
+            cancelled="$cancelled memory"
+          fi
           if [ "$EVENT_NAME" != "push" ]; then
             case "$LANE_MEMORY" in
               success|failure|cancelled) ;;
@@ -1177,13 +1208,37 @@ jobs:
           else
             for lane in $must; do
               case " $bad " in *" $lane="*) continue ;; esac
+              case " $cancelled " in *" $lane "*) continue ;; esac
               got="$(printf '%s\n' "$jobs" | awk -F= -v n="$lane" '$1 == n { c = $2 } END { print c }')"
               case "${got:-}" in
-                success|failure|cancelled) ;;
+                success|failure) ;;
+                cancelled) cancelled="$cancelled $lane" ;;
                 '') bad="$bad $lane=absent" ;;
                 *) bad="$bad $lane=$got" ;;
               esac
             done
+          fi
+          if [ -n "$cancelled" ]; then
+            # The third conclusion, and the only one neither branch below owns: nothing
+            # failed, so the run is not red, and nothing reported, so it is not green. The
+            # lanes behind it are `skipped` rather than failed, so a cancelled `build` leaves
+            # an aggregate that says `success` over a gate that never ran — the one thing
+            # this job exists to prevent. The lane is named here, in the error and in the
+            # summary, because the repair depends on which one stopped: a cancelled `build`
+            # needs a new run, and a cancelled `selftest` did not measure the tree either.
+            echo "::error::a required lane was cancelled:$cancelled. A cancelled check is not a pass and not a red, and the aggregate must not report one over the other: this run measured nothing it is claiming to have measured.${bad:+ Lanes that never reported at all:$bad}"
+            {
+              echo "### a required lane was cancelled"
+              echo ""
+              echo "Cancelled:$cancelled"
+              if [ -n "$bad" ]; then
+                echo ""
+                echo "Never reported:$bad"
+              fi
+              echo ""
+              echo "A cancelled job is neither a pass nor a red: the lanes behind it are \`skipped\`, not failed, so without this branch this run concludes \`success\` over a gate that never ran. Re-run the lane that was cancelled — a cancelled \`build\` takes \`selftest\` with it, so the two are repaired together — and read the re-run's conclusion, not this one."
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 1
           fi
           if [ -n "$bad" ]; then
             # Two different failures share this one verdict. A lane that vanished is a
