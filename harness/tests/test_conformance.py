@@ -1327,6 +1327,27 @@ class GateTest(unittest.TestCase):
         self.assertIn("the 2 cases the record does not name are measured and no rule holds them", joined, problems)
         self.assertIn("this head is the revision the writer records", joined, problems)
 
+    def test_the_master_red_says_whose_it_is_and_names_the_open_record(self):
+        """The trunk's `record_covers_corpus` red is the writer's, and it says so.
+
+        On 18 Dec this sentence was six cases and six hours, and three threads went
+        looking for the defect in their own diffs because nothing in it said that a
+        change set cannot produce this red. The pull request that carries the repair is
+        named when one is open, and the branch when none is.
+        """
+        live = self.artifact([self.row("a"), self.row("b"), self.row("c")])
+        committed = self.artifact([self.row("a")])
+        floor = self.floor(committed)
+        with_pr = conformance.gate(live, committed, floor, fresh=False, on_master=True,
+                                   writer="#1390 on `f0074ce6a`")
+        joined = "\n".join(with_pr)
+        self.assertIn("This is the record's red and not this change set's", joined, with_pr)
+        self.assertIn("reads them as `unrecorded`, which no rule here fails", joined, with_pr)
+        self.assertIn("open at #1390 on `f0074ce6a`", joined, with_pr)
+        without = "\n".join(conformance.gate(live, committed, floor, fresh=False, on_master=True))
+        self.assertIn("No record pull request is open", without)
+        self.assertIn("gh pr list --head capy/derive --state open", without)
+
     def test_a_record_that_names_a_case_the_corpus_lost_fails_the_gate(self):
         live = self.artifact([self.row("a")])
         committed = self.artifact([self.row("a"), self.row("b")])
