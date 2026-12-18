@@ -1,0 +1,13 @@
+[package]
+name = "unsafe_fn_across_crates_inside_a_block"
+version = "0.0.0"
+edition = "2024"
+
+[[bin]]
+name = "unsafe_fn_across_crates_inside_a_block"
+path = "main.rs"
+
+[dependencies]
+helper = { path = "helper" }
+
+[workspace]

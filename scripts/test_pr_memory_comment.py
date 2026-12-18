@@ -110,6 +110,23 @@ class Rendering(unittest.TestCase):
         self.assertIn("20.0 MB", body)
         self.assertIn("11.00x", body)
 
+    def test_the_row_names_the_tree_it_was_taken_on(self):
+        payload = _payload([_row()])
+        payload["head_sha"] = "89968ab60c1f4e5b8f2a1d3c9e7b6a5d4c3b2a19"
+        payload["head_dirty"] = False
+        body = self.render(payload)
+        self.assertIn("89968ab60c1f", body, "the published row names no tree")
+        self.assertNotIn("moved past it", body)
+
+    def test_a_dirty_tree_is_said_in_the_same_line(self):
+        payload = _payload([_row()])
+        payload["head_sha"] = "89968ab60c1f4e5b8f2a1d3c9e7b6a5d4c3b2a19"
+        payload["head_dirty"] = True
+        self.assertIn("moved past it", self.render(payload))
+
+    def test_an_artifact_from_before_the_field_names_no_tree_and_invents_none(self):
+        self.assertNotIn("taken on tree", self.render(_payload([_row()])))
+
     def test_the_row_names_the_binary_rustc_and_both_input_digests(self):
         body = self.render(_payload([_row()]))
         self.assertIn("06c927c578a39408938571d341f72e52", body)

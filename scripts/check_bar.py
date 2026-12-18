@@ -579,6 +579,8 @@ def _provenance_problems(payload):
         missing.append("its reference compiler (no `rustc.vV`)")
     if not ((payload.get("bustc") or {}).get("md5")):
         missing.append("the binary it measured (no `bustc.md5`)")
+    if not payload.get("head_sha"):
+        missing.append("the tree it was taken from (no `head_sha`)")
     if not payload.get("reps"):
         missing.append("its sample size (`reps` is 0 or absent)")
     if not ((payload.get("host") or {}).get("hostname")):
@@ -744,6 +746,18 @@ def _binary_problems(payload):
     object, so it is its own code (7) with the fix in the message: rebuild, re-run.
     """
     bustc = (payload or {}).get("bustc") or {}
+    if "stale" not in bustc:
+        # Fail closed. The check was added on 15 Dec to catch artifacts measured on a
+        # binary this checkout did not build, and every artifact it would have caught
+        # was written before the field existed -- so it skipped exactly its target and
+        # `--artifact` went on exiting 0 over a row 464 commits old. A missing field is
+        # not "fresh": nothing in the artifact says which compiler it measured, and a
+        # row about an unnamed compiler is not a row about this tree.
+        return ("freshness unknown: %s carries no `stale` field, so nothing in this "
+                "artifact says the binary it measured is one this tree builds -- every "
+                "row written before that field existed is in this class. Re-measure with "
+                "`scripts/head_to_head.py` and judge the artifact it writes"
+                % (bustc.get("path") or "the compiler"))
     if not bustc.get("stale"):
         return None
     return ("not this tree's compiler: %s was written %s and the newest source under "
@@ -770,12 +784,12 @@ def judge(payload, recorded=None, exempt=None, bar=BAR, against=None):
     exempt = EXEMPT if exempt is None else exempt
     against = against or {}
     rows = (payload or {}).get("rows") or []
-    stale_problem = _binary_problems(payload)
-    if stale_problem:
+    freshness_problem = _binary_problems(payload)
+    if freshness_problem:
         return {"ok": False, "bar": bar, "basis": BASIS, "priced": 0, "skipped": [],
                 "rows": [], "not_covered": {}, "undecided": [], "refused_pairs": [],
                 "refused_ends": [], "unmeasured_binary": True,
-                "problems": _provenance_problems(payload) + [stale_problem]}
+                "problems": _provenance_problems(payload) + [freshness_problem]}
     host_problem = _host_problems(payload)
     if host_problem:
         return {"ok": False, "bar": bar, "basis": BASIS, "priced": 0, "skipped": [],
@@ -1451,9 +1465,11 @@ def _summary(ok, problems, extra):
     sees a lane go red needs to know which of those to argue with.
     """
     rows = (extra or {}).get("rows") or []
-    if (extra or {}).get("unmeasured_binary") or any(p.startswith("not this tree's compiler:")
-                                                     for p in (problems or ())):
-        return "not judged: the binary is older than this tree, so nothing was priced"
+    if (extra or {}).get("unmeasured_binary") or any(
+            p.startswith(("not this tree's compiler:", "freshness unknown:"))
+            for p in (problems or ())):
+        return ("not judged: this artifact cannot be shown to be about a build of this "
+                "tree, so nothing was priced")
     if (extra or {}).get("unmeasurable") or any(p.startswith("not measurable:")
                                                 for p in (problems or ())):
         return "not measured: the host was too busy for a bar reading, so nothing was judged"
@@ -1492,8 +1508,9 @@ def _report(ok, problems, text, extra, undecided=()):
                          default=str))
     if ok:
         return 0
-    if (extra or {}).get("unmeasured_binary") or any(p.startswith("not this tree's compiler:")
-                                                     for p in problems):
+    if (extra or {}).get("unmeasured_binary") or any(
+            p.startswith(("not this tree's compiler:", "freshness unknown:"))
+            for p in problems):
         return 7
     if any(p.startswith("not measurable:") for p in problems) or extra.get("unmeasurable"):
         # 6 is the host's answer, not the tree's: nothing was judged, and re-running on a

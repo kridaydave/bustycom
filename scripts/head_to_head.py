@@ -1889,6 +1889,11 @@ def main(argv=None):
         "ok": not problems,
         "error": problems[0] if len(problems) == 1 else (problems or None),
         "measured": summary["claimable"],
+        # The tree this row is about, beside the binary it measured. Until this existed
+        # no memory artifact in this repository named a commit, so a row could be tied
+        # to its tree only by the report that quoted it -- which is why the published
+        # row could not be cited. `check_bar.py` refuses to publish a row without it.
+        **identity.head_record(ROOT),
         # The binary this row is about, and whether the tree holds a source newer than
         # it: `written`, `newest_source` and `stale` come from `harness.core.identity`,
         # the same record the corpus gate names a verdict by. A stale binary is a

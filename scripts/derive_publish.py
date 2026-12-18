@@ -93,6 +93,46 @@ def behind(output):
     return "non-fast-forward" in output or "fetch first" in output
 
 
+def record_target(run, branch=BRANCH):
+    """The writer's open pull request: `(number, head sha)`, or None when there is none.
+
+    None also answers "it could not be read", because the two are decided the same way:
+    a writer that cannot see an open record does what it always did and publishes. `gh`
+    prints JSON on request and the shapes this cares about are two fields; anything else
+    — no `gh`, no token, a rate limit, an answer that is not JSON — is not a reason to
+    withhold a measurement.
+    """
+    code, out = run(["gh", "pr", "list", "--head", branch, "--state", "open",
+                     "--json", "number,headRefOid"])
+    if code != 0:
+        return None
+    try:
+        rows = json.loads(out)
+    except ValueError:
+        return None
+    if not isinstance(rows, list) or not rows or not isinstance(rows[0], dict):
+        return None
+    number, head = rows[0].get("number"), rows[0].get("headRefOid")
+    if not number or not head:
+        return None
+    return str(number), str(head)
+
+
+def concluded(run, number):
+    """What the two required checks have said on a pull request's head, in one line."""
+    code, out = run(["gh", "pr", "checks", str(number), "--json", "name,state"])
+    if code != 0:
+        return "its gate could not be read"
+    try:
+        rows = json.loads(out)
+    except ValueError:
+        return "its gate could not be read"
+    seen = {row.get("name"): row.get("state") for row in rows or [] if isinstance(row, dict)}
+    if not seen:
+        return "no check has reported on its head yet"
+    return ", ".join("%s %s" % (name, seen.get(name, "absent")) for name in ("selftest", "memory"))
+
+
 def restack(run, note, master="master"):
     """Re-apply this run's one commit on the master as it stands; return that base or "".
 
@@ -246,6 +286,47 @@ def publish(run, note, subject=SUBJECT, branch=BRANCH, moved=None, run_url=None,
             os.makedirs(os.path.dirname(target), exist_ok=True)
             with open(target, "w", encoding="utf-8") as f:
                 f.write(body)
+
+        # One landing at a time on the record's own branch.
+        #
+        # A cut is a new head on `capy/derive`, and a head is what a gate is for: the pull
+        # request's `busty` run is keyed on the ref, so the cut that arrives while the
+        # previous gate is still queued *cancels* it. Measured on 18 Dec: #1390's three cuts
+        # each evicted the gate before it, so the head a person was asked to merge carried no
+        # `selftest` row at all and the merge happened with the required checks pending. Six
+        # record pull requests in a row then read as 1 h 29 m to 6 h 54 m of waiting, and it
+        # was a race, not six slow merges.
+        #
+        # So: while master has not moved since the open cut's own tree, this run has nothing
+        # the open pull request does not already say — the record is a function of that tree,
+        # and every run restamps `host` and `measured_at` — and it publishes nothing, which
+        # leaves the gate on that head to finish. When master *has* moved, the open cut
+        # describes a tree nobody is on any more, so it is closed first and this run's cut is
+        # the only target left. Unreadable state (`gh` absent, a token refused, no JSON)
+        # publishes, because a record that cannot be landed is worse than one that is early.
+        target = record_target(run, branch)
+        if target:
+            number, previous = target
+            run(["git", "fetch", "--no-tags", "origin", "master"])
+            run(["git", "fetch", "--no-tags", "origin", branch])
+            base = ""
+            code, out = run(["git", "rev-parse", previous + "^"])
+            if code == 0 and out.strip():
+                base = out.strip().splitlines()[-1]
+            code, out = run(["git", "rev-parse", "origin/master"])
+            master_now = out.strip().splitlines()[-1] if code == 0 and out.strip() else ""
+            if base and master_now and base == master_now:
+                note("PR #%s is the record's target and master has not moved since it was cut: "
+                     "superseding nothing (%s)" % (number, concluded(run, number)))
+                return 0
+            if base and master_now:
+                run(["gh", "pr", "close", str(number), "--comment",
+                     "Superseded: master moved past `%s`, the tree this cut measured, so the next "
+                     "cut on `capy/derive` is the record's only target." % base[:9]])
+                note("closed PR #%s: master moved past the tree it was cut on (%s -> %s), so this "
+                     "run's cut is the only target" % (number, base[:9], master_now[:9]))
+            else:
+                note("PR #%s is open and its base could not be read: publishing alongside it" % number)
 
         code, out = run(["git", "fetch", "origin", branch])
         lease = ""

@@ -1459,9 +1459,39 @@ const char *busty_str_repeat(
     return out;
 }
 
+/* The order of two scalar keys of one width, as `-1`, `0` or `1`: a key is
+ * stored in the host's byte order and the host is little-endian, so `memcmp`
+ * reads the low byte first and calls 256 less than 1. The highest differing
+ * byte decides instead, and a signed key's top byte has its sign bit flipped,
+ * which is a two's-complement value read big-endian: the negative keys sort
+ * below the positive ones, and no key sorts by its remainder.
+ *
+ * This is the one rule for "which of these two scalars is below the other":
+ * `[T] < [T]` over the live elements of two sequences and the sorted table's
+ * keys both answer through it, so one width, `bool` or `char` cannot come to
+ * order one way in a map and another way in a `Vec`. (`Vec::sort` and
+ * `BinaryHeap` do not come here: both compare the loaded elements with the
+ * element type's own `icmp`, which was already a value order.) */
+static int busty_scalar_cmp(const unsigned char *a, const unsigned char *b, size_t width, int is_signed) {
+    for (size_t i = width; i-- > 0;) {
+        unsigned char ua = a[i];
+        unsigned char ub = b[i];
+        if (is_signed && i == width - 1) {
+            ua = (unsigned char)(ua ^ 0x80u);
+            ub = (unsigned char)(ub ^ 0x80u);
+        }
+        if (ua != ub) {
+            return ua < ub ? -1 : 1;
+        }
+    }
+    return 0;
+}
+
 /* One element's equality, by kind — `0` the element's own bytes (a number, a
- * `bool`, a `char`), `1` text (the pair of words a `&str` is and the head of a
- * `String`), `2` an `f64` and `3` an `f32`. Floats compare with C's `==`, which
+ * `bool`, a `char`), `0x80` the same for a signed number, `1` text (the pair of
+ * words a `&str` is and the head of a `String`), `2` an `f64` and `3` an `f32`.
+ * A signed number's bytes are its value's here too: two integers are equal
+ * exactly when their bytes are. Floats compare with C's `==`, which
  * is IEEE's: a `NaN` is unequal to itself and the two zeroes are equal, exactly
  * as rustc's `PartialEq` is.
  *
@@ -1532,8 +1562,10 @@ int busty_vec_eq(
  * in the pair, which is rustc's `None` from `partial_cmp` and makes every one of
  * the four operators false rather than inventing a direction. Text compares by
  * `memcmp` over the shorter run and then by length, exactly as `str`'s own order
- * does; the numbers, `bool` and `char` compare as their bytes in the machine's
- * order, which is the order `Ord` gives them.
+ * does; the numbers, `bool` and `char` compare by `busty_scalar_cmp`, which is
+ * the value's order rather than its bytes' — reading the low byte first called
+ * `256` less than `1` on this little-endian host, in `[u32] < [u32]` and in every
+ * one of the four operators over a `Vec`.
  *
  * This is the one rule for "which of these two elements is below the other":
  * `[T] < [T]` walks its buffers with it. A second copy in the generated code is
@@ -1586,8 +1618,7 @@ int busty_elem_cmp(const char *ea, const char *eb, size_t stride, size_t kind) {
         }
         return (va == vb) ? 0 : 2;
     }
-    int order = memcmp(ea, eb, stride);
-    return order < 0 ? -1 : (order > 0 ? 1 : 0);
+    return busty_scalar_cmp((const unsigned char *)ea, (const unsigned char *)eb, stride, (kind & 0x80u) != 0);
 }
 
 /* `[T].cmp(&[T])`: rustc's lexicographic order. The elements are compared until
@@ -1860,26 +1891,6 @@ static void busty_btree_release_all(busty_btree *m) {
     }
     m->len = 0;
 }
-static int busty_btree_cmp_scalar(const unsigned char *a, const unsigned char *b, size_t width, int is_signed) {
-    /* The highest differing byte decides, because a scalar is stored in the
-     * host's byte order and the host is little-endian: `memcmp` reads the low
-     * byte first and calls 256 less than 1, which ordered every unsigned key
-     * wider than a byte — and every `char` — by its remainder. The signed arm
-     * is this same walk with the sign bit flipped on the top byte, which is
-     * what makes a negative number sort below a positive one. */
-    for (size_t i = width; i-- > 0;) {
-        unsigned char ua = a[i];
-        unsigned char ub = b[i];
-        if (is_signed && i == width - 1) {
-            ua = (unsigned char)(ua ^ 0x80u);
-            ub = (unsigned char)(ub ^ 0x80u);
-        }
-        if (ua != ub) {
-            return ua < ub ? -1 : 1;
-        }
-    }
-    return 0;
-}
 
 static int busty_btree_cmp(const busty_btree *m, const unsigned char *a, const unsigned char *b) {
     if (m->kind == BUSTY_BTREE_USER) {
@@ -1922,7 +1933,7 @@ static int busty_btree_cmp(const busty_btree *m, const unsigned char *a, const u
     }
     size_t width = m->kind & 0x7fu;
     int is_signed = (m->kind & 0x80u) != 0;
-    return busty_btree_cmp_scalar(a, b, width, is_signed);
+    return busty_scalar_cmp(a, b, width, is_signed);
 }
 
 /* The index of `key`, or of the slot it belongs at, in `*found`. */
