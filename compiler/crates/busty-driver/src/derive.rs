@@ -29,7 +29,7 @@
 //! names the derive and the reason rather than the absence of a proc-macro crate.
 
 use busty_diag::Code;
-use busty_syntax::{ArrayLen, Derive, EnumTree, FieldTree, FieldsStyle, GenericsTree, StructTree, TySrc, VariantTree};
+use busty_syntax::{ArrayLen, BoundTree, Derive, EnumTree, FieldTree, FieldsStyle, GenericsTree, StructTree, TySrc, VariantTree, WhereTarget};
 
 /// One derive this compiler generates itself.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -268,7 +268,7 @@ fn key_markers(shape: &Shape, requested: &[Builtin]) -> String {
 /// declared (`usize` when none was read). The bound is the trait being
 /// derived, for every type parameter, which is the obligation rustc's own
 /// expansion writes.
-fn generics_of(shape: &Shape, trait_name: &str) -> Result<(String, String), Refusal> {
+fn generics_of(shape: &Shape, trait_name: &str) -> Result<(String, String, String), Refusal> {
     let generics = shape.generics();
     if let Some(text) = &generics.unsupported {
         return Err(Refusal::not_built(format!(
@@ -276,7 +276,7 @@ fn generics_of(shape: &Shape, trait_name: &str) -> Result<(String, String), Refu
         )));
     }
     if generics.params.is_empty() {
-        return Ok((String::new(), shape.name().to_owned()));
+        return Ok((String::new(), shape.name().to_owned(), String::new()));
     }
     let mut written: Vec<String> = Vec::with_capacity(generics.params.len());
     let mut args: Vec<String> = Vec::with_capacity(generics.params.len());
@@ -285,11 +285,93 @@ fn generics_of(shape: &Shape, trait_name: &str) -> Result<(String, String), Refu
             let const_ty = param.const_ty.as_ref().map(|ty| ty.spelling()).unwrap_or_else(|| "usize".to_owned());
             written.push(format!("const {}: {const_ty}", param.name));
         } else {
-            written.push(format!("{}: {trait_name}", param.name));
+            // The parameter's **own** bounds are part of the impl's header, not
+            // only the derived trait's: `struct Ranged<T: TryFrom<i64> + Clone>`
+            // names `Ranged<T>` in the impl, and `Ranged<T>` does not exist unless
+            // `T: TryFrom<i64>` holds. Writing only `T: Debug` left the impl
+            // naming a type the declaration refuses — clap_builder's
+            // `RangedI64ValueParser`/`RangedU64ValueParser` (six sites) and its
+            // `E: ValueEnum` parsers (two) were refused exactly there.
+            let mut bounds: Vec<String> =
+                param.bounds.iter().map(bound_text).collect::<Result<Vec<_>, _>>()?.into_iter().filter(|bound| !bound.is_empty()).collect();
+            if !bounds.iter().any(|bound| bound == trait_name) {
+                bounds.push(trait_name.to_owned());
+            }
+            written.push(format!("{}: {}", param.name, bounds.join(" + ")));
         }
         args.push(param.name.clone());
     }
-    Ok((format!("<{}>", written.join(", ")), format!("{}<{}>", shape.name(), args.join(", "))))
+    // A struct's `where` clause constrains the same header: rustc's derive copies
+    // it, and dropping it names a type the declaration refuses just as a dropped
+    // parameter bound does — `struct ChildGraph<T> where T: Sized + PartialEq +
+    // Clone`. A predicate this build cannot spell is refused by name rather than
+    // dropped, because dropping a constraint widens the impl.
+    let mut where_parts: Vec<String> = Vec::new();
+    for pred in &generics.where_preds {
+        let subject = match (&pred.target, &pred.subject) {
+            (WhereTarget::Param(name), _) => name.clone(),
+            (WhereTarget::SelfType, _) => "Self".to_owned(),
+            (_, Some(ty)) => ty.spelling(),
+            _ => {
+                return Err(Refusal::not_built(format!(
+                    "a `#[derive({trait_name})]` on a type whose `where` clause constrains something this build cannot spell"
+                )))
+            }
+        };
+        let mut bounds: Vec<String> =
+            pred.bounds.iter().map(bound_text).collect::<Result<Vec<_>, _>>()?.into_iter().filter(|bound| !bound.is_empty()).collect();
+        where_parts.push(match bounds.len() {
+            0 => continue,
+            1 => format!("{subject}: {}", bounds.remove(0)),
+            _ => format!("{subject}: {}", bounds.join(" + ")),
+        });
+    }
+    let clause = match where_parts.is_empty() {
+        true => String::new(),
+        false => format!(" where {}", where_parts.join(", ")),
+    };
+    // The clause is a third slot, not part of the parameter list: `impl<T: Clone>
+    // Clone for W<T> where T: Clone` puts it after the self type, and the body's
+    // `-> {self_ty}` must not carry it.
+    Ok((format!("<{}>", written.join(", ")), format!("{}<{}>", shape.name(), args.join(", ")), clause))
+}
+
+/// One bound as the impl header writes it. A bound this pass cannot spell is
+/// refused by name: dropping it would widen the generated impl beyond the
+/// declaration's promise.
+fn bound_text(bound: &BoundTree) -> Result<String, Refusal> {
+    Ok(match bound {
+        BoundTree::Trait(name) => name.clone(),
+        BoundTree::Static => "'static".to_owned(),
+        BoundTree::Call { name, params, ret } => {
+            let params: Vec<String> = params.iter().map(|param| param.spelling()).collect();
+            format!("{name}({}) -> {}", params.join(", "), ret.spelling())
+        }
+        BoundTree::Assoc { name, bindings } => {
+            let bindings: Vec<String> = bindings.iter().map(|(field, ty)| format!("{field} = {}", ty.spelling())).collect();
+            format!("{name}<{}>", bindings.join(", "))
+        }
+        BoundTree::Applied { name, args, bindings } => {
+            let mut written: Vec<String> = args.iter().map(|arg| arg.spelling()).collect();
+            written.extend(bindings.iter().map(|(field, ty)| format!("{field} = {}", ty.spelling())));
+            format!("{name}<{}>", written.join(", "))
+        }
+        // `T: 'a` constrains nothing in a build that erases lifetimes, so it is
+        // written nowhere rather than spelled.
+        BoundTree::Lifetime(_) => String::new(),
+        BoundTree::HigherRanked { name, args, bindings } => {
+            let mut written: Vec<String> = args.iter().map(|arg| arg.spelling()).collect();
+            written.extend(bindings.iter().map(|(field, ty)| format!("{field} = {}", ty.spelling())));
+            match written.is_empty() {
+                true => name.clone(),
+                false => format!("{name}<{}>", written.join(", ")),
+            }
+        }
+        BoundTree::Maybe(name) => format!("?{name}"),
+        BoundTree::Unsupported(text) => {
+            return Err(Refusal::not_built(format!("a `#[derive({text})]`-style bound this build cannot spell in an impl header")));
+        }
+    })
 }
 
 /// One field of a struct or variant, as a place on `self` or on `other`.
@@ -455,9 +537,9 @@ where
 /// element. The inner type's own `clone` is what runs, so a `Vec<T>` whose `T` is
 /// not `Clone` is a refusal (`E0277`) rather than a copy of the vector's words.
 fn clone_impl(shape: &Shape) -> Result<String, Refusal> {
-    let (generics, self_ty) = generics_of(shape, "Clone")?;
+    let (generics, self_ty, clause) = generics_of(shape, "Clone")?;
     if let Shape::Enum(enumeration) = shape {
-        return clone_enum(enumeration, &generics, &self_ty);
+        return clone_enum(enumeration, &generics, &self_ty, &clause);
     }
     // A union cannot be built field by field — one field is live and nothing says
     // which — so a clone is the value itself, which is a copy and so needs the
@@ -465,13 +547,13 @@ fn clone_impl(shape: &Shape) -> Result<String, Refusal> {
     // `#[derive(Clone)]` on a union carries.
     if let Shape::Union(_) = shape {
         return Ok(format!(
-            "impl{generics} Clone for {self_ty} {{\n    fn clone(&self) -> {self_ty} {{\n        *self\n    }}\n}}\n"
+            "impl{generics} Clone for {self_ty}{clause} {{\n    fn clone(&self) -> {self_ty} {{\n        *self\n    }}\n}}\n"
         ));
     }
     let exprs = map_fields(shape, |field| clone_value(shape.name(), &field.ty, &place("self", field)))?;
     let body = struct_literal(shape, &exprs)?;
     Ok(format!(
-        "impl{generics} Clone for {self_ty} {{\n    fn clone(&self) -> {self_ty} {{\n        {body}\n    }}\n}}\n"
+        "impl{generics} Clone for {self_ty}{clause} {{\n    fn clone(&self) -> {self_ty} {{\n        {body}\n    }}\n}}\n"
     ))
 }
 
@@ -607,7 +689,7 @@ fn clone_element(holder: &str, ty: &TySrc, place: &str) -> Result<String, Refusa
 }
 
 /// An enum's `Clone`: a `match` over the variants, each payload cloned in place.
-fn clone_enum(enumeration: &EnumTree, generics: &str, self_ty: &str) -> Result<String, Refusal> {
+fn clone_enum(enumeration: &EnumTree, generics: &str, self_ty: &str, clause: &str) -> Result<String, Refusal> {
     let mut arms = Vec::new();
     for variant in &enumeration.variants {
         let mut binds = Vec::new();
@@ -629,7 +711,7 @@ fn clone_enum(enumeration: &EnumTree, generics: &str, self_ty: &str) -> Result<S
         arms.push(format!("            {pattern} => {value},"));
     }
     Ok(format!(
-        "impl{generics} Clone for {self_ty} {{\n    fn clone(&self) -> {self_ty} {{\n        match self {{\n{}\n        }}\n    }}\n}}\n",
+        "impl{generics} Clone for {self_ty}{clause} {{\n    fn clone(&self) -> {self_ty} {{\n        match self {{\n{}\n        }}\n    }}\n}}\n",
         arms.join("\n")
     ))
 }
@@ -719,18 +801,18 @@ fn clone_binding(ty: &TySrc, bind: &str, variant: &busty_syntax::VariantTree) ->
 /// `Copy` struct is copyable here, and a `String` field is not. A derive cannot
 /// answer that question itself: it runs before any impl is registered.
 fn copy_impl(shape: &Shape) -> Result<String, Refusal> {
-    let (generics, self_ty) = generics_of(shape, "Copy")?;
-    Ok(format!("impl{generics} Copy for {self_ty} {{}}\n"))
+    let (generics, self_ty, clause) = generics_of(shape, "Copy")?;
+    Ok(format!("impl{generics} Copy for {self_ty}{clause} {{}}\n"))
 }
 
 /// `impl PartialEq for S { fn eq(&self, other: &S) -> bool { … } }`: every field
 /// compared in declaration order, answering `false` at the first difference, and
 /// for an enum the variant pair first.
 fn partial_eq_impl(shape: &Shape) -> Result<String, Refusal> {
-    let (generics, self_ty) = generics_of(shape, "PartialEq")?;
+    let (generics, self_ty, clause) = generics_of(shape, "PartialEq")?;
     let params: Vec<String> = shape.generics().params.iter().filter(|param| !param.is_const).map(|param| param.name.clone()).collect();
     if let Shape::Enum(enumeration) = shape {
-        return eq_enum(enumeration, &generics, &self_ty, &params);
+        return eq_enum(enumeration, &generics, &self_ty, &params, &clause);
     }
     let mut lines = Vec::new();
     let mut names = Names::default();
@@ -742,7 +824,7 @@ fn partial_eq_impl(shape: &Shape) -> Result<String, Refusal> {
         false => format!("{}\n        true", lines.join("\n")),
     };
     Ok(format!(
-        "impl{generics} PartialEq for {self_ty} {{\n    fn eq(&self, other: &{self_ty}) -> bool {{\n{body}\n    }}\n}}\n"
+        "impl{generics} PartialEq for {self_ty}{clause} {{\n    fn eq(&self, other: &{self_ty}) -> bool {{\n{body}\n    }}\n}}\n"
     ))
 }
 
@@ -962,7 +1044,7 @@ fn comparable(holder: &str, ty: &TySrc, trait_name: &str) -> Result<(), Refusal>
     }
 }
 
-fn eq_enum(enumeration: &EnumTree, generics: &str, self_ty: &str, params: &[String]) -> Result<String, Refusal> {
+fn eq_enum(enumeration: &EnumTree, generics: &str, self_ty: &str, params: &[String], clause: &str) -> Result<String, Refusal> {
     let mut arms = Vec::new();
     let mut names = Names::default();
     for variant in &enumeration.variants {
@@ -1000,7 +1082,7 @@ fn eq_enum(enumeration: &EnumTree, generics: &str, self_ty: &str, params: &[Stri
         ));
     }
     Ok(format!(
-        "impl{generics} PartialEq for {self_ty} {{\n    fn eq(&self, other: &{self_ty}) -> bool {{\n        match self {{\n{}\n        }}\n    }}\n}}\n",
+        "impl{generics} PartialEq for {self_ty}{clause} {{\n    fn eq(&self, other: &{self_ty}) -> bool {{\n        match self {{\n{}\n        }}\n    }}\n}}\n",
         arms.join("\n")
     ))
 }
@@ -1018,7 +1100,7 @@ fn variant_pattern(type_name: &str, variant: &busty_syntax::VariantTree, binds: 
 /// container of one is the same obligation, since `Vec<f64>` is `Eq` only when
 /// `f64` is.
 fn eq_impl(shape: &Shape) -> Result<String, Refusal> {
-    let (generics, self_ty) = generics_of(shape, "Eq")?;
+    let (generics, self_ty, clause) = generics_of(shape, "Eq")?;
     let check = |field: &FieldTree| -> Result<(), Refusal> {
         eq_element_of(shape.name(), &field.ty, &field.describe(), "field")
     };
@@ -1039,7 +1121,7 @@ fn eq_impl(shape: &Shape) -> Result<String, Refusal> {
         // arm is here so the match says so rather than guessing at a field.
         Shape::Union(_) => return Err(Refusal::not_built("a `#[derive(Eq)]` on a union")),
     }
-    Ok(format!("impl{generics} Eq for {self_ty} {{}}\n"))
+    Ok(format!("impl{generics} Eq for {self_ty}{clause} {{}}\n"))
 }
 
 /// The floats inside a field's type, which are what an `Eq` impl cannot carry.
@@ -1065,9 +1147,9 @@ fn eq_element_of(holder: &str, ty: &TySrc, described: &str, what: &str) -> Resul
 /// lexicographic order — the first field that differs decides, and a field reached
 /// only when every field before it is equal.
 fn ord_impl(shape: &Shape) -> Result<String, Refusal> {
-    let (generics, self_ty) = generics_of(shape, "Ord")?;
+    let (generics, self_ty, clause) = generics_of(shape, "Ord")?;
     if let Shape::Enum(enumeration) = shape {
-        return ord_enum(enumeration, &generics, &self_ty);
+        return ord_enum(enumeration, &generics, &self_ty, &clause);
     }
     let mut lines = Vec::new();
     let mut names = Names::default();
@@ -1079,7 +1161,7 @@ fn ord_impl(shape: &Shape) -> Result<String, Refusal> {
         false => format!("{}\n        core::cmp::Ordering::Equal", lines.join("\n")),
     };
     Ok(format!(
-        "impl{generics} Ord for {self_ty} {{\n    fn cmp(&self, other: &{self_ty}) -> core::cmp::Ordering {{\n{body}\n    }}\n}}\n"
+        "impl{generics} Ord for {self_ty}{clause} {{\n    fn cmp(&self, other: &{self_ty}) -> core::cmp::Ordering {{\n{body}\n    }}\n}}\n"
     ))
 }
 
@@ -1206,7 +1288,7 @@ fn ordered(holder: &str, ty: &TySrc, trait_name: &str) -> Result<(), Refusal> {
     }
 }
 
-fn ord_enum(enumeration: &EnumTree, generics: &str, self_ty: &str) -> Result<String, Refusal> {
+fn ord_enum(enumeration: &EnumTree, generics: &str, self_ty: &str, clause: &str) -> Result<String, Refusal> {
     let mut arms = Vec::new();
     let mut names = Names::default();
     for (index, variant) in enumeration.variants.iter().enumerate() {
@@ -1271,7 +1353,7 @@ fn ord_enum(enumeration: &EnumTree, generics: &str, self_ty: &str) -> Result<Str
         ));
     }
     Ok(format!(
-        "impl{generics} Ord for {self_ty} {{\n    fn cmp(&self, other: &{self_ty}) -> core::cmp::Ordering {{\n        match self {{\n{}\n        }}\n    }}\n}}\n",
+        "impl{generics} Ord for {self_ty}{clause} {{\n    fn cmp(&self, other: &{self_ty}) -> core::cmp::Ordering {{\n        match self {{\n{}\n        }}\n    }}\n}}\n",
         arms.join("\n")
     ))
 }
@@ -1281,7 +1363,7 @@ fn ord_enum(enumeration: &EnumTree, generics: &str, self_ty: &str) -> Result<Str
 /// declares, because this build has no `Option<Ordering>` to return `partial_cmp`
 /// in.
 fn partial_ord_impl(shape: &Shape) -> Result<String, Refusal> {
-    let (generics, self_ty) = generics_of(shape, "PartialOrd")?;
+    let (generics, self_ty, clause) = generics_of(shape, "PartialOrd")?;
     let mut lines = Vec::new();
     let mut names = Names::default();
     if let Shape::Struct(_) = shape {
@@ -1289,14 +1371,14 @@ fn partial_ord_impl(shape: &Shape) -> Result<String, Refusal> {
             lt_value(shape.name(), &field.ty, &place("self", field), &place("other", field), &mut lines, 0, &mut names)?;
         }
     } else if let Shape::Enum(enumeration) = shape {
-        return partial_ord_enum(enumeration, &generics, &self_ty);
+        return partial_ord_enum(enumeration, &generics, &self_ty, &clause);
     }
     let less = match lines.is_empty() {
         true => "        false".to_owned(),
         false => format!("{}\n        false", lines.join("\n")),
     };
     Ok(format!(
-        "impl{generics} PartialOrd for {self_ty} {{\n    fn lt(&self, other: &{self_ty}) -> bool {{\n{less}\n    }}\n    fn le(&self, other: &{self_ty}) -> bool {{\n        if other.lt(self) {{ false }} else {{ true }}\n    }}\n    fn gt(&self, other: &{self_ty}) -> bool {{\n        other.lt(self)\n    }}\n    fn ge(&self, other: &{self_ty}) -> bool {{\n        if self.lt(other) {{ false }} else {{ true }}\n    }}\n}}\n"
+        "impl{generics} PartialOrd for {self_ty}{clause} {{\n    fn lt(&self, other: &{self_ty}) -> bool {{\n{less}\n    }}\n    fn le(&self, other: &{self_ty}) -> bool {{\n        if other.lt(self) {{ false }} else {{ true }}\n    }}\n    fn gt(&self, other: &{self_ty}) -> bool {{\n        other.lt(self)\n    }}\n    fn ge(&self, other: &{self_ty}) -> bool {{\n        if self.lt(other) {{ false }} else {{ true }}\n    }}\n}}\n"
     ))
 }
 
@@ -1401,7 +1483,7 @@ fn float_in(ty: &TySrc) -> Option<&'static str> {
     }
 }
 
-fn partial_ord_enum(enumeration: &EnumTree, generics: &str, self_ty: &str) -> Result<String, Refusal> {
+fn partial_ord_enum(enumeration: &EnumTree, generics: &str, self_ty: &str, clause: &str) -> Result<String, Refusal> {
     let mut arms = Vec::new();
     let mut names = Names::default();
     for (index, variant) in enumeration.variants.iter().enumerate() {
@@ -1457,7 +1539,7 @@ fn partial_ord_enum(enumeration: &EnumTree, generics: &str, self_ty: &str) -> Re
         arms.push(format!("            {pattern} => match other {{\n{}\n            }},", inner.join("\n")));
     }
     Ok(format!(
-        "impl{generics} PartialOrd for {self_ty} {{\n    fn lt(&self, other: &{self_ty}) -> bool {{\n        match self {{\n{}\n        }}\n    }}\n    fn le(&self, other: &{self_ty}) -> bool {{\n        if other.lt(self) {{ false }} else {{ true }}\n    }}\n    fn gt(&self, other: &{self_ty}) -> bool {{\n        other.lt(self)\n    }}\n    fn ge(&self, other: &{self_ty}) -> bool {{\n        if self.lt(other) {{ false }} else {{ true }}\n    }}\n}}\n",
+        "impl{generics} PartialOrd for {self_ty}{clause} {{\n    fn lt(&self, other: &{self_ty}) -> bool {{\n        match self {{\n{}\n        }}\n    }}\n    fn le(&self, other: &{self_ty}) -> bool {{\n        if other.lt(self) {{ false }} else {{ true }}\n    }}\n    fn gt(&self, other: &{self_ty}) -> bool {{\n        other.lt(self)\n    }}\n    fn ge(&self, other: &{self_ty}) -> bool {{\n        if self.lt(other) {{ false }} else {{ true }}\n    }}\n}}\n",
         arms.join("\n")
     ))
 }
@@ -1466,10 +1548,10 @@ fn partial_ord_enum(enumeration: &EnumTree, generics: &str, self_ty: &str) -> Re
 /// order, and each field through `{:?}` — which is the impl's own answer for a
 /// nested type.
 fn debug_impl(shape: &Shape) -> Result<String, Refusal> {
-    let (generics, self_ty) = generics_of(shape, "Debug")?;
+    let (generics, self_ty, clause) = generics_of(shape, "Debug")?;
     let body = debug_body(shape)?;
     Ok(format!(
-        "impl{generics} core::fmt::Debug for {self_ty} {{\n    fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result {{\n{body}\n        core::fmt::Result::Ok(())\n    }}\n}}\n"
+        "impl{generics} core::fmt::Debug for {self_ty}{clause} {{\n    fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result {{\n{body}\n        core::fmt::Result::Ok(())\n    }}\n}}\n"
     ))
 }
 
@@ -1777,7 +1859,7 @@ fn debug_value(
 /// The mark is the whole answer — rustc reads no field of the default variant and
 /// asks for none — so the rules here are the two rustc applies to the mark itself:
 /// exactly one variant carries it, and that variant is a unit one.
-fn enum_default_impl(enumeration: &EnumTree, generics: &str, self_ty: &str) -> Result<String, Refusal> {
+fn enum_default_impl(enumeration: &EnumTree, generics: &str, self_ty: &str, clause: &str) -> Result<String, Refusal> {
     let mut marked: Option<&VariantTree> = None;
     for variant in &enumeration.variants {
         if !variant.default {
@@ -1818,21 +1900,21 @@ fn enum_default_impl(enumeration: &EnumTree, generics: &str, self_ty: &str) -> R
     // chained`. rustc resolves the variant through the enum's own name and infers
     // the arguments from the impl's return type, which is the same spelling here.
     Ok(format!(
-        "impl{generics} Default for {self_ty} {{\n    fn default() -> {self_ty} {{\n        {}::{}\n    }}\n}}\n",
+        "impl{generics} Default for {self_ty}{clause} {{\n    fn default() -> {self_ty} {{\n        {}::{}\n    }}\n}}\n",
         enumeration.name, variant.name
     ))
 }
 
 /// `impl Default for S`: each field's zero value, in declaration order.
 fn default_impl(shape: &Shape) -> Result<String, Refusal> {
-    let (generics, self_ty) = generics_of(shape, "Default")?;
+    let (generics, self_ty, clause) = generics_of(shape, "Default")?;
     if let Shape::Enum(enumeration) = shape {
-        return enum_default_impl(enumeration, &generics, &self_ty);
+        return enum_default_impl(enumeration, &generics, &self_ty, &clause);
     }
     let exprs = map_fields(shape, |field| default_of(shape, field))?;
     let body = struct_literal(shape, &exprs)?;
     Ok(format!(
-        "impl{generics} Default for {self_ty} {{\n    fn default() -> {self_ty} {{\n        {body}\n    }}\n}}\n"
+        "impl{generics} Default for {self_ty}{clause} {{\n    fn default() -> {self_ty} {{\n        {body}\n    }}\n}}\n"
     ))
 }
 
@@ -1914,7 +1996,7 @@ fn type_path(ty: &TySrc) -> String {
 /// enum. Equal values hash equal because the fields are what `Eq` compares, in the
 /// same order.
 fn hash_impl(shape: &Shape) -> Result<String, Refusal> {
-    let (generics, self_ty) = generics_of(shape, "Hash")?;
+    let (generics, self_ty, clause) = generics_of(shape, "Hash")?;
     let mut lines = Vec::new();
     let mut names = Names::default();
     match shape {
@@ -1949,7 +2031,7 @@ fn hash_impl(shape: &Shape) -> Result<String, Refusal> {
         }
     }
     Ok(format!(
-        "impl{generics} Hash for {self_ty} {{\n    fn hash<H: core::hash::Hasher>(&self, state: &mut H) {{\n{}\n    }}\n}}\n",
+        "impl{generics} Hash for {self_ty}{clause} {{\n    fn hash<H: core::hash::Hasher>(&self, state: &mut H) {{\n{}\n    }}\n}}\n",
         lines.join("\n")
     ))
 }
