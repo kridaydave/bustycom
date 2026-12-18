@@ -3378,6 +3378,16 @@ jobs:
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
     needs: selftest
+    # The one lane in this file that had no bound, so a wedged `busty run` could hold a
+    # runner until the six-hour default. The number is derived from the lane's own contract
+    # rather than from a percentile, and the reason is stated with it: this job has been
+    # `skipped` in every run since 17 Dec (the nightly fails ahead of it), so there is no
+    # measured distribution of its wall to take one from, and inventing a percentile would
+    # be the guess the rule against guessing exists for. What bounds an honest run is the
+    # plan's own budget — `./busty run --plan cargo --budget-s 1800` — which makes the driver
+    # exit 3 rather than run on, plus checkout, `rust-env` and the artifact save. 45 leaves
+    # that 50% of headroom, so only a hang reaches it.
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - uses: ./.github/actions/rust-env
