@@ -959,10 +959,19 @@ jobs:
         #   they measure in their own job now, where it lands in parallel with the
         #   gate instead of in front of it, and `build_manifest.py write` refuses a
         #   binary older than the checkout there exactly as it did here.
+        id: compile
         env:
           CARGO_INCREMENTAL: '0'
         run: |
+          # The wall this step took, recorded beside the binary rather than inferred from
+          # the job's duration: a build that finishes in 40 s where its sibling took 5m39s
+          # is the tell that one of them restored a tree instead of compiling this one, and
+          # a reader should not have to compare two runs' timings by hand to see it.
+          started=$(date +%s)
           cd compiler && cargo build -p busty-driver --bin bustc
+          wall=$(( $(date +%s) - started ))
+          echo "wall_s=$wall" >> "$GITHUB_OUTPUT"
+          echo "compiled debug/bustc in ${wall}s"
 
       - name: Refuse to package a binary older than the checkout, and record what this build is
         # `compiler/target` is restored from a cache keyed on the lockfile, not on the
@@ -982,10 +991,21 @@ jobs:
         # pull requests that are each green against their own ref can be jointly red,
         # and the master push run is the first thing that sees the pair —
         # `docs/derived-artifacts.md`.)
+        #
+        # The wall reaches this step through the environment rather than as an expression in
+        # the command line, because the step's own shell is also run outside Actions by
+        # `harness/tests/test_derived.py::BuildFreshnessTest` — and a body that only parses
+        # under Actions is a step nothing can test. An unset wall writes a manifest with no
+        # wall rather than a wall of zero: `describe` then says nothing about one, which is
+        # the honest reading of a build that did not measure itself.
+        env:
+          BUSTY_BUILD_WALL: ${{ steps.compile.outputs.wall_s }}
         run: |
+          wall=()
+          if [ -n "${BUSTY_BUILD_WALL:-}" ]; then wall=(--wall "$BUSTY_BUILD_WALL"); fi
           python3 scripts/build_manifest.py write --target compiler/target \
             --out compiler/target/build-manifest.json \
-            --binary debug/bustc
+            --binary debug/bustc "${wall[@]}"
 
       - name: Package this run's build for the gate
         # A tar, not the directory: a tree left for the next job to pick up lost
