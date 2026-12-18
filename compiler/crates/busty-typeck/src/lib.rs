@@ -12604,8 +12604,12 @@ self.is_place(base)
     /// `a == b` over two sequences of one element type: the lengths and then the
     /// elements, which is what rustc's `PartialEq for Vec<T>` does. The elements'
     /// kind is what the runtime compares by, so only the kinds this build has a
-    /// rule for are accepted; an ordering is refused by name, because a vector
-    /// orders lexicographically in rustc and nothing here lowers that.
+    /// rule for are accepted: numbers, `bool`, `char`, text and floats. An
+    /// ordering is the same walk answered as a sign — the four operators and
+    /// `Ord::cmp` over a sequence both lower to it — and a number's kind carries
+    /// its signedness in the top bit (`0x80`), because the runtime reads a
+    /// scalar's order from its value and a signed value's bytes are not that
+    /// order.
     fn sequence_comparison(
         &mut self,
         op: BinOp,
@@ -12616,6 +12620,7 @@ self.is_place(base)
     ) -> Option<Result<(Ty, TExprKind), ()>> {
 
         let kind = match elem.ty(self.store) {
+            Ty::Int(int) if int.signed() => 0x80u8,
             Ty::Int(_) | Ty::Bool | Ty::Char => 0u8,
             Ty::Str | Ty::String => 1,
             Ty::Float(FloatTy::F64) => 2,
