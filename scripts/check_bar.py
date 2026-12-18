@@ -192,25 +192,34 @@ EXEMPT = {}
 # prints the shortfall from the bar beside them, and a run fails when a row falls
 # below the value recorded here by more than that run's own spread.
 #
-# The digits belong to the host class and the reference compiler, so both are on the
-# entry. On a class this table has no start for, the row is still priced and printed
-# and the ratchet is reported unverified rather than compared across machines --
-# recording a new class's start is one measurement, and it is the only way a row is
-# ever retired from this table (when it reaches the bar it moves out and is priced
-# absolutely like the rest).
+# The digits belong to the host class and the reference compiler, so a start is one
+# reading **on one class** and a row carries one start per class it has been read on.
+# A run compares itself only with the start whose class and reference it matches; on a
+# class the row has no start for, the row is still priced and printed and the ratchet
+# is reported unverified rather than compared across machines -- recording a new
+# class's start is one measurement. When a row reaches the bar it is retired from this
+# table and priced absolutely like the rest.
 SHORT_START = {
     "crate:unicode-ident": {
-        "ratio": 6.74, "bustc_kb": 13596, "rustc_kb": 92616, "lines": 976,
-        "host_class": "AMD EPYC", "threads": 2, "rustc": "1.96.1",
-        "binary_md5": "ba92a5860ee9e58723f88f2cdafb827d", "date": "2026-12-18",
+        "lines": 976,
+        "starts": [
+            {"ratio": 6.74, "bustc_kb": 13596, "rustc_kb": 92616,
+             "host_class": "AMD EPYC", "threads": 2, "rustc": "1.96.1",
+             "binary_md5": "ba92a5860ee9e58723f88f2cdafb827d", "date": "2026-12-18",
+             "reps": 3},
+        ],
         "why": ("a real crate at its own size: a 976-line crate's fixed floor is a "
                 "far larger share of its peak than a 20k-line fixture's, and its one "
                 "enormous const table is a shape no generated rung has"),
     },
     "portable:200k": {
-        "ratio": 9.33, "bustc_kb": 71580, "rustc_kb": 668088, "lines": 211543,
-        "host_class": "AMD EPYC", "threads": 2, "rustc": "1.96.1",
-        "binary_md5": "ba92a5860ee9e58723f88f2cdafb827d", "date": "2026-12-18",
+        "lines": 211543,
+        "starts": [
+            {"ratio": 9.33, "bustc_kb": 71580, "rustc_kb": 668088,
+             "host_class": "AMD EPYC", "threads": 2, "rustc": "1.96.1",
+             "binary_md5": "ba92a5860ee9e58723f88f2cdafb827d", "date": "2026-12-18",
+             "reps": 3},
+        ],
         "why": ("the flat shape above 100k lines, where the ratio converges on the "
                 "marginal slope between the two floors rather than on 10x; there was "
                 "no row above 20k at all before it"),
@@ -646,7 +655,22 @@ def _start_matches(row, start):
     return bool(version) and version in reference
 
 
-def _short_start(row, start, own, low, high, bar):
+def start_for(row, entry):
+    """The recorded start this run may be compared with, and why when there is none.
+
+    A start is a reading on one host class, and a row carries one per class it has been
+    read on. The run is compared with the start whose class and reference compiler both
+    match it: a row read on two classes has two numbers and one of them is not the other
+    measurement's judge.
+    """
+    starts = (entry or {}).get("starts") or []
+    for start in starts:
+        if _start_matches(row, start):
+            return start, None
+    return None, starts
+
+
+def _short_start(row, start, starts, own, low, high, bar):
     """The verdict on a row priced from a recorded start below the bar.
 
     Three answers, and the difference between them is the whole point of the class:
@@ -673,18 +697,21 @@ def _short_start(row, start, own, low, high, bar):
                  (value, bar, (_own_kb(row, "bustc") or 0) / 1000.0,
                   (_own_kb(row, "rustc") or 0) / 10000.0,
                   (_own_kb(row, "rustc") or 0) / 1000.0))
-    if not _start_matches(row, start):
+    if start is None:
         return {"verdict": "short", "clause": "start",
-                "rule": "below the bar, and its recorded start is another host class",
-                "note": ("%s. Its recorded start is %.2fx on `%s` over %s threads with rustc "
-                         "%s, and this run is `%s` over %s threads with %s, so the ratchet is "
-                         "unverified here: the row is priced and printed, and nothing is "
-                         "compared across two machines. Record a start for this class from "
-                         "this run's reading (`SHORT_START` in `scripts/check_bar.py`)."
-                         % (shortfall, start.get("ratio") or 0.0,
-                            start.get("host_class") or "an unrecorded class",
-                            start.get("threads") or "?",
-                            start.get("rustc") or "an unrecorded release",
+                "rule": "below the bar, and this host class has no recorded start",
+                "note": ("%s. The starts recorded for this row are %s, and this run is `%s` "
+                         "over %s threads with %s, so the ratchet is unverified here: the row "
+                         "is priced and printed, and nothing is compared across two machines. "
+                         "Record a start for this class from this run's reading "
+                         "(`SHORT_START` in `scripts/check_bar.py`)."
+                         % (shortfall,
+                            ", ".join("%.2fx on `%s` over %s threads with rustc %s"
+                                      % (s.get("ratio") or 0.0,
+                                         s.get("host_class") or "an unrecorded class",
+                                         s.get("threads") or "?",
+                                         s.get("rustc") or "an unrecorded release")
+                                      for s in (starts or [])) or "none",
                             (row.get("_class") or {}).get("cpu") or "an unrecorded class",
                             (row.get("_class") or {}).get("threads") or "?",
                             row.get("_reference") or "an unrecorded rustc")),
@@ -1001,7 +1028,8 @@ def judge(payload, recorded=None, exempt=None, bar=BAR, against=None, short_star
             # Priced from its own recorded start rather than from the bar. The row is not
             # a pass -- `short` is its own verdict and carries the shortfall -- and it
             # blocks only when it moves the wrong way past what this run can resolve.
-            short = _short_start(row, short_start[name], own, low, high, bar)
+            start, starts = start_for(row, short_start[name])
+            short = _short_start(row, start, starts, own, low, high, bar)
             verdict, rule, clause = short["verdict"], short["rule"], short["clause"]
             note = short["note"]
             if short["problem"]:

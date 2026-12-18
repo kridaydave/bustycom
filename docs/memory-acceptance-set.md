@@ -60,7 +60,30 @@ pins — the `head_to_head.py` `rustc` arm runs with `cwd=compiler/` so it resol
 that pin and not to whatever is first on `PATH`. The same rung reads ~10.1x against
 rustc 1.96.1 at ~84 MB and ~12.5x against 1.99.0 at ~116 MB.
 
-The starts recorded in `SHORT_START` were taken on a two-thread AMD EPYC cloud box
+### The ratchet's rule, in one place
+
+A row below the bar is:
+
+1. **measured on every run**, like any other row — a row that cannot be measured is a
+   failure, not an absence;
+2. **printed with its shortfall from the bar** in words, on the row and in the note;
+3. **failed only on a regression** — a reading below its recorded start by more than the
+   run's own observed spread resolves;
+4. **unverified, never compared**, on a host class or reference compiler it has no start
+   for: the row is still measured and printed, and the note names the classes it saw;
+5. **retired when it reaches the bar** — the run says so and the entry is deleted, after
+   which the row is priced absolutely like the rest.
+
+And the summary line **cannot read "every priced rung clears 10x" over one**: it names
+the short rows and says nothing there passes on a short row. That sentence is the whole
+guarantee — a green lane that says "every priced rung clears 10x" while a 6.7x row sits
+in it is the failure this class exists to prevent.
+
+### The starts
+
+A start is a reading on **one host class**, and a row carries one per class it has been
+read on; a run is compared only with the start whose class, thread count and reference
+rustc all match. The two below were taken on a two-thread AMD EPYC cloud box
 (`cox.local`, kernel 6.1.158+, `transparent_hugepage` `madvise`) with the release build
 `md5 ba92a5860ee9e58723f88f2cdafb827d` at the merge of `c6c16f9` into the coverage branch
 (manifest head `5ae9d36f`, 810 sources, `sources.sha256 6da016906a2f2b8c`), 18 Dec — host

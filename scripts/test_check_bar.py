@@ -1101,9 +1101,11 @@ class TheRowsPricedFromAStart(unittest.TestCase):
     run, printed with the shortfall, failed only when they move the wrong way.
     """
 
-    START = {"ratio": 6.76, "bustc_kb": 15_340, "rustc_kb": 90_592, "lines": 976,
-             "host_class": "AMD EPYC", "threads": 2, "rustc": "1.96.1",
-             "binary_md5": "c90687fbc1aa8de9b160fd1e176c6db4", "date": "2026-12-18"}
+    START = {"starts": [{"ratio": 6.76, "bustc_kb": 15_340, "rustc_kb": 90_592,
+                         "host_class": "AMD EPYC", "threads": 2, "rustc": "1.96.1",
+                         "binary_md5": "c90687fbc1aa8de9b160fd1e176c6db4",
+                         "date": "2026-12-18", "reps": 3}],
+             "lines": 976}
 
     def _payload(self, own, cpu="AMD EPYC", threads=2, lo=None, hi=None, name="crate:unicode-ident"):
         row = _row(name=name, own=own, own_range=[lo or own - 0.05, hi or own + 0.05])
@@ -1173,13 +1175,38 @@ class TheRowsPricedFromAStart(unittest.TestCase):
         self.assertIn("under the 10x bar", " ".join(verdict["problems"]))
 
     def test_the_two_coverage_rows_are_the_ones_recorded(self):
-        for name, start in check_bar.SHORT_START.items():
-            self.assertTrue(start.get("why"), "%s has no reason a reader can review" % name)
-            self.assertLess(start["ratio"], check_bar.BAR,
-                            "%s is recorded at %sx, at or over the bar, so it does not need a "
-                            "start" % (name, start["ratio"]))
-            for key in ("host_class", "threads", "rustc", "bustc_kb", "rustc_kb", "date"):
-                self.assertIn(key, start, "%s's start does not name its %s" % (name, key))
+        for name, entry in check_bar.SHORT_START.items():
+            self.assertTrue(entry.get("why"), "%s has no reason a reader can review" % name)
+            self.assertTrue(entry.get("starts"), "%s has no recorded start" % name)
+            for start in entry["starts"]:
+                self.assertLess(start["ratio"], check_bar.BAR,
+                                "%s is recorded at %sx on `%s` over %s threads, at or over the "
+                                "bar, so that start does not need recording"
+                                % (name, start["ratio"], start.get("host_class"),
+                                   start.get("threads")))
+                for key in ("host_class", "threads", "rustc", "bustc_kb", "rustc_kb", "date"):
+                    self.assertIn(key, start, "%s's start does not name its %s" % (name, key))
+            # One start per class: two starts on one class and one reference is one
+            # reading recorded twice, and the second would never be compared with.
+            seen = [(s.get("host_class"), s.get("threads"), s.get("rustc"))
+                    for s in entry["starts"]]
+            self.assertEqual(len(seen), len(set(seen)),
+                             "%s records two starts for one host class" % name)
+
+    def test_a_second_class_gets_its_own_start_and_the_first_still_judges(self):
+        starts = [dict(self.START["starts"][0]),
+                  {"ratio": 7.10, "bustc_kb": 11_000, "rustc_kb": 78_100,
+                   "host_class": "Intel Xeon 6975P-C", "threads": 4, "rustc": "1.96.1",
+                   "date": "2026-12-19", "reps": 3}]
+        entry = {"lines": 976, "starts": starts, "why": "two classes read once each"}
+        # The console class is judged against its own start, not the graded one.
+        here = check_bar.judge(self._payload(6.20), short_start={"crate:unicode-ident": entry})
+        self.assertFalse(here["ok"], "6.20x against its own 6.76x start passed")
+        graded = check_bar.judge(self._payload(7.19, cpu="Intel Xeon 6975P-C", threads=4),
+                                 short_start={"crate:unicode-ident": entry})
+        self.assertTrue(graded["ok"], graded["problems"])
+        self.assertIn("7.10x", graded["rows"][0]["note"])
+        self.assertEqual(graded["rows"][0]["verdict"], "short")
 
 
 class TheCoverageSweepIsWalked(unittest.TestCase):
