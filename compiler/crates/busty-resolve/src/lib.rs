@@ -3730,6 +3730,14 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
             if !self.is_closed(arg) {
                 return true;
             }
+            // A call bound is part of the set: `impl<F: FnOnce(u8)> Tag for F` is a
+            // row a struct does not reach, and reading the bound set without it
+            // made that row answer for every type — both impls' methods became
+            // candidates for one call, and the pair that wrote the row at all read
+            // as an `E0119` rustc does not report.
+            if param.call.as_ref().is_some_and(|call| self.call_bound_refutes(store, call, arg)) {
+                return false;
+            }
             self.param_bounds(param).into_iter().all(|(bound, bound_args)| {
                 self.bound_holds_in(store, arg, bound, bound_args, args)
                     && (!param.higher_ranked.contains(&bound) || self.higher_ranked_holds(arg, bound))
@@ -5572,6 +5580,12 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
     /// PartialEq` is `[u8]`'s answer from its element rather than a missing impl.
     fn param_answers(&self, store: &Store, param: &GenericParam, arg: Ty, binds: &[Option<Ty>]) -> bool {
         let subst: Vec<Ty> = binds.iter().map(|slot| (*slot).unwrap_or(Ty::Unit)).collect();
+        // A call bound is part of what the row promises, and it is the field the
+        // bound set was read without — so a row `impl<F: FnOnce(..)> T for F`
+        // answered for a struct and both impls' methods became candidates.
+        if param.call.as_ref().is_some_and(|call| self.call_bound_refutes(store, call, arg)) {
+            return false;
+        }
         self.param_bounds(param)
             .into_iter()
             .all(|(bound, bound_args)| self.bound_holds_in_with(store, arg, bound, bound_args, &subst))
@@ -6549,6 +6563,15 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
                 _ => self.param_bounds(mine).into_iter().all(|(bound, bound_args)| self.a_row_could_answer(store, arg, bound, bound_args)),
             };
         }
+        // A call bound is a promise like any other, and it is the third field of
+        // the set: `F: FnOnce(TokenMarker) -> T` reaches a closure, a function
+        // pointer and a function item and nothing else, so the blanket impl over
+        // `F` and the concrete impl on `End` are two impls rustc tells apart.
+        // Reading the bound set without it made that pair an `E0119` rustc does
+        // not report, which is syn's `lookahead.rs:322`/`:336` and four more.
+        if mine.call.as_ref().is_some_and(|call| self.call_bound_refutes(store, call, arg)) {
+            return false;
+        }
         self.param_bounds(mine)
             .into_iter()
             .all(|(bound, bound_args)| self.bound_holds_in(store, arg, bound, bound_args, &[]))
@@ -6565,6 +6588,37 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
                 && self.overlaps_direction(store, row.self_ty, row.params(), arg)
                 && self.trait_args_meet(store, &row.trait_args(), row.params(), bound_args, &[])
         })
+    }
+
+    /// Whether `arg` is a type that cannot satisfy a call bound here.
+    ///
+    /// The call traits are the one promise this build answers by shape rather than
+    /// by an impl row: a closure, a function pointer and a function item are the
+    /// only three things callable here, and a closure's own kind sits on
+    /// `CallKind::satisfies`' lattice — the rule `busty-typeck`'s
+    /// `call_bound_failure` checks at a call. The signature is not compared: two
+    /// impls whose `Fn` bounds differ in argument types are still a pair rustc
+    /// reports, and this is the question coherence asks — whether a subject is
+    /// admissible at all.
+    ///
+    /// An unknown shape is **never** refused: a box, a reference, an object, an
+    /// opaque and an open type are all left to the call site, so the only
+    /// regression this can cause is a refusal rustc also makes.
+    fn call_bound_refutes(&self, store: &Store, call: &CallBound, arg: Ty) -> bool {
+        match arg {
+            // A closure carries the kind it satisfies, so the lattice answers for it.
+            Ty::Closure(id) => store.closures.get(id as usize).is_some_and(|row| !row.kind.satisfies(call.kind)),
+            Ty::FnPtr(_) | Ty::FnItem(_) => false,
+            Ty::Bool | Ty::Char | Ty::Int(_) | Ty::Float(_) | Ty::Unit | Ty::Never => true,
+            Ty::Str | Ty::StrMut | Ty::StrPointee | Ty::String => true,
+            Ty::Tuple(_) | Ty::Array { .. } | Ty::Slice { .. } | Ty::Vec { .. } | Ty::Option { .. } => true,
+            Ty::PrimRef { .. } | Ty::AppRef { .. } => true,
+            // A nominal type of this crate: the call traits are not implementable by
+            // hand in Rust, so a struct or an enum is callable only through a
+            // `Fn`-shaped trait object, which is a `Ty::Dyn`.
+            Ty::Adt(_) | Ty::App(_) => true,
+            _ => false,
+        }
     }
 
     fn overlaps_direction(&self, store: &Store, template: Ty, params: &[GenericParam], other: Ty) -> bool {
