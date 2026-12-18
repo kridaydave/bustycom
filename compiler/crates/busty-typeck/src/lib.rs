@@ -20248,7 +20248,10 @@ self.is_place(base)
             _ => expr.clone(),
         };
         let (left_expr, right_expr) = match self.representative(subject) {
-            Ty::StrPointee => (receiver.clone(), rest[0].clone()),
+            Ty::StrPointee => {
+                self.text_compared_with_a_reference(name, &rest[0], span)?;
+                (receiver.clone(), rest[0].clone())
+            }
             Ty::Str | Ty::StrMut => (through(receiver), through(&rest[0])),
             _ => return Ok(None),
         };
@@ -20271,6 +20274,40 @@ self.is_place(base)
             return Ok(None);
         };
         Ok(Some(call))
+    }
+
+    /// `a.eq(&b)` where `b` is a text reference is a question the standard library
+    /// does not answer: `str::eq` takes `other: &str`, so the argument written as
+    /// `&b` is a `&&str` and the comparison is `str: PartialEq<&str>`, which no impl
+    /// names. rustc reports that as `E0277 can't compare `str` with `&str``, not as
+    /// a missing method, and the sentence is emitted here so a dependent sees the
+    /// code rustc's own differential row would pin.
+    ///
+    /// Only `eq`/`ne` and only a written `&` over a *text reference* are judged:
+    /// `cmp`/`partial_cmp` take the reference themselves (`impl<A: Ord + ?Sized>
+    /// Ord for &A`), `&*b` is already the `&str` they want, and `&s` for a `String`
+    /// reaches `impl PartialEq<&str> for String`, all of which rustc accepts.
+    fn text_compared_with_a_reference(&mut self, name: &str, argument: &ExprTree, span: Span) -> Result<(), ()> {
+        if !matches!(name, "eq" | "ne") {
+            return Ok(());
+        }
+        let ExprKind::Ref { inner, mutable: false } = &argument.kind else {
+            return Ok(());
+        };
+        // `&*b` is the `&str` `str::eq` takes, and this build types `*b` as a
+        // `&str` of its own, so the type behind the written `&` cannot tell a
+        // `&&str` from that. The shapes that are a genuine second `&` — a local, a
+        // field, an index — never step a deref, so that is where the answer lives.
+        if matches!(inner.kind, ExprKind::Unary(UnOp::Deref, _)) {
+            return Ok(());
+        }
+        let behind = self.probe_rolled_back(|c| c.check_expr(inner, None).ok().map(|e| c.representative(e.ty)));
+        if !matches!(behind, Some(Ty::Str) | Some(Ty::StrMut)) {
+            return Ok(());
+        }
+        let message = format!("can't compare `str` with `{}`", self.shown(Ty::Str));
+        self.diags.error(Code::BAD_OPERATOR_OPERAND, span, message);
+        Err(())
     }
 
     fn check_method_call(
@@ -20345,9 +20382,11 @@ self.is_place(base)
                     // written `&` is the `&str` the receiver already is and is
                     // unwrapped. `cmp` is the one that reads that way — rustc's
                     // `impl<A: Ord + ?Sized> Ord for &A` makes `Self` the reference
-                    // — while `eq`/`ne` take `&Self` with `Self = str`, so
-                    // `a.eq(&b)` is rustc's `E0277` and the written `&` is left
-                    // where it is, which is the `E0308` for it here.
+                    // — while `eq`/`ne` take `&Self` with `Self = str`, so a second
+                    // `&` over a text reference is rustc's `E0277` and is answered
+                    // in its words before the ordinary lookup can call the method
+                    // missing.
+                    self.text_compared_with_a_reference(name, &args[0], span)?;
                     let inner = match (&args[0].kind, name) {
                         (ExprKind::Ref { inner, mutable: false }, "cmp" | "partial_cmp") => inner.as_ref(),
                         _ => &args[0],
