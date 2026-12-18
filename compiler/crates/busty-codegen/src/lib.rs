@@ -6037,10 +6037,10 @@ pub(crate) struct TempCounter {
     /// execution of an enclosing loop and grow the frame each turn.
     scratch: Vec<String>,
     /// The stem these names take. A function body uses `t`, and a helper the
-    /// emitter writes beside it — the unwind cleanup — takes a stem of its own,
-    /// because the store-width check reads the module as text: two `%t7`s in one
-    /// module, one a field of a four-byte struct and one a pointer to a word, make
-    /// a legitimately wide store look like a store into the field.
+    /// emitter writes beside it — the unwind cleanup, a glue — takes a stem of
+    /// its own, because a name says nothing about which body minted it: `%t7` is
+    /// a field of a four-byte struct in one body and a pointer to a word in the
+    /// next, and a reader comparing two dumps by name is reading two variables.
     stem: &'static str,
 }
 
