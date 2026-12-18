@@ -185,6 +185,7 @@ pub fn expand(shape: &Shape, derives: &[Derive]) -> Result<String, (Builtin, Ref
         }
     }
     let key = order_key(shape, &requested);
+    let markers = key_markers(shape, &requested);
     let mut source = String::new();
     for builtin in requested {
         // One impl per derive name, in the order the source wrote them: a
@@ -205,6 +206,7 @@ pub fn expand(shape: &Shape, derives: &[Derive]) -> Result<String, (Builtin, Ref
         source.push_str(&written);
     }
     source.push_str(&key);
+    source.push_str(&markers);
     Ok(source)
 }
 
@@ -228,6 +230,32 @@ fn order_key(shape: &Shape, requested: &[Builtin]) -> String {
     format!(
         "impl {name} {{\n    fn {key}(&self, other: &{name}) -> i64 {{\n        if self < other {{ -1 }} else {{ if self == other {{ 0 }} else {{ 1 }} }}\n    }}\n}}\n"
     )
+}
+
+/// The markers a hash table reads a key's equality and hash by: one method each,
+/// written only when the source derived the trait they name.
+///
+/// A table compares a key's bytes, and those bytes are its value only when the
+/// type derived the `PartialEq` and `Hash` the comparison stands in for — so the
+/// derivation itself is what the marker records. A hand-written `Eq` that compares
+/// fewer fields than the struct holds writes no marker on purpose: its equality is
+/// not the bytes', and admitting it would be a table that misses its own entries.
+fn key_markers(shape: &Shape, requested: &[Builtin]) -> String {
+    if !shape.generics().params.is_empty() {
+        return String::new();
+    }
+    let name = shape.name();
+    let mut methods = String::new();
+    if requested.contains(&Builtin::PartialEq) && requested.contains(&Builtin::Eq) {
+        methods.push_str(&format!("    fn {}(&self) -> i64 {{ 1 }}\n", busty_store::KEY_EQ));
+    }
+    if requested.contains(&Builtin::Hash) {
+        methods.push_str(&format!("    fn {}(&self) -> i64 {{ 1 }}\n", busty_store::KEY_HASH));
+    }
+    match methods.is_empty() {
+        true => String::new(),
+        false => format!("impl {name} {{\n{methods}}}\n"),
+    }
 }
 
 /// The impl header's generic parameters, and the type written after `for`.
