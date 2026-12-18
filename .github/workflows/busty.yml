@@ -157,15 +157,31 @@ env:
   # the box, and a box that answers everybody but this run is named as starvation instead of
   # being excused as saturation.
   #
-  # The lanes on this anchor on 17 Dec are `build`, `refuse-freshness`, `preflight` and
-  # `selftest`, and the last two joined for reasons that each have their own run in their own
-  # comment. The measurement that added them is the one from 16 Dec repeated at 09:20Z-10:10Z
-  # on 17 Dec, and it is worse: fifteen pull-request runs held `selftest` queued
-  # on `ubuntu-24.04` and not one started, while the account's hosted pool served `preflight`
-  # and `memory` only, and the box's three runners answered `build` and `refuse-freshness` in
-  # 34-92 s each. `preflight` was itself queued behind the lanes it was watching. A lane that
-  # is waiting on a pool that serves something else first is not a lane with a queue, it is a
-  # lane without a host.
+  # The lanes on this anchor on 18 Dec are `build`, `refuse-freshness` and `preflight`, and the
+  # last two joined for reasons that each have their own run in their own comment. The
+  # measurement that added them is the one from 16 Dec repeated at 09:20Z-10:10Z on 17 Dec, and
+  # it is worse: fifteen pull-request runs held `selftest` queued on `ubuntu-24.04` and not one
+  # started, while the account's hosted pool served `preflight` and `memory` only, and the box's
+  # three runners answered `build` and `refuse-freshness` in 34-92 s each. `preflight` was
+  # itself queued behind the lanes it was watching. A lane that is waiting on a pool that
+  # serves something else first is not a lane with a queue, it is a lane without a host.
+  #
+  # `selftest` was the fourth lane from 17 Dec and left on 18 Dec, and the record that moved it
+  # is the shape of this anchor read as arithmetic rather than as a queue: over the six hours to
+  # 17:10Z on 18 Dec, 48 runs and 323 jobs, the box was assigned 46 jobs and answered the three
+  # lanes above at a median 1.3, 4.6 and 0.3 minutes of wall — 6.2 minutes of box-time per pull
+  # request in total. `selftest` alone was 36.0 minutes median on the box against 15.3 on the
+  # image for the same three lanes, which made it 85% of the box-time a pull request asks for
+  # and put the box's ceiling at three runners over 42.2 minutes: **4.3 pull requests an hour**
+  # wherever the demand was larger. Its waits in that window were 11, 56, 57, 59, 61, 62, 64,
+  # 85, 96, 98 and 134 minutes, and four of the eleven never got a runner at all, on the one
+  # lane branch protection requires. On the image the same job ran six times for landings,
+  # 11.6-20.2 minutes of wall with a 0.05-minute wait, while all 51 hosted jobs of the window
+  # were picked up inside four seconds. So the anchor keeps the three lanes whose wall is a
+  # handful of minutes and the merge bar is not one of them, and `selftest` is on
+  # `GRADED_RUNNER` on every event — the same host it already had for a landing, a merge-queue
+  # entry and the nightly, so the required check's *name* and its instrument are unchanged and
+  # only the pool answering it moved.
   #
   # `in-process` joined the same day and left it the same day, and it is the one lane of the
   # five that was measured wrong rather than measured late: the box builds and selects the LLVM
@@ -175,12 +191,14 @@ env:
   # has the numbers.
   #
   # What is left still has one test or one requirement that looks like a reason to keep it on
-  # an image, and it was measured rather than argued on 17 Dec: `selftest`'s image test is green
-  # six times out of six on the box at load 6.2-7.2. The rule that comes out of the split is
-  # unchanged and worth keeping beside it: a lane belongs on the box only when *every*
-  # instrument it runs is a function of the tree *and* the lane fits in the box's share of it —
-  # `memory` grades a resident peak and no idle box can take it, and a lane whose wall is an
-  # hour of three runners starves the lanes that judge the tree.
+  # an image, and it was measured rather than argued on 17 Dec: the box can build and can pass
+  # its harness image test (green six times out of six at load 6.2-7.2). The rule that comes out
+  # of the split is unchanged and worth keeping beside it: a lane belongs on the box only when
+  # *every* instrument it runs is a function of the tree *and* the lane fits in the box's share
+  # of it — `memory` grades a resident peak and no idle box can take it, and a lane whose wall
+  # is an hour of three runners starves the lanes that judge the tree. "Can the box run it" and
+  # "is the box the host with capacity for it" are different questions, and on 18 Dec `selftest`
+  # answered the first yes and the second no.
   #
   # The trade is stated rather than avoided: `poopmachine` is also a thread host — four
   # cores and 7 GB shared with crew work — so a lane here competes with a build somebody is
@@ -197,11 +215,11 @@ env:
   # JSON, and `poopmachine` is carried by all three of our runners and by no hosted image.
   PR_LANE_RUNNER: &pr-lane-runner ${{ github.event_name == 'pull_request' && 'poopmachine' || 'ubuntu-24.04' }}
 
-  # The lanes whose verdicts are readings of the machine rather than of the tree, plus the one
-  # lane that outgrew the box. They are on their own anchor rather than an inline
-  # `ubuntu-24.04` so that this file has exactly two places a host is decided, and this one is
-  # the host a measurement is taken on — the half of the split above that does not move with
-  # capacity.
+  # The lanes whose verdicts are readings of the machine, plus the two lanes that outgrew the
+  # box. They are on their own anchor rather than an inline `ubuntu-24.04` so that this file
+  # has exactly two places a host is decided, and this one is the host a measurement is taken
+  # on and the host a required lane is given when it does not fit in the box — the half of the
+  # split above that does not move with capacity.
   #
   #   `memory`      grades the 10x block. The graded row is judged on `cox.local`, and a
   #                 laptop row is a different host class: the same binary read 9.82x on a
@@ -214,11 +232,19 @@ env:
   #                 cores shared three ways. Its verdict would read the same on either host;
   #                 the box is simply not big enough to reach one. Its own comment has the
   #                 two runs.
+  #   `selftest`    is here for the same reason and it is the one that decided the fleet:
+  #                 36.0 min median wall on the box against 15.3 min on this image for the
+  #                 identical instrument, and it is 85% of the box job-minutes a pull request
+  #                 asks for. A required lane that long is not a lane the box carries, it is
+  #                 the lane the box is spent on. Its own comment has the six-hour record.
   #
   # So a lane arrives here for one of two reasons, and both are measured: its number is a
   # property of the host, or its wall does not fit in the host's share of the box. A reader
   # adding a lane should ask which of the two, and `selftest` is the example of a lane that
-  # was asked both and stayed on the anchor.
+  # was asked both — and that answered the second one differently on 18 Dec once the box's
+  # three runners were counted as the ceiling they are. A lane that leaves this anchor has to
+  # be shown to be short *and* to be off the merge bar; `build` and `refuse-freshness` are the
+  # two lanes that are.
   GRADED_RUNNER: &graded-runner ubuntu-24.04
 
 jobs:
@@ -376,8 +402,11 @@ jobs:
     #
     # Which lanes it watches is read from the run, not kept in a string: every job carries
     # the labels it was dispatched with, so the watched set is the lanes of this run that
-    # asked for something other than a hosted image. Since 17 Dec that set is `build`,
-    # `refuse-freshness` and `selftest`; the derivation is what keeps whatever
+    # asked for something other than a hosted image. Since 18 Dec that set is `build` and
+    # `refuse-freshness` — `selftest` left the box with the required check and nothing watches
+    # the image for it, which is the one gap this job cannot close from here: a queued hosted
+    # job never times out, so a mute image reads as a pull request that is still waiting. The
+    # derivation is what keeps whatever
     # takes the box next watched without anybody remembering to add it, and this job is the
     # lane that arrived on the box without anybody adding it — it is read from the same labels,
     # and it excludes itself, because a preflight in progress is not evidence that the label
@@ -1329,12 +1358,12 @@ jobs:
     # at once on this runner — the wall is what a fold pays, and three runners
     # were three queues. The name is the required check; branch protection wants
     # exactly `selftest` and `memory`.
-    # A pull request runs on `poopmachine` and a landing, a merge-queue entry and the nightly
-    # run on the hosted image (see `PR_LANE_RUNNER`), and the two verdicts are still the same
-    # instrument because a case verdict is bytes, an exit code and a row count — never a
-    # reading of the host. It ran on the box for a day (#965) because the box had valgrind,
-    # and valgrind was never the reason to choose a host: `scripts/gate_lanes.sh` probes for
-    # it and installs it from apt where sudo is available, on either machine.
+    # As of 18 Dec a pull request, a landing, a merge-queue entry and the nightly all run it on
+    # the hosted image (`GRADED_RUNNER`), and the verdicts are the same instrument on either
+    # host because a case verdict is bytes, an exit code and a row count — never a reading of
+    # the host. It ran on the box for a day (#965) because the box had valgrind, and valgrind
+    # was never the reason to choose a host: `scripts/gate_lanes.sh` probes for it and installs
+    # it from apt where sudo is available, on either machine.
     #
     # It took `GRADED_RUNNER` for a day on one measurement, and 17 Dec re-took that
     # measurement instead of inheriting it. Run 49833200241 put it on `poopmachine-1` on
@@ -1362,6 +1391,27 @@ jobs:
     # no host is not a stricter bar, it is no bar. The check's *name* is the job's name and
     # does not move with `runs-on`; a landing, a merge-queue entry and the nightly stay on the
     # image, because a laptop asleep at 02:00 IST must not leave master unverified.
+    #
+    # Round seven, 18 Dec, is the one that ends the argument, and it is not about the image at
+    # all: it is the box's own arithmetic, read over six hours (11:00-17:10Z, 48 runs, 323
+    # jobs). The box was served 46 jobs by three runners. `build` took 1.3 min of wall at the
+    # median, `preflight` 4.6 and `refuse-freshness` 0.3 — **6.2 minutes of box-time per pull
+    # request for the three of them together**. This lane took **36.0 min** of the same box for
+    # the same three lanes that take 15.3 min on `ubuntu-24.04`, so it was 85% of the box-time a
+    # pull request asks for, and three runners divided by 42.2 minutes is **4.3 pull requests an
+    # hour** as the box's entire ceiling. Its own waits in that window were 11, 56, 57, 59, 61,
+    # 62, 64, 85, 96, 98 and 134 minutes, and four of the eleven never got a runner; on the
+    # image the same job ran six times with a 0.05-minute wait, while every one of the window's
+    # 51 hosted jobs was picked up inside four seconds. That is the whole reason a required
+    # check was on a laptop the fleet is spent on, and it is the reason it left: a lane whose
+    # wall is 85% of a scarce pool is that pool's ceiling, and this lane is the one place the
+    # pool is *supposed* to be plentiful.
+    #
+    # The trade is named rather than hidden: on the image this lane is one hosted runner for
+    # ~15 min per pull request, and on 17 Dec the image was mute for pull requests. If it goes
+    # mute again the required check hangs rather than fails, which is the failure `preflight`
+    # exists to name — and the answer to a mute image is not to spend the box's whole day on one
+    # lane, it is to read `preflight`'s verdict and repair the pool.
     # Runs on `labeled`/`unlabeled` too, and that is a repair rather than a widening of the
     # bar: the verdict job turns a skipped required lane into a red run, so with this guard
     # in place *any* label toggle on a pull request started a run in which this lane skipped
@@ -1391,14 +1441,17 @@ jobs:
     # was killed by its own timeout with no lane failing and nothing named (run 49527716689,
     # step `The gate, three lanes at once`, 12:44:57Z to 13:11:07Z). The next one finished in
     # 24.8 min, 13 s inside the deadline, so this wall was landing on working lanes twice in
-    # one hour. 60 leaves 2.3x the worst observed gate.
+    # one hour. 60 leaves 2.3x the worst observed gate. It stays 60 now that the lane has a
+    # dedicated runner, where its measured wall is 11.6-20.2 min: a cap that was set by
+    # contention is not made wrong by removing the contention, and nothing has been measured on
+    # the image that would justify moving it.
     #
     # `build` stays at 20 and `refuse-freshness` at 40 because neither is anywhere near its
     # cap: measured over the same window on the same box, `build` is 0.7 min (worst of five,
     # 1.8) and `refuse-freshness` 0.2 min, so a raise there would buy a longer hang on a
     # wedged lane, not a lane back.
     if: always() && needs.build.result == 'success'
-    runs-on: *pr-lane-runner
+    runs-on: *graded-runner
     needs: build
     timeout-minutes: 60
     env:
