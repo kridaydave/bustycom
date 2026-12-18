@@ -11519,7 +11519,12 @@ self.is_place(base)
                         && largs.iter().zip(rargs.iter()).all(|(a, b)| self.representative(*a) == self.representative(*b)))
                         || self.operand_impl_exists(left, right)
                 }
-                _ => false,
+                // One side names no shape at all — a scalar, a text, a reference to
+                // one — and the pair is still an impl's own: `Spanned<T> == u8` is
+                // `impl<U, T: PartialEq<U>> PartialEq<U> for Spanned<T>`, whose
+                // right operand the header never names. Answered `false` here, that
+                // pair was `can't compare` for a program rustc runs.
+                _ => self.operand_impl_exists(left, right),
             },
         }
     }
@@ -11969,6 +11974,14 @@ self.is_place(base)
             // leaves the subject the left side's own shape; the argument is
             // borrowed as that impl declares it, below.
             (Ty::Adt(a), _) => (Ty::Adt(a), Ty::Ref { def: a, mutable: false }),
+            // The same rule for an applied left side: `Wrap<i64>` open at the
+            // comparison is the template its generic impl is keyed on, and the right
+            // operand names the argument that impl takes. Reaching the shape check
+            // below instead read the right side's shape, which a scalar has none of,
+            // and answered `can't compare` for `Spanned<T> == u8` — the comparison
+            // clap_derive's `Spanned` is built for.
+            (Ty::App(app), _) => (Ty::App(app), Ty::AppRef { app, mutable: false }),
+            (Ty::AppRef { app, .. }, _) => (Ty::App(app), Ty::AppRef { app, mutable: false }),
             (Ty::Ref { def, .. }, Ty::Adt(a)) if a == def => (Ty::Adt(a), Ty::Ref { def: a, mutable: false }),
             (Ty::Ref { def: a, .. }, Ty::Ref { def: b, .. }) if a == b => {
                 (Ty::Adt(a), Ty::Ref { def: a, mutable: false })

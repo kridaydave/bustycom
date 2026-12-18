@@ -4434,6 +4434,7 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
     /// `eq(&self, other: &Mask)` with a `&Flag` — a mis-compiled program rather than
     /// a refusal.
     pub fn impl_method_for_operand(&self, ty: Ty, trait_def: DefId, name: &str, rhs: Ty) -> Option<(DefId, Vec<Ty>)> {
+        let wanted = rhs;
         let rhs = self.head(rhs);
         if let Some(found) = self.impl_method_where(ty, trait_def, name, |header| match header.trait_args() {
             [] => self.head(ty) == rhs,
@@ -4441,6 +4442,28 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
             _ => false,
         }) {
             return Some(found);
+        }
+        // A header that wrote its own parameter as the compared type compares
+        // against whatever the call names: `impl<U, T: PartialEq<U>> PartialEq<U> for
+        // Sp<T>` is the header clap_derive's `Spanned<T>` writes, and its subject
+        // says nothing about `U` — the right operand does. Asked only after the
+        // exact pass, so a header that named one type still wins over one that
+        // named none, and the slot is filled here because `header_binds` reads the
+        // subject alone.
+        for header in self.impls_of(trait_def) {
+            let [Ty::Param(index)] = header.trait_args() else { continue };
+            let Some(mut binds) = self.header_binds(header, ty) else { continue };
+            match binds.get_mut(*index as usize) {
+                Some(slot) if slot.is_none() => *slot = Some(wanted),
+                _ => continue,
+            }
+            let Some(method) = self.methods.iter().find(|method| {
+                method.trait_def == Some(trait_def) && method.name == name && method.impl_def == header.def
+            }) else {
+                continue;
+            };
+            let inst: Vec<Ty> = binds.into_iter().map(|bind| bind.unwrap_or(Ty::Unit)).collect();
+            return Some((method.def, inst));
         }
         // An impl from a dependency's image wrote no trait arguments the image
         // carries — a carried row is `impl PartialEq for P`, never
@@ -5089,6 +5112,23 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
     }
 
     fn implements_args_inner(&self, store: &Store, ty: Ty, trait_def: DefId, args: &[Ty], own: &[GenericParam], subst: &[Ty]) -> bool {
+        // A comparison trait's argument defaults to `Self` — rustc declares
+        // `trait PartialEq<Rhs: ?Sized = Self>` — so an obligation that wrote none
+        // asks about the subject against itself: the `Eq: PartialEq` supertrait
+        // rustc's own floor writes bare, and every `impl PartialEq for X` this build
+        // fills from the default. Reading the empty list as "no arguments" is what
+        // made every `impl Eq`'s supertrait unanswerable once the parameter existed.
+        let defaulted;
+        let args = if args.is_empty()
+            && self
+                .trait_of(trait_def)
+                .is_some_and(|decl| decl.builtin && matches!(decl.name.as_str(), "PartialEq" | "PartialOrd"))
+        {
+            defaulted = [ty];
+            &defaulted[..]
+        } else {
+            args
+        };
         // A reference is a type of its own, and the question is asked of it first:
         // `where &'a Bag: IntoIterator` is answered by `impl IntoIterator for
         // &'a Bag`, and the erasure below reads the same obligation as one about
@@ -5160,11 +5200,21 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
         // order are the integers, `bool`, `char` and `&str` — a float is not `Ord`
         // and not `Eq`, which is why the two groups are asked separately. No impl
         // row spells either, the way none spells `u8: Copy`.
-        if args.is_empty() && self.scalar(ty) {
+        if self.scalar(ty) {
             if let Some(decl) = self.trait_of(trait_def).filter(|decl| decl.builtin) {
                 let total = !matches!(self.head(ty), Ty::Float(_));
-                if matches!(decl.name.as_str(), "PartialEq" | "PartialOrd")
-                    || (total && matches!(decl.name.as_str(), "Eq" | "Ord" | "Hash"))
+                // The comparison traits now name the type they compare against, and
+                // a scalar compares against its own type: rustc's builtin impl is
+                // `impl PartialEq for u8`, written bare, so the argument a bound
+                // filled from the default is `ty` itself. `u8: PartialEq<i64>` is
+                // `E0277` in rustc and stays that here.
+                let written = args.first().map(|arg| match *arg {
+                    Ty::Param(index) => subst.get(index as usize).copied().unwrap_or(*arg),
+                    other => other,
+                });
+                let same = args.is_empty() || (args.len() == 1 && written == Some(ty));
+                if (same && matches!(decl.name.as_str(), "PartialEq" | "PartialOrd"))
+                    || (total && args.is_empty() && matches!(decl.name.as_str(), "Eq" | "Ord" | "Hash"))
                 {
                     return true;
                 }
@@ -5677,16 +5727,42 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
         // The member list is the only thing the ground predicate cannot see, which
         // is what this variant exists for.
         if elementwise {
-            let members: Option<Vec<Ty>> = match matched {
-                Ty::Tuple(index) => store.tuple_of(index).map(|elements| elements.to_vec()),
-                Ty::Option { elem } | Ty::Vec { elem } => Some(vec![elem.ty(store)]),
-                Ty::Array { elem, .. } | Ty::Slice { elem, .. } => Some(vec![elem.ty(store)]),
-                _ => None,
+            let members = |shape: Ty| -> Option<Vec<Ty>> {
+                match shape {
+                    Ty::Tuple(index) => store.tuple_of(index).map(|elements| elements.to_vec()),
+                    Ty::Option { elem } | Ty::Vec { elem } => Some(vec![elem.ty(store)]),
+                    Ty::Array { elem, .. } | Ty::Slice { elem, .. } => Some(vec![elem.ty(store)]),
+                    _ => None,
+                }
             };
-            if let Some(members) = members {
-                return members
-                    .iter()
-                    .all(|member| self.bound_holds_in_with(store, *member, bound, bound_args, subst));
+            let member_list = members;
+            if let Some(members) = member_list(matched) {
+                // The argument the bound wrote follows the members the same way the
+                // subject does: `(A, B): PartialEq<(C, D)>` is `A: PartialEq<C>` and
+                // `B: PartialEq<D>`, and a bound that wrote nothing — or wrote the
+                // subject itself, which is what the comparison traits' `Rhs = Self`
+                // default fills — asks each member of itself. Reading the argument as
+                // written asked `u8: PartialOrd<(u8, u8)>` of every member and
+                // refused `fn pick<T: Ord>(a: T, b: T)` at a tuple.
+                let paired = match bound_args {
+                    [] => None,
+                    [single] if *single == arg || *single == matched => None,
+                    [single] => match member_list(*single) {
+                        Some(list) if list.len() == members.len() => Some(list),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                return members.iter().enumerate().all(|(index, member)| {
+                    // A trait that takes no argument (`Ord`, `Eq`, `Hash`) keeps
+                    // writing none: the member is not its argument.
+                    let written: &[Ty] = match &paired {
+                        Some(list) => std::slice::from_ref(&list[index]),
+                        None if bound_args.is_empty() => &[],
+                        None => std::slice::from_ref(member),
+                    };
+                    self.bound_holds_in_with(store, *member, bound, written, subst)
+                });
             }
         }
         self.bound_holds_in(store, arg, bound, bound_args, subst)
@@ -10291,6 +10367,18 @@ fn ensure_builtin_trait(store: &mut Store, res: &mut Resolution, name: &str) -> 
     if matches!(name, "From" | "Into" | "TryFrom" | "TryInto" | "AsRef" | "AsMut") {
         params.push(param("U"));
     }
+    // rustc's comparison traits declare the type they compare against and default
+    // it to `Self`: `trait PartialEq<Rhs: ?Sized = Self>`. A bare `T: PartialEq` and
+    // `impl PartialEq for X` therefore still write one type — `trait_required` reads
+    // the default, so nothing has to supply an argument — while `T: PartialEq<U>`
+    // gets the row it names. Without the parameter this was `E0107` on syn's
+    // `Ident: PartialEq<I>` in `Path::is_ident` and on clap_derive's
+    // `impl<U, T: PartialEq<U>> PartialEq<U> for Sp<T>`.
+    if matches!(name, "PartialEq" | "PartialOrd") {
+        let mut rhs = param("Rhs");
+        rhs.default = Some(Ty::Param(0));
+        params.push(rhs);
+    }
     res.push_params(def, params);
     def
 }
@@ -10317,6 +10405,7 @@ fn builtin_trait_methods(store: &Store, res: &Resolution, name: &str) -> Vec<Tra
     };
     let self_ty = Ty::Param(0);
     let self_ref = Ty::ParamRef { index: 0, mutable: false };
+    let arg_ref = Ty::ParamRef { index: 1, mutable: false };
     let arg_ty = Ty::Param(1);
     let shaped = |mname: &str| method(mname, Some(ReceiverKind::Ref), vec![Ty::ParamRef { index: 0, mutable: true }], Ty::Unit);
     match name {
@@ -10324,10 +10413,12 @@ fn builtin_trait_methods(store: &Store, res: &Resolution, name: &str) -> Vec<Tra
         // `ne` is rustc's provided method and no impl here writes it: the row
         // declares only what an impl must write (`eq`), exactly the required
         // set below, or every shim `impl PartialEq` disagrees with its trait.
-        "PartialEq" => vec![method("eq", Some(ReceiverKind::Ref), vec![self_ref], Ty::Bool)],
+        // `eq(&self, other: &Rhs)`: the argument is the declared type, not the
+        // receiver's — `impl PartialEq<Mark> for W` compares a `W` against a `Mark`.
+        "PartialEq" => vec![method("eq", Some(ReceiverKind::Ref), vec![arg_ref], Ty::Bool)],
         "PartialOrd" => ["lt", "le", "gt", "ge"]
             .iter()
-            .map(|mname| method(mname, Some(ReceiverKind::Ref), vec![self_ref], Ty::Bool))
+            .map(|mname| method(mname, Some(ReceiverKind::Ref), vec![arg_ref], Ty::Bool))
             .collect(),
         "Ord" => {
             let ordering = ["core".to_owned(), "cmp".to_owned(), "Ordering".to_owned()];
@@ -20721,7 +20812,15 @@ fn register_impl(
                     // count and the receiver are still the trait's; the types are
                     // not comparable, so they are left uncompared rather than
                     // reported as the block's mistake.
-                    let undeclared_argument = trait_args.len() > res.params(trait_def).len().saturating_sub(1);
+                    // ... and the same is true of a block whose written argument this
+                    // build could not name at all: `impl PartialEq<&str> for V` writes
+                    // a text view, and the header kept the spelling instead of a
+                    // substitution, so its `eq` reads as `&Self` here and `&&str`
+                    // there. The argument is the block's own record; the count and
+                    // the receiver are still the trait's.
+                    let unwritten_argument = res.written_open_args(impl_def).is_some();
+                    let undeclared_argument = unwritten_argument
+                        || trait_args.len() > res.params(trait_def).len().saturating_sub(1);
                     if wrong.is_empty() && !undeclared_argument {
                         // Which pieces read a projection, read before the
                         // substitution below takes the store mutably.
@@ -20745,7 +20844,21 @@ fn register_impl(
                         for ((expected, projected), written) in
                             resolved.iter().zip(projected.iter()).zip(sig.params[skip..].iter())
                         {
+                            // `str` and `&str` are one type in this build — the
+                            // unsized pointee and the view — so an impl that wrote
+                            // the view where the trait substituted the pointee is
+                            // the same type and not the block's mistake:
+                            // `impl PartialEq<&str> for V` writes `other: &&str` for
+                            // rustc's `&Rhs`, and the two spellings never meet as
+                            // `Ty`s.
+                            let text_view = |one: Ty, other: Ty| {
+                                let view = |ty: Ty| matches!(ty, Ty::Str | Ty::StrPointee);
+                                let refers =
+                                    |ty: Ty| matches!(ty, Ty::Ref { .. } | Ty::PrimRef { .. } | Ty::RefTo { .. });
+                                (view(one) && refers(other)) || (refers(one) && view(other))
+                            };
                             if *projected
+                                || text_view(*expected, *written)
                                 || !comparable_shape(store, res, *expected)
                                 || !comparable_shape(store, res, *written)
                             {
