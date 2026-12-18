@@ -1657,6 +1657,47 @@ impl FloatMethod {
     }
 }
 
+/// Every position a path with written type arguments can be read in — the doors
+/// [`Checker::refuse_written_type_args`] is asked at.
+///
+/// The rule is one rule, written once; what a door can forget is to *ask* it, so
+/// the door is a value rather than a call site a new author has to remember. The
+/// guard matches this with no catch-all, and `busty-driver`'s `turbofish_doors`
+/// names one program per variant in a match with no catch-all either: a door
+/// added here does not compile until its program exists, and a door whose program
+/// this build accepts fails that test.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Position {
+    /// A path read as a value: `let g = f::<u8>;`, a call's argument, a cast, a
+    /// condition, a tail expression.
+    Value,
+    /// A place read: `&f::<u8>`, `&mut f::<u8>`, `match f::<u8> { .. }`, the
+    /// base of a field or an index.
+    Place,
+    /// A place being written: `f::<u8> = 4;`.
+    PlaceWrite,
+    /// A formatting argument: `println!("{}", f::<u8>)`.
+    FormatArg,
+    /// A method call's receiver: `f::<u8>.count_ones()`.
+    MethodReceiver,
+}
+
+impl Position {
+    pub const ALL: [Position; 5] =
+        [Position::Value, Position::Place, Position::PlaceWrite, Position::FormatArg, Position::MethodReceiver];
+
+    /// The door, named the way the test's program table names it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Position::Value => "a value",
+            Position::Place => "a place read",
+            Position::PlaceWrite => "a place written",
+            Position::FormatArg => "a formatting argument",
+            Position::MethodReceiver => "a method receiver",
+        }
+    }
+}
+
 /// One place a closure's environment is built from: a local of the creating body,
 /// and whether the environment holds it or its address.
 #[derive(Clone, Debug)]
@@ -15666,16 +15707,35 @@ self.is_place(base)
     /// binding, its `E0107` for a plain function, and this build's refusal by name
     /// for anything else a path can name — a variant, a constant, `None`.
     ///
-    /// A path is read at more than one door: the value arm, the place a borrow or a
-    /// write goes to, and a formatting argument. A guard at one of them leaves the
-    /// others accepting `let f = 3;` then `&f::<u8>` or `println!("{}", f::<u8>)`
-    /// with the written types dropped on the floor, which is a program rustc
-    /// refuses (E0109) answering `3` — so the rule is written once and asked at
-    /// each door.
-    fn refuse_written_type_args(&mut self, segments: &[String], written: &[TySrc], span: Span) -> Result<(), ()> {
+    /// A path is read at more than one door, and each door is a [`Position`]: the
+    /// value arm, the place a borrow or a write goes to, a method call's receiver
+    /// and a formatting argument. A guard at one of them leaves the others
+    /// accepting `let f = 3;` then `&f::<u8>`, `f::<u8> = 4` or
+    /// `f::<u8>.count_ones()` with the written types dropped on the floor, which
+    /// is a program rustc refuses (E0109) answering `3` — so the rule is written
+    /// once and asked at each door, and the `match` below has no catch-all: a door
+    /// added to [`Position`] does not compile until it has said, here, what its
+    /// own reading of a path allows.
+    fn refuse_written_type_args(
+        &mut self,
+        pos: Position,
+        segments: &[String],
+        written: &[TySrc],
+        span: Span,
+    ) -> Result<(), ()> {
         if written.is_empty() {
             return Ok(());
         }
+        // Whether a name that *is* a value path may carry written arguments. Every
+        // door answers yes today: `let h = g::<u8>;` and `None::<u8>` are the two
+        // shapes a written argument legitimately names, and each door then reads
+        // the instantiation as its own surface reads any value (`println!("{}",
+        // g::<u8>)` is refused by the formatter for having no `Display`, which is
+        // rustc's own answer). The match exists so the next door answers it
+        // deliberately rather than inheriting the last door's answer.
+        let a_value_path_may_carry_them = match pos {
+            Position::Value | Position::Place | Position::PlaceWrite | Position::FormatArg | Position::MethodReceiver => true,
+        };
         // `None::<T>` is the built-in option's empty value at the payload the
         // turbofish names: a variant, not a function, and a spelling rustc accepts.
         // Its own arm answers it, so it is not a name to refuse here.
@@ -15696,22 +15756,24 @@ self.is_place(base)
             );
             return Err(());
         }
-        if let Some(def) = self.try_value_path(segments, span) {
-            if self.res.adt(def).is_none() && self.res.sig(def).is_some() {
-                if self.res.params(def).is_empty() {
-                    self.diags.error(
-                        Code::GENERIC_ARGS,
-                        span,
-                        format!(
-                            "function takes 0 generic arguments but {} generic argument{} {} supplied",
-                            written.len(),
-                            if written.len() == 1 { "" } else { "s" },
-                            if written.len() == 1 { "was" } else { "were" }
-                        ),
-                    );
-                    return Err(());
+        if a_value_path_may_carry_them {
+            if let Some(def) = self.try_value_path(segments, span) {
+                if self.res.adt(def).is_none() && self.res.sig(def).is_some() {
+                    if self.res.params(def).is_empty() {
+                        self.diags.error(
+                            Code::GENERIC_ARGS,
+                            span,
+                            format!(
+                                "function takes 0 generic arguments but {} generic argument{} {} supplied",
+                                written.len(),
+                                if written.len() == 1 { "" } else { "s" },
+                                if written.len() == 1 { "was" } else { "were" }
+                            ),
+                        );
+                        return Err(());
+                    }
+                    return Ok(());
                 }
-                return Ok(());
             }
         }
         refusal(
@@ -19912,7 +19974,7 @@ self.is_place(base)
             // A formatting argument borrows the binding it names without going
             // through the value arm: `println!("{}", f::<u8>)` is the fourth door a
             // turbofish reaches a local through.
-            self.refuse_written_type_args(segments, &payload.type_args, expr.span)?;
+            self.refuse_written_type_args(Position::FormatArg, segments, &payload.type_args, expr.span)?;
             if segments.len() == 1 {
                 if let Some(local) = self.lookup_local(&segments[0]) {
                     // The argument is borrowed, not moved — but a binding that gave
@@ -20647,16 +20709,24 @@ self.is_place(base)
             _ => None,
         };
         let (mut receiver_expr, mut receiver_local) = match &receiver.kind {
-            ExprKind::Path(payload) if payload.segments.len() == 1 => match self.lookup_local(&payload.segments[0]) {
-                Some(local) => {
-                    self.note_static_use(local, &payload.segments[0], receiver.span)?;
-                    (
-                        TExpr { ty: self.locals[local as usize].ty, span: receiver.span, kind: TExprKind::Local(local) },
-                        Some(local),
-                    )
+            ExprKind::Path(payload) if payload.segments.len() == 1 => {
+                // A receiver is read as a value before any method is looked up, and
+                // a turbofish is not part of a value: `f::<u8>.count_ones()` on
+                // `let f = 3` is rustc's E0109, and reading the name alone compiled
+                // it and printed `2`. This door is a reading of its own, so it asks
+                // the rule rather than inheriting the value arm's answer.
+                self.refuse_written_type_args(Position::MethodReceiver, &payload.segments, &payload.type_args, receiver.span)?;
+                match self.lookup_local(&payload.segments[0]) {
+                    Some(local) => {
+                        self.note_static_use(local, &payload.segments[0], receiver.span)?;
+                        (
+                            TExpr { ty: self.locals[local as usize].ty, span: receiver.span, kind: TExprKind::Local(local) },
+                            Some(local),
+                        )
+                    }
+                    None => (self.check_expr(receiver, None)?, None),
                 }
-                None => (self.check_expr(receiver, None)?, None),
-            },
+            }
             // A bare range index as a receiver (`v[1..].iter()`): the unsized
             // place is read as the subslice it names, never as a sized value.
             _ if self.is_bare_slice_range(receiver) => (self.bare_slice_range(receiver, span)?, None),
@@ -30257,7 +30327,7 @@ self.is_place(base)
             form: StmtForm::Expr(ExprTree {
                 span,
                 kind: ExprKind::Assign(Box::new(AssignExpr {
-                    place: PlaceTree { base: count_name.to_owned(), base_span: span, derefs: 0, fields: Vec::new(), span },
+                    place: PlaceTree { base: count_name.to_owned(), base_span: span, type_args: Vec::new(), derefs: 0, fields: Vec::new(), span },
                     // The count's step is the desugaring's own `n = n + 1`, not a
                     // written `+=`: there is no operator for a checker to call.
                     compound: None,
@@ -34952,7 +35022,7 @@ self.is_place(base)
             // A turbofish names an instantiation, and an instantiation is not a
             // place: `&f::<u8>` and `f::<u8> = 3` read the binding here rather than
             // through the value arm, which is why the rule is asked at this door too.
-            self.refuse_written_type_args(segments, &payload.type_args, expr.span)?;
+            self.refuse_written_type_args(Position::Place, segments, &payload.type_args, expr.span)?;
             if let Some((_, local)) = self.qualified_consts.iter().find(|(seen, _)| seen == segments) {
                 let ty = self.locals[*local as usize].ty;
                 return Ok((TPlace { local: *local, projections: Vec::new() }, ty));
@@ -35089,6 +35159,12 @@ self.is_place(base)
     /// mutability rules rustc applies — a frozen binding is E0594 (or E0384 for a
     /// whole binding), and a write through a `&` is E0596.
     fn check_place_target(&mut self, place: &busty_syntax::PlaceTree) -> Result<(TPlace, Ty), ()> {
+        // A turbofish names an instantiation and an instantiation is not storage:
+        // `let mut f = 3; f::<u8> = 4;` is rustc's E0109, and reading the base as a
+        // binding is what compiled it and printed `4`. The written arguments are
+        // the parser's (`PlaceTree::type_args`), because a place read as a name
+        // alone cannot tell this program from the one rustc accepts.
+        self.refuse_written_type_args(Position::PlaceWrite, std::slice::from_ref(&place.base), &place.type_args, place.base_span)?;
         let local = self.local_of(&place.base, place.base_span)?;
         // Assigning to the whole binding puts a new value in a moved-out one, which
         // Rust allows; a write *into* a moved value is a use of it, and so is a
@@ -41905,7 +41981,7 @@ self.function_item_of(segments)
                 // `let f = 3; f::<u8>` (rustc's E0109) and `None::<u8>` at an
                 // `Option<String>` (its E0308). One rule, ahead of every arm below
                 // that would otherwise answer without it.
-                self.refuse_written_type_args(segments, type_args, span)?;
+                self.refuse_written_type_args(Position::Value, segments, type_args, span)?;
                 // `None` is the built-in option's other constructor, and its
                 // payload's type is the expected one's.
                 if segments.len() == 1
