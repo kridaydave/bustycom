@@ -632,7 +632,17 @@ impl<'a> CodegenItem<'a> {
             // element's members are written into the module inline, and the adt
             // they hold is named nowhere else either — `(*t).0.b` on a
             // `t: &(S, u8)` is such a read.
-            Ty::Array { elem, .. }
+            //
+            // A raw pointer is the same question with no reference in it: a field
+            // read through `*p` names the pointee in its `getelementptr`, so a body
+            // whose only sight of an aggregate is `p: *const S` names `%adtS` and
+            // nothing else does. Left out of this walk, the module named a type it
+            // did not declare — which LLVM reads as an opaque struct and rejects
+            // (`base element of getelementptr must be sized`), while the native
+            // encoder sized it as no bytes at all and answered every field at
+            // offset zero.
+            Ty::RawPtr { elem, .. }
+            | Ty::Array { elem, .. }
             | Ty::Slice { elem, .. }
             | Ty::Vec { elem }
             | Ty::Option { elem }
