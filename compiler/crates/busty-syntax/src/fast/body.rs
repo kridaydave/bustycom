@@ -2972,7 +2972,7 @@ fn place_of(e: &ExprTree) -> Option<PlaceTree> {
         match &cursor.kind {
             ExprKind::Path(p) if p.segments.len() == 1 => {
                 fields.reverse();
-                return Some(PlaceTree { base: p.segments[0].clone(), base_span: p.span, derefs, fields, span: e.span });
+                return Some(PlaceTree { base: p.segments[0].clone(), base_span: p.span, type_args: p.type_args.clone(), derefs, fields, span: e.span });
             }
             ExprKind::Unary(UnOp::Deref, inner) if fields.is_empty() => {
                 derefs += 1;
