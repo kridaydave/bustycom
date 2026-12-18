@@ -9601,12 +9601,57 @@ self.is_place(base)
     /// statement, so the slot becomes the enclosing block's: the same value in the
     /// same place, released where rustc releases it. A byte literal is not a slot
     /// at all (its bytes live in read-only data, which outlives every block).
+    ///
+    /// Rustc's rule is syntactic, so it reaches a `&temporary` through the nodes
+    /// that carry an initialiser's borrow onward and stops at the rest: an
+    /// aggregate literal (`S { r: &t }`, `(&t,)`, `[&t]`), the tail of a block, the
+    /// branch an `if` or a `match` takes, a cast, and the `dyn` coercion this
+    /// build spells as [`TExprKind::MakeDyn`] — that last one is how
+    /// `let r: &dyn T = &A { .. }` was reaching a slot its statement released. A
+    /// call argument, a method receiver and an index stop the walk, and the
+    /// temporary there keeps its statement's life, which is rustc's scope too.
     fn extend_statement_slot(&self, init: TExpr) -> TExpr {
-        let TExprKind::TempRef { value, mutable } = init.kind else { return init };
-        if byte_blob(&value).is_some() {
-            return TExpr { kind: TExprKind::TempRef { value, mutable }, ..init };
-        }
-        TExpr { kind: TExprKind::TempExtRef { value, shape: TempShape::Whole, mutable }, ..init }
+        let TExpr { ty, span, kind } = init;
+        let extend = |init: &TExpr| self.extend_statement_slot(init.clone());
+        let extended = match kind {
+            // The value in a slot its statement releases becomes the enclosing
+            // block's slot, unless it is a byte literal, whose bytes are in
+            // read-only data and outlive every block.
+            TExprKind::TempRef { value, mutable } => {
+                if byte_blob(&value).is_some() {
+                    TExprKind::TempRef { value, mutable }
+                } else {
+                    TExprKind::TempExtRef { value, shape: TempShape::Whole, mutable }
+                }
+            }
+            TExprKind::MakeDyn { value, trait_def, vtable } => {
+                TExprKind::MakeDyn { value: Box::new(extend(&value)), trait_def, vtable }
+            }
+            // `Some(&t)` is a tuple-variant literal, which rustc's rule carries
+            // the borrow through exactly as it carries a braced one.
+            TExprKind::Some(value) => TExprKind::Some(Box::new(extend(&value))),
+            TExprKind::Tuple(elements) => TExprKind::Tuple(elements.iter().map(extend).collect()),
+            TExprKind::Array(elements) => TExprKind::Array(elements.iter().map(extend).collect()),
+            TExprKind::Repeat { value, len } => TExprKind::Repeat { value: Box::new(extend(&value)), len },
+            TExprKind::Struct { def, inst, variant, fields } => {
+                TExprKind::Struct { def, inst, variant, fields: fields.iter().map(extend).collect() }
+            }
+            TExprKind::Cast { value, to } => TExprKind::Cast { value: Box::new(extend(&value)), to },
+            TExprKind::Block(block) => TExprKind::Block(TBlock { tail: block.tail.as_deref().map(extend).map(Box::new), ..block }),
+            TExprKind::If { cond, then, otherwise } => TExprKind::If {
+                cond,
+                then: TBlock { tail: then.tail.as_deref().map(extend).map(Box::new), ..then },
+                otherwise: otherwise.map(|other| Box::new(extend(&other))),
+            },
+            TExprKind::Match { scrutinee, arms } => TExprKind::Match {
+                scrutinee,
+                arms: arms.into_iter().map(|arm| TArm { body: self.extend_statement_slot(arm.body), ..arm }).collect(),
+            },
+            // Everything else ends the borrow's life at the statement: a call
+            // argument, a method receiver, an index, an operand.
+            kind => kind,
+        };
+        TExpr { ty, span, kind: extended }
     }
 
     /// The reference an extended borrow names, when the slot can hold what it

@@ -897,6 +897,7 @@ pub fn build(store: &Store, res: &Resolution, checked: &CheckedBody, body: BodyI
         at: None,
         loops: Vec::new(),
         scopes: vec![Scope { locals: checked.params.iter().map(|local| Local(*local)).collect() }],
+        extended_into: None,
         flags: vec![None; checked.locals.len()],
         temp_releases: Vec::new(),
         release_cursors: Vec::new(),
@@ -1354,6 +1355,12 @@ struct Builder<'a> {
     /// `continue`) runs the scopes outside it. Each one carries a drop flag, so a
     /// path that never built it, or that moved it out, does not release it twice.
     temps: Vec<Local>,
+    /// The scope a `let` initialiser's extended temporary belongs to: the block
+    /// the binding is declared in. Set while that initialiser is lowered, because
+    /// the drop has to land past the expression the borrow was written in — an
+    /// `if` branch or a block inside the initialiser opens a scope of its own, and
+    /// a slot released with it would go before the binding is read.
+    extended_into: Option<usize>,
 }
 
 /// What a `return`, or the end of a by-value `for`, does with one live vector: its
@@ -2493,7 +2500,14 @@ impl Builder<'_> {
                                 // nothing.
                                 self.set_flag(Local(*local), true);
                             } else {
-                                let value = self.lower_expr(init)?;
+                                // A `let` initialiser is the one place rustc's
+                                // temporary-lifetime extension reaches, so this is
+                                // where an extended slot's owner is named.
+                                let binding_scope = self.scopes.len().saturating_sub(1);
+                                let outer = self.extended_into.replace(binding_scope);
+                                let value = self.lower_expr(init);
+                                self.extended_into = outer;
+                                let value = value?;
                                 self.assign(Local(*local), Rvalue::Use(value));
                                 if releases_on_drop(self.store, init.ty) {
                                     self.set_flag(Local(*local), true);
@@ -4200,6 +4214,13 @@ impl Builder<'_> {
             // extension), and the read happens after the call that built it has
             // returned. Registering it on the scope drops it where the block ends,
             // after the binding, exactly where rustc's temporary dies.
+            //
+            // The block is the one the binding is declared in, not the innermost
+            // one lowering is inside: rustc's rule extends the temporary past the
+            // expression it was written in, so `let r = if c { &t } else { &u }`
+            // releases both at the end of the `let`'s block, and a slot registered
+            // on the branch's scope would be released where the branch ends —
+            // before the binding is read, which is the whole defect.
             TExprKind::TempExtRef { value, shape, mutable: _ } => {
                 let inner_ty = value.ty;
                 let lowered = self.lower_expr(value)?;
@@ -4207,7 +4228,8 @@ impl Builder<'_> {
                 self.assign(slot, Rvalue::Use(lowered));
                 if releases_on_drop(self.store, inner_ty) {
                     self.set_flag(slot, true);
-                    if let Some(scope) = self.scopes.last_mut() {
+                    let owner = self.extended_into.unwrap_or(self.scopes.len().saturating_sub(1));
+                    if let Some(scope) = self.scopes.get_mut(owner) {
                         scope.locals.push(slot);
                     }
                 }
