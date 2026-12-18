@@ -157,24 +157,30 @@ env:
   # the box, and a box that answers everybody but this run is named as starvation instead of
   # being excused as saturation.
   #
-  # The lanes on this anchor on 17 Dec are `build`, `refuse-freshness`, `preflight`, `selftest`
-  # and `in-process`, and the last three joined for reasons that each have their own run in
-  # their own comment. The measurement that added them is the one from 16 Dec repeated at
-  # 09:20Z-10:10Z on 17 Dec, and it is worse: fifteen pull-request runs held `selftest` queued
+  # The lanes on this anchor on 17 Dec are `build`, `refuse-freshness`, `preflight` and
+  # `selftest`, and the last two joined for reasons that each have their own run in their own
+  # comment. The measurement that added them is the one from 16 Dec repeated at 09:20Z-10:10Z
+  # on 17 Dec, and it is worse: fifteen pull-request runs held `selftest` queued
   # on `ubuntu-24.04` and not one started, while the account's hosted pool served `preflight`
   # and `memory` only, and the box's three runners answered `build` and `refuse-freshness` in
   # 34-92 s each. `preflight` was itself queued behind the lanes it was watching. A lane that
   # is waiting on a pool that serves something else first is not a lane with a queue, it is a
   # lane without a host.
   #
-  # Everything here except `memory` still has one test or one requirement that looks like a
-  # reason to keep it on an image, and each was measured rather than argued on 17 Dec:
-  # `selftest`'s image test is green six times out of six on the box at load 6.2-7.2, and
-  # `in-process` builds and *selects* the LLVM backend on a box that carries LLVM 23.1.3's
-  # development headers. The rule that comes out of the split is unchanged and worth keeping
-  # beside it: a lane belongs on the box only when *every* instrument it runs is a function of
-  # the tree — and `memory` grades a resident peak, which is why it is the one lane here that
-  # no idle box can take.
+  # `in-process` joined the same day and left it the same day, and it is the one lane of the
+  # five that was measured wrong rather than measured late: the box builds and selects the LLVM
+  # backend (it carries LLVM 23.1.3's development headers), and what it cannot do is *finish*
+  # the arm's corpus — 58m41s inside a 60-minute cap on job 154650953844 against 18m09s on the
+  # image, because four cores shared with two other lanes are not four cores. Its own comment
+  # has the numbers.
+  #
+  # What is left still has one test or one requirement that looks like a reason to keep it on
+  # an image, and it was measured rather than argued on 17 Dec: `selftest`'s image test is green
+  # six times out of six on the box at load 6.2-7.2. The rule that comes out of the split is
+  # unchanged and worth keeping beside it: a lane belongs on the box only when *every*
+  # instrument it runs is a function of the tree *and* the lane fits in the box's share of it —
+  # `memory` grades a resident peak and no idle box can take it, and a lane whose wall is an
+  # hour of three runners starves the lanes that judge the tree.
   #
   # The trade is stated rather than avoided: `poopmachine` is also a thread host — four
   # cores and 7 GB shared with crew work — so a lane here competes with a build somebody is
@@ -191,12 +197,11 @@ env:
   # JSON, and `poopmachine` is carried by all three of our runners and by no hosted image.
   PR_LANE_RUNNER: &pr-lane-runner ${{ github.event_name == 'pull_request' && 'poopmachine' || 'ubuntu-24.04' }}
 
-  # The lanes whose verdicts are readings of the machine rather than of the tree. They are on
-  # their own anchor rather than an inline `ubuntu-24.04` so that this file has exactly two
-  # places a host is decided, and this one is the host a measurement is taken on — the half
-  # of the split above that does not move with capacity. A lane belongs here when its verdict
-  # is a reading of the host, and none of these is a candidate for `poopmachine` however idle
-  # it is.
+  # The lanes whose verdicts are readings of the machine rather than of the tree, plus the one
+  # lane that outgrew the box. They are on their own anchor rather than an inline
+  # `ubuntu-24.04` so that this file has exactly two places a host is decided, and this one is
+  # the host a measurement is taken on — the half of the split above that does not move with
+  # capacity.
   #
   #   `memory`      grades the 10x block. The graded row is judged on `cox.local`, and a
   #                 laptop row is a different host class: the same binary read 9.82x on a
@@ -204,14 +209,16 @@ env:
   #                 to the graded class, so moving this lane here does not make the gate
   #                 cheaper, it makes it wrong. Its own comment carries the second reason:
   #                 the box's cargo registry is not the tree `real_source.py` globs.
+  #   `in-process`  is here because of its wall and not its subject: 19m24s of a dedicated
+  #                 four-core runner for a corpus it does not finish inside an hour on four
+  #                 cores shared three ways. Its verdict would read the same on either host;
+  #                 the box is simply not big enough to reach one. Its own comment has the
+  #                 two runs.
   #
-  # `memory` is the only lane left on this anchor on 17 Dec, and it is the one that cannot
-  # leave it: it is a required check and its verdict is a page-table peak. `in-process` and
-  # `selftest` were here before it and each had a reason that turned out to be a fact about a
-  # host that has since changed — the box now carries LLVM 23's development headers, and its
-  # harness image test survives its own contention — so neither is here any more. A reader
-  # adding a lane should ask the same question `memory` answers yes to: is the number this
-  # lane publishes a property of the box it ran on?
+  # So a lane arrives here for one of two reasons, and both are measured: its number is a
+  # property of the host, or its wall does not fit in the host's share of the box. A reader
+  # adding a lane should ask which of the two, and `selftest` is the example of a lane that
+  # was asked both and stayed on the anchor.
   GRADED_RUNNER: &graded-runner ubuntu-24.04
 
 jobs:
@@ -370,7 +377,7 @@ jobs:
     # Which lanes it watches is read from the run, not kept in a string: every job carries
     # the labels it was dispatched with, so the watched set is the lanes of this run that
     # asked for something other than a hosted image. Since 17 Dec that set is `build`,
-    # `refuse-freshness`, `selftest` and `in-process`; the derivation is what keeps whatever
+    # `refuse-freshness` and `selftest`; the derivation is what keeps whatever
     # takes the box next watched without anybody remembering to add it, and this job is the
     # lane that arrived on the box without anybody adding it — it is read from the same labels,
     # and it excludes itself, because a preflight in progress is not evidence that the label
@@ -1251,10 +1258,10 @@ jobs:
     # not a verdict: the arm's own `Ask the compiler which backend it selected` step is what
     # proves the headers it linked are LLVM 23.
     if: github.event_name == 'push' || github.event_name == 'schedule'
-    # Hosted, not the anchor: this job *is* the LLVM 23 install, and LLVM 23 is the one
-    # thing the box is not for. It also only runs on a push or the nightly, where the
-    # anchor resolves to this image anyway — named so a later reader does not have to
-    # evaluate the anchor to see it.
+    # Hosted, and the literal rather than the anchor: the anchor resolves to this image on
+    # both events this job runs on anyway, and the entry it warms is only readable by the
+    # runners of the host that saved it — a warm install on the box would fill the box's own
+    # apt and cargo caches and never be seen by the `ubuntu-24.04` runner the arm now runs on.
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -2667,15 +2674,11 @@ jobs:
     # The `llvm` feature assembles IR inside the compiler by linking LLVM, which
     # needs LLVM 23's development headers. The hosted `ubuntu-24.04` runner ships
     # LLVM 18, which `llvm-sys 231` does not build against, so this job installs
-    # LLVM 23 from LLVM's own apt repository where it has to; on the box it does not
-    # have to. That sentence used to read "the box carries the 23 *runtime* and not
-    # the headers (no `--features llvm` build there has been green)", and on 17 Dec
-    # the box was measured instead: `llvm-config --version` is 23.1.3 at `/usr`, the
-    # development headers are on disk, `--features llvm` builds both binaries, and
-    # `--print busty-backend` answers `llvm-text assembler=in-process` under
-    # `BUSTY_BACKEND=llvm`. The version check below still refuses a build against
-    # any other LLVM: the install is what makes the check pass, not a relaxation of
-    # it.
+    # LLVM 23 from LLVM's own apt repository (`llvm-23` above), and the prefix step
+    # below refuses a build whose installation has no development headers: a
+    # provisioning failure at that line reads as a codegen bug in the pull request
+    # otherwise. The version check refuses any LLVM but 23, which is what the
+    # install is for.
     #
     # What it answers is the second backend's: the whole conformance corpus,
     # assembled by LLVM, held to rustc case by case — once with the assembler inside
@@ -2749,29 +2752,31 @@ jobs:
     # compile, which is not silence — `verdict` names the arm's conclusion.
     needs: build
     if: always() && needs.build.result == 'success' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || github.event_name == 'pull_request')
-    # `PR_LANE_RUNNER`, and the box carries the headers this arm links: the reason this job
-    # was hosted was that "the box has the 23 runtime and not the headers", and at `dc3a606cc`
-    # it has both — `llvm-config --version` 23.1.3 at prefix `/usr`, with
-    # `/usr/include/llvm/IR/LLVMContext.h` and `/usr/include/llvm-c/Core.h` present, which is
-    # exactly what the prefix step below demands. Measured on the box, not inferred from the
-    # package list: `cargo build -p busty-driver --bin bustc --features llvm` and
-    # `-p busty-codegen --bin busty-asm --features llvm` both finished (exit 0), and
-    # `BUSTY_BACKEND=llvm ./bustc --print busty-backend` answered `llvm-text
-    # assembler=in-process` while the same binary with no variable answered `native`. The
-    # `llvm-23` composite installs nothing where this is already true (its first step reads
-    # `llvm-config --version` and skips the apt work on a `23.*`), so the arm costs the box
-    # one cold `--features llvm` build and its corpus run.
-    runs-on: *pr-lane-runner
-    # The cold `--features llvm` build links `libLLVM-23`, then one corpus run. A hosted
-    # runner is one of a pool and has this job to itself; the box runs three lanes at once
-    # and is a laptop, so the same wall is paid under contention — 534 s measured on a
-    # four-core hosted runner, and this job's own corpus is the expensive half. The condition
-    # is `github.event_name` and not `runner.environment`, which is the same question this
-    # job's `runs-on` asks (`PR_LANE_RUNNER`) and for the same reason: the `runner` context is
-    # not available to `timeout-minutes`, and a workflow that names it there is rejected whole
-    # — a push of that file records a failed run with zero jobs, and every `pull_request` run
-    # of it is the same run.
-    timeout-minutes: ${{ github.event_name == 'pull_request' && 60 || 30 }}
+    # `GRADED_RUNNER` on every event, and this lane is the one that left the box instead of
+    # joining it. It carries LLVM 23.1.3's development headers and builds and selects the
+    # backend there (`dc3a606cc`: `llvm-config --version` 23.1.3 at `/usr`, both binaries
+    # built, `--print busty-backend` answering `llvm-text assembler=in-process`), so the
+    # reason it is not there is the wall rather than the build. Measured on 17 Dec on job
+    # 154650953844 (`poopmachine-3`, run 50134477764): the build step finished in 53 s and
+    # the corpus step was still running when the job's own 60-minute cap killed it — 58m41s,
+    # `cancelled`, at one shard an arm. The same arm on `ubuntu-24.04` in run 50186065590
+    # finished the whole job in 19m24s — corpus 18m09s over four shard processes, on a
+    # `--features llvm` build the rust cache had already made. The box is four cores shared
+    # with two other lanes and with crew work, so the arm's corpus is the half that does not
+    # fit there: the lane did not converge in an hour and held a third of the fleet for it,
+    # which is worse than the hosted minutes it saves.
+    runs-on: *graded-runner
+    # A backstop rather than a budget, and the same number on every event because the host is
+    # the same on every event. The cold `--features llvm` build links `libLLVM-23` and then one
+    # corpus run, and the whole job measured 19m24s on `ubuntu-24.04` (run 50186065590): 60
+    # minutes is three times that, deliberately, because a job killed by its own cap is a
+    # `cancelled` arm and a cancelled arm is not a red — the coverage would go missing
+    # silently, which is the one failure this lane exists to make noisy. The box's shape of
+    # this line asked `github.event_name`, which is also the only form that parses: `runner`
+    # is not a job-level context, and a workflow that names it here is rejected whole — a push
+    # of that file records a failed run with zero jobs, and every `pull_request` run of it is
+    # the same run.
+    timeout-minutes: 60
     # `direct` is the in-process assembler, no helper involved; `helper` is the same
     # backend with LLVM in one long-lived child process. Both run below, at once.
     env:
