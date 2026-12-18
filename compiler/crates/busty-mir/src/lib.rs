@@ -358,6 +358,11 @@ pub enum Rvalue {
     /// [`Ty::BoxUnsized`] local holds. The vector's own words are emptied in the
     /// same step, so the one block has one owner and no release runs over it.
     CStrBox(Place),
+    /// `&CString` where a `&CStr` is wanted: the payload's block beside its length
+    /// *plus the terminator* — the pair a `&CStr` local holds — read off a
+    /// `CString` that keeps its vector. The same words `CStrBox` builds, with
+    /// nothing emptied: the `CString` still owns its block.
+    CStrRef(Place),
     /// `CStr::to_bytes(&self)`: the pair's address beside its length less the
     /// terminator, as the `{ ptr, i64 }` a `&[u8]` is.
     CStrBytes(Place),
@@ -694,7 +699,7 @@ fn operands_of(rvalue: &Rvalue) -> Vec<&Operand> {
         | Rvalue::VecFromSlice(operand) => {
             vec![operand]
         }
-        Rvalue::CStrBox(_) | Rvalue::CStrBytes(_) => Vec::new(),
+        Rvalue::CStrBox(_) | Rvalue::CStrRef(_) | Rvalue::CStrBytes(_) => Vec::new(),
         Rvalue::MakeDyn { value, .. } => vec![value],
         Rvalue::Cast { value, .. } => vec![value],
         Rvalue::ElementGet { index, .. } => vec![index],
@@ -5147,6 +5152,15 @@ impl Builder<'_> {
                 self.assign(temp, Rvalue::CStrBox(place));
                 Ok(Operand::Copy(temp))
             }
+            // `&CString` where a `&CStr` is wanted: the payload's block beside its
+            // length plus the terminator, read off a `CString` that keeps its
+            // vector.
+            TExprKind::CStrRef { place } => {
+                let place = self.place(place);
+                let temp = self.temp(expr.ty);
+                self.assign(temp, Rvalue::CStrRef(place));
+                Ok(Operand::Copy(temp))
+            }
             // `CStr::to_bytes`: the pair's address beside a length one short of
             // it, as the slice it is read through.
             TExprKind::CStrBytes { place } => {
@@ -8929,7 +8943,7 @@ pub fn borrow_check(mir: &mut MirBody, diags: &mut Diags) -> bool {
                         | Rvalue::VecFromSlice(operand)
                         | Rvalue::MakeDyn { value: operand, .. } => read.extend(operand_local(operand)),
                         Rvalue::MakeStr(place) => read.push(place.local),
-                        Rvalue::CStrBox(place) | Rvalue::CStrBytes(place) => read.push(place.local),
+                        Rvalue::CStrBox(place) | Rvalue::CStrRef(place) | Rvalue::CStrBytes(place) => read.push(place.local),
                         Rvalue::StrCharStep { base, .. } => read.push(base.local),
                         Rvalue::StringNew => {}
                         Rvalue::StringWithCapacity(cap) => read.extend(operand_local(cap)),
