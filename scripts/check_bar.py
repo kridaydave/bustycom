@@ -184,8 +184,8 @@ EXEMPT = {}
 # Rows that are priced but start below the bar, each with the reading it starts from.
 #
 # "Uniformly 10x, no exceptions" is false on two rungs and the gate priced neither:
-# `unicode-ident` at its own size reads 6.79x, and the flat shape falls under 10x
-# above 100k lines (9.41x at 211k, 9.19x at 444k). A row priced against the bar alone
+# `unicode-ident` at its own size reads 6.74x, and the flat shape falls under 10x
+# above 100k lines (9.33x at 211k, 9.19x at 444k). A row priced against the bar alone
 # blocks every landing, which turns the honest reading into a permanent red; a row
 # priced against nothing is how both stayed invisible for a month. So these rows are
 # priced against their own start instead: every run must measure them, every run
@@ -200,17 +200,17 @@ EXEMPT = {}
 # absolutely like the rest).
 SHORT_START = {
     "crate:unicode-ident": {
-        "ratio": 6.79, "bustc_kb": 13608, "rustc_kb": 92676, "lines": 976,
+        "ratio": 6.74, "bustc_kb": 13596, "rustc_kb": 92616, "lines": 976,
         "host_class": "AMD EPYC", "threads": 2, "rustc": "1.96.1",
-        "binary_md5": "596280c529e69c5530ade90f7396b5b7", "date": "2026-12-18",
+        "binary_md5": "ba92a5860ee9e58723f88f2cdafb827d", "date": "2026-12-18",
         "why": ("a real crate at its own size: a 976-line crate's fixed floor is a "
                 "far larger share of its peak than a 20k-line fixture's, and its one "
                 "enormous const table is a shape no generated rung has"),
     },
     "portable:200k": {
-        "ratio": 9.41, "bustc_kb": 71640, "rustc_kb": 674164, "lines": 211543,
+        "ratio": 9.33, "bustc_kb": 71580, "rustc_kb": 668088, "lines": 211543,
         "host_class": "AMD EPYC", "threads": 2, "rustc": "1.96.1",
-        "binary_md5": "596280c529e69c5530ade90f7396b5b7", "date": "2026-12-18",
+        "binary_md5": "ba92a5860ee9e58723f88f2cdafb827d", "date": "2026-12-18",
         "why": ("the flat shape above 100k lines, where the ratio converges on the "
                 "marginal slope between the two floors rather than on 10x; there was "
                 "no row above 20k at all before it"),

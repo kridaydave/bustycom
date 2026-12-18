@@ -62,17 +62,21 @@ rustc 1.96.1 at ~84 MB and ~12.5x against 1.99.0 at ~116 MB.
 
 The starts recorded in `SHORT_START` were taken on a two-thread AMD EPYC cloud box
 (`cox.local`, kernel 6.1.158+, `transparent_hugepage` `madvise`) with the release build
-`md5 596280c529e69c5530ade90f7396b5b7` at the merge of `be0e2f2` into the coverage branch
-(manifest head `4e403e87`, 810 sources, `sources.sha256 2fbf0be96af114f8`), 18 Dec — host
+`md5 ba92a5860ee9e58723f88f2cdafb827d` at the merge of `c6c16f9` into the coverage branch
+(manifest head `5ae9d36f`, 810 sources, `sources.sha256 6da016906a2f2b8c`), 18 Dec — host
 `quiet` before the sweep, 3 interleaved reps + 1 warmup:
 
 | row | bustc own | rustc own | ratio | spread | misses 10x by |
 |---|---:|---:|---:|---|---:|
-| `crate:unicode-ident` | 13,608 kB | 92,676 kB | **6.79x** | 6.34–6.81x | 5,948 kB |
-| `portable:200k` | 71,640 kB | 674,164 kB | **9.41x** | 9.41–9.43x | 4,766 kB |
+| `crate:unicode-ident` | 13,596 kB | 92,616 kB | **6.74x** | 6.30–6.87x | 5,855 kB |
+| `portable:200k` | 71,580 kB | 668,088 kB | **9.33x** | 9.32–9.33x | 5,140 kB |
 
-The same session read `tier:200k` at **15.86x** [15.77–16.02] — 121,200 kB against
-1,946,500 kB — which clears the bar and is therefore a bar row, asserted absolutely.
+The same session read `tier:200k` at **15.76x** [15.57–15.88] — 122,812 kB against
+1,935,868 kB — which clears the bar and is therefore a bar row, asserted absolutely.
+
+At the smallest rung the reference arm itself is the loud one: `rustc`'s page peak on
+`unicode-ident` ranged 85,332–93,424 kB (8 MB) over three reps, which is why that row's
+ratio spans 0.57x. It is a row for a ratchet, not for a tenth of a decimal place.
 
 Read on any **other** class, both rows are still measured and printed, and the ratchet
 says *unverified* rather than comparing across machines. Recording a class's start is
