@@ -45,6 +45,14 @@ and every field in them is read positionally — a record's field count is part 
 the version, which is why adding one is a `BUSTYMETA` bump and never a quiet
 trailing field.
 
+A bump also moves `bustc -vV`, which carries `metadata-format: BUSTYMETA<N>` beside
+the two `runtime:` lines. That line is not documentation: cargo hashes the
+compiler's `-vV` into the fingerprint of everything it builds, so the bump makes
+cargo rebuild every dependency itself, with a new artifact name. A bump that left
+`-vV` byte-identical would be invisible to cargo — the dependency would keep its
+older image, the reader would refuse it with `rebuild the dependency`, and
+`cargo build` would report `Finished` with that image still in place.
+
 A field is `+name=type` for a public field and `-name=type` for a private one,
 joined by `|`: none of `+ - = |` occurs in the type grammar, so a field's type
 (`[i64; 4]`, `geo::Point`, `Vec<u8>`) can never be split inside itself.
