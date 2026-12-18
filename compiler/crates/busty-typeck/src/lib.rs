@@ -17009,17 +17009,30 @@ self.is_place(base)
                 let Some(concrete) = self.store.pointee_of(id) else { return Ok(found) };
                 self.unsize(found, trait_def, concrete, expected, span)
             }
-            // Anything else where a trait object is expected is not a coercion:
-            // only a `&T`, a `&mut T` or a `Box<T>` of a type with an `impl` in
-            // scope becomes an object, and the two arms above are the whole list.
-            // A value of another type is rustc's E0308 here, not a value the
-            // backend is handed and cannot build a table for.
+            // An object where another object is expected. The only shape that is a
+            // coercion is the same object under a narrower name — an auto-trait
+            // bound dropped, or an exclusive borrow lent shared — because the
+            // second word already answers the narrower type's calls: a marker
+            // never had a table entry, and every other field is the same.
+            //
+            // Two *different* traits are not a retype in either direction. An
+            // upcast to a supertrait is legal in rustc and is a real table
+            // operation (see `restates_as_an_object`), so it is refused by name
+            // rather than retyped into whichever method sits at the parent's slot;
+            // an unrelated trait is rustc's E0308 here, not a value the backend is
+            // handed and cannot build a table for.
             (Ty::Dyn { .. }, got) => {
                 // A struct literal's type is an open application while a body's
                 // inference is open, so it is settled before the message names it.
                 let got = self.settle_app(got, span);
-                if matches!(got, Ty::Dyn { .. } | Ty::Never) {
+                if matches!(got, Ty::Never) || self.restates_as_an_object(expected, got) {
                     return Ok(TExpr { ty: expected, ..found });
+                }
+                if let (Some((wanted, ..)), Some((have, ..))) = (self.object_shape(expected), self.object_shape(got)) {
+                    if wanted != have && self.res.implies(have, wanted) {
+                        refusal(self.diags, span, "an upcast from one trait object to another");
+                        return Err(());
+                    }
                 }
                 self.mismatch(span, expected, got)
             }
@@ -17075,6 +17088,42 @@ self.is_place(base)
             Ty::Dyn { def, owned: false, .. } | Ty::DynPointee { def, .. } => Some(def),
             _ => None,
         }
+    }
+
+    /// An object type's own shape: the trait it names, whether the borrow is
+    /// exclusive, whether the value is owned, and the markers it promises.
+    fn object_shape(&self, ty: Ty) -> Option<(DefId, bool, bool, busty_store::AutoTraits)> {
+        match self.identity(ty) {
+            Ty::Dyn { def, mutable, owned, markers } => Some((def, mutable, owned, markers)),
+            _ => None,
+        }
+    }
+
+    /// Whether an object of `have` is the same object under `want`'s name, so the
+    /// value can simply be retyped. That is the whole of rustc's `dyn`-to-`dyn`
+    /// coercion that needs no table work: `Box<dyn Error + Send>` into a
+    /// `Box<dyn Error>` drops a marker no entry answers, and `&mut dyn T` into
+    /// `&dyn T` lends the borrow shared — the pair is the same two words either
+    /// way, and the table's slots are the trait's own.
+    ///
+    /// Two traits with a supertrait between them are the case this deliberately
+    /// refuses. The upcast is legal in rustc and it needs a table in the *parent's*
+    /// own slot order: a child's table flattens the child's methods first and the
+    /// parent's after (`walk_vtable_methods`), so the parent's slots do not line up.
+    /// A table can only be built where the concrete type is known, and an object
+    /// type has erased it — so the real repair is a second table for the supertrait
+    /// built beside the first in `Finalize::build_vtable`, plus a header word
+    /// naming it that the upcast loads instead of rebuilding the pair by hand.
+    fn restates_as_an_object(&self, want: Ty, have: Ty) -> bool {
+        let (Some((want_def, want_mut, want_owned, want_markers)), Some((have_def, have_mut, have_owned, have_markers))) =
+            (self.object_shape(want), self.object_shape(have))
+        else {
+            return false;
+        };
+        want_def == have_def
+            && want_owned == have_owned
+            && (!want_mut || have_mut)
+            && want_markers.bits() & !have_markers.bits() == 0
     }
 
     /// The one unsizing coercion: a value of `concrete` becomes a `dyn` object,
