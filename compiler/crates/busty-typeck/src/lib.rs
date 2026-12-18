@@ -4410,6 +4410,17 @@ struct Checker<'a> {
     /// nothing to expect, so the E0282 a body that never settles one gets names the
     /// element the vector is waiting for rather than an undetermined call argument.
     deferred_vec: Vec<u32>,
+    /// The pairs of [`Self::generic`] arguments a `HashMap::new()` or a
+    /// `BTreeMap::new()` opened with nothing to expect, for the same reason: a
+    /// body that never names the table's key and value is E0282, and the sentence
+    /// a reader gets says the table is what is waiting for them. One pair per
+    /// table, so a table nothing settles is one diagnostic and not two.
+    deferred_map: Vec<(u32, u32, &'static str)>,
+    /// Every table a `new()` in this body opened with nothing naming its key and
+    /// value, with the line it was built at. The constructor that opens them never
+    /// sees the types they settle on, so the bounds it would have checked are
+    /// checked once the body has settled them ([`Self::check_open_maps`]).
+    open_maps: Vec<(DefId, Span)>,
     vars: Vec<VarCell>,
     locals: Vec<LocalDecl>,
     /// Whether a borrow of a literal (`&0`) is admitted here. rustc gives a
@@ -5018,6 +5029,9 @@ pub fn check_body(
     if checker.diags.has_errors() {
         return None;
     }
+    if !checker.check_open_maps() {
+        return None;
+    }
     let mut report = None;
     if let Some(error) = reported {
         // What the body produced is what `main` reports: the instantiation is
@@ -5056,6 +5070,7 @@ pub fn check_body(
     let generic = std::mem::take(&mut checker.generic);
     let deferred_none = std::mem::take(&mut checker.deferred_none);
     let deferred_vec = std::mem::take(&mut checker.deferred_vec);
+    let deferred_map = std::mem::take(&mut checker.deferred_map);
     let mut checked = CheckedBody {
         closure: None,
         statics: std::mem::take(&mut checker.statics),
@@ -5092,12 +5107,12 @@ pub fn check_body(
                 None => break,
             }
         }
-        if !finalize_closure_body(&mut closure.body, &merged, &generic, &deferred_none, &deferred_vec, store, res, diags, lints) {
+        if !finalize_closure_body(&mut closure.body, &merged, &generic, &deferred_none, &deferred_vec, &deferred_map, store, res, diags, lints) {
             return None;
         }
     }
     checked.closures = pending.into_iter().map(|closure| closure.body).collect();
-    if !finalize_body(&mut checked, &vars, &generic, &deferred_none, &deferred_vec, store, res, diags, lints) {
+    if !finalize_body(&mut checked, &vars, &generic, &deferred_none, &deferred_vec, &deferred_map, store, res, diags, lints) {
         return None;
     }
     Some(checked)
@@ -5114,6 +5129,7 @@ fn finalize_closure_body(
     generic: &[(Option<Ty>, Span)],
     deferred_none: &[u32],
     deferred_vec: &[u32],
+    deferred_map: &[(u32, u32, &'static str)],
     store: &mut Store,
     res: &mut Resolution,
     diags: &mut Diags,
@@ -5126,7 +5142,7 @@ fn finalize_closure_body(
     while merged.len() < body.generic.len() {
         merged.push(body.generic[merged.len()]);
     }
-    if !finalize_body(body, vars, &merged, deferred_none, deferred_vec, store, res, diags, lints) {
+    if !finalize_body(body, vars, &merged, deferred_none, deferred_vec, deferred_map, store, res, diags, lints) {
         return false;
     }
     // The shim's signature is the one the body settled: a return type nothing
@@ -5150,7 +5166,7 @@ fn finalize_closure_body(
         }
     }
     for inner in body.closures.iter_mut() {
-        if !finalize_closure_body(inner, vars, &merged, deferred_none, deferred_vec, store, res, diags, lints) {
+        if !finalize_closure_body(inner, vars, &merged, deferred_none, deferred_vec, deferred_map, store, res, diags, lints) {
             return false;
         }
     }
@@ -5375,6 +5391,8 @@ impl<'a> Checker<'a> {
             item_views: Vec::new(),
             deferred_none: Vec::new(),
             deferred_vec: Vec::new(),
+            deferred_map: Vec::new(),
+            open_maps: Vec::new(),
         }
     }
 
@@ -6624,6 +6642,38 @@ impl<'a> Checker<'a> {
             (Ty::Bool, Ty::Bool) => Some(Ty::Bool),
             (Ty::Unit, Ty::Unit) => Some(Ty::Unit),
             (Ty::Adt(a), Ty::Adt(b)) if a == b => Some(Ty::Adt(a)),
+            // Two instantiations of one template whose arguments differ only in
+            // what is still open: `BTreeMap<?0, ?1>` is the table `new()` built,
+            // and `BTreeMap<&str, u32>` is the one an annotation or a later use
+            // names, so the arguments are what has to agree and the answer is the
+            // def at the joined ones. Nothing else can reach here: two settled
+            // instantiations at one template and one argument list are one def.
+            (Ty::Adt(a), Ty::Adt(b)) => {
+                if a == b {
+                    return Some(Ty::Adt(a));
+                }
+                let (left, left_args) = self.res.decompose(Ty::Adt(a))?;
+                let (right, right_args) = self.res.decompose(Ty::Adt(b))?;
+                if left != right || left_args.len() != right_args.len() {
+                    return None;
+                }
+                // The argument that is open may be nested — `Wrap<Vec<?0>>` is
+                // the shape a wrapped vector's own element is still unsettled in —
+                // so the question is asked through the whole argument and not of
+                // its head. `generic_deep_element` is the case: without the walk
+                // the pair was called two settled types and this refused a
+                // signature master answers.
+                let store = &*self.store;
+                let open = left_args.iter().chain(right_args.iter()).any(|arg| mentions_open(*arg, store, 0));
+                if !open {
+                    return None;
+                }
+                let mut joined = Vec::with_capacity(left_args.len());
+                for (one, other) in left_args.iter().zip(right_args.iter()) {
+                    joined.push(self.unify(*one, *other)?);
+                }
+                self.reinstantiate(left, a, &joined)
+            }
             // One instantiated type, two spellings: a constructor such as
             // `Option::ok_or` answers `res.app(..)` (a `Ty::App` row holding the
             // arguments) while an annotation resolves to a specialised def (a
@@ -11512,15 +11562,26 @@ self.is_place(base)
             // An applied type (`Wrap<i64>` still open at the comparison) reads
             // as its template with its arguments, the instance def's shape:
             // comparable exactly when both sides name the same instantiation.
-            _ => match (self.comparison_shape(left), self.comparison_shape(right)) {
-                (Some((ldef, largs)), Some((rdef, rargs))) => {
-                    (ldef == rdef
-                        && largs.len() == rargs.len()
-                        && largs.iter().zip(rargs.iter()).all(|(a, b)| self.representative(*a) == self.representative(*b)))
-                        || self.operand_impl_exists(left, right)
+            // A pair of two *different* shapes is still compared by one side's own
+            // impl when it declares one: `impl PartialEq<&str> for Id` is
+            // `id == "port"`, exactly as `impl PartialEq<Mask> for Flag` is
+            // `flag == mask`. Text is the pair the shape test cannot see at all — a
+            // `&str` names no template — so without asking the impl here the text
+            // branch refused a program rustc runs, and clap_builder writes this
+            // shape on seven lines (`arg.get_id() == ""`, `sc.get_name() == "help"`).
+            _ => {
+                if self.operand_impl_exists(left, right) {
+                    return true;
                 }
-                _ => false,
-            },
+                match (self.comparison_shape(left), self.comparison_shape(right)) {
+                    (Some((ldef, largs)), Some((rdef, rargs))) => {
+                        ldef == rdef
+                            && largs.len() == rargs.len()
+                            && largs.iter().zip(rargs.iter()).all(|(a, b)| self.representative(*a) == self.representative(*b))
+                    }
+                    _ => false,
+                }
+            }
         }
     }
 
@@ -11963,8 +12024,28 @@ self.is_place(base)
         // (`Wrap<i64>` open at the comparison) keeps its arguments into the
         // lookup and the borrow, where the instance def alone would lose the
         // template its generic impl is keyed on.
+        // Which `str` the *operand* selects, where a text operand is one: `str` and
+        // `&str` are one `Ty`, so `impl PartialEq<str> for T` and
+        // `impl PartialEq<&str> for T` are told apart only by the record of which
+        // spelling each header wrote, and rustc picks by the operand —
+        // `t == "x"` is `PartialEq<&str>`, and `&t == "x"` is its blanket over
+        // `PartialEq<str>` (clap_builder's `Str` and `Id` write both).
+        let mut operand_str: Option<bool> = None;
         let (subject, borrowed) = match (left_ty, right_ty) {
             (Ty::Adt(a), Ty::Adt(b)) if a == b => (Ty::Adt(a), Ty::Ref { def: a, mutable: false }),
+            // A value compared with text: its own `impl PartialEq<&str>`, which is
+            // the operand's spelling — the `&str` it was written as.
+            (Ty::Adt(a), Ty::Str) => {
+                operand_str = Some(false);
+                (Ty::Adt(a), Ty::Ref { def: a, mutable: false })
+            }
+            // A reference compared with text is rustc's blanket
+            // `impl<A: ?Sized, B: ?Sized> PartialEq<&B> for &A`: the pointee's own
+            // `impl PartialEq<str>`, read through the reference the left already is.
+            (Ty::Ref { def: a, mutable: false }, Ty::Str) => {
+                operand_str = Some(true);
+                (Ty::Adt(a), Ty::Ref { def: a, mutable: false })
+            }
             // A right operand of another type — `impl PartialEq<Mask> for Flag` —
             // leaves the subject the left side's own shape; the argument is
             // borrowed as that impl declares it, below.
@@ -12026,7 +12107,7 @@ self.is_place(base)
                     Ty::AppRef { app, .. } => Ty::App(app),
                     other => other,
                 };
-                self.res.impl_method_for_operand(subject, trait_def, method, operand)
+                self.res.impl_method_for_operand_written(subject, trait_def, method, operand, operand_str)
             })
             .and_then(|(callee, inst)| self.res.method_by_def(callee).map(|row| (row.clone(), inst)));
         let Some((found, inst)) = found else {
@@ -12523,8 +12604,12 @@ self.is_place(base)
     /// `a == b` over two sequences of one element type: the lengths and then the
     /// elements, which is what rustc's `PartialEq for Vec<T>` does. The elements'
     /// kind is what the runtime compares by, so only the kinds this build has a
-    /// rule for are accepted; an ordering is refused by name, because a vector
-    /// orders lexicographically in rustc and nothing here lowers that.
+    /// rule for are accepted: numbers, `bool`, `char`, text and floats. An
+    /// ordering is the same walk answered as a sign — the four operators and
+    /// `Ord::cmp` over a sequence both lower to it — and a number's kind carries
+    /// its signedness in the top bit (`0x80`), because the runtime reads a
+    /// scalar's order from its value and a signed value's bytes are not that
+    /// order.
     fn sequence_comparison(
         &mut self,
         op: BinOp,
@@ -12535,6 +12620,7 @@ self.is_place(base)
     ) -> Option<Result<(Ty, TExprKind), ()>> {
 
         let kind = match elem.ty(self.store) {
+            Ty::Int(int) if int.signed() => 0x80u8,
             Ty::Int(_) | Ty::Bool | Ty::Char => 0u8,
             Ty::Str | Ty::String => 1,
             Ty::Float(FloatTy::F64) => 2,
@@ -32499,6 +32585,8 @@ self.is_place(base)
             bytes_view_param: false,
             deferred_none: Vec::new(),
             deferred_vec: Vec::new(),
+            deferred_map: Vec::new(),
+            open_maps: Vec::new(),
         };
         // The environment, then the closure's own parameters.
         sub.locals.push(LocalDecl {
@@ -32700,6 +32788,8 @@ self.is_place(base)
         // one index space, and one body's E0282 text.
         self.deferred_none.extend_from_slice(&sub.deferred_none);
         self.deferred_vec.extend_from_slice(&sub.deferred_vec);
+        self.deferred_map.extend_from_slice(&sub.deferred_map);
+        self.open_maps.extend_from_slice(&sub.open_maps);
         let locals = std::mem::take(&mut sub.locals);
         drop(sub);
         // What the closure's body settled about the enclosing body's variables is
@@ -37873,16 +37963,7 @@ self.is_place(base)
     /// than ordered by its bytes, which would be a wrong table instead of a
     /// missing one.
     fn order_key(&self, def: DefId) -> Option<DefId> {
-        let method = self.res.method(def, busty_store::KEY_CMP)?;
-        // The shape is checked and not assumed: a method of this name a program
-        // wrote itself is not the comparator, and calling one of another shape
-        // would be a module the backend refuses rather than a table it orders.
-        let borrowed_self = method.sig.params.iter().all(|ty| matches!(ty, Ty::Ref { def: open, mutable: false } if *open == def));
-        let shaped = method.trait_def.is_none()
-            && method.sig.ret == Ty::Int(IntTy::I64)
-            && method.sig.params.len() == 2
-            && borrowed_self;
-        shaped.then_some(method.def)
+        derived_order(self.res, def)
     }
 
     /// The width a map's runtime hashes a key by: its size in bytes for a scalar,
@@ -38114,6 +38195,15 @@ self.is_place(base)
                 return Some(Err(()));
             }
         };
+        // A table `new()` built with nothing naming its arguments keeps them open,
+        // and this call's own arguments are what fills them (BUST-779): `insert(k, v)`
+        // names both, `get(&k)` names the key and leaves the value for the use that
+        // reads it. They are settled before the checks below, which are then the
+        // same ones an annotated table runs.
+        let (key, value) = match self.map_args_open(key, value) {
+            false => (key, value),
+            true => self.settle_map_slots(name, args, key, value),
+        };
 
         let value_elem = match ElemTy::of(self.store, self.representative(value)) {
             Some(elem) => elem,
@@ -38133,15 +38223,12 @@ self.is_place(base)
         };
         let key_width = match self.map_key_width(key) {
             Some(width) => width,
+            // A key still open is a table whose arguments a later use names, and
+            // the bounds are checked then ([`Self::check_open_maps`]).
+            None if self.map_slot_open(key) => 0,
             None => {
-                refusal(
-                    self.diags,
-                    span,
-                    &format!(
-                        "a `HashMap` keyed by `{}` (this build hashes an integer, a `bool`, a `char`, a `&str`, a `String` and a type whose bytes are its value — a struct that derives `Hash` and `Eq`, with no padding, no pointer and no tag; a key with padding, or one whose equality was written by hand, is refused because the table compares bytes and that is only the derived equality when the layout has no byte the fields did not name)",
-                        self.shown(key)
-                    ),
-                );
+
+                refusal(self.diags, span, &self.hash_key_refusal(key));
                 return Some(Err(()));
             }
         };
@@ -38305,6 +38392,115 @@ self.is_place(base)
         }
     }
 
+    /// Whether this table can hold this value: whether the value is an element at
+    /// all, and whether the table can give one back — its free walks the table's
+    /// blocks and nothing inside them, so a value that owns a buffer needs element
+    /// glue this build does not have, and accepting the shape would leak one buffer
+    /// per entry alive at drop. One sentence per reason, shared by the two
+    /// constructors and by the check a table whose arguments settled later runs
+    /// ([`Self::check_open_maps`]), so the three cannot drift.
+    fn table_value_refusal(&mut self, table: &str, value: Ty) -> Option<String> {
+        if ElemTy::of(self.store, self.representative(value)).is_none() {
+            return Some(format!(
+                "a {table} of `{}` values (a value here is {}, and `{}` is not)",
+                self.shown(value),
+                busty_resolve::ELEMENT_ROWS,
+                self.shown(value)
+            ));
+        }
+        if matches!(self.representative(value), Ty::Adt(def) if self.owns_a_read_value(Ty::Adt(def))) {
+            return Some(format!(
+                "a {table} of `{}` values (a value that owns a buffer needs element glue this build does not have)",
+                self.shown(value)
+            ));
+        }
+        None
+    }
+
+    /// The sentence a `HashMap` key this build cannot hash is refused with: a
+    /// scalar whose bytes are its value, or a `&str` whose bytes are its content.
+    /// rustc's `K: Hash + Eq` obligation, answered with a key named rather than a
+    /// table that hashes padding.
+    fn hash_key_refusal(&self, key: Ty) -> String {
+        format!(
+            "a `HashMap` keyed by `{}` (this build hashes an integer, a `bool`, a `char`, a `&str`, a `String` and a type whose bytes are its value — a struct that derives `Hash` and `Eq`, with no padding, no pointer and no tag; a key with padding, or one whose equality was written by hand, is refused because the table compares bytes and that is only the derived equality when the layout has no byte the fields did not name)",
+            self.shown(key)
+        )
+    }
+
+    /// The bounds a table opened by `new()` must satisfy once the body has settled
+    /// its arguments. The constructor never saw them: it opened two slots and went
+    /// on, and what they settle on arrives at a `let`, an `insert`, an `entry` or a
+    /// move. So the key's order and width and the value's element are asked here,
+    /// at the line the table was built, once per table.
+    ///
+    /// A table whose arguments nothing settled is left alone: E0282 is the
+    /// finalisation's to report, at the variable that wanted a type.
+    fn check_open_maps(&mut self) -> bool {
+        let open = std::mem::take(&mut self.open_maps);
+        let mut ok = true;
+        for (def, span) in open {
+            let Some((template, args)) = self.res.instance(def).map(|row| (row.template, row.args.to_vec())) else { continue };
+            let args: Vec<Ty> = args.iter().map(|arg| self.representative(*arg)).collect();
+            if args.iter().any(|arg| matches!(arg, Ty::GenVar(_) | Ty::IntVar(_) | Ty::FloatVar(_))) {
+                continue;
+            }
+            let (Some(&key), Some(&value)) = (args.first(), args.get(1)) else { continue };
+            let Some((kind, _)) = self.res.builtin_kind(template) else { continue };
+            let key_refusal = match kind {
+                busty_store::BuiltinKind::HashMap => {
+                    (self.map_key_width(key).is_none()).then(|| self.hash_key_refusal(key))
+                }
+                busty_store::BuiltinKind::BTreeMap => {
+                    (self.btree_key_width(key).is_none()).then(|| self.btree_key_refusal("a `BTreeMap` keyed by ", key))
+                }
+                _ => continue,
+            };
+            let table = match kind {
+                busty_store::BuiltinKind::HashMap => "`HashMap`",
+                _ => "`BTreeMap`",
+            };
+            if let Some(sentence) = key_refusal {
+                refusal(self.diags, span, &sentence);
+                ok = false;
+                continue;
+            }
+            if let Some(sentence) = self.table_value_refusal(table, value) {
+                refusal(self.diags, span, &sentence);
+                ok = false;
+            }
+        }
+        ok
+    }
+
+    /// A table built with no annotation: its key and its value are two open
+    /// arguments, exactly as `Vec::new()`'s element is, and the first use that
+    /// names them settles them (BUST-779). `let mut versions = BTreeMap::new();
+    /// versions.insert("a", 1u32);` is ordinary Rust, and rustc infers the pair
+    /// from the `insert` rather than from the constructor.
+    ///
+    /// Nothing is settled here: rustc leaves the arguments open until something
+    /// agrees with them, and a constructor that guessed would refuse — or accept —
+    /// a program on a type nothing had written yet. The instantiation is built
+    /// anyway, so the table has a def from its first line and every later
+    /// question about it (`builtin_kind`, the key's width, the value's element)
+    /// asks the same one it asks of an annotated table. A body that never names
+    /// them is E0282 at this expression, which is what [`Self::deferred_map`] is
+    /// for.
+    fn open_map_ctor(&mut self, template: DefId, table: &'static str, span: Span, made: fn(Ty, Ty) -> TExprKind) -> Result<TExpr, ()> {
+        let key = self.fresh_generic(span);
+        let value = self.fresh_generic(span);
+        if let (Ty::GenVar(key), Ty::GenVar(value)) = (key, value) {
+            self.deferred_map.push((key, value, table));
+        }
+        let Some(def) = self.res.instantiate(self.store, template, &[key, value]) else {
+            refusal(self.diags, span, "a table whose two open arguments did not instantiate");
+            return Err(());
+        };
+        self.open_maps.push((def, span));
+        Ok(TExpr { ty: Ty::Adt(def), span, kind: made(key, value) })
+    }
+
     /// `HashMap::new()`: the key's and the value's types come from the annotation,
     /// as a vector's element does — rustc's E0282 is what a program without one
     /// gets here too.
@@ -38341,10 +38537,11 @@ self.is_place(base)
             return Some(Err(()));
         }
         // The expected type is where the two parameters come from: a `HashMap<K, V>`
-        // annotation, or rustc's "type annotations needed".
+        // annotation, or — with nothing to expect — the two open arguments a later
+        // use settles (rustc's inference; a table nothing ever settles is E0282 at
+        // this line).
         let Some(ty) = expected.map(|expected| self.representative(expected)) else {
-            self.diags.error(Code::TYPE_ANNOTATION_NEEDED, span, "type annotations needed".to_owned());
-            return Some(Err(()));
+            return Some(self.open_map_ctor(def, "HashMap", span, |key, value| TExprKind::MapNew { key, value }));
         };
         let Some((busty_store::BuiltinKind::HashMap, params)) = self.res.builtin_kind(match ty {
             Ty::Adt(def) => def,
@@ -38368,46 +38565,59 @@ self.is_place(base)
         // call: a map that is made and never used would otherwise reach codegen and
         // be refused there, at no source line at all.
         if self.map_key_width(key).is_none() {
-            refusal(
-                self.diags,
-                span,
-                &format!(
-                    "a `HashMap` keyed by `{}` (this build hashes an integer, a `bool`, a `char`, a `&str`, a `String` and a type whose bytes are its value — a struct that derives `Hash` and `Eq`, with no padding, no pointer and no tag; a key with padding, or one whose equality was written by hand, is refused because the table compares bytes and that is only the derived equality when the layout has no byte the fields did not name)",
-                    self.shown(key)
-                ),
-            );
+
+            refusal(self.diags, span, &self.hash_key_refusal(key));
             return Some(Err(()));
         }
-        if ElemTy::of(self.store, self.representative(value)).is_none() {
-            refusal(
-                self.diags,
-                span,
-                &format!(
-                    "a `HashMap` of `{}` values (a value here is {}, and `{}` is not)",
-                    self.shown(value),
-                    busty_resolve::ELEMENT_ROWS,
-                    self.shown(value)
-                ),
-            );
-            return Some(Err(()));
-        }
-        // A value that owns a buffer needs element glue to give it back, and the
-        // map's free walks the table's blocks and nothing inside them: accepting
-        // the shape would leak one buffer per entry alive at drop. A vector value is
-        // refused above for the same reason, and a struct holding one is refused
-        // here.
-        if matches!(self.representative(value), Ty::Adt(def) if self.owns_a_read_value(Ty::Adt(def))) {
-            refusal(
-                self.diags,
-                span,
-                &format!(
-                    "a `HashMap` of `{}` values (a value that owns a buffer needs element glue this build does not have)",
-                    self.shown(value)
-                ),
-            );
+        if let Some(sentence) = self.table_value_refusal("`HashMap`", value) {
+            refusal(self.diags, span, &sentence);
             return Some(Err(()));
         }
         Some(Ok(TExpr { ty, span, kind: TExprKind::MapNew { key, value } }))
+    }
+
+    /// Whether a table's key or its value is still the open argument `new()` gave
+    /// it — the shape a `BTreeMap::new()` or `HashMap::new()` with no annotation
+    /// holds until a use names it.
+    fn map_args_open(&self, key: Ty, value: Ty) -> bool {
+        self.map_slot_open(key) || self.map_slot_open(value)
+    }
+
+    /// Whether one of a table's arguments is still an open variable.
+    fn map_slot_open(&self, slot: Ty) -> bool {
+        matches!(self.representative(slot), Ty::GenVar(_))
+    }
+
+    /// Bind an open table's key and its value to what this call's arguments are,
+    /// and to nothing more: `insert(k, v)` names both, while `entry(k)`,
+    /// `get(&k)`, `contains_key` and `remove` name the key and leave the value for
+    /// whatever reads it next. That is rustc's inference — the constructor settles
+    /// nothing, and the first use that agrees with a slot writes it.
+    ///
+    /// The argument is read in a probe because the arm that follows reads it for
+    /// real and a value may only be moved once: the probe's diagnostics and move
+    /// flags are rewound, the type it answered is kept, and the slot takes that.
+    fn settle_map_slots(&mut self, name: &str, args: &[ExprTree], key: Ty, value: Ty) -> (Ty, Ty) {
+        let count = match name {
+            "insert" => 2,
+            "entry" | "get" | "get_mut" | "contains_key" | "remove" => 1,
+            _ => 0,
+        };
+        if count == 0 || args.len() < count {
+            return (key, value);
+        }
+        for (arg, slot) in [(0usize, key), (1, value)].into_iter().take(count) {
+            if !matches!(self.representative(slot), Ty::GenVar(_)) {
+                continue;
+            }
+            let seen = self.probe_rolled_back(|checker| {
+                checker.check_expr(&args[arg], None).ok().map(|read| checker.representative(read.ty))
+            });
+            if let Some(seen) = seen {
+                let _ = self.unify(slot, seen);
+            }
+        }
+        (self.representative(key), self.representative(value))
     }
 
     /// The width a `BTreeMap` key is stored in, by the order the table reads it
@@ -38502,9 +38712,11 @@ self.is_place(base)
             self.diags.error(Code::WRONG_ARG_COUNT, span, format!("this function takes 0 arguments but {} were supplied", args.len()));
             return Some(Err(()));
         }
+        // The key and the value come from the annotation — or, with nothing to
+        // expect, they are the two open arguments the first use settles, which is
+        // rustc's inference beside `BTreeMap::new()`'s own line.
         let Some(ty) = expected.map(|expected| self.representative(expected)) else {
-            self.diags.error(Code::TYPE_ANNOTATION_NEEDED, span, "type annotations needed".to_owned());
-            return Some(Err(()));
+            return Some(self.open_map_ctor(def, "BTreeMap", span, |key, value| TExprKind::BTreeNew { key, value, cmp: None }));
         };
         let Some((busty_store::BuiltinKind::BTreeMap, params)) = self.res.builtin_kind(match ty {
             Ty::Adt(def) => def,
@@ -38524,12 +38736,8 @@ self.is_place(base)
             refusal(self.diags, span, &self.btree_key_refusal("a `BTreeMap` keyed by ", key));
             return Some(Err(()));
         }
-        if ElemTy::of(self.store, self.representative(value)).is_none() {
-            refusal(self.diags, span, &format!("a `BTreeMap` of `{}` values (a value here is {}, and `{}` is not)", self.shown(value), busty_resolve::ELEMENT_ROWS, self.shown(value)));
-            return Some(Err(()));
-        }
-        if matches!(self.representative(value), Ty::Adt(def) if self.owns_a_read_value(Ty::Adt(def))) {
-            refusal(self.diags, span, &format!("a `BTreeMap` of `{}` values (a value that owns a buffer needs element glue this build does not have)", self.shown(value)));
+        if let Some(sentence) = self.table_value_refusal("`BTreeMap`", value) {
+            refusal(self.diags, span, &sentence);
             return Some(Err(()));
         }
         let cmp = match self.representative(key) {
@@ -38937,6 +39145,13 @@ self.is_place(base)
                 return Some(Err(()));
             }
         };
+        // A table `new()` built with nothing naming its arguments keeps them open,
+        // and this call's own arguments are what fills them (BUST-779). They are
+        // settled here so the checks below are the ones an annotated table runs.
+        let (key, value) = match self.map_args_open(key, value) {
+            false => (key, value),
+            true => self.settle_map_slots(name, args, key, value),
+        };
         let value_elem = match ElemTy::of(self.store, self.representative(value)) {
             Some(elem) => elem,
             None => {
@@ -38944,7 +39159,9 @@ self.is_place(base)
                 return Some(Err(()));
             }
         };
-        if self.btree_key_width(key).is_none() {
+        // A key still open is a table whose arguments a later use names, and the
+        // bounds are checked then ([`Self::check_open_maps`]).
+        if self.btree_key_width(key).is_none() && !self.map_slot_open(key) {
             refusal(self.diags, span, &self.btree_key_refusal("a `BTreeMap` keyed by ", key));
             return Some(Err(()));
         }
@@ -44552,6 +44769,7 @@ fn finalize_body(
     generic: &[(Option<Ty>, Span)],
     deferred_none: &[u32],
     deferred_vec: &[u32],
+    deferred_map: &[(u32, u32, &'static str)],
     store: &mut Store,
     res: &mut Resolution,
     diags: &mut Diags,
@@ -44576,6 +44794,7 @@ fn finalize_body(
         generic,
         deferred_none,
         deferred_vec,
+        deferred_map,
         store,
         res,
         diags,
@@ -44671,6 +44890,30 @@ fn finalize_body(
 /// looked up by. An open parameter, an instantiation still unresolved, a bare
 /// unsized head and a reference (whose `Trait` impls come from a blanket impl
 /// this build has no table for) are not.
+/// The comparator a table or a sort calls for a key of this crate's own type: the
+/// inherent method the type's `#[derive(Ord)]` wrote ([`busty_store::KEY_CMP`]),
+/// which answers `-1`, `0` or `1` from the type's own `<` and `==`.
+///
+/// A hand-written `Ord` has no such method — the derive is what writes one — so a
+/// key this build did not derive the order of is refused by name rather than
+/// ordered by its bytes, which would be a wrong table instead of a missing one.
+///
+/// Free rather than a method because two phases ask it: the checker, where an
+/// annotated table names its key, and the finaliser, where a table built with no
+/// annotation settles one.
+fn derived_order(res: &Resolution, def: DefId) -> Option<DefId> {
+    let method = res.method(def, busty_store::KEY_CMP)?;
+    // The shape is checked and not assumed: a method of this name a program wrote
+    // itself is not the comparator, and calling one of another shape would be a
+    // module the backend refuses rather than a table it orders.
+    let borrowed_self = method.sig.params.iter().all(|ty| matches!(ty, Ty::Ref { def: open, mutable: false } if *open == def));
+    let shaped = method.trait_def.is_none()
+        && method.sig.ret == Ty::Int(IntTy::I64)
+        && method.sig.params.len() == 2
+        && borrowed_self;
+    shaped.then_some(method.def)
+}
+
 fn has_table(concrete: Ty) -> bool {
     match concrete {
         Ty::Param(_) | Ty::GenVar(_) | Ty::App(_) | Ty::Assoc(_) | Ty::Opaque(_) => false,
@@ -44691,6 +44934,8 @@ struct Finalize<'a> {
     /// Which of those a `Vec::new()` opened, for the E0282 text a body that never
     /// settled one is owed.
     deferred_vec: &'a [u32],
+    /// Which of those a table constructor opened, for the same reason.
+    deferred_map: &'a [(u32, u32, &'static str)],
     store: &'a mut Store,
     res: &'a mut Resolution,
     /// The generic variables already reported, so one unresolved call is one
@@ -44943,6 +45188,13 @@ impl Finalize<'_> {
                         "type annotations needed: `None` takes its payload's type from the place it is used".to_owned()
                     } else if self.deferred_vec.contains(&index) {
                         "type annotations needed: `Vec::new()` takes its element type from the place the vector is used".to_owned()
+                    } else if let Some((key, value, table)) = self.deferred_map.iter().find(|(key, value, _)| *key == index || *value == index) {
+                        // One table is one diagnostic: whichever of its two open
+                        // arguments finalisation reaches first reports the table,
+                        // by the name it was written with.
+                        self.reported.push(*key);
+                        self.reported.push(*value);
+                        format!("type annotations needed: `{table}::new()` takes the table's key and value from the place it is used")
                     } else {
                         "type annotations needed: a generic argument is not determined by this call's arguments or its expected type".to_owned()
                     };
@@ -45237,6 +45489,20 @@ impl Finalize<'_> {
     /// second backend rejects the module with the two struct types side by side.
     /// A body is settled before anything downstream reads it, so this is where the
     /// two are made one.
+    /// The table a map operation reads and writes through, settled: a table `new()`
+    /// built keeps its key and value open until a use names them, and the def the
+    /// operation names is the one at the settled arguments — the same def the
+    /// binding it reads through carries, which is what MIR holds the two to.
+    fn settle_map_ty(&mut self, ty: Ty) -> Ty {
+        match ty {
+            Ty::Adt(def) => match self.settle_instance(def) {
+                Some(settled) => Ty::Adt(settled),
+                None => ty,
+            },
+            other => other,
+        }
+    }
+
     fn settle_instance(&mut self, def: DefId) -> Option<DefId> {
         let (template, args) = match self.res.instance(def) {
             Some(row) => (row.template, row.args.to_vec()),
@@ -46347,19 +46613,38 @@ impl Finalize<'_> {
                 self.expr(count, false);
             }
             TExprKind::CatchUnwind { f, .. } => self.expr(f, false),
-            TExprKind::BTreeNew { .. } => {}
-            TExprKind::BTreeInsert { key, value, .. } => {
+            TExprKind::BTreeNew { key, value, cmp } => {
+                // A table built with no annotation names its two arguments here:
+                // the use that settled them may have been a `let`, a move or an
+                // `insert`, and this is where the value the block is sized for is
+                // read. A table nothing settled is E0282 at the variable.
+                *key = self.resolve(*key);
+                *value = self.resolve(*value);
+                // The constructor could not name a key of this crate's own type —
+                // it had none — so the comparator the table orders through is read
+                // where the key is, and `None` stays `None` for a key that orders
+                // by its own bytes (an integer, a `bool`, a `char`, a `&str`).
+                if cmp.is_none() {
+                    if let Ty::Adt(def) = self.representative(*key) {
+                        *cmp = derived_order(self.res, def);
+                    }
+                }
+            }
+            TExprKind::BTreeInsert { key, value, map_ty, .. } => {
                 // the map place itself carries no expression to finalize
+                *map_ty = self.settle_map_ty(*map_ty);
                 self.expr(key, false);
                 self.expr(value, false);
             }
-            TExprKind::BTreeGet { key, .. } | TExprKind::BTreeContains { key, .. } | TExprKind::BTreeRemove { key, .. } => {
+            TExprKind::BTreeGet { key, map_ty, .. } | TExprKind::BTreeContains { key, map_ty, .. } | TExprKind::BTreeRemove { key, map_ty, .. } => {
                 // the map place itself carries no expression to finalize
+                *map_ty = self.settle_map_ty(*map_ty);
                 self.expr(key, false);
             }
             TExprKind::BTreeLen(inner) => self.expr(inner, false),
             TExprKind::ListPop { .. } | TExprKind::ListClear { .. } => {}
-            TExprKind::BTreeEntryNew { key, .. } => {
+            TExprKind::BTreeEntryNew { key, map_ty, .. } => {
+                *map_ty = self.settle_map_ty(*map_ty);
                 // the map place itself carries no expression to finalize
                 self.expr(key, false);
             }
@@ -46367,13 +46652,16 @@ impl Finalize<'_> {
                 self.expr(entry, false);
                 self.expr(value, false);
             }
-            TExprKind::BTreeIter { .. } => {}
+            TExprKind::BTreeIter { map_ty, .. } => *map_ty = self.settle_map_ty(*map_ty),
             TExprKind::BTreeSetInsert { elem, .. } | TExprKind::BTreeSetContains { elem, .. } | TExprKind::BTreeSetRemove { elem, .. } => {
                 self.expr(elem, false);
             }
             TExprKind::BTreeClear(_) | TExprKind::BTreeSetIter { .. } => {}
             TExprKind::BTreeWalkNew { .. } => {}
-            TExprKind::BTreeWalkEntry { index, .. } => self.expr(index, false),
+            TExprKind::BTreeWalkEntry { index, map_ty, .. } => {
+                *map_ty = self.settle_map_ty(*map_ty);
+                self.expr(index, false);
+            }
             TExprKind::HashSetInsert { elem, .. } | TExprKind::HashSetContains { elem, .. } | TExprKind::HashSetRemove { elem, .. } => {
                 self.expr(elem, false);
             }
@@ -46409,16 +46697,22 @@ impl Finalize<'_> {
                 self.expr(array, false);
                 self.block(body);
             }
-            TExprKind::MapNew { .. } => {}
-            TExprKind::MapInsert { key, value, .. } => {
+            TExprKind::MapNew { key, value } => {
+                *key = self.resolve(*key);
+                *value = self.resolve(*value);
+            }
+            TExprKind::MapInsert { key, value, map_ty, .. } => {
+                *map_ty = self.settle_map_ty(*map_ty);
                 self.expr(key, false);
                 self.expr(value, false);
             }
-            TExprKind::MapGet { key, .. } | TExprKind::MapContains { key, .. } | TExprKind::MapRemove { key, .. } => {
+            TExprKind::MapGet { key, map_ty, .. } | TExprKind::MapContains { key, map_ty, .. } | TExprKind::MapRemove { key, map_ty, .. } => {
+                *map_ty = self.settle_map_ty(*map_ty);
                 self.expr(key, false);
             }
             TExprKind::MapLen(inner) => self.expr(inner, false),
-            TExprKind::MapEntryNew { key, entry, .. } => {
+            TExprKind::MapEntryNew { key, entry, map_ty, .. } => {
+                *map_ty = self.settle_map_ty(*map_ty);
                 self.expr(key, false);
                 *entry = self.resolve(*entry);
             }
@@ -46426,7 +46720,7 @@ impl Finalize<'_> {
                 self.expr(entry, false);
                 self.expr(value, false);
             }
-            TExprKind::MapIter { .. } => {}
+            TExprKind::MapIter { map_ty, .. } => *map_ty = self.settle_map_ty(*map_ty),
             TExprKind::ForMap { map, body, .. } => {
                 self.expr(map, false);
                 self.block(body);
