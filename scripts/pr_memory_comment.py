@@ -230,6 +230,7 @@ def _facts(payload, command):
     host = payload.get("host") or {}
     noise = (host.get("noise") or {}).get("level")
     return {"md5": md5, "sha256": sha256, "profile": bustc.get("profile"),
+            "head_sha": payload.get("head_sha"), "head_dirty": payload.get("head_dirty"),
             "rust_version": rust_version, "host_line": host_line,
             "cpu": host.get("cpu"), "kernel": host.get("kernel"), "noise": noise,
             "hostname": host.get("hostname"),
@@ -399,6 +400,11 @@ def _dependencies(facts, payload, sha, run_url):
     lines = ["<details><summary>What these numbers depend on</summary>", ""]
     if sha:
         lines.append("- head: `%s`" % sha)
+    if facts.get("head_sha"):
+        lines.append("- the artifact was taken on tree `%s`%s"
+                     % (facts["head_sha"][:12],
+                        ", with the working tree moved past it" if facts.get("head_dirty")
+                        else ""))
     if facts.get("md5") or facts.get("sha256"):
         lines.append("- `bustc` md5 `%s`, sha256 `%s`, profile `%s`"
                      % (facts.get("md5") or "-", (facts.get("sha256") or "-")[:16] + "…",

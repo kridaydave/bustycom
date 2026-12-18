@@ -16,6 +16,7 @@ corpus rig should call this module rather than keep its own copy.
 
 import hashlib
 import os
+import subprocess
 import time
 
 # Where a compiler's sources live. The manifests are in the list because a dependency
@@ -85,3 +86,32 @@ def binary_identity(path, root):
                           if newest is not None else None),
         "stale": newest is not None and newest > written,
     }
+
+
+def head_record(root):
+    """The commit the tree is at, and whether work has moved past it.
+
+    A row names the binary it measured (`md5`) and, until this existed, nothing that
+    names the tree: the 68 memory artifacts on the crew drive carried 0 git revisions
+    between them, so the one row the record could cite was tied to its commit by the
+    prose of the report beside it and by nothing inside the artifact. `head_dirty` is
+    recorded because a sha over uncommitted work is a provenance claim that is not
+    true -- a reader has to be able to see that the tree had moved past the commit.
+
+    Not a git repository, or a git that cannot answer, gives `None`: an absent
+    revision is a gap a caller can refuse, while a guessed one is a lie.
+    """
+    def _git(*args):
+        try:
+            done = subprocess.run(("git",) + args, cwd=root, timeout=30,
+                                  stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        except (OSError, subprocess.SubprocessError):
+            return None
+        if done.returncode != 0:
+            return None
+        return done.stdout.decode("utf-8", "replace").strip()
+
+    sha = _git("rev-parse", "HEAD")
+    status = _git("status", "--porcelain")
+    return {"head_sha": sha or None,
+            "head_dirty": (bool(status) if status is not None else None)}

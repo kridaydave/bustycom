@@ -26,6 +26,9 @@ against a real child process, not a mocked record:
   python3 scripts/test_head_to_head.py -v
 """
 
+import contextlib
+import io
+import json
 import os
 import re
 import sys
@@ -39,6 +42,7 @@ LANES = os.path.join(HERE, "gate_lanes.sh")
 sys.path.insert(0, HERE)
 
 import head_to_head as h2h  # noqa: E402
+from harness.core import identity  # noqa: E402  (importable: h2h puts ROOT on the path)
 
 
 def _write(directory, name, body, interpreter="/bin/sh"):
@@ -605,6 +609,46 @@ class TheCompilerIsNamed(unittest.TestCase):
         self.assertTrue(calls, "the workflow no longer runs the sweep")
         for call in calls:
             self.assertIn("--bustc", call, "a published sweep without a named compiler: %r" % call[:120])
+
+
+class TheArtifactNamesItsTree(unittest.TestCase):
+    """The commit a row is about, inside the artifact rather than in the prose beside it.
+
+    `bustc.md5` names the compiler; until this existed nothing named the tree, so the 68
+    memory artifacts on the crew drive carried 0 git revisions between them and the one
+    citable row in the record was tied to its commit by the report that quoted it. A
+    `head_sha` a reader can cite, and `head_dirty` because a sha over uncommitted work
+    is a provenance claim that is not true.
+    """
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+
+    def test_the_record_names_the_commit(self):
+        rec = identity.head_record(ROOT)
+        self.assertRegex(rec["head_sha"] or "", r"^[0-9a-f]{40}$", rec)
+        self.assertIn(rec["head_dirty"], (True, False))
+
+    def test_off_git_is_null_rather_than_invented(self):
+        rec = identity.head_record(tempfile.mkdtemp())
+        self.assertIsNone(rec["head_sha"])
+        self.assertIsNone(rec["head_dirty"])
+
+    def test_the_written_artifact_carries_it(self):
+        stub = _write(self.tmp, "stub-tree", "exit 0\n")
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            with self.assertRaises(SystemExit):
+                h2h.main(["--bustc", stub, "--bins", "hello", "--tiers", "",
+                          "--portable", "", "--reps", "1", "--warmup", "0",
+                          "--out", self.tmp])
+        payload = json.loads(buf.getvalue())
+        self.assertRegex(payload.get("head_sha") or "", r"^[0-9a-f]{40}$")
+        self.assertIn(payload.get("head_dirty"), (True, False))
+        with open(os.path.join(self.tmp, "head-to-head.json")) as f:
+            on_disk = json.load(f)
+        self.assertEqual(on_disk.get("head_sha"), payload.get("head_sha"),
+                         "the artifact a lane uploads names a different tree than the row")
 
 
 class ThePageSeriesIsEveryRep(unittest.TestCase):
