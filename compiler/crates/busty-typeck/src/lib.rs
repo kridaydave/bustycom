@@ -4397,6 +4397,11 @@ struct Checker<'a> {
     /// no fallback for a type parameter, and guessing one would compile a program
     /// rustc refuses.
     generic: Vec<(Option<Ty>, Span)>,
+    /// Set when a unification met a `GenVar` past this frame's table — a variable
+    /// another frame opened, which nothing here can bind. A call whose hint is
+    /// refused for that reason is a refusal by name rather than a mismatch between
+    /// two `{generic}` spellings (BUST-807).
+    out_of_frame_join: bool,
     /// The subset of [`Self::generic`] opened by a `None` written with nothing to
     /// expect, so the E0282 a body that never settles one gets names `None`'s
     /// payload rather than an undetermined call argument.
@@ -5316,6 +5321,7 @@ impl<'a> Checker<'a> {
             declared_params: Vec::new(),
             instance_args: Vec::new(),
             generic: Vec::new(),
+            out_of_frame_join: false,
             vars: Vec::new(),
             locals: Vec::new(),
             // The item's own scope, open for the whole of it.
@@ -6519,15 +6525,21 @@ impl<'a> Checker<'a> {
                     }
                     _ => return None,
                 };
-                match self.generic[var as usize].0 {
+                match self.generic.get(var as usize).copied() {
                     // Already settled: the pointee has to agree with what the
                     // variable holds, and the *reference* is what the two types
                     // agree on — returning the pointee here typed a borrow as the
                     // thing it borrowed.
-                    Some(bound) => self.unify(bound, pointee).map(|_| other),
-                    None => {
+                    Some((Some(bound), _)) => self.unify(bound, pointee).map(|_| other),
+                    Some((None, _)) => {
                         self.generic[var as usize].0 = Some(pointee);
                         Some(other)
+                    }
+                    // A variable past this frame's list is one this frame does not
+                    // bind; see the same arm in `unify`.
+                    None => {
+                        self.out_of_frame_join = true;
+                        None
                     }
                 }
             }
@@ -6541,11 +6553,28 @@ impl<'a> Checker<'a> {
                 let joined = self.unify(left, right)?;
                 Some(Ty::Ptr(self.store.intern_pointee(joined)))
             }
-            (Ty::GenVar(i), other) | (other, Ty::GenVar(i)) => match self.generic[i as usize].0 {
-                Some(bound) => self.unify(bound, other),
-                None => {
+            // A variable past this frame's list is one the frame did not create:
+            // `representative` already reads it that way — a closure body shares
+            // the enclosing body's space, and a probe restores the table it
+            // started from — so nothing here can bind it and the two types are
+            // not joined. Indexing the table made that a panic out of a call's
+            // own hint (`Rc::new(boxed)` at an annotation, BUST-807), which is
+            // the one class no diagnostic may be.
+            (Ty::GenVar(i), other) | (other, Ty::GenVar(i)) => match self.generic.get(i as usize).copied() {
+                Some((Some(bound), _)) => self.unify(bound, other),
+                Some((None, _)) => {
                     self.generic[i as usize].0 = Some(other);
                     Some(other)
+                }
+                // A variable past this frame's table is not one this frame
+                // created — a type carried out of a prelude body or out of a probe
+                // names an index the body's own space does not reach — so nothing
+                // here can bind it and the two types are not joined. Indexing the
+                // end here was a panic out of a call's own hint (BUST-807), which
+                // is the one class no diagnostic may be.
+                None => {
+                    self.out_of_frame_join = true;
+                    None
                 }
             },
             // Two open variables join at the *lower* index. A closure body's
@@ -15944,7 +15973,17 @@ self.is_place(base)
             // Speak> = Arc::new(7u8)` would bind `new`'s `T` to `dyn Speak` and
             // refuse the concrete argument the unsizing exists to accept. The
             // relaxation belongs to the coercion, which runs after the call.
-            if !self.counted_handle_of_an_object(expected) && self.unify(shape.ret, expected).is_some() {
+            self.out_of_frame_join = false;
+            let joined = !self.counted_handle_of_an_object(expected) && self.unify(shape.ret, expected).is_some();
+            if !joined && self.out_of_frame_join {
+                refusal(
+                    self.diags,
+                    span,
+                    "a call whose expected type names a generic argument this body did not open (an annotation such as `Rc<Box<Vec<u8>>>` beside `Rc::new`, where the annotation's instantiation and the call's cannot be joined here; rustc compiles this program, and the `E0308` mismatched-types sentence is what this build would otherwise print)",
+                );
+                return Err(());
+            }
+            if joined {
                 let settled_now: Vec<Ty> = inst.iter().map(|ty| self.settled(*ty)).collect();
                 for (slot, param) in shape.params.iter_mut().zip(sig.params.iter()) {
                     *slot = self.res.subst_shape(&mut *self.store, *param, &settled_now);
@@ -17799,7 +17838,13 @@ self.is_place(base)
             ("Debug", "fmt") => true,
             _ => return Ok(None),
         };
-        let printable = matches!(self.representative(subject), Ty::Int(_) | Ty::Bool | Ty::Char | Ty::Float(_) | Ty::Str | Ty::StrMut);
+        // `String` is a subject like `str` is: `quote`'s `IdentFragment` forwards
+        // it to `Display::fmt` (`ident_fragment.rs:88`), and the rendering reads the
+        // value's buffer without moving it — the same read `{}` of a `String` makes.
+        let printable = matches!(
+            self.representative(subject),
+            Ty::Int(_) | Ty::Bool | Ty::Char | Ty::Float(_) | Ty::Str | Ty::StrMut | Ty::String
+        );
         if rest.len() != 1 || !printable {
             return Ok(None);
         }
@@ -17826,12 +17871,41 @@ self.is_place(base)
                 return Ok(None);
             }
         }
-        // The value is what the written `&` points at: `&v` prints `v`.
+        // The value is what the written `&` points at: `&v` prints `v`. An argument
+        // that is *already* the `&Self` the trait declares — `fmt::Display::fmt(self,
+        // f)` inside `impl IdentFragment for bool`, which `quote` writes once per
+        // primitive (`ident_fragment.rs:76-88`) — is the same rule one step over: the
+        // subject is the reference's pointee, so the value is a read through it.
         let lowered = match &receiver.kind {
             ExprKind::Ref { inner, .. } => (**inner).clone(),
             _ => receiver.clone(),
         };
-        let value = self.check_expr(&lowered, Some(subject))?;
+        let mark = self.diags.checkpoint();
+        let value = match self.check_expr(&lowered, Some(subject)) {
+            Ok(value) => value,
+            Err(()) => {
+                self.diags.rewind(mark);
+                // An interception answers a refusal or touches nothing: a read this
+                // arm cannot make — `&**self` on a `Box<String>` is a move out of a
+                // box, which the *impl* path answers and this one does not — falls
+                // back to the candidate lookup rather than reporting its own sentence
+                // (`fmt/display_fmt_of_a_box.rs`, red on this branch before the
+                // rewind covered this check).
+                let checked = match self.check_expr(&lowered, None) {
+                    Ok(checked) => checked,
+                    Err(()) => {
+                        self.diags.rewind(mark);
+                        return Ok(None);
+                    }
+                };
+                match self.receiver_reference(self.representative(checked.ty)) {
+                    Some((_, pointee)) if self.representative(pointee) == subject => {
+                        TExpr { ty: subject, span, kind: TExprKind::DerefRead { base: Box::new(checked) } }
+                    }
+                    _ => return Ok(None),
+                }
+            }
+        };
         let parts = self.fmt_parts(value, subject, debug, span)?;
         Ok(Some(TExpr {
             ty: Ty::Adt(result),
@@ -25432,14 +25506,18 @@ self.is_place(base)
             // An open generic argument meets whatever the element is, and the
             // binding is the one `unify` makes for the same variable at type
             // level — a settled variable has to agree with what it meets.
-            (ElemTy::GenVar(i), other) | (other, ElemTy::GenVar(i)) => match self.generic[i as usize].0 {
-                Some(bound) => match self.unify(bound, other.ty(self.store)) {
+            (ElemTy::GenVar(i), other) | (other, ElemTy::GenVar(i)) => match self.generic.get(i as usize).copied() {
+                Some((Some(bound), _)) => match self.unify(bound, other.ty(self.store)) {
                     Some(_) => ElemTy::of(self.store, self.representative(other.ty(self.store))).or(Some(other)),
                     None => None,
                 },
-                None => {
+                Some((None, _)) => {
                     self.generic[i as usize].0 = Some(other.ty(self.store));
                     Some(other)
+                }
+                None => {
+                    self.out_of_frame_join = true;
+                    None
                 }
             },
             (ElemTy::Float(t), ElemTy::FloatVar(i)) => {
@@ -32323,6 +32401,7 @@ self.is_place(base)
             lowering_index: false,
             owner_name: name.clone(),
             ret: ret_hint.unwrap_or(Ty::Unit),
+            out_of_frame_join: false,
             suppress_borrow_note: false,
             guard_bindings: Vec::new(),
             open_try_slots: Vec::new(),
