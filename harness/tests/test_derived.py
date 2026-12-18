@@ -1318,11 +1318,19 @@ class BuildPrefixTest(unittest.TestCase):
                                   % (job, binary, sorted(written)))
 
     def test_a_lane_that_runs_the_shipped_driver_builds_it(self):
-        for job in ("memory", "distance"):
+        # The command each lane builds it with, named per lane: `distance` builds the driver
+        # alone, and `memory` builds it beside `busty-macro-host` since 18 Dec, because that
+        # host is a separate crate the release driver spawns out of its own directory and a
+        # driver without one refuses a proc-macro input (BUST-710, BUST-795).
+        commands = {
+            "memory": "cargo build --release -p busty-driver -p busty-macro-host",
+            "distance": "cargo build --release -p busty-driver --bin bustc",
+        }
+        for job, command in commands.items():
             block = self.jobs()[job]
-            self.assertIn("cargo build --release -p busty-driver --bin bustc", block,
-                          "`%s` runs `release/bustc` and does not build it; the handoff no "
-                          "longer carries that profile" % job)
+            self.assertIn(command, block,
+                          "`%s` runs `release/bustc` and does not build it that way; the "
+                          "handoff no longer carries that profile" % job)
             self.assertIn("--binary release/bustc", block,
                           "`%s` builds the release driver without holding it to "
                           "`build_manifest.py write`'s stale-binary refusal" % job)
