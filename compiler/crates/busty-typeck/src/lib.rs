@@ -11581,11 +11581,16 @@ self.is_place(base)
         }
         match (left, right) {
             (Ty::Str, Ty::Str) | (Ty::Str, Ty::String) | (Ty::String, Ty::Str) | (Ty::String, Ty::String) => true,
-            // Two slices of a byte-comparable element are compared by their bytes,
-            // the same walk a `&str` comparison is: rustc's `PartialEq for [A]`
-            // answers equality element by element, and for the integers, `bool`
-            // and `char` an element's bytes are the element.
-            (Ty::Slice { elem: a, .. }, Ty::Slice { elem: b, .. }) => byte_comparable(a) && byte_comparable(b),
+            // Two slices of one element are rustc's `PartialEq for [A]`, answered
+            // element by element — by the byte walk where the element is one byte
+            // wide, and by the sequence kernel for every element it has a rule for.
+            // A pair of two *different* one-byte elements (`[u8]` against `[i8]`)
+            // keeps the byte walk, which answers equality rightly because those two
+            // widths are the same width.
+            (Ty::Slice { elem: a, .. }, Ty::Slice { elem: b, .. }) => {
+                (byte_comparable(a) && byte_comparable(b))
+                    || (a == b && sequence_kind(a.ty(self.store)).is_some())
+            }
             // Two vectors of one element type are an equality and an order the
             // sequence kernel answers, from places or from the temporaries a
             // literal pair writes: `vec![1, 2] < vec![1, 2, 3]` is read into a slot
@@ -11891,7 +11896,7 @@ self.is_place(base)
         // equal, and that is the runtime's table.
         if let (Ty::Vec { elem: left_elem }, Ty::Vec { elem: right_elem }) = (left_ty, right_ty) {
             if left_elem == right_elem {
-                return self.sequence_comparison(op, left_elem, left, right, span);
+                return self.sequence_comparison(op, left_elem, Ty::Vec { elem: left_elem }, left, right, span);
             }
         }
         // Two boxes of one pointee: rustc's `PartialEq for Box<T>` compares the
@@ -11996,16 +12001,32 @@ self.is_place(base)
         ) {
             return Some(Ok(self.text_comparison(op, left.text(span), right.text(span), span)));
         }
-        // A slice pair is the same byte walk: `&[u8] == &[u8]` is what a byte
-        // view is read against, and equality of the integers, `bool` and `char`
-        // is equality of their bytes. `byte_comparable` is what admitted the pair,
-        // so an element whose bytes are not the element keeps rustc's `E0277`.
-        // An ordering is the same walk with the answer read as a sign — rustc's
-        // `Ord for [A]` is lexicographic, which is `memcmp` over the shorter run
-        // and then the length — and it is answered only for the elements whose
-        // bytes are their order (`byte_ordered`): a `-1i8` is the byte `255`, so
-        // that element's slices are refused by name rather than compared wrongly.
+        // A slice pair is a sequence pair in a different header: rustc's
+        // `PartialEq for [A]` and `Ord for [A]` read the elements, and the two
+        // slices' buffers and lengths are the same two words a `Vec`'s parts are.
+        // So the elements the byte walk cannot answer go through the sequence
+        // kernel — `busty_elem_cmp` is `busty_scalar_cmp` at the element's own width
+        // and sign, which is what ordered `[256u16]` above `[1u16]` in a `Vec` and
+        // called it the other way round here. `&[u32] < &[u32]`, `&[i8] < &[i8]`,
+        // `&[char]` and `&[f64]` are answered, not refused.
+        //
+        // A one-byte element keeps the byte walk below: its bytes *are* the answer
+        // (`u8`, `bool`, and the one-byte integers' equality), and `memcmp` over
+        // `len` bytes is the shorter walk when the width is one.
         if matches!((left_ty, right_ty), (Ty::Slice { .. }, Ty::Slice { .. })) {
+            let same_elem = match (left_ty, right_ty) {
+                (Ty::Slice { elem: a, .. }, Ty::Slice { elem: b, .. }) => (a == b).then_some(a),
+                _ => None,
+            };
+            if let Some(elem) = same_elem {
+                let byte_walk_answers = match op {
+                    BinOp::Eq | BinOp::Ne => byte_comparable(elem),
+                    _ => byte_ordered(elem),
+                };
+                if !byte_walk_answers && sequence_kind(elem.ty(self.store)).is_some() {
+                    return self.sequence_comparison(op, elem, left_ty, left, right, span);
+                }
+            }
             if !matches!(op, BinOp::Eq | BinOp::Ne) {
                 let ordered = match (left_ty, right_ty) {
                     (Ty::Slice { elem: a, .. }, Ty::Slice { elem: b, .. }) => a == b && byte_ordered(a),
@@ -12028,7 +12049,7 @@ self.is_place(base)
                     self.diags,
                     span,
                     &format!(
-                        "an ordering on a slice whose element orders by value and not by its bytes (`{} < {}`)",
+                        "an ordering between two slices of different elements (`{} < {}`: this build compares two slices element by element when both hold the same element type)",
                         self.shown(left_ty),
                         self.shown(right_ty)
                     ),
@@ -12383,7 +12404,7 @@ self.is_place(base)
             return Some(Err(()));
         }
         if op.is_comparison() {
-            if let Some(message) = self.wide_slice_comparison(left_ty, right_ty) {
+            if let Some(message) = self.slice_pair_without_a_rule(left_ty, right_ty) {
                 refusal(self.diags, span, &message);
                 return Some(Err(()));
             }
@@ -12616,28 +12637,31 @@ self.is_place(base)
     /// The sentence a slice comparison this build cannot answer is refused with,
     /// or `None` when the pair is not that shape.
     ///
-    /// `Intrinsic::StrEq` walks `len` **bytes** and a slice's `len` counts
-    /// **elements**, so a pair whose element is wider than a byte is decided by
-    /// the leading bytes of each element: `[1i32]` against `[257i32]` compares
-    /// `01 00 00 00` with `01 01 00 00` for one byte and answers equal, where
-    /// rustc answers false. Only a byte-wide element makes `len` bytes the whole
-    /// answer, and `&[u8]` was right by that accident alone. Refused by name
-    /// rather than answered wrongly; the fix that lets the rest through is the
-    /// comparison's byte count scaled by the element size at the intrinsic call.
-    fn wide_slice_comparison(&self, left: Ty, right: Ty) -> Option<String> {
+    /// An element the sequence kernel has a rule for — every integer at its own
+    /// width and sign, `bool`, `char`, text and the two floats — is answered through
+    /// `busty_elem_cmp`, the same comparator the sorted table and a `Vec` use, so a
+    /// pair of those never reaches here. What is left is an element with no element
+    /// rule at all: a struct, an enum, a container, a reference. rustc orders those
+    /// through the element's own `Ord`, a method this build would have to call once
+    /// per element, so the pair is refused by name rather than compared as bytes —
+    /// `memcmp` over a struct's padding is not the struct's order, or its equality.
+    fn slice_pair_without_a_rule(&self, left: Ty, right: Ty) -> Option<String> {
         let (Ty::Slice { elem: left_elem, .. }, Ty::Slice { elem: right_elem, .. }) =
             (self.representative(left), self.representative(right))
         else {
             return None;
         };
-        // A pair of two *different* elements is rustc's own `E0277`, and the
-        // ordinary operator path already names it.
-        if left_elem != right_elem || byte_comparable(left_elem) {
+        // A pair of two *different* elements is rustc's own `E0277` where it has
+        // no impl, and the ordinary operator path already names it.
+        if left_elem != right_elem {
+            return None;
+        }
+        if sequence_kind(left_elem.ty(self.store)).is_some() {
             return None;
         }
         Some(format!(
-            "a comparison of slices whose element is wider than a byte (`{}`)",
-            self.shown(left)
+            "a comparison of slices of `{}` (this build compares slices of numbers, `bool`, `char`, text and floats element by element, and of no other element)",
+            self.shown(left_elem.ty(self.store))
         ))
     }
 
@@ -12655,35 +12679,33 @@ self.is_place(base)
         &mut self,
         op: BinOp,
         elem: ElemTy,
+        container: Ty,
         left: ComparisonOperand,
         right: ComparisonOperand,
         span: Span,
     ) -> Option<Result<(Ty, TExprKind), ()>> {
-
-        let kind = match elem.ty(self.store) {
-            Ty::Int(int) if int.signed() => 0x80u8,
-            Ty::Int(_) | Ty::Bool | Ty::Char => 0u8,
-            Ty::Str | Ty::String => 1,
-            Ty::Float(FloatTy::F64) => 2,
-            Ty::Float(FloatTy::F32) => 3,
-            other => {
-                refusal(
-                    self.diags,
-                    span,
-                    &format!(
-                        "a comparison between vectors of `{}` (this build compares numbers, `bool`, `char`, text and floats element by element)",
-                        self.shown(other)
-                    ),
-                );
-                return Some(Err(()));
-            }
+        let Some(kind) = sequence_kind(elem.ty(self.store)) else {
+            let what = match self.representative(container) {
+                Ty::Slice { .. } => "slices",
+                _ => "vectors",
+            };
+            refusal(
+                self.diags,
+                span,
+                &format!(
+                    "a comparison between {} of `{}` (this build compares numbers, `bool`, `char`, text and floats element by element)",
+                    what,
+                    self.shown(elem.ty(self.store))
+                ),
+            );
+            return Some(Err(()));
         };
         // A sequence operand that is not already a place — `vec![1, 2] < vec![1, 2, 3]`
         // writes two temporaries — is read once into a slot of its own, exactly as a
         // tuple's operands are, so each buffer is walked from one place.
         let mut stmts = Vec::new();
-        let left_place = self.materialise_operand(left, Ty::Vec { elem }, span, &mut stmts);
-        let right_place = self.materialise_operand(right, Ty::Vec { elem }, span, &mut stmts);
+        let left_place = self.materialise_operand(left, container, span, &mut stmts);
+        let right_place = self.materialise_operand(right, container, span, &mut stmts);
         let stride =
             busty_store::size_of(elem.ty(self.store), &self.res.layouts, &self.store.tuples, &self.store.pointees);
         // An order is the same walk answered as a sign, so the four operators are
@@ -13963,7 +13985,7 @@ self.is_place(base)
         // A slice pair this build cannot answer — an element wider than a byte —
         // is refused by name before anything tries to answer it.
         if op.is_comparison() {
-            if let Some(message) = self.wide_slice_comparison(left_ty, right_ty) {
+            if let Some(message) = self.slice_pair_without_a_rule(left_ty, right_ty) {
                 refusal(self.diags, span, &message);
                 return Err(());
             }
@@ -45064,6 +45086,25 @@ self.function_item_of(segments)
 /// the same reason; a float's `NaN` and `-0.0` would answer differently from
 /// their bytes even at the right width, and a struct's `PartialEq` is a method
 /// this build would have to call.
+/// The element kind the sequence comparators read, in the numbers the runtime's
+/// `busty_elem_eq` and `busty_elem_cmp` switch on: `0` an unsigned scalar's bytes,
+/// `0x80` a signed scalar's value, `1` text, `2` an `f64`, `3` an `f32`, and `None`
+/// for an element with no element rule.
+///
+/// One table, because the two runtime functions read exactly these numbers and a
+/// second copy of the mapping is how a `Vec` and a slice come to compare the same
+/// element two different ways.
+fn sequence_kind(ty: Ty) -> Option<u8> {
+    match ty {
+        Ty::Int(int) if int.signed() => Some(0x80),
+        Ty::Int(_) | Ty::Bool | Ty::Char => Some(0),
+        Ty::Str | Ty::String => Some(1),
+        Ty::Float(FloatTy::F64) => Some(2),
+        Ty::Float(FloatTy::F32) => Some(3),
+        _ => None,
+    }
+}
+
 fn byte_comparable(elem: ElemTy) -> bool {
     matches!(elem, ElemTy::Int(IntTy::U8) | ElemTy::Int(IntTy::I8) | ElemTy::Bool | ElemTy::Bytes)
 }
