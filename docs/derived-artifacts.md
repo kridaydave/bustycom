@@ -113,6 +113,27 @@ landing, and it lands as the pull request either way; a rebase that conflicts is
 landing that carried these same five files, which is a pull request and not a hand
 merge.
 
+**One landing at a time on the record's own branch.** A cut is a new head on
+`capy/derive`, and its `busty` run is keyed on the ref: the cut that arrives while the
+previous gate is still queued *cancels* that gate, so the head a person is asked to merge
+carries no conclusion at all. Measured on #1390 on 18 Dec — three cuts, each evicting the
+gate before it, and the merge happened with the required checks `pending` — and six record
+pull requests in a row read as 1 h 29 m to 6 h 54 m of waiting that was a race, not six
+slow merges. So `derive_publish.py` reads the open pull request before it publishes. While
+master has not moved since that cut's own tree, the record is a function of that tree and
+this run has nothing to add: it publishes nothing and says so, which leaves the gate on
+that head free to finish. When master *has* moved, the open cut describes a tree nobody is
+on any more, so it is closed first and the new cut is the record's only target. A state
+that cannot be read — no `gh`, no token, no JSON — publishes, because a record that cannot
+be landed is worse than one that is early.
+
+**A red for the record says so, and names the repair.** The trunk's `record_covers_corpus`
+failure is the one red a change set cannot produce and no branch reads as its own (a branch
+holds the same cases as `unrecorded`, which no rule fails), so the sentence now says that in
+those words and names the writer's open pull request — `#1390 on \`f0074ce6a\`` when one is
+open, the `capy/derive` branch when none is. Six unrecorded cases cost three threads an
+evening of looking at their own diffs on 18 Dec for want of that clause.
+
 **A rehearsal needs no run.** `workflow_dispatch` names a tree, and the lookup under it
 prefers the sha's successful `busty` push run and takes the newest otherwise. It used to
 require a successful one, which on a landing night is a tree that has no such run at
