@@ -1688,6 +1688,125 @@ Result::Ok(())
 }
 }"#;
 
+/// `core::fmt`'s four radix traits — `Octal`, `LowerHex`, `UpperHex`, `Binary` —
+/// and rustc's rows for the twelve integer widths.
+///
+/// A placeholder's type character does not reach these rows: `{:x}` of an integer
+/// is a leaf of its own, and `busty_spec_integer` prints the digits, the `0x` a
+/// `#` asks for and a negative's two's complement at the type's own width. What
+/// needs them is the **named** use — a crate's own `impl LowerHex for ItsType`
+/// forwarding to an integer, a bound `T: Octal` in a signature, and
+/// `LowerHex::fmt(&x, f)` in a body. That is how `quote`'s
+/// `IdentFragmentAdapter<T: IdentFragment>` is written, and the eight errors that
+/// shape cost it were these four names not existing at all.
+///
+/// Splice is demand-only, the rule the wrapper operators and the `Debug`
+/// builders already follow: a crate that names none of the four parses none of
+/// this, so `hello` pays nothing for a surface it cannot reach.
+const CORE_RADIX_IMPLS: &str = r#"
+pub trait Octal {
+fn fmt(&self, f: &mut Formatter) -> Result;
+}
+pub trait LowerHex {
+fn fmt(&self, f: &mut Formatter) -> Result;
+}
+pub trait UpperHex {
+fn fmt(&self, f: &mut Formatter) -> Result;
+}
+pub trait Binary {
+fn fmt(&self, f: &mut Formatter) -> Result;
+}
+/// The digits `value` has in `radix`, appended to `f`: the one body the four
+/// rows share.
+///
+/// A negative never arrives here as a negative: each signed row casts through
+/// the unsigned of its own width first, because rustc prints a radix other than
+/// ten as the two's complement **at the type's width** — `{:x}` of `-1i32` is
+/// `ffffffff` and of `-1i8` is `ff`, never the sixteen `f`s a sign extension
+/// through `u64` would give. `u128` holds every width's magnitude, so one digit
+/// loop serves all twelve types.
+///
+/// The `#` flag is not read here, and cannot be: `Formatter::alternate` answers
+/// `false` in this build for every body, because a placeholder's flags never
+/// reach the sink (its own doc says so). The prefix a `{:#x}` prints is the
+/// leaf's, and the digits a named `{:x}` prints are these — which is what rustc
+/// prints for both. The one program that would want a prefix from this body,
+/// `{:#x}` of a type whose own `LowerHex` forwards to an integer, is refused by
+/// name ("a width or precision on a type's own `Display`/`Debug` impl") rather
+/// than printed without it.
+fn write_radix(f: &mut Formatter, value: u128, radix: u128, upper: bool) -> Result {
+let mut buf: [u8; 128] = [0; 128];
+let mut at: usize = 128;
+let mut rest: u128 = value;
+if rest == 0 {
+at = 127;
+buf[127] = 48;
+} else {
+while rest > 0 {
+at = at - 1;
+buf[at] = digit_byte(rest % radix, upper);
+rest = rest / radix;
+}
+}
+f.append(&buf[at..128]);
+Result::Ok(())
+}
+/// One digit's byte: `0`-`9`, then the letters from `A` or from `a`.
+fn digit_byte(digit: u128, upper: bool) -> u8 {
+let mut byte: u8 = 0;
+if digit < 10 {
+byte = (48 + digit) as u8;
+} else if upper {
+byte = (55 + digit) as u8;
+} else {
+byte = (87 + digit) as u8;
+}
+byte
+}
+/// One width's four rows, written twice over: the unsigned row prints the value
+/// and the signed row prints its two's complement at the same width.
+macro_rules! radix_rows {
+($($ty:ident($unsigned:ty)),* $(,)?) => {
+$(
+impl Octal for $ty {
+fn fmt(&self, f: &mut Formatter) -> Result {
+write_radix(f, (*self as $unsigned) as u128, 8, false)
+}
+}
+impl LowerHex for $ty {
+fn fmt(&self, f: &mut Formatter) -> Result {
+write_radix(f, (*self as $unsigned) as u128, 16, false)
+}
+}
+impl UpperHex for $ty {
+fn fmt(&self, f: &mut Formatter) -> Result {
+write_radix(f, (*self as $unsigned) as u128, 16, true)
+}
+}
+impl Binary for $ty {
+fn fmt(&self, f: &mut Formatter) -> Result {
+write_radix(f, (*self as $unsigned) as u128, 2, false)
+}
+}
+)*
+};
+}
+radix_rows! {
+u8(u8),
+u16(u16),
+u32(u32),
+u64(u64),
+u128(u128),
+usize(usize),
+i8(u8),
+i16(u16),
+i32(u32),
+i64(u64),
+i128(u128),
+isize(usize),
+}
+"#;
+
 /// [`CORE_PRELUDE_AFTER_FMT`] after the scalar `Debug` impls: the close of `core::fmt`.
 const CORE_PRELUDE_AFTER_FMT: &str = r#"}
 "#;
@@ -4837,6 +4956,11 @@ pub(crate) struct Floor {
     pub marker: bool,
     /// The scalar `Debug` impls, which are reached from a format string and not a name.
     pub debug_format: bool,
+    /// `core::fmt`'s four radix traits and the integer rows for them, which a
+    /// crate reaches only by naming one: a `{:x}` of an integer is a leaf, so
+    /// nothing but `impl LowerHex for …`, a `T: Octal` bound or
+    /// `Binary::fmt(&x, f)` needs the surface at all.
+    pub radix: bool,
     /// `alloc`'s rows for the box — `PartialEq` and `Clone` forwarding to the
     /// pointee, and the text box's own `Clone`. Only a crate that names `Box` can
     /// ask a bound on one, and `hello` names none.
@@ -4916,6 +5040,7 @@ impl Floor {
             hint: true,
             marker: true,
             debug_format: true,
+            radix: true,
             box_rows: true,
             proc_macro: true,
             exact_size: true,
@@ -4961,6 +5086,7 @@ fn floor_parts(wants: Floor) -> Vec<(&'static str, &'static str, bool)> {
         ("hint", CORE_HINT, wants.hint),
         ("marker", CORE_MARKER, wants.marker),
         ("debug", CORE_DEBUG_IMPLS, wants.builders || wants.debug_format),
+        ("radix_impls", CORE_RADIX_IMPLS, wants.radix),
         ("box_rows", CORE_BOX_ROWS, wants.box_rows),
         ("iter_adaptors", CORE_ITER_ADAPTORS, wants.iter_adaptors),
         ("prim_modules", CORE_PRIM_MODULES, wants.prim_mods),
@@ -5018,6 +5144,7 @@ fn splice_floor(wants: Floor) -> String {
             + stripped(CORE_PRELUDE_AFTER_CASEMAP)
             + if wants.builders { stripped(CORE_FMT_BUILDERS) } else { 0 }
             + if wants.builders || wants.debug_format { stripped(CORE_DEBUG_IMPLS) } else { 0 }
+            + if wants.radix { stripped(CORE_RADIX_IMPLS) } else { 0 }
             + stripped(CORE_PRELUDE_AFTER_FMT)
             + if wants.box_rows { stripped(CORE_BOX_ROWS) } else { 0 }
             + if wants.num { stripped(CORE_NUM) } else { 0 }
@@ -5095,6 +5222,11 @@ fn splice_floor(wants: Floor) -> String {
     // builders' decision and the placeholder scan together.
     if wants.builders || wants.debug_format {
         crate::prelude::push_without_comment_lines(&mut text, CORE_DEBUG_IMPLS);
+    }
+    // The radix rows are named and never reached from a format string, so they
+    // follow the crate's own words alone.
+    if wants.radix {
+        crate::prelude::push_without_comment_lines(&mut text, CORE_RADIX_IMPLS);
     }
     crate::prelude::push_without_comment_lines(&mut text, CORE_PRELUDE_AFTER_FMT);
     // `alloc`'s box rows sit at `core`'s top level, beside the scalar rows: they
@@ -6745,6 +6877,7 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
                     hint: crate::prelude::names_hint(texts.clone()),
                     marker: crate::prelude::names_marker(texts.clone()),
                     debug_format: crate::prelude::names_debug_format(texts.clone()),
+                    radix: crate::prelude::names_radix(texts.clone()),
                     box_rows: crate::prelude::names_boxed(texts.clone()),
                     vec_into_iter: crate::prelude::names_vec_into_iter(texts.clone()),
                     proc_macro: crate::prelude::names_proc_macro(texts.clone()),
@@ -12738,6 +12871,29 @@ mod tests {
         let mut none = std::collections::HashSet::new();
         crate::prelude::collect_words(plain, &mut none);
         assert!(!crate::prelude::demanded_by(&none, &core_prelude(alloc_surface())).contains(&"rc"));
+    }
+
+    /// The four radix traits are named and never reached from a format string — a
+    /// `{:x}` of an integer is a leaf that prints the digits itself — so the
+    /// crate's own words are the whole of the demand. A program that formats an
+    /// integer keeps none of the twelve widths' rows, and one that writes `impl
+    /// LowerHex for …`, a `T: Octal` bound or `Binary::fmt(..)` keeps all of them.
+    #[test]
+    fn the_radix_rows_arrive_only_with_their_names() {
+        let with = core_prelude(Floor { radix: true, ..alloc_surface() });
+        let without = core_prelude(alloc_surface());
+        assert!(with.contains("pub trait Binary {"), "the demanded floor lacks the trait");
+        assert!(with.contains("pub trait LowerHex {"), "the demanded floor lacks the trait");
+        assert!(with.contains("fn write_radix("), "the demanded floor lacks the digit loop");
+        assert!(!without.contains("LowerHex"), "the elided floor still carries the radix rows");
+
+        assert!(crate::prelude::names_radix(std::iter::once("impl fmt::LowerHex for W {}\n")));
+        assert!(crate::prelude::names_radix(std::iter::once("fn f<T: Octal>(x: T) {}\n")));
+        // A radix placeholder is the leaf's, and a sentence is not a reference: a
+        // crate that only formats integers, or only mentions a trait in prose,
+        // parses none of the rows.
+        assert!(!crate::prelude::names_radix(std::iter::once("fn main() { println!(\"{:x}\", 255); }\n")));
+        assert!(!crate::prelude::names_radix(std::iter::once("// a LowerHex comment\nfn main() {}\n")));
     }
 
     /// The `core::sync::atomic` re-export and the `"sync"` fragment are one
