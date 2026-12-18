@@ -40,7 +40,7 @@ Two of the boundaries are not rustc's, and both are load-bearing:
 | 6 | type check | one body | no | 0.196 MiB | measured, `mir-split` |
 | 7 | MIR | one body | no | same row | measured, `mir-split` |
 | 8 | borrowck | one body | no | same row | measured, `mir-split` |
-| 9 | monomorphise | one item | the instance set | 6.907 MiB | judgement at a measured 40.0 B per item, ±2x |
+| 9 | monomorphise | one item | the instance set | 6.907 MiB | judgement at a measured 40.0 B per item, ±2x, on a crate that is a 59-line stub (§5) |
 | 10 | codegen | one item | the feed's per-item index | 32.012 MiB + 6.907 + 0.0330 MiB per 1,000 items | measured, `pipeline` + `feed` |
 | 11 | link | out of process | no | 0 in our RSS | judgement: `cc` is a child |
 
@@ -59,12 +59,14 @@ Closures add a third crate-wide surface without moving the bet: each closure
 for each one — is two defs (the shim its body belongs to and the environment ADT
 its captures live in), a `BodyData` row, a `ClosureRow` naming both defs, the
 environment's layout in the resolver, and the shim's signature. `Store::truncate`
-reaches `hir`, `bodies` and `defs`, so a per-item mark drops the closure's def and
-body row while its `ClosureRow`, its captures and its signature stay — and a
-`DefId` is a `Vec` index, so the surviving row's `shim` and `env` then name
-whatever def took those slots. The surface is crate-wide even though half of each
-closure is per item, and the half that stays is the half a truncation cannot
-repoint. It is small (rows per closure, not per line), and `resident_bytes` counts
+reaches `hir`, `bodies` and `defs`, so a per-item mark *would* drop the closure's
+def and body row while its `ClosureRow`, its captures and its signature stay — and
+a `DefId` is a `Vec` index, so the surviving row's `shim` and `env` would then name
+whatever def took those slots. No pass takes that mark today (see "The per-item
+property is a parser property" below), so the surface is wholly crate-wide even
+though half of each closure is per item: the half that stays is the half a
+truncation cannot repoint. It is small (rows per closure, not per line), and
+`resident_bytes` counts
 the arenas it lives in: the closure rows with their names, captures and signature
 vectors, the pointee table and the pointer signatures. What it does not count is
 the shim's entry in the resolver's signature table and the environment layouts
@@ -90,7 +92,7 @@ One `Store`, six arenas, all of them `Vec`-backed rows addressed by `u32` ids:
 
 | arena | row | measured at 1M | why it is that size |
 |---|---|---:|---|
-| `hir` | 12 B per node | 39.14 MB | a span plus one packed kind/definition word: the pack from 20 B was worth 22.71 MB at 1M lines, and the pack from 16 B is the same kind of `size_of` assertion in the skeleton |
+| `hir` | 16 B per node | the block's row understates it | the shipped `HirNode` is a span, a `u8` kind and a `def`, and `busty-store` asserts that its size is 16 B — where the 12 B node is the flat-store prototype's packed shape, which is what §10's block prices |
 | `body` | 87.3 B per body | 9.13 MB | one span and a statement count per body; the body's *nodes* are HIR rows |
 | `def_index` | per def | 14.00 MB | the path index name resolution is keyed in |
 | `strings` | 69.3 B per string | 5.31 MB | 76,559 distinct strings at 1M lines |
@@ -100,12 +102,23 @@ One `Store`, six arenas, all of them `Vec`-backed rows addressed by `u32` ids:
 `HirNode` is `{kind: u8, span: {file: u16, lo: u32, width: u16}, def: u32}` — 13
 bytes, 16 by alignment, and `compiler/crates/busty-store` asserts exactly that at
 compile time. A `Span` is 8 bytes and a `FileId` is 2, so a diagnostic's location
-costs nothing to carry.
+costs nothing to carry. The row this build pays is therefore **16 B a node**: the
+12 B figure in the table below is the prototype's packed node, and because §10's
+block is rendered from that artifact its HIR row is a lower bound on this design
+rather than a price of it.
 
-Truncation is a `Mark` and a `truncate`: an item's body and its nodes go when its
-object exists, the def, the type surface and the impl rows never go. That is the
-one mechanism the whole residency argument rests on, and it is in the skeleton
-with a test that a body is dropped and its def is not.
+**The per-item property is a parser property, not a truncation.** `Store::mark`
+and `Store::truncate` exist in `busty-store`, and their only caller in the tree is
+the unit test named for them (`truncation_drops_a_body_and_its_nodes_not_the_def`);
+no pass takes a mark, so nothing gives a store page back mid-compile. What makes
+the store per-item is `strip_fn_bodies` in `busty-syntax`, which `parse_file` runs
+before the parser sees the source so every `fn` body arrives as padding, and the
+item pass in `busty-driver`, which re-reads one body at a time out of the source it
+keeps and **takes** it from `Session::bodies` on use. The driver's own
+`memory_rows` says the same in its comment: the lowered bodies are not in the store.
+Two consequences for anything built on this page — a structure added to `Store` is
+resident for the whole compile, whatever its phase, and "sharpen the truncation" is
+work on a path nothing runs.
 
 ## 2. Parsing: `syn` in v1, behind a boundary
 
@@ -402,7 +415,36 @@ it judgement with a ±2x band; at the ceiling the peak is 166.425 MiB. The
 collector's walk does not disappear; it becomes one item's instantiation at a
 time.
 
-## 6. Codegen: LLVM, one item at a time
+**What ships today is a stub, so that row prices a structure the tree does not
+have.** `busty-mono` is 59 lines. Its `instantiate` pushes
+`Instance { def: mir.owner, subst: [0, 0] }` for any body with a non-empty block
+list, and `InstanceIndex` is a `Vec<(DefId, u32)>`; its one caller is the item pass
+in `pipeline.rs`, which hands the `Vec` straight to codegen as `instances`. The
+substitution is not missing — an instantiation *is* a def, minted by `busty-resolve`
+before mono, which is what keeps MIR and codegen free of generics and why the crate
+can be 59 lines. So "the monomorphisation phase" is not a work item: the generic
+machinery it names lives in `busty-resolve` and `busty-typeck`, and this crate is
+the seam that carries their answer.
+
+## 6. Codegen: one item at a time, on either backend
+
+**Which backend these rows price — and which one ships.** A plain `cargo build`
+selects this compiler's own x86-64 encoder, not LLVM: `selected_backend()` in
+`busty-driver/src/pipeline.rs` returns `Native` unless `BUSTY_BACKEND=llvm`, and
+`select_backend` builds `NativeBackend` by default. That backend is
+`busty-codegen/src/native/` — `lower`, `direct`, `x64`, `elf64`, `ar` and `mod` —
+which reads the same module text the LLVM backend produces and compiles it to
+machine code and an ELF64 object in-process: "Zero `llc` spawns, zero libLLVM
+linking. Memory is O(largest single item): one module text + one object buffer,
+both dropped per item" (the module's own opening page).
+
+Every row in this section is measured on the LLVM prototype's module shape, and
+that is what the budget is written on; LLVM is the *optional* arm
+(`--features llvm`, §11). So read the rows as the priced path rather than the
+shipped one: the native arm spends no LLVM context, no assembler child and no
+libLLVM, and its own peak is what `--print=busty-memory` and `check_bar.py` read.
+`--print=busty-backend` is how a run says which arm it took, and the corpus's two
+LLVM-specific files exist because the arms do not always agree.
 
 The measured shape, and the one the budget is written on:
 
@@ -761,14 +803,20 @@ cites, and moving them is out of scope.
 | `busty-resolve` | module tree, def map, the registration pass | pass 1 of the three-pass order |
 | `busty-typeck` | per-body inference, the coherence index, trait selection | the one crate-wide pass that is not the store |
 | `busty-mir` | MIR construction, NLL borrow checking | per body, and dropped per body |
-| `busty-mono` | the instance set, one item's instantiation | the collector's replacement |
-| `busty-codegen` | the `Backend` trait, `ContextPool`, the LLVM backend behind `feature = "llvm"` | a build without LLVM still compiles the compiler |
+| `busty-mono` | the instance set, one item's instantiation | a 59-line seam over `busty-resolve`'s instantiation rows, not a monomorphiser (§5) |
+| `busty-codegen` | the `Backend` trait, `ContextPool`, the native encoder that ships by default, and the LLVM backend behind `feature = "llvm"` | a build without LLVM still compiles the compiler, and a plain build does not need one |
 | `busty-macro-host` | the proc-macro host binary | a separate process, by decision |
 | `busty-driver` | the CLI, the phase order, the link; bin `bustc` | the only crate that knows the order |
 
-The default build lowers IR by shelling each module out to the system `llc` (or
-`clang -x ir`): no `llvm-sys`, so `cargo test` is green on a machine with no LLVM
-development headers, and a machine with no assembler either refuses at codegen with
+**The default build links no LLVM and spawns no assembler.** `selected_backend()`
+answers `Native` unless `BUSTY_BACKEND=llvm`, and the native backend compiles the
+module text to machine code and an ELF64 object in-process
+(`busty-codegen/src/native/`). That is what keeps `cargo test` green on a machine
+with no LLVM development headers and no assembler for LLVM's IR.
+
+`BUSTY_BACKEND=llvm` selects the LLVM backend without the feature: it writes the
+module text and shells each module out to the system `llc` (or `clang -x ir`), so no
+`llvm-sys` is linked and a machine with no assembler refuses at codegen with
 `BUSTY001` rather than failing to build. That child is a fixed LLVM-initialisation
 floor per invocation — the same for an empty module as for a full one — which batching
 cannot remove, because codegen is sequential and one assembler is resident at a time
@@ -1000,10 +1048,22 @@ it took, so `impl<T: Show> Show for Wrap<T>` conflicts with `impl Show for Wrap<
 `E0034`; a bare type name naming more than one impl is `E0283`; and an
 instantiation chain that *repeats* a template is refused with `BUSTY005` after 16
 repeats, while a long chain of distinct templates — ordinary code, and well-formed
-in both compilers — is not a recursion and is not refused. Out of scope, and
-refused by name:
-lifetimes and const generics, a `where` clause, a generic `trait`, and a blanket
-`impl<T> Trait for T`.
+in both compilers — is not a recursion and is not refused.
+
+What is not carried, and is refused by name where the refusal is ours: a trait's
+`where` clause whose predicate is more than a lifetime promise (`busty-resolve`,
+`refusal(diags, ..., "a `where` clause")` under the trait arm), and a trait `impl`
+for `[T; {N}]` (`BUSTY002`, which is the wall `quote` stops at — `runtime.rs:143`
+in the distance run). Const generics is otherwise the partial row rather than an
+absent one: a const parameter and a const argument written in a type are carried,
+and `conformance/corpus/expr/const_generic_expr.rs` prints its four lines beside
+rustc's. Everything else this page used to list here is carried and has a passing
+corpus case: lifetimes are accepted and erased (`&'a T` and `&T` are one type,
+below; `macros/lifetimes.rs`), `where` clauses on functions, structs and impls are
+judged by `where_bounds` (`items/where_clause_struct.rs` and its siblings), a
+generic `trait` carries its parameters (`Shape::Trait { params }`;
+`items/generic_trait_assoc_projection.rs`), and a blanket `impl<T> Trait for T`
+coexists with a concrete impl and dispatches to it (`items/blanket_dispatch.rs`).
 
 A trait object is in scope, and it is one more object layout: `dyn Trait` is the
 fat pointer a slice already is — a data word beside a second word — with this
@@ -1013,9 +1073,9 @@ down in `compiler/corpus/README.md`; nothing outside this backend reads one, so 
 is not rustc's vtable ABI and the two compilers' objects are not interchangeable.
 
 A construct outside that list is a **coded refusal naming it** — `BUSTY002` for
-something this compiler does not implement (a `where` clause, a struct or
-tuple-struct pattern, a `match` guard, a `Box` field, a `dyn Trait + Send`),
-and rustc's own code where the error is rustc's (a mismatch, a wrong arity, an
+something this compiler does not implement (a trait `impl` for `[T; N]`, a trait's
+`where` clause over a real predicate, a type parameter's construct the layer has no
+row for), and rustc's own code where the error is rustc's (a mismatch, a wrong arity, an
 unknown name, a missing or unknown field, a field a type does not have, a method
 a type does not have, a non-exhaustive match, a duplicate method, a write through
 a `&` or to a frozen binding, a recursive type, a reference field without a
