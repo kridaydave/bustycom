@@ -24031,10 +24031,18 @@ self.is_place(base)
                     // read is the one `(*p).len()` already builds, and the pair is
                     // the compiler's own rather than a declared method, so it is
                     // answered here rather than looked up.
-                    if args.is_empty() && self.smart_pointer_word(base_ty).is_some() {
-                        if let Ok((_, target)) = self.smart_deref_target(base_ty, span) {
-                            let address = self.smart_pointer_address(receiver_expr.clone(), span)?;
-                            let value = TExpr { ty: target, span, kind: TExprKind::DerefRead { base: Box::new(address) } };
+                    //
+                    // The receiver may be written as a *reference* to the pointer —
+                    // or as a box around it, or a reference to a box around it. The
+                    // walk above asks about types, so `h.len()` on an
+                    // `h: &Rc<Vec<T>>` arrives here with `base_ty` the `Rc` while
+                    // the value is still the reference to it; the word is a field
+                    // of the handle, not of the reference, so the stars
+                    // `(*h).len()` writes are built first. Reading the reference as
+                    // if it were the handle read the handle's own memory through a
+                    // vector's layout and printed a length no vector had.
+                    if args.is_empty() {
+                        if let Some(value) = self.handle_value_behind_steps(receiver_expr.clone(), span) {
                             if let Some(answered) = self.sequence_len_call(value, name, span) {
                                 return Ok(answered);
                             }
@@ -24960,6 +24968,97 @@ self.is_place(base)
         adt.field_index(0, field).is_some()
     }
 
+    /// The storage slot of the word a smart pointer keeps its value in, and that
+    /// word's own type. The template's field holds the open parameter
+    /// (`__ptr<T>`), so the instantiation the handle was written at is
+    /// substituted in exactly as `field_of` does for a named field.
+    fn handle_word_slot(&mut self, ty: Ty, word: u32) -> Option<(u32, Ty)> {
+        let (def, args) = self.decompose(ty)?;
+        let adt = self.adt(def)?;
+        let slot = self.layout_index(def, 0, word)?;
+        let word_ty = self.res.subst_shape(&mut *self.store, adt.variants[0].fields[word as usize].ty, &args);
+        Some((slot, word_ty))
+    }
+
+    /// The value a written handle names, with the reads that reach it: `h.len()`
+    /// on an `h: &Rc<Vec<T>>` asks the counted handle, whose word is a field of
+    /// the *handle* and not of the reference to it. rustc's probe walks
+    /// references, so the handle sits behind the same stars `(*h).len()` writes,
+    /// and reading the reference as if it were the handle read the handle's own
+    /// memory through a vector's layout and printed a length no vector had.
+    ///
+    /// A place is read as a place — `(*h).p` is a field of one — because a
+    /// *value* of the handle's type owns what the handle owns, and the glue of a
+    /// temporary of it releases the value: `&rc` read as an `Rc` value freed the
+    /// vector, and the next `rc.len()` printed 0. A reference *value* is read
+    /// through instead, one word at a time. A box that is not a place is given up
+    /// rather than copied, and `None` leaves the caller's own answer standing.
+    fn handle_value_behind_steps(&mut self, value: TExpr, span: Span) -> Option<TExpr> {
+        // A capture's frame slot is a name for a field of the closure's
+        // environment and nothing fills it: the place the body holds is the one
+        // `smart_pointer_address` reads.
+        let mut value = match value.kind {
+            TExprKind::Local(local) => match self.capture_of(local) {
+                Some(access) => TExpr { ty: value.ty, span: value.span, kind: TExprKind::Read { place: self.capture_place(access) } },
+                None => value,
+            },
+            _ => value,
+        };
+        let mut place = match value.kind.clone() {
+            TExprKind::Read { place } => Some(place),
+            TExprKind::Local(local) => Some(TPlace { local, projections: Vec::new() }),
+            _ => None,
+        };
+        let mut current = self.representative(value.ty);
+        for _ in 0..4 {
+            if let Some((word, target)) = self.smart_pointer_word(current) {
+                let address = match place {
+                    Some(place) => {
+                        let handle = TExpr { ty: current, span, kind: TExprKind::Read { place } };
+                        self.smart_pointer_address(handle, span).ok()?
+                    }
+                    None => {
+                        let (slot, word_ty) = self.handle_word_slot(current, word)?;
+                        TExpr { ty: word_ty, span, kind: TExprKind::ReadField { base: Box::new(value), deref: false, index: slot } }
+                    }
+                };
+                return Some(TExpr { ty: self.settled(target), span, kind: TExprKind::DerefRead { base: Box::new(address) } });
+            }
+            let next = match current {
+                Ty::Ref { def, .. } => Ty::Adt(def),
+                Ty::AppRef { app, .. } => Ty::App(app),
+                Ty::PrimRef { elem, .. } => elem.ty(self.store),
+                Ty::RefTo { pointee, .. } => self.store.pointee_of(pointee)?,
+                // A box behind a reference is the reference's own projection; a box
+                // that is not a place would be copied, so it is given up instead.
+                Ty::Box(id) => {
+                    if place.is_none() {
+                        return None;
+                    }
+                    self.store.pointee_of(id)?
+                }
+                _ => return None,
+            };
+            // A reference that is a *value* has no place to read the handle's word
+            // from, so the word is read through the reference itself — the field
+            // read a pointer's field takes — and the handle is never a value of its
+            // own type.
+            if place.is_none() {
+                if let Some((word, target)) = self.smart_pointer_word(self.representative(next)) {
+                    let (slot, word_ty) = self.handle_word_slot(next, word)?;
+                    let address = TExpr { ty: word_ty, span, kind: TExprKind::ReadField { base: Box::new(value), deref: true, index: slot } };
+                    return Some(TExpr { ty: self.settled(target), span, kind: TExprKind::DerefRead { base: Box::new(address) } });
+                }
+            }
+            match place.as_mut() {
+                Some(place) => place.projections.push(TProjection::Deref),
+                None => value = TExpr { ty: next, span: value.span, kind: TExprKind::DerefRead { base: Box::new(value) } },
+            }
+            current = self.representative(next);
+        }
+        None
+    }
+
     /// The address word a smart pointer keeps its value in, read out of the
     /// pointer's own value: `arc.p` for an `Arc<T>`, and `g.p` for `RefCell`'s two
     /// guards. A value that *is* its own address — a `&T`, a box — is handed back
@@ -24982,17 +25081,10 @@ self.is_place(base)
             },
             _ => value,
         };
-        let ty = value.ty;
-        let Some((def, args)) = self.decompose(self.representative(ty)) else { return Ok(value) };
-        let Some(adt) = self.adt(def) else { return Ok(value) };
-        let Some(slot) = self.layout_index(def, 0, word) else {
+        let Some((slot, field_ty)) = self.handle_word_slot(self.representative(value.ty), word) else {
             self.diags.error(Code::NOT_ASSIGNABLE, span, "a smart pointer whose value has no storage to read");
             return Err(());
         };
-        // The template's own field holds the open parameter (`__ptr<T>`), so the
-        // instantiation the value was written at is substituted in, exactly as
-        // `field_of` does for a named field.
-        let field_ty = self.res.subst_shape(&mut *self.store, adt.variants[0].fields[word as usize].ty, &args);
         Ok(TExpr {
             ty: field_ty,
             span: value.span,
