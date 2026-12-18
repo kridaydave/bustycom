@@ -327,6 +327,8 @@ fn main() {
     let _ = std::fs::remove_dir_all(&dir);
     assert!(!out.status.success(), "a program rustc refuses compiled");
     assert!(stderr.contains("E0382"), "the move is rustc's own code:\n{stderr}");
+}
+
 /// A dependency's `impl FromStr` answers `parse`, and not the integer parse
 /// beside it.
 ///

@@ -1688,6 +1688,125 @@ Result::Ok(())
 }
 }"#;
 
+/// `core::fmt`'s four radix traits — `Octal`, `LowerHex`, `UpperHex`, `Binary` —
+/// and rustc's rows for the twelve integer widths.
+///
+/// A placeholder's type character does not reach these rows: `{:x}` of an integer
+/// is a leaf of its own, and `busty_spec_integer` prints the digits, the `0x` a
+/// `#` asks for and a negative's two's complement at the type's own width. What
+/// needs them is the **named** use — a crate's own `impl LowerHex for ItsType`
+/// forwarding to an integer, a bound `T: Octal` in a signature, and
+/// `LowerHex::fmt(&x, f)` in a body. That is how `quote`'s
+/// `IdentFragmentAdapter<T: IdentFragment>` is written, and the eight errors that
+/// shape cost it were these four names not existing at all.
+///
+/// Splice is demand-only, the rule the wrapper operators and the `Debug`
+/// builders already follow: a crate that names none of the four parses none of
+/// this, so `hello` pays nothing for a surface it cannot reach.
+const CORE_RADIX_IMPLS: &str = r#"
+pub trait Octal {
+fn fmt(&self, f: &mut Formatter) -> Result;
+}
+pub trait LowerHex {
+fn fmt(&self, f: &mut Formatter) -> Result;
+}
+pub trait UpperHex {
+fn fmt(&self, f: &mut Formatter) -> Result;
+}
+pub trait Binary {
+fn fmt(&self, f: &mut Formatter) -> Result;
+}
+/// The digits `value` has in `radix`, appended to `f`: the one body the four
+/// rows share.
+///
+/// A negative never arrives here as a negative: each signed row casts through
+/// the unsigned of its own width first, because rustc prints a radix other than
+/// ten as the two's complement **at the type's width** — `{:x}` of `-1i32` is
+/// `ffffffff` and of `-1i8` is `ff`, never the sixteen `f`s a sign extension
+/// through `u64` would give. `u128` holds every width's magnitude, so one digit
+/// loop serves all twelve types.
+///
+/// The `#` flag is not read here, and cannot be: `Formatter::alternate` answers
+/// `false` in this build for every body, because a placeholder's flags never
+/// reach the sink (its own doc says so). The prefix a `{:#x}` prints is the
+/// leaf's, and the digits a named `{:x}` prints are these — which is what rustc
+/// prints for both. The one program that would want a prefix from this body,
+/// `{:#x}` of a type whose own `LowerHex` forwards to an integer, is refused by
+/// name ("a width or precision on a type's own `Display`/`Debug` impl") rather
+/// than printed without it.
+fn write_radix(f: &mut Formatter, value: u128, radix: u128, upper: bool) -> Result {
+let mut buf: [u8; 128] = [0; 128];
+let mut at: usize = 128;
+let mut rest: u128 = value;
+if rest == 0 {
+at = 127;
+buf[127] = 48;
+} else {
+while rest > 0 {
+at = at - 1;
+buf[at] = digit_byte(rest % radix, upper);
+rest = rest / radix;
+}
+}
+f.append(&buf[at..128]);
+Result::Ok(())
+}
+/// One digit's byte: `0`-`9`, then the letters from `A` or from `a`.
+fn digit_byte(digit: u128, upper: bool) -> u8 {
+let mut byte: u8 = 0;
+if digit < 10 {
+byte = (48 + digit) as u8;
+} else if upper {
+byte = (55 + digit) as u8;
+} else {
+byte = (87 + digit) as u8;
+}
+byte
+}
+/// One width's four rows, written twice over: the unsigned row prints the value
+/// and the signed row prints its two's complement at the same width.
+macro_rules! radix_rows {
+($($ty:ident($unsigned:ty)),* $(,)?) => {
+$(
+impl Octal for $ty {
+fn fmt(&self, f: &mut Formatter) -> Result {
+write_radix(f, (*self as $unsigned) as u128, 8, false)
+}
+}
+impl LowerHex for $ty {
+fn fmt(&self, f: &mut Formatter) -> Result {
+write_radix(f, (*self as $unsigned) as u128, 16, false)
+}
+}
+impl UpperHex for $ty {
+fn fmt(&self, f: &mut Formatter) -> Result {
+write_radix(f, (*self as $unsigned) as u128, 16, true)
+}
+}
+impl Binary for $ty {
+fn fmt(&self, f: &mut Formatter) -> Result {
+write_radix(f, (*self as $unsigned) as u128, 2, false)
+}
+}
+)*
+};
+}
+radix_rows! {
+u8(u8),
+u16(u16),
+u32(u32),
+u64(u64),
+u128(u128),
+usize(usize),
+i8(u8),
+i16(u16),
+i32(u32),
+i64(u64),
+i128(u128),
+isize(usize),
+}
+"#;
+
 /// [`CORE_PRELUDE_AFTER_FMT`] after the scalar `Debug` impls: the close of `core::fmt`.
 const CORE_PRELUDE_AFTER_FMT: &str = r#"}
 "#;
@@ -4837,6 +4956,11 @@ pub(crate) struct Floor {
     pub marker: bool,
     /// The scalar `Debug` impls, which are reached from a format string and not a name.
     pub debug_format: bool,
+    /// `core::fmt`'s four radix traits and the integer rows for them, which a
+    /// crate reaches only by naming one: a `{:x}` of an integer is a leaf, so
+    /// nothing but `impl LowerHex for …`, a `T: Octal` bound or
+    /// `Binary::fmt(&x, f)` needs the surface at all.
+    pub radix: bool,
     /// `alloc`'s rows for the box — `PartialEq` and `Clone` forwarding to the
     /// pointee, and the text box's own `Clone`. Only a crate that names `Box` can
     /// ask a bound on one, and `hello` names none.
@@ -4916,6 +5040,7 @@ impl Floor {
             hint: true,
             marker: true,
             debug_format: true,
+            radix: true,
             box_rows: true,
             proc_macro: true,
             exact_size: true,
@@ -4961,6 +5086,7 @@ fn floor_parts(wants: Floor) -> Vec<(&'static str, &'static str, bool)> {
         ("hint", CORE_HINT, wants.hint),
         ("marker", CORE_MARKER, wants.marker),
         ("debug", CORE_DEBUG_IMPLS, wants.builders || wants.debug_format),
+        ("radix_impls", CORE_RADIX_IMPLS, wants.radix),
         ("box_rows", CORE_BOX_ROWS, wants.box_rows),
         ("iter_adaptors", CORE_ITER_ADAPTORS, wants.iter_adaptors),
         ("prim_modules", CORE_PRIM_MODULES, wants.prim_mods),
@@ -5018,6 +5144,7 @@ fn splice_floor(wants: Floor) -> String {
             + stripped(CORE_PRELUDE_AFTER_CASEMAP)
             + if wants.builders { stripped(CORE_FMT_BUILDERS) } else { 0 }
             + if wants.builders || wants.debug_format { stripped(CORE_DEBUG_IMPLS) } else { 0 }
+            + if wants.radix { stripped(CORE_RADIX_IMPLS) } else { 0 }
             + stripped(CORE_PRELUDE_AFTER_FMT)
             + if wants.box_rows { stripped(CORE_BOX_ROWS) } else { 0 }
             + if wants.num { stripped(CORE_NUM) } else { 0 }
@@ -5095,6 +5222,11 @@ fn splice_floor(wants: Floor) -> String {
     // builders' decision and the placeholder scan together.
     if wants.builders || wants.debug_format {
         crate::prelude::push_without_comment_lines(&mut text, CORE_DEBUG_IMPLS);
+    }
+    // The radix rows are named and never reached from a format string, so they
+    // follow the crate's own words alone.
+    if wants.radix {
+        crate::prelude::push_without_comment_lines(&mut text, CORE_RADIX_IMPLS);
     }
     crate::prelude::push_without_comment_lines(&mut text, CORE_PRELUDE_AFTER_FMT);
     // `alloc`'s box rows sit at `core`'s top level, beside the scalar rows: they
@@ -6745,6 +6877,7 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
                     hint: crate::prelude::names_hint(texts.clone()),
                     marker: crate::prelude::names_marker(texts.clone()),
                     debug_format: crate::prelude::names_debug_format(texts.clone()),
+                    radix: crate::prelude::names_radix(texts.clone()),
                     box_rows: crate::prelude::names_boxed(texts.clone()),
                     vec_into_iter: crate::prelude::names_vec_into_iter(texts.clone()),
                     proc_macro: crate::prelude::names_proc_macro(texts.clone()),
@@ -8241,6 +8374,17 @@ fn withheld_shape(res: &busty_resolve::Resolution, def: DefId) -> busty_meta::Me
     }
 }
 
+/// Whether a def was declared `unsafe fn`, from the bit its own def row carries.
+///
+/// It is the same bit a call site asks for — `require_unsafe_callee` reads
+/// `row.sig & def_sig::UNSAFE` — so a record written from it and a reader that
+/// sets it back are the two halves of one question. The registered `FnSig` does
+/// not carry it for a function *item*: a signature is unsafe only when it is a
+/// function pointer's, which is why the def row is where this is asked.
+fn unsafe_def(store: &Store, def: DefId) -> bool {
+    store.defs.get(def as usize).is_some_and(|row| row.sig & busty_store::def_sig::UNSAFE != 0)
+}
+
 /// Whether a def belongs to the compiler's own shipped surface rather than the
 /// crate being compiled: the splice's prelude files, and the rows synthesised with
 /// a dummy file.
@@ -8263,6 +8407,7 @@ fn meta_trait(
     declaration: Option<&busty_resolve::TraitDef>,
     res: &busty_resolve::Resolution,
     adt_name: &impl Fn(DefId) -> Option<String>,
+    bound_path: &impl Fn(DefId) -> Option<String>,
     store: &Store,
 ) -> busty_meta::MetaTrait {
     let Some(declaration) = declaration else {
@@ -8272,6 +8417,8 @@ fn meta_trait(
             methods: Vec::new(),
             provided: Vec::new(),
             assoc_types: Vec::new(),
+            supertraits: Vec::new(),
+            markers: Vec::new(),
             whole: false,
         };
     };
@@ -8295,6 +8442,32 @@ fn meta_trait(
             .map(|method| method.name.clone())
             .collect(),
         assoc_types: declaration.assoc_types.iter().map(|assoc| assoc.name.clone()).collect(),
+        // The bounds after the colon: what a dependent's `impl` of this trait is
+        // now held to, and what a bound `T: ThisTrait` implies. An argument the
+        // image cannot spell makes the whole bound an unknown one — the supertrait
+        // is stated, and the obligation is not asked on arguments this image
+        // invented.
+        supertraits: declaration
+            .supertraits
+            .iter()
+            .filter_map(|bound| {
+                let path = bound_path(bound.def)?;
+                let args = match &bound.args {
+                    Some(args) => args.iter().map(|ty| ty_to_meta(*ty, adt_name, store)).collect::<Option<Vec<_>>>(),
+                    None => None,
+                };
+                let bindings = bound
+                    .bindings
+                    .iter()
+                    .map(|(name, ty)| ty_to_meta(*ty, adt_name, store).map(|ty| (name.clone(), ty)))
+                    .collect::<Option<Vec<_>>>();
+                Some(match (args, bindings) {
+                    (Some(args), Some(bindings)) => busty_meta::MetaBound { path, args: Some(args), bindings },
+                    _ => busty_meta::MetaBound { path, args: None, bindings: Vec::new() },
+                })
+            })
+            .collect(),
+        markers: declaration.markers.clone(),
         whole: declaration.methods_read,
     }
 }
@@ -8457,21 +8630,6 @@ fn metadata_image(
             }
         }
     }
-    // An ADT whose declared alignment is greater than its members' cannot cross
-    // this boundary: the image carries the field types and not the alignment, so a
-    // dependent would lay the type out with its natural alignment and `align_of`
-    // would answer a number that is not the layout's. Dropped here, so the
-    // dependent meets a `cannot find type` rather than a wrong number.
-    let aligned_beyond_natural = |def: DefId| -> bool {
-        let Some(layout) = res.layouts.get(def) else { return false };
-        let natural = layout
-            .members(&res.layouts, &store.tuples, &store.pointees)
-            .iter()
-            .map(|member| busty_store::align_of(*member, &res.layouts, &store.tuples, &store.pointees))
-            .max()
-            .unwrap_or(1);
-        layout.align > natural
-    };
     // The floor's own types, by the path a program writes them with. A signature or
     // a public field may name one — this crate's `TypeId` is the floor's — and the
     // dependent resolves the path through its own floor, so the row costs no new
@@ -8511,7 +8669,11 @@ fn metadata_image(
             .collect()
     };
     let shipped_name = |def: DefId| shipped_paths.iter().find(|(id, _)| *id == def).map(|(_, path)| path.clone());
-    let mut kept: Vec<(DefId, String)> = candidates.iter().filter(|(def, _)| !aligned_beyond_natural(*def)).cloned().collect();
+    // Every candidate is kept to begin with: a `#[repr(align(N))]` type used to be
+    // dropped here because the image had no field to carry the alignment, and v13
+    // carries all three `#[repr]` facts — so the type crosses and its dependent
+    // lays it out as its declaring crate did.
+    let mut kept: Vec<(DefId, String)> = candidates.clone();
     loop {
         let snapshot = kept.clone();
         let name = |def: DefId| snapshot.iter().find(|(id, _)| *id == def).map(|(_, path)| path.clone()).or_else(|| shipped_name(def));
@@ -8572,14 +8734,12 @@ fn metadata_image(
             // withholds is one a crate exports, so "cannot find type" would claim
             // the export is not there.
             index.opaque.push(busty_meta::MetaOpaque { path: path.clone(), shape: withheld_shape(res, *def) });
-            let why = match aligned_beyond_natural(*def) {
-                true => "it carries a `#[repr(align(N))]` larger than its members' and this build's metadata image has no field to carry an alignment, so a dependent would lay it out with its natural alignment",
-                false => "a field's type is not a type this image can spell (only local, carried types are)",
-            };
             diags.push(busty_diag::Diagnostic::warning(
                 Some(Code::UNSUPPORTED),
                 Span::DUMMY,
-                format!("the public type `{path}` is not in this crate's metadata image: {why}, so a dependent cannot name it"),
+                format!(
+                    "the public type `{path}` is not in this crate's metadata image: a field's type is not a type this image can spell (only local, carried types are), so a dependent cannot name it"
+                ),
             ));
         }
     }
@@ -8697,6 +8857,7 @@ fn metadata_image(
             symbol: busty_codegen::item_symbol(&prefix, def),
             params,
             ret,
+            unsafety: unsafe_def(store, def),
         });
     }
     for (path, item) in &const_candidates {
@@ -8740,12 +8901,60 @@ fn metadata_image(
         };
         index.consts.push(busty_meta::MetaConst { path: path.clone(), ty, value });
     }
-    // The modules a dependent's path can pass through, and the traits it can name.
-    // Both are the same public-surface rule as an item's: a module is reachable
-    // when every `mod` on its chain is public, and a trait when it sits in one.
     // Re-borrowed after the constant loop: that loop reads `res` mutably, so the
     // borrow taken at the top of this function cannot still be live here.
     let modules = &res.modules.modules;
+    // The public path each item of this crate answers to: its own module when that
+    // module is public, and the path a `pub use` gave it when it is not — a trait
+    // written in a private module and re-exported (`mod kebab; pub use
+    // kebab::ToKebabCase;`) has no path of its own a dependent may name, so the
+    // re-export is the only one its impl — or its *supertrait list* — can be
+    // carried under.
+    let mut public_paths: Vec<(busty_store::DefId, String)> = Vec::new();
+    for (id, (module, path)) in modules.iter().zip(module_paths.iter()).enumerate() {
+        let Some(module_path) = path else { continue };
+        let spliced = match module.def {
+            Some(def) => shipped_def(store, preludes, def),
+            None => id != 0,
+        };
+        if !public_module[id] || spliced {
+            continue;
+        }
+        for reexport in res.public_reexports(store, id as busty_resolve::ModuleId) {
+            let mut published_path = module_path.clone();
+            published_path.push(reexport.name.clone());
+            let published_path = published_path.join("::");
+            for def in &reexport.defs {
+                if !public_paths.iter().any(|(id, _)| id == def) {
+                    public_paths.push((*def, published_path.clone()));
+                }
+            }
+        }
+    }
+    let public_path = |def: busty_store::DefId| -> Option<String> {
+        let module = res.module_of(def);
+        let path = module_paths.get(module as usize).cloned().flatten();
+        let name = store.defs.get(def as usize).and_then(|row| store.get_str(row.name))?;
+        match path.filter(|_| public_module.get(module as usize).copied().unwrap_or(false)) {
+            Some(mut inner) if public_module[module as usize] && !shipped_def(store, preludes, def) => {
+                inner.push(name.to_owned());
+                Some(inner.join("::"))
+            }
+            _ => public_paths.iter().find(|(id, _)| *id == def).map(|(_, path)| path.clone()),
+        }
+    };
+    // The path a trait is spelled by, in an image a dependent reads: a trait the
+    // floor declares keeps the shipped crate's own root (`core::ops::Add`), and a
+    // trait this crate declares answers to its public path or the alias a `pub use`
+    // gave it. A bound that names a trait with no such path is a bound this image
+    // cannot spell — it is carried as one whose arguments are unknown rather than
+    // written under a path that resolves to nothing.
+    let bound_path = |def: busty_store::DefId| -> Option<String> {
+        match shipped_def(store, preludes, def) {
+            true => res.item_path_of(store, def),
+            false => public_path(def),
+        }
+    };
     for (id, (module, path)) in modules.iter().zip(module_paths.iter()).enumerate() {
         let Some(module_path) = path else { continue };
         if !public_module[id] {
@@ -8771,7 +8980,15 @@ fn metadata_image(
             let kind = store.defs.get(entry.def as usize).map(|row| row.kind);
             match kind {
                 Some(busty_store::def_kind::TRAIT) => {
-                    index.traits.push(meta_trait(item_path.join("::"), entry.def, res.trait_of(entry.def), res, &published_name, store));
+                    index.traits.push(meta_trait(
+                        item_path.join("::"),
+                        entry.def,
+                        res.trait_of(entry.def),
+                        res,
+                        &published_name,
+                        &bound_path,
+                        store,
+                    ));
                 }
                 // A `type` alias is a name in the type namespace this image has no
                 // record for: carried as withheld, so a dependent that names one is
@@ -8830,44 +9047,6 @@ fn metadata_image(
     // including an associated type the floor cannot answer. A trait's *provided*
     // method is left out too: its body is the declaration's, and a dependent that
     // needs one keeps the refusal it has.
-    // The public path each item of this crate answers to: its own module when that
-    // module is public, and the path a `pub use` gave it when it is not — a trait
-    // written in a private module and re-exported (`mod kebab; pub use
-    // kebab::ToKebabCase;`) has no path of its own a dependent may name, so the
-    // re-export is the only one its impl can be carried under.
-    let mut public_paths: Vec<(busty_store::DefId, String)> = Vec::new();
-    for (id, (module, path)) in modules.iter().zip(module_paths.iter()).enumerate() {
-        let Some(module_path) = path else { continue };
-        let spliced = match module.def {
-            Some(def) => shipped_def(store, preludes, def),
-            None => id != 0,
-        };
-        if !public_module[id] || spliced {
-            continue;
-        }
-        for reexport in res.public_reexports(store, id as busty_resolve::ModuleId) {
-            let mut published_path = module_path.clone();
-            published_path.push(reexport.name.clone());
-            let published_path = published_path.join("::");
-            for def in &reexport.defs {
-                if !public_paths.iter().any(|(id, _)| id == def) {
-                    public_paths.push((*def, published_path.clone()));
-                }
-            }
-        }
-    }
-    let public_path = |def: busty_store::DefId| -> Option<String> {
-        let module = res.module_of(def);
-        let path = module_paths.get(module as usize).cloned().flatten();
-        let name = store.defs.get(def as usize).and_then(|row| store.get_str(row.name))?;
-        match path.filter(|_| public_module.get(module as usize).copied().unwrap_or(false)) {
-            Some(mut inner) if public_module[module as usize] && !shipped_def(store, preludes, def) => {
-                inner.push(name.to_owned());
-                Some(inner.join("::"))
-            }
-            _ => public_paths.iter().find(|(id, _)| *id == def).map(|(_, path)| path.clone()),
-        }
-    };
     let self_token = |ty: Ty| -> Option<String> {
         match ty {
             Ty::StrPointee => Some("str".to_owned()),
@@ -8980,6 +9159,7 @@ fn metadata_image(
                 },
                 params,
                 ret,
+                unsafety: unsafe_def(store, method.def),
             });
         }
     }
@@ -9083,7 +9263,10 @@ fn publish_reexports(
                 let kind = store.defs.get(*def as usize).map(|row| row.kind).unwrap_or(busty_store::def_kind::OTHER);
                 let is_type = matches!(
                     kind,
-                    busty_store::def_kind::STRUCT | busty_store::def_kind::ENUM | busty_store::def_kind::TRAIT
+                    busty_store::def_kind::STRUCT
+                        | busty_store::def_kind::ENUM
+                        | busty_store::def_kind::UNION
+                        | busty_store::def_kind::TRAIT
                 );
                 if is_type != kind_first {
                     continue;
@@ -9142,12 +9325,31 @@ fn publish_reexports(
                         .or_else(|| published.iter().find(|(id, _)| *id == def).map(|(_, path)| path.clone()))
                         .or_else(|| shipped_paths.iter().find(|(id, _)| *id == def).map(|(_, path)| path.clone()))
                 };
+                // A supertrait is spelled by the path a dependent resolves: the
+                // one this image carries it under, or — for a trait the floor
+                // declares — the shipped crate's own.
+                let bound_path = |bound: busty_store::DefId| -> Option<String> {
+                    published_name(bound).or_else(|| match shipped_def(store, preludes, bound) {
+                        true => res.item_path_of(store, bound),
+                        false => None,
+                    })
+                };
                 match kind {
                     busty_store::def_kind::TRAIT => {
-                        new_traits.push(meta_trait(path.clone(), *def, res.trait_of(*def), res, &published_name, store));
+                        new_traits.push(meta_trait(
+                            path.clone(),
+                            *def,
+                            res.trait_of(*def),
+                            res,
+                            &published_name,
+                            &bound_path,
+                            store,
+                        ));
                         published.push((*def, path));
                     }
-                    busty_store::def_kind::STRUCT | busty_store::def_kind::ENUM => match carried.iter().find(|(id, _)| id == def) {
+                    busty_store::def_kind::STRUCT
+                    | busty_store::def_kind::ENUM
+                    | busty_store::def_kind::UNION => match carried.iter().find(|(id, _)| id == def) {
                         // The type walk already wrote this type's record — under its
                         // own module when that module is public, and under this very
                         // re-export path when it is not. An alias is the only record
@@ -9191,6 +9393,7 @@ fn publish_reexports(
                                         symbol: busty_codegen::item_symbol(prefix, *def),
                                         params,
                                         ret,
+                                        unsafety: unsafe_def(store, *def),
                                     });
                                 }
                                 _ => index.opaque.push(busty_meta::MetaOpaque {
@@ -9435,6 +9638,7 @@ fn publish_methods(
                 },
                 params,
                 ret,
+                unsafety: unsafe_def(store, method.def),
             });
         }
     }
@@ -9466,14 +9670,20 @@ fn meta_struct_of<F: Fn(DefId) -> Option<String>>(
         kind: match adt.kind {
             busty_store::AdtKind::Struct => busty_meta::MetaKind::Struct,
             busty_store::AdtKind::Enum => busty_meta::MetaKind::Enum,
-            // A union does not cross this boundary. The image carries a struct's
-            // member list and an enum's tag, and a union is neither: its readers
-            // need "every field at offset 0" and the rule that reading one is
-            // unsafe, so a dependent that found it here would lay it out as a
-            // struct. Withholding it makes a use of the type a `cannot find type`,
-            // which is this build's word for a surface it does not have.
-            busty_store::AdtKind::Union => return None,
+            // A union crosses as its own record kind. It was dropped for the
+            // reason it has to be carried: its readers need "every field at
+            // offset 0" and the rule that reading one is unsafe, and a dependent
+            // that read it as a struct would do neither. The kind is what says
+            // both — `AdtKind` carries them on this build's side already — and a
+            // record that was written for no kind at all left a dependent with
+            // `cannot find type` about a type the crate exports.
+            busty_store::AdtKind::Union => busty_meta::MetaKind::Union,
         },
+        // The layout attributes the declaration wrote, which a dependent's
+        // `layout_of` reads before it places a single field: without them a
+        // `#[repr(align(16))]` type was refused outright and a `#[repr(C)]` one
+        // was reordered by its dependent.
+        repr: busty_meta::MetaRepr { c_order: adt.c_order, transparent: adt.transparent, align: adt.align },
         variants: Vec::new(),
     };
     for variant in &adt.variants {
@@ -9501,6 +9711,11 @@ fn meta_struct_of<F: Fn(DefId) -> Option<String>>(
             tuple: variant.tuple,
             named: variant.named,
             fields,
+            // The tag value the declaration gives this variant — written or
+            // implied. A dependent that reads `E::B as i64` reads this number, and
+            // one that counts from its own order is right only until a preceding
+            // variant is written explicitly.
+            discriminant: variant.value,
         });
     }
     Some(structure)
@@ -12812,6 +13027,29 @@ mod tests {
         assert!(!crate::prelude::demanded_by(&none, &core_prelude(alloc_surface())).contains(&"rc"));
     }
 
+    /// The four radix traits are named and never reached from a format string — a
+    /// `{:x}` of an integer is a leaf that prints the digits itself — so the
+    /// crate's own words are the whole of the demand. A program that formats an
+    /// integer keeps none of the twelve widths' rows, and one that writes `impl
+    /// LowerHex for …`, a `T: Octal` bound or `Binary::fmt(..)` keeps all of them.
+    #[test]
+    fn the_radix_rows_arrive_only_with_their_names() {
+        let with = core_prelude(Floor { radix: true, ..alloc_surface() });
+        let without = core_prelude(alloc_surface());
+        assert!(with.contains("pub trait Binary {"), "the demanded floor lacks the trait");
+        assert!(with.contains("pub trait LowerHex {"), "the demanded floor lacks the trait");
+        assert!(with.contains("fn write_radix("), "the demanded floor lacks the digit loop");
+        assert!(!without.contains("LowerHex"), "the elided floor still carries the radix rows");
+
+        assert!(crate::prelude::names_radix(std::iter::once("impl fmt::LowerHex for W {}\n")));
+        assert!(crate::prelude::names_radix(std::iter::once("fn f<T: Octal>(x: T) {}\n")));
+        // A radix placeholder is the leaf's, and a sentence is not a reference: a
+        // crate that only formats integers, or only mentions a trait in prose,
+        // parses none of the rows.
+        assert!(!crate::prelude::names_radix(std::iter::once("fn main() { println!(\"{:x}\", 255); }\n")));
+        assert!(!crate::prelude::names_radix(std::iter::once("// a LowerHex comment\nfn main() {}\n")));
+    }
+
     /// The `core::sync::atomic` re-export and the `"sync"` fragment are one
     /// decision, on the same rule as `alloc::rc`: a crate that names no atomic keeps
     /// neither, and a crate that names one keeps both. Before this the floor named
@@ -14107,26 +14345,17 @@ mod tests {
         let mut s = session_with(&inv);
         assert_eq!(compile(&inv, &mut s), Status::Success, "{:?}", s.diags.items());
         // `align(8)` is honoured in the layout this build writes — `align_of`,
-        // `size_of` and every container of the type answer it — but the metadata
-        // image has no field to carry an alignment, so `Aligned` is dropped from the
-        // image and named with the code that means a surface is not implemented.
-        // Said out loud for the old reason (that this build does not read an
-        // alignment) would be false; said out loud for this one is the point, so the
-        // test reads the drop and the neighbour that still crosses.
-        let dropped = s
-            .diags
-            .items()
-            .iter()
-            .find(|d| d.message.contains("`Aligned`"))
-            .unwrap_or_else(|| panic!("the aligned type is dropped from the image by name: {:?}", s.diags.items()));
-        assert_eq!(dropped.level, busty_diag::Level::Warning, "{}", dropped.message);
-        assert_eq!(dropped.code, Some(Code::UNSUPPORTED), "{}", dropped.message);
-        assert!(dropped.message.contains("no field to carry an alignment"), "{}", dropped.message);
-        assert!(
-            !s.diags.items().iter().any(|d| d.message.contains("`Pair`")),
-            "a type at its members' alignment still crosses: {:?}",
-            s.diags.items()
-        );
+        // `size_of` and every container of the type answer it — and the image
+        // carries the alignment, so `Aligned` crosses like `Pair` and neither is
+        // named. A dependent lays both out from what the image gave it, which is
+        // the thing `repr` crossing exists for.
+        for crossed in ["`Aligned`", "`Pair`"] {
+            assert!(
+                !s.diags.items().iter().any(|d| d.message.contains(crossed)),
+                "{crossed} crosses the image: {:?}",
+                s.diags.items()
+            );
+        }
         for named in ["#[inline]", "#[allow(unused)]", "#[rustfmt::skip]", "#[repr(u8)]"] {
             assert!(
                 s.diags.items().iter().any(|d| d.level == busty_diag::Level::Warning && d.message.contains(named)),

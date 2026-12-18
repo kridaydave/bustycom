@@ -1813,10 +1813,27 @@ class SelfHostedLaneTest(unittest.TestCase):
     58m41s in the corpus step before its own 60-minute cap killed it, while the same corpus on
     `ubuntu-24.04` takes 18m09s (run 50186065590) — the box's four cores are shared with two
     other lanes and with crew work, and the arm held a third of the fleet for an hour at a
-    time. So the two anchors are now: the lanes whose verdict reads the host (`memory`), and
-    the lanes that do not fit in the box's share of it (`in-process`). A busier box makes the
+    time. So the two anchors are: the lanes whose verdict reads the host (`memory`), and the
+    lanes that do not fit in the box's share of it (`in-process`). A busier box makes the
     second kind worse, not better, which is what separates them from the lanes that joined in
     round five.
+
+    Round seven, 18 Dec, is the required lane asking the second question properly. Round five
+    had asked "can the box run `selftest`" and answered yes on the instrument — the corpus
+    lane and the compiler lane green, the harness image test green six times out of six. That
+    is the wrong question for a lane that holds a third of a three-runner pool: over six hours
+    (11:00-17:10Z, 48 runs, 323 jobs) the box's three runners answered 46 jobs and `selftest`
+    took **36.0 min** of each one at the median against **15.3 min** on `ubuntu-24.04` for the
+    same three lanes, while `build` took 1.3, `preflight` 4.6 and `refuse-freshness` 0.3 — so
+    the required lane was 85% of the box-time a pull request asks for, and 3 runners over 42.2
+    minutes is a ceiling of **4.3 pull requests an hour**. Its waits were 11-134 minutes and
+    four of its eleven jobs never got a runner; on the image the same job ran six times with a
+    0.05-minute wait and every hosted job of the window was picked up inside four seconds. So
+    the rule this class holds is now three lanes and two reasons: a lane whose number is the
+    host's (`memory`), and a lane that does not fit in the box's share of it (`in-process`,
+    `selftest`). The required check is admitted by the second reason on the arithmetic above,
+    and `test_the_required_lane_is_not_on_the_box_on_any_event` is what stops it drifting back
+    on an impression.
 
     What this class reads out of the workflow, in the currency a reader can check: that the
     lane anchor resolves to the box for a pull request and the image otherwise, that no other
@@ -1826,16 +1843,20 @@ class SelfHostedLaneTest(unittest.TestCase):
     open past `SLOW_S` when the label answers everybody but it.
     """
 
-    GRADED = ("memory", "in-process")
+    # A lane on `GRADED_RUNNER` arrives for one of two reasons, and the two are separate
+    # tuples so that a lane has to say which one it is: `memory` grades a number the box cannot
+    # produce, and the other two are here on their wall alone.
+    GRADED = ("memory",)
+    WALL = ("in-process", "selftest")
     ANCHOR = "pr-lane-runner"
     GRADED_ANCHOR = "graded-runner"
     # The lanes whose every instrument is a function of the tree and whose wall fits in the
-    # box: `selftest` joined them at round five on its own measurement, and `preflight` is here
-    # because a watchdog that stands on the pool it watches makes the queue worse — on 17 Dec
-    # eight of them sat queued behind the lanes they were reporting on, each holding a hosted
-    # slot when it finally started. `in-process` is deliberately absent: it was here from round
-    # five to round six and left on its wall, not on its subject.
-    LANES = ("build", "refuse-freshness", "preflight", "selftest")
+    # box: minutes, all three of them — `build` 1.3, `preflight` 4.6 and `refuse-freshness` 0.3
+    # at the median over the six hours to 17:10Z on 18 Dec, 6.2 minutes of box-time per pull
+    # request together. `selftest` left this tuple in round seven on its own 36.0-minute wall
+    # and is in `WALL`; `in-process` was here from round five to round six and left the same
+    # way.
+    LANES = ("build", "refuse-freshness", "preflight")
 
     def read(self, path):
         with open(os.path.join(ROOT, path), encoding="utf-8") as f:
@@ -1929,11 +1950,13 @@ class SelfHostedLaneTest(unittest.TestCase):
         lane leaves for is not only the one whose numbers it cannot claim but the one whose
         share of the box it cannot fit in.
 
-        `selftest` is the lane that stayed: its host reason was re-measured and its harness
-        image test is green six times out of six at load 6.2-7.2.
+        `selftest` is the lane that joined them in round seven, and on the wall reason too: its
+        host reason was re-measured a third time (green six times out of six at load 6.2-7.2,
+        which says the box can *run* it) and the arithmetic says the box cannot *carry* it —
+        36.0 minutes of a three-runner pool at the median for the required check.
         """
         jobs = self.jobs()
-        for name in self.GRADED:
+        for name in self.GRADED + self.WALL:
             self.assertIn(name, jobs, "the workflow no longer has a `%s` job" % name)
             self.assertEqual(self.value(jobs[name], "runs-on"), "*%s" % self.GRADED_ANCHOR,
                              "`%s` left the graded anchor: it grades a number another host "
@@ -1951,6 +1974,54 @@ class SelfHostedLaneTest(unittest.TestCase):
                       "a ratio measured on a laptop is a different claim")
         self.assertIn("valgrind", text,
                       "the workflow no longer says what `selftest` needs on the host it runs on")
+
+    def test_the_required_lane_is_not_on_the_box_on_any_event(self):
+        """The synthetic case for round seven: the merge bar is answered by the image, always.
+
+        `selftest` has moved host five times in eight days on five measurements, and every one
+        of those moves was argued from the queue rather than from the lane's own cost. The
+        arithmetic that settled it is not a queue: the box has three runners and this lane takes
+        85% of the box-time a pull request asks for (36.0 minutes against 6.2 for `build`,
+        `preflight` and `refuse-freshness` together), so the whole pool's ceiling is 4.3 pull
+        requests an hour and a required check is the last lane that should be paid for out of
+        it. This case is written so that moving it back needs a number rather than an
+        impression: it resolves every job's selector for every event the workflow runs on and
+        holds both the lane's host and the set of lanes the box carries.
+
+        Read as a resolution rather than as text, because `runs-on` holds an anchor whose value
+        is an expression: the lane is on the image on every event only if its own selector is
+        the graded anchor *and* that anchor is a literal image — an anchor that grew a
+        `pull_request` branch would put the required check back on the box without touching the
+        job.
+        """
+        jobs = self.jobs()
+        self.assertIn("selftest", jobs, "the workflow no longer has a `selftest` job")
+        self.assertEqual(self.value(jobs["selftest"], "runs-on"), "*%s" % self.GRADED_ANCHOR,
+                         "`selftest` left the graded anchor: the required lane is the one lane "
+                         "that must not be paid for out of a three-runner pool, and it was "
+                         "36.0 min of that pool against 15.3 min on the image for the same "
+                         "three lanes")
+        self.assertNotIn("selftest", self.LANES,
+                         "`selftest` is listed as a lane the box carries: three runners over "
+                         "42.2 minutes per pull request is 4.3 pull requests an hour, which is "
+                         "the queue thirty-five pull requests sat in on 18 Dec")
+        anchor = self.anchor(self.GRADED_ANCHOR)
+        self.assertNotIn("||", anchor,
+                         "the graded anchor is an expression again (%r): a lane on it would "
+                         "resolve to the box on the events it does not name, and the required "
+                         "check would be on the pool that cannot carry it" % anchor)
+        self.assertEqual(anchor, "ubuntu-24.04",
+                         "the graded anchor is no longer the hosted image (%r)" % anchor)
+        # The other half of the placement: which lanes the box does carry, read the same way.
+        on_box = {name for name, job in jobs.items()
+                  if "poopmachine" in (self.selector(job) or "")}
+        self.assertEqual(on_box, set(self.LANES),
+                         "the lanes on the box are %s and the anchor's comments say %s: a lane "
+                         "joining the box without being named is a lane whose wall nobody "
+                         "measured" % (", ".join(sorted(on_box)), ", ".join(sorted(self.LANES))))
+        self.assertIn("selftest", MergeQueueTest.REQUIRED,
+                      "`selftest` is no longer a required check name: the placement holds only "
+                      "while the lane branch protection wants is the lane this host answers")
 
     def test_a_landing_and_the_nightly_stay_on_hosted(self):
         """A landing is the run whose answer is read, and the nightly is where nobody asks."""
@@ -2976,9 +3047,10 @@ class MergeQueueTest(unittest.TestCase):
         An `if` that cannot be false is the first half; this is the half that survives the
         next `if` someone writes. The script is executed here with the five results GitHub
         would pass it, so the cases are the ones that bit us: a pull request whose `selftest`
-        skipped, a pull request whose `memory` skipped, a landing that stood down, and a
-        landing that skipped its build without standing down, and a red build whose dependents are
-        skipped by design rather than by a gate.
+        skipped, a pull request whose `memory` skipped, a landing that stood down, a landing
+        that skipped its build without standing down, a red build whose dependents are skipped
+        by design rather than by a gate, and a `cancelled` lane — which is neither a pass nor
+        a red, and which `build` used to exit 0 over and every accepted set used to admit.
 
         The step also reads three things the runner supplies — `GITHUB_REPOSITORY`,
         `GITHUB_RUN_ID`, and `settle`'s `SUPERSEDED_BY` output — and one it must not trust,
@@ -2995,11 +3067,7 @@ class MergeQueueTest(unittest.TestCase):
         for need in ("build", "selftest", "memory", "settle", "in-process"):
             self.assertIn(need, self.needs(verdict),
                           "the verdict job cannot see what `%s` reported" % need)
-        block = verdict[verdict.index("run: |") + len("run: |"):]
-        stop = re.search(r"(?m)^  [A-Za-z][\w-]*:$", block)
-        if stop:
-            block = block[:stop.start()]
-        script = textwrap.dedent("\n".join(line for line in block.split("\n") if line.strip()))
+        script = self.verdict_script()
         cases = {
             "a pull request where every lane reported": (
                 {"EVENT_NAME": "pull_request", "SETTLE_VERIFY": "",
@@ -3025,6 +3093,29 @@ class MergeQueueTest(unittest.TestCase):
             "a pull request whose build failed": (
                 {"EVENT_NAME": "pull_request", "SETTLE_VERIFY": "",
                  "LANE_BUILD": "failure", "LANE_SELFTEST": "skipped", "LANE_MEMORY": "skipped"}, 0),
+            # `cancelled` is the third conclusion and it used to be exempt from both halves of
+            # this gate: `build` exited 0 over it as though the run were already red, and every
+            # accepted set below admitted it as though it had reported a verdict. Nothing
+            # failed, so the run is not red; the lanes behind a cancelled build are `skipped`,
+            # so the aggregate said `success` over a gate that never ran — measured twice on
+            # 17 Dec. Each lane is a case because each is named by a different set.
+            "a pull request whose build was cancelled": (
+                {"EVENT_NAME": "pull_request", "SETTLE_VERIFY": "",
+                 "LANE_BUILD": "cancelled", "LANE_SELFTEST": "skipped", "LANE_MEMORY": "skipped"}, 1),
+            "a pull request whose selftest was cancelled": (
+                {"EVENT_NAME": "pull_request", "SETTLE_VERIFY": "",
+                 "LANE_BUILD": "success", "LANE_SELFTEST": "cancelled", "LANE_MEMORY": "success"}, 1),
+            "a pull request whose memory was cancelled": (
+                {"EVENT_NAME": "pull_request", "SETTLE_VERIFY": "",
+                 "LANE_BUILD": "success", "LANE_SELFTEST": "success", "LANE_MEMORY": "cancelled",
+                 "PEAK": "", "PEAK_REASON": ""}, 1),
+            # `memory` may skip on a landing by design, so the push branch reads none of its
+            # other conclusions — but a cancelled lane is not that exemption and not a skip by
+            # declaration, and it measured nothing here either.
+            "a landing whose memory was cancelled": (
+                {"EVENT_NAME": "push", "SETTLE_VERIFY": "yes",
+                 "LANE_BUILD": "success", "LANE_SELFTEST": "success",
+                 "LANE_MEMORY": "cancelled"}, 1),
             # `#991` made this one red rather than exempt: a landing that stood down measured
             # nothing, and a run that measured nothing is not a passing run — twenty of them
             # read `success` between `48edc6f` and `43ba9df`. The line it prints is "this
@@ -3061,6 +3152,12 @@ class MergeQueueTest(unittest.TestCase):
                 {"EVENT_NAME": "pull_request", "SETTLE_VERIFY": "",
                  "LANE_BUILD": "success", "LANE_SELFTEST": "success", "LANE_MEMORY": "success",
                  "JOB_LIST": "build=success\nmemory=success"}, 1),
+            # The witness earning its keep on the third conclusion: a lane the run's own job
+            # list says stopped is a lane that did not report, whatever `needs` was told.
+            "a run whose own job list says a required lane was cancelled": (
+                {"EVENT_NAME": "pull_request", "SETTLE_VERIFY": "",
+                 "LANE_BUILD": "success", "LANE_SELFTEST": "success", "LANE_MEMORY": "success",
+                 "JOB_LIST": "build=success\nselftest=cancelled\nmemory=success"}, 1),
             # The step reads three variables off the runner and none of them is this step's
             # to require: absent is a verdict on `needs` alone, never an abort. This case is a
             # stand-down so that the branch which *names* the superseding sha is walked too,
@@ -3081,23 +3178,7 @@ class MergeQueueTest(unittest.TestCase):
                  "JOB_LIST_EXIT": "1"}, 0),
         }
         with tempfile.TemporaryDirectory() as tmp:
-            # `gh` answers from `BUSTY_JOB_LIST`, which is empty for every case that is not
-            # about the second witness: empty is the runner with no `GH_TOKEN`, where `gh`
-            # exits non-zero with nothing on stdout and the step falls back to `needs` with a
-            # warning. A developer's own authenticated `gh` answers for github.com and would
-            # make this test's evidence another repository's.
-            bin_ = os.path.join(tmp, "bin")
-            os.mkdir(bin_)
-            gh = os.path.join(bin_, "gh")
-            with open(gh, "w", encoding="utf-8") as f:
-                f.write('#!/bin/sh\n'
-                        'if [ -z "${BUSTY_JOB_LIST:-}" ]; then\n'
-                        '  echo "gh: set the GH_TOKEN environment variable" >&2\n'
-                        '  exit 1\n'
-                        'fi\n'
-                        'printf "%s\\n" "$BUSTY_JOB_LIST"\n'
-                        'exit "${BUSTY_JOB_LIST_EXIT:-0}"\n')
-            os.chmod(gh, 0o755)
+            bin_ = self.stub_gh(tmp)
             for label, (env, expected) in cases.items():
                 # The LLVM arm's answer, defaulted to the skip a landing and a merge-queue
                 # entry get (it runs on every pull request) and overridden by the two cases
@@ -3113,8 +3194,7 @@ class MergeQueueTest(unittest.TestCase):
                           "BUSTY_JOB_LIST_EXIT": job_list_exit,
                           # The abort below is refused by the words `bash` puts on stderr, so
                           # the language it puts them in is pinned rather than inherited.
-                          "LC_ALL": "C",
-                          "PATH": bin_ + os.pathsep + os.environ.get("PATH", "")}
+                          "LC_ALL": "C"}
                 # A `None` removes a runner-supplied variable instead of setting it, which is
                 # the only way to ask the step what it does when one is missing.
                 for key, value in given.items():
@@ -3122,9 +3202,7 @@ class MergeQueueTest(unittest.TestCase):
                         runner.pop(key, None)
                     else:
                         runner[key] = value
-                done = subprocess.run(["bash", "-c", script],
-                                      env=dict(os.environ, **runner),
-                                      capture_output=True, text=True, timeout=60)
+                done = self.run_verdict(script, bin_, runner)
                 # A step that dies on an unset variable exits 1 in some shells and 127 in
                 # others, and half these cases expect 1: the exit code alone cannot tell a
                 # verdict on a lane from an abort, so the abort is refused by name.
@@ -3135,6 +3213,81 @@ class MergeQueueTest(unittest.TestCase):
                 self.assertEqual(done.returncode, expected,
                                  "%s: the verdict job exited %d, expected %d\n%s"
                                  % (label, done.returncode, expected, (done.stdout + done.stderr)[-800:]))
+
+    def verdict_script(self):
+        """The `verdict` step's shell, dedented and out of the YAML."""
+        verdict = self.jobs(self.read("busty.yml"))["verdict"]
+        block = verdict[verdict.index("run: |") + len("run: |"):]
+        stop = re.search(r"(?m)^  [A-Za-z][\w-]*:$", block)
+        if stop:
+            block = block[:stop.start()]
+        return textwrap.dedent("\n".join(line for line in block.split("\n") if line.strip()))
+
+    def stub_gh(self, directory):
+        """A `gh` on `PATH` that answers from `BUSTY_JOB_LIST` and nothing else.
+
+        Empty is the runner with no `GH_TOKEN`, where `gh` exits non-zero with nothing on
+        stdout and the step falls back to `needs` with a warning. A developer's own
+        authenticated `gh` answers for github.com and would make this test's evidence another
+        repository's.
+        """
+        bin_ = os.path.join(directory, "bin")
+        os.mkdir(bin_)
+        gh = os.path.join(bin_, "gh")
+        with open(gh, "w", encoding="utf-8") as f:
+            f.write('#!/bin/sh\n'
+                    'if [ -z "${BUSTY_JOB_LIST:-}" ]; then\n'
+                    '  echo "gh: set the GH_TOKEN environment variable" >&2\n'
+                    '  exit 1\n'
+                    'fi\n'
+                    'printf "%s\\n" "$BUSTY_JOB_LIST"\n'
+                    'exit "${BUSTY_JOB_LIST_EXIT:-0}"\n')
+        os.chmod(gh, 0o755)
+        return bin_
+
+    def run_verdict(self, script, bin_, env):
+        """Run the step as a runner would, with `bin_`'s stub `gh` ahead of any real one."""
+        return subprocess.run(["bash", "-c", script],
+                              env=dict(os.environ,
+                                       PATH=bin_ + os.pathsep + os.environ.get("PATH", ""),
+                                       **env),
+                              capture_output=True, text=True, timeout=60)
+
+    def test_a_cancelled_lane_is_named_by_the_verdict_it_fails(self):
+        """A reader must not have to fetch the job objects to learn which lane stopped.
+
+        `cancelled` used to be the one conclusion this job read as both a red it could not
+        improve on and a verdict it accepted: a cancelled `build` exited 0 with the message
+        for a failed one, and every accepted set admitted `cancelled` beside `success`. The
+        aggregate was therefore green over a gate that never ran, and named nothing. Now the
+        run is red and the lane is in the error — one line a reader can act on, because the
+        repair is chosen by which lane it was.
+        """
+        script = self.verdict_script()
+        lanes = (
+            ("build", {"LANE_BUILD": "cancelled", "LANE_SELFTEST": "skipped",
+                       "LANE_MEMORY": "skipped"}),
+            ("selftest", {"LANE_BUILD": "success", "LANE_SELFTEST": "cancelled",
+                          "LANE_MEMORY": "success"}),
+            ("memory", {"LANE_BUILD": "success", "LANE_SELFTEST": "success",
+                        "LANE_MEMORY": "cancelled"}),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            bin_ = self.stub_gh(tmp)
+            for lane, env in lanes:
+                runner = dict({"EVENT_NAME": "pull_request", "SETTLE_VERIFY": "",
+                               "GITHUB_STEP_SUMMARY": os.devnull,
+                               "GITHUB_REPOSITORY": "kridaydave/bustycom",
+                               "GITHUB_RUN_ID": "49570726551", "SUPERSEDED_BY": "",
+                               "BUSTY_JOB_LIST": "", "LC_ALL": "C"}, **env)
+                done = self.run_verdict(script, bin_, runner)
+                self.assertEqual(done.returncode, 1,
+                                 "a cancelled `%s` passed the verdict job\n%s"
+                                 % (lane, (done.stdout + done.stderr)[-800:]))
+                self.assertIn("a required lane was cancelled: %s" % lane, done.stdout,
+                              "the verdict job fails over a cancelled `%s` without naming it, so "
+                              "the reader has to fetch the job objects to learn which lane stopped"
+                              % lane)
 
     def test_the_peak_declaration_is_what_skips_the_memory_lane(self):
         """`memory` skips on one value and runs on everything else, including nothing.

@@ -11,6 +11,16 @@ pub(super) const AREA: Area = Area {
     traits: &[
         TraitRow::materialised("Display").requires(&["fmt"]),
         TraitRow::materialised("Debug").requires(&["fmt"]),
+        // The four radix traits, one required member each — rustc's `fmt` and
+        // nothing else. A placeholder's type character never reaches them (a
+        // `{:x}` of an integer is a leaf that prints the digits itself), so what
+        // they exist for is the named use: `impl Octal for ItsType`, a bound
+        // `T: LowerHex`, and `LowerHex::fmt(&x, f)`. `quote`'s
+        // `IdentFragmentAdapter` is written as four such forwarding impls.
+        TraitRow::materialised("Octal").requires(&["fmt"]),
+        TraitRow::materialised("LowerHex").requires(&["fmt"]),
+        TraitRow::materialised("UpperHex").requires(&["fmt"]),
+        TraitRow::materialised("Binary").requires(&["fmt"]),
     ],
     locate: Some(locate),
     signature: None,
