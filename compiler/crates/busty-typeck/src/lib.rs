@@ -32130,7 +32130,7 @@ self.is_place(base)
                                 self.diags,
                                 span,
                                 &format!(
-                                    "a `for` loop whose head binds one name over `{}` (this build iterates a map when the head takes the entry apart: `for (k, v) in map.iter()`, and `_` for the half it does not name)",
+                                    "a `for` loop whose head binds one name over `{}` (this build iterates a map when the head takes the entry apart, as `for (k, v) in &map` does, and `_` stands for the half it does not name)",
                                     self.shown(other)
                                 ),
                             );
