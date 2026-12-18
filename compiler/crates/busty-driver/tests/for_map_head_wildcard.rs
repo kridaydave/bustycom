@@ -37,15 +37,17 @@ fn build(dir: &Path, name: &str, source: &str) -> std::process::Output {
 
 /// A wildcard in each side of a map's pair head, over `map.iter()`, over `&map` and
 /// over the map by value: rustc's key order, the named half printed and the unnamed
-/// half dropped.
+/// half dropped. The values are numbers — a map whose value owns a buffer is a refusal
+/// of its own here, and a program that could not compile would say nothing about the
+/// head.
 const WILDCARD_MAP: &str = r#"
 use std::collections::BTreeMap;
 
 fn main() {
-    let mut map: BTreeMap<u32, String> = BTreeMap::new();
-    map.insert(3, "c".to_string());
-    map.insert(1, "a".to_string());
-    map.insert(2, "b".to_string());
+    let mut map: BTreeMap<u32, u32> = BTreeMap::new();
+    map.insert(3, 30);
+    map.insert(1, 10);
+    map.insert(2, 20);
     for (k, _) in map.iter() {
         println!("{}", k);
     }
@@ -75,7 +77,7 @@ fn a_wildcard_side_of_a_map_entry_head_walks_the_map() {
     let ran = Command::new(dir.join("main.rs.out")).output().expect("the program runs");
     assert_eq!(
         String::from_utf8_lossy(&ran.stdout),
-        "1\n2\n3\na\nb\nc\nborrowed 1\nborrowed 2\nborrowed 3\nmoved 1\nmoved 2\nmoved 3\n",
+        "1\n2\n3\n10\n20\n30\nborrowed 1\nborrowed 2\nborrowed 3\nmoved 1\nmoved 2\nmoved 3\n",
         "key order, the named half printed, and the unnamed half dropped: {}",
         String::from_utf8_lossy(&ran.stderr)
     );
