@@ -10678,12 +10678,15 @@ pub fn resolve_leaf(
         return Ok((Target { module: Some(module), defs: Vec::new(), variants: Vec::new() }, alias.clone()));
     }
     // `use quote;` — one segment, and the name a crate in the extern prelude
-    // answers to. rustc resolves the first segment of a `use` through the extern
-    // prelude before a module of the crate root that shares the name, which is why
-    // `use quote;` in a module of a crate that also declares `mod quote` is the
-    // *crate*. What the name binds is the crate's root, so `mid::quote::x` in a
-    // dependent is the same item `quote::x` is.
-    if segments.len() == 1 && !matches!(segments[0].as_str(), "crate" | "self" | "super") {
+    // answers to. A name the module being written *declares* comes first: `mod m {
+    // pub mod helper { … } pub fn f() { use helper; } }` binds `m::helper`, and the
+    // extern prelude is only consulted when this module holds nothing of that name.
+    // What the branch binds is the crate's root, so `mid::quote::x` in a dependent is
+    // the same item `quote::x` is.
+    if segments.len() == 1
+        && !matches!(segments[0].as_str(), "crate" | "self" | "super")
+        && res.child(store, from, &segments[0]).is_none()
+    {
         if let Some(root) = res.crate_root_named(store, &segments[0]) {
             let name = leaf.alias.clone().unwrap_or_else(|| segments[0].clone());
             return Ok((Target { module: Some(root), defs: Vec::new(), variants: Vec::new() }, name));

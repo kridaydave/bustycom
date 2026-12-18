@@ -248,3 +248,41 @@ fn a_dependency_extern_crate_alias_at_the_root_binds() {
     );
     assert_eq!(stdout, "7\n");
 }
+
+/// The wrong-value direction, one line from the reviewer's program: a one-segment `use`
+/// inside a function names the module the enclosing module declares, **not** the crate of
+/// that name the extern prelude also holds. rustc prints `99`, and the version of this
+/// resolver that consulted the extern prelude first printed `7` — a value change no
+/// refusal row could see.
+#[test]
+fn a_use_of_a_name_the_module_declares_is_not_the_crate_of_that_name() {
+    let dir = scratch("declared-name");
+    let helper = library(&dir, "helper", "pub fn seven() -> u8 { 7 }\n", &[]);
+    let source = "\
+mod m {
+    pub mod helper {
+        pub fn seven() -> u8 { 99 }
+    }
+
+    pub fn f() -> u8 {
+        use helper;
+        helper::seven()
+    }
+}
+
+fn main() {
+    println!(\"{}\", m::f());
+    println!(\"{}\", helper::seven());
+}
+";
+    std::fs::write(dir.join("main.rs"), source).expect("the program");
+    let (ok, stderr) = compile(
+        &["--crate-name", "shadow", "--crate-type", "bin", "--emit=link", "--extern", &format!("helper={}", helper.display())],
+        &dir.join("main.rs"),
+        &dir,
+    );
+    assert!(ok, "the program did not build:\n{stderr}");
+    let ran = Command::new(dir.join("shadow")).output().expect("the program runs");
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(String::from_utf8_lossy(&ran.stdout), "99\n7\n", "the `use` bound the crate instead of the module");
+}

@@ -1,0 +1,10 @@
+[package]
+name = "use_binds_the_module_the_use_sits_in"
+version = "0.0.0"
+edition = "2024"
+[[bin]]
+name = "use_binds_the_module_the_use_sits_in"
+path = "main.rs"
+[dependencies]
+helper = { path = "helper" }
+[workspace]
