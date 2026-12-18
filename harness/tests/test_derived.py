@@ -3123,8 +3123,7 @@ class MergeQueueTest(unittest.TestCase):
                           "BUSTY_JOB_LIST_EXIT": job_list_exit,
                           # The abort below is refused by the words `bash` puts on stderr, so
                           # the language it puts them in is pinned rather than inherited.
-                          "LC_ALL": "C",
-                          "PATH": bin_ + os.pathsep + os.environ.get("PATH", "")}
+                          "LC_ALL": "C"}
                 # A `None` removes a runner-supplied variable instead of setting it, which is
                 # the only way to ask the step what it does when one is missing.
                 for key, value in given.items():
@@ -3176,8 +3175,11 @@ class MergeQueueTest(unittest.TestCase):
         return bin_
 
     def run_verdict(self, script, bin_, env):
+        """Run the step as a runner would, with `bin_`'s stub `gh` ahead of any real one."""
         return subprocess.run(["bash", "-c", script],
-                              env=dict(os.environ, **env),
+                              env=dict(os.environ,
+                                       PATH=bin_ + os.pathsep + os.environ.get("PATH", ""),
+                                       **env),
                               capture_output=True, text=True, timeout=60)
 
     def test_a_cancelled_lane_is_named_by_the_verdict_it_fails(self):
@@ -3206,8 +3208,7 @@ class MergeQueueTest(unittest.TestCase):
                                "GITHUB_STEP_SUMMARY": os.devnull,
                                "GITHUB_REPOSITORY": "kridaydave/bustycom",
                                "GITHUB_RUN_ID": "49570726551", "SUPERSEDED_BY": "",
-                               "BUSTY_JOB_LIST": "", "LC_ALL": "C",
-                               "PATH": bin_ + os.pathsep + os.environ.get("PATH", "")}, **env)
+                               "BUSTY_JOB_LIST": "", "LC_ALL": "C"}, **env)
                 done = self.run_verdict(script, bin_, runner)
                 self.assertEqual(done.returncode, 1,
                                  "a cancelled `%s` passed the verdict job\n%s"
