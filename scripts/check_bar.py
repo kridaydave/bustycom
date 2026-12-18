@@ -1350,12 +1350,17 @@ def bench_bins(root):
     return out
 
 
-def _sweep(root, bustc, bins, tiers, portable, crates, reps, warmup, out_dir, timeout):
+def _sweep(root, bustc, bins, tiers, portable, crates, reps, warmup, out_dir, timeout,
+           budget_s=None):
     """One `head_to_head.py` run, as the artifact it wrote.
 
     The artifact is removed before the sweep: a run that fails early with last night's
     file still on disk would otherwise be read as this run's rows, which is a stale
     reading published under a fresh head -- the class this repo has been bitten by.
+
+    `budget_s` is the sweep's own wall. It is passed as `--budget-s`, one step inside the
+    subprocess timeout, so a slow rung stops the sweep itself (exit 3, artifact written,
+    rows named `budget`) instead of being killed from outside with nothing to read.
     """
     artifact = os.path.join(out_dir, "head-to-head.json")
     try:
@@ -1368,6 +1373,8 @@ def _sweep(root, bustc, bins, tiers, portable, crates, reps, warmup, out_dir, ti
            "--crates", ",".join(crates),
            "--bustc", bustc, "--reps", str(reps), "--warmup", str(warmup),
            "--out", out_dir]
+    if budget_s:
+        cmd += ["--budget-s", str(int(budget_s))]
     done = subprocess.run(cmd, cwd=root, capture_output=True, text=True, timeout=timeout)
     if done.returncode != 0 and not os.path.exists(artifact):
         return None, "head_to_head.py exited %d and wrote no artifact: %s" % (
@@ -1401,8 +1408,15 @@ def measure(root, bustc, bins, tiers, reps, warmup, out_dir, timeout, portable=P
                             out_dir, timeout)
     if payload is None or not cover:
         return payload, error
+    # The coverage sweep gets its own wall, and a longer one. `--timeout` is the bar
+    # sweep's, sized for ten reps of five small rungs; the coverage rungs are two 200k
+    # crates and a real crate at three reps each, which measured 673 s on a two-core box
+    # and could exceed 1800 s on a slower one. A sweep killed from outside writes nothing
+    # and the rows it promised vanish, which is the silent absence this unit removes.
+    cover_wall = max(3600, int(timeout) * 2)
     extra, extra_error = _sweep(root, bustc, (), COVER_TIERS, COVER_PORTABLE, CRATES,
-                                cover_reps, warmup, os.path.join(out_dir, "cover"), timeout)
+                                cover_reps, warmup, os.path.join(out_dir, "cover"),
+                                cover_wall, budget_s=cover_wall - 120)
     if extra is None:
         return payload, ("not publishable: the coverage sweep (a real crate and a rung above "
                          "100k in each shape) wrote nothing, so the rows the claim is about "
