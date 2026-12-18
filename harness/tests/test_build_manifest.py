@@ -168,7 +168,10 @@ class ManifestTest(unittest.TestCase):
     def test_a_manifest_that_recorded_no_wall_says_nothing_about_one(self):
         # A build that did not measure its compile must not print a wall it invented: the
         # absence is the honest reading, and `verify` must still pass.
-        self.write()
+        written = self.write()
+        self.assertIsNone(written["wall_s"],
+                          "a build that measured no wall recorded one anyway: the manifest would "
+                          "be claiming a number nobody took")
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
             build_manifest.describe(self.manifest, ["debug/bustc"])
