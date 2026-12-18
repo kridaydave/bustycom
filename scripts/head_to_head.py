@@ -16,7 +16,7 @@ repository's own plans compile a tier this way already (`costs-10x`'s `10k/rlib`
 case is this argv), so the peak measured here is of the same work the published
 rustc peaks describe.
 
-Inputs come in three classes:
+Inputs come in four classes:
 
   bin       a tiny `fn main()` compiled as `--crate-type bin`, so the link path
             is measured: both arms spawn the system linker (`cc`), and the row
@@ -33,6 +33,14 @@ Inputs come in three classes:
             arithmetic. It exists because a compiler that refuses an input has
             no peak to report, and the ratio has to be shown to hold or move with
             scale on inputs both compilers actually accept.
+  crate     a real crate from crates.io at its own size, compiled as a library
+            with the argv its own manifest names. It exists because the claim is
+            about real crates, and no generated rung is one: a crate is what a
+            reader builds, and a crate's peak includes whatever its source does
+            that a fixture's does not (one enormous const table, in the case this
+            class was added for). The sources are copied out of the corpus tree
+            into the sweep's own directory, so a compile can never leave an
+            object beside a pinned case.
 
 Per arm and rep:
 
@@ -150,6 +158,7 @@ is missing -- nothing measured.
   ./scripts/head_to_head.py --bustc compiler/target/release/bustc --tiers 10k,100k --text
   ./scripts/head_to_head.py --bustc compiler/target/release/bustc --portable 2k,20k --reps 5
   ./scripts/head_to_head.py --bustc compiler/target/release/bustc --bins hello --tiers 10k
+  ./scripts/head_to_head.py --bustc compiler/target/release/bustc --crates unicode-ident --text
   ./scripts/head_to_head.py --bustc compiler/target/debug/bustc --tiers 10k
 
 `--bustc` is required and there is no default. It used to default to the debug build,
@@ -164,6 +173,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import signal
 import statistics
 import sys
@@ -187,6 +197,25 @@ COMPILER_DIR = os.path.join(ROOT, "compiler")
 DEFAULT_TIERS = "10k,100k"
 DEFAULT_PORTABLE = "2k,20k"
 DEFAULT_BINS = ""
+# The crate rungs: a real crate, at its own size, in the subset it was published
+# in. `unicode-ident` is the smallest crate in `fixtures/distance-tree` that both
+# compilers build today, and it is 976 lines of real code with one enormous const
+# table -- the shape no generated rung has, and the one a real crate's peak is
+# made of. Its sources are the corpus case's own copy
+# (`conformance/corpus/crate/real_crate_dependency`), pinned byte for byte from
+# crates.io; a rung compiled from a different copy would be a different crate.
+DEFAULT_CRATES = "unicode-ident"
+CRATE_SOURCES = {
+    "unicode-ident": {
+        "dir": os.path.join(ROOT, "conformance", "corpus", "crate",
+                            "real_crate_dependency", "unicode-ident"),
+        "version": "1.0.27",
+        # The crate's own manifest: `[package] edition = "2021"`, `[lib] name =
+        # "unicode_ident"`, `path = "src/lib.rs"`.
+        "edition": "2021",
+        "crate_name": "unicode_ident",
+    },
+}
 # The binary rungs this script knows by name. `hello` is the smallest program the
 # link path can be measured on: one call, one relocatable, one linker run.
 # `workload` is the other entry point in `bench/`: a hot loop and a `println!`, so
@@ -306,6 +335,22 @@ pub fn run{n}(x: u64) -> u64 {{
 # crate on its rung by choosing how many items to write.
 ITEM_LINES = PORTABLE_ITEM.count("\n") - 2
 MODULE_ITEMS = 8
+# The crate root joins its modules with `^` in one expression, so the join's depth
+# is the module count -- and `compiler/crates/busty-syntax/src/lib.rs` refuses an
+# expression nested past `MAX_EXPR_DEPTH` (256) with `BUSTY002`. A 100k rung is 321
+# modules and was refused for exactly that reason, which is why nothing above 20k
+# had ever been measured. Above this many modules the same join is written as one
+# statement per module: same arithmetic, same order, same items, no nesting.
+#
+# The two forms are not the same shape and the difference is measured, so a row
+# records which one it was taken on (`join`). On the release build, bustc's own
+# page peak: 64 modules 13,088 vs 12,268 kB, 129 modules 19,856 vs 18,588, 225
+# modules 30,092 vs 28,356 -- about 5.7 kB of stack per joined module plus a fixed
+# ~0.5 MB. That is also the reason the cap exists and cannot simply be raised: the
+# recursion the chain costs is the stack the compiler would overflow. The two rungs
+# the bar is stated on (2k, 20k) are far under the cap and keep the chain byte for
+# byte.
+CHAIN_MAX_TERMS = 256
 
 
 def portable_crate(dest, lines, seed=20261209):
@@ -313,7 +358,9 @@ def portable_crate(dest, lines, seed=20261209):
 
     Every item is a distinct body at a distinct constant, so the count is work
     the compiler must lower, type-check and emit rather than repetition it can
-    fold; the bytes are the same on every run.
+    fold; the bytes are the same on every run. The result carries `join`, the form
+    the crate root uses to reach every module, because that form is a property of
+    the rung (see `CHAIN_MAX_TERMS`).
     """
     items = max(1, int(lines) // ITEM_LINES)
     modules = max(1, (items + MODULE_ITEMS - 1) // MODULE_ITEMS)
@@ -334,7 +381,15 @@ def portable_crate(dest, lines, seed=20261209):
     # One root function reaching into every module, so the crate root is not a
     # file with nothing to compile.
     calls = " ^ ".join("m%d::run%d(%du64)" % (m, m * MODULE_ITEMS, m + 1) for m in range(modules))
-    root += ["", "pub fn entry() -> u64 {", "    %s" % calls, "}"]
+    if modules <= CHAIN_MAX_TERMS:
+        root += ["", "pub fn entry() -> u64 {", "    %s" % calls, "}"]
+        join = "chain"
+    else:
+        body = ["    let mut acc = 0u64;"]
+        body += ["    acc = acc ^ m%d::run%d(%du64);" % (m, m * MODULE_ITEMS, m + 1)
+                 for m in range(modules)]
+        root += ["", "pub fn entry() -> u64 {"] + body + ["    acc", "}"]
+        join = "statements"
     with open(os.path.join(dest, "src", "lib.rs"), "w") as f:
         f.write("\n".join(root) + "\n")
     total = 0
@@ -343,7 +398,7 @@ def portable_crate(dest, lines, seed=20261209):
             if fn.endswith(".rs"):
                 with open(os.path.join(dp, fn)) as f:
                     total += len(f.readlines())
-    return {"dir": dest, "lines": total, "items": items, "modules": modules}
+    return {"dir": dest, "lines": total, "items": items, "modules": modules, "join": join}
 
 
 def _source_files(directory):
@@ -442,7 +497,44 @@ def portable_inputs(specs, out_dir):
         out.append({"name": "portable:%s" % spec, "kind": "portable", "label": spec,
                     "lines": gen["lines"], "files": len(_source_files(dest)), "dir": dest,
                     "path": os.path.join(dest, "src", "lib.rs"),
-                    "sha256": _fingerprint(dest), "edition": "2024"})
+                    "sha256": _fingerprint(dest), "edition": "2024", "join": gen["join"]})
+    return out
+
+
+def crate_inputs(specs, out_dir):
+    """A real crate at its own size, compiled from a copy of its pinned sources.
+
+    The copy is not a formality: `bustc` compiling a source beside a corpus case
+    leaves a `busty_out.objN/` directory there, which is gitignored (so the tree
+    looks clean) and which the next `conformance.py --gate` refuses the whole run
+    over with `cannot be read as UTF-8 source`. A graded rung must not be able to
+    poison the corpus it was cut from, so the rung compiles a copy inside the
+    sweep's own directory and the pinned sources are only ever read.
+    """
+    out = []
+    for spec in specs:
+        known = CRATE_SOURCES.get(spec)
+        if not known:
+            raise SystemExit("busty: no known crate %r (known: %s)"
+                             % (spec, ", ".join(sorted(CRATE_SOURCES))))
+        source = os.path.join(known["dir"], "src")
+        files = _source_files(source)
+        if not files:
+            raise SystemExit("busty: %s holds no source at %s" % (spec, source))
+        dest = os.path.join(out_dir, "crates", spec)
+        if os.path.isdir(dest):
+            shutil.rmtree(dest)
+        shutil.copytree(source, os.path.join(dest, "src"))
+        lines = 0
+        for path in files:
+            with open(path) as f:
+                lines += len(f.readlines())
+        out.append({"name": "crate:%s" % spec, "kind": "crate", "label": spec,
+                    "version": known["version"], "lines": lines,
+                    "files": len(files), "dir": dest,
+                    "path": os.path.join(dest, "src", "lib.rs"),
+                    "sha256": _fingerprint(source), "edition": known["edition"],
+                    "crate_name": known["crate_name"]})
     return out
 
 
@@ -452,7 +544,7 @@ def portable_inputs(specs, out_dir):
 def argv_for(compiler, entry, out_path):
     """The one command line both arms are given, and the one `costs-10x` uses."""
     return [compiler, "--edition", entry["edition"], "--crate-name",
-            entry["name"].replace(":", "_"),
+            entry.get("crate_name") or entry["name"].replace(":", "_"),
             "--crate-type", entry.get("crate_type", "lib"),
             entry["path"], "-o", out_path]
 
@@ -1000,6 +1092,11 @@ def measure(entries, bustc, reps, warmup, out_dir, timeout, budget, deadline,
             "lines": entry["lines"], "files": entry["files"], "source_sha256": entry["sha256"],
             "crate_type": entry.get("crate_type", "lib"),
             "children": bool(entry.get("children")),
+            # How the crate root reaches its modules (`chain` / `statements`), and the
+            # published version of a real crate. Both are properties of the rung, not
+            # of the measurement, and a row that omits them is a row two shapes could
+            # be read out of.
+            "join": entry.get("join"), "version": entry.get("version"),
             "dir": entry["dir"],
             "argv": argv_for("<compiler>", entry, "<out>" + _out_suffix(entry)),
             "status": status_of(outcome),
@@ -1163,6 +1260,11 @@ def _measured_rungs(rows):
     kept = []
     for row in rows:
         if row["status"] != "measured":
+            continue
+        if row.get("kind") == "crate":
+            # A real crate is one crate at its own size, not a point on a generated
+            # ladder: it carries whatever its own source does, and a fit through it and
+            # a fixture would be a slope between two shapes. It is a row, not a rung.
             continue
         arms = row["arms"]
         if not (arms["rustc"].get("median_kb") and arms["bustc"].get("median_kb")):
@@ -1784,6 +1886,9 @@ def main(argv=None):
                          "empty to skip")
     ap.add_argument("--portable", default=DEFAULT_PORTABLE,
                     help="comma-separated line counts for portable crates; empty to skip")
+    ap.add_argument("--crates", default=DEFAULT_CRATES,
+                    help="comma-separated real crates, at their own size, from the pinned "
+                         "sources in CRATE_SOURCES (`unicode-ident`); empty to skip")
     ap.add_argument("--reps", type=int, default=3, help="measured reps per arm (default 3)")
     ap.add_argument("--warmup", type=int, default=1, help="warmup reps per arm (default 1)")
     ap.add_argument("--bustc", required=True,
@@ -1835,9 +1940,11 @@ def main(argv=None):
         tiers = [t.strip() for t in (args.tiers or "").split(",") if t.strip()]
         portable = [p.strip() for p in (args.portable or "").split(",") if p.strip()]
         bins = [b.strip() for b in (args.bins or "").split(",") if b.strip()]
+        crates = [c.strip() for c in (args.crates or "").split(",") if c.strip()]
         entries += bin_inputs(bins)
         entries += tier_inputs(tiers)
         entries += portable_inputs(portable, out_dir)
+        entries += crate_inputs(crates, out_dir)
     except SystemExit as exc:
         if isinstance(exc.code, str):
             finish({"ok": False, "error": exc.code, "measured": 0}, 2)

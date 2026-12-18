@@ -610,6 +610,22 @@ class TheCompilerIsNamed(unittest.TestCase):
         for call in calls:
             self.assertIn("--bustc", call, "a published sweep without a named compiler: %r" % call[:120])
 
+    def test_every_workflow_call_says_which_crate_rungs_it_walks(self):
+        # `--crates` has a default, and a default that picks silently is how a debug
+        # build was once published as the sweep. A crate row is not a point on a
+        # generated ladder either: it would enter the scaling fit as though it were a
+        # size in a series. The coverage sweep is the one place it is measured, so every
+        # call names what it wants -- empty everywhere else.
+        with open(os.path.join(ROOT, ".github", "workflows", "busty.yml")) as f:
+            lines = f.read().replace("\\\n", " ").splitlines()
+        calls = [line.strip() for line in lines if "./scripts/head_to_head.py" in line]
+        for call in calls:
+            self.assertIn("--crates", call,
+                          "a sweep does not say which crate rungs it walks: %r" % call[:140])
+            self.assertRegex(call, r"--crates\s+(\"\"|'')",
+                             "a lane that is not the coverage sweep walks a crate rung: %r"
+                             % call[:140])
+
 
 class TheArtifactNamesItsTree(unittest.TestCase):
     """The commit a row is about, inside the artifact rather than in the prose beside it.
@@ -907,6 +923,97 @@ class TheBlocksBesideThePages(unittest.TestCase):
         ev = h2h._peak_evidence_at_median(kept)
         self.assertEqual(ev["image"]["own_text_blocks"], 60)
         self.assertEqual(ev["faults"]["minflt"], 600)
+
+
+class TheInputClasses(unittest.TestCase):
+    """A rung is a source, a shape, and the argv both arms are given.
+
+    Two of those were invisible before 18 Dec. A real crate at its own size was not an
+    input class at all, so `unicode-ident` -- 976 lines, one enormous const table, and
+    the crate a reader actually builds -- was priced by nothing while reading 6.76x.
+    And the flat shape's crate root joined every module with `^` in one expression,
+    which is a chain whose depth is the module count, so every rung above ~80k lines
+    was refused by the parser's nesting cap (`MAX_EXPR_DEPTH`, 256) and no ratio above
+    20k lines existed at all.
+    """
+
+    def test_a_real_crate_is_an_input_class(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            entry = h2h.crate_inputs(["unicode-ident"], tmp)[0]
+            self.assertEqual(entry["name"], "crate:unicode-ident")
+            self.assertEqual(entry["kind"], "crate")
+            self.assertEqual(entry["version"], "1.0.27")
+            self.assertEqual(entry["edition"], "2021")
+            self.assertEqual(entry["lines"], 976)
+            self.assertTrue(os.path.isfile(entry["path"]))
+            self.assertEqual(len(entry["sha256"]), 64)
+
+    def test_the_crate_is_compiled_from_a_copy_so_the_corpus_case_stays_clean(self):
+        # A compile beside a corpus case leaves `busty_out.objN/` there: gitignored, so
+        # the tree looks clean, and the next `conformance.py --gate` refuses the whole
+        # run over it. The pinned sources are read and never written to.
+        pinned = h2h.CRATE_SOURCES["unicode-ident"]["dir"]
+        before = sorted(h2h._source_files(os.path.join(pinned, "src")))
+        with tempfile.TemporaryDirectory() as tmp:
+            entry = h2h.crate_inputs(["unicode-ident"], tmp)[0]
+            self.assertFalse(entry["path"].startswith(pinned),
+                             "the rung compiles the pinned copy in place")
+            copy = os.path.join(tmp, "crates", "unicode-ident", "src")
+            self.assertTrue(os.path.isfile(os.path.join(copy, "lib.rs")))
+            self.assertTrue(os.path.isfile(os.path.join(copy, "tables.rs")))
+        self.assertEqual(before, sorted(h2h._source_files(os.path.join(pinned, "src"))))
+
+    def test_the_argv_names_the_crate_the_manifest_names(self):
+        entry = {"name": "crate:unicode-ident", "crate_name": "unicode_ident",
+                 "edition": "2021", "path": "/x/src/lib.rs"}
+        argv = h2h.argv_for("/bin/bustc", entry, "/tmp/out.rlib")
+        self.assertEqual(argv[argv.index("--crate-name") + 1], "unicode_ident")
+        self.assertEqual(argv[argv.index("--edition") + 1], "2021")
+        self.assertEqual(argv[argv.index("--crate-type") + 1], "lib")
+
+    def test_a_rung_with_no_crate_name_falls_back_to_its_rung_name(self):
+        entry = {"name": "portable:2k", "edition": "2024", "path": "/x/lib.rs"}
+        argv = h2h.argv_for("/bin/bustc", entry, "/tmp/out.rlib")
+        self.assertEqual(argv[argv.index("--crate-name") + 1], "portable_2k")
+
+    def test_an_unknown_crate_is_a_named_refusal(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(SystemExit) as caught:
+                h2h.crate_inputs(["serde_core"], tmp)
+            self.assertIn("no known crate", str(caught.exception.code))
+
+    def test_the_rungs_the_bar_is_stated_on_keep_the_chain(self):
+        # 2k and 20k are 7 and 64 modules: far under the cap, so their bytes -- and the
+        # readings the bar publishes -- must not move. Measured: the statement join is
+        # 0.82 MB cheaper at 64 modules, which would move `portable:20k` by about 0.8x.
+        with tempfile.TemporaryDirectory() as tmp:
+            for spec, modules in (("2k", 7), ("20k", 64)):
+                gen = h2h.portable_crate(os.path.join(tmp, spec), h2h.lines_of(spec))
+                self.assertEqual(gen["modules"], modules)
+                self.assertEqual(gen["join"], "chain")
+                source = open(os.path.join(tmp, spec, "src", "lib.rs")).read()
+                self.assertIn("pub fn entry() -> u64 {\n    m0::run0(", source)
+
+    def test_a_rung_above_the_cap_joins_its_modules_as_statements(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            gen = h2h.portable_crate(os.path.join(tmp, "100k"), 100000)
+            self.assertGreater(gen["modules"], h2h.CHAIN_MAX_TERMS)
+            self.assertEqual(gen["join"], "statements")
+            source = open(os.path.join(tmp, "100k", "src", "lib.rs")).read()
+            self.assertIn("let mut acc = 0u64;", source)
+            # The chain the parser refused is gone, and every module is still reached
+            # exactly once: the crate root is not a file with nothing to compile, and
+            # no module is dropped by the switch.
+            self.assertNotIn("^ m1::run8(2u64) ^ m2::", source)
+            self.assertEqual(source.count("acc = acc ^ m"), gen["modules"])
+            self.assertIn("acc = acc ^ m%d::run%d(%du64);" % (gen["modules"] - 1,
+                                                              (gen["modules"] - 1) * 8,
+                                                              gen["modules"]), source)
+
+    def test_the_join_a_rung_used_is_on_its_row(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            entries = h2h.portable_inputs(["2k", "100k"], tmp)
+        self.assertEqual([e["join"] for e in entries], ["chain", "statements"])
 
 
 if __name__ == "__main__":

@@ -1968,7 +1968,10 @@ jobs:
     # `ast_census` takes four shapes at 5k; the tier sweep takes `tiers`;
     # `real-source` takes the pinned crates; the store is measured at three rungs of
     # its own; and on a pull request `bin:hello` and `bin:workload` are measured once
-    # for the link-path row, which nothing else measures.
+    # for the link-path row, which nothing else measures. The bar's own sweep walks
+    # the coverage rows as a second `head_to_head` call (`check_bar.py --cover all`)
+    # on the schedule, a dispatch and a `heavy` row, never on a pull request: a real
+    # crate at its own size, and a rung above 100k in each shape.
     #
     # Not on a push. A landing used to queue this job and lose it: landings arrive
     # every 2-3 minutes, the job needs about 5.5, and `cancel-in-progress`
@@ -2162,7 +2165,7 @@ jobs:
             > memory/head-to-head/sweep.md
           cat memory/head-to-head/sweep.md >> "$GITHUB_STEP_SUMMARY"
           ./scripts/head_to_head.py --bustc "$PWD/compiler/target/release/bustc" \
-            --tiers "$HEAD_TIERS" --portable "$PORTABLE_RUNGS" \
+            --tiers "$HEAD_TIERS" --portable "$PORTABLE_RUNGS" --crates "" \
             --reps "$REPS" --warmup "$WARMUP" --aa --out memory/head-to-head --text \
             --budget-s 5400 --input-timeout 1800 \
             | tee memory/head-to-head/stdout.txt
@@ -2229,7 +2232,7 @@ jobs:
           # step on a good measurement.
           mkdir -p memory/scaling
           ./scripts/head_to_head.py --bustc "$PWD/compiler/target/release/bustc" \
-            --tiers "" --portable "$SCALING_RUNGS" \
+            --tiers "" --portable "$SCALING_RUNGS" --crates "" \
             --reps 2 --warmup 1 --attribution --out memory/scaling --text \
             | tee memory/scaling/stdout.txt
           cat memory/scaling/summary.md >> "$GITHUB_STEP_SUMMARY"
@@ -2306,6 +2309,23 @@ jobs:
         # host. The base build is a minute of the same cargo cache this job already
         # warms, and the A/B itself is the cheap arm (about a second per rung here;
         # only straddling rungs are measured).
+        #
+        # `--cover` adds the coverage rows, and only on the lanes that own the wide
+        # ladder: `unicode-ident` at its own size and `tier:200k`/`portable:200k`, a
+        # rung above 100k in each shape, at three reps in a second sweep. They are the
+        # rows the claim is about -- a real crate, and the size where the ratio stops
+        # clearing 10x on the flat shape -- and the merge block does not walk them
+        # because a pull request cannot move them and pays two minutes of the scarcest
+        # runner to read them. They are `SHORT_START` rows in `scripts/check_bar.py`:
+        # measured every time this label or the schedule runs, printed with their
+        # shortfall from the bar, and failed when they fall below the value recorded
+        # there. Cost on the scheduled lane: about 10 minutes on top of a 5-10 minute
+        # job, and 0 s on every pull request. `tier:200k` is 7 of those minutes: a
+        # 34 s bustc compile and a 16 s rustc one, each rep, four rounds -- and the
+        # sampler's freezes make the rustc arm read ~140 s instead of 16 s, which is
+        # the instrument's known cost on a big peak, not a slow compiler. That is the
+        # price of two rows nothing priced before; the alternative was a claim about
+        # real crates and scale with no row of either.
         run: |
           set +e
           mkdir -p memory/bar
@@ -2346,7 +2366,7 @@ jobs:
             exit 8
           fi
           ./scripts/check_bar.py --bustc "$PWD/compiler/target/release/bustc" $against \
-            --out memory/bar --text 2>&1 | tee memory/bar/report.txt
+            --cover "$COVER" --out memory/bar --text 2>&1 | tee memory/bar/report.txt
           code=${PIPESTATUS[0]}
           echo "check_bar exit: $code"
           case "$code" in
@@ -2368,6 +2388,13 @@ jobs:
             7) echo "::error::the row cannot be shown to be about a build of this tree -- either the compiler is older than this tree, or the artifact carries no freshness reading at all -- so it describes a different compiler; rebuild and re-run; see memory/bar/report.txt" ; exit 7 ;;
             *) echo "::error::check_bar.py exited $code, which is this job's own fault" ; exit "$code" ;;
           esac
+        env:
+          # The same rule the ladder above follows, written out for the same reason: a
+          # pull request that has not asked for `heavy` is the narrow case, and a merge
+          # queue entry carries no labels so it takes the narrow path too. Everything
+          # else -- the nightly, a dispatch, a `heavy` row -- prices the coverage rows
+          # as well.
+          COVER: ${{ (github.event_name == 'pull_request' || github.event_name == 'merge_group') && !contains(github.event.pull_request.labels.*.name, 'heavy') && 'none' || 'all' }}
 
       # The link-path row, under the pull request it measured. Kriday asked for
       # `bustc` against `rustc` at every PR with the numbers in a comment, and the
@@ -2414,7 +2441,7 @@ jobs:
           set -o pipefail
           mkdir -p memory/pr-head-to-head
           set +e
-          ./scripts/head_to_head.py --bins hello,workload --tiers '' --portable '' \
+          ./scripts/head_to_head.py --bins hello,workload --tiers '' --portable '' --crates '' \
             --bustc "$PWD/compiler/target/release/bustc" \
             --reps 5 --warmup 1 --budget-s 240 --input-timeout 120 \
             --out memory/pr-head-to-head --text 2>&1 | tee memory/pr-head-to-head/measure.txt

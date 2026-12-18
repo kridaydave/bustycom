@@ -1,0 +1,108 @@
+# The acceptance set: which rows the 10x claim is graded on
+
+The claim is "10x lower peak memory than `rustc`, uniformly, no exceptions". A ratio
+is meaningless without saying **which rung**, **which shape**, **which host class**
+and **which basis** — an empty program is 8.36x on this host, and a rung that links a
+binary cannot reach 10x on the whole-tree basis at all, because `cc`/`ld` are the
+host's and not the compiler's. This page is the set. If a row is not here, no number
+taken on it is a claim about the compiler.
+
+Everything below is enforced by `scripts/check_bar.py`, run by the `memory` job on the
+`GRADED_RUNNER` (`ubuntu-24.04`). The tables in that file are the machine-readable
+form of this page; `tests` in `scripts/test_check_bar.py` hold the two in step.
+
+## The basis
+
+**`own`** — the compiler process's page-table resident peak (`smaps_rollup` `Rss`),
+paired rep to rep against `rustc` on the same input in the same session. The whole
+tree is recorded beside it (`ratio`, and each row's `tree_ten_x`) and is never
+asserted, because on a link rung it is the linker's number: `hello`'s tree is 7.04x
+with 9.8 MB of `cc`/`collect2`/`ld` in it on one host and 5.43x with 14.9 MB on
+another. `VmHWM` is carried beside the page peak and is not judged.
+
+A ratio is only read when the run's own noise reading, taken **before** the sweep,
+says `quiet`, and only when its paired difference clears the instrument's floor.
+
+## The rows
+
+Every row is a single-file compile of one source path, both arms, identical argv.
+`--reps` is per arm.
+
+| row | shape | lines | walked by | reps | class |
+|---|---|---:|---|---:|---|
+| `bin:hello` | hand-written bin | 3 | every pull request | 10 | **bar** |
+| `bin:workload` | hand-written bin | 18 | every pull request | 10 | **bar** (own only; its tree carries the linker) |
+| `tier:10k` | fanout, module tree ×8 | 10,000 | every pull request | 10 | **bar** |
+| `portable:2k` | flat, one module per 8 items | 2,110 | every pull request | 10 | **bar** |
+| `portable:20k` | flat | 21,068 | every pull request | 10 | **bar** |
+| `crate:unicode-ident` | **real crate**, 1.0.27 | 976 | nightly, dispatch, `heavy` | 3 | **ratchet** |
+| `tier:200k` | fanout | 200,000 | nightly, dispatch, `heavy` | 3 | **bar** |
+| `portable:200k` | flat | 211,543 | nightly, dispatch, `heavy` | 3 | **ratchet** |
+
+**Bar** rows are the merge block: under 10x on the own basis is a red run and a
+blocked landing, on every rep or across the spread. **Ratchet** rows are priced from a
+reading recorded below the bar (`SHORT_START` in `scripts/check_bar.py`): every run
+measures them, every run prints the shortfall from the bar beside them, and a run
+fails when one falls below its recorded start by more than that run can resolve.
+`short` is a verdict in its own right — nothing prints "every priced rung clears 10x"
+over a short row — and it is not a pass.
+
+A row a lane did not walk is reported **skipped, not passed**, by name and rung. A row
+that is refused by `bustc` is data on its row with the first diagnostic that stopped
+it: it is not a ratio and never a zero.
+
+## The host class
+
+A ratio carries the machine it was taken on. The graded class is the GitHub-hosted
+`ubuntu-24.04` four-vCPU runner the `memory` job runs on (`GRADED_RUNNER` in
+`.github/workflows/busty.yml`), against the rustc `compiler/rust-toolchain.toml`
+pins — the `head_to_head.py` `rustc` arm runs with `cwd=compiler/` so it resolves to
+that pin and not to whatever is first on `PATH`. The same rung reads ~10.1x against
+rustc 1.96.1 at ~84 MB and ~12.5x against 1.99.0 at ~116 MB.
+
+The starts recorded in `SHORT_START` were taken on a two-thread AMD EPYC cloud box
+(kernel 6.1.158+, `transparent_hugepage` `madvise`) with the release build
+`md5 c90687fbc1aa8de9b160fd1e176c6db4` at trunk `89968ab60`, 18 Dec:
+
+| row | bustc own | rustc own | ratio | misses 10x by |
+|---|---:|---:|---:|---:|
+| `crate:unicode-ident` | 15,340 kB | 90,592 kB | **6.76x** | 5,721 kB |
+| `portable:200k` | 70,104 kB | 668,536 kB | **9.29x** | 3,749 kB |
+
+Read on any **other** class, both rows are still measured and printed, and the ratchet
+says *unverified* rather than comparing across machines. Recording a class's start is
+one run of that lane: `scripts/check_bar.py --cover all --text` prints the rows, and
+its `memory/bar/head-to-head.json` carries the kB both arms read. **Retiring a row
+from this table** is what reaching 10x does: delete the entry and it is priced
+absolutely like the rest.
+
+## What the set licenses, and what it does not
+
+Licensed: **10x on the own basis, dev profile, one pinned toolchain, single-file lib
+compiles on the rows above**, and below 10x on the two ratchet rows, which are work
+items and not footnotes. That is the honest sentence today, and it is a narrower
+sentence than "uniformly 10x".
+
+Not licensed, and each named because it was claimed before:
+
+- **Any claim on the whole-tree basis.** A link rung's ceiling is arithmetic: `hello`
+  reads 6.1x there and the ceiling with a zero-byte compiler is 9.09x.
+- **`tier:500k` and `tier:1m`.** Defined in `fixtures/tiers.json` and measured by
+  `experiments/denominator`, but `bustc`'s peak at that size has never been taken here
+  (5 GB and 10 GB of `rustc`), so no row prices them.
+- **`bench/app` and `bench/mid`.** Their entry points need their own library built
+  first; `scripts/cargo_plumbing.py` prices those through cargo instead.
+- **Speed.** No lane here measures wall time on a large crate, and this instrument
+  cannot: it freezes the child to read its page tables, so its clock is the sampler's.
+
+## Adding a row
+
+1. A real crate goes in `CRATE_SOURCES` in `scripts/head_to_head.py`, pointing at a
+   pinned copy of its sources (the corpus case's own vendored copy, where one exists:
+   a rung compiled from a different copy is a different crate). A synthetic size goes
+   in `fixtures/tiers.json` (fanout) or in `--portable` (flat).
+2. Add it to `TIERS`/`PORTABLE` (the merge block) or to `COVER_TIERS`/`COVER_PORTABLE`/
+   `CRATES` (the coverage sweep) in `scripts/check_bar.py`.
+3. Take its reading, and if it is under the bar, add it to `SHORT_START` with the kB
+   both arms read, the host class, the reference rustc, the binary's md5 and the date.
+4. Add it to `the rows` table here.

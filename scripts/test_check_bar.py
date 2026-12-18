@@ -1091,5 +1091,188 @@ class TheBinaryIsThisTreesBinary(unittest.TestCase):
         self.assertIn("exit 7", step)
 
 
+class TheRowsPricedFromAStart(unittest.TestCase):
+    """A row under the bar is priced for a regression, not licensed to pass.
+
+    `unicode-ident` at its own size reads 6.76x and the flat shape falls under 10x above
+    100k lines. Priced against the bar, either one blocks every landing on a number no
+    landing can move; priced against nothing -- which is where both sat -- a 7x row is
+    invisible in a green lane. So they are priced from a recorded start: measured every
+    run, printed with the shortfall, failed only when they move the wrong way.
+    """
+
+    START = {"ratio": 6.76, "bustc_kb": 15_340, "rustc_kb": 90_592, "lines": 976,
+             "host_class": "AMD EPYC", "threads": 2, "rustc": "1.96.1",
+             "binary_md5": "c90687fbc1aa8de9b160fd1e176c6db4", "date": "2026-12-18"}
+
+    def _payload(self, own, cpu="AMD EPYC", threads=2, lo=None, hi=None, name="crate:unicode-ident"):
+        row = _row(name=name, own=own, own_range=[lo or own - 0.05, hi or own + 0.05])
+        payload = _payload([row], cpu=cpu)
+        payload["host"]["threads"] = threads
+        return payload
+
+    def test_a_row_under_the_bar_is_short_and_not_a_pass(self):
+        verdict = check_bar.judge(self._payload(6.70), short_start={"crate:unicode-ident": self.START})
+        self.assertTrue(verdict["ok"], verdict["problems"])
+        self.assertEqual(verdict["rows"][0]["verdict"], "short")
+        self.assertEqual(verdict["short"], ["crate:unicode-ident"])
+        # The summary must not read as a clean pass over it.
+        summary = check_bar._summary(True, [], verdict)
+        self.assertIn("except crate:unicode-ident", summary)
+        self.assertIn("nothing here passes on a short row", summary)
+
+    def test_the_row_carries_its_shortfall_from_the_bar(self):
+        verdict = check_bar.judge(self._payload(6.70), short_start={"crate:unicode-ident": self.START})
+        note = verdict["rows"][0]["note"]
+        self.assertIn("6.70x against the 10x bar", note)
+        self.assertIn("6.76x", note)  # the start it is read against
+        self.assertIn("2026-12-18", note)
+
+    def test_a_row_below_its_start_fails_and_names_the_start(self):
+        # 6.00x against a start of 6.76x on a run that resolves 0.10x.
+        verdict = check_bar.judge(self._payload(6.00), short_start={"crate:unicode-ident": self.START})
+        self.assertFalse(verdict["ok"], "a ratchet row fell below its start and passed")
+        message = " ".join(verdict["problems"])
+        self.assertIn("below the 6.76x it started from", message)
+        self.assertIn("crate:unicode-ident", message)
+        # It is answerable by the paired question, so the caller measures the pair.
+        self.assertIn("crate:unicode-ident", verdict["pairable"])
+
+    def test_a_wobble_inside_this_runs_spread_is_not_a_regression(self):
+        # 6.70x against 6.76x, on a run whose own range is 0.20x wide.
+        verdict = check_bar.judge(self._payload(6.70, lo=6.60, hi=6.80),
+                                  short_start={"crate:unicode-ident": self.START})
+        self.assertTrue(verdict["ok"], verdict["problems"])
+        self.assertEqual(verdict["rows"][0]["verdict"], "short")
+
+    def test_a_start_from_another_host_class_is_printed_and_not_compared(self):
+        verdict = check_bar.judge(self._payload(5.00, cpu="Intel Xeon 6975P-C"),
+                                  short_start={"crate:unicode-ident": self.START})
+        self.assertTrue(verdict["ok"], "a cross-class comparison was judged")
+        self.assertEqual(verdict["rows"][0]["verdict"], "short")
+        self.assertIn("unverified", verdict["rows"][0]["note"])
+        self.assertIn("Intel Xeon 6975P-C", verdict["rows"][0]["note"])
+
+    def test_another_thread_count_is_another_class(self):
+        verdict = check_bar.judge(self._payload(5.00, threads=4),
+                                  short_start={"crate:unicode-ident": self.START})
+        self.assertTrue(verdict["ok"])
+        self.assertIn("unverified", verdict["rows"][0]["note"])
+
+    def test_reaching_the_bar_spends_the_start(self):
+        verdict = check_bar.judge(self._payload(10.40),
+                                  short_start={"crate:unicode-ident": self.START})
+        self.assertEqual(verdict["rows"][0]["verdict"], "pass")
+        self.assertIn("reached the bar", verdict["rows"][0]["rule"])
+        self.assertIn("delete", verdict["rows"][0]["note"])
+        self.assertEqual(verdict["short"], [])
+
+    def test_deleting_the_entry_prices_the_row_absolutely_again(self):
+        verdict = check_bar.judge(self._payload(6.70), short_start={})
+        self.assertFalse(verdict["ok"], "a 6.70x row passed once its start was removed")
+        self.assertIn("under the 10x bar", " ".join(verdict["problems"]))
+
+    def test_the_two_coverage_rows_are_the_ones_recorded(self):
+        for name, start in check_bar.SHORT_START.items():
+            self.assertTrue(start.get("why"), "%s has no reason a reader can review" % name)
+            self.assertLess(start["ratio"], check_bar.BAR,
+                            "%s is recorded at %sx, at or over the bar, so it does not need a "
+                            "start" % (name, start["ratio"]))
+            for key in ("host_class", "threads", "rustc", "bustc_kb", "rustc_kb", "date"):
+                self.assertIn(key, start, "%s's start does not name its %s" % (name, key))
+
+
+class TheCoverageSweepIsWalked(unittest.TestCase):
+    """The two rows the claim is about have to be in a sweep, on some lane.
+
+    Both were priced by nothing before 18 Dec: no rung above 20k lines existed in the
+    flat shape (the generator's join hit the parser's nesting cap) and no real crate
+    was in any sweep. A row absent from the artifact is not skipped, it is invisible,
+    so these tests read the command a run builds rather than a verdict.
+    """
+
+    def _cmd(self, cover):
+        seen = {}
+
+        class Done:
+            returncode = 0
+            stdout = ""
+            stderr = ""
+
+        def fake_run(cmd, **kwargs):
+            seen.setdefault("cmds", []).append(cmd)
+            # A sweep's contract is its artifact: `measure` reads the file back, so a
+            # stub that writes none is a sweep that produced nothing.
+            out = cmd[cmd.index("--out") + 1]
+            os.makedirs(out, exist_ok=True)
+            with open(os.path.join(out, "head-to-head.json"), "w") as f:
+                json.dump(_payload([_row(own=10.81)]), f)
+            return Done()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            real = check_bar.subprocess.run
+            check_bar.subprocess.run = fake_run
+            try:
+                check_bar.measure("/repo", "/repo/compiler/target/release/bustc",
+                                  [{"kind": "bin", "name": "bin:hello",
+                                    "path": "/repo/b/main.rs"}],
+                                  check_bar.TIERS, 3, 1, tmp, 60, cover=cover)
+            finally:
+                check_bar.subprocess.run = real
+        return seen.get("cmds") or []
+
+    def test_the_merge_block_does_not_pay_for_the_coverage_rows(self):
+        cmds = self._cmd(False)
+        self.assertEqual(len(cmds), 1, "a merge sweep ran a second sweep for nothing")
+        self.assertEqual(cmds[0][cmds[0].index("--crates") + 1], "")
+
+    def test_the_coverage_rows_are_a_second_sweep_with_their_own_rep_count(self):
+        cmds = self._cmd(True)
+        self.assertEqual(len(cmds), 2, "the coverage rungs were not swept")
+        bar, cover = cmds
+        self.assertEqual(bar[bar.index("--portable") + 1], "2k,20k")
+        self.assertEqual(cover[cover.index("--tiers") + 1], "200k")
+        self.assertEqual(cover[cover.index("--portable") + 1], "200k")
+        self.assertEqual(cover[cover.index("--crates") + 1], "unicode-ident")
+        self.assertEqual(cover[cover.index("--reps") + 1], str(check_bar.COVER_REPS))
+        self.assertEqual(bar[bar.index("--reps") + 1], "3")
+
+    def test_a_coverage_sweep_that_wrote_nothing_is_not_publishable(self):
+        # The bar sweep writes its artifact; the coverage sweep dies before writing one.
+        # The rows it promised are then absent, and an absent row is invisible -- which
+        # is exactly how both of them went unpriced for a month -- so the run is not
+        # publishable rather than quietly narrower.
+        class Done:
+            returncode = 2
+            stdout = ""
+            stderr = "no compiler"
+
+        def fake_run(cmd, **kwargs):
+            out = cmd[cmd.index("--out") + 1]
+            if "unicode-ident" in cmd:
+                return Done()
+            os.makedirs(out, exist_ok=True)
+            with open(os.path.join(out, "head-to-head.json"), "w") as f:
+                json.dump(_payload([_row(own=10.81)]), f)
+            return type("D", (), {"returncode": 0, "stdout": "", "stderr": ""})()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            real = check_bar.subprocess.run
+            check_bar.subprocess.run = fake_run
+            try:
+                payload, error = check_bar.measure(
+                    "/repo", "/repo/compiler/target/release/bustc",
+                    [{"kind": "bin", "name": "bin:hello", "path": "/repo/b/main.rs"}],
+                    check_bar.TIERS, 3, 1, tmp, 60, cover=True)
+            finally:
+                check_bar.subprocess.run = real
+        self.assertIsNotNone(payload, "the bar sweep's own rows were thrown away")
+        self.assertIn("not publishable", error)
+        payload["measure_problems"] = [error]
+        verdict = check_bar.judge(payload)
+        self.assertFalse(verdict["ok"])
+        self.assertEqual(check_bar._report(False, verdict["problems"], False, dict(verdict)), 5)
+
+
 if __name__ == "__main__":
     unittest.main()
