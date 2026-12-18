@@ -40,6 +40,7 @@ harness() {
     python3 scripts/test_settle_host.py -v &&
     python3 scripts/test_pr_memory_comment.py -v &&
     python3 scripts/test_refuse_freshness.py -v &&
+    python3 scripts/test_lane_failure.py -v &&
     python3 scripts/test_tree_distance.py -v
 }
 
@@ -169,10 +170,21 @@ conformance > lane-conformance.log 2>&1 & N=$!
 # reported". It is not a verdict: the verdict is still `rc` below.
 : > lane-exit.tsv
 rc=0
+# A lane that failed says *why* here, in its own words. The exit code alone is the
+# lane's name and nothing else, and the test's name, its assertion and the row a gate
+# refused all live in logs nothing carried into this summary: two heads in one night
+# were diagnosed by reproducing instead of by reading (#1381's 101 only became legible
+# when a 47-second build gave the cause away by another route; #1361's never was). The
+# reporter is `scripts/lane_failure.py`, capped, and it prints "left nothing to read"
+# rather than nothing when a lane died before it wrote — which is itself the evidence.
+why() {
+    ./scripts/lane_failure.py "$1" --dir . || true
+}
+
 wait "$H"; h=$?; printf 'harness\t%d\n' "$h" >> lane-exit.tsv
-[ "$h" -eq 0 ] || { echo "the harness lane failed"; rc=1; }
+[ "$h" -eq 0 ] || { echo "the harness lane failed"; why harness; rc=1; }
 wait "$K"; k=$?; printf 'compiler\t%d\n' "$k" >> lane-exit.tsv
-[ "$k" -eq 0 ] || { echo "the compiler lane failed"; rc=1; }
+[ "$k" -eq 0 ] || { echo "the compiler lane failed"; why compiler; rc=1; }
 wait "$N"; n=$?; printf 'conformance\t%d\n' "$n" >> lane-exit.tsv
-[ "$n" -eq 0 ] || { echo "the conformance lane failed"; rc=1; }
+[ "$n" -eq 0 ] || { echo "the conformance lane failed"; why conformance; rc=1; }
 exit "$rc"

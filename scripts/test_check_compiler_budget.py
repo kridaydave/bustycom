@@ -155,6 +155,10 @@ class BudgetCheck(unittest.TestCase):
              "python3 scripts/test_settle_host.py -v",
              "python3 scripts/test_pr_memory_comment.py -v",
              "python3 scripts/test_refuse_freshness.py -v",
+             # A failed lane prints the test that failed rather than only its exit
+             # code; the reporter's own test runs in the lane it reports on, so a
+             # regression in the reporting is caught by the gate it reports for.
+             "python3 scripts/test_lane_failure.py -v",
              "python3 scripts/test_tree_distance.py -v"],
             "the harness lane must be exactly the checked commands, nothing appended")
 
