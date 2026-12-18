@@ -17799,7 +17799,13 @@ self.is_place(base)
             ("Debug", "fmt") => true,
             _ => return Ok(None),
         };
-        let printable = matches!(self.representative(subject), Ty::Int(_) | Ty::Bool | Ty::Char | Ty::Float(_) | Ty::Str | Ty::StrMut);
+        // `String` is a subject like `str` is: `quote`'s `IdentFragment` forwards
+        // it to `Display::fmt` (`ident_fragment.rs:88`), and the rendering reads the
+        // value's buffer without moving it — the same read `{}` of a `String` makes.
+        let printable = matches!(
+            self.representative(subject),
+            Ty::Int(_) | Ty::Bool | Ty::Char | Ty::Float(_) | Ty::Str | Ty::StrMut | Ty::String
+        );
         if rest.len() != 1 || !printable {
             return Ok(None);
         }
@@ -17826,12 +17832,41 @@ self.is_place(base)
                 return Ok(None);
             }
         }
-        // The value is what the written `&` points at: `&v` prints `v`.
+        // The value is what the written `&` points at: `&v` prints `v`. An argument
+        // that is *already* the `&Self` the trait declares — `fmt::Display::fmt(self,
+        // f)` inside `impl IdentFragment for bool`, which `quote` writes once per
+        // primitive (`ident_fragment.rs:76-88`) — is the same rule one step over: the
+        // subject is the reference's pointee, so the value is a read through it.
         let lowered = match &receiver.kind {
             ExprKind::Ref { inner, .. } => (**inner).clone(),
             _ => receiver.clone(),
         };
-        let value = self.check_expr(&lowered, Some(subject))?;
+        let mark = self.diags.checkpoint();
+        let value = match self.check_expr(&lowered, Some(subject)) {
+            Ok(value) => value,
+            Err(()) => {
+                self.diags.rewind(mark);
+                // An interception answers a refusal or touches nothing: a read this
+                // arm cannot make — `&**self` on a `Box<String>` is a move out of a
+                // box, which the *impl* path answers and this one does not — falls
+                // back to the candidate lookup rather than reporting its own sentence
+                // (`fmt/display_fmt_of_a_box.rs`, red on this branch before the
+                // rewind covered this check).
+                let checked = match self.check_expr(&lowered, None) {
+                    Ok(checked) => checked,
+                    Err(()) => {
+                        self.diags.rewind(mark);
+                        return Ok(None);
+                    }
+                };
+                match self.receiver_reference(self.representative(checked.ty)) {
+                    Some((_, pointee)) if self.representative(pointee) == subject => {
+                        TExpr { ty: subject, span, kind: TExprKind::DerefRead { base: Box::new(checked) } }
+                    }
+                    _ => return Ok(None),
+                }
+            }
+        };
         let parts = self.fmt_parts(value, subject, debug, span)?;
         Ok(Some(TExpr {
             ty: Ty::Adt(result),
