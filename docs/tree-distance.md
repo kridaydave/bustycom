@@ -23,10 +23,11 @@ one per merge.
 ## 0. The summary line, and what pins it
 
 One line per run, comparable by reading it (this one is a real measurement, at
-`495cbcab7`, on `poopmachine`):
+`89968ab60`, whose binary's build manifest names that commit, and whose md5
+`c90687fbc1aa8de9b160fd1e176c6db4` is the file `distance-run.json` describes):
 
 ```
-6 of 22 compiled at 495cbcab7 with --cfg fast_arithmetic="64" --cfg feature="alloc" --cfg feature="clone-impls" --cfg feature="default" --cfg feature="derive" --cfg feature="full" --cfg feature="parsing" --cfg feature="printing" --cfg feature="proc-macro" --cfg feature="result" --cfg feature="serde_derive" --cfg feature="std" --cfg if_docsrs_then_no_serde_core --cfg proc_macro_span_file --cfg proc_macro_span_location --cfg wrap_proc_macro --profile release --jobs 1 and bustc b1c8cff8
+11 of 22 compiled at 89968ab60 with --cfg fast_arithmetic="64" --cfg feature="alloc" --cfg feature="clone-impls" --cfg feature="default" --cfg feature="derive" --cfg feature="full" --cfg feature="parsing" --cfg feature="printing" --cfg feature="proc-macro" --cfg feature="result" --cfg feature="serde_derive" --cfg feature="std" --cfg if_docsrs_then_no_serde_core --cfg proc_macro_span_file --cfg proc_macro_span_location --cfg wrap_proc_macro --profile release --jobs 1 and bustc c90687fb
 ```
 
 `summary.line` in `distance-run.json` carries it, and every token in it is
@@ -58,7 +59,7 @@ two censuses incomparable while looking identical:
 The count itself is split, because a total cannot say whose wall stopped a crate:
 
 ```
-6 refused this crate's own code, 10 blocked behind another crate's refusal.
+5 refused this crate's own code, 6 blocked behind another crate's refusal.
 ```
 
 `summary.refused_own_code` is the compiler reading that crate's source and
@@ -130,36 +131,50 @@ their public surface is methods on types their metadata image cannot spell
 
 ## 2. The scoreboard
 
-**The newest pinned pair, and the one difference between them.** Both binaries were
-built from their own checkout with `scripts/build_manifest.py` beside them, both
-runs used the same locked tree (`tree.lockfile_sha256` `a1d14de3…`), the same
-cargo/rustc (1.100.1), the same `--cfg` set, `--profile release` and `--jobs 1`:
+**The newest run.** One binary, built from its own checkout with
+`scripts/build_manifest.py` written beside it, one locked tree
+(`tree.lockfile_sha256` `a1d14de3…`), the same `--cfg` set, `--profile release`
+and `--jobs 1`:
 
 ```
-6 of 22 compiled at 495cbcab7 with … and bustc b1c8cff8   6 refused this crate's own code, 10 blocked
-5 of 22 compiled at f78667b97 with … and bustc 5f803c40   7 refused this crate's own code, 10 blocked
+11 of 22 compiled at 89968ab60 with … and bustc c90687fb   5 refused this crate's own code, 6 blocked
 ```
 
-The crate that moved is `heck 0.5.0`: compiled at `495cbcab7`, refused in **codegen**
-at `f78667b97` (`a store of 12 bytes into a 8-byte destination (%l43): { i64, i32 } is
-wider than the %l43 it is stored through`), which also moves `clap_derive`'s blocker
-from `proc-macro2` to `heck`. Three other rows stopped later than they did at
-`495cbcab7` — `anyhow`, `clap_builder`, `memchr` — so the field is not simply worse;
-it lost one crate to a codegen regression while three walls moved forward. Both runs
-were taken at load 5–6 with one rep, so the counts are the verdict and the peaks in
-those two artifacts are not a claim.
+The five refusals, each at its own first wall, with the diagnostic the compiler
+emitted there:
 
-Measured by the harness, not asserted from a build: `./scripts/tree_distance.py run --jobs 1
---bustc compiler/target/release/bustc` at `8a7c9454` plus the change that makes an `unsafe` block reach
-a closure written inside it, on a 2 vCPU / 8 GiB cloud host at load 1.65–1.71, cargo 1.99.0 /
-rustc 1.99.0, `bustc` md5 `08405ab3…`, two reps reading the same row. The per-crate rows come from
-cargo's own `--message-format=json`: a status is whether an artifact was reported, a wall is the
-diagnostic's code and span.
+- `anyhow 1.0.105` — `error.rs:761`, `E0308`: "mismatched types: expected
+  `*mut &dyn {trait}`, found `*mut {struct}`".
+- `clap_builder 4.6.10` — `util/flat_map.rs:226`, `BUSTY002`: a path to
+  `std::slice::IterMut` is not implemented (55 errors behind it).
+- `csv 1.4.0` — `reader.rs:3`, `BUSTY002`: an import of `std::io::BufRead`.
+- `quote 1.0.47` — `runtime.rs:143`, `BUSTY002`: a trait `impl` for `[T; N]`.
+- `serde_json 1.0.157` — `map.rs:493`, `E0053`: `fmt` has an incompatible type
+  for trait `Debug` — `Result` against `Result`, which is the two-`Result` face of
+  the split `fmt::Result` (8 errors behind it).
+
+Six crates are blocked behind one of those five, and the fanout is `quote`'s: it
+gates `syn`, `serde`, `serde_derive` and `clap_derive` at once, while `clap` waits
+on `clap_builder` and `json2csv` on `anyhow`. The field moved a long way to get
+here: `clap_lex`, `csv-core`, `heck`, `memchr` and `zmij` all compile now where
+the last published pair had them refused or blocked, and `proc-macro2` compiling is
+what makes `quote` itself reachable at all.
+
+Measured by the harness, not asserted from a build: `./scripts/tree_distance.py run
+--jobs 1 --reps 1 --bustc compiler/target/release/bustc`, `bustc` built at
+`89968ab60` with `cargo build --release --workspace` (release binary md5
+`c90687fbc1aa8de9b160fd1e176c6db4`, mtime 2026-12-18 14:04, build manifest
+`head_sha` `89968ab609b9…`), on a 1 vCPU / 3 GiB cloud host at load 0.9, cargo
+1.99.0 / rustc 1.99.0 as the reference arm. **One rep**, so the count is the
+verdict and the peaks below are not a claim.
+
+The per-crate rows come from cargo's own `--message-format=json`: a status is
+whether an artifact was reported, a wall is the diagnostic's code and span.
 
 **A refusal with no span is not a usage error.** The stage a crate stops in has no location to
 point at whenever the item it refuses has none: codegen says `BUSTY001` on the dummy span for an
-item it cannot lower, and `heck` 0.5.0's first wall is exactly that — a store of 12 bytes into an
-8-byte destination, def 1447. A refused *argument* is `BUSTY002` on that same dummy span, and a
+item it cannot lower (an earlier run's `heck` row was exactly that — a store of 12 bytes into an
+8-byte destination, def 1447). A refused *argument* is `BUSTY002` on that same dummy span, and a
 codegen wall that named its construct is `BUSTY002` too, so neither the code nor the span says
 which of the two a refusal is. The harness asks the compiler: the crate's own argv is replayed
 with every option intact and only the source swapped for a trivial one — `fn main() {}` and a
@@ -168,53 +183,54 @@ refused again while a wall inside the crate does not follow it there. `usage` in
 means the compiler refused the command line it was handed, and a spanless wall it does not call
 an argument refusal is filed as `unit: "crate"`.
 
-Re-measured at `9d861badd` — release `bustc` md5 `8ac4ad50…` (mtime 2026-12-15 09:11), on
-`poopmachine` at load 19, one rep, `--jobs 1`, cargo 1.100.1 / rustc 1.100.1 — the compiled set
-is the same five crates and four refusals now stop at a later wall than the rows below first
-named; the table carries those walls. The peaks and the ratio are the earlier quiet-host
-reading and are not re-claimed from this run.
+The table is this run's, one row per crate in the locked tree:
 
 | crate | status | first wall | construct | rlib read by a dependent |
 | --- | --- | --- | --- | --- |
 | anstyle 1.0.15 | compiled | - | - | unproven |
-| anyhow 1.0.105 | refused | error.rs:723 | `BUSTY002` an instantiation of `ErrorImpl`, a type declared without a layout this build can build | - |
-| clap 4.6.10 | blocked (clap_lex) | - | - | - |
-| clap_builder 4.6.10 | blocked (clap_lex) | - | - | - |
-| clap_derive 4.6.9 | blocked (proc-macro2) | - | - | - |
-| clap_lex 1.1.2 | refused | lib.rs:392 | `E0277` the trait bound `Cow<str>: Display` is not satisfied | - |
-| csv 1.4.0 | blocked (memchr, serde_core) | - | - | - |
-| csv-core 0.1.13 | blocked (memchr) | - | - | - |
-| heck 0.5.0 | compiled | - | - | read and run |
+| anyhow 1.0.105 | refused | error.rs:761 | `E0308` expected `*mut &dyn {trait}`, found `*mut {struct}` | - |
+| clap 4.6.10 | blocked (clap_builder) | - | - | - |
+| clap_builder 4.6.10 | refused | util/flat_map.rs:226 | `BUSTY002` a path to `std::slice::IterMut` is not implemented | - |
+| clap_derive 4.6.9 | blocked (quote) | - | - | - |
+| clap_lex 1.1.2 | compiled | - | - | unproven |
+| csv 1.4.0 | refused | reader.rs:3 | `BUSTY002` an import of `std::io::BufRead` | - |
+| csv-core 0.1.13 | compiled | - | - | unproven |
+| heck 0.5.0 | compiled | - | - | unproven |
 | itoa 1.0.19 | compiled | - | - | unproven |
-| json2csv 0.1.0 | blocked (anyhow, clap, csv, serde, serde_json) | - | - | - |
-| memchr 2.8.4 | refused | packedpair/mod.rs:94 | `E0599` no method named `map_or` on `Option<&u8>` | - |
-| proc-macro2 1.0.107 | refused | detection.rs:2 | `BUSTY002` an import of `std::sync::Once`: `std::sync` ships as a module and `Once` is not built in it yet | - |
-| quote 1.0.47 | blocked (proc-macro2) | - | - | - |
+| json2csv 0.1.0 | blocked (anyhow) | - | - | - |
+| memchr 2.8.4 | compiled | - | - | read (by `csv-core`) |
+| proc-macro2 1.0.107 | compiled | - | - | unproven |
+| quote 1.0.47 | refused | runtime.rs:143 | `BUSTY002` a trait `impl` for `[T; N]` | - |
 | ryu 1.0.23 | compiled | - | - | unproven |
-| serde 1.0.230 | blocked (serde_core) | - | - | - |
-| serde_core 1.0.230 | refused | lib.rs:106 | `BUSTY002` an import of `std::collections::BinaryHeap` | - |
-| serde_derive 1.0.230 | blocked (proc-macro2) | - | - | - |
-| serde_json 1.0.157 | blocked (memchr, serde_core, zmij) | - | - | - |
-| syn 3.0.10 | blocked (proc-macro2) | - | - | - |
-| unicode-ident 1.0.27 | compiled | - | - | read and run |
-| zmij 1.0.23 | refused | lib.rs:905 | `BUSTY002` constant expression required: `STATIC_DATA` is initialised with a call | - |
+| serde 1.0.230 | blocked (quote) | - | - | - |
+| serde_core 1.0.230 | compiled | - | - | unproven |
+| serde_derive 1.0.230 | blocked (quote) | - | - | - |
+| serde_json 1.0.157 | refused | map.rs:493 | `E0053` `fmt` has an incompatible type for trait `Debug` | - |
+| syn 3.0.10 | blocked (quote) | - | - | - |
+| unicode-ident 1.0.27 | compiled | - | - | read (by `proc-macro2`) |
+| zmij 1.0.23 | compiled | - | - | unproven |
 
-22 crates, 5 compiled, 6 refused, 11 blocked by a refused dependency; 14 reached.
-attempt 4.4 s / reference 16.6 s, one rep each, `--jobs 1`.
+22 crates, 11 compiled, 5 refused, 6 blocked by a refused dependency; 16 attempted.
+attempt 9.2 s / reference 20.9 s, one rep each, `--jobs 1`.
 
-**A first wall is not a size.** Every refusal here is between one and eight errors (`anyhow` reports
-eight), and the wall a crate stops at is not where it would stop next: patch-forward (copy the crate,
-shim the wall, rebuild) took the stopping points of the earlier run to proc-macro2 at three
-mechanisms, serde_core at ~47 errors, clap_lex at one element type, zmij at a `Display` impl row, and
-`anyhow` to six mechanisms at once, 21 of its 46 errors being the `dyn Trait` representation. Four of
-the first walls that reading started from — `anyhow`, `clap_lex`, `memchr` and `zmij` — have since
-crossed, and each of those crates now stops deeper, at the wall the table names.
+**A first wall is not a size.** The five refusals report 1, 55, 1, 10 and 8 errors in this run, and
+the wall a crate stops at is not where it would stop next: patch-forward (copy the crate, shim the
+wall, rebuild) has repeatedly moved a stopping point several mechanisms deeper — `proc-macro2` to
+three, `serde_core` to ~47 errors, `anyhow` to six at once, 21 of its then-46 errors being the
+`dyn Trait` representation. Five crates that used to be refused here now compile (`clap_lex`,
+`csv-core`, `heck`, `memchr`, `zmij`), and `proc-macro2` is the one that moved the field: it was the
+blocker behind `quote`, and `quote` is now refused in its own code, which is what puts `syn`, `serde`,
+`serde_derive` and `clap_derive` one crate from reachable instead of two.
 
-**The ratio, and its scope.** Over the five crates both arms compile, the own-basis peak is **9.79x**
-(rep 1: rustc 115 268 kB, bustc 11 776 kB, `VmHWM`) and **9.77x** (rep 2: 116 100 / 11 880). Five crates
-of 100–300 lines on a 2 vCPU cloud box, and **below 10x on this scope**, not a claim about the tree:
-nothing compiles the tree through bustc, so there is no tree ratio to state (whole-tree peaks
-284 276 kB rustc / 30 560 kB bustc are what the arms spent, not a comparison).
+**The ratio, and its scope.** Over the eleven crates both arms compile, the own-basis peak is
+**8.00x** in this run (rustc 273 872 kB, bustc 34 228 kB, `VmHWM`). That is one rep, on a 1 vCPU
+cloud host, with rustc 1.99.0 as the reference rather than the record's 1.100.1, so it is a count's
+companion reading and not a claim: the two-rep five-crate reading on the 2 vCPU box it replaces —
+**9.79x** and **9.77x** at `495cbcab7` — was taken before six of these crates compiled and describes
+a narrower field. What both say, and what a plan should carry, is that the own-basis ratio is
+**below 10x on this scope** today: nothing compiles the whole tree through bustc, so there is no
+tree ratio to state (whole-tree peaks 274 648 kB rustc / 34 228 kB bustc are what the arms spent,
+not a comparison).
 
 ### What `compiled` does not say
 
@@ -251,9 +267,15 @@ moves no crate here. `heck`'s fanout to a *usable* consumer in this tree is zero
   the diagnostic's own code and span — never a phrase matched out of a message.
 - **`blocked`** means cargo never reached the crate because a dependency
   refused; the table names which.
-- **The ratio is over the crates both arms compiled, and the row says so.** Five crates of 100–300
-  lines sit at 9.79x / 9.77x own-basis across two reps; the tree itself has no ratio because no arm has
-  finished it with bustc, and the programme's figure is a tree figure.
+- **The ratio is over the crates both arms compiled, and the row says so.** Eleven crates read
+  8.00x own-basis on one rep in this run, below the 10x bar; the tree itself has no ratio because no
+  arm has finished it with bustc, and the programme's figure is a tree figure.
+- **"Floor" means two different things near this page, and neither is the bar.** The *bar* is a
+  tenth of the reference arm's own peak — the largest peak that still clears 10x, which
+  `check_bar.py` reads per rung — and the *noise floor* is `noise_floor_kb`, the smallest paired
+  difference a row may claim (a run-to-run spread in kB, not a peak). `base / 10` is a headroom
+  number a change is measured against; the noise floor is whether the instrument can resolve the
+  change at all. The last bullet's "floor" is a third sense: the process's own floor.
 - **A refused crate's peak is a lower bound, not a cost.** Each unit stopped at its first wall, so
   what it spent is what the pipeline had reached when it gave up, not what compiling the crate would
   need — and the floor is one of them: a trivial crate through bustc measures about 15 MiB.

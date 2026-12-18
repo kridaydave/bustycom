@@ -253,7 +253,7 @@ def _stats_text(d):
             caution = "  [caution: smaller than noise]" if c.get("caution") else ""
             lines.append(f"  {v} vs {e['base']}: {c['verdict']} {c.get('delta_pct')}% "
                          f"ci={[round(x, 2) for x in c.get('ci95') or []]} "
-                         f"floor={c.get('noise_floor_abs')}{caution}")
+                         f"noise_floor={c.get('noise_floor_abs')}{caution}")
     return "\n".join(lines)
 
 
