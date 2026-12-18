@@ -363,6 +363,15 @@ impl Invocation {
     /// reports the digest of the mutated text. That is a fact about the binary
     /// nothing else could state: it prints the right value everywhere the runtime
     /// is buggy (BUST-271).
+    ///
+    /// The `metadata-format:` line names the image the reader accepts, so a bump
+    /// of `busty_meta::MAGIC` moves this output and cargo rebuilds every
+    /// dependency for itself. Without it a bump is invisible to cargo's
+    /// fingerprint: the dependency keeps its older image, the reader refuses it
+    /// with "rebuild the dependency", and `cargo build` reports `Finished` with
+    /// that image still in place — a remedy nothing takes. The line belongs to
+    /// that fingerprint rather than to the first line, which stays in rustc's
+    /// shape for every tool that reads it as one.
     pub fn verbose_version(&self) -> String {
         format!(
             "rustc {RUSTC_COMPAT} (busty compiler {version})\n\
@@ -371,6 +380,7 @@ impl Invocation {
              commit-date: 2026-12-06\n\
              runtime: hashmap_runtime.c sha256={hashmap}\n\
              runtime: std_runtime.c sha256={std}\n\
+             metadata-format: {metadata}\n\
              host: {HOST}\n\
              release: {RUSTC_COMPAT}\n\
              LLVM version: {llvm}\n",
@@ -381,6 +391,7 @@ impl Invocation {
             llvm = busty_codegen::assembler_llvm_version(),
             hashmap = runtime_provenance::HASHMAP_RUNTIME_SOURCE_SHA256,
             std = runtime_provenance::STD_RUNTIME_SOURCE_SHA256,
+            metadata = busty_meta::MAGIC,
         )
     }
 
@@ -911,6 +922,23 @@ mod tests {
         assert!(text.contains("host: "));
         assert!(text.contains("release: "));
         assert!(inv.version_line().starts_with("rustc "));
+    }
+
+    /// A bump of the image format has to move an output cargo fingerprints, or a
+    /// dependency keeps its older image and the reader's "rebuild the dependency"
+    /// is a remedy nothing takes.
+    #[test]
+    fn version_verbose_names_the_image_format_the_reader_accepts() {
+        let inv = parse_args(args("-vV")).unwrap();
+        let text = inv.verbose_version();
+        let line = format!("metadata-format: {}", busty_meta::MAGIC);
+        assert!(text.contains(&line), "`-vV` does not report `{line}`; it says:\n{text}");
+        let first = text.lines().next().unwrap_or_default();
+        assert!(
+            !first.contains(busty_meta::MAGIC),
+            "the image format belongs on its own line, not in the version line every tool reads \
+             as rustc's: {first}"
+        );
     }
 
     #[test]
