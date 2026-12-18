@@ -29,7 +29,7 @@
 //! names the derive and the reason rather than the absence of a proc-macro crate.
 
 use busty_diag::Code;
-use busty_syntax::{ArrayLen, Derive, EnumTree, FieldTree, FieldsStyle, GenericsTree, StructTree, TySrc, VariantTree};
+use busty_syntax::{ArrayLen, BoundTree, Derive, EnumTree, FieldTree, FieldsStyle, GenericsTree, StructTree, TySrc, VariantTree, WhereTarget};
 
 /// One derive this compiler generates itself.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -185,6 +185,7 @@ pub fn expand(shape: &Shape, derives: &[Derive]) -> Result<String, (Builtin, Ref
         }
     }
     let key = order_key(shape, &requested);
+    let markers = key_markers(shape, &requested);
     let mut source = String::new();
     for builtin in requested {
         // One impl per derive name, in the order the source wrote them: a
@@ -205,6 +206,7 @@ pub fn expand(shape: &Shape, derives: &[Derive]) -> Result<String, (Builtin, Ref
         source.push_str(&written);
     }
     source.push_str(&key);
+    source.push_str(&markers);
     Ok(source)
 }
 
@@ -230,6 +232,32 @@ fn order_key(shape: &Shape, requested: &[Builtin]) -> String {
     )
 }
 
+/// The markers a hash table reads a key's equality and hash by: one method each,
+/// written only when the source derived the trait they name.
+///
+/// A table compares a key's bytes, and those bytes are its value only when the
+/// type derived the `PartialEq` and `Hash` the comparison stands in for — so the
+/// derivation itself is what the marker records. A hand-written `Eq` that compares
+/// fewer fields than the struct holds writes no marker on purpose: its equality is
+/// not the bytes', and admitting it would be a table that misses its own entries.
+fn key_markers(shape: &Shape, requested: &[Builtin]) -> String {
+    if !shape.generics().params.is_empty() {
+        return String::new();
+    }
+    let name = shape.name();
+    let mut methods = String::new();
+    if requested.contains(&Builtin::PartialEq) && requested.contains(&Builtin::Eq) {
+        methods.push_str(&format!("    fn {}(&self) -> i64 {{ 1 }}\n", busty_store::KEY_EQ));
+    }
+    if requested.contains(&Builtin::Hash) {
+        methods.push_str(&format!("    fn {}(&self) -> i64 {{ 1 }}\n", busty_store::KEY_HASH));
+    }
+    match methods.is_empty() {
+        true => String::new(),
+        false => format!("impl {name} {{\n{methods}}}\n"),
+    }
+}
+
 /// The impl header's generic parameters, and the type written after `for`.
 ///
 /// rustc's derive writes the type's own parameters on the impl, each carrying
@@ -240,6 +268,14 @@ fn order_key(shape: &Shape, requested: &[Builtin]) -> String {
 /// declared (`usize` when none was read). The bound is the trait being
 /// derived, for every type parameter, which is the obligation rustc's own
 /// expansion writes.
+///
+/// The type's **own** bounds and `where` clause are written back beside it: an
+/// impl header is checked for well-formedness against the type it is for, and
+/// `impl<T: Clone> Clone for Adapter<T>` over `struct Adapter<T: Frag>` is
+/// `E0277 T: Frag is not satisfied` — rustc's derive copies the declaration's
+/// bounds onto the impl (`impl<T: Frag + Clone> Clone for Adapter<T>`) and
+/// `quote`'s `IdentFragmentAdapter<T: IdentFragment>` (`runtime.rs:468`) is
+/// exactly that shape.
 fn generics_of(shape: &Shape, trait_name: &str) -> Result<(String, String), Refusal> {
     let generics = shape.generics();
     if let Some(text) = &generics.unsupported {
@@ -247,8 +283,9 @@ fn generics_of(shape: &Shape, trait_name: &str) -> Result<(String, String), Refu
             "a `#[derive({trait_name})]` on a type with {text}: this build refuses the type itself by name"
         )));
     }
+    let clause = where_clause_spelling(generics)?;
     if generics.params.is_empty() {
-        return Ok((String::new(), shape.name().to_owned()));
+        return Ok((String::new(), format!("{}{}", shape.name(), clause)));
     }
     let mut written: Vec<String> = Vec::with_capacity(generics.params.len());
     let mut args: Vec<String> = Vec::with_capacity(generics.params.len());
@@ -257,11 +294,83 @@ fn generics_of(shape: &Shape, trait_name: &str) -> Result<(String, String), Refu
             let const_ty = param.const_ty.as_ref().map(|ty| ty.spelling()).unwrap_or_else(|| "usize".to_owned());
             written.push(format!("const {}: {const_ty}", param.name));
         } else {
-            written.push(format!("{}: {trait_name}", param.name));
+            let mut bounds: Vec<String> = Vec::with_capacity(param.bounds.len() + 1);
+            for bound in &param.bounds {
+                if let Some(text) = bound_spelling(bound, &param.name)? {
+                    bounds.push(text);
+                }
+            }
+            bounds.push(trait_name.to_owned());
+            written.push(format!("{}: {}", param.name, bounds.join(" + ")));
         }
         args.push(param.name.clone());
     }
-    Ok((format!("<{}>", written.join(", ")), format!("{}<{}>", shape.name(), args.join(", "))))
+    let args = format!("<{}>", args.join(", "));
+    Ok((format!("<{}>", written.join(", ")), format!("{}{}{}", shape.name(), args, clause)))
+}
+
+/// One bound as the impl header writes it back, or `None` for a bound that is
+/// dropped.
+///
+/// A lifetime bound (`T: 'a`) answers `None`: the front end erases lifetimes, so it
+/// constrains nothing here and writing it back would name a lifetime the impl never
+/// declared. Every other shape is written as source wrote it.
+fn bound_spelling(bound: &BoundTree, owner: &str) -> Result<Option<String>, Refusal> {
+    let args = |args: &[TySrc]| {
+        let written: Vec<String> = args.iter().map(|arg| arg.spelling()).collect();
+        format!("<{}>", written.join(", "))
+    };
+    Ok(Some(match bound {
+        BoundTree::Trait(name) => name.clone(),
+        BoundTree::Static => "'static".to_owned(),
+        BoundTree::Lifetime(_) => return Ok(None),
+        BoundTree::Maybe(name) => format!("?{name}"),
+        BoundTree::Applied { name, args: written, .. } => format!("{name}{}", args(written)),
+        BoundTree::Assoc { name, bindings } => {
+            let written: Vec<String> = bindings.iter().map(|(key, ty)| format!("{key} = {}", ty.spelling())).collect();
+            format!("{name}<{}>", written.join(", "))
+        }
+        BoundTree::HigherRanked { name, args: written, .. } => format!("{name}{}", args(written)),
+        BoundTree::Call { name, params, ret } => {
+            let written: Vec<String> = params.iter().map(|param| param.spelling()).collect();
+            format!("{name}({}) -> {}", written.join(", "), ret.spelling())
+        }
+        BoundTree::Unsupported(text) => {
+            return Err(Refusal::not_built(format!(
+                "a `#[derive(…)]` on a type whose parameter `{owner}` carries {text}: this build does not read that bound, and an impl written without it would not be the one the type declares"
+            )));
+        }
+    }))
+}
+
+/// The declaration's `where` clause written back onto the impl, empty when it has
+/// none. A predicate naming a bound this build does not read is refused rather than
+/// written back short, for the same reason a parameter's bound is.
+fn where_clause_spelling(generics: &GenericsTree) -> Result<String, Refusal> {
+    if generics.where_preds.is_empty() {
+        return Ok(String::new());
+    }
+    let mut preds: Vec<String> = Vec::with_capacity(generics.where_preds.len());
+    for pred in &generics.where_preds {
+        let target = match &pred.target {
+            WhereTarget::Param(name) => name.clone(),
+            WhereTarget::SelfType => "Self".to_owned(),
+            WhereTarget::Other(text) => text.clone(),
+        };
+        let mut bounds: Vec<String> = Vec::with_capacity(pred.bounds.len());
+        for bound in &pred.bounds {
+            if let Some(text) = bound_spelling(bound, &target)? {
+                bounds.push(text);
+            }
+        }
+        if !bounds.is_empty() {
+            preds.push(format!("{target}: {}", bounds.join(" + ")));
+        }
+    }
+    match preds.is_empty() {
+        true => Ok(String::new()),
+        false => Ok(format!(" where {}", preds.join(", "))),
+    }
 }
 
 /// One field of a struct or variant, as a place on `self` or on `other`.

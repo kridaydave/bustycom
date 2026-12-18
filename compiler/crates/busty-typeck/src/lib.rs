@@ -4397,6 +4397,11 @@ struct Checker<'a> {
     /// no fallback for a type parameter, and guessing one would compile a program
     /// rustc refuses.
     generic: Vec<(Option<Ty>, Span)>,
+    /// Set when a unification met a `GenVar` past this frame's table — a variable
+    /// another frame opened, which nothing here can bind. A call whose hint is
+    /// refused for that reason is a refusal by name rather than a mismatch between
+    /// two `{generic}` spellings (BUST-807).
+    out_of_frame_join: bool,
     /// The subset of [`Self::generic`] opened by a `None` written with nothing to
     /// expect, so the E0282 a body that never settles one gets names `None`'s
     /// payload rather than an undetermined call argument.
@@ -5316,6 +5321,7 @@ impl<'a> Checker<'a> {
             declared_params: Vec::new(),
             instance_args: Vec::new(),
             generic: Vec::new(),
+            out_of_frame_join: false,
             vars: Vec::new(),
             locals: Vec::new(),
             // The item's own scope, open for the whole of it.
@@ -6519,15 +6525,21 @@ impl<'a> Checker<'a> {
                     }
                     _ => return None,
                 };
-                match self.generic[var as usize].0 {
+                match self.generic.get(var as usize).copied() {
                     // Already settled: the pointee has to agree with what the
                     // variable holds, and the *reference* is what the two types
                     // agree on — returning the pointee here typed a borrow as the
                     // thing it borrowed.
-                    Some(bound) => self.unify(bound, pointee).map(|_| other),
-                    None => {
+                    Some((Some(bound), _)) => self.unify(bound, pointee).map(|_| other),
+                    Some((None, _)) => {
                         self.generic[var as usize].0 = Some(pointee);
                         Some(other)
+                    }
+                    // A variable past this frame's list is one this frame does not
+                    // bind; see the same arm in `unify`.
+                    None => {
+                        self.out_of_frame_join = true;
+                        None
                     }
                 }
             }
@@ -6541,11 +6553,28 @@ impl<'a> Checker<'a> {
                 let joined = self.unify(left, right)?;
                 Some(Ty::Ptr(self.store.intern_pointee(joined)))
             }
-            (Ty::GenVar(i), other) | (other, Ty::GenVar(i)) => match self.generic[i as usize].0 {
-                Some(bound) => self.unify(bound, other),
-                None => {
+            // A variable past this frame's list is one the frame did not create:
+            // `representative` already reads it that way — a closure body shares
+            // the enclosing body's space, and a probe restores the table it
+            // started from — so nothing here can bind it and the two types are
+            // not joined. Indexing the table made that a panic out of a call's
+            // own hint (`Rc::new(boxed)` at an annotation, BUST-807), which is
+            // the one class no diagnostic may be.
+            (Ty::GenVar(i), other) | (other, Ty::GenVar(i)) => match self.generic.get(i as usize).copied() {
+                Some((Some(bound), _)) => self.unify(bound, other),
+                Some((None, _)) => {
                     self.generic[i as usize].0 = Some(other);
                     Some(other)
+                }
+                // A variable past this frame's table is not one this frame
+                // created — a type carried out of a prelude body or out of a probe
+                // names an index the body's own space does not reach — so nothing
+                // here can bind it and the two types are not joined. Indexing the
+                // end here was a panic out of a call's own hint (BUST-807), which
+                // is the one class no diagnostic may be.
+                None => {
+                    self.out_of_frame_join = true;
+                    None
                 }
             },
             // Two open variables join at the *lower* index. A closure body's
@@ -11483,15 +11512,26 @@ self.is_place(base)
             // An applied type (`Wrap<i64>` still open at the comparison) reads
             // as its template with its arguments, the instance def's shape:
             // comparable exactly when both sides name the same instantiation.
-            _ => match (self.comparison_shape(left), self.comparison_shape(right)) {
-                (Some((ldef, largs)), Some((rdef, rargs))) => {
-                    (ldef == rdef
-                        && largs.len() == rargs.len()
-                        && largs.iter().zip(rargs.iter()).all(|(a, b)| self.representative(*a) == self.representative(*b)))
-                        || self.operand_impl_exists(left, right)
+            // A pair of two *different* shapes is still compared by one side's own
+            // impl when it declares one: `impl PartialEq<&str> for Id` is
+            // `id == "port"`, exactly as `impl PartialEq<Mask> for Flag` is
+            // `flag == mask`. Text is the pair the shape test cannot see at all — a
+            // `&str` names no template — so without asking the impl here the text
+            // branch refused a program rustc runs, and clap_builder writes this
+            // shape on seven lines (`arg.get_id() == ""`, `sc.get_name() == "help"`).
+            _ => {
+                if self.operand_impl_exists(left, right) {
+                    return true;
                 }
-                _ => false,
-            },
+                match (self.comparison_shape(left), self.comparison_shape(right)) {
+                    (Some((ldef, largs)), Some((rdef, rargs))) => {
+                        ldef == rdef
+                            && largs.len() == rargs.len()
+                            && largs.iter().zip(rargs.iter()).all(|(a, b)| self.representative(*a) == self.representative(*b))
+                    }
+                    _ => false,
+                }
+            }
         }
     }
 
@@ -11934,8 +11974,28 @@ self.is_place(base)
         // (`Wrap<i64>` open at the comparison) keeps its arguments into the
         // lookup and the borrow, where the instance def alone would lose the
         // template its generic impl is keyed on.
+        // Which `str` the *operand* selects, where a text operand is one: `str` and
+        // `&str` are one `Ty`, so `impl PartialEq<str> for T` and
+        // `impl PartialEq<&str> for T` are told apart only by the record of which
+        // spelling each header wrote, and rustc picks by the operand —
+        // `t == "x"` is `PartialEq<&str>`, and `&t == "x"` is its blanket over
+        // `PartialEq<str>` (clap_builder's `Str` and `Id` write both).
+        let mut operand_str: Option<bool> = None;
         let (subject, borrowed) = match (left_ty, right_ty) {
             (Ty::Adt(a), Ty::Adt(b)) if a == b => (Ty::Adt(a), Ty::Ref { def: a, mutable: false }),
+            // A value compared with text: its own `impl PartialEq<&str>`, which is
+            // the operand's spelling — the `&str` it was written as.
+            (Ty::Adt(a), Ty::Str) => {
+                operand_str = Some(false);
+                (Ty::Adt(a), Ty::Ref { def: a, mutable: false })
+            }
+            // A reference compared with text is rustc's blanket
+            // `impl<A: ?Sized, B: ?Sized> PartialEq<&B> for &A`: the pointee's own
+            // `impl PartialEq<str>`, read through the reference the left already is.
+            (Ty::Ref { def: a, mutable: false }, Ty::Str) => {
+                operand_str = Some(true);
+                (Ty::Adt(a), Ty::Ref { def: a, mutable: false })
+            }
             // A right operand of another type — `impl PartialEq<Mask> for Flag` —
             // leaves the subject the left side's own shape; the argument is
             // borrowed as that impl declares it, below.
@@ -11997,7 +12057,7 @@ self.is_place(base)
                     Ty::AppRef { app, .. } => Ty::App(app),
                     other => other,
                 };
-                self.res.impl_method_for_operand(subject, trait_def, method, operand)
+                self.res.impl_method_for_operand_written(subject, trait_def, method, operand, operand_str)
             })
             .and_then(|(callee, inst)| self.res.method_by_def(callee).map(|row| (row.clone(), inst)));
         let Some((found, inst)) = found else {
@@ -15944,7 +16004,17 @@ self.is_place(base)
             // Speak> = Arc::new(7u8)` would bind `new`'s `T` to `dyn Speak` and
             // refuse the concrete argument the unsizing exists to accept. The
             // relaxation belongs to the coercion, which runs after the call.
-            if !self.counted_handle_of_an_object(expected) && self.unify(shape.ret, expected).is_some() {
+            self.out_of_frame_join = false;
+            let joined = !self.counted_handle_of_an_object(expected) && self.unify(shape.ret, expected).is_some();
+            if !joined && self.out_of_frame_join {
+                refusal(
+                    self.diags,
+                    span,
+                    "a call whose expected type names a generic argument this body did not open (an annotation such as `Rc<Box<Vec<u8>>>` beside `Rc::new`, where the annotation's instantiation and the call's cannot be joined here; rustc compiles this program, and the `E0308` mismatched-types sentence is what this build would otherwise print)",
+                );
+                return Err(());
+            }
+            if joined {
                 let settled_now: Vec<Ty> = inst.iter().map(|ty| self.settled(*ty)).collect();
                 for (slot, param) in shape.params.iter_mut().zip(sig.params.iter()) {
                     *slot = self.res.subst_shape(&mut *self.store, *param, &settled_now);
@@ -17799,7 +17869,13 @@ self.is_place(base)
             ("Debug", "fmt") => true,
             _ => return Ok(None),
         };
-        let printable = matches!(self.representative(subject), Ty::Int(_) | Ty::Bool | Ty::Char | Ty::Float(_) | Ty::Str | Ty::StrMut);
+        // `String` is a subject like `str` is: `quote`'s `IdentFragment` forwards
+        // it to `Display::fmt` (`ident_fragment.rs:88`), and the rendering reads the
+        // value's buffer without moving it — the same read `{}` of a `String` makes.
+        let printable = matches!(
+            self.representative(subject),
+            Ty::Int(_) | Ty::Bool | Ty::Char | Ty::Float(_) | Ty::Str | Ty::StrMut | Ty::String
+        );
         if rest.len() != 1 || !printable {
             return Ok(None);
         }
@@ -17826,12 +17902,41 @@ self.is_place(base)
                 return Ok(None);
             }
         }
-        // The value is what the written `&` points at: `&v` prints `v`.
+        // The value is what the written `&` points at: `&v` prints `v`. An argument
+        // that is *already* the `&Self` the trait declares — `fmt::Display::fmt(self,
+        // f)` inside `impl IdentFragment for bool`, which `quote` writes once per
+        // primitive (`ident_fragment.rs:76-88`) — is the same rule one step over: the
+        // subject is the reference's pointee, so the value is a read through it.
         let lowered = match &receiver.kind {
             ExprKind::Ref { inner, .. } => (**inner).clone(),
             _ => receiver.clone(),
         };
-        let value = self.check_expr(&lowered, Some(subject))?;
+        let mark = self.diags.checkpoint();
+        let value = match self.check_expr(&lowered, Some(subject)) {
+            Ok(value) => value,
+            Err(()) => {
+                self.diags.rewind(mark);
+                // An interception answers a refusal or touches nothing: a read this
+                // arm cannot make — `&**self` on a `Box<String>` is a move out of a
+                // box, which the *impl* path answers and this one does not — falls
+                // back to the candidate lookup rather than reporting its own sentence
+                // (`fmt/display_fmt_of_a_box.rs`, red on this branch before the
+                // rewind covered this check).
+                let checked = match self.check_expr(&lowered, None) {
+                    Ok(checked) => checked,
+                    Err(()) => {
+                        self.diags.rewind(mark);
+                        return Ok(None);
+                    }
+                };
+                match self.receiver_reference(self.representative(checked.ty)) {
+                    Some((_, pointee)) if self.representative(pointee) == subject => {
+                        TExpr { ty: subject, span, kind: TExprKind::DerefRead { base: Box::new(checked) } }
+                    }
+                    _ => return Ok(None),
+                }
+            }
+        };
         let parts = self.fmt_parts(value, subject, debug, span)?;
         Ok(Some(TExpr {
             ty: Ty::Adt(result),
@@ -25602,14 +25707,18 @@ self.is_place(base)
             // An open generic argument meets whatever the element is, and the
             // binding is the one `unify` makes for the same variable at type
             // level — a settled variable has to agree with what it meets.
-            (ElemTy::GenVar(i), other) | (other, ElemTy::GenVar(i)) => match self.generic[i as usize].0 {
-                Some(bound) => match self.unify(bound, other.ty(self.store)) {
+            (ElemTy::GenVar(i), other) | (other, ElemTy::GenVar(i)) => match self.generic.get(i as usize).copied() {
+                Some((Some(bound), _)) => match self.unify(bound, other.ty(self.store)) {
                     Some(_) => ElemTy::of(self.store, self.representative(other.ty(self.store))).or(Some(other)),
                     None => None,
                 },
-                None => {
+                Some((None, _)) => {
                     self.generic[i as usize].0 = Some(other.ty(self.store));
                     Some(other)
+                }
+                None => {
+                    self.out_of_frame_join = true;
+                    None
                 }
             },
             (ElemTy::Float(t), ElemTy::FloatVar(i)) => {
@@ -32493,6 +32602,7 @@ self.is_place(base)
             lowering_index: false,
             owner_name: name.clone(),
             ret: ret_hint.unwrap_or(Ty::Unit),
+            out_of_frame_join: false,
             suppress_borrow_note: false,
             guard_bindings: Vec::new(),
             open_try_slots: Vec::new(),
@@ -37945,6 +38055,15 @@ self.is_place(base)
         }
     }
 
+    /// Whether the derive wrote the marker `name` for this type — the record of one
+    /// derivation the hash table's byte comparison leans on, read the way the
+    /// comparator is read and held to the same shape check.
+    fn derived_marker(&self, def: DefId, name: &str) -> bool {
+        self.res
+            .method(def, name)
+            .is_some_and(|method| method.trait_def.is_none() && method.sig.ret == Ty::Int(IntTy::I64))
+    }
+
     /// The comparator a table or a sort calls for a key of this crate's own type:
     /// the inherent method the type's `#[derive(Ord)]` wrote
     /// ([`busty_store::KEY_CMP`]), which answers `-1`, `0` or `1` from the type's
@@ -37993,17 +38112,30 @@ self.is_place(base)
     /// The size of a type whose bytes are its value — the one shape of user type
     /// the hash table can compare by `memcmp` and still answer the derived `Eq`.
     ///
-    /// The rule is that the layout is exactly its fields and nothing else: a
-    /// struct (not an enum, whose tag this build lays out as a word beside the
-    /// payload, and not a union, whose fields overlap), every field one of the
-    /// scalars above or another such struct, and the whole size the sum of the
-    /// fields' sizes — which is the same statement as "no padding", since padding
-    /// is the only byte a layout has that no field named. The alignment is held to
-    /// a word, because the runtime stores keys in word-aligned slots.
+    /// Two things have to hold, and the second is what keeps this from being a
+    /// table that answers for equality it was never given:
+    ///
+    /// - the layout is exactly its fields and nothing else: a struct (not an enum,
+    ///   whose tag this build lays out as a word beside the payload, and not a
+    ///   union, whose fields overlap), every field one of the scalars above or
+    ///   another such struct, and the whole size the sum of the fields' sizes —
+    ///   which is the same statement as "no padding", since padding is the only
+    ///   byte a layout has that no field named. The alignment is held to a word,
+    ///   because the runtime stores keys in word-aligned slots;
+    /// - the type **derived** the `PartialEq` and the `Hash` whose work the byte
+    ///   comparison and the byte hash are standing in for, which the derive
+    ///   records in [`busty_store::KEY_EQ`] and [`busty_store::KEY_HASH`]. Byte
+    ///   equality is the derived equality over the fields and no other: a type with
+    ///   no `Eq` at all must not be admitted (rustc refuses `HashMap`'s first
+    ///   `insert` with `E0599`, `Point: Eq`/`Hash` not satisfied), and one whose
+    ///   `Eq` was written by hand may compare fewer fields than the layout holds.
     fn byte_shaped_key(&self, ty: Ty) -> Option<u64> {
         let Ty::Adt(def) = self.representative(ty) else { return None };
         let layout = self.res.layouts.iter().find(|(row, _)| *row == def).map(|(_, layout)| layout)?;
         if layout.has_tag || layout.union || layout.no_size {
+            return None;
+        }
+        if !self.derived_marker(def, busty_store::KEY_EQ) || !self.derived_marker(def, busty_store::KEY_HASH) {
             return None;
         }
         let [payload] = layout.variants.as_slice() else { return None };
@@ -38207,7 +38339,7 @@ self.is_place(base)
                     self.diags,
                     span,
                     &format!(
-                        "a `HashMap` keyed by `{}` (this build hashes an integer, a `bool`, a `char`, a `&str`, a `String` and a type whose bytes are its value — a struct with no padding, no pointer and no tag; a key with padding is refused because two equal values can hold different padding bytes, and the table would keep two entries for one key)",
+                        "a `HashMap` keyed by `{}` (this build hashes an integer, a `bool`, a `char`, a `&str`, a `String` and a type whose bytes are its value — a struct that derives `Hash` and `Eq`, with no padding, no pointer and no tag; a key with padding, or one whose equality was written by hand, is refused because the table compares bytes and that is only the derived equality when the layout has no byte the fields did not name)",
                         self.shown(key)
                     ),
                 );
@@ -38441,7 +38573,7 @@ self.is_place(base)
                 self.diags,
                 span,
                 &format!(
-                    "a `HashMap` keyed by `{}` (this build hashes an integer, a `bool`, a `char`, a `&str`, a `String` and a type whose bytes are its value — a struct with no padding, no pointer and no tag; a key with padding is refused because two equal values can hold different padding bytes, and the table would keep two entries for one key)",
+                    "a `HashMap` keyed by `{}` (this build hashes an integer, a `bool`, a `char`, a `&str`, a `String` and a type whose bytes are its value — a struct that derives `Hash` and `Eq`, with no padding, no pointer and no tag; a key with padding, or one whose equality was written by hand, is refused because the table compares bytes and that is only the derived equality when the layout has no byte the fields did not name)",
                     self.shown(key)
                 ),
             );
@@ -38718,7 +38850,7 @@ self.is_place(base)
                 self.diags,
                 span,
                 &format!(
-                    "a `HashSet` of `{}` (this build hashes an integer, a `bool`, a `char`, a `&str`, a `String` and a type whose bytes are its value — a struct with no padding, no pointer and no tag; a key with padding is refused because two equal values can hold different padding bytes, and the table would keep two entries for one key)",
+                    "a `HashSet` of `{}` (this build hashes an integer, a `bool`, a `char`, a `&str`, a `String` and a type whose bytes are its value — a struct that derives `Hash` and `Eq`, with no padding, no pointer and no tag; a key with padding, or one whose equality was written by hand, is refused because the table compares bytes and that is only the derived equality when the layout has no byte the fields did not name)",
                     self.shown(elem)
                 ),
             );
@@ -39697,7 +39829,7 @@ self.is_place(base)
                 self.diags,
                 span,
                 &format!(
-                    "a `HashSet` of `{}` (this build hashes an integer, a `bool`, a `char`, a `&str`, a `String` and a type whose bytes are its value — a struct with no padding, no pointer and no tag; a key with padding is refused because two equal values can hold different padding bytes, and the table would keep two entries for one key)",
+                    "a `HashSet` of `{}` (this build hashes an integer, a `bool`, a `char`, a `&str`, a `String` and a type whose bytes are its value — a struct that derives `Hash` and `Eq`, with no padding, no pointer and no tag; a key with padding, or one whose equality was written by hand, is refused because the table compares bytes and that is only the derived equality when the layout has no byte the fields did not name)",
                     self.shown(elem)
                 ),
             );

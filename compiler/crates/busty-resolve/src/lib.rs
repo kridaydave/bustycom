@@ -4434,11 +4434,40 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
     /// `eq(&self, other: &Mask)` with a `&Flag` — a mis-compiled program rather than
     /// a refusal.
     pub fn impl_method_for_operand(&self, ty: Ty, trait_def: DefId, name: &str, rhs: Ty) -> Option<(DefId, Vec<Ty>)> {
+        self.impl_method_for_operand_written(ty, trait_def, name, rhs, None)
+    }
+
+    /// The method an operator's *operand* names, restricted to a header that did
+    /// (or did not) write the **bare** `str` as its trait argument.
+    ///
+    /// `str` and `&str` are one `Ty` here, so `impl PartialEq<str> for T` and
+    /// `impl PartialEq<&str> for T` are indistinguishable by their arguments — and
+    /// rustc picks between them by the operand's own spelling: `t == "x"` is
+    /// `PartialEq<&str>`, while `&t == "x"` is the blanket
+    /// `impl<A: ?Sized, B: ?Sized> PartialEq<&B> for &A` over `PartialEq<str>`. The
+    /// record [`Resolution::bare_str_impl_args`] keeps is what tells them apart;
+    /// `None` asks either.
+    pub fn impl_method_for_operand_written(
+        &self,
+        ty: Ty,
+        trait_def: DefId,
+        name: &str,
+        rhs: Ty,
+        bare: Option<bool>,
+    ) -> Option<(DefId, Vec<Ty>)> {
         let rhs = self.head(rhs);
-        if let Some(found) = self.impl_method_where(ty, trait_def, name, |header| match header.trait_args() {
-            [] => self.head(ty) == rhs,
-            [written] => self.head(*written) == rhs,
-            _ => false,
+        if let Some(found) = self.impl_method_where(ty, trait_def, name, |header| {
+            if let Some(want) = bare {
+                let wrote_bare = self.bare_str_impl_args.iter().any(|(def, at)| *def == header.def && at.contains(&0));
+                if wrote_bare != want {
+                    return false;
+                }
+            }
+            match header.trait_args() {
+                [] => self.head(ty) == rhs,
+                [written] => self.head(*written) == rhs,
+                _ => false,
+            }
         }) {
             return Some(found);
         }
@@ -20061,10 +20090,33 @@ fn register_impl(
                 .skip(1)
                 .map(|param| param.markers.iter().any(|marker| marker == "?Sized"))
                 .collect();
+            // A trait's const parameter takes a *value* at its slot, not a type:
+            // `trait CheckHasIterator<const B: bool>` is implemented by
+            // `impl CheckHasIterator<true> for HasIterator<true>` — quote's
+            // `runtime.rs:65` — and the argument is read by the slot the
+            // declaration wrote, which is the same reader a struct's arguments go
+            // through. Without it the header's `true` was read as a type and
+            // refused with "a constant written where a type is expected".
+            let slots: Vec<GenericParam> = res.params(def).to_vec();
             for (index, arg) in tree.trait_args.iter().enumerate() {
                 let what = format!("a type argument of the trait `{name}` in an `impl` header");
-                let read = match arg {
-                    TySrc::Str if relaxed.get(index).copied().unwrap_or(false) => Some(Ty::StrPointee),
+                let slot = slots.get(index + 1);
+                let read = match (arg, slot) {
+                    (TySrc::Str, Some(slot)) if !slot.is_const && relaxed.get(index).copied().unwrap_or(false) => {
+                        Some(Ty::StrPointee)
+                    }
+                    (_, Some(slot)) if slot.is_const => arg_of(
+                        store,
+                        res,
+                        module,
+                        arg,
+                        slot,
+                        &format!("the trait `{name}`"),
+                        &header_scope,
+                        &what,
+                        tree.self_ty_span,
+                        diags,
+                    ),
                     _ => ty_of(store, res, module, arg, &header_scope, &what, tree.self_ty_span, diags),
                 };
                 match read {
