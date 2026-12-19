@@ -43626,14 +43626,22 @@ self.function_item_of(segments)
                     } else if let Some(item) = self
                         .lookup_value(&name)
                         .and_then(|def| self.res.value_item(def))
-                        .map(|item| (item.def, item.module, item.ty, item.value.clone()))
+                        .map(|item| (item.def, item.module, item.ty, item.value.clone(), item.folded.clone(), item.initialiser_checked))
                     {
-                        // A module-level `const`/`static`: its initialiser is
-                        // checked here, in the constant's own module and at the
-                        // type it declared, and the read is that value.
-                        let (def, module, ty, value) = item;
-                        let checked = self.check_const(def, module, ty, &value, span)?;
-                        (checked.ty, checked.kind)
+                        let (def, module, ty, value, folded, checked) = item;
+                        match (checked, folded) {
+                            // Its initialiser was checked and released, so the
+                            // value the fold made is the constant's value.
+                            (true, Some(data)) => (ty, TExprKind::ConstData((*data).clone())),
+                            (true, None) => return Err(()),
+                            // A module-level `const`/`static`: its initialiser is
+                            // checked here, in the constant's own module and at the
+                            // type it declared, and the read is that value.
+                            _ => {
+                                let checked = self.check_const(def, module, ty, &value, span)?;
+                                (checked.ty, checked.kind)
+                            }
+                        }
                     } else {
                         let local = self.local_of(&name, span)?;
                         self.move_out(local, span)?;

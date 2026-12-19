@@ -14132,7 +14132,7 @@ mod tests {
             .items
             .iter()
             .filter_map(|item| match &item.data {
-                ItemData::Const(tree) => tree.value.as_ref(),
+                ItemData::Const(tree) => tree.value.as_deref(),
                 _ => None,
             })
             .collect();
