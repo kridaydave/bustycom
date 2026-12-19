@@ -2844,6 +2844,14 @@ pub trait Expand {
     /// the definition was written in.
     fn import_macros(&mut self, _krate: &str, _macros: &[(String, String)]) {}
 
+    /// Hand the engine the macros a dependency re-exported out of a crate this
+    /// build ships, by the path inside that dependency and the shipped macro each
+    /// expands as: `__private::format` is `format`. A dependency's own macro body
+    /// reaches a path like `::dep::__private::format_args!` — anyhow's `bail!`
+    /// writes exactly that — and there is no definition to look up, only a macro
+    /// this build already expands by name.
+    fn import_macro_reexports(&mut self, _krate: &str, _paths: &[(String, String)]) {}
+
     /// The id the next file this walk reads is handed. A `mod name;` a macro wrote
     /// names a real file, and the items in it have that file's offsets rather than
     /// the invocation's — one span per item, which is what pairs a body's items with
@@ -9705,6 +9713,12 @@ pub struct BuiltinExpansion {
     /// whose `$crate` is that crate. A `use dep::name;` binds one for this crate,
     /// and an expansion of one of `dep`'s macros may invoke another by name.
     foreign: Vec<(String, Vec<macro_rules::Definition>)>,
+    /// The macros each `--extern` crate re-exported out of a crate this build
+    /// ships, by crate name: the path inside that crate (`__private::format_args`)
+    /// and the shipped macro it expands as (`format_args`). These are not
+    /// definitions — the arms are the compiler's — so an invocation through the
+    /// path is expanded by the shipped macro's own name.
+    foreign_macro_reexports: Vec<(String, Vec<(String, String)>)>,
     /// The names a `use` asked a dependency for, where that dependency exports no
     /// macro of that name. A call of one is refused with the import it came from
     /// rather than as a macro this file never defined.
@@ -9839,6 +9853,31 @@ impl BuiltinExpansion {
     /// Expansion against a complete cfg table: `--print cfg`'s list for the crate.
     pub fn from_lines(lines: &[String]) -> BuiltinExpansion {
         BuiltinExpansion { cfg: CfgSet::new(lines), ..BuiltinExpansion::default() }
+    }
+
+    /// The shipped macro a path like `dep::__private::format_args!` expands as,
+    /// when `dep`'s metadata image records a re-export at that path: anyhow writes
+    /// `pub use core::{concat, format_args, stringify};` in `pub mod __private`, and
+    /// its own arms reach them by path.
+    ///
+    /// A re-export is not a definition — the arms belong to the compiler — so what
+    /// this answers is the shipped macro's *name*, which [`expand_macro`] already
+    /// expands. A path that names nothing here keeps the refusal that names the
+    /// path the source wrote.
+    fn exported_macro_reexport(&self, path: &[String]) -> Option<String> {
+        let (head, rest) = path.split_first()?;
+        let inside = rest.join("::");
+        if inside.is_empty() {
+            return None;
+        }
+        let krate = self
+            .crate_aliases
+            .iter()
+            .find(|(bound, _)| bound == head)
+            .map(|(_, krate)| krate.as_str())
+            .unwrap_or(head);
+        let (_, reexports) = self.foreign_macro_reexports.iter().find(|(name, _)| name == krate)?;
+        reexports.iter().find(|(at, _)| *at == inside).map(|(_, name)| name.clone())
     }
 
     /// The definition in scope for a call at `at`: the last `macro_rules!` of that
@@ -11057,10 +11096,22 @@ impl BuiltinExpansion {
                 // name, and reading it as one made the refusal print `::::::dep::m!`
                 // — and made every path test below see a first segment that names no
                 // crate.
-                let (path, leading_colon): (&[String], bool) = match path.first().map(String::as_str) {
+                let (path, leading_colon) = match path.first().map(String::as_str) {
                     Some("::") => (&path[1..], true),
                     _ => (path.as_slice(), *leading_colon),
                 };
+                // And a macro the dependency **re-exported out of a crate this build
+                // ships** is that shipped macro: anyhow writes `pub use
+                // core::{concat, format_args, stringify};` in `__private`, so its
+                // `anyhow!` expands to `::anyhow::__private::format_args!`. The arms
+                // of a shipped macro are the compiler's, so the invocation becomes
+                // the macro's own name and is expanded by it. See
+                // [`BuiltinExpansion::exported_macro_reexport`].
+                let rebinding = self.exported_macro_reexport(path).map(|name| vec![name]);
+                // The rewrite answers with the shipped macro's own name, which is a
+                // bare name however absolute the path that reached it was.
+                let leading_colon = leading_colon && rebinding.is_none();
+                let path: &[String] = rebinding.as_deref().unwrap_or(path);
                 // `crate::name!` reaches the macro `#[macro_export]` put in the crate
                 // root; a path that does not name one is rustc's E0433, not a macro
                 // this build declines to read. `crate::a::b!` for a plain `macro_rules!`
@@ -12433,6 +12484,12 @@ impl Expand for BuiltinExpansion {
             .collect::<Vec<_>>();
         if !read.is_empty() {
             self.foreign.push((krate.to_owned(), read));
+        }
+    }
+
+    fn import_macro_reexports(&mut self, krate: &str, paths: &[(String, String)]) {
+        if !paths.is_empty() {
+            self.foreign_macro_reexports.push((krate.to_owned(), paths.to_vec()));
         }
     }
 

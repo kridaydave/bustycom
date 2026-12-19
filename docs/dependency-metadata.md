@@ -15,12 +15,12 @@ format to be useful: cargo hands the dependent the artifact the first invocation
 wrote, so this compiler writes its own image beside that artifact and reads it
 back.
 
-The image is `BUSTYMETA18`, line-oriented text. Text because a reader has to be
+The image is `BUSTYMETA19`, line-oriented text. Text because a reader has to be
 readable when it goes wrong: a build that cannot read a dependency names the
 record it stopped at, and a byte dump names nothing.
 
 ```
-BUSTYMETA18
+BUSTYMETA19
 crate	helper
 fn	poke	busty_helper_<hash>_1425		i64	unsafe
 method	Point	new	busty_helper_<hash>_1427	-	i64,i64	Point	safe
@@ -38,6 +38,7 @@ trait	Base					whole		-		-		safe
 trait	Named		name|title	title		whole	Base	WIDTH:u64=i7|NAME:str=?	private::Sealed	safe
 reexport	Token	geo::Token
 macro	twice
+macro-reexport	__private::format	format
 withheld	pair	unspellable
 ```
 
@@ -270,7 +271,18 @@ path to that crate — its own `--extern` image when cargo handed it over, and
 otherwise the archive this crate was linked against (the image's `link` records say
 which one, and the reader finds it in the `-L` paths). A re-exported crate the
 dependent cannot find at all is `withheld … foreign`, never a name that resolves to
-a module of the dependent's own. A `macro` record is a `#[macro_export]`
+a module of the dependent's own. A `macro-reexport` record is a macro a crate re-exported out of a
+crate this compiler **ships**: `pub use alloc::format;` and
+`pub use core::{concat, format_args, stringify};` are anyhow's `__private` module,
+and its `bail!` expands to `::anyhow::__private::format_args!` / `format!`. The
+record carries the path the `pub use` gave — `__private::format`, or `concat` at
+the crate root — and the shipped macro that path expands as, which differ when the
+re-export renamed it (`pub use alloc::format as fmt;`). Nothing of the macro
+crosses, because a shipped macro is one every crate this build compiles already
+has: a dependent answers `dep::__private::format!` by expanding `format!`. It is a
+kind of its own rather than a `reexport`, because the name is in the macro
+namespace and a dependent's answer to it is an expansion, not a declaration to
+resolve. A `macro` record is a `#[macro_export]`
 name and nothing else, because a macro's tokens are not a type or an item.
 
 A `withheld` record is the opposite of a carried item: a public name the crate
