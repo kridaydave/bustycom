@@ -1,6 +1,6 @@
 // kind = "refuse"
 // code = "BUSTY002"
-// phrase = "exports `Buffer::format`, which is generic"
+// phrase = "exports `Buffer::format`, which is a generic item whose side body file carries no body for it"
 // stdout = ""
 // exit = 0
 //
