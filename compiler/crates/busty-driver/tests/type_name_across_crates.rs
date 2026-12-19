@@ -184,7 +184,8 @@ fn main() {
     let stderr = String::from_utf8_lossy(&refused.stderr);
     assert_ne!(refused.status.code(), Some(0), "the call is refused");
     assert!(
-        stderr.contains("exports `name_of`, which is generic"),
+        stderr.contains("`helper::name_of` is a generic function `helper` declares")
+            && stderr.contains("carries no body for a dependency's generic item"),
         "the refusal names the shape that withheld it, not an arity the function does not have: {stderr}"
     );
 }

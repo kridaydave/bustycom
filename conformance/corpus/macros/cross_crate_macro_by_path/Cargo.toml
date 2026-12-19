@@ -1,0 +1,13 @@
+[package]
+name = "cross_crate_macro_by_path"
+version = "0.0.0"
+edition = "2021"
+
+[[bin]]
+name = "cross_crate_macro_by_path"
+path = "main.rs"
+
+[dependencies]
+crier = { path = "crier" }
+
+[workspace]
