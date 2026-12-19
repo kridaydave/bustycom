@@ -34,6 +34,7 @@ import argparse
 import json
 import os
 import sys
+import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(HERE)))
@@ -63,24 +64,83 @@ def spread_kb(cell, key):
     return (max(vals) - min(vals)) if len(vals) > 1 else 0
 
 
+# The checkout's own scratch (see `harness/tests/scratch.py`): a transient directory the
+# self-checks stage into, gitignored, and gone by the time anyone reads a log.
+SCRATCH = os.path.join(ROOT, ".selftest-scratch")
+
+
 def shown(path):
     """The path as the reader can find it: tree-relative inside the repo, verbatim outside.
 
     `os.path.relpath` turns a fresh-run artifact in `/tmp` into a run of `../` and hides
-    which directory the lookup actually missed."""
+    which directory the lookup actually missed. The checkout's scratch is the one
+    directory inside the tree that is nobody's file: it is written and removed by one
+    suite, so a tree-relative name for it sends a reader to a path that will not be
+    there — the same refusal to be unhelpful that `../` earns."""
+    if os.path.abspath(path).startswith(SCRATCH + os.sep):
+        return path
     rel = os.path.relpath(path, ROOT)
     return path if rel.startswith("..") else rel
 
 
-def load(path):
-    """A missing or unreadable artifact is a failure, never a skip."""
+def state_of(path):
+    """What is actually on disk at `path`, said in the units a reader can act on.
+
+    `cannot read <path>: Expecting value: line 1 column 1` is the same sentence for a
+    file that was never written, one written short, and one still being written, and a
+    lane that dies on a busy runner has to tell them apart from its log alone. So the
+    size is read rather than inferred, a body that is not the whole JSON says so, and
+    the free space of the device the file sits on is printed beside it: a tmpfs that
+    filled under a concurrent lane is the cause this message exists to expose.
+    """
+    try:
+        size = os.path.getsize(path)
+    except OSError:
+        size = None
+    if size is None:
+        return "the file does not exist"
     try:
         with open(path) as f:
-            return json.load(f)
-    except (OSError, json.JSONDecodeError) as exc:
-        print(json.dumps({"error": "cannot read %s: %s"
-                          % (shown(path), exc)}), file=sys.stderr)
-        raise SystemExit(2)
+            text = f.read()
+        json.loads(text)
+        whole = True
+    except OSError as exc:
+        return "%d bytes and it cannot be read: %s" % (size, exc)
+    except json.JSONDecodeError as exc:
+        whole = False
+        why = str(exc)
+    free = ""
+    try:
+        st = os.statvfs(os.path.dirname(path) or ".")
+        free = ", %.1f MB free on the device it sits on" % (
+            st.f_bavail * st.f_frsize / (1024.0 * 1024.0))
+    except OSError:
+        pass
+    if whole:
+        return "%d bytes and it is whole%s" % (size, free)
+    return ("%d bytes and it is %s: truncated, or written while it was being read%s"
+            % (size, why, free))
+
+
+def load(path):
+    """A missing or unreadable artifact is a failure, never a skip.
+
+    Read twice before refusing: a run that stages a copy beside a lane that is still
+    writing it can see one short read where the next one succeeds, and a fixture one
+    poll old is not a corrupted artifact. The refusal names the path and the bytes that
+    were there, so the reader is not left to guess between "deleted", "truncated" and
+    "the disk filled" from a decoder message.
+    """
+    for attempt in range(2):
+        try:
+            with open(path) as f:
+                return json.load(f)
+        except (OSError, json.JSONDecodeError) as exc:
+            if attempt:
+                print(json.dumps({"error": "cannot read %s: %s"
+                                  % (shown(path), state_of(path) or exc)}), file=sys.stderr)
+                raise SystemExit(2)
+            time.sleep(0.02)
 
 
 def sweep_rows(paths):

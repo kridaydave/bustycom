@@ -139,6 +139,55 @@ class StatsTest(unittest.TestCase):
         self.assertGreater(stats.mde(10, 5), stats.mde(10, 50))
 
 
+# A sampler fixture must outlive the polling *budget* the host gives the sampler, not
+# the cadence the sampler asks for. The cadence is 10 ms, so a 250 ms child is 25 polls
+# on an idle box and as few as one -- or none -- on a four-core CI runner that has three
+# conformance shards and a compiler lane beside it: every poll walks the tree and reads
+# each member's `smaps_rollup`, and under memory and CPU pressure one walk can cost
+# longer than the fixture lives. A child that lives seconds is still exactly a test of
+# "the sampler names the child the tree held"; a child that outlives no walk tests the
+# host's scheduler and calls the result a sampler defect. Measured with a reader slowed
+# to 150 ms per member (the CI shape, without needing CI): 0 of 5 runs of the 250 ms
+# fixture named anything, 5 of 5 runs of this one named both children.
+TREE_WINDOW_S = 1.5
+# Polls that saw the tree alive, below which a missing name is not evidence that the
+# sampler could not see the child: it is evidence that it was not given a schedule.
+TREE_MIN_POLLS = 8
+
+
+def sampled_tree(case, argv_for, window_s: float = TREE_WINDOW_S, tries: int = 3) -> tuple:
+    """A monitored run of a fixture the sampler was given a fair chance to see.
+
+    Retried -- the measurement, never the assertion -- only while the polls are too
+    few, doubling the fixture's lifetime each time, so a host taking the polling budget
+    away still ends up with a window the sampler can be judged in. Returns
+    `(rec, window_s, polls)` for the attempt with the most polls; the caller asserts
+    the names, so a retry can never turn a real omission into a green.
+    """
+    best = None
+    for _ in range(tries):
+        rec = ex.run(argv_for(window_s), monitor_tree=True)
+        case.assertEqual(rec["exit"], 0)
+        polls = rec.get("tree_samples") or 0
+        if best is None or polls > best[2]:
+            best = (rec, window_s, polls)
+        if polls >= TREE_MIN_POLLS:
+            return best
+        window_s *= 2
+    return best
+
+
+def assert_fair_window(case, polls: int, window_s: float) -> None:
+    """Refuse by name when the box starved the sampler, keep the assertion when it did not."""
+    if polls < TREE_MIN_POLLS:
+        why = host.empty_reading(f"the sampler took {polls} polls of a {window_s} s tree")
+        if why:
+            case.skipTest(why)
+    case.assertGreaterEqual(polls, TREE_MIN_POLLS,
+                            "a quiet host has no excuse for a sampler given "
+                            f"{polls} polls of a {window_s} s tree")
+
+
 class PeaksTest(unittest.TestCase):
     """Two peaks, two meanings: per-process maxrss and sampled tree PSS."""
 
@@ -218,55 +267,111 @@ class PeaksTest(unittest.TestCase):
         exec, after which the sum is smaller. Naming that was tied to a new mark, not to
         the sample, which is why `sleep` could go missing on an idle box while a loaded
         one passed.
+
+        And the fixture is **seconds**, not 250 ms, because the assertion has to be true
+        of the property and not of the polling budget. This test failed a required CI
+        lane on a busy runner while the run's own exit codes read `harness 2` and the
+        conformance lane beside it read `0 failed`: the sampler's cadence is a budget the
+        host can take away, and a child that ends before the host lets the sampler read
+        the tree is unnamed by *any* correct sampler. See [TREE_WINDOW_S] for the
+        measurement. The window is retried wider -- never the assertion -- when the polls
+        say the sampler was not given a schedule.
         """
-        rec = ex.run(["/bin/sh", "-c", "sleep 0.25 | cat"], monitor_tree=True)
-        self.assertEqual(rec["exit"], 0)
-        if not rec.get("tree_samples"):
-            why = host.empty_reading("the sampler read no sample of a 250 ms tree")
-            if why:
-                self.skipTest(why)
+        rec, window_s, polls = sampled_tree(
+            self, lambda w: ["/bin/sh", "-c", f"sleep {w} | cat"])
+        assert_fair_window(self, polls, window_s)
         self.assertEqual(rec.get("tree_child_names") or [], ["cat", "sleep"],
-                         "both ends of the pipeline are named, and neither the shell "
-                         "itself nor a fork still holding its image and argv is")
+                         f"both ends of the pipeline are named over {polls} polls of a "
+                         f"{window_s} s tree, and neither the shell itself nor a fork "
+                         "still holding its image and argv is")
 
     def test_a_fork_before_its_exec_is_not_named_and_the_program_it_becomes_is(self):
         """The exec window, widened until catching it is a property of the experiment.
 
         A shell's own fork crosses the fork-to-exec window in a few milliseconds, so
-        "the shell was never named" over a 250 ms sample is a statement about a race that
+        "the shell was never named" over a short sample is a statement about a race that
         a loaded host moves. A child that forks and then *waits* before `exec` makes the
-        same window 150 ms wide: the sampler cannot miss it, it must not name it, and the
-        program the child becomes afterwards must be there.
+        same window [TREE_WINDOW_S]/5 wide -- 300 ms -- so the sampler cannot miss it; the
+        fork must not be named, and the program it becomes must be there over the
+        fixture's whole life, which is what makes both halves of the claim survive a
+        starved sampler rather than riding on three polls.
 
         Asserted as the whole list, not against `basename(sys.executable)`: the
         interpreter on this path is `/usr/bin/python3` whose `/proc/<pid>/exe` resolves
         to `python3.12`, so a test naming one spelling cannot see a phantom named with
         the other.
+
+        A sampler that named on first sight instead of waiting for `execve` would record
+        `["python3.12", "sleep"]` here, and one that never named would record `[]`; both
+        are red against the whole list.
         """
         code = (
             "import os, sys, time\n"
             "pid = os.fork()\n"
             "if pid == 0:\n"
-            "    time.sleep(0.15)\n"
-            "    os.execvpe('/bin/sleep', ['sleep', '0.15'], os.environ)\n"
+            "    time.sleep({pre})\n"
+            "    os.execvpe('/bin/sleep', ['sleep', '{post}'], os.environ)\n"
             "    os._exit(127)\n"
             "os.waitpid(pid, 0)\n")
-        rec = ex.run([sys.executable, "-c", code], monitor_tree=True)
-        self.assertEqual(rec["exit"], 0)
-        if not rec.get("tree_samples"):
-            why = host.empty_reading("the sampler read no sample of a 300 ms tree")
+        rec, window_s, polls = sampled_tree(
+            self, lambda w: [sys.executable, "-c",
+                             code.format(pre=round(w / 5, 3), post=w)])
+        assert_fair_window(self, polls, window_s)
+        self.assertEqual(rec.get("tree_child_names") or [], ["sleep"],
+                         f"over {polls} polls of a {window_s} s tree, the tree held one "
+                         "child: not the fork, which still carries the parent's image and "
+                         "argv, but the `sleep` that fork became")
+
+    def test_a_starved_sampler_still_names_a_child_that_outlives_its_polls(self):
+        """The polling budget is the host's to take, and the property must survive it.
+
+        This is the failing CI lane reproduced deterministically instead of waiting for
+        a busy runner to hand it back. The sampler's cadence is 10 ms of *its own* clock:
+        each poll walks the tree and reads every member's `smaps_rollup`, and on a loaded
+        box one walk costs far more than the cadence, so the fixture is sampled twice
+        where an idle box samples it thirty times. Here the reader is slowed to 150 ms
+        per member, which is that budget taken away without needing a load generator.
+
+        The claim is the one the pipeline test makes, under the condition that broke it:
+        a child that outlives the polls it is given is named, because the name comes from
+        the same walk the kB does. Against the 250 ms fixture this case is red 5 runs of
+        5 -- every poll lands while the children are still being forked -- and against
+        this one it is green 5 of 5 at a single poll. Not skipped, not weakened: the
+        sampler's starvation is injected, so the only variable left is the fixture.
+        """
+        proc, sam = subprocess.Popen(["/bin/sh", "-c", f"sleep {TREE_WINDOW_S} | cat"]), None
+        try:
+            def slow_rss(pid):
+                time.sleep(0.15)
+                return smp.rss_kb(pid)
+            sam = smp.TreeSampler(proc.pid, rss=slow_rss)
+            sam.start()
+            proc.wait()
+        finally:
+            proc.kill()
+            proc.wait()
+            if sam is not None:
+                sam.stop.set()
+                sam.join()
+        if not sam.tree_samples:
+            why = host.empty_reading(f"the sampler read no sample of a {TREE_WINDOW_S} s tree")
             if why:
                 self.skipTest(why)
-        self.assertEqual(rec.get("tree_child_names") or [], ["sleep"],
-                         "the tree held one child: not the fork, which still carries the "
-                         "parent's image and argv, but the `sleep` that fork became")
+        self.assertLessEqual(sam.tree_samples, 5,
+                             f"the injected cost did not starve the sampler ({sam.tree_samples} "
+                             "polls), so this case proves nothing about a starved one")
+        self.assertEqual(sorted(sam.child_names), ["cat", "sleep"],
+                         f"both ends of the pipeline are named from {sam.tree_samples} "
+                         f"polls of a {TREE_WINDOW_S} s tree, taken 150 ms apart per member")
 
     def test_run_records_both_peaks_under_distinct_keys(self):
-        # Long enough for the 20 ms sampler to see the process alive.
-        rec = ex.run(["/bin/sh", "-c", "sleep 0.2"], monitor_tree=True)
-        self.assertEqual(rec["exit"], 0)
+        # Long enough for the 20 ms sampler to see the process alive at the budget a
+        # loaded host gives it, not only at the one an idle one does ([TREE_WINDOW_S]).
+        rec, window_s, polls = sampled_tree(self, lambda w: ["/bin/sh", "-c", f"sleep {w}"])
+        assert_fair_window(self, polls, window_s)
         if not rec["pss_samples"]:
-            why = host.empty_reading("the tree sampler read no Pss of a child that lived 200 ms")
+            why = host.empty_reading(
+                f"the tree sampler read no Pss over {polls} polls of a {window_s} s child")
             if why:
                 self.skipTest(why)
         self.assertGreater(rec["maxrss_kb"], 0)

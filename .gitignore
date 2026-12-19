@@ -61,3 +61,6 @@ lane-exit.tsv
 # A `busty` probe run with the compiler as its cwd leaves its pack beside it, and
 # an untracked file here rides into the next commit that stages nothing.
 .busty-pack-*.tmp
+
+# the self-checks' own scratch (harness/tests/scratch.py): staged crates and cells copies
+.selftest-scratch/
