@@ -46169,9 +46169,6 @@ self.function_item_of(segments)
                         if *mutable {
                             self.note_element_borrow(&place, base, span);
                         }
-                        if *mutable {
-                            self.note_element_borrow(&place, base, span);
-                        }
                         let ty = self.expect(span, borrowed, expected)?;
                         return Ok(TExpr {
                             ty,
