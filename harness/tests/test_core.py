@@ -195,9 +195,20 @@ class PeaksTest(unittest.TestCase):
         Whether that somebody is the host's linker or a helper the compiler spawned is
         the difference between a cost no change can move and a cost this tree moved out
         of its own address space, so the sampler keeps the names beside the number.
-        A fork caught before its `exec` is not a second program: `Command::new` copies
-        the parent's image and argv first, and charging that would charge every rung
-        that links for the `cc` it had not become yet.
+
+        The claim is about *classification*, not about which reading wins a race. The
+        sampler names a pid once `execve` has given it an image and an argv of its own
+        (`sampler.TreeSampler._name_members`); a process caught inside its exec window
+        -- no argv yet, or the root's own image and argv -- is left unnamed and retried
+        on the next poll. So the root's dash forks its child, the child is `sleep` within
+        a few ms, and `sh` is never a *program* the tree held: naming it would charge a
+        rung for the `cc` it had not become yet.
+
+        Read on both sides: the harness's fork of the root inherits the harness's pages,
+        so the tree's first high-water mark is usually the instant *before* the root's
+        exec, after which the sum is smaller. Naming that was tied to a new mark, not to
+        the sample, which is why `sleep` went missing on an idle box while a loaded one
+        passed.
         """
         rec = ex.run(["/bin/sh", "-c", "sleep 0.25"], monitor_tree=True)
         self.assertEqual(rec["exit"], 0)
@@ -205,10 +216,43 @@ class PeaksTest(unittest.TestCase):
             why = host.empty_reading("the sampler read no sample of a 250 ms tree")
             if why:
                 self.skipTest(why)
-        self.assertIn("sleep", rec.get("tree_child_names") or [],
-                      "the child the tree held is named, not just counted")
-        self.assertNotIn("sh", rec.get("tree_child_names") or [],
+        names = rec.get("tree_child_names") or []
+        self.assertIn("sleep", names, "the child the tree held is named, not just counted")
+        self.assertNotIn("sh", names,
                          "a fork matching the root's image and argv is the root's own exec window")
+
+    def test_a_fork_before_its_exec_is_not_named_and_the_program_it_becomes_is(self):
+        """The exec window, widened until catching it is a property of the experiment.
+
+        `sh -c 'sleep 0.25'` crosses its fork-to-exec window in a few milliseconds, so
+        "sh was never named" over a 250 ms sample is a statement about a race that a
+        loaded host moves -- which is how this pair of assertions turned into a routine
+        CI failure. A child that forks and then *waits* before `exec` makes the same
+        window 150 ms wide: the sampler cannot miss it, it must not name it, and the
+        program the child becomes afterwards must be there.
+
+        Asserted as the whole list, not against `basename(sys.executable)`: the
+        interpreter on this path is `/usr/bin/python3` whose `/proc/<pid>/exe` resolves
+        to `python3.12`, so a test naming one spelling cannot see a phantom named with
+        the other.
+        """
+        code = (
+            "import os, sys, time\n"
+            "pid = os.fork()\n"
+            "if pid == 0:\n"
+            "    time.sleep(0.15)\n"
+            "    os.execvpe('/bin/sleep', ['sleep', '0.15'], os.environ)\n"
+            "    os._exit(127)\n"
+            "os.waitpid(pid, 0)\n")
+        rec = ex.run([sys.executable, "-c", code], monitor_tree=True)
+        self.assertEqual(rec["exit"], 0)
+        if not rec.get("tree_samples"):
+            why = host.empty_reading("the sampler read no sample of a 300 ms tree")
+            if why:
+                self.skipTest(why)
+        self.assertEqual(rec.get("tree_child_names") or [], ["sleep"],
+                         "the tree held one child: not the fork, which still carries the "
+                         "parent's image and argv, but the `sleep` that fork became")
 
     def test_run_records_both_peaks_under_distinct_keys(self):
         # Long enough for the 20 ms sampler to see the process alive.

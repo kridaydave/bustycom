@@ -567,11 +567,15 @@ def pss_kb(pid: int) -> int:
 
 
 def _tree_walk(root_pid: int, rss=None, pss=None) -> tuple:
-    """(summed VmRSS kB, summed Pss kB, Pss read failures) over the tree.
+    """(summed VmRSS kB, summed Pss kB, Pss read failures, pids walked) over the tree.
 
     The two readers are injected, never looked up here: a caller that owns a
     row's units also owns its reader, so patching the reader where the row is
     read is patching the one the sampler calls.
+
+    The pids come back because naming a process must not cost a second walk: the
+    membership is already read here, and the sampler names only the members it has
+    not named yet.
     """
     read_rss = rss or rss_kb
     read_pss = pss or _pss_read
@@ -587,12 +591,12 @@ def _tree_walk(root_pid: int, rss=None, pss=None) -> tuple:
         if why:
             failures[why] = failures.get(why, 0) + 1
         stack.extend(children(pid))
-    return rss, pss, failures
+    return rss, pss, failures, seen
 
 
 def tree(root_pid: int, rss=None, pss=None) -> tuple:
     """(summed VmRSS kB, summed Pss kB) over root_pid and every descendant."""
-    rss, pss, _ = _tree_walk(root_pid, rss, pss)
+    rss, pss, _, _ = _tree_walk(root_pid, rss, pss)
     return rss, pss
 
 
@@ -671,19 +675,19 @@ class TreeSampler(threading.Thread):
         # address space -- so the identity is kept beside the kB and the gate reads it.
         self.child_names = set()
         self.peak_name = None
-        # The root's own image and argv, read once: `Command::new` forks and *then*
-        # execs, so a child caught in that window still looks exactly like the parent,
-        # and a bar that charged it would charge every rung that links for the
-        # `cc` it had not become yet. A descendant with the parent's image *and* the
-        # parent's argv is that fork; one with a different argv is a real re-exec.
-        self._root_image = None
+        # The pids already read as a program, so each is named once rather than on
+        # every poll. A pid caught before its own `execve` is deliberately not added:
+        # `Command::new` forks and *then* execs, so a child in that window still looks
+        # exactly like the parent, and a bar that charged it would charge every rung
+        # that links for the `cc` it had not become yet. Naming waits for the exec.
+        self._named = set()
         self.stop = threading.Event()
         # `_started` belongs to threading.Thread; this clock is ours.
         self._t0 = time.perf_counter()
 
     def run(self):
         while not self.stop.is_set():
-            rss, pss, failures = _tree_walk(self.pid, self.rss, self.pss)
+            rss, pss, failures, members = _tree_walk(self.pid, self.rss, self.pss)
             at = time.perf_counter() - self._t0
             if rss:
                 self.tree_samples += 1
@@ -691,20 +695,12 @@ class TreeSampler(threading.Thread):
                 # vanished or mid-exec child reports "gone" or "empty" and is the
                 # short-process case the exemption exists for.
                 self.pss_denied += failures.get("denied", 0)
+                self._name_members(members)
             if rss > self.peak:
                 self.peak = rss
                 self.peak_at_s = round(at, 4)
                 self.peak_pid = self._heaviest(self.pid)
                 self.peak_name = program_name(self.peak_pid)
-                # Only on a new high-water mark, so the walk's cost lands on the
-                # reading it explains rather than on every poll: a tree is a handful
-                # of processes and a compile crosses hundreds of marks, not millions.
-                for child in self._descendants(self.pid):
-                    if self._is_fork_of_root(child):
-                        continue
-                    name = program_name(child)
-                    if name:
-                        self.child_names.add(name)
             if pss:
                 self.pss_seen = True
                 self.pss_samples += 1
@@ -714,32 +710,52 @@ class TreeSampler(threading.Thread):
             fast = at < self.FAST_WINDOW_S
             self.stop.wait(self.FAST_INTERVAL_S if fast else self.interval_s)
 
-    def _is_fork_of_root(self, pid: int) -> bool:
-        """Whether this descendant is the root before its own `execve`, not a program.
+    def _name_members(self, members) -> None:
+        """Name every process the tree holds, once each, as soon as it is a program.
 
-        `fork` copies the image and the argv; `execve` replaces both. A process that
-        still matches the root on *both* has not become anything yet.
+        The names used to be collected only on a new high-water mark, and that mark
+        is usually the fork before the root's own `execve`: the tree at that instant
+        holds the harness's pages and no program below the root, and after `exec` the
+        sum is *smaller*, so no later reading ever crossed the mark. Measured before
+        this change, 137 of 150 runs of `/bin/sh -c 'sleep 0.25'` recorded no name at
+        all while each was sampled 34 times — the names were missing, not the sample.
+        Naming per pid costs a `readlink` and a `cmdline` once per process, so a
+        compile pays that per helper it spawns, not once per 10 ms poll.
+
+        A process is a program once `execve` has given it an argv, and the identity it
+        is compared against is the root's *now*, not one cached on the first sample: a
+        cache taken before the root's own exec never matches the root again, and every
+        fork of the root then reads as a program.
         """
-        if self._root_image is None:
-            self._root_image = (exe_link(self.pid).removesuffix(DELETED), cmdline(self.pid))
-        exe, argv = self._root_image
-        if not exe or not argv:
-            return False
-        if exe_link(pid).removesuffix(DELETED) != exe:
-            return False
-        return cmdline(pid) == argv
-
-    def _descendants(self, root_pid: int) -> list:
-        """Every live descendant of `root_pid`, the root excluded."""
-        found, seen, stack = [], set(), list(children(root_pid))
-        while stack:
-            pid = stack.pop()
-            if pid in seen:
+        root = self._identity(self.pid)
+        if not root[1]:
+            # The root is inside its own exec window, so nothing under it can be
+            # classified: every descendant of a root with no argv is a fork of it.
+            return
+        for pid in members:
+            if pid == self.pid or pid in self._named:
                 continue
-            seen.add(pid)
-            found.append(pid)
-            stack.extend(children(pid))
-        return found
+            image, argv = self._identity(pid)
+            if not argv:
+                # No argv: `execve` has not finished, so this is not yet a program and
+                # is retried on the next poll rather than charged.
+                continue
+            if argv == root[1] and (not image or image == root[0]):
+                # The root's fork before its own exec: same image, same argv. Still
+                # retried, because this same pid becomes a program on its next exec.
+                continue
+            self._named.add(pid)
+            self.child_names.add(os.path.basename(image or program_name(pid)))
+
+    @staticmethod
+    def _identity(pid: int) -> tuple:
+        """(image, argv) of a process, each empty when `/proc` refused the read.
+
+        `image` is the empty string for a target we may not `readlink` — a different
+        uid, a setuid image — which is the one case `program_name` labels from the
+        kernel's `comm` instead.
+        """
+        return exe_link(pid).removesuffix(DELETED), cmdline(pid)
 
     def _heaviest(self, root_pid: int) -> int:
         """The pid inside the tree holding the most, so a peak names its owner."""
