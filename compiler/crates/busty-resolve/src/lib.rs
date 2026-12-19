@@ -10280,6 +10280,17 @@ fn extern_self_ty(
 /// declared — an `--extern` crate's root or the floor's. A path that starts at a
 /// module **this** crate declares is a local name, and binding a row to a local
 /// type of the same name would be the wrong answer rather than a refusal.
+///
+/// The two shipped roots are the exception, and they are the floor's even though
+/// the prelude declares them with a `mod` item: the driver splices `core` and
+/// `std` beside the crate root before the crate is read, so a crate that wrote
+/// either name is refused `E0428` and neither can be a local module. A path
+/// rooted there names a type this compiler ships — `core::ffi::CStr`, which
+/// `quote`'s `impl ToTokens for CStr` carries as its self type, and which a
+/// dependent that names it gets from its own floor exactly as it gets `CString`
+/// from the surface's `std::ffi`. Refusing the tree for those two roots withheld
+/// a row whose type the dependent already had, so the impl was refused by name
+/// in a program rustc compiles.
 fn extern_adt(
     store: &Store,
     res: &Resolution,
@@ -10291,12 +10302,23 @@ fn extern_adt(
     }
     let segments = path_segments(path)?;
     let root = res.child(store, CRATE_ROOT, &segments[0]).map(|child| child.module)?;
-    if res.module(root).def.is_some() {
+    if res.module(root).def.is_some() && !matches!(segments[0].as_str(), "core" | "std") {
         return None;
     }
     res.item_path(store, CRATE_ROOT, &segments, false, Namespace::Type, Span::DUMMY)
         .ok()
-        .filter(|def| res.adt(*def).is_some())
+        // The def's own kind, not `res.adt`: a floor declaration's `AdtDef` is
+        // written when the crate's fields are resolved, which is *after* the
+        // images are read, so asking for the row here would refuse every shipped
+        // type — `core::ffi::CStr` among them. The kind is what this test is
+        // about (a trait or an alias is a name in the type namespace too, and
+        // neither is an `Adt`), and it is on the def row from the first walk.
+        .filter(|def| {
+            matches!(
+                store.defs.get(*def as usize).map(|row| row.kind),
+                Some(def_kind::STRUCT | def_kind::ENUM | def_kind::UNION)
+            )
+        })
 }
 
 /// The trait an `impl … for …` in an image names, as the def this compilation

@@ -160,7 +160,15 @@ symbol, the receiver, the parameters written after the receiver, and the return.
   `dep::X` and the dependent resolves it through `dep`'s own image. That is why the
   images are read in dependency order rather than in cargo's alphabetical one —
   `quote`'s ten `impl`s for `proc_macro2`'s types are exactly this shape, and they
-  are what blocked `syn`.
+  are what blocked `syn`. The path may equally name **a type this compiler ships** —
+  `core::ffi::CStr` and `std::ffi::CString` are `quote`'s two `impl ToTokens` rows —
+  and the dependent resolves it through its own floor: the reader's rule that a path
+  rooted in a module with a `mod` item behind it is a local name excepts `core` and
+  `std`, which the driver splices beside the crate root so no crate can declare
+  either. When the dependent's own text never names the module such a path lives in,
+  the **images it reads** demand that surface fragment by the same rule the crate's
+  own words do (`std::ffi` for `std::ffi::CString`), so the row is carried rather
+  than withheld and warned about for a type the dependent could have named.
 
 - The parameters start *after* the receiver, because the receiver is the self type
   under a kind the record already carries and `&u32` / `&String` are references the

@@ -7116,7 +7116,14 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
         // at all, and the surface's demand is read from the crate's own words — so the
         // answer is taken against a floor without `core::str` and carried into both.
         let crate_files_now = s.crate_files.clone();
-        let named = crate::prelude::demand(&s.sources, &crate_files_now, &core_prelude(wants));
+        // The images this crate reads are part of the demand scan and not an
+        // addition to its answer: a dependency's record can carry
+        // `std::ffi::CString` as a self type while the dependent writes none of
+        // those words, and a fragment spliced away is a row withheld with a warning
+        // for a type the dependent could have had. A module spliced for the image
+        // then keeps the modules its own text names, by the same rule.
+        let image_modules = crate::prelude::image_demand(&externs);
+        let named = crate::prelude::demand_with(&s.sources, &crate_files_now, &core_prelude(wants), &image_modules);
         // `core::{mem, cmp, ops}` are decided by the same demand set the `std`
         // re-exports are, and only after it is computed: a fragment this crate keeps
         // can name one (`ffi`'s `OsString::cmp` answers `core::cmp::Ordering`), and
