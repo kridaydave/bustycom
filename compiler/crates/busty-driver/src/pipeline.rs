@@ -8698,7 +8698,7 @@ fn link_name(artifact: &Path) -> Option<String> {
 /// the crate against a surface its own `use` says exists.
 fn read_externs(inv: &Invocation, diags: &mut Diags) -> Option<busty_resolve::Externs> {
     let mut crates = Vec::new();
-    let mut bodies: std::collections::HashMap<String, busty_meta::BodyFile> = std::collections::HashMap::new();
+    let mut body_files: std::collections::HashMap<String, std::path::PathBuf> = std::collections::HashMap::new();
     let mut ok = true;
     for extern_crate in &inv.externs {
         if extern_crate.is_proc_macro() {
@@ -8724,21 +8724,13 @@ fn read_externs(inv: &Invocation, diags: &mut Diags) -> Option<busty_resolve::Ex
         };
         match busty_meta::read_meta(&bytes) {
             Ok(index) => {
-                // The side body file, when the dependency wrote one: a generic
-                // item's body is there and not in the image, because an image is
-                // read by every dependent and a body only by one that instantiates
-                // it. A file this build cannot read is **not** an error — the
-                // dependent still compiles everything that is not a call into a
-                // generic item of that crate, which is what it did before bodies
-                // crossed at all — so it is dropped, and a call then meets the
-                // withheld refusal that names the item.
+                // Where the dependency's side body file is, if it wrote one. **Not
+                // read**: a generic item's body is read the first time an
+                // instantiation needs it, so a dependency whose generic items nobody
+                // calls costs one `exists` and no page of its body file.
                 let side = body_path(&extern_crate.path);
-                if let Ok(bytes) = std::fs::read(&side) {
-                    if let Ok(file) = busty_meta::read_bodies(&bytes) {
-                        if !file.is_empty() {
-                            bodies.insert(index.name.clone(), file);
-                        }
-                    }
+                if side.is_file() {
+                    body_files.insert(index.name.clone(), side);
                 }
                 crates.push((extern_crate.name.clone(), index))
             }
@@ -8821,19 +8813,16 @@ fn read_externs(inv: &Invocation, diags: &mut Diags) -> Option<busty_resolve::Ex
         let Some(archive) = candidates.into_iter().find(|candidate| candidate.is_file()) else { continue };
         let Ok(bytes) = std::fs::read(meta_path(&archive)) else { continue };
         let Ok(index) = busty_meta::read_meta(&bytes) else { continue };
-        if let Ok(bytes) = std::fs::read(body_path(&archive)) {
-            if let Ok(file) = busty_meta::read_bodies(&bytes) {
-                if !file.is_empty() {
-                    bodies.insert(index.name.clone(), file);
-                }
-            }
+        let side = body_path(&archive);
+        if side.is_file() {
+            body_files.insert(index.name.clone(), side);
         }
         for item in &index.reexport_crates {
             wanted.push((item.krate.clone(), index.deps.clone()));
         }
         reexported.push((name, index));
     }
-    ok.then_some(busty_resolve::Externs { crates, reexported, bodies })
+    ok.then_some(busty_resolve::Externs { crates, reexported, body_files })
 }
 
 /// The shape that keeps a public item out of the image: a generic item's
@@ -10863,14 +10852,10 @@ fn carry_generic_bodies(
         }
         let spell = |def: DefId| resolution.declared_path(&s.store, def);
         match crate::carry::encode_body(&mir, &path, &spell, &s.store) {
-            Ok(body) => {
-                let encoded = busty_meta::write_bodies(&busty_meta::BodyFile { bodies: vec![body.clone()], withheld: Vec::new() }).len();
-                if encoded > crate::carry::BODY_BYTE_CAP {
-                    withhold(&mut file, &format!("its encoded body is {encoded} bytes, above this build's {} byte cap", crate::carry::BODY_BYTE_CAP), &path);
-                    continue;
-                }
-                file.bodies.push(body);
-            }
+            Ok(body) => match crate::carry::fits_cap(&body) {
+                Ok(_) => file.bodies.push(body),
+                Err(why) => withhold(&mut file, &why, &path),
+            },
             Err(why) => withhold(&mut file, &why, &path),
         }
     }
@@ -10901,12 +10886,55 @@ fn queue_instances(
         // time. The flat scan it replaces read every body in the crate for
         // every instantiation a template asked for, which is quadratic on a
         // crate that instantiates much — `tier:100k` instantiates thousands.
+        // A carried body is read the first time an instantiation needs it, and once
+        // per dependency however many of its items are instantiated: the side file
+        // is opened here and nowhere else, so a crate that never calls a generic item
+        // of a dependency never reads that dependency's body file.
+        if !resolution.foreign_bodies.contains_key(&template) {
+            if let Some((krate, path)) = resolution.carried_sources.get(&template).cloned() {
+                if !resolution.loaded_bodies.contains_key(&krate) {
+                    if let Some(file) = resolution.body_files.get(&krate).cloned() {
+                        if let Ok(bytes) = std::fs::read(&file) {
+                            if let Ok(bodies) = busty_meta::read_bodies(&bytes) {
+                                resolution.loaded_bodies.insert(krate.clone(), bodies);
+                            }
+                        }
+                    }
+                }
+                let carried = resolution.loaded_bodies.get(&krate).and_then(|file| file.body(&path)).cloned();
+                match carried {
+                    Some(body) => {
+                        if !resolution.install_carried(&mut s.store, template, &body) {
+                            s.diags.error(
+                                Code::UNSUPPORTED,
+                                Span::DUMMY,
+                                format!(
+                                    "`{}` carries a body for `{path}` whose local types this build cannot resolve here, so this instantiation is not implemented",
+                                    s.store.def_name(template).unwrap_or("?"),
+                                ),
+                            );
+                            return false;
+                        }
+                    }
+                    None => {
+                        s.diags.error(
+                            Code::UNSUPPORTED,
+                            Span::DUMMY,
+                            format!(
+                                "`{krate}::{path}` is a generic item whose side body file carries no body for it, so this instantiation is not implemented",
+                            ),
+                        );
+                        return false;
+                    }
+                }
+            }
+        }
         let body = match body_of.get(&template).copied() {
             Some(body) => Some(body),
             // A template whose body is not this crate's: the declaring crate
-            // carried it in its side file and registration read it, so the job is
-            // the instance's, with no tree to check. An instantiation with neither
-            // is this build's own defect and is reported as one.
+            // carried it in its side file, so the job is the instance's, with no tree
+            // to check. An instantiation with neither is this build's own defect and
+            // is reported as one.
             None => match resolution.foreign_bodies.contains_key(&template) {
                 true => None,
                 false => {

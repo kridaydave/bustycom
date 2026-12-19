@@ -179,3 +179,34 @@ fn the_same_item_at_an_inert_type_runs() {
     assert_eq!(code, Some(0), "it builds and runs:\n{stderr}");
     assert_eq!(stdout, "kept\n");
 }
+
+/// The side file is read **when an instantiation needs it**, and not before: a
+/// dependent that never calls a generic item of the dependency compiles with that
+/// dependency's body file replaced by garbage, which is the instrument — a read that
+/// happened would have to notice.
+///
+/// This is the representation's whole reason. An image is read by every dependent
+/// that links the crate; a body may not be, or a crate's generic code would be paid
+/// for in the peak of every program that links it.
+#[test]
+fn the_side_file_is_read_only_when_an_instantiation_needs_it() {
+    let dir = scratch("lazy");
+    let out = dependency(&dir);
+    let side = out.join("libdep.bmeta");
+    assert!(side.exists(), "the dependency wrote one");
+    std::fs::write(&side, "not a body file at all\n").expect("overwrite the side file");
+
+    // A program that calls nothing generic: the dependency's body file is never opened.
+    let (code, stdout, stderr) = program(&dir, &out, "fn main() {\n    println!(\"concrete\");\n}\n");
+    assert_eq!(code, Some(0), "a dependent that calls no generic item does not read the file:\n{stderr}");
+    assert_eq!(stdout, "concrete\n");
+
+    // The same tree, one call later: the file is opened, and an unreadable one is a
+    // refusal by name rather than a body compiled from nothing.
+    let (code, stdout, stderr) = program(&dir, &out, "fn main() {\n    println!(\"{}\", dep::ident(3u64));\n}\n");
+    assert_ne!(code, Some(0), "the call needs the file and says so: {stdout}");
+    assert!(
+        stderr.contains("carries no body for it"),
+        "the refusal names the item and the file that did not carry it:\n{stderr}"
+    );
+}

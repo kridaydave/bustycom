@@ -40,6 +40,20 @@ pub const BODY_BYTE_CAP: usize = 64 * 1024;
 /// withheld by name, so a dependent meets a refusal instead of a truncated file.
 pub const BODY_COUNT_CAP: usize = 4096;
 
+/// Whether one encoded body fits the per-item cap, and the sentence that says it
+/// does not.
+///
+/// The bound is on the bytes the body takes in the file — the same number the reader
+/// pays — rather than on a statement count, because a body with four thousand locals
+/// is as expensive to carry as one with four thousand statements.
+pub fn fits_cap(body: &CarriedBody) -> Result<usize, String> {
+    let encoded = busty_meta::write_bodies(&busty_meta::BodyFile { bodies: vec![body.clone()], withheld: Vec::new() }).len();
+    match encoded <= BODY_BYTE_CAP {
+        true => Ok(encoded),
+        false => Err(format!("its encoded body is {encoded} bytes, above this build's {BODY_BYTE_CAP} byte cap for one item")),
+    }
+}
+
 /// One local's index in the carried body's own numbering.
 fn local_at(body: &CarriedBody, at: u32) -> Option<u32> {
     (at < body.locals.len() as u32).then_some(at)
@@ -271,5 +285,39 @@ fn may_own(ty: Ty) -> bool {
         Ty::Option { elem } => matches!(elem, busty_store::ElemTy::Vec(_) | busty_store::ElemTy::String | busty_store::ElemTy::Box(_)),
         Ty::Ref { .. } | Ty::Slice { .. } | Ty::Array { .. } | Ty::Param(_) => false,
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn body_with(locals: usize) -> CarriedBody {
+        CarriedBody {
+            path: "wide".to_owned(),
+            params: 1,
+            ret: busty_meta::MetaTy::Unit,
+            locals: (0..locals).map(|_| busty_meta::MetaTy::Param(0)).collect(),
+            ops: (0..locals.saturating_sub(1)).map(|at| busty_meta::BodyOp::Copy { to: at as u32 + 1, from: at as u32 }).collect(),
+            ret_value: None,
+        }
+    }
+
+    /// A body under the cap is carried, and the number it takes is its own: the cap
+    /// has to be about the bytes a reader pays, so the check reports them.
+    #[test]
+    fn a_body_under_the_cap_is_carried_and_reports_its_bytes() {
+        let encoded = fits_cap(&body_with(4)).expect("under the cap");
+        assert!(encoded > 0 && encoded < BODY_BYTE_CAP, "the encoded size is its own: {encoded}");
+    }
+
+    /// Above it, the refusal **names the number** — the sentence a dependent's
+    /// withheld row carries, so the item can be reported rather than silently absent.
+    #[test]
+    fn a_body_above_the_cap_is_refused_by_its_size() {
+        let wide = body_with(BODY_BYTE_CAP / 8);
+        let why = fits_cap(&wide).expect_err("a body past the cap is not carried");
+        assert!(why.contains("byte cap for one item"), "the reason names the cap: {why}");
+        assert!(why.contains(&BODY_BYTE_CAP.to_string()), "and the cap's value: {why}");
     }
 }

@@ -597,15 +597,20 @@ built from it would print something rustc does not. Two caps keep the worst case
 stated rather than open-ended: 64 KiB of encoded body per item and 4096 items per
 crate, both refused **by name** above the bound.
 
-**What the dependent does.** Registration reads the side file for every `--extern`
-that has one, resolves the body's types against the parameter list its signature is
-registered under, and allows the template to be instantiated. The instance's
-arguments are substituted into the locals and the return type
-(`Resolution::subst_ty`), the statements are copied as they were carried, and the
-object is emitted under **this crate's** symbol — the clone def is the dependent's
-own, so nothing about linking or the ABI changes. The checker and the borrow checker
-are not re-run: the declaring crate ran both, and the dependent is substituting into
-a body it cannot see the source of.
+**What the dependent does.** Registration reads **no body**: the image's `fn` record
+with its parameter list is enough to bind the name, and where the crate's side file
+is — a path — is all that is kept. The file is opened the first time an
+*instantiation* needs it, once per dependency however many of its items are called,
+and its body's types are resolved against the parameter list the signature is
+registered under. The instance's arguments are substituted into the locals and the
+return type (`Resolution::subst_ty`), the statements are copied as they were carried,
+and the object is emitted under **this crate's** symbol — the clone def is the
+dependent's own, so nothing about linking or the ABI changes. The checker and the
+borrow checker are not re-run: the declaring crate ran both, and the dependent is
+substituting into a body it cannot see the source of. A dependent that calls no
+generic item of a dependency therefore never opens that dependency's body file, and
+`tests/carried_body.rs` proves it with the instrument that settles it — the file
+replaced by garbage, and the dependent that calls nothing still compiles.
 
 **One rule the format cannot express, and refuses instead.** There is no release in
 this vocabulary, so a carried body may only leave a value behind if that value owns
@@ -618,7 +623,8 @@ frame that leaks the library's buffer, which is a wrong answer where rustc runs.
 builds a dependency the way cargo does and asserts, in five programs: a call prints
 what rustc prints (`3 7` and `hello`); a body the format cannot spell is refused by
 name; an instantiation that would leak is refused; the same item at an inert type
-runs; and the side file carries what the image withholds. `quote`'s
+runs; the side file is opened only when an instantiation needs it; and the file
+carries what the image withholds. `quote`'s
 `TokenStream::extend` — a `match` whose arms delegate to another generic `extend`
 through an adapter closure — is *not* reachable by this rung, and the reason is
 recorded in the handoff named below.

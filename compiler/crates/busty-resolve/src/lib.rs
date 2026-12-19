@@ -77,11 +77,11 @@ use busty_syntax::{
 #[derive(Default)]
 pub struct Externs {
     pub crates: Vec<(String, MetaIndex)>,
-    /// The side body files of the crates above, by the image's own name: a generic
-    /// item's body lives in a file beside the image rather than in it, because an
-    /// image is read by every dependent and a body is only ever read by one that
-    /// instantiates it.
-    pub bodies: std::collections::HashMap<String, busty_meta::BodyFile>,
+    /// Where each crate's **side body file** is, by the image's own name. Only the
+    /// path: a generic item's body lives in a file beside the image rather than in
+    /// it, because an image is read by every dependent and a body is only ever read
+    /// by one that instantiates it. Nothing is opened here.
+    pub body_files: std::collections::HashMap<String, std::path::PathBuf>,
     /// The crates a direct dependency re-exported as a whole — `syn`'s `pub use
     /// quote;` — read from the archives the dependency was linked against because
     /// cargo hands a dependent only its *direct* dependencies as `--extern`. A
@@ -1679,6 +1679,15 @@ pub struct Resolution {
     /// reason the declaring crate gives, so the refusal can quote it instead of
     /// saying the body is missing when the declaring crate knew why.
     pub withheld_bodies: HashMap<String, String>,
+    /// Where a carried body is: the crate that wrote it and the item's path in that
+    /// crate's image, by the def this crate made for the item. The side file is not
+    /// read at registration — a dependency whose generic items nobody instantiates
+    /// costs a path and nothing else — so the body is installed on first use.
+    pub carried_sources: HashMap<DefId, (String, String)>,
+    /// The side body files already read, by the crate's own name: one read per
+    /// dependency per compilation, however many of its items are instantiated.
+    pub body_files: HashMap<String, std::path::PathBuf>,
+    pub loaded_bodies: HashMap<String, busty_meta::BodyFile>,
     /// A dependency's generic function, by the def this crate bound its **name**
     /// to: the path a dependent spells (`libra::ident`) and the crate it came
     /// from.
@@ -2060,6 +2069,28 @@ impl Resolution {
     ///
     /// A leaf that does not resolve is left out: the crate's own build already
     /// reported it, and an image cannot record a path to nothing.
+    /// Install one carried body, read on demand.
+    ///
+    /// The types resolve against the **item's own** parameter list — the one the
+    /// signature is registered under — so an instantiation substitutes its arguments
+    /// through [`Resolution::subst_ty`] exactly as it does for the signature. A local
+    /// type that does not resolve is `false`: an instantiation whose frames are the
+    /// wrong size is worse than a refusal, and the driver refuses it by name.
+    pub fn install_carried(&mut self, store: &mut Store, def: DefId, body: &busty_meta::CarriedBody) -> bool {
+        let paths = std::collections::HashMap::new();
+        let mut opaques = Opaques::default();
+        let mut locals = Vec::with_capacity(body.locals.len());
+        for ty in &body.locals {
+            match resolve_meta_ty(store, self, ty, &paths, &mut opaques) {
+                Some(ty) => locals.push(ty),
+                None => return false,
+            }
+        }
+        let Some(ret) = resolve_meta_ty(store, self, &body.ret, &paths, &mut opaques) else { return false };
+        self.foreign_bodies.insert(def, ImportedBody { params: body.params, ret, locals, ops: body.ops.clone(), ret_value: body.ret_value });
+        true
+    }
+
     /// The path a **declared** public item is published under, from its chain of
     /// public modules, or `None` when any `mod` above it is private.
     ///
@@ -10111,18 +10142,6 @@ fn row_spellings(krate: &busty_meta::MetaIndex) -> (Vec<&str>, Vec<&busty_meta::
 /// through the withheld table rather than bound to nothing. Refusing the whole
 /// dependent here instead let one unspellable name in a dependency stop a crate that
 /// never calls it: five of them stopped `quote` at its import line.
-/// A carried body whose local types this pass cannot resolve is withheld by name:
-/// the alternative is an instantiation whose frames are the wrong size.
-fn isolated_body(diags: &mut Diags, krate: &str, path: &str) {
-    diags.push(busty_diag::Diagnostic::warning(
-        Some(Code::UNSUPPORTED),
-        Span::DUMMY,
-        format!(
-            "`{krate}` carries a body for `{path}` whose local types this dependent cannot resolve, so it is withheld and a call to it is refused by name"
-        ),
-    ));
-}
-
 fn withhold_unspellable(
     diags: &mut Diags,
     withheld: &mut Vec<(String, busty_meta::MetaShape)>,
@@ -10157,6 +10176,11 @@ fn withhold_unspellable(
 /// The images are read in the order [`image_order`] answers, so a row may name a
 /// type another image declares and find it declared.
 fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, diags: &mut Diags) {
+    // Where each dependency's side body file is. Nothing is opened here: see
+    // [`Resolution::carried_sources`].
+    for (name, path) in &externs.body_files {
+        res.body_files.insert(name.clone(), path.clone());
+    }
     // Every image this build roots at the crate root: the `--extern` crates under
     // the name the build addresses them by, in the order [`image_order`] answers so
     // a row may name a type another image declares — and then the crates a
@@ -10573,28 +10597,22 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
                 // exactly as it was — by name and by shape — and a withheld *reason*
                 // the side file gives travels with the name, so a refusal can quote
                 // the declaring crate instead of guessing.
-                let carried = externs.bodies.get(&krate.name).and_then(|file| file.body(&function.path)).cloned();
-                let carried = match carried {
-                    Some(body) => Some(body),
-                    None => {
-                        if let Some(item) = externs.bodies.get(&krate.name).and_then(|file| file.withheld(&function.path)) {
-                            res.withheld_bodies.insert(function.path.clone(), item.why.clone());
-                        }
-                        None
-                    }
-                };
-                let Some(body) = carried else {
+                // The side file's body is **not** read here: nothing is opened until an
+                // instantiation needs one, so a dependency whose generic items nobody
+                // calls costs a path and no page of its body file. What this pass needs
+                // is only the declaration's parameter list, which the image carries.
+                if !externs.body_files.contains_key(&krate.name) {
                     diags.push(busty_diag::Diagnostic::warning(
                         Some(Code::UNSUPPORTED),
                         Span::DUMMY,
                         format!(
-                            "`{}` exports `{}`, whose signature names one of its own type parameters, and its side body file carries no body for it: this build's metadata carries no generics, so a dependent cannot call it",
+                            "`{}` exports `{}`, whose signature names one of its own type parameters, and it wrote no side body file: this build's metadata carries no generics, so a dependent cannot call it",
                             krate.name, function.path
                         ),
                     ));
                     unspellable.push((function.path.clone(), busty_meta::MetaShape::Generic));
                     continue;
-                };
+                }
                 // A carried body needs the declaration's parameter list: its
                 // signature names `param:<pos>` and its locals do too, and the
                 // instantiation substitutes one argument list into both. A position
@@ -10623,25 +10641,6 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
                     withhold_unspellable(diags, &mut unspellable, &krate.name, function.path.clone(), function.ret.encode());
                     continue;
                 };
-                let mut locals = Vec::with_capacity(body.locals.len());
-                let mut spelled = true;
-                for ty in &body.locals {
-                    match resolve_meta_ty(store, res, ty, &adts, &mut opaques) {
-                        Some(ty) => locals.push(ty),
-                        None => {
-                            spelled = false;
-                            break;
-                        }
-                    }
-                }
-                let body_ret = match resolve_meta_ty(store, res, &body.ret, &adts, &mut opaques) {
-                    Some(ty) => Some(ty),
-                    None => None,
-                };
-                let Some(body_ret) = body_ret.filter(|_| spelled) else {
-                    isolated_body(diags, &krate.name, &function.path);
-                    continue;
-                };
                 let module = ensure_extern_modules(store, res, root, &module_path);
                 let name: &str = name;
                 let def = push_extern_def(store, name, def_kind::FN);
@@ -10658,10 +10657,7 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
                 if function.unsafety {
                     store.defs[def as usize].sig |= busty_store::def_sig::UNSAFE;
                 }
-                res.foreign_bodies.insert(
-                    def,
-                    ImportedBody { params: body.params, ret: body_ret, locals, ops: body.ops.clone(), ret_value: body.ret_value },
-                );
+                res.carried_sources.insert(def, (krate.name.clone(), function.path.clone()));
                 continue;
             }
             let resolved = match deferred {
@@ -14450,6 +14446,9 @@ pub fn register(
         builtins: Builtins::default(),
         foreign_bodies: HashMap::new(),
         withheld_bodies: HashMap::new(),
+        carried_sources: HashMap::new(),
+        body_files: HashMap::new(),
+        loaded_bodies: HashMap::new(),
         nested: HashMap::new(),
         block_scoped: HashMap::new(),
         block_imports: Vec::new(),
