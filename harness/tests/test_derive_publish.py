@@ -247,18 +247,28 @@ class PublishTest(unittest.TestCase):
         self.assertEqual(shell.pushed("capy/derive", force=True), [],
                          "a branch whose sha could not be read was replaced anyway")
 
-    def test_the_body_says_what_stays_a_person_s(self):
-        """A reader who expects the writer to merge itself, or to lower a rung nobody
-        recorded, reads the design as unfinished — so the pull request it opens says both
-        in as many words."""
+    def test_the_body_says_what_is_the_writer_s_and_what_is_not(self):
+        """The merge is the writer's now, and the body says both halves of that.
+
+        It was a person's by design until 19 Dec, when a person's median 98.6 minutes
+        between this pull request opening and being merged was measured as the largest
+        single term in the record's lag. A reader who expects the writer to force a merge,
+        or to lower a rung nobody recorded, reads the design as unfinished — so the pull
+        request says what makes the merge safe and what stays a decision. The absence is
+        part of it: a body still saying the merge is a person's would send a reviewer to
+        wait for a landing that already happened.
+        """
         body = derive_publish.body_of("https://example/run/1", "2a14b1eb5aaaaaaaaaaaaaaaaaaa")
         self.assertIn("https://example/run/1", body)
         self.assertIn("`2a14b1eb5`", body)
         self.assertIn("ordinary landing of a measurement", body)
-        self.assertIn("**This merge**", body, "the body does not say the merge is a person's")
+        self.assertIn("**This merge used to be a person's", body)
+        self.assertIn("`CLEAN`", body, "the body does not say what makes the merge a landing")
+        self.assertIn("`--match-head-commit`", body)
+        self.assertNotIn("Two things stay a person's", body)
         self.assertIn("compiler/corpus/retirements.tsv", body,
                       "the body does not say a floor that must fall needs a record")
-        self.assertIn("a floor that must fall".replace("a floor", "**a floor"), body)
+        self.assertIn("**A floor that must fall**", body)
 
     def test_a_self_built_tree_claims_no_verdict(self):
         """When the run that would have handed a build over was cancelled, the writer

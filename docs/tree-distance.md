@@ -20,6 +20,11 @@ landing: a landing pays `build` and the corpus gate and nothing else (see the `d
 job's comment in `.github/workflows/busty.yml`), so the series here is nightly points, not
 one per merge.
 
+**How many of the 22 compile is a committed floor**, not a series: `distance/floor.json`
+holds the count and the crate names behind it, and the `census` lane measures the tree
+against it on every push to master and on a dispatch. §4 is what it is, what it refuses to
+publish, and why the number is not quoted from a hand-run any more.
+
 ## 0. The summary line, and what pins it
 
 One line per run, comparable by reading it (this one is a real measurement, at
@@ -279,3 +284,101 @@ moves no crate here. `heck`'s fanout to a *usable* consumer in this tree is zero
 - **A refused crate's peak is a lower bound, not a cost.** Each unit stopped at its first wall, so
   what it spent is what the pipeline had reached when it gave up, not what compiling the crate would
   need — and the floor is one of them: a trivial crate through bustc measures about 15 MiB.
+
+## 4. The count is a floor, and the lane holds it
+
+The number this page is quoted for drifted three times in one night — 11 of 22, then 10,
+then 11 — and each of the three was a hand-run over whatever trunk and whatever binary was
+to hand. The artifacts did say which binary each run used (`§0`), but nobody read them
+three hours later, and no file could say whether the last number was worse than the first.
+So the count is now a fact in CI, in the shape this repository already uses for the
+conformance corpus: **a committed minimum that only rises, and a lane that measures the
+tree against it.**
+
+```
+./scripts/crate_census.py run --text           # measure, judge, print the one line and the table
+./scripts/crate_census.py --check --text       # a branch: prove the committed floor did not fall
+./scripts/crate_census.py --write --as-writer --artifact distance-run.json   # the writer: raise it
+./scripts/crate_census.py --mutate --text      # every rule proved to fail on its own mutation
+```
+
+### The floor
+
+`distance/floor.json` is `compiled` and the `crate version` names it is the count of, and
+four things that make a raise a measurement rather than an opinion: the tree's
+`lockfile_sha256`, the `rustc` the reference arm ran, `--profile`/`--jobs`, and the
+`measured` block naming the sha and the bustc md5 the raise came from.
+
+**The floor only rises.** `--write` refuses a measurement below it, and refuses without
+`--as-writer` — the same two doors `scripts/conformance.py --write` has, for the same
+reason: a raise is a decision somebody made from a census of its own, not a side effect of
+a run. `--check` with no artifact is a branch's half and reads no compiler at all: the
+branch's floor against master's through `git show`, refusing a lower count or a name that
+left the list, by name. That is the whole of the floor a pull request can pay for; a census
+is 22 crates twice and it belongs on master.
+
+**A crate that leaves the compiled set fails by name**, with the status and the wall it
+stopped at rather than a total that moved:
+
+```
+10 of 22 crates compile at 77a4a431e with bustc 9413ab2c, rustc 1.96.1, --profile release --jobs 1; 2 of the 10 are consumable
+floor: 10 compiled in distance/floor.json, met exactly
+```
+
+### Two counts, named, and only one of them floored
+
+- **`compiled`** — crates cargo reported an artifact for. **This is the floored number.**
+- **`consumable`** — of those, the crates a *dependent that also compiled* read the
+  metadata of. At `77a4a431e` it is **2 of the 10** (`memchr`, `unicode-ident`): the other
+  eight compiled and nothing in the tree that compiles could call into them, `proc-macro2`
+  included because `quote` refuses. It is published on every line and in the artifact and it
+  is **not** floored, on purpose: it moves when a dependent refuses for its own reason, so a
+  floor on it would fail a landing for a crate that is not the one that moved. A crate that
+  compiles and cannot be called is not a crate unit, and that is a different (and larger)
+  defect than a crate that stopped compiling — conflating the two is how "11 of 22" came to
+  sound like more than it is.
+
+### What it refuses to publish
+
+A count is a number people quote, so it is only published from a run that can pin what it
+measured. Each of these is a refusal, not a warning:
+
+- **no build manifest beside the binary**, or one describing another build → `unpinned`,
+  and the floor refuses it (`§0`);
+- **a binary built at another commit** — `checkout_matches: false`;
+- **a reference arm on another rustc** than `compiler/rust-toolchain.toml` pins. The tree is
+  staged outside `compiler/`, where rustup applies no pin, so `crate_census.py run` names
+  the pin in the child's environment rather than trusting the host's default (a hosted
+  image ships `stable`, which moves);
+- **a `Cargo.lock` that resolved other crate versions** — a different tree, named as such,
+  with `--repin` the deliberate way through;
+- **a target directory this run did not create** — a warm `target/` reports `Fresh` for
+  crates it never compiled;
+- **a second census in the same checkout.** `distance/work` is one directory for the whole
+  checkout and `stage_tree()` wipes it at the start of every attempt, so two overlapping runs
+  delete each other's trees: measured here, that left a field of **20 crates where the tree has
+  22** — the two blocked behind a refusal were never reported — and a count over a short field
+  reads as if it went up. `crate_census.py run` takes a lock (`distance/.census-lock`) and the
+  second run refuses, naming the pid that holds it; a lock whose process is gone is taken over,
+  so a replaced machine needs no cleanup by hand;
+- **a rerun that disagrees with itself.** `--attempt-reps 2` attempts the tree twice, each
+  with a fresh copy of it, a fresh `CARGO_TARGET_DIR` and a fresh `TMPDIR`, and
+  `tree_distance.py`'s `determinism` block records both counts and every crate whose status
+  moved. Two attempts of one sha that disagree have no number to offer — the difference is
+  in the instrument, not in the tree — so the run exits 2 and `--text` prints the
+  disagreement instead of the summary line.
+
+### The lane
+
+`census` in `.github/workflows/busty.yml`: on a push to `master` and on a
+`workflow_dispatch`, **never on a pull request** — it builds 22 crates twice and gates no
+merge, so it never takes a runner from a lane a merge blocks on. It builds release `bustc`
+with `scripts/build_manifest.py` (a plain `cargo build --release`, not
+`-p busty-driver --bin bustc`, because the narrow form runs a stale `busty-macro-host` and
+invents refusals), runs `./scripts/crate_census.py run --jobs 1 --attempt-reps 2`, uploads
+`distance-run.json`, `distance-census.json` and the rendered table, and prints both counts
+in the step summary.
+
+Wall: the two-attempt census is **42-67 s** on a 1 vCPU cloud box (`cox.local` class, load
+1.0-1.9), of which the rustc reference arm is 21-23 s and each bustc attempt 7.5-8.5 s at
+`--jobs 1`; the lane's own build is the long part, and it is the same one `distance` pays.

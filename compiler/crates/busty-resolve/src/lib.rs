@@ -612,6 +612,13 @@ pub struct TraitDef {
     /// implementation the compiler derives and which only an `unsafe impl` may
     /// write. Set for the floor's two, never for a trait the crate declares.
     pub auto: bool,
+    /// Whether the declaration was written `unsafe trait`, in which case only an
+    /// `unsafe impl` may implement it. Read from the declaration itself, and from
+    /// a dependency's `trait` record for a trait this crate did not write: a row
+    /// that lost it answered both directions wrong, accepting `impl Pod for S`
+    /// where rustc says `E0200` and refusing `unsafe impl FromBytes for S` where
+    /// rustc accepts.
+    pub unsafety: bool,
     /// The text this declaration's `#[diagnostic::on_unimplemented(…)]` said a
     /// failed bound on it prints, read from the attribute and left with its
     /// placeholders unfilled: `{Self}` and a declared parameter stand for what the
@@ -5777,6 +5784,16 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
     /// were. `false` is a row whose binding names a different type than the one the
     /// parameter was already bound to — `S<Proj, u8>` where `Proj` yields `i64` —
     /// which is rustc's E0271 and must not become a pass.
+    ///
+    /// A call bound names a parameter the same way, from the other end:
+    /// `impl<F: Copy + FnOnce(TokenMarker) -> T, T: Token> Peek for F` writes `T`
+    /// nowhere but `F`'s output, so the self type settles `F`, leaves `T` empty,
+    /// and the row was read as refuted at `T`'s bounds. rustc accepts that shape
+    /// because a call bound's output is the one position a parameter may stand in
+    /// alone (E0207 allows the output and not the input: `impl<F: FnOnce(T) -> T,
+    /// T>` is `the type parameter T is not constrained`), so `T` is read out of the
+    /// signature — syn's `lookahead.rs:336` and the `E0277 F: Sealed` that a
+    /// supertrait of `Peek` was answered with.
     fn solve_assoc_slots(&self, params: &[GenericParam], own: &[GenericParam], binds: &mut [Option<Ty>]) -> bool {
         for index in 0..params.len() {
             let Some(arg) = binds.get(index).copied().flatten() else { continue };
@@ -5792,6 +5809,53 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
                     Some(held) if held == answer => {}
                     Some(_) => return false,
                 }
+            }
+            if let Some(call) = params[index].call.as_ref() {
+                if !self.call_signature_binds(&call.sig, arg, index, own, binds) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    /// Fill the slots a row's call bound names in its own signature, from the call
+    /// bound the argument carries — [`Resolution::assoc_slot_answer`]' one field over.
+    ///
+    /// Only an argument that is the *asking* impl's own parameter is read: the row
+    /// `impl<F: FnOnce(Marker) -> T, T: Token> Sealed for F` is asked of the asker's
+    /// `F`, and the asker's own bound — the same signature written in the asker's
+    /// parameter space — says what the output stands for. A closed callable is left
+    /// as it was, because its output is knowable here but not at the projection:
+    /// `<fn(u8) -> i64 as Ends>::Out` is read by `assoc_binding_for`, which binds no
+    /// slot from a signature, so reading the argument's registered signature in this
+    /// function alone would accept the obligation and print `()` where rustc prints
+    /// the output. `false` is an argument whose signature gives one slot two types,
+    /// which no substitution makes one row.
+    fn call_signature_binds(&self, written: &FnSig, arg: Ty, index: usize, own: &[GenericParam], binds: &mut [Option<Ty>]) -> bool {
+        let Ty::Param(open) = arg else { return true };
+        let Some(asker) = own.get(open as usize).and_then(|mine| mine.call.as_ref()) else { return true };
+        if asker.sig.params.len() != written.params.len() {
+            return true;
+        }
+        for (want, have) in written.params.iter().zip(asker.sig.params.iter()).chain(std::iter::once((&written.ret, &asker.sig.ret))) {
+            if let Ty::Param(slot) = *want {
+                let slot = slot as usize;
+                if slot == index || slot >= binds.len() {
+                    continue;
+                }
+                match binds[slot] {
+                    None => binds[slot] = Some(*have),
+                    Some(held) if held == *have => {}
+                    Some(_) => return false,
+                }
+                continue;
+            }
+            // A closed part of the row's signature whose counterpart differs is a
+            // pair the binder does not decide: the call site refutes it, and
+            // `call_bound_refutes` is where coherence reads the same field.
+            if want != have {
+                return true;
             }
         }
         true
@@ -8615,6 +8679,7 @@ fn register_items<'a>(
                         prelude: false,
                         builtin: false,
                         auto: false,
+                        unsafety: t.unsafety,
                         on_unimplemented: on_unimplemented_of(&t.attrs),
                         foreign: None,
                         methods_read: false,
@@ -9741,6 +9806,7 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
                 prelude: false,
                 builtin: false,
                 auto: false,
+                unsafety: trait_item.unsafety,
                 on_unimplemented: None,
                 foreign: Some(krate.name.clone()),
                 // A declaration the image says was read part way is one no `impl`
@@ -11205,6 +11271,7 @@ fn ensure_builtin_trait(store: &mut Store, res: &mut Resolution, name: &str) -> 
         prelude: false,
         builtin: true,
         auto: false,
+        unsafety: false,
         on_unimplemented: None,
         foreign: None,
         methods_read: true,
@@ -20027,6 +20094,7 @@ fn operator_trait(store: &mut Store, res: &mut Resolution, name: &str) -> Option
         prelude: false,
         builtin: true,
         auto: false,
+        unsafety: false,
         on_unimplemented: None,
         foreign: None,
         methods_read: true,
@@ -20150,6 +20218,7 @@ fn prelude_trait(store: &mut Store, res: &mut Resolution, path: &str) -> Option<
         prelude: true,
         builtin: false,
         auto: false,
+        unsafety: false,
         on_unimplemented: None,
         foreign: None,
         methods_read: true,
@@ -20336,6 +20405,7 @@ fn register_trait(
         Some(declared) => {
             declared.assoc_types = assoc_types;
             declared.auto = auto;
+            declared.unsafety = tree.unsafety;
         }
         None => res.traits.push(TraitDef {
             def,
@@ -20348,6 +20418,7 @@ fn register_trait(
             prelude: false,
             builtin: false,
             auto,
+            unsafety: tree.unsafety,
             on_unimplemented: on_unimplemented_of(&tree.attrs),
             foreign: None,
             methods_read: false,
@@ -20528,6 +20599,7 @@ fn register_trait(
             prelude: false,
             builtin: false,
             auto: false,
+            unsafety: tree.unsafety,
             on_unimplemented: on_unimplemented_of(&tree.attrs),
             foreign: None,
             methods_read: true,
@@ -20874,9 +20946,19 @@ fn register_impl(
     // threads safely, which is a promise the compiler cannot check and rustc makes
     // only an `unsafe impl` write it. `sync` carries the answer rather than naming
     // the trait by itself: a crate may declare a trait of its own called `Send`.
+    // A trait declared `unsafe trait` is the same obligation written by a person,
+    // and it is asked of the row whichever crate declared it: `bytemuck::Pod`'s
+    // promise holds no better for arriving in a metadata image.
     if let Some(def) = trait_def {
-        let auto = res.trait_of(def).is_some_and(|declared| declared.auto);
-        if auto && !tree.unsafety {
+        let declared = res.trait_of(def);
+        let auto = declared.is_some_and(|declared| declared.auto);
+        // A trait written `unsafe trait` asks for the same declaration: the
+        // invariants it promises are ones the compiler cannot check, so an `impl`
+        // without `unsafe` claims a contract it never made. Read from the row
+        // whether the declaration is this crate's or a dependency's image, because
+        // the promise crosses a crate boundary exactly as it stands inside one.
+        let unsafe_trait = auto || declared.is_some_and(|declared| declared.unsafety);
+        if unsafe_trait && !tree.unsafety {
             diags.error(
                 Code::AUTO_TRAIT_UNSAFE,
                 tree.self_ty_span,
@@ -20888,9 +20970,10 @@ fn register_impl(
             return;
         }
         // The mirror of E0200: `unsafe` is a promise about a trait whose invariants
-        // the compiler cannot check (`Send`, `Sync`), and writing it for any other
-        // trait claims a contract that trait never made.
-        if !auto && tree.unsafety {
+        // the compiler cannot check (`Send`, `Sync`, or any trait written `unsafe
+        // trait`), and writing it for any other trait claims a contract that trait
+        // never made.
+        if !unsafe_trait && tree.unsafety {
             diags.error(
                 Code::IMPL_NOT_UNSAFE,
                 tree.self_ty_span,
@@ -23488,6 +23571,7 @@ mod tests {
             prelude: false,
             builtin: false,
             auto: false,
+            unsafety: false,
             on_unimplemented: None,
             foreign: None,
             methods_read: false,

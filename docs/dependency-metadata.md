@@ -15,12 +15,12 @@ format to be useful: cargo hands the dependent the artifact the first invocation
 wrote, so this compiler writes its own image beside that artifact and reads it
 back.
 
-The image is `BUSTYMETA16`, line-oriented text. Text because a reader has to be
+The image is `BUSTYMETA17`, line-oriented text. Text because a reader has to be
 readable when it goes wrong: a build that cannot read a dependency names the
 record it stopped at, and a byte dump names nothing.
 
 ```
-BUSTYMETA16
+BUSTYMETA17
 crate	helper
 fn	poke	busty_helper_<hash>_1425		i64	unsafe
 method	Point	new	busty_helper_<hash>_1427	-	i64,i64	Point	safe
@@ -33,8 +33,8 @@ union	Bits	busty_helper_<hash>_1423		c	Bits=0{+whole=u64}
 enum	Code	busty_helper_<hash>_1424		-	Ok=200	Moved=301
 link	libleaf-1a2b3c4d.rlib
 mod	geo
-trait	Base					whole		
-trait	Named		name|title	title		whole	Base	
+trait	Base					whole		safe
+trait	Named		name|title	title		whole	Base	safe
 reexport	Token	geo::Token
 macro	twice
 withheld	pair	unspellable
@@ -68,7 +68,7 @@ whole type out of the image: a dependent could have written that name, and
 answering it with a shape that has no name would be an answer to something else.
 
 Each `fn` record is the path a dependent spells, the **symbol** the dependency
-exported, the declaration's **type parameters** (since `BUSTYMETA16`), the
+exported, the declaration's **type parameters** (since `BUSTYMETA17`), the
 registered signature, and whether the declaration was written
 `unsafe` (`safe` or `unsafe`, last and never empty).
 
@@ -97,8 +97,11 @@ the argument mismatch that `E0308 expected {type parameter}, found u32` claimed.
 The safety is the dependent's
 whole question at a call site: it is the bit the callee's def row carries and the
 one an `unsafe`-block check asks, so a dependency's `pub unsafe fn` used to be
-callable from a dependent with no block at all. `method` and `trait-method` records
-end in the same field. Types are one token each (`i64`, `str`,
+callable from a dependent with no block at all. `method`, `trait-method` and
+`trait` records end in the same field — on a `trait` it is whether the declaration
+was written `unsafe trait`, which is the fact a dependent's own `impl` is held to
+(rustc's `E0200` for a plain `impl` of one, `E0199` for an `unsafe impl` of any
+other). Types are one token each (`i64`, `str`,
 `[u8]`, `[mut u8]`, `Vec<T>`, `Option<T>`, `[T;N]`, `&a::B`, `a::B`). `struct` and
 `enum` records carry field names, types and visibility so a dependent can build a
 local def row, layout and field table, and — since `BUSTYMETA11` — the
