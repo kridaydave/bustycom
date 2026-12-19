@@ -9040,6 +9040,26 @@ fn metadata_image(
         }
     }
     for (def, path) in fn_candidates {
+        // A function that declares type parameters of its own has no record this
+        // image can carry: the `fn` record has no field for them, so publishing it
+        // told a dependent the function takes none. Both positions of a call were
+        // then wrong in the same direction: `name_of::<T>()` — the spelling rustc
+        // accepts — was refused `E0107` in the *dependent*, and a bare `name_of()`
+        // was accepted where rustc wants an annotation and died at the link on a
+        // template symbol no object holds. Withheld by name, exactly as a method
+        // that declares its own parameters already is
+        // (`corpus/crate/withheld_method_refused`).
+        if !res.params(def).is_empty() {
+            index.opaque.push(busty_meta::MetaOpaque { path: path.clone(), shape: busty_meta::MetaShape::Generic });
+            diags.push(busty_diag::Diagnostic::warning(
+                None,
+                Span::DUMMY,
+                format!(
+                    "the public function `{path}` is not in this crate's metadata image: it declares its own type parameters, and this image carries no generics, so a dependent cannot call it"
+                ),
+            ));
+            continue;
+        }
         let Some(sig) = res.sig(def).cloned() else { continue };
         // A declaration in an `extern "C"` block names the symbol another object
         // provides, and this crate defines nothing under its own name for one: an
