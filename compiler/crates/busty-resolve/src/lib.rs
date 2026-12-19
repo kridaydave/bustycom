@@ -1223,6 +1223,10 @@ fn open_head(head: Ty) -> bool {
             | Ty::Assoc(_)
             | Ty::AssocRef { .. }
             | Ty::ConstParam(_)
+            // An array whose length is a parameter covers every length, so no one
+            // head names it: `impl<A, const N: usize> Mk for [A; N]` answers a call
+            // on `[u8; 3]` and on `[i64; 5]` alike.
+            | Ty::ArrayParam { .. }
     ) || matches!(
         head,
         Ty::Array { elem, .. } | Ty::Vec { elem } | Ty::Option { elem } | Ty::RawPtr { elem, .. } | Ty::Slice { elem, .. }
@@ -3865,11 +3869,18 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
             // same way they do in `subst_ty`: a literal builds its field types from
             // this path, so a length has to become a number here too.
             Ty::ConstParam(index) => args.get(index as usize).copied().unwrap_or(ty),
-            Ty::ArrayParam { elem, param } => match args.get(param as usize).copied() {
-                Some(Ty::Const(len)) => Ty::Array { elem, len },
-                Some(Ty::ConstParam(index)) => Ty::ArrayParam { elem, param: index },
-                _ => ty,
-            },
+            // An array whose length is a parameter: the length folds to the
+            // argument at its slot, and the element substitutes like any other —
+            // `[T; N]` under `[u8, 3]` is `[u8; 3]`, and leaving the element alone
+            // read `T` back as a parameter of the instantiation it had none of.
+            Ty::ArrayParam { elem, param } => {
+                let elem = self.subst_elem(store, elem, args);
+                match args.get(param as usize).copied() {
+                    Some(Ty::Const(len)) => Ty::Array { elem, len },
+                    Some(Ty::ConstParam(index)) => Ty::ArrayParam { elem, param: index },
+                    _ => Ty::ArrayParam { elem, param },
+                }
+            }
             Ty::Adt(def) => match self.instance(def).cloned() {
                 Some(row) => {
                     let mapped: Vec<Ty> = row.args.iter().map(|arg| self.subst_shape(store, *arg, args)).collect();
@@ -6370,6 +6381,25 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
                 }
                 _ => false,
             },
+            // `impl<A, const N: usize> Mk for [A; N]`: the header's length is its
+            // own const parameter, so the receiver's length is what that parameter
+            // stands for here — `N = 3` for a `[u8; 3]`, which is the whole of what
+            // a call on an array of that length has to know. The element binds as it
+            // does in the fixed-length arm above.
+            Ty::ArrayParam { elem, param } => match actual {
+                Ty::Array { elem: theirs, len } => {
+                    self.match_template_elem(elem, theirs, binds)
+                        && match binds.get_mut(param as usize) {
+                            Some(slot @ None) => {
+                                *slot = Some(Ty::Const(len));
+                                true
+                            }
+                            Some(Some(bound)) => *bound == Ty::Const(len),
+                            None => false,
+                        }
+                }
+                _ => false,
+            },
             // `impl<T> Serialize for [T]` against a receiver of `&[M]`: the
             // element binds the impl's parameter exactly as a vector's does, the
             // same call and not a slice-shaped special case. The mutability has to
@@ -6566,7 +6596,7 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
             // exception — `[T; 2]`, `Vec<T>`, `Option<T>` — because the element
             // binds its parameter the way an ADT's argument does, so the pair is
             // judged by the same match the call site uses.
-            if !matches!(template, Ty::Array { elem, .. } | Ty::Vec { elem } | Ty::Option { elem } if elem.is_open()) {
+            if !matches!(template, Ty::Array { elem, .. } | Ty::Vec { elem } | Ty::Option { elem } if elem.is_open()) && !matches!(template, Ty::ArrayParam { .. }) {
                 return (template == other).then(|| vec![None; params.len()]);
             }
             let mut binds: Vec<Option<Ty>> = vec![None; params.len()];
@@ -6884,11 +6914,18 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
             // whose length is still a parameter becomes a concrete array once the
             // value arrives: this is the one place a length becomes a number.
             Ty::ConstParam(index) => args.get(index as usize).copied(),
-            Ty::ArrayParam { elem, param } => match args.get(param as usize).copied() {
-                Some(Ty::Const(len)) => Some(Ty::Array { elem, len }),
-                Some(Ty::ConstParam(index)) => Some(Ty::ArrayParam { elem, param: index }),
-                _ => Some(ty),
-            },
+            // An array whose length is a parameter: the length folds to the
+            // argument at its slot and the element substitutes like any other, so
+            // `[T; N]` under `[u8, 3]` is `[u8; 3]`. The element was left alone
+            // here, which read `T` back as a parameter of a scope it belonged to.
+            Ty::ArrayParam { elem, param } => {
+                let elem = self.subst_elem(store, elem, args);
+                match args.get(param as usize).copied() {
+                    Some(Ty::Const(len)) => Some(Ty::Array { elem, len }),
+                    Some(Ty::ConstParam(index)) => Some(Ty::ArrayParam { elem, param: index }),
+                    _ => Some(Ty::ArrayParam { elem, param }),
+                }
+            }
             Ty::Adt(def) => {
                 let row = self.instance(def).cloned();
                 match row {
@@ -14190,23 +14227,6 @@ fn reference_pointee(ty: Ty) -> bool {
     )
 }
 
-/// Whether this type is a container the header cannot key a call against even
-/// though its element is one of the enclosing item's parameters: an array whose
-/// length is that parameter (`[A; N]`, which would need one impl to answer for
-/// every length, and nothing here keys a call on a const).
-///
-/// Nothing else is one any more. A vector, an option or a slice of the parameter
-/// has a template arm in [`Resolution::match_template_in`], so a call settles
-/// which impl it means — `impl<T> Serialize for Option<T>` and `impl<T>
-/// Serialize for [T]` are serde's own headers. The slice needed its receiver
-/// spelled as well as its template arm, because a slice's `&self` is the
-/// two-word view (`Ty::Slice`) rather than a reference to a settled self type. A
-/// box never was one: its pointee is a `Ty` row rather than an element, so
-/// `Box<A>` is keyed by `candidate_fits` like any other pointer.
-fn open_container_element(ty: Ty) -> bool {
-    matches!(ty, Ty::ArrayParam { .. })
-}
-
 /// Whether a reference type names a type parameter anywhere inside it: `S<T>` does,
 /// `S<i32>` does not. It is the structural half of the elision rule — the lifetime a
 /// returned borrow has is the one of the reference whose pointee mentions it.
@@ -15004,6 +15024,16 @@ fn apply_bound(
                     .skip(1)
                     .map(|param| param.markers.iter().any(|marker| marker == "?Sized"))
                     .collect();
+                // The trait's own const parameters, by position: a bound written
+                // over one is `B: CheckHasIterator<true>`, and its argument is a
+                // value in a value slot — `ty_of` refuses a constant by name
+                // because a constant is not a type.
+                let value_slots: Vec<Option<GenericParam>> = res
+                    .params(def)
+                    .iter()
+                    .skip(1)
+                    .map(|param| param.is_const.then(|| param.clone()))
+                    .collect();
                 for (index, arg) in args.iter().enumerate() {
                     // A bare `str` as a bound argument (`T: AsRef<str>`) is the
                     // trait's own argument: the pointee where the declaration
@@ -15017,7 +15047,11 @@ fn apply_bound(
                         continue;
                     }
                     let what = format!("a type argument of the bound `{name}`");
-                    match ty_of(store, res, module, arg, &scope, &what, span, diags) {
+                    let read_arg = match value_slots.get(index).and_then(|slot| slot.as_ref()) {
+                        Some(slot) => arg_of(store, res, module, arg, slot, name, &scope, &what, span, diags),
+                        None => ty_of(store, res, module, arg, &scope, &what, span, diags),
+                    };
+                    match read_arg {
                         Some(ty) => concrete.push(ty),
                         None => read = false,
                     }
@@ -15643,8 +15677,11 @@ fn assoc_type_of(
 /// One written argument at the slot the template declared for it: a type where the
 /// parameter is a type, and a value where it is a const parameter. The two slots
 /// are not interchangeable — `Cell<T, 3>` reads `3` as a length and `Cell<3, T>`
-/// as rustc's `E0747` — so a spelling in the wrong slot is refused by name here
-/// rather than carried to a phase that would read it as the other kind.
+/// as a type — so a spelling in the wrong slot is rustc's `E0747` here rather than
+/// carried to a phase that would read it as the other kind. A value that *is* in a
+/// const slot is also checked against the type the parameter declared
+/// ([`const_arg_mismatch`]), or `Flag<3>` on a `const B: bool` compiles at a
+/// layout rustc never produced.
 #[allow(clippy::too_many_arguments)]
 fn arg_of(
     store: &mut Store,
@@ -15659,14 +15696,14 @@ fn arg_of(
     diags: &mut Diags,
 ) -> Option<Ty> {
     if slot.is_const {
-        return match arg {
-            TySrc::Const(value) => Some(Ty::Const(*value)),
+        let value = match arg {
+            TySrc::Const(value) => *value,
             // A constant expression (`enc::<{ u128::MAX_STR_LEN - 16 }>`)
             // folds against the constants this crate declared, exactly as an
             // array length does; a miss waits for the pass that reads them.
             TySrc::ConstExpr(expr) => match array_len_value(store, res, module, &expr.expr_tree()) {
-                LenFold::Value(value) => Some(Ty::Const(value)),
-                LenFold::Waiting => None,
+                LenFold::Value(value) => value,
+                LenFold::Waiting => return None,
                 LenFold::Refused(reason) => {
                     refusal(
                         diags,
@@ -15677,70 +15714,36 @@ fn arg_of(
                             slot.name
                         ),
                     );
-                    None
+                    return None;
                 }
             },
-            // `Cell<T, N>` inside `impl<…, const N: usize>`: the value the
-            // instantiation supplies reaches the argument position it stood in.
             // `Cell<T, N>` inside `impl<…, const N: usize>`: the value the
             // instantiation supplies reaches the argument position it stood in. A
             // bare name reaches here as a `Named` type, because which of the two
             // it is is a fact about the scope.
             TySrc::ConstParam(name) | TySrc::Named(name) => {
                 match scope.params.iter().position(|param| &param.name == name) {
-                    Some(index) if scope.params[index].is_const => Some(Ty::ConstParam(index as u32)),
-                    _ => {
-                        refusal(
-                            diags,
-                            span,
-                            &format!(
-                                "`{name}` is not a const parameter of this item, and the `{}` of `{owner}` is one: {what}",
-                                slot.name
-                            ),
-                        );
-                        None
-                    }
+                    Some(index) if scope.params[index].is_const => return Some(Ty::ConstParam(index as u32)),
+                    // A name that is not this item's const parameter is a type
+                    // written at a value's slot — rustc's `E0747`, "type provided
+                    // when a constant was expected".
+                    _ => return wrong_slot(diags, span, true, what),
                 }
             }
+            // Every other spelling is a type — `Arr<u8>` where `N` is a value.
             other => {
-                refusal(
-                    diags,
-                    span,
-                    &format!(
-                        "`{}` written where the const parameter `{}` of `{owner}` expects a value: {what}",
-                        other.describe(),
-                        slot.name
-                    ),
-                );
-                None
+                let _ = other;
+                return wrong_slot(diags, span, true, what);
             }
         };
+        if let Some((code, message)) = const_arg_mismatch(slot.const_ty, value) {
+            diags.error(code, span, format!("{message}: {what}"));
+            return None;
+        }
+        return Some(Ty::Const(value));
     }
     match arg {
-        TySrc::Const(value) => {
-            refusal(
-                diags,
-                span,
-                &format!("the constant `{value}` written where the type parameter `{}` of `{owner}` expects a type: {what}", slot.name),
-            );
-            None
-        }
-        TySrc::ConstExpr(_) => {
-            refusal(
-                diags,
-                span,
-                &format!("{} written where the type parameter `{}` of `{owner}` expects a type: {what}", arg.describe(), slot.name),
-            );
-            None
-        }
-        TySrc::ConstParam(name) => {
-            refusal(
-                diags,
-                span,
-                &format!("the const parameter `{name}` written where the type parameter `{}` of `{owner}` expects a type: {what}", slot.name),
-            );
-            None
-        }
+        TySrc::Const(_) | TySrc::ConstExpr(_) | TySrc::ConstParam(_) => wrong_slot(diags, span, false, what),
         // `str` is a type without a size. A type parameter promises `Sized` unless
         // it relaxes the bound to `?Sized`, so `str` is a legal argument exactly at
         // a relaxed slot — `Cow<'a, str>`, `Wrapper<str>`, `Box<str>`'s pointee —
@@ -15790,6 +15793,53 @@ fn arg_of(
             }
         }
         other => ty_of(store, res, module, other, scope, what, span, diags),
+    }
+}
+
+/// The `E0747` for a generic argument written at the other kind of slot, in
+/// rustc's own two sentences. `Arr<u8>` where `N` stands for a value is "type
+/// provided when a constant was expected"; `Buf<3>` where `T` stands for a type is
+/// "constant provided when a type was expected". The two slots are not
+/// interchangeable and the reading is by slot, so this is decided here rather than
+/// by a phase that would carry the spelling to a layout it was never written for.
+fn wrong_slot(diags: &mut Diags, span: Span, value_expected: bool, what: &str) -> Option<Ty> {
+    let message = match value_expected {
+        true => "type provided when a constant was expected",
+        false => "constant provided when a type was expected",
+    };
+    diags.error(Code::GENERIC_ARG_KIND, span, format!("{message}: {what}"));
+    None
+}
+
+/// Whether a written constant is a value of the const parameter's declared type.
+///
+/// `Flag<3>` where the parameter is a `bool` is rustc's `E0308` at the argument,
+/// and `Small<300>` where it is a `u8` is its "literal out of range for `u8`".
+/// Neither is a spelling question: the argument is a well-formed value in a
+/// well-formed slot, and it is the value's *type* that does not fit. Read here or
+/// not at all — a `3` carried into a `bool` slot is a program that compiles at a
+/// layout rustc never produced.
+///
+/// `None` when the parameter declared a type this build carries no width for (a
+/// `char`, whose arguments this build does not spell yet) or when the value fits.
+pub fn const_arg_mismatch(declared: Option<Ty>, value: u64) -> Option<(Code, String)> {
+    match declared {
+        Some(Ty::Bool) if value > 1 => Some((Code::CONST_ARG_TYPE, "mismatched types: expected `bool`, found integer".to_owned())),
+        Some(Ty::Int(int)) if !const_value_fits(int, value) => {
+            Some((Code::LITERAL_OUT_OF_RANGE, format!("literal out of range for `{}`: {value}", int.name())))
+        }
+        _ => None,
+    }
+}
+
+/// Whether a written constant (always non-negative here, because a signed value
+/// arrives as a folded expression this build reads as magnitude) is inside
+/// `int`'s width.
+fn const_value_fits(int: IntTy, value: u64) -> bool {
+    let bits = int.bits();
+    match int.signed() {
+        true => bits >= 128 || (value as u128) < (1u128 << (bits - 1)),
+        false => bits >= 128 || (value as u128) < (1u128 << bits),
     }
 }
 
@@ -20418,14 +20468,22 @@ fn register_impl(
         }
         None => return,
     };
-    // `impl<A> Mk for [A; N]`: a trait impl whose self type is an array whose length
-    // is the impl's own const parameter. One block would have to answer for every
-    // length and nothing here keys a call on a const, so the header is refused by
-    // name rather than registered for a call that can never settle it.
-    if trait_def.is_some() && open_container_element(self_ty) {
-        refusal(diags, tree.self_ty_span, &format!("a trait `impl` for {}", res.ty_name(self_ty)));
-        return;
-    }
+    // `impl<A, const N: usize> Mk for [A; N]`: a trait impl whose self type is an
+    // array whose length is the impl's own const parameter. It registers like any
+    // other header — `match_template_in`'s array arm binds `N` to the receiver's
+    // length, so a call on `[u8; 3]` settles the impl at `A = u8, N = 3` — and it
+    // is filed as a blanket impl, because no single head covers every length it is
+    // written for.
+    //
+    // A method that borrows `self` is the one shape whose receiver this build
+    // spells differently: `&[T; N]` is the two-word slice view here (`&[u8]`), so
+    // the borrow an open-element header's method takes is that view — the
+    // `(ReceiverKind::Ref, Ty::Slice …)` row below, one element further in. It
+    // carries no *length*, and `N` is not settled from the receiver then either:
+    // it is settled before the call, by `match_template_in`'s array arm from the
+    // receiver's own length, and the call itself builds the two words from the
+    // array's place (`typeck`'s method-call receiver, the `MakeSlice` a written
+    // `&arr` already gets).
     // `impl<K> Carrier<K> for u64`: the header's own type arguments, resolved in
     // the block's parameter scope so `K` is the impl's parameter. A trait that
     // takes none is `impl Show<u8> for X` — rustc's `E0107` — and a trait that
@@ -21017,6 +21075,19 @@ fn register_impl(
                     // the header.
                     (ReceiverKind::Ref, Ty::Slice { elem, .. }) => Ty::Slice { elem, mutable: false, raw: false },
                     (ReceiverKind::MutRef, Ty::Slice { elem, .. }) => Ty::Slice { elem, mutable: true, raw: false },
+                    // `impl<const N: usize, T> Trait for [T; N]` with `fn f(&self)`:
+                    // the borrow of an array whose element is open is the slice view
+                    // for the same reason a slice header's is, because this build
+                    // spells `&[T; N]` as that pair. A *concrete* element keeps the
+                    // one-word borrow below: `&[u64; N]` is the address of the
+                    // array, which is what `impl<const N: usize> Mk for [u64; N]`'s
+                    // `&self` already takes and its bodies already read through.
+                    (ReceiverKind::Ref, Ty::ArrayParam { elem, .. }) if elem.is_open() => {
+                        Ty::Slice { elem, mutable: false, raw: false }
+                    }
+                    (ReceiverKind::MutRef, Ty::ArrayParam { elem, .. }) if elem.is_open() => {
+                        Ty::Slice { elem, mutable: true, raw: false }
+                    }
                     // `impl Display for dyn Expected`: a borrow of the object is
                     // the two-word value a `&dyn Trait` parameter already is, so
                     // the receiver is that row and the body's `Expected::fmt(self,
@@ -22287,6 +22358,9 @@ fn check_coherence(store: &Store, res: &Resolution, diags: &mut Diags) {
         // accepted silently (rustc's E0119) on both the array and the container
         // arms.
         Ty::Array { elem, .. } | Ty::Vec { elem } | Ty::Option { elem } if elem.is_open() => ImplHead::Blanket,
+        // An array whose length is a parameter reaches every length, so no one
+        // nominal head covers the impls written for it.
+        Ty::ArrayParam { .. } => ImplHead::Blanket,
         other => match res.shape_of(other) {
             Some((def, _)) => ImplHead::Nominal(def),
             None => ImplHead::Plain(other),

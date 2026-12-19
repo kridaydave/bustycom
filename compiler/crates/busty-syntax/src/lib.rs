@@ -6409,6 +6409,16 @@ fn bound_tree(bound: &syn::TypeParamBound, cfg: Option<&CfgSet>) -> BoundTree {
                             syn::GenericArgument::AssocType(binding) => {
                                 bindings.push((binding.ident.to_string(), ty_src(&binding.ty, cfg)))
                             }
+                            // A trait with a const parameter: `B: CheckHasIterator<true>`
+                            // carries a value in a value slot, and the positional list
+                            // holds types *and* values — the same list `arg_of` reads by
+                            // slot when the bound is applied. Read here as a type it made
+                            // the whole bound unsupported, which is how `quote`'s
+                            // `CheckHasIterator<true>` bounds were refused.
+                            syn::GenericArgument::Const(expr) => match const_arg_src(expr, cfg) {
+                                Some(src) => types.push(src),
+                                None => read = false,
+                            },
                             _ => read = false,
                         }
                     }
@@ -6461,11 +6471,18 @@ fn generic_arg_src(argument: &syn::GenericArgument, cfg: Option<&CfgSet>) -> Opt
     }
 }
 
-/// The value a const argument wrote: an integer literal, the name of a const
-/// parameter, or a constant expression in braces (`{ u128::MAX_STR_LEN - 16 }`,
-/// `{ 2 + 1 }`, `{ LIMIT }`) carried whole for the folder registration runs —
-/// the same shapes an array length carries. A bare name stays a parameter
-/// spelling because which of the two it is is a fact about the scope.
+/// The value a const argument wrote: an integer literal, a `bool` literal, the
+/// name of a const parameter, or a constant expression in braces
+/// (`{ u128::MAX_STR_LEN - 16 }`, `{ 2 + 1 }`, `{ LIMIT }`) carried whole for the
+/// folder registration runs — the same shapes an array length carries. A bare
+/// name stays a parameter spelling because which of the two it is is a fact about
+/// the scope.
+///
+/// `true`/`false` are values and not type names, so they are read as the `1`/`0`
+/// a `bool` const parameter holds. They are read only as bare literals: a
+/// `bool` reached through the folder (`{ true }`) is not a length this build has
+/// a shape for, and stays refused by name rather than folded to `1` and accepted
+/// as an array length or an integer const, which rustc refuses.
 #[cfg(feature = "syn-frontend")]
 fn const_arg_src(expr: &syn::Expr, cfg: Option<&CfgSet>) -> Option<TySrc> {
     match expr {

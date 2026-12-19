@@ -10412,50 +10412,65 @@ self.is_place(base)
     /// name rather than read as the other kind.
     fn arg_of(&mut self, arg: &TySrc, slot: &busty_resolve::GenericParam, owner: &str, span: Span) -> Option<Ty> {
         if slot.is_const {
+            // A bare name at a const slot is the parameter the item declares,
+            // which the scope — not the spelling — says. It is carried as the
+            // projection rather than folded: no instantiation names its value yet.
+            if let TySrc::ConstParam(name) | TySrc::Named(name) = arg {
+                let params = self.res.params(self.param_owner).to_vec();
+                if let Some(index) = params.iter().position(|param| &param.name == name) {
+                    if params[index].is_const {
+                        return Some(Ty::ConstParam(index as u32));
+                    }
+                }
+            }
             let value = match arg {
-                TySrc::Const(value) => Some(Ty::Const(*value)),
+                TySrc::Const(value) => Some(*value),
                 // A constant expression (`enc::<{ u128::MAX_STR_LEN - 16 }>` at
                 // a call): folded against the constants registration read, the
                 // way an array length is. By the time a body is checked every
                 // constant of this crate is read, so a miss is a refusal.
                 TySrc::ConstExpr(expr) => match busty_resolve::array_len_value(self.store, self.res, self.module, &expr.expr_tree()) {
-                    busty_resolve::LenFold::Value(value) => Some(Ty::Const(value)),
-                    busty_resolve::LenFold::Waiting => None,
-                    busty_resolve::LenFold::Refused(_) => None,
+                    busty_resolve::LenFold::Value(value) => Some(value),
+                    busty_resolve::LenFold::Waiting | busty_resolve::LenFold::Refused(_) => None,
                 },
-                // A bare name at a const slot is the parameter the item declares,
-                // which the scope — not the spelling — says.
-                TySrc::ConstParam(name) | TySrc::Named(name) => {
-                    let params = self.res.params(self.param_owner).to_vec();
-                    match params.iter().position(|param| &param.name == name) {
-                        Some(index) if params[index].is_const => Some(Ty::ConstParam(index as u32)),
-                        _ => None,
-                    }
-                }
                 _ => None,
             };
-            if value.is_none() {
-                refusal(
-                    self.diags,
-                    span,
-                    &format!(
-                        "`{}` written where the const parameter `{}` of `{owner}` expects a value",
-                        arg.describe(),
-                        slot.name
+            let Some(value) = value else {
+                match arg {
+                    // A constant expression that did not fold is a value whose
+                    // spelling this build cannot read, not a type at a value's slot.
+                    TySrc::ConstExpr(_) => refusal(
+                        self.diags,
+                        span,
+                        &format!(
+                            "`{}` written where the const parameter `{}` of `{owner}` expects a value",
+                            arg.describe(),
+                            slot.name
+                        ),
                     ),
-                );
+                    // A type — or a name that is not a const parameter — written at
+                    // a value's slot is rustc's `E0747`.
+                    _ => {
+                        self.diags.error(
+                            Code::GENERIC_ARG_KIND,
+                            span,
+                            format!("type provided when a constant was expected: the parameter `{}` of `{owner}` is a value", slot.name),
+                        );
+                    }
+                }
+                return None;
+            };
+            if let Some((code, message)) = busty_resolve::const_arg_mismatch(slot.const_ty, value) {
+                self.diags.error(code, span, format!("{message}: the const parameter `{}` of `{owner}`", slot.name));
+                return None;
             }
-            return value;
+            return Some(Ty::Const(value));
         }
         if matches!(arg, TySrc::Const(_) | TySrc::ConstParam(_) | TySrc::ConstExpr(_)) {
-            refusal(
-                self.diags,
+            self.diags.error(
+                Code::GENERIC_ARG_KIND,
                 span,
-                &format!(
-                    "{} written where the type parameter `{}` of `{owner}` expects a type",
-                    arg.describe(),
-                    slot.name
-                ),
+                format!("constant provided when a type was expected: the parameter `{}` of `{owner}` is a type", slot.name),
             );
             return None;
         }
@@ -17377,6 +17392,89 @@ self.is_place(base)
             TExprKind::Local(local) => Some(step(TPlace { local: *local, projections: Vec::new() })),
             TExprKind::Read { place } => Some(step(place.clone())),
             TExprKind::Borrow { place, .. } => Some(place.clone()),
+            // The slice view of an array (`&arr` where `&[T]` was wanted) names
+            // the array's own bytes: a view built over a place is that place, so a
+            // method that hands out a view of it has something to point at.
+            TExprKind::MakeSlice { place, .. } => Some(place.clone()),
+            _ => None,
+        }
+    }
+
+    /// The place an array's bytes live in, walking the indirections its own value
+    /// carries before the array is reached: `a` for a local array, `(*r)` for a
+    /// `&[T; N]` receiver a place holds, and the field a projection names. `None`
+    /// is a value whose bytes no place names — an array literal, a call's answer,
+    /// an indexed element — which the caller either materialises into a slot or
+    /// refuses by name.
+    ///
+    /// This is MIR's `receiver_place` for the one shape that has to be read as a
+    /// *pair*: the borrow a method call takes is one word, while the slice view of
+    /// an array is two, so the address and length come from the array's own bytes.
+    fn array_view_place(&self, receiver: &TExpr) -> Option<TPlace> {
+        let (place, ty) = self.value_place(receiver)?;
+        let mut place = place;
+        let mut ty = self.representative(ty);
+        loop {
+            match ty {
+                Ty::Array { .. } => return Some(place),
+                other => ty = self.pointee_ty(other)?,
+            }
+            place.projections.push(TProjection::Deref);
+        }
+    }
+
+    /// The place an expression's own value lives in, with the type it has there: a
+    /// local, a read, a field of one, a dereferenced value, and the pointee a
+    /// borrow names — whose place is the borrowed bytes themselves.
+    fn value_place(&self, expr: &TExpr) -> Option<(TPlace, Ty)> {
+        match &expr.kind {
+            TExprKind::Local(local) => Some((TPlace { local: *local, projections: Vec::new() }, expr.ty)),
+            TExprKind::Read { place } => Some((place.clone(), expr.ty)),
+            TExprKind::Borrow { place, .. } => Some((place.clone(), self.pointee_ty(expr.ty)?)),
+            TExprKind::ReadField { base, deref, index } => {
+                let (mut place, _) = self.value_place(base)?;
+                if *deref {
+                    place.projections.push(TProjection::Deref);
+                }
+                place.projections.push(TProjection::Field(*index));
+                Some((place, expr.ty))
+            }
+            TExprKind::DerefRead { base } => {
+                let (mut place, _) = self.value_place(base)?;
+                place.projections.push(TProjection::Deref);
+                Some((place, expr.ty))
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether an expression's value names storage rather than a value this
+    /// statement built: the shapes MIR reads out of a place instead of making. A
+    /// materialising slot for one of these *copies* it rather than moving it, which
+    /// for an element that owns a buffer would be a second owner.
+    fn is_stored(expr: &TExpr) -> bool {
+        matches!(
+            expr.kind,
+            TExprKind::Local(_)
+                | TExprKind::Read { .. }
+                | TExprKind::ReadField { .. }
+                | TExprKind::DerefRead { .. }
+                | TExprKind::BoxTake { .. }
+                | TExprKind::Index { .. }
+                | TExprKind::IndexTemporary { .. }
+        )
+    }
+
+    /// The type one indirection in from `ty` — the pointee of any one-word or
+    /// two-word reference this build spells. `None` is a type with no indirection,
+    /// which is where a walk over a place stops.
+    fn pointee_ty(&self, ty: Ty) -> Option<Ty> {
+        match self.representative(ty) {
+            Ty::Ref { def, .. } => Some(Ty::Adt(def)),
+            Ty::AppRef { app, .. } => Some(Ty::App(app)),
+            Ty::PrimRef { elem, .. } => Some(elem.ty(self.store)),
+            Ty::RefTo { pointee, .. } | Ty::Ptr(pointee) => self.store.pointee_of(pointee),
+            Ty::Box(id) => self.store.pointee_of(id),
             _ => None,
         }
     }
@@ -19364,9 +19462,8 @@ self.is_place(base)
             return self.unify(ty, self.str_pointee_of(method.self_ty)).is_some();
         }
         let vars: Vec<Ty> = method.impl_params().iter().map(|_| self.fresh_generic(span)).collect();
-        let expected = self.res.subst_shape(&mut *self.store, method.self_ty, &vars);
-        let expected = self.str_pointee_of(expected);
-        if self.unify(ty, expected).is_none() {
+        let mut vars = vars;
+        if !self.impl_shape_meets(method.self_ty, ty, &mut vars) {
             return false;
         }
         let resolved: Vec<Ty> = vars.iter().map(|var| self.settled(*var)).collect();
@@ -19419,6 +19516,37 @@ self.is_place(base)
         }
     }
 
+    /// Whether `receiver` meets an impl's written self type, settling the fresh
+    /// variables made for the impl's parameters.
+    ///
+    /// Every shape but one is the substitution the call site has always made:
+    /// build the header's type with variables at its parameters and unify the
+    /// receiver with it. An array whose *length* is the impl's own const
+    /// parameter — `impl<A, const N: usize> Rep for [A; N]` — has no room for a
+    /// variable there: `Ty::ArrayParam` names a parameter, not an argument, so
+    /// substituting the header leaves the length spelling it was written with and
+    /// no unification can settle `N`. The receiver's own length is what it stands
+    /// for, and the element binds exactly as it does in an array of fixed length.
+    /// Without this the impl registered and no call ever matched it.
+    fn impl_shape_meets(&mut self, self_ty: Ty, receiver: Ty, vars: &mut [Ty]) -> bool {
+        if let (Ty::ArrayParam { elem, param }, Ty::Array { elem: theirs, len }) = (self_ty, self.representative(receiver)) {
+            let elem_ok = match elem {
+                ElemTy::Param(index) => match vars.get(index as usize) {
+                    Some(slot) => self.unify(*slot, theirs.ty(self.store)).is_some(),
+                    None => false,
+                },
+                other => other == theirs,
+            };
+            let len_ok = match vars.get(param as usize) {
+                Some(slot) => self.unify(*slot, Ty::Const(len)).is_some(),
+                None => false,
+            };
+            return elem_ok && len_ok;
+        }
+        let expected = self.res.subst_shape(&mut *self.store, self_ty, vars);
+        let expected = self.str_pointee_of(expected);
+        self.unify(self.str_pointee_of(receiver), expected).is_some()
+    }
     /// Whether this type is a template named without its arguments — `Outer` rather
     /// than `Outer<i64>`. A concrete struct is an `Adt` too, and must not be read as
     /// something with no arguments to settle.
@@ -19494,10 +19622,9 @@ self.is_place(base)
         if let Some(provided) = method.provided.as_deref() {
             let own = method.own_params().len();
             let vars: Vec<Ty> = method.impl_params().iter().map(|_| self.fresh_generic(span)).collect();
+            let mut vars = vars;
             if !self.is_bare_template(self_ty) {
-                let expected = self.res.subst_shape(&mut *self.store, method.self_ty, &vars);
-                let expected = self.str_pointee_of(expected);
-                let _ = self.unify(self.str_pointee_of(self_ty), expected);
+                let _ = self.impl_shape_meets(method.self_ty, self_ty, &mut vars);
             }
             let settled: Vec<Ty> = vars.iter().map(|var| self.settled(*var)).collect();
             let mut inst: Vec<Ty> = provided
@@ -19524,9 +19651,7 @@ self.is_place(base)
             // settled against that same type. Unifying the reference itself would
             // bind the impl's parameter to `&str`, and the bound it carries is then
             // asked of a type the impl was never written for.
-            let expected = self.res.subst_shape(&mut *self.store, method.self_ty, &vars);
-            let expected = self.str_pointee_of(expected);
-            let _ = self.unify(self.str_pointee_of(self_ty), expected);
+            let _ = self.impl_shape_meets(method.self_ty, self_ty, &mut vars);
         }
         vars.extend((0..own).map(|_| self.fresh_generic(span)));
         vars
@@ -24710,7 +24835,58 @@ self.is_place(base)
         // arguments are checked against.
         let args_sig = FnSig { unsafety: shape.unsafety, params: shape.params.iter().skip(1).copied().collect(), ret: shape.ret };
         let callee = method.def;
+        // `impl<const N: usize, T> Trait for [T; N]` writes `fn f(&self)`, and
+        // registration spells that receiver as the slice view: `&[T; N]` is the two
+        // words a written `&[T]` is. A call on an array value therefore builds the
+        // pair from the array's place — the `MakeSlice` an `f(&arr)` argument
+        // already gets — rather than borrowing the array thin, which would hand a
+        // two-word parameter a one-word address. The length is the receiver type's
+        // own, which is the value the header's const parameter settled on, and the
+        // element is the callee's.
+        let array_view = match (kind, receiver_ty) {
+            (busty_syntax::ReceiverKind::Ref | busty_syntax::ReceiverKind::MutRef, Ty::Array { elem, len }) => {
+                match shape.params.first().copied().map(|receiver| self.representative(receiver)) {
+                    Some(Ty::Slice { elem: want, raw: false, .. }) => self.unify_elem(elem, want).map(|elem| (elem, len)),
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
         let (receiver_expr, autoref) = match receiver_ty {
+            // The array whose receiver the callee spells as a slice (see
+            // `array_view`): the two words come from the array's own bytes, or from
+            // a temporary that holds them when the receiver is a value this
+            // statement built — the same slot a `let s: &[T] = &[1, 2]` fills.
+            Ty::Array { .. } if array_view.is_some() => {
+                let (elem, len) = array_view.expect("guarded above");
+                let mutable = matches!(kind, busty_syntax::ReceiverKind::MutRef);
+                if let Some(local) = receiver_local {
+                    self.use_place(local, span)?;
+                }
+                let view = Ty::Slice { elem, mutable, raw: false };
+                let built = match self.array_view_place(&receiver_expr) {
+                    Some(place) => TExpr { ty: view, span, kind: TExprKind::MakeSlice { place, mutable, elem, len } },
+                    // A value this statement built — an array literal, a call's
+                    // answer — is materialised into a slot the statement owns,
+                    // exactly where a written `&arr` gets one, and the pair is made
+                    // from that slot.
+                    None if !Self::is_stored(&receiver_expr) => {
+                        TExpr { ty: view, span, kind: TExprKind::TempRef { value: Box::new(receiver_expr), mutable } }
+                    }
+                    // The remaining shape is an array read out of storage no place
+                    // this build can name, and materialising one would copy elements
+                    // that own a buffer into a second owner.
+                    None => {
+                        refusal(
+                            self.diags,
+                            span,
+                            &format!("a `&self` receiver on an array this build has no place for, in the call to `{name}`"),
+                        );
+                        return Err(());
+                    }
+                };
+                (built, Some(mutable))
+            }
             // A reference receiver passes straight through when the method takes
             // one; a by-value method reached through a reference would move the
             // referent out, which rustc refuses (E0507) and this build cannot emit.
@@ -42552,7 +42728,10 @@ self.function_item_of(segments)
                     } else if let Some(value) = self.const_param_value(&name) {
                         // `N` as a value: the instantiation's own constant, of the
                         // type the parameter declared (`usize` for a length,
-                        // `u64` for `AArch64Mem<const VALUE: u64>`).
+                        // `u64` for `AArch64Mem<const VALUE: u64>`). A `bool`
+                        // parameter's constant is a `bool` value and a `char`'s a
+                        // scalar — an `Int` kind under those two types would be a
+                        // value of the wrong shape at the type it declared.
                         let declared = self
                             .res
                             .params(self.param_owner)
@@ -42560,7 +42739,12 @@ self.function_item_of(segments)
                             .find(|param| param.name == name && param.is_const)
                             .and_then(|param| param.const_ty)
                             .unwrap_or(Ty::Int(IntTy::Usize));
-                        (declared, TExprKind::Int(value as i128))
+                        let kind = match declared {
+                            Ty::Bool => TExprKind::Bool(value != 0),
+                            Ty::Char => TExprKind::Char(value as u32),
+                            _ => TExprKind::Int(value as i128),
+                        };
+                        (declared, kind)
                     } else if let Some(item) = self
                         .lookup_value(&name)
                         .and_then(|def| self.res.value_item(def))

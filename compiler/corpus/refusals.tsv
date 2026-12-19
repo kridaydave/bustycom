@@ -205,7 +205,7 @@ copy_of_noncopy_payload.rs	E0204	has type `MaybeUninit`, which is not `Copy`
 where_self_sized.rs	BUSTY002	a `where` clause on `Self` (`where Self: …`)
 type_args_both_lists.rs	BUSTY002	writes type arguments on a type
 generic_trait_object.rs	E0107	missing generics for trait `Push`
-const_argument_at_type_slot.rs	BUSTY002	written where the type parameter `T` of `Buf` expects a type
+const_argument_at_type_slot.rs	E0747	constant provided when a type was expected
 const_parameter_at_type_slot.rs	BUSTY002	used where a type is expected
 macro_stmt_fragment.rs	BUSTY002	the fragment specifier `stmt`
 macro_vis_follow.rs	BUSTY002	not allowed for `vis` fragments
