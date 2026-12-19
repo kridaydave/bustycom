@@ -7106,6 +7106,15 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
             false => wants,
         };
         let mut wants = wants;
+        // A dependency's image may carry a type of the `proc_macro` crate — every
+        // `proc-macro2` image does, because `Span::unwrap` answers
+        // `proc_macro::Span` — and a crate that writes none of those names still
+        // calls through the signature that crosses them. The surface is spliced for
+        // it exactly as the crate's own text would have spliced it: without one, the
+        // reader has no `Span` to bind the carried signature to and refused the item
+        // — an error about this build, for a program rustc compiles. It costs the
+        // surface's 383 lines, and only for a crate that roots such an image.
+        wants.proc_macro = wants.proc_macro || crate::prelude::carried_proc_macro(&externs);
         // A proc-macro build's surface is not a name a crate writes: the crate names
         // `proc_macro` and the surface *is* the shared token tree, so it reaches
         // `Rc` (a stream is shared, not copied), `Vec`/`String` (the trees and their
@@ -7121,8 +7130,16 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
         // `std::ffi::CString` as a self type while the dependent writes none of
         // those words, and a fragment spliced away is a row withheld with a warning
         // for a type the dependent could have had. A module spliced for the image
-        // then keeps the modules its own text names, by the same rule.
-        let image_modules = crate::prelude::image_demand(&externs);
+        // then keeps the modules its own text names, by the same rule — and so does
+        // a module a carried record *roots*: `proc-macro2`'s `Ident::cmp` answers
+        // `core::cmp::Ordering` in a crate whose own text names no `cmp` at all, and
+        // a reader with no `cmp` fragment has no type to bind that signature to.
+        let mut image_modules = crate::prelude::image_demand(&externs);
+        for module in crate::prelude::carried_modules(&externs) {
+            if !image_modules.contains(&module) {
+                image_modules.push(module);
+            }
+        }
         let named = crate::prelude::demand_with(&s.sources, &crate_files_now, &core_prelude(wants), &image_modules);
         // `core::{mem, cmp, ops}` are decided by the same demand set the `std`
         // re-exports are, and only after it is computed: a fragment this crate keeps

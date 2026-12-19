@@ -6397,6 +6397,60 @@ fn serves_of(name: &str) -> &'static [&'static str] {
     SERVES.iter().find(|(fragment, _)| *fragment == name).map(|(_, names)| *names).unwrap_or(&[])
 }
 
+/// The demand-only modules a **dependency's** image writes a type of.
+///
+/// The demand rule reads this crate's own text, and an image is not that text: a
+/// carried signature spells the floor's types the way a program writes them, so
+/// `proc-macro2`'s `Ident::cmp` answers `core::cmp::Ordering` in a dependent that
+/// has never written `cmp` or `Ord` at all. The dependent's surface was spliced
+/// without the `cmp` fragment, the reader had no type to bind the signature to,
+/// and `Ident::cmp` was withheld from a crate that never calls it. An image is part
+/// of this compile — its records are bound and its bodies linked — so a module its
+/// carried types name is kept the way a spliced fragment's own text keeps one.
+///
+/// Only a *type* keeps a module; an item path (`core::mem::swap`) names a module
+/// this crate reaches through a call, which the reader refuses by name rather than
+/// splices.
+pub fn carried_modules(externs: &busty_resolve::Externs) -> Vec<&'static str> {
+    let mut out: Vec<&'static str> = Vec::new();
+    for (_, krate) in externs.crates.iter().chain(externs.reexported.iter()) {
+        for path in busty_resolve::carried_paths(krate) {
+            // Only a `core`/`std` path decides this. A dependency's own module
+            // (`dep::fs::Entry`) is a name this build binds through the image, not a
+            // fragment, and the two `std` modules whose fragments are not one answer
+            // — `alloc` is decided by [`ALLOC_CRATE_WORDS`] and `text` by its own
+            // criterion — are left to them.
+            let mut segments = path.split("::");
+            if !matches!(segments.next(), Some("core" | "std")) {
+                continue;
+            }
+            for segment in segments {
+                let Some(module) = DEMANDED.iter().find(|module| **module == segment) else { continue };
+                if matches!(*module, "text" | "alloc") || out.contains(module) {
+                    continue;
+                }
+                out.push(*module);
+            }
+        }
+    }
+    out
+}
+
+/// Whether a dependency's image carries a type of the `proc_macro` crate.
+///
+/// Every `proc-macro2` image does — `Span::unwrap` answers `proc_macro::Span` —
+/// and a dependent that writes none of those names still binds a signature that
+/// crosses them. The surface is spliced for it as the crate's own text would have
+/// spliced it; a reader with no `Span` to answer refused the item, which is a
+/// statement about this build for a program rustc compiles.
+pub fn carried_proc_macro(externs: &busty_resolve::Externs) -> bool {
+    externs
+        .crates
+        .iter()
+        .chain(externs.reexported.iter())
+        .any(|(_, krate)| busty_resolve::carried_paths(krate).iter().any(|path| path.starts_with("proc_macro::")))
+}
+
 /// The demandable modules this crate's own text names.
 ///
 /// A module is kept when the crate writes one of the names it declares — `Path`

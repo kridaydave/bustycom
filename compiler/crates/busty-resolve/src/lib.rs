@@ -9051,39 +9051,24 @@ fn image_order(crates: &[(String, busty_meta::MetaIndex)]) -> Vec<usize> {
 /// order has to respect.
 fn named_images(krate: &busty_meta::MetaIndex, names: &[&str]) -> Vec<usize> {
     let mut paths: Vec<&str> = Vec::new();
-    let mut tys: Vec<&busty_meta::MetaTy> = Vec::new();
+    let (tys, self_types) = carried_types(krate);
+    paths.extend(self_types);
     for function in &krate.fns {
         paths.push(&function.path);
-        tys.extend(function.params.iter());
-        tys.push(&function.ret);
-    }
-    for method in &krate.methods {
-        paths.push(&method.ty);
-        tys.extend(method.params.iter());
-        tys.push(&method.ret);
     }
     for method in &krate.trait_methods {
         paths.push(&method.trait_path);
-        paths.push(&method.self_ty);
-        tys.extend(method.params.iter());
-        tys.push(&method.ret);
     }
     for constant in &krate.assoc_consts {
-        paths.push(&constant.ty);
         if let Some(path) = &constant.trait_path {
             paths.push(path);
         }
-        tys.push(&constant.value_ty);
     }
     for constant in &krate.consts {
         paths.push(&constant.path);
-        tys.push(&constant.ty);
     }
     for structure in &krate.structs {
         paths.push(&structure.path);
-        for variant in &structure.variants {
-            tys.extend(variant.fields.iter().map(|field| &field.ty));
-        }
     }
     for trait_item in &krate.traits {
         paths.push(&trait_item.path);
@@ -9257,28 +9242,17 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
         // signature takes the same rule a carried trait method's does, and so does
         // an inherent method, a const or a public field — the writer spells them by
         // path, so the reader must resolve them by path.
-        let mut written: Vec<&busty_meta::MetaTy> = Vec::new();
-        for function in &krate.fns {
-            written.extend(function.params.iter());
-            written.push(&function.ret);
-        }
-        for method in &krate.methods {
-            written.extend(method.params.iter());
-            written.push(&method.ret);
-        }
-        for method in &krate.trait_methods {
-            written.extend(method.params.iter());
-            written.push(&method.ret);
-        }
-        for constant in &krate.consts {
-            written.push(&constant.ty);
-        }
-        for structure in &krate.structs {
-            for variant in &structure.variants {
-                written.extend(variant.fields.iter().map(|field| &field.ty));
-            }
-        }
-        for path in written.into_iter().flat_map(shipped_paths_in) {
+        //
+        // A record carries a type in one more place than its parameters and answer:
+        // the type it is *about*. An inherent method is written under its own type's
+        // path, a carried trait method under its self type's, an associated constant
+        // under the type it belongs to, and a trait impl under its self type — all
+        // bare tokens rather than records, and all just as read by path. Leaving
+        // them out bound `proc_macro::Span` in a signature and left the very same
+        // type unresolvable one record later: `proc-macro2`'s `impl FromStr2 for
+        // proc_macro::Literal` was withheld because the reader had never walked a
+        // self type, while `Span::unwrap`'s answer to the same type bound fine.
+        for path in carried_paths(krate) {
             if adts.contains_key(&path) {
                 continue;
             }
@@ -10436,6 +10410,62 @@ fn push_extern_def(store: &mut Store, name: &str, kind: u8) -> DefId {
 }
 
 /// One image type as a local type. `None` is a type this build cannot represent.
+/// Every type an image's records carry, as the reader must bind them: the two
+/// lists are a signature's own types and fields (as [`busty_meta::MetaTy`]) and
+/// the bare tokens naming the type a record is **about** — an inherent method's
+/// `impl` type, a carried trait method's self type, an associated constant's, a
+/// trait impl's.
+///
+/// One walk, three readers: the type table [`register_externs`] binds before any
+/// row is read, `image_order`'s question of which image declares what, and the
+/// demand rule that keeps the floor module a carried type lives in. Three copies
+/// of this walk is how `proc_macro::Literal` came to be bound in a signature and
+/// missing one record later.
+fn carried_types<'a>(krate: &'a busty_meta::MetaIndex) -> (Vec<&'a busty_meta::MetaTy>, Vec<&'a str>) {
+    let mut written: Vec<&busty_meta::MetaTy> = Vec::new();
+    for function in &krate.fns {
+        written.extend(function.params.iter());
+        written.push(&function.ret);
+    }
+    for method in &krate.methods {
+        written.extend(method.params.iter());
+        written.push(&method.ret);
+    }
+    for method in &krate.trait_methods {
+        written.extend(method.params.iter());
+        written.push(&method.ret);
+    }
+    for constant in &krate.consts {
+        written.push(&constant.ty);
+    }
+    for constant in &krate.assoc_consts {
+        written.push(&constant.value_ty);
+    }
+    for structure in &krate.structs {
+        for variant in &structure.variants {
+            written.extend(variant.fields.iter().map(|field| &field.ty));
+        }
+    }
+    let mut carried: Vec<&str> = Vec::new();
+    carried.extend(krate.methods.iter().map(|method| method.ty.as_str()));
+    carried.extend(krate.trait_methods.iter().map(|method| method.self_ty.as_str()));
+    carried.extend(krate.assoc_consts.iter().map(|constant| constant.ty.as_str()));
+    carried.extend(krate.trait_impls.iter().map(|item| item.self_ty.as_str()));
+    (written, carried)
+}
+
+/// Every type path an image's records spell, as the providing image wrote it: a
+/// signature's, a field's, and the one naming the type a record is about. The path
+/// a shipped type carries is the path a program writes for it, so a reader — and
+/// the demand rule that decides which floor modules this crate's surface keeps —
+/// resolves them by path and by nothing else.
+pub fn carried_paths(krate: &busty_meta::MetaIndex) -> Vec<String> {
+    let (written, self_types) = carried_types(krate);
+    let mut out: Vec<String> = written.into_iter().flat_map(shipped_paths_in).collect();
+    out.extend(self_types.into_iter().filter(|path| path.contains("::")).map(str::to_owned));
+    out
+}
+
 /// The paths a [`busty_meta::MetaTy`] may need resolved through the floor: a type by
 /// value and the target of a reference. Every other spelling already resolves
 /// through the published surface the image carries.
