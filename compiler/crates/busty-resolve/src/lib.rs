@@ -1801,6 +1801,12 @@ pub struct Resolution {
     /// Applied types whose arguments are still open: `Pair<?0>` inside a body the
     /// checker has not finalised. Indices are [`Ty::App`] values.
     pub apps: Vec<(DefId, Box<[Ty]>)>,
+    /// The `struct`/`enum`/`union` declarations that wrote at least one lifetime
+    /// parameter. The parameter *lists* below keep type parameters only, and
+    /// lifetime elision needs the one fact a signature cannot read off `Ty`:
+    /// `struct R<'a, T>(&'a T)` gives `fn f(r: R<u32>) -> &u32` an input lifetime
+    /// from `R`'s own argument, so the output's elision is legal there.
+    pub lifetime_adts: Vec<DefId>,
     /// Every opaque `impl Trait` return type in the crate, by the index
     /// [`Ty::Opaque`] carries: the bounds it was written with, and the
     /// concrete type its declaring body's tail settled it to, once that
@@ -14219,6 +14225,7 @@ pub fn register(
         open_impl_args: Vec::new(),
         bare_str_impl_args: Vec::new(),
         apps: Vec::new(),
+        lifetime_adts: Vec::new(),
         app_by_def: HashMap::new(),
         clones: HashMap::new(),
         pending: Vec::new(),
@@ -14358,8 +14365,15 @@ pub fn register(
             // into them: `struct S<T> where T: Show` constrains `T` exactly as
             // `struct S<T: Show>` does, and a clause about something that is not
             // a parameter is refused by name, as a function's is.
-            PendingItem::Struct(s) | PendingItem::Union(s) => adt_params(store, &mut res, *module, &s.generics, diags),
-            PendingItem::Enum(e) => adt_params(store, &mut res, *module, &e.generics, diags),
+            PendingItem::Struct(s) | PendingItem::Union(s) => {
+                note_lifetime_params(&mut res, *def, &s.generics, &s.fields);
+                adt_params(store, &mut res, *module, &s.generics, diags)
+            }
+            PendingItem::Enum(e) => {
+                let fields = e.variants.iter().flat_map(|variant| variant.fields.iter()).cloned().collect::<Vec<_>>();
+                note_lifetime_params(&mut res, *def, &e.generics, &fields);
+                adt_params(store, &mut res, *module, &e.generics, diags)
+            }
             // A trait's parameter list is `Self` first and then what it declared:
             // `trait Carrier<K: Kernel>` has two, and a method's signature names
             // them by those positions. A declaration this build cannot read has
@@ -17158,6 +17172,28 @@ fn subject_settled(res: &Resolution, ty: Ty) -> bool {
 /// T: Show` is judged exactly as `struct S<T: Show>` is. A clause this build
 /// cannot fold has already been refused by name; the parameters stay registered
 /// so the fields below name one mistake rather than a second one about them.
+
+/// Record a declaration that wrote a lifetime parameter, so an elided return
+/// reference can elide from the parameter that names it.
+fn note_lifetime_params(res: &mut Resolution, def: DefId, generics: &busty_syntax::GenericsTree, fields: &[busty_syntax::FieldTree]) {
+    // The parser erases lifetime parameters from the parameter list — `struct
+    // R<'a, T>(&'a T)` arrives as `[T]` — so the fact is read off the fields
+    // instead, where it cannot be lost: a field that *is* or *contains* a
+    // reference means the declaration wrote a lifetime, because rustc requires
+    // one for such a field to exist.
+    if generics.params.iter().any(|param| param.name.starts_with('\'')) || fields.iter().any(|field| ty_src_has_reference(&field.ty)) {
+        res.lifetime_adts.push(def);
+    }
+}
+
+/// Whether a written type is or contains a reference, at any depth.
+fn ty_src_has_reference(ty: &TySrc) -> bool {
+    match ty {
+        TySrc::Ref { .. } | TySrc::Slice { .. } | TySrc::Dyn { .. } => true,
+        _ => false,
+    }
+}
+
 fn adt_params(
     store: &mut Store,
     res: &mut Resolution,
@@ -20993,8 +21029,43 @@ fn signature_of(
     // that does write a lifetime (`-> &'a [u8]`, `-> &'static str`, and `Self`
     // where the impl header wrote `&'_ T`) keeps its own answer, and a shape whose
     // signature has an input lifetime is the body's question.
+    // rustc's elision counts every lifetime in the *input* positions, and a
+    // parameter whose type is a declaration that carries a lifetime supplies one
+    // even when nothing is written: `struct R<'a, T>(&'a T); fn f(r: R<u32>) ->
+    // &u32` elides the output's lifetime from `R`'s own argument, so it is legal
+    // and must not be refused. A parameter of a type with no lifetime
+    // (`Vec<u32>`, `u32`) supplies none, so the shape below still answers E0106.
+    fn names_a_lifetime(store: &Store, res: &Resolution, ty: Ty) -> bool {
+        match ty {
+            // A path type arrives as `Adt`, or as an application row once it is
+            // written with arguments — `R<u32>` is the second, and its definition
+            // is the head the row names.
+            // A path type is the declaration's def or an *instantiation* of it
+            // (`R<u32>` mints one), so the template is what the record names.
+            Ty::Adt(def) => {
+                let template = res.instance(def).map(|row| row.template).unwrap_or(def);
+                res.lifetime_adts.contains(&template)
+            }
+            Ty::App(row) => res
+                .apps
+                .get(row as usize)
+                .map(|(def, _)| {
+                    let template = res.instance(*def).map(|row| row.template).unwrap_or(*def);
+                    res.lifetime_adts.contains(&template)
+                })
+                .unwrap_or(false),
+            Ty::Vec { elem } | Ty::Option { elem } | Ty::Array { elem, .. } => names_a_lifetime(store, res, elem.ty(store)),
+            Ty::Tuple(row) => store
+                .tuple_of(row)
+                .map(|elements| elements.iter().any(|element| names_a_lifetime(store, res, *element)))
+                .unwrap_or(false),
+            _ => false,
+        }
+    }
     let elided_ref_return = matches!(f.ret, TySrc::Ref { .. } | TySrc::Slice { bare: false, .. });
-    let input_time = receiver.is_some() || f.params.iter().any(|param| matches!(param.ty, TySrc::Ref { .. } | TySrc::Slice { bare: false, .. }));
+    let input_time = receiver.is_some()
+        || f.params.iter().any(|param| matches!(param.ty, TySrc::Ref { .. } | TySrc::Slice { bare: false, .. }))
+        || params.iter().any(|ty| names_a_lifetime(store, res, *ty));
     if elided_ref_return && !f.ret_written_lifetime && !input_time {
         // The type is spelled with the declaration's own parameter names, never
         // with the placeholder this build renders an unnamed parameter with:

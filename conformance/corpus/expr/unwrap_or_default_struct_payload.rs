@@ -1,14 +1,14 @@
-// kind = "refuse"
+// kind = "pass"
 // stdout = "7\n"
 // exit = 0
-// code = "BUSTY002"
 //
-// A refusal rustc does NOT make. `T::default()` here is a body — `Default::default`
-// for a struct this program declares — and this build cannot run a user's body
-// from a method it lowers as a value, so the default cannot be invented. A shape
-// of the right size with the wrong contents would be a silent wrong value, which
-// is the one thing a default must never be, so the refusal names the payload type
-// instead. rustc prints `7`.
+// A refusal rustc does not make, and no longer one this build makes: `T::default()`
+// is a body — `Default::default` for a struct this program declares — and the
+// method's lowering now calls it rather than needing it folded, so the value is
+// produced the way rustc produces it. The wall moved from "cannot invent the
+// default" to "is the bound there", which is rustc's own `E0277` when it is not
+// (`rustc_contract`'s `no_default` case). Promoted from `refuse` when the body call
+// landed; rustc prints `7`.
 //
 // ---
 struct Count {
