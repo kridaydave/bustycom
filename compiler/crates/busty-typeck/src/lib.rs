@@ -4972,6 +4972,13 @@ struct Checker<'a> {
     /// The record the statement just checked created, when it created one: the
     /// block around it is what knows the statement's position.
     deferred_just: Option<usize>,
+    /// The variables a deferred `let` holds that a *type position* has settled —
+    /// an annotation, an argument, a return, a field's value. rustc settles the
+    /// `Self` of a receiver-less associated function that way and no other: an
+    /// operator that consumes the binding unifies its operand types and names
+    /// nothing, and `let x = Default::default(); x + 1u8;` is `E0790` there while
+    /// it compiles if the operator's unification is read as the settlement.
+    named_settles: Vec<u32>,
     /// The signature a call's `Fn(..)` bound gives the argument being checked.
     /// The parameter's own type is still an open variable at that point, so the
     /// bound is the only place a generic function named as the argument can read
@@ -5790,6 +5797,7 @@ impl<'a> Checker<'a> {
             let_init_span: None,
             deferred_lets: Vec::new(),
             deferred_just: None,
+            named_settles: Vec::new(),
             fn_item_hint: None,
             param_reads: Vec::new(),
             suppress_borrow_note: false,
@@ -7919,6 +7927,7 @@ impl<'a> Checker<'a> {
                 if self.pointer_coerces_to(expected, ty) {
                     return Ok(self.representative(expected));
                 }
+                self.note_named_settle(ty, expected);
                 match self.unify(ty, expected) {
                     Some(_) if diverges && open => Ok(Ty::Never),
                     // The caller's view of a callee's `-> impl Trait` is the
@@ -17775,9 +17784,6 @@ self.is_place(base)
         }
     }
 
-    /// The initialiser of a `let` whose annotation is the position being checked:
-    /// [`Self::expect`] keeps this one node's type open for the chain
-    /// [`Self::coerce_let`] walks, and every sub-expression is checked as usual.
     /// The call a `let` with no annotation can defer: an associated function of a
     /// trait that names no receiver — `Default::default()`, `From::from(x)` — as
     /// the *whole* initialiser. Nothing at the statement settles `Self`, so the
@@ -17799,6 +17805,25 @@ self.is_place(base)
                 Some((format!("{trait_name}::{}", callee[1]), *callee_span))
             }
             _ => None,
+        }
+    }
+
+    /// Record that a position naming a type has met a variable a deferred `let`
+    /// holds: [`Self::expect`] is that position — an annotation, an argument, a
+    /// return, a field's value — and it is the only one whose unification names
+    /// the binding's type. An operator's operand unification does not, which is
+    /// why `let x = Default::default(); x + 1u8;` is refused rather than compiled.
+    fn note_named_settle(&mut self, ty: Ty, expected: Ty) {
+        // The written type, not what the variables have followed: a variable an
+        // operator already bound reads as its bound type here, and the binding is
+        // what has to be recorded — a later annotation that agrees with it is a
+        // use that names the type, which is exactly what rustc asks for.
+        for side in [ty, expected] {
+            match side {
+                Ty::GenVar(var) => self.named_settles.push(var),
+                Ty::GenRef { var, mutable: _ } => self.named_settles.push(var),
+                _ => {}
+            }
         }
     }
 
@@ -17826,7 +17851,10 @@ self.is_place(base)
         for deferred in mine {
             let Some(at) = deferred.at else { continue };
             let settled = self.representative(Ty::GenVar(deferred.var));
-            if matches!(settled, Ty::GenVar(_)) {
+            // Settled by an operator and never named: rustc's `E0790`, reported
+            // here as the sentence this build gives the same call with nothing to
+            // settle it.
+            if matches!(settled, Ty::GenVar(_)) || !self.named_settles.contains(&deferred.var) {
                 self.diags.error(
                     Code::AMBIGUOUS_SELF_TYPE,
                     deferred.span,
@@ -17855,6 +17883,9 @@ self.is_place(base)
         true
     }
 
+    /// The initialiser of a `let` whose annotation is the position being checked:
+    /// [`Self::expect`] keeps this one node's type open for the chain
+    /// [`Self::coerce_let`] walks, and every sub-expression is checked as usual.
     fn check_let_initializer(&mut self, expr: &ExprTree, declared: Option<Ty>) -> Result<TExpr, ()> {
         let saved = self.let_init_span;
         self.let_init_span = declared.map(|_| expr.span);
@@ -35706,6 +35737,7 @@ self.is_place(base)
             // `let`s is one of its own, and it settles them.
             deferred_lets: Vec::new(),
             deferred_just: None,
+            named_settles: Vec::new(),
             fn_item_hint: None,
             param_reads: self.param_reads.clone(),
             created_closures: Vec::new(),
