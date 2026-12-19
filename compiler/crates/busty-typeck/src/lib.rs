@@ -37533,10 +37533,16 @@ self.is_place(base)
                 None => None,
             };
             if guard.is_none() {
-                // A guarded arm covers nothing (the value may reach another arm or
-                // none), and it cannot be the wildcard a `#[non_exhaustive]` enum
-                // asks for either: its condition may send the value elsewhere.
-                if is_wildcard_pattern(&pattern) {
+                // Whether this arm matches whatever it is given — the fact a
+                // `#[non_exhaustive]` scrutinee is held to. It is not "the pattern
+                // is `_`": a struct pattern that writes `..` is irrefutable whatever
+                // the declaration may grow, and a `match` whose only arm is one needs
+                // no wildcard (rustc builds it). It is not a variant pattern either,
+                // however few variants the image lists, which is the one-variant case
+                // this is here for. `covers_every_value` is the question itself, so
+                // it is asked rather than approximated. A guarded arm covers nothing
+                // — the value may reach another arm or none — and cannot count.
+                if covers_every_value(self.res, self.store, &pattern, scrutinee_ty) {
                     wildcard_arm = true;
                 }
                 note_cover(&mut covered, &pattern);
