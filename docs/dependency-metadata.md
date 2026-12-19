@@ -15,12 +15,12 @@ format to be useful: cargo hands the dependent the artifact the first invocation
 wrote, so this compiler writes its own image beside that artifact and reads it
 back.
 
-The image is `BUSTYMETA21`, line-oriented text. Text because a reader has to be
+The image is `BUSTYMETA22`, line-oriented text. Text because a reader has to be
 readable when it goes wrong: a build that cannot read a dependency names the
 record it stopped at, and a byte dump names nothing.
 
 ```
-BUSTYMETA21
+BUSTYMETA22
 crate	helper
 fn	poke	busty_helper_<hash>_1425		i64	unsafe
 method	Point	new	busty_helper_<hash>_1427	-		i64,i64	Point	safe
@@ -192,7 +192,12 @@ A `trait-method` record is one method of an `impl` of a trait the crate publishe
 which is what makes `impl ToKebabCase for str` in a dependency answerable. Its
 fields are the index of the `trait-impl` record it belongs to (`-` when the image
 did not carry one), the trait's public path, the **self type**, the name, the
-symbol, the receiver, the parameters written after the receiver, and the return. Two differences from a `method` record are deliberate:
+symbol, the receiver, the parameters written after the receiver, the return, the
+safety token, and — since `BUSTYMETA22` — a **`sized`/`any`** token: `where Self:
+Sized` on the declaration takes no vtable slot, and a dependent that rebuilt a
+trait object's table from the declaration's method list without that fact would
+shift every slot after the restricted one. Two differences from a `method` record
+are deliberate:
 
 - The self type is a token, not a type: `str`, a primitive's own name, `String`,
   `bool`, `char`, or a path the image's `struct` records carry. A `MetaTy` never
@@ -223,6 +228,20 @@ under the re-export, because that is the only path a dependent may name. A depen
 binds each row as a method of the trait it already published, so the ordinary method
 lookup finds it — including the trait-in-scope rule, because the caller still has to
 import the trait, as rustc asks.
+
+**Since `BUSTYMETA22` the declaration writes rows too**: one `trait-method` per
+method it declares, with the `trait-impl` index written `-` and the **self type
+written `Self`**. The `trait` record has always carried its methods' *names* and
+which are provided, and a name is not a signature: without these rows a dependent
+could not type a call through a `dyn` of an imported trait, and the declaration's
+order — which is a trait object's vtable order — could not say which methods take a
+slot. The rows land in the reader's `TraitDef::declared_methods`, in the image's
+order, with their receiver, parameters, return and `sized_self`; the dispatch that
+consumes them is a change of its own, so nothing reads the list yet.
+
+```
+trait-method	-	Expected	Self	weight	-	&self		u32	safe	any
+```
 
 What stays out of a `trait-method` record is what stays out of a `method` one, plus
 three shapes of its own: a method whose **`impl`** declares type parameters (a
