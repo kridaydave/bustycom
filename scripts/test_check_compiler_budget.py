@@ -163,7 +163,14 @@ class BudgetCheck(unittest.TestCase):
              # code; the reporter's own test runs in the lane it reports on, so a
              # regression in the reporting is caught by the gate it reports for.
              "python3 scripts/test_lane_failure.py -v",
-             "python3 scripts/test_tree_distance.py -v"],
+             "python3 scripts/test_tree_distance.py -v",
+             # The crate census's floor is a committed number, so its rules are held
+             # where the other floors' are: `--mutate` proves each of the fifteen fails
+             # on its own mutation (a crate leaving the compiled set, an unpinned
+             # measurement, a reference arm on another rustc, a field that shrank), and
+             # the cases hold both directions of the floor -- it rises, never falls.
+             "python3 scripts/crate_census.py --mutate",
+             "python3 scripts/test_crate_census.py -v"],
             "the harness lane must be exactly the checked commands, nothing appended")
 
 
