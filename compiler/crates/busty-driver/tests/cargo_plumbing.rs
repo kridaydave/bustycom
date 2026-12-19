@@ -1351,11 +1351,17 @@ fn an_item_the_image_withholds_is_refused_by_its_shape() {
 /// dependent that *does* name it now binds the type and builds too, answering rustc's
 /// bytes.
 ///
-/// The third half is the proof that the fact is known and withheld rather than
-/// unknown: the same call compiles once the dependent itself writes the type, which
-/// is what demands the floor fragment carrying it.
+/// **The dependent's own words are no longer the whole demand.** A crate that only
+/// *calls* a dependency's method never writes the type its signature names —
+/// `anyhow::Error::backtrace` answers `&std::backtrace::Backtrace` and a caller
+/// writes neither word — and the reader used to refuse such a record for a method
+/// the program never spelled. The demand set now includes the shipped modules an
+/// image spells, so naming the item builds, and the third half below (the dependent
+/// writing the type itself) reaches the same answer by the other route. A record the
+/// image cannot spell *at all* — a tuple return — is still withheld and still
+/// refused by its shape: `an_item_the_image_withholds_is_refused_by_its_shape`.
 #[test]
-fn a_signature_the_dependent_does_not_demand_is_withheld_not_fatal() {
+fn a_signature_an_image_spells_demands_the_module_that_carries_it() {
     let dir = scratch("withheld-unspellable");
     compile_dependency(
         &dir,

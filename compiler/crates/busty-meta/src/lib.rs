@@ -48,6 +48,14 @@ pub const RUSTC_META_VERSION: &str = "1.99.0";
 /// Our image's magic, version included: a v1 image and a v2 image are different
 /// formats, and a reader that guessed would decode one as the other.
 ///
+/// `BUSTYMETA18` is the first whose image carries a public **`type` alias**
+/// (`alias` records: the path, the parameters with the default each declares,
+/// and the right-hand side as the same type spelling every other record uses).
+/// Until it an exported alias was a `withheld` row and nothing else, so
+/// `use anyhow::Result;` — the one name nearly every crate that returns a
+/// `Result` exports — was refused by name in a dependent. A v15 reader meets
+/// `alias` and answers [`MetaError::Record`], so the number is the difference
+/// between a version refusal and a rebuild, as every number before it.
 /// `BUSTYMETA17` adds the four declaration properties a dependent is judged
 /// against that a v16 image had no field for, in one bump because each costs every
 /// dependent a rebuild:
@@ -213,7 +221,7 @@ pub const RUSTC_META_VERSION: &str = "1.99.0";
 /// not what that image says. So a v3 image is refused by name ([`MetaError::Version`])
 /// and the driver turns that into "rebuild the dependency": the dependency is
 /// recompiled, and its new image carries the bodies.
-pub const MAGIC: &str = "BUSTYMETA17";
+pub const MAGIC: &str = "BUSTYMETA18";
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum MetaError {
@@ -868,6 +876,29 @@ pub struct MetaModule {
     pub path: String,
 }
 
+/// One public `type` alias: a name in the type namespace that stands for
+/// another type, with the parameters the declaration writes and the type its
+/// right-hand side names.
+///
+/// An alias is expanded where a dependent *names* it, so what has to cross is
+/// the type it expands to, spelled exactly like the type in a signature: a
+/// parameter is [`MetaTy::Param`] by its position, so
+/// `type Result<T, E = Error> = core::result::Result<T, E>` crosses as
+/// `Result<param:0,param:1>` with `Error` as the second position's default. An
+/// alias whose right-hand side names a type this image cannot spell is withheld
+/// by name like every other item.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MetaAlias {
+    /// The path a dependent spells: `Result`, `inner::Pair`.
+    pub path: String,
+    /// The parameters the declaration writes, in order: `None` for one that
+    /// declares no default, the default's own spelling otherwise. A lifetime is
+    /// an entry, because it occupies an argument position.
+    pub params: Vec<Option<MetaTy>>,
+    /// The type the right-hand side names.
+    pub rhs: MetaTy,
+}
+
 /// The shape a public item has that stopped the image from carrying it.
 ///
 /// The dependent's own diagnostic quotes this: an item the image withholds is
@@ -880,7 +911,10 @@ pub enum MetaShape {
     Generic,
     /// A signature or field naming a type the image has no spelling for.
     Unspellable,
-    /// A `type` alias: a name in the type namespace this image has no record for.
+    /// A `type` alias whose right-hand side names a type the image has no
+    /// spelling for. Since `BUSTYMETA18` the alias itself crosses as an `alias`
+    /// record, so this shape is the one left for a right-hand side the writer
+    /// could not write.
     TypeAlias,
     /// A `static`: a *place* rather than a value, so the constant record — which
     /// carries a folded value — is the wrong shape for it.
@@ -933,7 +967,9 @@ impl MetaShape {
             MetaShape::Unspellable => {
                 "of a shape this build's metadata image has no spelling for (a field or a signature names a type only its own crate can name)"
             }
-            MetaShape::TypeAlias => "a `type` alias, and this build's metadata image carries no aliases",
+            MetaShape::TypeAlias => {
+                "a `type` alias whose right-hand side names a type this build's metadata image cannot spell"
+            }
             MetaShape::Static => {
                 "a `static`, and this build's metadata image carries no statics: a dependent would have to read the storage the other crate owns"
             }
@@ -1225,6 +1261,9 @@ pub struct MetaIndex {
     pub assoc_consts: Vec<MetaAssocConst>,
     pub consts: Vec<MetaConst>,
     pub structs: Vec<MetaStruct>,
+    /// The public `type` aliases this image carries: a name in the type
+    /// namespace a dependent binds with a `use` and expands where it uses it.
+    pub aliases: Vec<MetaAlias>,
     pub modules: Vec<MetaModule>,
     pub traits: Vec<MetaTrait>,
     /// The public items this image withholds, by path, with the shape that
@@ -1278,6 +1317,11 @@ impl MetaIndex {
 
     pub fn structure(&self, path: &str) -> Option<&MetaStruct> {
         self.structs.iter().find(|structure| structure.path == path)
+    }
+
+    /// The alias `path` names, when the image carries it.
+    pub fn alias(&self, path: &str) -> Option<&MetaAlias> {
+        self.aliases.iter().find(|alias| alias.path == path)
     }
 
     pub fn module(&self, path: &str) -> Option<&MetaModule> {
@@ -1354,6 +1398,7 @@ impl Footprint for MetaIndex {
                 .map(|trait_item| 80 + trait_item.path.len() as u64 + trait_item.methods.iter().map(|name| 32 + name.len() as u64).sum::<u64>())
                 .sum::<u64>()
             + self.opaque.iter().map(|item| 72 + item.path.len() as u64).sum::<u64>()
+            + self.aliases.iter().map(|alias| 88 + alias.path.len() as u64).sum::<u64>()
             + self.macros.iter().map(|mac| 48 + mac.name.len() as u64 + mac.body.len() as u64).sum::<u64>()
             + self
                 .reexports
@@ -1546,6 +1591,28 @@ pub fn write_meta(index: &MetaIndex) -> Vec<u8> {
                 out.push('}');
             }
         }
+        out.push('\n');
+    }
+    for alias in &index.aliases {
+        out.push_str("alias\t");
+        out.push_str(&alias.path);
+        // The parameters, ahead of the right-hand side, in the encoding the
+        // `struct` and `trait` records use: `-` is one that declares no default,
+        // and the rest are the default's own spelling.
+        out.push('\t');
+        out.push_str(
+            &alias
+                .params
+                .iter()
+                .map(|param| match param {
+                    None => "-".to_owned(),
+                    Some(ty) => ty.encode(),
+                })
+                .collect::<Vec<String>>()
+                .join("|"),
+        );
+        out.push('\t');
+        out.push_str(&alias.rhs.encode());
         out.push('\n');
     }
     // The paths a dependent can pass *through*, before the items that live at
@@ -1859,6 +1926,26 @@ pub fn read_meta(bytes: &[u8]) -> Result<MetaIndex, MetaError> {
                     // the dependent's refusal has to name the shape, so guessing
                     // one would be a sentence about something else.
                     shape: MetaShape::decode(shape).ok_or_else(|| MetaError::Record(line.to_owned()))?,
+                });
+            }
+            Some("alias") => {
+                let path = parts.next().ok_or_else(|| MetaError::Record(line.to_owned()))?;
+                let params = match parts.next().unwrap_or("") {
+                    "" => Vec::new(),
+                    text => text
+                        .split('|')
+                        .map(|param| match param {
+                            "-" => Some(None),
+                            spelling => MetaTy::decode(spelling).map(Some),
+                        })
+                        .collect::<Option<Vec<Option<MetaTy>>>>()
+                        .ok_or_else(|| MetaError::Record(line.to_owned()))?,
+                };
+                let rhs = parts.next().ok_or_else(|| MetaError::Record(line.to_owned()))?;
+                index.aliases.push(MetaAlias {
+                    path: path.to_owned(),
+                    params,
+                    rhs: MetaTy::decode(rhs).ok_or_else(|| MetaError::Record(line.to_owned()))?,
                 });
             }
             Some("macro") => {
@@ -2404,6 +2491,11 @@ mod tests {
         index.opaque.push(MetaOpaque { path: "id".to_owned(), shape: MetaShape::Generic });
         index.opaque.push(MetaOpaque { path: "Holder".to_owned(), shape: MetaShape::Unspellable });
         index.opaque.push(MetaOpaque { path: "Id".to_owned(), shape: MetaShape::TypeAlias });
+        index.aliases.push(MetaAlias {
+            path: "Result".to_owned(),
+            params: vec![None, Some(MetaTy::Adt("de::Error".to_owned()))],
+            rhs: MetaTy::Result { ok: Box::new(MetaTy::Param(0)), err: Box::new(MetaTy::Param(1)) },
+        });
         index.macros.push(MetaMacro { name: "twice".to_owned(), body: "( () => { 7 } ; ( $e : expr ) => { $e * 2 } )".to_owned() });
         index.macros.push(MetaMacro { name: "withheld_body".to_owned(), body: String::new() });
         index.reexports.push(MetaReexport { path: "Point".to_owned(), target: "geo::Point".to_owned() });
@@ -2413,6 +2505,9 @@ mod tests {
         assert_eq!(read.withheld("id"), Some(MetaShape::Generic));
         assert_eq!(read.withheld("Holder"), Some(MetaShape::Unspellable));
         assert_eq!(read.withheld("Id"), Some(MetaShape::TypeAlias));
+        assert_eq!(read.alias("Result").map(|alias| alias.params.len()), Some(2));
+        assert_eq!(read.alias("Result").map(|alias| alias.rhs.encode()), Some("Result<param:0,param:1>".to_owned()));
+        assert_eq!(read.alias("id"), None);
         assert_eq!(read.withheld("Point"), None);
         assert!(read.exports_macro("twice"));
         assert!(!read.exports_macro("thrice"));

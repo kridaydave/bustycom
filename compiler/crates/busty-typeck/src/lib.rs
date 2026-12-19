@@ -2686,6 +2686,28 @@ fn mentions_open(ty: Ty, store: &Store, depth: usize) -> bool {
     }
 }
 
+/// Whether a type still names an *application* — a generic path whose arguments
+/// are written but which nothing has materialised into an instance yet — one level
+/// into the shapes a settled instantiation is built from. It is the second kind of
+/// "not settled": [`mentions_open`] answers for an inference variable, and an
+/// application is a type the checker has named but not yet turned into the
+/// instance it denotes.
+fn mentions_application(ty: Ty, store: &Store, depth: usize) -> bool {
+    if depth > 16 {
+        return false;
+    }
+    match ty {
+        Ty::App(_) | Ty::AppRef { .. } => true,
+        Ty::Option { elem } | Ty::Vec { elem } | Ty::Slice { elem, .. } | Ty::Array { elem, .. } | Ty::BoxSlice { elem } => mentions_application(elem.ty(store), store, depth + 1),
+        Ty::PrimRef { elem, .. } | Ty::OptRef { elem, .. } | Ty::RawPtr { elem, .. } => mentions_application(elem.ty(store), store, depth + 1),
+        Ty::Ptr(pointee) | Ty::Box(pointee) | Ty::BoxUnsized(pointee) | Ty::RefTo { pointee, .. } => {
+            store.pointees.get(pointee as usize).is_some_and(|target| mentions_application(*target, store, depth + 1))
+        }
+        Ty::Tuple(index) => store.tuple_of(index).is_some_and(|elements| elements.iter().any(|element| mentions_application(*element, store, depth + 1))),
+        _ => false,
+    }
+}
+
 /// Drop a body's first local — a closure's unused environment — and renumber
 /// every reference to a later one. A closure that captured nothing has no
 /// environment at all, and its shim therefore has one parameter fewer.
@@ -3715,17 +3737,20 @@ fn castable(from: Ty, to: Ty) -> bool {
         // change: it does not go to an integer (`*const dyn T as usize` is
         // E0606, the fat pointer has no one address), and it renames only to its
         // own object — `*const dyn A as *const dyn B` is E0606 because the table
-        // cannot be rewritten by a cast.
-        (Ty::RawPtr { elem: ElemTy::Dyn { .. }, .. }, Ty::Int(_)) => false,
+        // cannot be rewritten by a cast. Only the *borrowed* object spelling is
+        // that pointer: a pointer to an owning object (`addr_of!` of a
+        // `Box<dyn T>` place) points at a sized two-word value and is one word,
+        // so it casts like every other address.
+        (Ty::RawPtr { elem: ElemTy::Dyn { owned: false, .. }, .. }, Ty::Int(_)) => false,
         (
-            Ty::RawPtr { elem: ElemTy::Dyn { def: got, .. }, .. },
-            Ty::RawPtr { elem: ElemTy::Dyn { def: want, .. }, .. },
+            Ty::RawPtr { elem: ElemTy::Dyn { def: got, owned: false, .. }, .. },
+            Ty::RawPtr { elem: ElemTy::Dyn { def: want, owned: false, .. }, .. },
         ) => got == want,
         // An object value cast to an object pointer: `&dyn T as *const dyn T` is
         // one pair written twice, and it may shed mutability but never gain it.
         (
             Ty::Dyn { def: got, mutable: got_mut, owned: false, .. },
-            Ty::RawPtr { elem: ElemTy::Dyn { def: want, .. }, mutable: want_mut },
+            Ty::RawPtr { elem: ElemTy::Dyn { def: want, owned: false, .. }, mutable: want_mut },
         ) => got == want && (!want_mut || got_mut),
         (Ty::RawPtr { .. }, Ty::Int(_)) => true,
         (Ty::RawPtr { .. }, Ty::RawPtr { .. }) => true,
@@ -6887,8 +6912,21 @@ impl<'a> Checker<'a> {
                 // the pair was called two settled types and this refused a
                 // signature master answers.
                 let store = &*self.store;
-                let open = left_args.iter().chain(right_args.iter()).any(|arg| mentions_open(*arg, store, 0));
-                if !open {
+                // An argument that is still open, or still an *application*, is the
+                // argument that has to agree: `ErrorImpl<ManuallyDrop<E>>` is the
+                // instance a generic body's own substitution built and
+                // `ErrorImpl<ManuallyDrop<Box<dyn Error>>>` is the one the same
+                // application names once that argument materialises, and the two
+                // are one type. The walk below turns the second into the first
+                // through the `(Adt, App)` arm; the guard has to admit it to get
+                // there. An application is the second kind of unsettled for the
+                // same reason an inference variable is the first: nothing has
+                // materialised it yet.
+                let unsettled = left_args
+                    .iter()
+                    .chain(right_args.iter())
+                    .any(|arg| mentions_open(*arg, store, 0) || mentions_application(*arg, store, 0));
+                if !unsettled {
                     return None;
                 }
                 let mut joined = Vec::with_capacity(left_args.len());
@@ -17835,6 +17873,14 @@ self.is_place(base)
             return Err(());
         }
         let concrete = self.representative(concrete);
+        // An application whose arguments have all settled is the instantiation it
+        // names, and the table question is about that type: anyhow's
+        // `object_boxed::<BoxedError>` hands `Box<ErrorImpl<BoxedError>>` to this
+        // coercion from inside a generic body, so the pointee arrives as the app
+        // `ErrorImpl<BoxedError>` — no type a table can be built over — while the
+        // instantiation the app names has one. Settled here, beside the finaliser,
+        // which reads the app the same way before it builds the table.
+        let concrete = self.settle_app(concrete, span);
         // A type this build gives no table has no object to make: an open
         // parameter or an instantiation that never settled is not a type a table
         // can name, and rustc's own answer for it is E0277 rather than a shape
@@ -43040,7 +43086,7 @@ self.function_item_of(segments)
                         // A raw pointer to a trait object: an integer target
                         // loses the table, and another object's table is not
                         // something a cast can write. Both are E0606.
-                        (Ty::RawPtr { elem: ElemTy::Dyn { .. }, .. }, _) => (
+                        (Ty::RawPtr { elem: ElemTy::Dyn { owned: false, .. }, .. }, _) => (
                             Code::CAST_REF_TO_INT,
                             format!("casting `{}` as `{}` is invalid", self.shown(from), self.shown(to)),
                         ),
@@ -44167,15 +44213,21 @@ self.function_item_of(segments)
                 let elem = match referent {
                     Ty::PrimRef { elem, .. } => elem,
                     Ty::Ref { def, .. } => ElemTy::Adt(def),
-                    Ty::AppRef { app, .. } => match ElemTy::of(self.store, Ty::App(app)) {
-                        Some(elem) => elem,
-                        None => {
-                            refusal(self.diags, span, "`addr_of!` of a place whose type this build cannot name");
-                            return Err(());
+                    // An application is the instance it names once its arguments
+                    // are in hand, and the address walk reads a *place*: the
+                    // instance's field row is what says how wide its pointee is.
+                    Ty::AppRef { app, .. } => {
+                        let settled = self.settle_app(Ty::App(app), span);
+                        match ElemTy::of_place(self.store, settled) {
+                            Some(elem) => elem,
+                            None => {
+                                refusal(self.diags, span, "`addr_of!` of a place whose type this build cannot name");
+                                return Err(());
+                            }
                         }
-                    },
+                    }
                     Ty::RefTo { pointee, .. } => match self.store.pointee_of(pointee) {
-                        Some(ty) => match ElemTy::of(self.store, self.representative(ty)) {
+                        Some(ty) => match ElemTy::of_place(self.store, self.representative(ty)) {
                             Some(elem) => elem,
                             None => {
                                 refusal(
@@ -44191,7 +44243,7 @@ self.function_item_of(segments)
                             return Err(());
                         }
                     },
-                    other => match ElemTy::of(self.store, other) {
+                    other => match ElemTy::of_place(self.store, other) {
                         Some(elem) if !elem.is_open() => elem,
                         _ => {
                             refusal(

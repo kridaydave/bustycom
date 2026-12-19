@@ -94,7 +94,10 @@ pub(crate) fn ty(out: &mut String, item: &CodegenItem<'_>, ty: Ty) {
         // beside its table — because the second word is a vtable and not a
         // length, and reading one of the two spellings as the other addresses
         // the wrong word.
-        Ty::RawPtr { elem: ElemTy::Dyn { .. }, .. } => out.push_str("{ ptr, ptr }"),
+        // An object *type* as the pointee is the pair. A pointer to an *owning*
+        // object points at a sized two-word value and is one word, so the
+        // element's own `owned` word decides which spelling this is.
+        Ty::RawPtr { elem: ElemTy::Dyn { owned: false, .. }, .. } => out.push_str("{ ptr, ptr }"),
         Ty::RawPtr { .. } => out.push_str(fat_ref(item, ty).then_some("{ ptr, i64 }").unwrap_or("ptr")),
         Ty::PrimRef { .. } => out.push_str("ptr"),
         // `Option<&T>` is the reference itself, and `Option<&mut T>` the same: the
