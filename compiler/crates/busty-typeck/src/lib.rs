@@ -48491,7 +48491,27 @@ fn finalize_body(
     // returned borrow may have — read after the loop above has settled the local
     // types, because `&T` at an instantiation is `&i32` and that is the shape the
     // question is about.
-    ctx.param_refs = body.locals.iter().map(|local| local.param && is_reference(local.ty)).collect();
+    // A parameter whose type is a reference, **or is a declaration that carries a
+    // lifetime** (`struct Ref<'a, T>(PhantomData<&'a T>); fn f(r: Ref<Self>) ->
+    // &u32 { r.0 }`), is a source a returned borrow may come from: the lifetime the
+    // caller supplied is the one the answer takes, exactly as rustc has it. A
+    // parameter whose type has none (`u32`, `Vec<u32>`) is not.
+    ctx.param_refs = body
+        .locals
+        .iter()
+        .map(|local| {
+            local.param
+                && (is_reference(local.ty) || {
+                    // The declaration behind the parameter's type, with its
+                    // lifetime record — an instantiation names its template.
+                    let template = match ctx.res.shape_of(local.ty) {
+                        Some((def, _)) => def,
+                        None => return false,
+                    };
+                    ctx.res.lifetime_adts.contains(&template)
+                })
+        })
+        .collect();
     ctx.local_params = body.locals.iter().map(|local| local.param).collect();
     ctx.local_refs = body.locals.iter().map(|local| is_reference(local.ty)).collect();
     ctx.local_tys = body.locals.iter().map(|local| local.ty).collect();
