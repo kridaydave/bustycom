@@ -48,6 +48,16 @@ pub const RUSTC_META_VERSION: &str = "1.99.0";
 /// Our image's magic, version included: a v1 image and a v2 image are different
 /// formats, and a reader that guessed would decode one as the other.
 ///
+/// `BUSTYMETA20` is the first whose `fn` record carries the declaration's
+/// **type parameters** — one entry per parameter, in the order written — so a
+/// dependent can tell a generic function from a concrete one and check arity as
+/// rustc checks it. It is the record the side body file ([`BODY_MAGIC`]) pairs
+/// with: a `fn` whose body crossed carries its parameters and its signature
+/// (`param:0` …), and one whose body did not stayed `withheld … generic` exactly
+/// as before. A `BUSTYMETA19` reader meets the extra field where the parameter
+/// list is, which is why the number is the difference between a version refusal
+/// and a mangled signature, as every number before it.
+///
 /// `BUSTYMETA19` adds a record kind — `macro-reexport`, a **macro** a crate
 /// re-exported out of a shipped one: anyhow writes `pub use alloc::format;` and
 /// `pub use core::{concat, format_args, stringify};` in its `__private` module,
@@ -238,7 +248,7 @@ pub const RUSTC_META_VERSION: &str = "1.99.0";
 /// not what that image says. So a v3 image is refused by name ([`MetaError::Version`])
 /// and the driver turns that into "rebuild the dependency": the dependency is
 /// recompiled, and its new image carries the bodies.
-pub const MAGIC: &str = "BUSTYMETA19";
+pub const MAGIC: &str = "BUSTYMETA20";
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum MetaError {
@@ -530,6 +540,16 @@ pub struct MetaFn {
     /// `module::path::name`, no leading `crate`.
     pub path: String,
     pub symbol: String,
+    /// The **type parameters the declaration writes**, in order: `None` for one
+    /// that declares no default, `Some(ty)` for one that does. The count is what
+    /// an `E0107` asks, and it is the only field that says the item is generic at
+    /// all — a parameter that appears nowhere in the signature (`fn f<T>(a: i64)`)
+    /// leaves no `param:<pos>` behind for a reader to count.
+    ///
+    /// A generic function whose body crossed carries the declaration's parameters
+    /// here and its signature in `param:<pos>` form; one whose body did not is
+    /// `withheld` instead, exactly as it was before this version.
+    pub type_params: Vec<Option<MetaTy>>,
     pub params: Vec<MetaTy>,
     pub ret: MetaTy,
     /// Whether the declaration was written `unsafe fn`. A call to one needs an
@@ -1479,6 +1499,22 @@ pub fn write_meta(index: &MetaIndex) -> Vec<u8> {
         out.push_str(&function.path);
         out.push('\t');
         out.push_str(&function.symbol);
+        // The declaration's own parameters, before the signature that names them:
+        // `-` is one that declares no default and the rest are the default's own
+        // spelling, the same field a `struct` and a `trait` record carry. A
+        // function with none writes the field empty.
+        out.push('\t');
+        out.push_str(
+            &function
+                .type_params
+                .iter()
+                .map(|param| match param {
+                    None => "-".to_owned(),
+                    Some(ty) => ty.encode(),
+                })
+                .collect::<Vec<String>>()
+                .join("|"),
+        );
         out.push('\t');
         out.push_str(&function.params.iter().map(MetaTy::encode).collect::<Vec<_>>().join(","));
         out.push('\t');
@@ -1793,6 +1829,18 @@ pub fn read_meta(bytes: &[u8]) -> Result<MetaIndex, MetaError> {
             Some("fn") => {
                 let path = parts.next().ok_or_else(|| MetaError::Record(line.to_owned()))?;
                 let symbol = parts.next().ok_or_else(|| MetaError::Record(line.to_owned()))?;
+                // The declaration's parameters. Absent and empty are one record: a
+                // function with none writes the field empty.
+                let type_params = match parts.next().unwrap_or("") {
+                    "" => Vec::new(),
+                    text => text
+                        .split('|')
+                        .map(|param| match param {
+                            "-" => Ok(None),
+                            ty => MetaTy::decode(ty).map(Some).ok_or(MetaError::Record(line.to_owned())),
+                        })
+                        .collect::<Result<Vec<Option<MetaTy>>, MetaError>>()?,
+                };
                 let params = parts.next().unwrap_or("");
                 let ret = parts.next().ok_or_else(|| MetaError::Record(line.to_owned()))?;
                 let params = match params.is_empty() {
@@ -1802,6 +1850,7 @@ pub fn read_meta(bytes: &[u8]) -> Result<MetaIndex, MetaError> {
                 index.fns.push(MetaFn {
                     path: path.to_owned(),
                     symbol: symbol.to_owned(),
+                    type_params,
                     params,
                     ret: MetaTy::decode(ret).ok_or_else(|| MetaError::Record(line.to_owned()))?,
                     unsafety: read_safety(parts.next(), line)?,
@@ -2174,14 +2223,252 @@ fn read_variant(text: &str) -> Option<MetaVariant> {
     Some(variant)
 }
 
+// -------------------------------------------------------------- the body file
+
+/// The magic of the **side body file**, which is a different format from the image
+/// and lives beside it (`lib<stem>.bmeta` next to `lib<stem>.rmeta`).
+///
+/// A body is not a record the image carries, and the reason is the one the 10x
+/// peak-memory block gives: an image is read by **every** dependent that links the
+/// crate, so a body in the image is paid for by dependents that never instantiate
+/// it. A side file is read only when a crate instantiates a template it names, so a
+/// crate with a hundred generic items costs nothing until one of them is called.
+///
+/// The format is a symbolic body: types are [`MetaTy`] (`param:<pos>` for one the
+/// declaration's own parameters fill), places are local indices, and the only
+/// statements this version spells are a whole-local move or copy and a return of
+/// one. Everything else is `withheld` **by name and by reason** — never silently
+/// dropped, because a body that lost a statement would compile a shorter function
+/// than the library wrote and print something rustc does not.
+pub const BODY_MAGIC: &str = "BUSTYBODY1";
+
+/// One generic item's body, as much of it as this format spells.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CarriedBody {
+    /// The path the image publishes the item under, `module::path::name`.
+    pub path: String,
+    /// How many parameters the item declares, which is also how many leading
+    /// [`CarriedBody::locals`] entries are parameters.
+    pub params: u32,
+    pub ret: MetaTy,
+    /// One entry per local, in index order, parameters first.
+    pub locals: Vec<MetaTy>,
+    /// The straight-line statements of the body's one block.
+    pub ops: Vec<BodyOp>,
+    /// What the body returns: `None` is `()`.
+    pub ret_value: Option<BodyOp>,
+}
+
+/// One operation a carried body spells: a value moved or copied from a local into
+/// a local, and the return's own operand in the same shape.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BodyOp {
+    Copy { to: u32, from: u32 },
+    Move { to: u32, from: u32 },
+}
+
+/// A generic item whose body the declaring crate could not carry, and why. A
+/// dependent that instantiates one is refused by name and by reason instead of
+/// being handed a body the library never checked.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WithheldBody {
+    pub path: String,
+    pub why: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BodyFile {
+    pub bodies: Vec<CarriedBody>,
+    pub withheld: Vec<WithheldBody>,
+}
+
+impl BodyFile {
+    pub fn body(&self, path: &str) -> Option<&CarriedBody> {
+        self.bodies.iter().find(|body| body.path == path)
+    }
+
+    pub fn withheld(&self, path: &str) -> Option<&WithheldBody> {
+        self.withheld.iter().find(|item| item.path == path)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.bodies.is_empty() && self.withheld.is_empty()
+    }
+}
+
+pub fn write_bodies(file: &BodyFile) -> Vec<u8> {
+    let mut out = String::new();
+    out.push_str(BODY_MAGIC);
+    out.push('\n');
+    for item in &file.withheld {
+        out.push_str("withheld\t");
+        out.push_str(&item.path);
+        out.push('\t');
+        out.push_str(&item.why.replace('\t', " ").replace('\n', " "));
+        out.push('\n');
+    }
+    for body in &file.bodies {
+        out.push_str("body\t");
+        out.push_str(&body.path);
+        out.push('\t');
+        out.push_str(&body.params.to_string());
+        out.push('\t');
+        out.push_str(&body.ret.encode());
+        out.push('\n');
+        for local in &body.locals {
+            out.push_str("local\t");
+            out.push_str(&local.encode());
+            out.push('\n');
+        }
+        for op in &body.ops {
+            out.push_str(match op {
+                BodyOp::Copy { .. } => "copy\t",
+                BodyOp::Move { .. } => "move\t",
+            });
+            out.push_str(&op_to(op).to_string());
+            out.push('\t');
+            out.push_str(&op_from(op).to_string());
+            out.push('\n');
+        }
+        match body.ret_value {
+            None => out.push_str("return\t-\n"),
+            Some(op) => {
+                out.push_str("return\t");
+                out.push_str(match op {
+                    BodyOp::Copy { .. } => "copy",
+                    BodyOp::Move { .. } => "move",
+                });
+                out.push('\t');
+                out.push_str(&op_from(&op).to_string());
+                out.push('\n');
+            }
+        }
+    }
+    out.into_bytes()
+}
+
+fn op_to(op: &BodyOp) -> u32 {
+    match op {
+        BodyOp::Copy { to, .. } | BodyOp::Move { to, .. } => *to,
+    }
+}
+
+fn op_from(op: &BodyOp) -> u32 {
+    match op {
+        BodyOp::Copy { from, .. } | BodyOp::Move { from, .. } => *from,
+    }
+}
+
+pub fn read_bodies(bytes: &[u8]) -> Result<BodyFile, MetaError> {
+    let text = std::str::from_utf8(bytes).map_err(|_| MetaError::Corrupt)?;
+    let mut lines = text.lines();
+    if lines.next() != Some(BODY_MAGIC) {
+        return Err(MetaError::Corrupt);
+    }
+    let mut file = BodyFile::default();
+    for line in lines {
+        if line.is_empty() {
+            continue;
+        }
+        let mut parts = line.split('\t');
+        match parts.next() {
+            Some("withheld") => {
+                let path = parts.next().ok_or_else(|| MetaError::Record(line.to_owned()))?;
+                let why = parts.next().unwrap_or("").to_owned();
+                file.withheld.push(WithheldBody { path: path.to_owned(), why });
+            }
+            Some("body") => {
+                let path = parts.next().ok_or_else(|| MetaError::Record(line.to_owned()))?;
+                let params = parts
+                    .next()
+                    .and_then(|text| text.parse::<u32>().ok())
+                    .ok_or_else(|| MetaError::Record(line.to_owned()))?;
+                let ret = MetaTy::decode(parts.next().unwrap_or("")).ok_or_else(|| MetaError::Record(line.to_owned()))?;
+                file.bodies.push(CarriedBody { path: path.to_owned(), params, ret, locals: Vec::new(), ops: Vec::new(), ret_value: None });
+            }
+            Some("local") => {
+                let body = file.bodies.last_mut().ok_or_else(|| MetaError::Record(line.to_owned()))?;
+                let ty = MetaTy::decode(parts.next().unwrap_or("")).ok_or_else(|| MetaError::Record(line.to_owned()))?;
+                body.locals.push(ty);
+            }
+            Some("copy") | Some("move") => {
+                let copy = line.starts_with("copy");
+                let to = parts
+                    .next()
+                    .and_then(|text| text.parse::<u32>().ok())
+                    .ok_or_else(|| MetaError::Record(line.to_owned()))?;
+                let from = parts
+                    .next()
+                    .and_then(|text| text.parse::<u32>().ok())
+                    .ok_or_else(|| MetaError::Record(line.to_owned()))?;
+                let body = file.bodies.last_mut().ok_or_else(|| MetaError::Record(line.to_owned()))?;
+                body.ops.push(match copy {
+                    true => BodyOp::Copy { to, from },
+                    false => BodyOp::Move { to, from },
+                });
+            }
+            Some("return") => {
+                let body = file.bodies.last_mut().ok_or_else(|| MetaError::Record(line.to_owned()))?;
+                let kind = parts.next().unwrap_or("-");
+                body.ret_value = match kind {
+                    "-" => None,
+                    "copy" | "move" => {
+                        let from = parts
+                            .next()
+                            .and_then(|text| text.parse::<u32>().ok())
+                            .ok_or_else(|| MetaError::Record(line.to_owned()))?;
+                        // The target of a return operand is the frame's own value,
+                        // so its index is whatever the reader gives it: the shape
+                        // records only where the value comes from.
+                        match kind {
+                            "copy" => Some(BodyOp::Copy { to: 0, from }),
+                            _ => Some(BodyOp::Move { to: 0, from }),
+                        }
+                    }
+                    _ => return Err(MetaError::Record(line.to_owned())),
+                };
+            }
+            Some(_) => return Err(MetaError::Record(line.to_owned())),
+            None => {}
+        }
+    }
+    Ok(file)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The side body file round-trips: a carried body keeps its path, its parameter
+    /// list, its locals and its operations, and a withheld one keeps its reason —
+    /// because a dependent that reads a body it cannot run, or one that cannot read a
+    /// body it can, is a refusal that names the wrong thing.
+    #[test]
+    fn a_carried_body_round_trips_through_the_side_file() {
+        let body = CarriedBody {
+            path: "ident".to_owned(),
+            params: 1,
+            ret: MetaTy::Param(0),
+            locals: vec![MetaTy::Param(0)],
+            ops: Vec::new(),
+            ret_value: Some(BodyOp::Copy { to: 0, from: 0 }),
+        };
+        let file = BodyFile {
+            bodies: vec![body.clone()],
+            withheld: vec![WithheldBody { path: "make_pair".to_owned(), why: "a tuple".to_owned() }],
+        };
+        let read = read_bodies(&write_bodies(&file)).expect("round trip");
+        assert_eq!(read.bodies, vec![body]);
+        assert_eq!(read.withheld("make_pair").expect("carried").why, "a tuple");
+        assert!(read.body("ident").is_some());
+        assert!(read.body("make_pair").is_none());
+    }
 
     fn function(path: &str) -> MetaFn {
         MetaFn {
             path: path.to_owned(),
             symbol: "busty_dep_4".to_owned(),
+            type_params: Vec::new(),
             params: vec![MetaTy::Primitive("i64".to_owned()), MetaTy::Str, MetaTy::Slice { elem: Box::new(MetaTy::Primitive("u8".to_owned())), mutable: true }],
             ret: MetaTy::Adt("Point".to_owned()),
             unsafety: true,

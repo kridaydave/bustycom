@@ -6463,6 +6463,13 @@ pub struct Session {
     pub crate_files: Vec<busty_span::FileId>,
     /// Bodies that went through the item pass.
     pub items_checked: u32,
+    /// The generic items whose bodies this crate carries for dependents, encoded
+    /// during the item pass — where the bodies, the source text and the expansion
+    /// are still alive — so that the metadata step writes them beside the image
+    /// instead of the image itself. Empty for a crate with no generic public
+    /// functions, and for one whose generic bodies did not fit this format's
+    /// vocabulary: those are named in the file's `withheld` rows.
+    pub carried: busty_meta::BodyFile,
     /// Objects the backend produced.
     pub objects: u32,
     /// Every object file this run wrote, so a failed build can take them back:
@@ -6691,6 +6698,7 @@ impl Session {
             prelude_file: None,
             core_file: None,
             ablate_prelude: std::env::var_os("BUSTY_ABLATE_PRELUDE").is_some(),
+            carried: busty_meta::BodyFile::default(),
             crate_files: Vec::new(),
             items_checked: 0,
             objects: 0,
@@ -7795,7 +7803,7 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
         if (from_prelude && !drop_of_a_floor_type) || resolution.builtins.methods.contains_key(&owner) {
             continue;
         }
-        let job = Job { instance: owner, template: owner, body, args: Vec::new(), chain: Vec::new() };
+        let job = Job { instance: owner, template: owner, body: Some(body), args: Vec::new(), chain: Vec::new() };
         match resolution.opaque_of(owner) {
             Some(_) => opaque_work.push_back(job),
             None => work.push_back(job),
@@ -7896,232 +7904,273 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
         // for the compile. An eager body (a macro's, a derive's, a `const fn`
         // materialised for its evaluator) is taken out of its slot, or cloned
         // for a template, exactly as bodies were before spans existed.
-        // The parameter names lowering carried: read before the body is taken,
-        // because a body taken out of its slot takes them with it.
-        let Some((params, deferred, scope)) = s
-            .bodies
-            .get(job.body as usize)
-            .and_then(|slot| slot.as_ref())
-            .map(|lowered| (lowered.params.clone(), lowered.span, lowered.scope.clone()))
-        else {
-            s.diags.error(
-                Code::NOT_BUILT,
-                Span::DUMMY,
-                format!("body {} was lowered and has no statement tree: lowering and the body table disagree", job.body),
-            );
-            return finish(s, inv, input_path.as_deref());
-        };
-        // Whether this attempt *took* the body's tree out of its slot: a taken
-        // tree has no second attempt to read, so a body whose tree was taken
-        // cannot be set aside and rechecked below.
-        let mut body_taken = false;
-        let ast = match deferred {
-            Some(span) => {
-                // The text behind a span is parsed once per body while a burst of
-                // instantiations needs it, not once per instantiation: see
-                // [`BodyCache`]. A miss is the only read of the source, so the
-                // copy of the body's bytes is inside it.
-                if body_cache.get(job.body).is_none() {
-                    let Some(src) = s.sources.get(span.file).map(|file| file.src[span.lo as usize..span.hi as usize].to_owned()) else {
-                        s.diags.error(Code::NOT_BUILT, Span::DUMMY, format!("body {} names a file the session does not hold", job.body));
-                        return finish(s, inv, input_path.as_deref());
-                    };
-                    let body = match parse_deferred_body(span.file, &src, span.lo, &s.cfgs, &mut s.diags) {
-                        Some(body) => body,
-                        // The refusal is already the diagnostic: the body parser
-                        // named the program's own syntax at the byte that failed,
-                        // and a second error blaming the item pass would be this
-                        // compiler reporting its own reading of text it has the
-                        // span of.
-                        None => return finish(s, inv, input_path.as_deref()),
-                    };
-                    body_cache.insert(job.body, body);
-                }
-                let body = body_cache.get(job.body).expect("the body was parsed above");
-                // The body's macros expand here, under the scope of the item
-                // that wrote them — the expansion the crate-wide pass used to
-                // do while every tree was resident.
-                s.expansion.set_scope(scope);
-                // A deferred body was re-read from a real file, whose directory the
-                // engine already holds by `FileId`; nothing was spliced.
-                s.expansion.set_item_dir(None);
-                match s.expansion.expand_body(body, &mut s.diags) {
-                    Some(expanded) => expanded,
-                    None => return finish(s, inv, input_path.as_deref()),
-                }
-            }
-            // While an opaque type is unsettled a body may be rechecked (see
-            // the retry at its check below), so its eager tree is cloned
-            // rather than taken: a taken tree has no second attempt to read.
-            None => match job.args.is_empty() && !resolution.has_unsettled_opaque() {
-                true => {
-                    body_taken = true;
-                    match s.bodies.get_mut(job.body as usize).and_then(|slot| slot.take()) {
-                    Some(lowered) => lowered.ast,
-                    None => {
-                        s.diags.error(
-                            Code::NOT_BUILT,
-                            Span::DUMMY,
-                            format!("body {} was lowered and has no statement tree: lowering and the body table disagree", job.body),
-                        );
-                        return finish(s, inv, input_path.as_deref());
-                    }
-                    }
-                }
-                false => match s.bodies.get(job.body as usize).and_then(|slot| slot.as_ref()) {
-                    Some(lowered) => lowered.ast.clone(),
-                    None => {
-                        s.diags.error(
-                            Code::NOT_BUILT,
-                            Span::DUMMY,
-                            format!("body {} was lowered and has no statement tree: lowering and the body table disagree", job.body),
-                        );
-                        return finish(s, inv, input_path.as_deref());
-                    }
-                },
-            },
-        };
-        let self_ty = match resolution.self_ty_of_method(job.template) {
-            Some(template_ty) => resolution.subst_ty(&mut s.store, template_ty, &job.args),
-            None => None,
-        };
-        resolution.chain = job.chain.clone();
-        // A body that comes back unbuilt *without* a diagnostic is the worst
-        // outcome this compiler can produce: `finish` reports no error, the crate
-        // "succeeds", and the object it writes is missing that function's code — a
-        // program that prints nothing rather than one that fails. Every `None` in
-        // the checker is meant to have said why, so a silent one is this build's own
-        // defect and is reported as one here rather than discovered at run time.
-        let diagnosed_before = s.diags.errors();
-        // While an opaque return is unsettled, this attempt's diagnostics go
-        // to a scratch bag: a body that met an unsettled opaque is set aside
-        // and rechecked once its owner settles, and the first attempt's
-        // errors (against a type that was not named yet) must not survive
-        // into the build that the retry decides.
-        // While an opaque return is unsettled, this attempt's diagnostics go
-        // to a scratch bag: a body that met an unsettled opaque is set aside
-        // and rechecked once its owner settles, and the first attempt's
-        // errors (against a type that was not named yet) must not survive
-        // into the build that the retry decides. The bag is swapped whatever
-        // this body turns out to meet, because whether it met one is only
-        // known after the check has run.
-        let mut saved_diags = std::mem::replace(&mut s.diags, Diags::new());
-        // A call that answered an opaque `impl Trait` nobody has settled yet is
-        // the one meeting an unify does not see: the method, the field or the
-        // `for` loop over the return is judged against a type the checker
-        // cannot name, and the attempt's errors say "no method named … for
-        // `impl Trait`". The instantiation that settles it was queued by this
-        // attempt, so the body is set aside exactly as the unify case is.
-        let opaque_waits_before = resolution.opaque_waiting;
-        let checked = check_body(
-            &mut s.store,
-            &mut resolution,
-            &ast,
-            &params,
-            job.body,
-            &job.args,
-            self_ty,
-            &mut s.diags,
-            inv.lints,
-            &refused_consts,
-            &[s.prelude_file, s.core_file].into_iter().flatten().collect::<Vec<_>>(),
-        );
-        {
-            let attempt_diags = std::mem::replace(&mut s.diags, std::mem::take(&mut saved_diags));
-            let attempts = opaque_attempts.get(&job.instance).copied().unwrap_or(0);
-            let met_unsettled = !body_taken
-                && (checked.as_ref().is_some_and(|checked| checked.opaque_needed)
-                    || resolution.opaque_waiting != opaque_waits_before);
-            if met_unsettled && attempts < 8 {
-                opaque_attempts.insert(job.instance, attempts + 1);
-                // The instantiations this attempt asked for join the list first:
-                // one of them is the body that settles the opaque this attempt
-                // could not read, so it has to run before this body is checked
-                // again — otherwise the retry meets the same unnamed type.
-                if !queue_instances(s, &mut resolution, &body_of, &mut work) {
+        // Where this body's MIR comes from. A **local** body is the crate's own
+        // tree, re-read from its span and checked with the instantiation's
+        // arguments. An **imported** one is a generic template the declaring crate
+        // carried in its side file: the dependency already checked and borrow-checked
+        // it, so there is no tree here to check — this crate substitutes the
+        // arguments into its locals and emits the object under its own symbol.
+        let (mut mir, mut closure_bodies) = match job.body {
+            None => {
+                let Some(imported) = resolution.foreign_bodies.get(&job.template).cloned() else {
+                    s.diags.error(
+                        Code::NOT_BUILT,
+                        Span::DUMMY,
+                        format!(
+                            "the instantiation of def {} (`{}`) has no body: the side file that named it carries none",
+                            job.template,
+                            s.store.def_name(job.template).unwrap_or("?"),
+                        ),
+                    );
                     return finish(s, inv, input_path.as_deref());
+                };
+                resolution.chain = job.chain.clone();
+                let Some(mir) = crate::carry::instantiate(&mut s.store, &mut resolution, &imported, &job.args, job.instance) else {
+                    s.diags.error(
+                        Code::UNSUPPORTED,
+                        Span::DUMMY,
+                        format!(
+                            "`{}` is a generic item of a dependency whose carried body leaves a value behind that this build cannot release across a crate boundary, so this instantiation is not implemented",
+                            s.store.def_name(job.template).unwrap_or("?"),
+                        ),
+                    );
+                    return finish(s, inv, input_path.as_deref());
+                };
+                if position == 0 {
+                    s.stamps.stamp(Phase::Typeck, &s.store, &s.preludes());
+                    s.stamps.stamp(Phase::Mir, &s.store, &s.preludes());
+                    s.stamps.stamp(Phase::BorrowCheck, &s.store, &s.preludes());
                 }
-                work.push_back(job);
-                continue;
+                (mir, Vec::new())
             }
-            // `saved_diags` was emptied by the `take` above, whose contents are
-            // `s.diags` now; the bag to keep is that one, with this attempt's
-            // errors on top. Reading `saved_diags` here kept nothing, so every
-            // diagnostic an attempt raised before the swap — a `static`'s
-            // overflow folded while a body read it — was dropped in silence.
-            let mut restored = std::mem::take(&mut s.diags);
-            for diag in attempt_diags.items() {
-                restored.push(diag.clone());
-            }
-            s.diags = restored;
-        }
-        let Some(mut checked) = checked else {
-            // Only a crate that was clean: a checker that returned nothing after an
-            // earlier error already failed the build, and its silence is that
-            // failure's consequence rather than a body lost from a build that
-            // otherwise succeeded.
-            // Unreachable from a program. A checker that answers `None` has pushed
-            // the diagnostic that made it stop; the one shape that reached this —
-            // an annotation naming a type whose declaration has no layout,
-            // `let w: Option<Wrap<&dyn E>> = None` — resolved to `None` with
-            // nothing said, and resolution refuses that written type now. The guard
-            // stays so a silent `None` from a future path cannot read as a body
-            // that was merely dropped.
-            if diagnosed_before == 0 && s.diags.errors() == 0 {
+            Some(local_body) => {
+            let Some((params, deferred, scope)) = s
+                .bodies
+                .get(local_body as usize)
+                .and_then(|slot| slot.as_ref())
+                .map(|lowered| (lowered.params.clone(), lowered.span, lowered.scope.clone()))
+            else {
                 s.diags.error(
                     Code::NOT_BUILT,
                     Span::DUMMY,
-                    format!(
-                        "the body of def {} (`{}`) was dropped with no diagnostic: the checker returned nothing and said nothing",
-                        job.template,
-                        s.store.def_name(job.template).unwrap_or("?"),
-                    ),
+                    format!("body {} was lowered and has no statement tree: lowering and the body table disagree", local_body),
                 );
-            }
-            return finish(s, inv, input_path.as_deref());
-        };
-        drop(ast);
-        if position == 0 {
-            s.stamps.stamp(Phase::Typeck, &s.store, &s.preludes());
-        }
-        // The instantiations this body asked for join the work list: the checker
-        // created one clone def per (template, arguments) tuple and left its body
-        // for this pass, so a call from a call is monomorphised the same way.
-        if !queue_instances(s, &mut resolution, &body_of, &mut work) {
-            return finish(s, inv, input_path.as_deref());
-        }
-        let Some(mut mir) = busty_mir::build(&s.store, &resolution, &checked, job.body, &mut s.diags) else {
-            return finish(s, inv, input_path.as_deref());
-        };
-        if position == 0 {
-            s.stamps.stamp(Phase::Mir, &s.store, &s.preludes());
-        }
-        if !busty_mir::borrow_check(&mut mir, &mut s.diags) {
-            return finish(s, inv, input_path.as_deref());
-        }
-        s.resolve_panic_sites(&mut mir);
-        if position == 0 {
-            s.stamps.stamp(Phase::BorrowCheck, &s.store, &s.preludes());
-        }
-        // A closure's body is a body of its own: its MIR is built and checked here,
-        // before the `--emit` question is asked, so `--emit=metadata` — the mode
-        // `cargo check` uses — sees the same structural audit a linked build does.
-        let mut closure_bodies: Vec<(busty_typeck::CheckedBody, busty_mir::MirBody)> = Vec::new();
-        let mut closure_queue: std::collections::VecDeque<busty_typeck::CheckedBody> =
-            std::mem::take(&mut checked.closures).into();
-        while let Some(mut closure) = closure_queue.pop_front() {
-            for inner in std::mem::take(&mut closure.closures) {
-                closure_queue.push_back(inner);
-            }
-            let Some(mut closure_mir) = busty_mir::build(&s.store, &resolution, &closure, closure.body, &mut s.diags) else {
                 return finish(s, inv, input_path.as_deref());
             };
-            if !busty_mir::borrow_check(&mut closure_mir, &mut s.diags) {
+            // Whether this attempt *took* the body's tree out of its slot: a taken
+            // tree has no second attempt to read, so a body whose tree was taken
+            // cannot be set aside and rechecked below.
+            let mut body_taken = false;
+            let ast = match deferred {
+                Some(span) => {
+                    // The text behind a span is parsed once per body while a burst of
+                    // instantiations needs it, not once per instantiation: see
+                    // [`BodyCache`]. A miss is the only read of the source, so the
+                    // copy of the body's bytes is inside it.
+                    if body_cache.get(local_body).is_none() {
+                        let Some(src) = s.sources.get(span.file).map(|file| file.src[span.lo as usize..span.hi as usize].to_owned()) else {
+                            s.diags.error(Code::NOT_BUILT, Span::DUMMY, format!("body {} names a file the session does not hold", local_body));
+                            return finish(s, inv, input_path.as_deref());
+                        };
+                        let body = match parse_deferred_body(span.file, &src, span.lo, &s.cfgs, &mut s.diags) {
+                            Some(body) => body,
+                            // The refusal is already the diagnostic: the body parser
+                            // named the program's own syntax at the byte that failed,
+                            // and a second error blaming the item pass would be this
+                            // compiler reporting its own reading of text it has the
+                            // span of.
+                            None => return finish(s, inv, input_path.as_deref()),
+                        };
+                        body_cache.insert(local_body, body);
+                    }
+                    let body = body_cache.get(local_body).expect("the body was parsed above");
+                    // The body's macros expand here, under the scope of the item
+                    // that wrote them — the expansion the crate-wide pass used to
+                    // do while every tree was resident.
+                    s.expansion.set_scope(scope);
+                    // A deferred body was re-read from a real file, whose directory the
+                    // engine already holds by `FileId`; nothing was spliced.
+                    s.expansion.set_item_dir(None);
+                    match s.expansion.expand_body(body, &mut s.diags) {
+                        Some(expanded) => expanded,
+                        None => return finish(s, inv, input_path.as_deref()),
+                    }
+                }
+                // While an opaque type is unsettled a body may be rechecked (see
+                // the retry at its check below), so its eager tree is cloned
+                // rather than taken: a taken tree has no second attempt to read.
+                None => match job.args.is_empty() && !resolution.has_unsettled_opaque() {
+                    true => {
+                        body_taken = true;
+                        match s.bodies.get_mut(local_body as usize).and_then(|slot| slot.take()) {
+                        Some(lowered) => lowered.ast,
+                        None => {
+                            s.diags.error(
+                                Code::NOT_BUILT,
+                                Span::DUMMY,
+                                format!("body {} was lowered and has no statement tree: lowering and the body table disagree", local_body),
+                            );
+                            return finish(s, inv, input_path.as_deref());
+                        }
+                        }
+                    }
+                    false => match s.bodies.get(local_body as usize).and_then(|slot| slot.as_ref()) {
+                        Some(lowered) => lowered.ast.clone(),
+                        None => {
+                            s.diags.error(
+                                Code::NOT_BUILT,
+                                Span::DUMMY,
+                                format!("body {} was lowered and has no statement tree: lowering and the body table disagree", local_body),
+                            );
+                            return finish(s, inv, input_path.as_deref());
+                        }
+                    },
+                },
+            };
+            let self_ty = match resolution.self_ty_of_method(job.template) {
+                Some(template_ty) => resolution.subst_ty(&mut s.store, template_ty, &job.args),
+                None => None,
+            };
+            resolution.chain = job.chain.clone();
+            // A body that comes back unbuilt *without* a diagnostic is the worst
+            // outcome this compiler can produce: `finish` reports no error, the crate
+            // "succeeds", and the object it writes is missing that function's code — a
+            // program that prints nothing rather than one that fails. Every `None` in
+            // the checker is meant to have said why, so a silent one is this build's own
+            // defect and is reported as one here rather than discovered at run time.
+            let diagnosed_before = s.diags.errors();
+            // While an opaque return is unsettled, this attempt's diagnostics go
+            // to a scratch bag: a body that met an unsettled opaque is set aside
+            // and rechecked once its owner settles, and the first attempt's
+            // errors (against a type that was not named yet) must not survive
+            // into the build that the retry decides.
+            // While an opaque return is unsettled, this attempt's diagnostics go
+            // to a scratch bag: a body that met an unsettled opaque is set aside
+            // and rechecked once its owner settles, and the first attempt's
+            // errors (against a type that was not named yet) must not survive
+            // into the build that the retry decides. The bag is swapped whatever
+            // this body turns out to meet, because whether it met one is only
+            // known after the check has run.
+            let mut saved_diags = std::mem::replace(&mut s.diags, Diags::new());
+            // A call that answered an opaque `impl Trait` nobody has settled yet is
+            // the one meeting an unify does not see: the method, the field or the
+            // `for` loop over the return is judged against a type the checker
+            // cannot name, and the attempt's errors say "no method named … for
+            // `impl Trait`". The instantiation that settles it was queued by this
+            // attempt, so the body is set aside exactly as the unify case is.
+            let opaque_waits_before = resolution.opaque_waiting;
+            let checked = check_body(
+                &mut s.store,
+                &mut resolution,
+                &ast,
+                &params,
+                local_body,
+                &job.args,
+                self_ty,
+                &mut s.diags,
+                inv.lints,
+                &refused_consts,
+                &[s.prelude_file, s.core_file].into_iter().flatten().collect::<Vec<_>>(),
+            );
+            {
+                let attempt_diags = std::mem::replace(&mut s.diags, std::mem::take(&mut saved_diags));
+                let attempts = opaque_attempts.get(&job.instance).copied().unwrap_or(0);
+                let met_unsettled = !body_taken
+                    && (checked.as_ref().is_some_and(|checked| checked.opaque_needed)
+                        || resolution.opaque_waiting != opaque_waits_before);
+                if met_unsettled && attempts < 8 {
+                    opaque_attempts.insert(job.instance, attempts + 1);
+                    // The instantiations this attempt asked for join the list first:
+                    // one of them is the body that settles the opaque this attempt
+                    // could not read, so it has to run before this body is checked
+                    // again — otherwise the retry meets the same unnamed type.
+                    if !queue_instances(s, &mut resolution, &body_of, &mut work) {
+                        return finish(s, inv, input_path.as_deref());
+                    }
+                    work.push_back(job);
+                    continue;
+                }
+                // `saved_diags` was emptied by the `take` above, whose contents are
+                // `s.diags` now; the bag to keep is that one, with this attempt's
+                // errors on top. Reading `saved_diags` here kept nothing, so every
+                // diagnostic an attempt raised before the swap — a `static`'s
+                // overflow folded while a body read it — was dropped in silence.
+                let mut restored = std::mem::take(&mut s.diags);
+                for diag in attempt_diags.items() {
+                    restored.push(diag.clone());
+                }
+                s.diags = restored;
+            }
+            let Some(mut checked) = checked else {
+                // Only a crate that was clean: a checker that returned nothing after an
+                // earlier error already failed the build, and its silence is that
+                // failure's consequence rather than a body lost from a build that
+                // otherwise succeeded.
+                // Unreachable from a program. A checker that answers `None` has pushed
+                // the diagnostic that made it stop; the one shape that reached this —
+                // an annotation naming a type whose declaration has no layout,
+                // `let w: Option<Wrap<&dyn E>> = None` — resolved to `None` with
+                // nothing said, and resolution refuses that written type now. The guard
+                // stays so a silent `None` from a future path cannot read as a body
+                // that was merely dropped.
+                if diagnosed_before == 0 && s.diags.errors() == 0 {
+                    s.diags.error(
+                        Code::NOT_BUILT,
+                        Span::DUMMY,
+                        format!(
+                            "the body of def {} (`{}`) was dropped with no diagnostic: the checker returned nothing and said nothing",
+                            job.template,
+                            s.store.def_name(job.template).unwrap_or("?"),
+                        ),
+                    );
+                }
+                return finish(s, inv, input_path.as_deref());
+            };
+            drop(ast);
+            if position == 0 {
+                s.stamps.stamp(Phase::Typeck, &s.store, &s.preludes());
+            }
+            // The instantiations this body asked for join the work list: the checker
+            // created one clone def per (template, arguments) tuple and left its body
+            // for this pass, so a call from a call is monomorphised the same way.
+            if !queue_instances(s, &mut resolution, &body_of, &mut work) {
                 return finish(s, inv, input_path.as_deref());
             }
-            s.resolve_panic_sites(&mut closure_mir);
-            closure_bodies.push((closure, closure_mir));
-        }
+            let Some(mut mir) = busty_mir::build(&s.store, &resolution, &checked, local_body, &mut s.diags) else {
+                return finish(s, inv, input_path.as_deref());
+            };
+            if position == 0 {
+                s.stamps.stamp(Phase::Mir, &s.store, &s.preludes());
+            }
+            if !busty_mir::borrow_check(&mut mir, &mut s.diags) {
+                return finish(s, inv, input_path.as_deref());
+            }
+            s.resolve_panic_sites(&mut mir);
+            if position == 0 {
+                s.stamps.stamp(Phase::BorrowCheck, &s.store, &s.preludes());
+            }
+            // A closure's body is a body of its own: its MIR is built and checked here,
+            // before the `--emit` question is asked, so `--emit=metadata` — the mode
+            // `cargo check` uses — sees the same structural audit a linked build does.
+            let mut closure_bodies: Vec<(busty_typeck::CheckedBody, busty_mir::MirBody)> = Vec::new();
+            let mut closure_queue: std::collections::VecDeque<busty_typeck::CheckedBody> =
+                std::mem::take(&mut checked.closures).into();
+            while let Some(mut closure) = closure_queue.pop_front() {
+                for inner in std::mem::take(&mut closure.closures) {
+                    closure_queue.push_back(inner);
+                }
+                let Some(mut closure_mir) = busty_mir::build(&s.store, &resolution, &closure, closure.body, &mut s.diags) else {
+                    return finish(s, inv, input_path.as_deref());
+                };
+                if !busty_mir::borrow_check(&mut closure_mir, &mut s.diags) {
+                    return finish(s, inv, input_path.as_deref());
+                }
+                s.resolve_panic_sites(&mut closure_mir);
+                closure_bodies.push((closure, closure_mir));
+            }
+                (mir, closure_bodies)
+            }
+        };
         // Every instantiation this body asked for is a def of its own, and one whose
         // template is an intrinsic is the same primitive under a new name.
         for row in resolution.instances.rows_since(instances_seen) {
@@ -8155,7 +8204,7 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
             }
             let Some(body) = body_of.get(&callee).copied() else { continue };
             scheduled.insert(callee);
-            work.push_back(Job { instance: callee, template: callee, body, args: Vec::new(), chain: Vec::new() });
+            work.push_back(Job { instance: callee, template: callee, body: Some(body), args: Vec::new(), chain: Vec::new() });
         }
         // A trait object's table names each of its methods' symbols, so those are
         // bodies this crate emits with no call site to reach them from — the same
@@ -8172,7 +8221,7 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
                 }
                 let Some(body) = body_of.get(&method).copied() else { continue };
                 scheduled.insert(method);
-                work.push_back(Job { instance: method, template: method, body, args: Vec::new(), chain: Vec::new() });
+                work.push_back(Job { instance: method, template: method, body: Some(body), args: Vec::new(), chain: Vec::new() });
             }
         }
         let item_instances = busty_mono::instantiate(&mir, &mut instances, Span::DUMMY);
@@ -8333,6 +8382,15 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
         // The item's body is dropped here, not at the end of the crate.
         drop(mir);
     }
+    // A generic item's body, carried for the dependents that will instantiate it.
+    // Here, and not at the metadata step, because this is the last point where the
+    // bodies, the source text and the expansion are all still alive: the item pass
+    // frees them before the archive's peak. What it keeps is the encoded file, a
+    // few hundred bytes per item.
+    if !s.diags.has_errors() {
+        let carried = carry_generic_bodies(s, &mut resolution, &body_of, &mut body_cache, inv.lints, &refused_consts);
+        s.carried = carried;
+    }
     // The item pass is the last reader of the crate's source text (deferred
     // bodies re-read their slices inside it). Freeing every crate file's text
     // here — names stay, for any later diagnostic location — returns about
@@ -8390,7 +8448,7 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
     // 8. Artifacts: metadata, dep-info, and the link.
     if inv.emit.metadata {
         let preludes = s.preludes();
-        let index = metadata_image(inv, &mut s.store, &mut resolution, &preludes, &*s.expansion, &mut s.diags);
+        let index = metadata_image(inv, &mut s.store, &mut resolution, &preludes, &*s.expansion, &s.carried, &mut s.diags);
         let bytes = busty_meta::write_meta(&index);
         // `lib{stem}.rmeta`, for a binary as much as for a library — that is the
         // name rustc actually writes, and `--print=file-names` does not print it for
@@ -8410,6 +8468,18 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
         if let Err(e) = std::fs::write(&path, bytes) {
             s.diags.error(Code::UNSUPPORTED, Span::DUMMY, format!("could not write {}: {e}", path.display()));
             return finish(s, inv, input_path.as_deref());
+        }
+        // The generic bodies that cross, beside the image and in a file of their
+        // own: an image is read by every dependent that links the crate, and a body
+        // only by one that instantiates it. A crate with no generic surface writes
+        // none, so a dependent's read finds nothing and calls the withheld refusal
+        // it had before bodies crossed at all.
+        if !s.carried.is_empty() {
+            let side = path.with_extension("bmeta");
+            if let Err(e) = std::fs::write(&side, busty_meta::write_bodies(&s.carried)) {
+                s.diags.error(Code::UNSUPPORTED, Span::DUMMY, format!("could not write {}: {e}", side.display()));
+                return finish(s, inv, input_path.as_deref());
+            }
         }
     }
     if inv.emit.dep_info {
@@ -8599,6 +8669,17 @@ fn meta_path(artifact: &Path) -> PathBuf {
     }
 }
 
+/// The side body file that belongs to an `--extern` path: the same stem as the
+/// image, with this build's own extension. It is a file of its own on purpose —
+/// an image is read by every dependent, a generic body only by one that
+/// instantiates it — so a crate whose generic code nobody calls costs nothing.
+fn body_path(artifact: &Path) -> PathBuf {
+    match artifact.extension().and_then(|extension| extension.to_str()) {
+        Some("rmeta" | "rlib" | "a" | "so") => artifact.with_extension("bmeta"),
+        _ => artifact.with_extension("bmeta"),
+    }
+}
+
 /// The name an archive is recorded under, and linked by. Cargo hands a *library*
 /// dependent its dependency's `.rmeta` rather than the `.rlib` (a lib unit links
 /// nothing), and a `.rmeta` is not a link input: the archive beside it is.
@@ -8617,6 +8698,7 @@ fn link_name(artifact: &Path) -> Option<String> {
 /// the crate against a surface its own `use` says exists.
 fn read_externs(inv: &Invocation, diags: &mut Diags) -> Option<busty_resolve::Externs> {
     let mut crates = Vec::new();
+    let mut body_files: std::collections::HashMap<String, std::path::PathBuf> = std::collections::HashMap::new();
     let mut ok = true;
     for extern_crate in &inv.externs {
         if extern_crate.is_proc_macro() {
@@ -8641,7 +8723,17 @@ fn read_externs(inv: &Invocation, diags: &mut Diags) -> Option<busty_resolve::Ex
             }
         };
         match busty_meta::read_meta(&bytes) {
-            Ok(index) => crates.push((extern_crate.name.clone(), index)),
+            Ok(index) => {
+                // Where the dependency's side body file is, if it wrote one. **Not
+                // read**: a generic item's body is read the first time an
+                // instantiation needs it, so a dependency whose generic items nobody
+                // calls costs one `exists` and no page of its body file.
+                let side = body_path(&extern_crate.path);
+                if side.is_file() {
+                    body_files.insert(index.name.clone(), side);
+                }
+                crates.push((extern_crate.name.clone(), index))
+            }
             Err(busty_meta::MetaError::NotBuilt) => {
                 diags.error(
                     Code::UNSUPPORTED,
@@ -8721,12 +8813,16 @@ fn read_externs(inv: &Invocation, diags: &mut Diags) -> Option<busty_resolve::Ex
         let Some(archive) = candidates.into_iter().find(|candidate| candidate.is_file()) else { continue };
         let Ok(bytes) = std::fs::read(meta_path(&archive)) else { continue };
         let Ok(index) = busty_meta::read_meta(&bytes) else { continue };
+        let side = body_path(&archive);
+        if side.is_file() {
+            body_files.insert(index.name.clone(), side);
+        }
         for item in &index.reexport_crates {
             wanted.push((item.krate.clone(), index.deps.clone()));
         }
         reexported.push((name, index));
     }
-    ok.then_some(busty_resolve::Externs { crates, reexported })
+    ok.then_some(busty_resolve::Externs { crates, reexported, body_files })
 }
 
 /// The shape that keeps a public item out of the image: a generic item's
@@ -8973,6 +9069,7 @@ fn metadata_image(
     res: &mut busty_resolve::Resolution,
     preludes: &[FileId],
     expansion: &dyn busty_syntax::Expand,
+    carried: &busty_meta::BodyFile,
     diags: &mut Diags,
 ) -> busty_meta::MetaIndex {
     let prefix = symbol_prefix(inv);
@@ -9269,35 +9366,54 @@ fn metadata_image(
         // that declares its own parameters already is
         // (`corpus/crate/withheld_method_refused`).
         if !res.params(def).is_empty() {
-            index.opaque.push(busty_meta::MetaOpaque { path: path.clone(), shape: busty_meta::MetaShape::Generic });
-            diags.push(busty_diag::Diagnostic::warning(
-                None,
-                Span::DUMMY,
-                format!(
-                    "the public function `{path}` is not in this crate's metadata image: it declares its own type parameters, and this image carries no generics, so a dependent cannot call it"
-                ),
-            ));
+            // A generic function whose body crossed in the side file is published
+            // like any other: its signature spells `param:<pos>` and its parameter
+            // list says how many there are, so a dependent checks the call and
+            // instantiates the carried body under its own symbol. One whose body
+            // could not be carried — the abstract check refused it, or a statement
+            // is a shape this format does not spell — stays withheld by name and
+            // shape, which is what it was before bodies crossed at all.
+            let Some(body) = carried.body(&path) else {
+                index.opaque.push(busty_meta::MetaOpaque { path: path.clone(), shape: busty_meta::MetaShape::Generic });
+                diags.push(busty_diag::Diagnostic::warning(
+                    None,
+                    Span::DUMMY,
+                    format!(
+                        "the public function `{path}` is not in this crate's metadata image: it declares its own type parameters and its side body file carries no body for it, so a dependent cannot call it"
+                    ),
+                ));
+                continue;
+            };
+            let Some(sig) = res.sig(def).cloned() else { continue };
+            let Some(params) = sig.params.iter().map(|ty| signature_ty(res, store, *ty, &published_name)).collect::<Option<Vec<_>>>() else {
+                index.opaque.push(busty_meta::MetaOpaque { path: path.clone(), shape: busty_meta::MetaShape::Generic });
+                continue;
+            };
+            let Some(ret) = signature_ty(res, store, sig.ret, &published_name) else {
+                index.opaque.push(busty_meta::MetaOpaque { path: path.clone(), shape: busty_meta::MetaShape::Generic });
+                continue;
+            };
+            let defaults: Vec<Option<Ty>> = res.params(def).iter().map(|param| param.default).collect();
+            let mut type_params: Vec<Option<busty_meta::MetaTy>> = Vec::with_capacity(defaults.len());
+            for default in defaults {
+                type_params.push(match default {
+                    Some(ty) => signature_ty(res, store, ty, &published_name),
+                    None => None,
+                });
+            }
+            index.fns.push(busty_meta::MetaFn {
+                path,
+                // No object holds a symbol for a template: the dependent emits the
+                // instantiation under its own name, so this crate names none.
+                symbol: String::new(),
+                type_params,
+                params,
+                ret,
+                unsafety: unsafe_def(store, def),
+            });
             continue;
         }
         let Some(sig) = res.sig(def).cloned() else { continue };
-        // A function that declares type parameters of its own publishes no body a
-        // dependent could link: the symbol this crate emitted is one instantiation,
-        // and nothing here produces another. Its signature names those parameters
-        // (`param:0`), which a dependent read as a type variable and answered a call
-        // to with `expected {type parameter}, found u8` about a program rustc runs.
-        // So it is `withheld` like a generic method, and a dependent that names it is
-        // refused by the shape instead of being told a type it wrote is wrong.
-        if !res.params(def).is_empty() {
-            index.opaque.push(busty_meta::MetaOpaque { path: path.clone(), shape: busty_meta::MetaShape::Generic });
-            diags.push(busty_diag::Diagnostic::warning(
-                None,
-                Span::DUMMY,
-                format!(
-                    "the public function `{path}` is not in this crate's metadata image: it declares type parameters, and this image carries no generics, so a dependent cannot call it"
-                ),
-            ));
-            continue;
-        }
         // A declaration in an `extern "C"` block names the symbol another object
         // provides, and this crate defines nothing under its own name for one: an
         // image that published the mangled symbol would name a function no object
@@ -9339,6 +9455,7 @@ fn metadata_image(
         index.fns.push(busty_meta::MetaFn {
             path,
             symbol: busty_codegen::item_symbol(&prefix, def),
+            type_params: Vec::new(),
             params,
             ret,
             unsafety: unsafe_def(store, def),
@@ -9934,6 +10051,7 @@ fn publish_reexports(
                                     new_fns.push(busty_meta::MetaFn {
                                         path,
                                         symbol: busty_codegen::item_symbol(prefix, *def),
+                                        type_params: Vec::new(),
                                         params,
                                         ret,
                                         unsafety: unsafe_def(store, *def),
@@ -10396,6 +10514,14 @@ fn result_operands(res: &busty_resolve::Resolution, store: &Store, ty: Ty) -> Op
     }
 }
 
+pub(crate) fn ty_to_meta_public(
+    ty: Ty,
+    adt_name: &impl Fn(DefId) -> Option<String>,
+    store: &Store,
+) -> Option<busty_meta::MetaTy> {
+    ty_to_meta(ty, adt_name, store)
+}
+
 fn ty_to_meta(
     ty: Ty,
     adt_name: &impl Fn(DefId) -> Option<String>,
@@ -10576,11 +10702,168 @@ fn bodies_without_objects(
 struct Job {
     instance: DefId,
     template: DefId,
-    body: busty_store::BodyId,
+    /// The crate's own tree for this body, or `None` for a template whose body
+    /// crossed in a dependency's side file: there is no tree here to check, and the
+    /// body is substituted into the instance instead.
+    body: Option<busty_store::BodyId>,
     args: Vec<busty_store::Ty>,
     /// The templates this instantiation's chain came through, which is what bounds
     /// a generic that instantiates itself.
     chain: Vec<DefId>,
+}
+
+/// Carry every public generic function's body into the side file a dependent reads
+/// when it instantiates one.
+///
+/// Three things have to be true before a body is carried, and each is checked here
+/// rather than at the dependent:
+///
+/// * **It checks with its own parameters in place of the arguments.** A generic
+///   body is checked once per instantiation today and never as a declaration, so
+///   the body an image would carry does not otherwise exist. The check runs in a
+///   scratch diagnostic bag: a body that does not pass is *withheld* by name and
+///   reason, never carried unchecked and never turned into an error in the crate
+///   that wrote it — the library builds either way, which is the point.
+/// * **The borrow checker accepts it** for the same reason: a carried body is one
+///   a dependent will emit, so a template this build cannot borrow-check is not one
+///   it can hand over.
+/// * **Every statement and local type is in the format's vocabulary**
+///   ([`crate::carry::encode_body`]). Anything else is withheld, because a body
+///   that lost a statement would compile a shorter function than the library wrote.
+fn carry_generic_bodies(
+    s: &mut Session,
+    resolution: &mut busty_resolve::Resolution,
+    body_of: &std::collections::HashMap<DefId, u32>,
+    body_cache: &mut BodyCache,
+    lints: busty_diag::Lints,
+    refused_consts: &[DefId],
+) -> busty_meta::BodyFile {
+    let mut file = busty_meta::BodyFile::default();
+    let preludes: Vec<busty_span::FileId> = [s.prelude_file, s.core_file].into_iter().flatten().collect();
+    // The path a local's type is spelled by: this crate's own published path for a
+    // declared item, and nothing for a type the image does not publish — a body
+    // naming one is withheld rather than written with a path no dependent resolves.
+    // The floor's own generic functions are the compiler's surface, not this
+    // crate's: every dependent splices them itself, so carrying one would file a
+    // body under a path the image does not publish as this crate's — and pay for it
+    // in every crate's side file.
+    let floor: Vec<busty_span::FileId> = preludes.clone();
+    let candidates: Vec<(DefId, String)> = resolution
+        .public_generic_fns(&s.store)
+        .into_iter()
+        .filter(|(def, _)| {
+            s.store.defs.get(*def as usize).map(|row| !floor.contains(&row.file)).unwrap_or(false)
+        })
+        .collect();
+    for (def, path) in candidates {
+        if file.bodies.len() >= crate::carry::BODY_COUNT_CAP {
+            file.withheld.push(busty_meta::WithheldBody {
+                path,
+                why: format!("this crate carries more than {} generic bodies", crate::carry::BODY_COUNT_CAP),
+            });
+            continue;
+        }
+        let withhold = |file: &mut busty_meta::BodyFile, why: &str, path: &str| {
+            file.withheld.push(busty_meta::WithheldBody { path: path.to_owned(), why: why.to_owned() });
+        };
+        if resolution.params(def).iter().any(|param| param.is_const) {
+            withhold(&mut file, "it declares a `const` parameter", &path);
+            continue;
+        }
+        let Some(&body_id) = body_of.get(&def) else {
+            withhold(&mut file, "it has no body this build lowered", &path);
+            continue;
+        };
+        let Some((params, deferred, scope)) = s
+            .bodies
+            .get(body_id as usize)
+            .and_then(|slot| slot.as_ref())
+            .map(|lowered| (lowered.params.clone(), lowered.span, lowered.scope.clone()))
+        else {
+            withhold(&mut file, "it has no statement tree", &path);
+            continue;
+        };
+        let ast = match deferred {
+            Some(span) => {
+                if body_cache.get(body_id).is_none() {
+                    let Some(src) = s.sources.get(span.file).map(|file| file.src[span.lo as usize..span.hi as usize].to_owned()) else {
+                        withhold(&mut file, "its text is not in this session", &path);
+                        continue;
+                    };
+                    let Some(parsed) = parse_deferred_body(span.file, &src, span.lo, &s.cfgs, &mut s.diags) else {
+                        // The parser already said what it met at the byte it failed.
+                        withhold(&mut file, "its text does not parse", &path);
+                        continue;
+                    };
+                    body_cache.insert(body_id, parsed);
+                }
+                let body = body_cache.get(body_id).expect("the body was parsed above");
+                s.expansion.set_scope(scope);
+                s.expansion.set_item_dir(None);
+                match s.expansion.expand_body(body, &mut s.diags) {
+                    Some(expanded) => expanded,
+                    None => {
+                        withhold(&mut file, "a macro in it did not expand", &path);
+                        continue;
+                    }
+                }
+            }
+            None => match s.bodies.get(body_id as usize).and_then(|slot| slot.as_ref()) {
+                Some(lowered) => lowered.ast.clone(),
+                None => {
+                    withhold(&mut file, "it has no statement tree", &path);
+                    continue;
+                }
+            },
+        };
+        // The declaration's own parameters stand in for the arguments: a body is
+        // checked here once, against the abstract shape its library declared.
+        let args: Vec<Ty> = (0..resolution.params(def).len() as u32).map(Ty::Param).collect();
+        let mut scratch = Diags::new();
+        let checked = check_body(
+            &mut s.store,
+            resolution,
+            &ast,
+            &params,
+            body_id,
+            &args,
+            None,
+            &mut scratch,
+            lints,
+            refused_consts,
+            &preludes,
+        );
+        let Some(checked) = checked else {
+            withhold(&mut file, "it does not check with its own parameters in place of the arguments", &path);
+            continue;
+        };
+        if scratch.errors() > 0 {
+            withhold(&mut file, "it does not check with its own parameters in place of the arguments", &path);
+            continue;
+        }
+        let mut mir_diags = Diags::new();
+        let Some(mut mir) = busty_mir::build(&s.store, resolution, &checked, body_id, &mut mir_diags) else {
+            withhold(&mut file, "it cannot be lowered to MIR with its parameters open", &path);
+            continue;
+        };
+        if mir_diags.errors() > 0 || !busty_mir::borrow_check(&mut mir, &mut mir_diags) || mir_diags.errors() > 0 {
+            withhold(&mut file, "the borrow checker refuses it with its parameters open", &path);
+            continue;
+        }
+        let spell = |def: DefId| resolution.declared_path(&s.store, def);
+        match crate::carry::encode_body(&mir, &path, &spell, &s.store) {
+            Ok(body) => match crate::carry::fits_cap(&body) {
+                Ok(_) => file.bodies.push(body),
+                Err(why) => withhold(&mut file, &why, &path),
+            },
+            Err(why) => withhold(&mut file, &why, &path),
+        }
+    }
+    // The instantiations the abstract checks asked for have no object in this
+    // crate and no dependent to ask for one: a template's clone is the *dependent's*
+    // to build.
+    resolution.pending.clear();
+    file
 }
 
 /// The instantiations a checked body asked for join the work list: the checker
@@ -10603,16 +10886,69 @@ fn queue_instances(
         // time. The flat scan it replaces read every body in the crate for
         // every instantiation a template asked for, which is quadratic on a
         // crate that instantiates much — `tier:100k` instantiates thousands.
-        let Some(body) = body_of.get(&template).copied() else {
-            s.diags.error(
-                Code::NOT_BUILT,
-                Span::DUMMY,
-                format!(
-                    "the instantiation of def {template} (`{}`) has no body: registration and lowering disagree",
-                    s.store.def_name(template).unwrap_or("?")
-                ),
-            );
-            return false;
+        // A carried body is read the first time an instantiation needs it, and once
+        // per dependency however many of its items are instantiated: the side file
+        // is opened here and nowhere else, so a crate that never calls a generic item
+        // of a dependency never reads that dependency's body file.
+        if !resolution.foreign_bodies.contains_key(&template) {
+            if let Some((krate, path)) = resolution.carried_sources.get(&template).cloned() {
+                if !resolution.loaded_bodies.contains_key(&krate) {
+                    if let Some(file) = resolution.body_files.get(&krate).cloned() {
+                        if let Ok(bytes) = std::fs::read(&file) {
+                            if let Ok(bodies) = busty_meta::read_bodies(&bytes) {
+                                resolution.loaded_bodies.insert(krate.clone(), bodies);
+                            }
+                        }
+                    }
+                }
+                let carried = resolution.loaded_bodies.get(&krate).and_then(|file| file.body(&path)).cloned();
+                match carried {
+                    Some(body) => {
+                        if !resolution.install_carried(&mut s.store, template, &body) {
+                            s.diags.error(
+                                Code::UNSUPPORTED,
+                                Span::DUMMY,
+                                format!(
+                                    "`{}` carries a body for `{path}` whose local types this build cannot resolve here, so this instantiation is not implemented",
+                                    s.store.def_name(template).unwrap_or("?"),
+                                ),
+                            );
+                            return false;
+                        }
+                    }
+                    None => {
+                        s.diags.error(
+                            Code::UNSUPPORTED,
+                            Span::DUMMY,
+                            format!(
+                                "`{krate}::{path}` is a generic item whose side body file carries no body for it, so this instantiation is not implemented",
+                            ),
+                        );
+                        return false;
+                    }
+                }
+            }
+        }
+        let body = match body_of.get(&template).copied() {
+            Some(body) => Some(body),
+            // A template whose body is not this crate's: the declaring crate
+            // carried it in its side file, so the job is the instance's, with no tree
+            // to check. An instantiation with neither is this build's own defect and
+            // is reported as one.
+            None => match resolution.foreign_bodies.contains_key(&template) {
+                true => None,
+                false => {
+                    s.diags.error(
+                        Code::NOT_BUILT,
+                        Span::DUMMY,
+                        format!(
+                            "the instantiation of def {template} (`{}`) has no body: registration and lowering disagree",
+                            s.store.def_name(template).unwrap_or("?")
+                        ),
+                    );
+                    return false;
+                }
+            },
         };
         work.push_back(Job {
             instance: instance.def,
