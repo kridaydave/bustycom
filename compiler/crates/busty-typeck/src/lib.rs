@@ -13291,20 +13291,41 @@ self.is_place(base)
 
     /// The `core::fmt` trait a placeholder's type character names, as the def an
     /// `impl` row hangs from. `None` for a kind this build has no trait for: an
-    /// exponent form (nothing here declares one), and a radix trait in a crate
-    /// that never named one — the floor splices those four on demand, so a crate
-    /// with no `LowerHex` in its source has no row to reach.
-    fn fmt_trait(&self, kind: FmtKind) -> Option<DefId> {
+    /// exponent form (nothing here declares one), and a crate whose floor was
+    /// never spliced at all — `Display` and `Debug` are read from that splice
+    /// because their absence means there is no formatting surface to answer on.
+    ///
+    /// The four radix traits are not: the floor writes their declarations only
+    /// when the crate's own words name one (`names_radix`), because `{:x}` of an
+    /// integer is a leaf that prints its own digits. A dependent that writes
+    /// `{:x}` of a **dependency's** type names none of them, and the row that
+    /// answers it crossed as a `trait-impl`/`trait-method` record — registered
+    /// under the trait def `ensure_builtin_trait` makes for that name, which is
+    /// the def asked for here. Reading only the splice left the carried row
+    /// unconsultable: `println!("{:x}", dep::W(255u8))` was
+    /// `the trait bound `W: LowerHex` is not satisfied` while the image carried
+    /// both records.
+    fn fmt_trait(&mut self, kind: FmtKind) -> Option<DefId> {
         let builtins = &self.res.builtins;
-        match kind {
+        let spliced = match kind {
             FmtKind::Display => builtins.display,
             FmtKind::Debug => builtins.debug,
             FmtKind::Octal => builtins.octal,
             FmtKind::LowerHex => builtins.lower_hex,
             FmtKind::UpperHex => builtins.upper_hex,
             FmtKind::Binary => builtins.binary,
-            FmtKind::LowerExp | FmtKind::UpperExp => None,
+            FmtKind::LowerExp | FmtKind::UpperExp => return None,
+        };
+        if spliced.is_some() {
+            return spliced;
         }
+        // A radix name the floor did not splice for this crate: the row is
+        // materialised on demand, which is exactly what reading a dependency's
+        // `impl LowerHex for W` did to this resolution. It is a lookup once the
+        // row exists, so a program that formats several such values pays one.
+        let name = trait_name(kind);
+        let fresh = self.res.ensure_builtin_trait(self.store, name)?;
+        Some(fresh)
     }
 
     /// rustc's answer for a placeholder whose type character names a trait the
