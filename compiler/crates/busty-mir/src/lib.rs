@@ -1186,7 +1186,15 @@ fn projected(place: &Place, projection: Projection) -> Place {
 fn option_owns(store: &Store, ty: Ty) -> bool {
     match ty {
         Ty::Option { elem } => {
-            let payload = elem.inline_ty().unwrap_or(Ty::Unit);
+            // A boxed payload carries its type in its row rather than inline, and
+            // it owns the block: `Some(b)` releases it where `None` releases
+            // nothing, which is the tag's business at the drop site below. Every
+            // other element is its own type inline, so this arm is the only one
+            // where the two questions differ.
+            let payload = match elem {
+                ElemTy::Box(_) => elem.ty(store),
+                other => other.inline_ty().unwrap_or(Ty::Unit),
+            };
             owns_something(store, payload) || owns_buffer(payload)
         }
         _ => false,

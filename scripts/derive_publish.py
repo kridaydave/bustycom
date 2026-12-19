@@ -40,7 +40,7 @@ ROOT = os.path.dirname(HERE)
 # are reverted when its step said nothing moved, because every run restamps `host` and
 # `measured_at` and `git diff` is therefore never quiet.
 FILES = ("conformance/scoreboard.json", "conformance/floor.json", "README.md",
-         "compiler/corpus/floor.tsv", "compiler/corpus/README.md")
+         "compiler/corpus/floor.tsv", "compiler/corpus/README.md", "distance/floor.json")
 
 # The corpus's own record of what the compiler grew into. It travels with a promotion,
 # because the row is the sentence explaining the header the writer just flipped, and
@@ -59,13 +59,22 @@ def said(path, key, default=None):
         return default
 
 
-def groups(write="write.json", corpus="corpus.json", floors="floors.json"):
-    """Which of the three groups moved, from the reports the steps before this wrote."""
+def groups(write="write.json", corpus="corpus.json", floors="floors.json", census="census.json"):
+    """Which of the four groups moved, from the reports the steps before this wrote.
+
+    The census is its own group and its own measurement: it is raised from the artifact
+    the `census` lane published for this landing (`scripts/crate_census.py --write
+    --as-writer`), not from anything this job measured, so it moves when that lane found
+    a crate the floor does not name and not otherwise. A group that did not move is
+    reverted, which is what keeps one landing's floor raise out of the next landing's
+    commit.
+    """
     return [
         (["conformance/scoreboard.json", "conformance/floor.json", "README.md"],
          said(write, "changed", False) is True),
         (["compiler/corpus/README.md"], said(corpus, "written") is not None),
         (["compiler/corpus/floor.tsv"], said(floors, "raised", False) is True),
+        (["distance/floor.json"], said(census, "raised", False) is True),
     ]
 
 
@@ -467,12 +476,22 @@ def body_of(run_url, head, measured=None, built="artifact", verdict="success", p
             "not typed; the commit is `%s`.%s %s\n\n"
             "Merging this is the ordinary landing of a measurement: the same five files "
             "the writer would have pushed.\n\n"
-            "Two things stay a person's, by design. **This merge**: the writer lands nothing "
-            "by hand, and a `GITHUB_TOKEN` cannot satisfy master's required checks, so the "
-            "measurement waits here rather than forcing its way in. And **a floor that must "
-            "fall**: `--raise-floors` lowers a rung only by what `compiler/corpus/retirements.tsv` "
-            "records, so a corpus that genuinely shrank is a diff somebody writes, not a number "
-            "this job quietly moves.%s" % (where, head[:9], tree, provenance, grew + stale))
+            "**This merge used to be a person's, by design, and is not any more.** The writer "
+            "lands nothing by hand -- a `GITHUB_TOKEN` push cannot satisfy master's required "
+            "checks -- so the measurement waited here rather than forcing its way in, and "
+            "that wait was the largest term in the record's lag: **98.6 minutes median between "
+            "this pull request opening and a person merging it**, against a 16.7-minute "
+            "measurement, on 30 record pull requests to 19 Dec. So `derive` now merges this "
+            "itself, and what keeps that a landing rather than a force is unchanged: only when "
+            "GitHub reports `CLEAN` (master's required checks concluded on this head) and only "
+            "at `--match-head-commit`, and the five files are the one diff in this repository "
+            "that no branch may write, so it cannot conflict with anybody and cannot carry "
+            "anyone else's change. A person still reads a measurement whose own `selftest` "
+            "reached no verdict, and still reads this one when the merge is refused. **A floor "
+            "that must fall** stays a person's for the reason it always was: `--raise-floors` "
+            "lowers a rung only by what `compiler/corpus/retirements.tsv` records, so a corpus "
+            "that genuinely shrank is a diff somebody writes, not a number this job quietly "
+            "moves.%s" % (where, head[:9], tree, provenance, grew + stale))
 
 
 def main(argv=None):
@@ -480,6 +499,9 @@ def main(argv=None):
     ap.add_argument("--write", default="write.json")
     ap.add_argument("--corpus", default="corpus.json")
     ap.add_argument("--floors", default="floors.json")
+    ap.add_argument("--census", default="census.json",
+                    help="the report the census raise wrote: whether the trunk's own census artifact "
+                         "measured a crate the floor does not name")
     ap.add_argument("--summary", help="a file to append the one line to (the job summary)")
     ap.add_argument("--run-url", default=os.environ.get("DERIVE_RUN_URL"))
     ap.add_argument("--branch", default=BRANCH)
@@ -499,7 +521,7 @@ def main(argv=None):
                 f.write(line + "\n")
 
     code = publish(shell_runner(), note, branch=args.branch, run_url=args.run_url,
-                   moved=groups(args.write, args.corpus, args.floors),
+                   moved=groups(args.write, args.corpus, args.floors, args.census),
                    built=args.built, verdict=args.verdict,
                    promoted=said(args.write, "promoted") or [],
                    retired=said(args.write, "retired") or [])

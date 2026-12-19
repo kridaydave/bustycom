@@ -38,6 +38,10 @@ pub(super) fn locate(store: &Store, res: &Resolution, out: &mut Builtins) {
         out.error = res.lookup_type(store, fmt, "Error");
         out.display = res.lookup_type(store, fmt, "Display");
         out.debug = res.lookup_type(store, fmt, "Debug");
+        out.octal = res.lookup_type(store, fmt, "Octal");
+        out.lower_hex = res.lookup_type(store, fmt, "LowerHex");
+        out.upper_hex = res.lookup_type(store, fmt, "UpperHex");
+        out.binary = res.lookup_type(store, fmt, "Binary");
         out.result = res.lookup_type(store, fmt, "Result");
         if let Some(formatter) = out.formatter {
             for method in &res.methods {

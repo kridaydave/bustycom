@@ -612,6 +612,13 @@ pub struct TraitDef {
     /// implementation the compiler derives and which only an `unsafe impl` may
     /// write. Set for the floor's two, never for a trait the crate declares.
     pub auto: bool,
+    /// Whether the declaration was written `unsafe trait`, in which case only an
+    /// `unsafe impl` may implement it. Read from the declaration itself, and from
+    /// a dependency's `trait` record for a trait this crate did not write: a row
+    /// that lost it answered both directions wrong, accepting `impl Pod for S`
+    /// where rustc says `E0200` and refusing `unsafe impl FromBytes for S` where
+    /// rustc accepts.
+    pub unsafety: bool,
     /// The text this declaration's `#[diagnostic::on_unimplemented(…)]` said a
     /// failed bound on it prints, read from the attribute and left with its
     /// placeholders unfilled: `{Self}` and a declared parameter stand for what the
@@ -627,6 +634,17 @@ pub struct TraitDef {
     /// methods it lists are names only, because the impl a call would run lives in
     /// the crate that wrote it, and its symbol is not in this image.
     pub foreign: Option<String>,
+    /// The supertrait bounds a **dependency's** declaration wrote at a path no
+    /// dependent can name — the sealed idiom, `pub trait Widget: private::Sealed` —
+    /// as the declaring crate spelled them.
+    ///
+    /// The path itself cannot cross: it names a module that is private to the crate
+    /// that wrote it, so no `impl` here could ever prove the bound. What crosses is
+    /// the fact that the declaration wrote one, which is enough to answer `E0277`
+    /// for an `impl` of the trait in this crate — rustc's own answer — where the
+    /// bound being dropped accepted it. Empty for a trait this crate declares, whose
+    /// private bounds it can check for itself.
+    pub private_supertraits: Vec<String>,
     /// Whether this row's `methods` are the declaration's whole list.
     ///
     /// A crate-declared trait gets a row before its methods are read — a field
@@ -660,6 +678,26 @@ pub struct TraitDef {
 pub struct ForeignMembers {
     pub methods: Vec<String>,
     pub provided: Vec<String>,
+    /// The associated constants the declaration names: what an `impl` here owes
+    /// (`E0046`) and what a read of `<S as Trait>::NAME` answers.
+    pub consts: Vec<ForeignConst>,
+}
+
+/// One associated constant a dependency's `trait` declaration names.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ForeignConst {
+    pub name: String,
+    /// The declared type, resolved in the declaration's own parameter scope (`Self`
+    /// is parameter 0). `None` for one whose type this reader cannot build, which
+    /// still owes an `impl` a value but cannot answer a read of it.
+    pub ty: Option<Ty>,
+    /// Whether the declaration gave it a body, in which case an `impl` here may
+    /// leave it out.
+    pub provided: bool,
+    /// The scalar a provided constant stands for, in the declaration's own
+    /// parameter scope. `None` for a required one and for a provided one whose
+    /// initialiser is not a scalar this format carries.
+    pub value: Option<busty_meta::MetaConstVal>,
 }
 
 /// The four lists an `impl` header carries, together.
@@ -790,7 +828,9 @@ pub struct ValueItem {
     pub module: ModuleId,
     pub name: String,
     pub ty: Ty,
-    pub value: ExprTree,
+    /// The initialiser, shared: the fold keeps it for the life of the compile and
+    /// a body that reads the name borrows it rather than copying a table.
+    pub value: std::rc::Rc<ExprTree>,
     pub is_static: bool,
     /// `static mut NAME: T`: a place whose writes need an `unsafe` block.
     pub mutable: bool,
@@ -799,7 +839,12 @@ pub struct ValueItem {
     /// `None` for a `const` (whose value is the initialiser itself) and for a
     /// `static` whose initialiser could not be folded, with the reason in
     /// [`ValueItem::fold_refusal`].
-    pub folded: Option<busty_store::ConstData>,
+    pub folded: Option<std::rc::Rc<busty_store::ConstData>>,
+    /// Whether a `static`'s initialiser tree was released once its types were
+    /// checked: the value the program carries is the fold, and nothing reads the
+    /// tree again. The flag is what tells a second body that reads the name not to
+    /// check an initialiser that is no longer there.
+    pub initialiser_checked: bool,
     pub fold_refusal: Option<String>,
     pub span: Span,
 }
@@ -1358,6 +1403,22 @@ pub struct ExternImage {
     pub macros: Vec<(String, bool)>,
 }
 
+/// An `impl` a dependency's image carries and answers none of: the record names
+/// the trait, the type and the crate, and no `trait-method` row hangs off it.
+///
+/// A method of such an impl is a body that crate compiled, and this image has no
+/// row that reaches it — `proc-macro2`'s `impl Extend<TokenTree> for TokenStream`
+/// is the shape, whose `extend` declares a type parameter of its own.
+#[derive(Clone, Debug)]
+pub struct ForeignImplHead {
+    pub self_ty: Ty,
+    pub trait_def: DefId,
+    /// The trait as the image spelled it, which is the path a dependent resolves
+    /// it by and the one a refusal quotes.
+    pub trait_path: String,
+    pub krate: String,
+}
+
 /// One record an image wrote whose signature names the floor's `Result`, kept
 /// until that type can be instantiated.
 ///
@@ -1518,6 +1579,9 @@ pub struct Resolution {
     /// crate: a call to one is refused by name, because the method it would run
     /// belongs to an impl in the crate that wrote it.
     pub foreign_methods: Vec<(DefId, String, String)>,
+    /// The impls a dependency's image carries with none of their methods, for the
+    /// same reason: the only row that could name one is in the other crate.
+    pub foreign_impl_heads: Vec<ForeignImplHead>,
     /// The items of the shipped `core::fmt` floor, for the formatting dispatch.
     pub builtins: Builtins,
     /// The crate's `fn main`, when it has one.
@@ -1623,6 +1687,13 @@ pub struct Resolution {
     /// appear: a length written as an associated constant waits for it silently
     /// and is an error only afterwards.
     pub consts_settled: bool,
+    /// Whether the type walk just run stopped on an array length that names a
+    /// constant this pass has not read yet — the same wait a *field* takes, which
+    /// the field pass retries. A **signature** has no retry of its own, so the
+    /// walk sets this and the caller defers the item to the pass that runs after
+    /// the constants; without it `fn total(xs: [i64; CAP])` was refused for a
+    /// length the crate reads a moment later.
+    pub waiting_len: bool,
     /// Every module-level `const` and `static`, keyed by def.
     pub values: Vec<ValueItem>,
     /// The module every item was declared in, keyed by def: the context a body's
@@ -1988,6 +2059,45 @@ impl Resolution {
         }
         let root = self.child(store, CRATE_ROOT, name)?.module;
         self.extern_images.iter().any(|image| image.root == root).then_some(root)
+    }
+
+    /// The traits a dependency's image gives `ty` an `impl` of that declare
+    /// `name` and carry no row for it, with the crate the impl belongs to.
+    ///
+    /// `proc-macro2`'s `impl Extend<TokenTree> for TokenStream` is the shape:
+    /// `extend` declares a type parameter of its own, so the image could write no
+    /// `trait-method` row for it, and the body the call would run is that crate's.
+    /// The obligation still holds — `TokenStream: Extend` is answered from the impl
+    /// row — so the name exists, and `E0599` would say it does not. A name the
+    /// trait does not declare gets `None`, which keeps rustc's `E0599`.
+    pub fn foreign_impl_method(&self, ty: Ty, name: &str) -> Option<(Vec<&str>, &str)> {
+        let mut traits: Vec<&str> = Vec::new();
+        let mut krate: Option<&str> = None;
+        for head in self.foreign_impl_heads.iter().filter(|head| head.self_ty == ty) {
+            if !self.trait_declares(head.trait_def, name) {
+                continue;
+            }
+            match krate {
+                Some(first) if first != head.krate => continue,
+                Some(_) => {}
+                None => krate = Some(head.krate.as_str()),
+            }
+            if !traits.contains(&head.trait_path.as_str()) {
+                traits.push(head.trait_path.as_str());
+            }
+        }
+        (!traits.is_empty()).then(|| (traits, krate.unwrap_or_default()))
+    }
+
+    /// Whether a trait declares a method `name`: the members its own declaration
+    /// writes, or, for a declaration whose methods a dependency's image carries
+    /// instead, the names its `trait` record holds.
+    fn trait_declares(&self, trait_def: DefId, name: &str) -> bool {
+        let Some(declared) = self.trait_of(trait_def) else { return false };
+        if declared.methods.iter().any(|method| method.name == name) {
+            return true;
+        }
+        declared.foreign_members.as_ref().is_some_and(|members| members.methods.iter().any(|member| member == name))
     }
 
     /// Why a name inside a dependency's image is not one this crate can spell,
@@ -2401,6 +2511,22 @@ impl Resolution {
         self.block_scoped.get(&def).copied()
     }
 
+    /// Release a `static`'s initialiser tree once its types are checked.
+    ///
+    /// A `static`'s value is the fold, not the initialiser: the tree exists to be
+    /// checked, and a checked tree of a ten-thousand-element table is 40 bytes an
+    /// element held for the rest of the compile. Replacing it with the unit value
+    /// drops the elements, and the flag says the check already ran.
+    pub fn release_initialiser(&mut self, def: DefId) {
+        let Some(item) = self.values.iter_mut().find(|item| item.def == def) else { return };
+        if item.initialiser_checked {
+            return;
+        }
+        let span = item.span;
+        item.value = std::rc::Rc::new(ExprTree { span, kind: busty_syntax::ExprKind::Unit });
+        item.initialiser_checked = true;
+    }
+
     /// A module-level constant or static by def.
     pub fn value_item(&self, def: DefId) -> Option<&ValueItem> {
         self.values.iter().find(|item| item.def == def)
@@ -2548,6 +2674,21 @@ impl Resolution {
                     }
                 }
                 None => "{tuple}".to_owned(),
+            },
+            // A box names its pointee, whose row this call can read: `Box<{struct}>`
+            // was the placeholder a refusal printed for `Option<Box<CStr>>` even
+            // where the pointee's own name was one lookup away.
+            Ty::Box(pointee) | Ty::BoxUnsized(pointee) => match store.pointees.get(pointee as usize).copied() {
+                Some(inner) => format!("Box<{}>", self.ty_name_with(store, inner)),
+                None => "Box<{struct}>".to_owned(),
+            },
+            // An `Option` of a box names both halves: the payload's row is a type
+            // this call can read, and `Option<{struct}>` is not the type a reader
+            // wrote. Every other option payload is inline, so `ty_name` already
+            // spells it and is left to.
+            Ty::Option { elem: ElemTy::Box(pointee) } => match store.pointees.get(pointee as usize).copied() {
+                Some(inner) => format!("Option<Box<{}>>", self.ty_name_with(store, inner)),
+                None => "Option<Box<{struct}>>".to_owned(),
             },
             // An element carried inline is the only one `ty_name_in` can see, so a
             // tuple element is where `[{tuple}; 2]` came from.
@@ -3957,7 +4098,7 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
                     // reason #353 exists), so an `Option<Wrap<T>>` return stayed
                     // `{type parameter}` and every read of its field refused.
                     // Falling through lets that arm finish the job.
-                    other => ElemTy::of(store, other).map(|elem| Ty::Option { elem }),
+                    other => option_elem(store, other).map(|elem| Ty::Option { elem }),
                 };
                 if let Some(resolved) = resolved {
                     return resolved;
@@ -4023,7 +4164,7 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
             // declared type — and a payload with no element shape (an option of an
             // option) is left as it stands rather than guessed at.
             Ty::Option { elem } => match self.subst_ty(store, elem.ty(store), args) {
-                Some(mapped) => ElemTy::of(store, mapped).map(|elem| Ty::Option { elem }).unwrap_or(ty),
+                Some(mapped) => option_elem(store, mapped).map(|elem| Ty::Option { elem }).unwrap_or(ty),
                 None => ty,
             },
             // A vector's, a slice's and an array's element substitutes like an
@@ -4253,6 +4394,18 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
                     let params: Vec<Ty> = sig.params.iter().map(|param| self.subst_shape(store, *param, args)).collect();
                     let ret = self.subst_shape(store, sig.ret, args);
                     ElemTy::FnPtr(store.intern_fn_ptr(FnSig { unsafety: sig.unsafety, params, ret }))
+                }
+                None => elem,
+            },
+            // A boxed payload: `Option<Box<T>>` in a template is a box over the
+            // parameter, so the pointee follows the instantiation exactly as a
+            // declared field's `Ty::Box` does. Without this the row would keep the
+            // template's parameter and a body's dereference would be a type no
+            // instantiation named.
+            ElemTy::Box(pointee) => match store.pointees.get(pointee as usize).copied() {
+                Some(inner) => {
+                    let mapped = self.subst_shape(store, inner, args);
+                    ElemTy::Box(store.intern_pointee(mapped))
                 }
                 None => elem,
             },
@@ -5765,6 +5918,16 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
     /// were. `false` is a row whose binding names a different type than the one the
     /// parameter was already bound to — `S<Proj, u8>` where `Proj` yields `i64` —
     /// which is rustc's E0271 and must not become a pass.
+    ///
+    /// A call bound names a parameter the same way, from the other end:
+    /// `impl<F: Copy + FnOnce(TokenMarker) -> T, T: Token> Peek for F` writes `T`
+    /// nowhere but `F`'s output, so the self type settles `F`, leaves `T` empty,
+    /// and the row was read as refuted at `T`'s bounds. rustc accepts that shape
+    /// because a call bound's output is the one position a parameter may stand in
+    /// alone (E0207 allows the output and not the input: `impl<F: FnOnce(T) -> T,
+    /// T>` is `the type parameter T is not constrained`), so `T` is read out of the
+    /// signature — syn's `lookahead.rs:336` and the `E0277 F: Sealed` that a
+    /// supertrait of `Peek` was answered with.
     fn solve_assoc_slots(&self, params: &[GenericParam], own: &[GenericParam], binds: &mut [Option<Ty>]) -> bool {
         for index in 0..params.len() {
             let Some(arg) = binds.get(index).copied().flatten() else { continue };
@@ -5780,6 +5943,53 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
                     Some(held) if held == answer => {}
                     Some(_) => return false,
                 }
+            }
+            if let Some(call) = params[index].call.as_ref() {
+                if !self.call_signature_binds(&call.sig, arg, index, own, binds) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    /// Fill the slots a row's call bound names in its own signature, from the call
+    /// bound the argument carries — [`Resolution::assoc_slot_answer`]' one field over.
+    ///
+    /// Only an argument that is the *asking* impl's own parameter is read: the row
+    /// `impl<F: FnOnce(Marker) -> T, T: Token> Sealed for F` is asked of the asker's
+    /// `F`, and the asker's own bound — the same signature written in the asker's
+    /// parameter space — says what the output stands for. A closed callable is left
+    /// as it was, because its output is knowable here but not at the projection:
+    /// `<fn(u8) -> i64 as Ends>::Out` is read by `assoc_binding_for`, which binds no
+    /// slot from a signature, so reading the argument's registered signature in this
+    /// function alone would accept the obligation and print `()` where rustc prints
+    /// the output. `false` is an argument whose signature gives one slot two types,
+    /// which no substitution makes one row.
+    fn call_signature_binds(&self, written: &FnSig, arg: Ty, index: usize, own: &[GenericParam], binds: &mut [Option<Ty>]) -> bool {
+        let Ty::Param(open) = arg else { return true };
+        let Some(asker) = own.get(open as usize).and_then(|mine| mine.call.as_ref()) else { return true };
+        if asker.sig.params.len() != written.params.len() {
+            return true;
+        }
+        for (want, have) in written.params.iter().zip(asker.sig.params.iter()).chain(std::iter::once((&written.ret, &asker.sig.ret))) {
+            if let Ty::Param(slot) = *want {
+                let slot = slot as usize;
+                if slot == index || slot >= binds.len() {
+                    continue;
+                }
+                match binds[slot] {
+                    None => binds[slot] = Some(*have),
+                    Some(held) if held == *have => {}
+                    Some(_) => return false,
+                }
+                continue;
+            }
+            // A closed part of the row's signature whose counterpart differs is a
+            // pair the binder does not decide: the call site refutes it, and
+            // `call_bound_refutes` is where coherence reads the same field.
+            if want != have {
+                return true;
             }
         }
         true
@@ -7257,7 +7467,7 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
                     Ty::PrimRef { elem, mutable } => Some(Ty::OptRef { elem, mutable, raw: false }),
                     Ty::RawPtr { elem, mutable } => Some(Ty::OptRef { elem, mutable, raw: true }),
                     Ty::Assoc(id) => Some(Ty::Option { elem: ElemTy::Assoc(id) }),
-                    other => ElemTy::of(store, other).map(|elem| Ty::Option { elem }),
+                    other => option_elem(store, other).map(|elem| Ty::Option { elem }),
                 }
             }
             // A container whose element is a parameter: `fn take<T>(v: Vec<T>)`,
@@ -8017,6 +8227,22 @@ impl Footprint for Resolution {
     }
 }
 
+/// The element a *substituted* option payload is: [`ElemTy::of`] and the one
+/// payload it does not answer, a box.
+///
+/// `Ty::Box` is an element only inside an `Option` here — `Option<Box<T>>` is the
+/// `last` field of syn's `Punctuated<T, P>`, and the substitution that carries an
+/// instantiation's argument into that payload has to rebuild the same element it
+/// started from. [`ElemTy::of`] is left answering `None` for a box so that a
+/// sequence of boxes stays the shape this build refuses rather than one it lays
+/// out without a release for.
+fn option_elem(store: &mut Store, inner: Ty) -> Option<ElemTy> {
+    match inner {
+        Ty::Box(row) => Some(ElemTy::Box(row)),
+        other => ElemTy::of(store, other),
+    }
+}
+
 /// The `Option` a written payload type names: the tag-and-payload shape
 /// `Some`/`None` build, or the tag-beside-address [`Ty::OptRef`] when the
 /// payload is an address — `&T`, `*const T`, and the `__ptr<T>` the prelude
@@ -8073,6 +8299,20 @@ pub fn option_payload(store: &mut Store, inner: Ty) -> Option<Ty> {
         // never the one-word `OptRef` a `Box`-shaped payload is. This is the shape
         // an error chain's `next` field holds.
         Ty::Dyn { def, mutable, owned, markers } => Some(Ty::Option { elem: ElemTy::Dyn { def, mutable, owned, markers } }),
+        // `Option<Box<T>>`: the box is one address and never null, so the option
+        // is that address and `None` is the word no `Box` holds — rustc's own
+        // one-word layout for it, and the shape syn's `Punctuated<T, P>` keeps
+        // its `last` element in. The pointee may be a parameter: the address is
+        // one word whatever it points at, which is what makes this the payload an
+        // *open* `T` needs.
+        //
+        // Only a one-word box is this element, and every box of more than one word
+        // is a variant of its own before it can arrive here: `Box<[T]>` is
+        // [`Ty::BoxSlice`], `Box<str>` is [`Ty::BoxStr`], and a box of a type with
+        // no size is [`Ty::BoxUnsized`]. So a `Ty::Box` is one address whatever its
+        // row names, and laying one out in a slot sized for its address cannot
+        // truncate it. Those three fall through to the refusal that names them.
+        Ty::Box(row) => Some(Ty::Option { elem: ElemTy::Box(row) }),
         other => ElemTy::of(store, other).map(|elem| Ty::Option { elem }),
     }
 }
@@ -8163,6 +8403,12 @@ fn comparable_shape(store: &Store, res: &Resolution, ty: Ty) -> bool {
         // A raw pointer's row is the type itself, so the two sides compare as
         // spellings of one address type.
         ElemTy::RawPtr { pointee, .. } => store
+            .pointees
+            .get(pointee as usize)
+            .is_some_and(|inner| comparable_shape(store, res, *inner)),
+        // A box names its pointee the same way, so `Box<T>` against `Box<u8>` is
+        // `T` against `u8`.
+        ElemTy::Box(pointee) => store
             .pointees
             .get(pointee as usize)
             .is_some_and(|inner| comparable_shape(store, res, *inner)),
@@ -8594,10 +8840,12 @@ fn register_items<'a>(
                         prelude: false,
                         builtin: false,
                         auto: false,
+                        unsafety: t.unsafety,
                         on_unimplemented: on_unimplemented_of(&t.attrs),
                         foreign: None,
                         methods_read: false,
                         foreign_members: None,
+                        private_supertraits: Vec::new(),
                     });
                     pending.push((def, PendingItem::Trait(t), module));
                 }
@@ -8786,6 +9034,26 @@ fn names_a_result_in(ty: &busty_meta::MetaTy) -> bool {
         | busty_meta::MetaTy::Vec { elem }
         | busty_meta::MetaTy::Option { elem } => names_a_result_in(elem),
         busty_meta::MetaTy::Ptr { pointee, .. } => names_a_result_in(pointee),
+        _ => false,
+    }
+}
+
+/// Whether a record's written types name one of the declaration's own parameters,
+/// which is how a generic item's signature is spelled: a function that declares
+/// `T` writes `param:0`, and no dependent can supply it.
+fn names_a_param(params: &[busty_meta::MetaTy], ret: &busty_meta::MetaTy) -> bool {
+    params.iter().any(names_a_param_in) || names_a_param_in(ret)
+}
+
+fn names_a_param_in(ty: &busty_meta::MetaTy) -> bool {
+    match ty {
+        busty_meta::MetaTy::Param(_) => true,
+        busty_meta::MetaTy::Result { ok, err } => names_a_param_in(ok) || names_a_param_in(err),
+        busty_meta::MetaTy::Slice { elem, .. }
+        | busty_meta::MetaTy::Array { elem, .. }
+        | busty_meta::MetaTy::Vec { elem }
+        | busty_meta::MetaTy::Option { elem } => names_a_param_in(elem),
+        busty_meta::MetaTy::Ptr { pointee, .. } => names_a_param_in(pointee),
         _ => false,
     }
 }
@@ -8986,39 +9254,24 @@ fn image_order(crates: &[(String, busty_meta::MetaIndex)]) -> Vec<usize> {
 /// order has to respect.
 fn named_images(krate: &busty_meta::MetaIndex, names: &[&str]) -> Vec<usize> {
     let mut paths: Vec<&str> = Vec::new();
-    let mut tys: Vec<&busty_meta::MetaTy> = Vec::new();
+    let (tys, self_types) = carried_types(krate);
+    paths.extend(self_types);
     for function in &krate.fns {
         paths.push(&function.path);
-        tys.extend(function.params.iter());
-        tys.push(&function.ret);
-    }
-    for method in &krate.methods {
-        paths.push(&method.ty);
-        tys.extend(method.params.iter());
-        tys.push(&method.ret);
     }
     for method in &krate.trait_methods {
         paths.push(&method.trait_path);
-        paths.push(&method.self_ty);
-        tys.extend(method.params.iter());
-        tys.push(&method.ret);
     }
     for constant in &krate.assoc_consts {
-        paths.push(&constant.ty);
         if let Some(path) = &constant.trait_path {
             paths.push(path);
         }
-        tys.push(&constant.value_ty);
     }
     for constant in &krate.consts {
         paths.push(&constant.path);
-        tys.push(&constant.ty);
     }
     for structure in &krate.structs {
         paths.push(&structure.path);
-        for variant in &structure.variants {
-            tys.extend(variant.fields.iter().map(|field| &field.ty));
-        }
     }
     for trait_item in &krate.traits {
         paths.push(&trait_item.path);
@@ -9192,28 +9445,17 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
         // signature takes the same rule a carried trait method's does, and so does
         // an inherent method, a const or a public field — the writer spells them by
         // path, so the reader must resolve them by path.
-        let mut written: Vec<&busty_meta::MetaTy> = Vec::new();
-        for function in &krate.fns {
-            written.extend(function.params.iter());
-            written.push(&function.ret);
-        }
-        for method in &krate.methods {
-            written.extend(method.params.iter());
-            written.push(&method.ret);
-        }
-        for method in &krate.trait_methods {
-            written.extend(method.params.iter());
-            written.push(&method.ret);
-        }
-        for constant in &krate.consts {
-            written.push(&constant.ty);
-        }
-        for structure in &krate.structs {
-            for variant in &structure.variants {
-                written.extend(variant.fields.iter().map(|field| &field.ty));
-            }
-        }
-        for path in written.into_iter().flat_map(shipped_paths_in) {
+        //
+        // A record carries a type in one more place than its parameters and answer:
+        // the type it is *about*. An inherent method is written under its own type's
+        // path, a carried trait method under its self type's, an associated constant
+        // under the type it belongs to, and a trait impl under its self type — all
+        // bare tokens rather than records, and all just as read by path. Leaving
+        // them out bound `proc_macro::Span` in a signature and left the very same
+        // type unresolvable one record later: `proc-macro2`'s `impl FromStr2 for
+        // proc_macro::Literal` was withheld because the reader had never walked a
+        // self type, while `Span::unwrap`'s answer to the same type bound fine.
+        for path in carried_paths(krate) {
             if adts.contains_key(&path) {
                 continue;
             }
@@ -9298,6 +9540,10 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
                     transparent: repr.transparent,
                     align: repr.align,
                     c_order: repr.c_order,
+                    // The declaring crate's `#[non_exhaustive]`, which is the whole
+                    // of what it promises a dependent: the attribute decides
+                    // nothing inside the crate that wrote it.
+                    non_exhaustive: structure.non_exhaustive,
                 },
             );
         }
@@ -9379,6 +9625,7 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
                 transparent: repr.transparent,
                 align: repr.align,
                 c_order: repr.c_order,
+                non_exhaustive: structure.non_exhaustive,
             };
             if kind == AdtKind::Struct && adt.variants.first().is_some_and(|variant| variant.fields.is_empty()) {
                 res.unit_structs.push(def);
@@ -9393,8 +9640,8 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
             // own and never a type a dependent could write.
             if !structure.params.is_empty() {
                 let mut params = Vec::with_capacity(structure.params.len());
-                for (at, default) in structure.params.iter().enumerate() {
-                    let default = default.as_ref().and_then(|ty| resolve_meta_ty(store, res, ty, &adts, &mut opaques));
+                for (at, param) in structure.params.iter().enumerate() {
+                    let default = param.default.as_ref().and_then(|ty| resolve_meta_ty(store, res, ty, &adts, &mut opaques));
                     params.push(GenericParam {
                         name: format!("P{at}"),
                         bounds: Vec::new(),
@@ -9404,7 +9651,11 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
                         applied: Vec::new(),
                         higher_ranked: Vec::new(),
                         subject: Vec::new(),
-                        is_const: false,
+                        // `const N: usize`: the position stands for a value, which is
+                        // what an application writing `Arr<4>` there supplies. A
+                        // dependent that read every position as a type refused it
+                        // with `E0747`.
+                        is_const: param.is_const,
                         const_ty: None,
                         default,
                         span: Span::DUMMY,
@@ -9429,6 +9680,24 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
             // dependent that *names* the item is refused by name through the
             // withheld table instead.
             let deferred = names_a_result(&function.params, &function.ret);
+            // A signature that names the record's own type parameter is a function
+            // declaring one. This build emits no body for an instantiation it never
+            // made, so a call has no symbol to reach; binding the record anyway gave
+            // the parameter a type variable no argument can supply, and a call to
+            // `dep::id(3u8)` answered `expected {type parameter}, found u8` about a
+            // program rustc runs. Withheld, so it is refused by shape instead.
+            if names_a_param(&function.params, &function.ret) {
+                diags.push(busty_diag::Diagnostic::warning(
+                    Some(Code::UNSUPPORTED),
+                    Span::DUMMY,
+                    format!(
+                        "`{}` exports `{}`, whose signature names one of its own type parameters: this build's metadata carries no generics, so a dependent cannot call it",
+                        krate.name, function.path
+                    ),
+                ));
+                unspellable.push((function.path.clone(), busty_meta::MetaShape::Generic));
+                continue;
+            }
             let resolved = match deferred {
                 true => None,
                 false => Some(extern_sig(store, res, &adts, &mut opaques, &function.params, &function.ret)),
@@ -9616,11 +9885,12 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
                 module,
                 name: name.to_owned(),
                 ty,
-                value,
+                value: std::rc::Rc::new(value),
                 is_static: false,
                 mutable: false,
                 folded: None,
                 fold_refusal: None,
+                initialiser_checked: false,
                 span: Span::DUMMY,
             });
         }
@@ -9668,6 +9938,16 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
                     span: Span::DUMMY,
                 })
                 .collect();
+            let foreign_consts: Vec<ForeignConst> = trait_item
+                .assoc_consts
+                .iter()
+                .map(|constant| ForeignConst {
+                    name: constant.name.clone(),
+                    ty: resolve_meta_ty(store, res, &constant.ty, &adts, &mut opaques),
+                    provided: constant.provided,
+                    value: constant.value.clone(),
+                })
+                .collect();
             res.traits.push(TraitDef {
                 def,
                 name: name.to_owned(),
@@ -9682,6 +9962,7 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
                 prelude: false,
                 builtin: false,
                 auto: false,
+                unsafety: trait_item.unsafety,
                 on_unimplemented: None,
                 foreign: Some(krate.name.clone()),
                 // A declaration the image says was read part way is one no `impl`
@@ -9691,7 +9972,15 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
                 foreign_members: Some(Box::new(ForeignMembers {
                     methods: trait_item.methods.clone(),
                     provided: trait_item.provided.clone(),
+                    // The associated constants the declaration names: a required
+                    // one an `impl` here owes (`E0046`), a provided one a read of
+                    // it answers. `Self` in a declared type is parameter 0, the
+                    // position a trait's own list gives it.
+                    consts: foreign_consts,
                 })),
+                // The bounds the declaration wrote at a path this crate cannot
+                // name: the sealed idiom, which no `impl` here can ever satisfy.
+                private_supertraits: trait_item.private_supertraits.clone(),
             });
             // The parameters the declaration writes, so a use of it is held to
             // rustc's arity: `Self` holds position 0 of every trait's list, and
@@ -9700,8 +9989,13 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
             // that omits that argument gets, which is what `E0107` is asked
             // about: `trait IntoDeserializer<'de, E = Error>` may be written with
             // one argument and `trait Serializer` with none.
-            if !trait_item.params.is_empty() {
-                let placeholder = |name: String, default: Option<Ty>| GenericParam {
+            // Always, even for a trait that declares none: `Self` holds position 0
+            // of every trait's list, exactly as it does for a trait this crate
+            // declares, and a consumer that reads the list's length as the arity
+            // (`register_provided_consts`) would otherwise answer 0 for a trait
+            // whose argument list is `[Self]`.
+            {
+                let placeholder = |name: String, default: Option<Ty>, is_const: bool| GenericParam {
                     name,
                     bounds: Vec::new(),
                     markers: Vec::new(),
@@ -9710,18 +10004,19 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
                     applied: Vec::new(),
                     higher_ranked: Vec::new(),
                     subject: Vec::new(),
-                    is_const: false,
+                    is_const,
                     const_ty: None,
                     default,
                     span: Span::DUMMY,
                 };
                 let mut params = Vec::with_capacity(trait_item.params.len() + 1);
-                params.push(placeholder("Self".to_owned(), None));
-                for (at, default) in trait_item.params.iter().enumerate() {
-                    let default = default
+                params.push(placeholder("Self".to_owned(), None, false));
+                for (at, param) in trait_item.params.iter().enumerate() {
+                    let default = param
+                        .default
                         .as_ref()
                         .and_then(|ty| resolve_meta_ty(store, res, ty, &adts, &mut opaques));
-                    params.push(placeholder(format!("P{at}"), default));
+                    params.push(placeholder(format!("P{at}"), default, param.is_const));
                 }
                 res.push_params(def, params);
             }
@@ -9904,6 +10199,17 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
                 derived: false,
             });
             impl_defs.push(Some(def));
+            // An impl record with no method row hanging off it: this crate answers
+            // the obligation from it and answers no call through it, because the row
+            // that would name the body is one the image could not write.
+            if !krate.trait_methods.iter().any(|method| method.impl_ix == Some(at)) {
+                res.foreign_impl_heads.push(ForeignImplHead {
+                    self_ty,
+                    trait_def,
+                    trait_path: item.trait_path.clone(),
+                    krate: krate.name.clone(),
+                });
+            }
         }
         for method in &krate.trait_methods {
             let Some(self_ty) = extern_self_ty(store, res, &method.self_ty, &adts) else {
@@ -10214,6 +10520,17 @@ fn extern_self_ty(
 /// declared — an `--extern` crate's root or the floor's. A path that starts at a
 /// module **this** crate declares is a local name, and binding a row to a local
 /// type of the same name would be the wrong answer rather than a refusal.
+///
+/// The two shipped roots are the exception, and they are the floor's even though
+/// the prelude declares them with a `mod` item: the driver splices `core` and
+/// `std` beside the crate root before the crate is read, so a crate that wrote
+/// either name is refused `E0428` and neither can be a local module. A path
+/// rooted there names a type this compiler ships — `core::ffi::CStr`, which
+/// `quote`'s `impl ToTokens for CStr` carries as its self type, and which a
+/// dependent that names it gets from its own floor exactly as it gets `CString`
+/// from the surface's `std::ffi`. Refusing the tree for those two roots withheld
+/// a row whose type the dependent already had, so the impl was refused by name
+/// in a program rustc compiles.
 fn extern_adt(
     store: &Store,
     res: &Resolution,
@@ -10225,12 +10542,23 @@ fn extern_adt(
     }
     let segments = path_segments(path)?;
     let root = res.child(store, CRATE_ROOT, &segments[0]).map(|child| child.module)?;
-    if res.module(root).def.is_some() {
+    if res.module(root).def.is_some() && !matches!(segments[0].as_str(), "core" | "std") {
         return None;
     }
     res.item_path(store, CRATE_ROOT, &segments, false, Namespace::Type, Span::DUMMY)
         .ok()
-        .filter(|def| res.adt(*def).is_some())
+        // The def's own kind, not `res.adt`: a floor declaration's `AdtDef` is
+        // written when the crate's fields are resolved, which is *after* the
+        // images are read, so asking for the row here would refuse every shipped
+        // type — `core::ffi::CStr` among them. The kind is what this test is
+        // about (a trait or an alias is a name in the type namespace too, and
+        // neither is an `Adt`), and it is on the def row from the first walk.
+        .filter(|def| {
+            matches!(
+                store.defs.get(*def as usize).map(|row| row.kind),
+                Some(def_kind::STRUCT | def_kind::ENUM | def_kind::UNION)
+            )
+        })
 }
 
 /// The trait an `impl … for …` in an image names, as the def this compilation
@@ -10348,6 +10676,62 @@ fn push_extern_def(store: &mut Store, name: &str, kind: u8) -> DefId {
 }
 
 /// One image type as a local type. `None` is a type this build cannot represent.
+/// Every type an image's records carry, as the reader must bind them: the two
+/// lists are a signature's own types and fields (as [`busty_meta::MetaTy`]) and
+/// the bare tokens naming the type a record is **about** — an inherent method's
+/// `impl` type, a carried trait method's self type, an associated constant's, a
+/// trait impl's.
+///
+/// One walk, three readers: the type table [`register_externs`] binds before any
+/// row is read, `image_order`'s question of which image declares what, and the
+/// demand rule that keeps the floor module a carried type lives in. Three copies
+/// of this walk is how `proc_macro::Literal` came to be bound in a signature and
+/// missing one record later.
+fn carried_types<'a>(krate: &'a busty_meta::MetaIndex) -> (Vec<&'a busty_meta::MetaTy>, Vec<&'a str>) {
+    let mut written: Vec<&busty_meta::MetaTy> = Vec::new();
+    for function in &krate.fns {
+        written.extend(function.params.iter());
+        written.push(&function.ret);
+    }
+    for method in &krate.methods {
+        written.extend(method.params.iter());
+        written.push(&method.ret);
+    }
+    for method in &krate.trait_methods {
+        written.extend(method.params.iter());
+        written.push(&method.ret);
+    }
+    for constant in &krate.consts {
+        written.push(&constant.ty);
+    }
+    for constant in &krate.assoc_consts {
+        written.push(&constant.value_ty);
+    }
+    for structure in &krate.structs {
+        for variant in &structure.variants {
+            written.extend(variant.fields.iter().map(|field| &field.ty));
+        }
+    }
+    let mut carried: Vec<&str> = Vec::new();
+    carried.extend(krate.methods.iter().map(|method| method.ty.as_str()));
+    carried.extend(krate.trait_methods.iter().map(|method| method.self_ty.as_str()));
+    carried.extend(krate.assoc_consts.iter().map(|constant| constant.ty.as_str()));
+    carried.extend(krate.trait_impls.iter().map(|item| item.self_ty.as_str()));
+    (written, carried)
+}
+
+/// Every type path an image's records spell, as the providing image wrote it: a
+/// signature's, a field's, and the one naming the type a record is about. The path
+/// a shipped type carries is the path a program writes for it, so a reader — and
+/// the demand rule that decides which floor modules this crate's surface keeps —
+/// resolves them by path and by nothing else.
+pub fn carried_paths(krate: &busty_meta::MetaIndex) -> Vec<String> {
+    let (written, self_types) = carried_types(krate);
+    let mut out: Vec<String> = written.into_iter().flat_map(shipped_paths_in).collect();
+    out.extend(self_types.into_iter().filter(|path| path.contains("::")).map(str::to_owned));
+    out
+}
+
 /// The paths a [`busty_meta::MetaTy`] may need resolved through the floor: a type by
 /// value and the target of a reference. Every other spelling already resolves
 /// through the published surface the image carries.
@@ -10401,6 +10785,12 @@ fn resolve_meta_ty(
             Some(Ty::Slice { elem: resolve_elem_ty(store, res, elem, adts, opaques)?, mutable: *mutable, raw: false })
         }
         MetaTy::Array { elem, len } => Some(Ty::Array { elem: resolve_elem_ty(store, res, elem, adts, opaques)?, len: *len }),
+        // `[T; N]` where `N` is a const parameter of the declaration: the length is
+        // the value an application supplies, so the shape is the template's and an
+        // instantiation is what turns it into a number.
+        MetaTy::ArrayParam { elem, param } => {
+            Some(Ty::ArrayParam { elem: resolve_elem_ty(store, res, elem, adts, opaques)?, param: *param })
+        }
         MetaTy::Vec { elem } => Some(Ty::Vec { elem: resolve_elem_ty(store, res, elem, adts, opaques)? }),
         MetaTy::Option { elem } => Some(Ty::Option { elem: resolve_elem_ty(store, res, elem, adts, opaques)? }),
         // The floor's `Result<A, B>`, by its two arguments. It is *instantiated*
@@ -10462,6 +10852,7 @@ fn opaque_def(store: &mut Store, opaques: &mut Opaques, size: u64, align: u64) -
         AdtDef {
             name,
             kind: AdtKind::Struct,
+            non_exhaustive: false,
             variants: vec![VariantDef {
                 name: String::new(),
                 value: 0,
@@ -11146,10 +11537,12 @@ fn ensure_builtin_trait(store: &mut Store, res: &mut Resolution, name: &str) -> 
         prelude: false,
         builtin: true,
         auto: false,
+        unsafety: false,
         on_unimplemented: None,
         foreign: None,
         methods_read: true,
         foreign_members: None,
+        private_supertraits: Vec::new(),
     });
     // The trait's own parameters, `Self` first — then the one type argument
     // `From`/`Into`/`AsRef`… carry, so an applied bound (`T: Into<U>`) counts
@@ -12975,6 +13368,7 @@ pub fn register(
         const_fns,
         const_fn_bodies: HashMap::new(),
         consts_settled: false,
+        waiting_len: false,
         values: Vec::new(),
         places: Vec::new(),
         unit_structs: Vec::new(),
@@ -13021,6 +13415,7 @@ pub fn register(
         self_aliases: Vec::new(),
         reexport_roots: Vec::new(),
         foreign_methods: Vec::new(),
+        foreign_impl_heads: Vec::new(),
         ambiguous: Vec::new(),
         glob_variants: Vec::new(),
         variant_imports: Vec::new(),
@@ -13490,12 +13885,39 @@ pub fn register(
     let deferred = still_deferred;
 
     // 5. Signatures, now that `Ty` can name a struct or an enum.
+    //
+    // A signature whose type is an array sized by a module-level `const` waits:
+    // `fn total(xs: [i64; CAP])` needs `CAP`'s value, and constants are read after
+    // the impls, exactly as a *field* sized by one is. A field has a retry of its
+    // own; a signature had none, so `ty_of` answered nothing for a type the crate
+    // can name a line later and the item was refused with "cannot be built in this
+    // build". The waiting ones are collected here and re-asked after the constants.
+    let mut deferred_sigs: Vec<(DefId, &busty_syntax::FnTree, ModuleId, Span)> = Vec::new();
     for (def, item, module) in &pending {
         let PendingItem::Fn(f) = item else { continue };
         let span = store.defs.get(*def as usize).map(|row| Span::new(row.file, row.span_lo, 0)).unwrap_or(Span::DUMMY);
         let params = res.params(*def).to_vec();
         let scope = Scope::plain(&params, None).owned(res.nested.get(def).copied()).within(res.block_scoped.get(def).copied());
-        let Some(sig) = signature_of(store, &mut res, *module, *def, f, None, &scope, span, diags) else { continue };
+        res.waiting_len = false;
+        let mut scratch = Diags::new();
+        let sig = signature_of(store, &mut res, *module, *def, f, None, &scope, span, &mut scratch);
+        let Some(sig) = sig else {
+            // A length that is still waiting is the whole reason, and the sentence
+            // this attempt produced ("a type it names was refused where it was
+            // declared") is exactly the one the retry re-issues if the constant
+            // still does not fold. Anything else this attempt said is reported now.
+            if res.waiting_len {
+                deferred_sigs.push((*def, f, *module, span));
+            } else {
+                for diagnostic in scratch.items() {
+                    diags.push(diagnostic.clone());
+                }
+            }
+            continue;
+        };
+        for diagnostic in scratch.items() {
+            diags.push(diagnostic.clone());
+        }
         if f.foreign && !declare_c_abi(&mut res, *def, f, &sig, span, diags) {
             continue;
         }
@@ -13627,7 +14049,10 @@ pub fn register(
         if c.value.is_none() {
             continue;
         }
-        let Some(value) = c.value.clone() else { continue };
+        // The fold reads the tree where it is rather than a copy of it: a
+        // ten-thousand-element table is 40 bytes an element, and a copy of it held
+        // across the fold is a second one the peak pays for and nobody reads.
+        let Some(initialiser) = c.value.as_ref() else { continue };
         let span = store.defs.get(*def as usize).map(|row| Span::new(row.file, row.span_lo, 0)).unwrap_or(Span::DUMMY);
         // The constant's own scope, block included: a `static` a body declares names
         // the types that body's `use` declarations brought into it, exactly as a
@@ -13655,8 +14080,8 @@ pub fn register(
                     // resolver mutably: a `static` a body declares names what the
                     // block around it declared or imported.
                     let (owner, block) = (res.nested.get(def).copied(), res.block_scoped.get(def).copied());
-                    match const_data::fold(store, &mut res, *module, ty, &value, &mut seen, owner, block) {
-                        Ok(data) => (Some(data), None),
+                    match const_data::fold(store, &mut res, *module, ty, initialiser, &mut seen, owner, block) {
+                        Ok(data) => (Some(const_data::tables_as_bytes(store, &res, ty, data)), None),
                         Err(LenMiss::Refused(reason)) => (None, Some(reason)),
                         Err(LenMiss::Waiting) => (None, Some("an initialiser this pass could not settle".to_owned())),
                     }
@@ -13667,14 +14092,31 @@ pub fn register(
                 module: *module,
                 name: c.name.clone(),
                 ty,
-                value,
+                value: c.value.clone().unwrap_or_else(|| std::rc::Rc::new(ExprTree { span, kind: busty_syntax::ExprKind::Unit })),
                 is_static: c.is_static,
                 mutable: c.mutable,
-                folded,
+                folded: folded.map(std::rc::Rc::new),
+                initialiser_checked: false,
                 fold_refusal,
                 span,
             });
         }
+    }
+
+    // 7b-bis0. The signatures that waited for a module-level `const`, now that the
+    //          constant's value is read: `fn total(xs: [i64; CAP])` is the shape,
+    //          and a length naming an associated constant is answered by the same
+    //          pass, since every `impl` has been registered above. One that still
+    //          fails here reports its own sentence — the deferral was silent, and
+    //          this is where silence ends.
+    for (def, f, module, span) in deferred_sigs {
+        let params = res.params(def).to_vec();
+        let scope = Scope::plain(&params, None).owned(res.nested.get(&def).copied()).within(res.block_scoped.get(&def).copied());
+        let Some(sig) = signature_of(store, &mut res, module, def, f, None, &scope, span, diags) else { continue };
+        if f.foreign && !declare_c_abi(&mut res, def, f, &sig, span, diags) {
+            continue;
+        }
+        res.sigs.push(def, sig);
     }
 
     // 7b-bis. Enum discriminants: the tag each variant's values carry.
@@ -14330,7 +14772,7 @@ fn copy_impls_are_plain(store: &Store, res: &mut Resolution, diags: &mut Diags) 
                         None => "a generic parameter".to_owned(),
                     },
                     Ty::GenVar(_) => "a generic parameter".to_owned(),
-                    other => res.ty_name(other),
+                    other => res.ty_name_with(store, other),
                 };
                 match unread {
                     Some(param) => diags.error(
@@ -14567,6 +15009,16 @@ fn copyable_field(store: &Store, res: &Resolution, def: DefId, ty: Ty, args: &[T
                 true => FieldCopy::Copy,
                 false => FieldCopy::NotCopy,
             },
+            // An element that owns a block is not `Copy` however it is wrapped.
+            // This arm answered `Copy` for all of them, so `#[derive(Copy)]` on a
+            // struct whose field is an `Option<Box<T>>`, an `Option<String>` or an
+            // `Option<Vec<T>>` was accepted where rustc answers E0204 — two owners
+            // of one block, released twice. The box is the element this unit
+            // added; the other three were already wrong here.
+            ElemTy::Box(_) | ElemTy::String | ElemTy::Vec(_) | ElemTy::Dyn { owned: true, .. } => FieldCopy::NotCopy,
+            // A container element is `Copy` exactly when its own element is, which
+            // is what `Option<Option<String>>` needs and the arm above cannot see.
+            ElemTy::Option(_) | ElemTy::Array(_) => copyable_field(store, res, def, elem.ty(store), args, params),
             _ => FieldCopy::Copy,
         },
         // A trait object is unsized behind its pointer: an owning one is a box by
@@ -16328,7 +16780,10 @@ fn array_len(
                 None => {
                     return match array_len_segments(store, res, module, std::slice::from_ref(name)) {
                         LenFold::Value(value) => Some(ArrayLength::Value(value)),
-                        LenFold::Waiting => None,
+                        LenFold::Waiting => {
+                            res.waiting_len = true;
+                            None
+                        }
                         LenFold::Refused(reason) => {
                             refusal(
                                 diags,
@@ -16348,7 +16803,10 @@ fn array_len(
             return match array_len_value(store, res, module, expr) {
                 LenFold::Value(value) => Some(ArrayLength::Value(value)),
                 // No diagnostic: the field is retried once the constants are read.
-                LenFold::Waiting => None,
+                LenFold::Waiting => {
+                    res.waiting_len = true;
+                    None
+                }
                 LenFold::Refused(reason) => {
                     refusal(
                         diags,
@@ -17360,7 +17818,12 @@ fn option_ty(
             refusal(
                 diags,
                 span,
-                &format!("an `Option` of `{}` (a payload here is {}, and `{}` is not)", res.ty_name(inner), PAYLOAD_ROWS, res.ty_name(inner)),
+                &format!(
+                    "an `Option` of `{}` (a payload here is {}, and `{}` is not)",
+                    res.ty_name_with(store, inner),
+                    PAYLOAD_ROWS,
+                    res.ty_name_with(store, inner)
+                ),
             );
             None
         }
@@ -18656,6 +19119,7 @@ fn resolve_adt(
                     value: 0,
                 }],
                 align: repr_align(&s.attrs),
+                non_exhaustive: s.attrs.has("non_exhaustive"),
             })
         }
         PendingItem::Union(s) => {
@@ -18692,6 +19156,7 @@ fn resolve_adt(
                 // `#[repr(C)]` on a union says nothing a union does not already
                 // mean, and no union's layout is order-dependent.
                 c_order: true,
+                non_exhaustive: s.attrs.has("non_exhaustive"),
             })
         }
         PendingItem::Enum(e) => {
@@ -18775,6 +19240,7 @@ fn resolve_adt(
                 // A `#[repr(C)]` enum is refused where it is written, so every enum
                 // that reaches here is rustc's default representation.
                 c_order: false,
+                non_exhaustive: e.attrs.has("non_exhaustive"),
             })
         }
     }
@@ -18873,7 +19339,7 @@ pub const ELEMENT_ROWS: &str =
 /// not to a slice or a `str`, which the payload holds whole), a raw pointer, and
 /// a `Box<dyn Trait>`.
 pub const PAYLOAD_ROWS: &str =
-    "a number, a `bool`, a `char`, a `&str`, a `String`, a `&[u8]`, a tuple, a reference to a sized value, a raw pointer, a struct, an enum, a `Vec`, an `Option`, a `Box<dyn Trait>` or `()`";
+    "a number, a `bool`, a `char`, a `&str`, a `String`, a `&[u8]`, a tuple, a reference to a sized value, a raw pointer, a `Box<T>` of a sized type, a struct, an enum, a `Vec`, an `Option`, a `Box<dyn Trait>` or `()`";
 
 /// Whether this ADT is the unsized type a `Box` of it cannot be laid out at one
 /// word: the `core::ffi::CStr` this compiler ships, or any type the driver has
@@ -19937,10 +20403,12 @@ fn operator_trait(store: &mut Store, res: &mut Resolution, name: &str) -> Option
         prelude: false,
         builtin: true,
         auto: false,
+        unsafety: false,
         on_unimplemented: None,
         foreign: None,
         methods_read: true,
         foreign_members: None,
+        private_supertraits: Vec::new(),
     });
     let param = |pname: &str, default: Option<Ty>| GenericParam {
         name: pname.to_owned(),
@@ -20060,10 +20528,12 @@ fn prelude_trait(store: &mut Store, res: &mut Resolution, path: &str) -> Option<
         prelude: true,
         builtin: false,
         auto: false,
+        unsafety: false,
         on_unimplemented: None,
         foreign: None,
         methods_read: true,
         foreign_members: None,
+        private_supertraits: Vec::new(),
     });
     res.push_params(def, Vec::new());
     Some(def)
@@ -20246,6 +20716,7 @@ fn register_trait(
         Some(declared) => {
             declared.assoc_types = assoc_types;
             declared.auto = auto;
+            declared.unsafety = tree.unsafety;
         }
         None => res.traits.push(TraitDef {
             def,
@@ -20258,10 +20729,12 @@ fn register_trait(
             prelude: false,
             builtin: false,
             auto,
+            unsafety: tree.unsafety,
             on_unimplemented: on_unimplemented_of(&tree.attrs),
             foreign: None,
             methods_read: false,
             foreign_members: None,
+            private_supertraits: Vec::new(),
         }),
     }
 
@@ -20283,7 +20756,7 @@ fn register_trait(
         else {
             return;
         };
-        consts.push(TraitConst { name: constant.name.clone(), ty, span: constant.span, default: constant.value.clone() });
+        consts.push(TraitConst { name: constant.name.clone(), ty, span: constant.span, default: constant.value.as_deref().cloned() });
     }
     if let Some(declared) = res.traits.iter_mut().find(|declared| declared.def == def) {
         declared.consts = consts;
@@ -20438,10 +20911,12 @@ fn register_trait(
             prelude: false,
             builtin: false,
             auto: false,
+            unsafety: tree.unsafety,
             on_unimplemented: on_unimplemented_of(&tree.attrs),
             foreign: None,
             methods_read: true,
             foreign_members: None,
+            private_supertraits: Vec::new(),
         }),
     }
 }
@@ -20784,9 +21259,19 @@ fn register_impl(
     // threads safely, which is a promise the compiler cannot check and rustc makes
     // only an `unsafe impl` write it. `sync` carries the answer rather than naming
     // the trait by itself: a crate may declare a trait of its own called `Send`.
+    // A trait declared `unsafe trait` is the same obligation written by a person,
+    // and it is asked of the row whichever crate declared it: `bytemuck::Pod`'s
+    // promise holds no better for arriving in a metadata image.
     if let Some(def) = trait_def {
-        let auto = res.trait_of(def).is_some_and(|declared| declared.auto);
-        if auto && !tree.unsafety {
+        let declared = res.trait_of(def);
+        let auto = declared.is_some_and(|declared| declared.auto);
+        // A trait written `unsafe trait` asks for the same declaration: the
+        // invariants it promises are ones the compiler cannot check, so an `impl`
+        // without `unsafe` claims a contract it never made. Read from the row
+        // whether the declaration is this crate's or a dependency's image, because
+        // the promise crosses a crate boundary exactly as it stands inside one.
+        let unsafe_trait = auto || declared.is_some_and(|declared| declared.unsafety);
+        if unsafe_trait && !tree.unsafety {
             diags.error(
                 Code::AUTO_TRAIT_UNSAFE,
                 tree.self_ty_span,
@@ -20798,13 +21283,33 @@ fn register_impl(
             return;
         }
         // The mirror of E0200: `unsafe` is a promise about a trait whose invariants
-        // the compiler cannot check (`Send`, `Sync`), and writing it for any other
-        // trait claims a contract that trait never made.
-        if !auto && tree.unsafety {
+        // the compiler cannot check (`Send`, `Sync`, or any trait written `unsafe
+        // trait`), and writing it for any other trait claims a contract that trait
+        // never made.
+        if !unsafe_trait && tree.unsafety {
             diags.error(
                 Code::IMPL_NOT_UNSAFE,
                 tree.self_ty_span,
                 format!("implementing the trait `{}` is not unsafe", res.trait_name(store, def)),
+            );
+            return;
+        }
+        // A dependency's trait declared with a **private** supertrait — the sealed
+        // idiom, `pub trait Widget: private::Sealed` — is one nothing here can
+        // implement: the bound's path names a module of the crate that wrote it,
+        // so no type in this crate can ever prove it. The image carries the fact
+        // that the bound exists even though it cannot carry the path, and this is
+        // the answer it exists for; a v16 image dropped the bound and accepted the
+        // `impl`.
+        if let Some(sealed) = declared.and_then(|row| row.private_supertraits.first()) {
+            let name = declared.map(|row| row.name.clone()).unwrap_or_default();
+            diags.error(
+                Code::TRAIT_NOT_IMPLEMENTED,
+                tree.self_ty_span,
+                format!(
+                    "the trait bound `{}: {sealed}` is not satisfied: `{name}` requires a supertrait its own crate keeps private",
+                    tree.self_ty.spelling()
+                ),
             );
             return;
         }
@@ -21906,6 +22411,24 @@ fn register_impl(
                         );
                     }
                 }
+                // The declaration's associated constants, by the same rule: a
+                // required one the block left out is `E0046`, and it was accepted
+                // while the image carried no constants at all — `bitflags::Flags`'
+                // `FLAGS` is the shape whose whole contract is the constant.
+                let wrote_const = |name: &str| tree.consts.iter().any(|constant| constant.name == name);
+                for required in &members.consts {
+                    if required.provided || wrote_const(&required.name) {
+                        continue;
+                    }
+                    diags.error(
+                        Code::MISSING_TRAIT_ITEM,
+                        tree.self_ty_span,
+                        format!(
+                            "not all trait items implemented, missing: `{}` of trait `{}`",
+                            required.name, trait_decl.name
+                        ),
+                    );
+                }
             }
         }
     }
@@ -22140,7 +22663,12 @@ fn register_provided_consts(store: &mut Store, res: &mut Resolution) {
         .collect();
     for (impl_def, trait_def, self_ty, trait_args) in headers {
         let Some(decl) = res.trait_of(trait_def).cloned() else { continue };
-        if !decl.consts.iter().any(|constant| constant.default.is_some()) {
+        // A trait this crate declares carries its defaults as initialisers; a
+        // dependency's carries them as folded scalars in its member list, and
+        // either is a row this pass may owe the impl.
+        let has_provided = decl.consts.iter().any(|constant| constant.default.is_some())
+            || decl.foreign_members.as_ref().is_some_and(|members| members.consts.iter().any(|constant| constant.provided));
+        if !has_provided {
             continue;
         }
         // A header that named fewer arguments than the trait declares is one the
@@ -22149,6 +22677,49 @@ fn register_provided_consts(store: &mut Store, res: &mut Resolution) {
         let arity = res.params(trait_def).len();
         if 1 + trait_args.len() != arity {
             continue;
+        }
+        // A **dependency's** declaration carries its provided constants as folded
+        // scalars rather than as initialisers: there is no expression to inline
+        // here, and the value the image carried is the one a read of
+        // `<S as Trait>::NAME` answers. A provided constant whose value the image
+        // could not carry (a `&'static str`, an aggregate, a default that names
+        // `Self`) gets no row, and a read of it is refused by name where the lookup
+        // fails rather than answered with a number nothing wrote.
+        if let Some(members) = &decl.foreign_members {
+            let at = res.module_of(trait_def);
+            let impl_params = res.params(impl_def).to_vec();
+            let mut args = Vec::with_capacity(1 + trait_args.len());
+            args.push(self_ty);
+            args.extend(trait_args.iter().copied());
+            for constant in &members.consts {
+                let (Some(declared_ty), Some(value)) = (constant.ty, constant.value) else { continue };
+                if res.consts.iter().any(|row| {
+                    row.trait_def == Some(trait_def)
+                        && row.name == constant.name
+                        && res.overlaps(store, row.self_ty, self_ty)
+                }) {
+                    continue;
+                }
+                let value = match value {
+                    busty_meta::MetaConstVal::Int(value) => ConstVal::Int(value),
+                    busty_meta::MetaConstVal::Bool(value) => ConstVal::Bool(value),
+                    // A `()` a provided constant folded to says nothing a row can
+                    // answer: no read of the name asks for it as a value.
+                    busty_meta::MetaConstVal::Unit => continue,
+                };
+                let ty = res.subst_ty(store, declared_ty, &args).unwrap_or(declared_ty);
+                res.consts.push(ConstDef {
+                    name: constant.name.clone(),
+                    self_ty,
+                    impl_params: impl_params.clone(),
+                    trait_def: Some(trait_def),
+                    public: true,
+                    ty,
+                    init: ConstInit::Scalar(value),
+                    module: at,
+                    span: Span::DUMMY,
+                });
+            }
         }
         // The block's own answer wins, in either spelling: an impl that writes the
         // constant has a row of this name for this type already.
@@ -23110,7 +23681,7 @@ fn register_const(
         // where it is read, and the checker decides there whether the initialiser is
         // a constant expression or code that runs.
         None => match constant.value.clone() {
-            Some(value) => ConstInit::Inlined(value),
+            Some(value) => ConstInit::Inlined((*value).clone()),
             None => return,
         },
     };
@@ -23193,6 +23764,25 @@ fn const_owner_src(res: &Resolution, store: &Store, module: ModuleId, src: &TySr
         },
         _ => None,
     }
+}
+
+/// The scalar a **trait declaration's** provided constant stands for, folded in the
+/// declaration's own parameter scope — where `Self` is parameter 0, the position a
+/// trait's list gives it.
+///
+/// It exists for the metadata image: a provided constant crosses as the value a
+/// dependent's read of `<S as Trait>::NAME` answers, the same way an implemented
+/// one already crosses. A default that names `Self` (or anything else this fold
+/// cannot see from the declaration alone) answers `None`, which the image writes as
+/// provided-with-no-value rather than as a number it invented.
+pub fn trait_const_value(
+    store: &Store,
+    res: &Resolution,
+    module: ModuleId,
+    default: &busty_syntax::ExprTree,
+) -> Option<ConstVal> {
+    let mut seen = Vec::new();
+    const_expr(module, store, res, default, Ty::Param(0), &mut seen)
 }
 
 fn const_expr(
@@ -23398,10 +23988,12 @@ mod tests {
             prelude: false,
             builtin: false,
             auto: false,
+            unsafety: false,
             on_unimplemented: None,
             foreign: None,
             methods_read: false,
             foreign_members: None,
+            private_supertraits: Vec::new(),
         }
     }
 

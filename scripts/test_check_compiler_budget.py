@@ -148,6 +148,10 @@ class BudgetCheck(unittest.TestCase):
              "python3 scripts/test_stub_body_audit.py -v",
              "python3 scripts/test_head_to_head.py -v",
              "python3 scripts/test_check_bar.py -v",
+             # The wall ratchet joined the lane with the `wall` job that runs it: a gate
+             # nothing runs from CI is a script, and this is the list that says which
+             # checks a merge actually waits on.
+             "python3 scripts/test_wall_time.py -v",
              # #979 put the host settlement in front of the bar sweep and did not add it
              # here, so the contract described a lane that had already grown a command and
              # this check read red on master for a reason no branch had caused. It is a
@@ -159,7 +163,14 @@ class BudgetCheck(unittest.TestCase):
              # code; the reporter's own test runs in the lane it reports on, so a
              # regression in the reporting is caught by the gate it reports for.
              "python3 scripts/test_lane_failure.py -v",
-             "python3 scripts/test_tree_distance.py -v"],
+             "python3 scripts/test_tree_distance.py -v",
+             # The crate census's floor is a committed number, so its rules are held
+             # where the other floors' are: `--mutate` proves each of the fifteen fails
+             # on its own mutation (a crate leaving the compiled set, an unpinned
+             # measurement, a reference arm on another rustc, a field that shrank), and
+             # the cases hold both directions of the floor -- it rises, never falls.
+             "python3 scripts/crate_census.py --mutate",
+             "python3 scripts/test_crate_census.py -v"],
             "the harness lane must be exactly the checked commands, nothing appended")
 
 

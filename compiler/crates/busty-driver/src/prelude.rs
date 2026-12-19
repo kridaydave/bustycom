@@ -6397,6 +6397,60 @@ fn serves_of(name: &str) -> &'static [&'static str] {
     SERVES.iter().find(|(fragment, _)| *fragment == name).map(|(_, names)| *names).unwrap_or(&[])
 }
 
+/// The demand-only modules a **dependency's** image writes a type of.
+///
+/// The demand rule reads this crate's own text, and an image is not that text: a
+/// carried signature spells the floor's types the way a program writes them, so
+/// `proc-macro2`'s `Ident::cmp` answers `core::cmp::Ordering` in a dependent that
+/// has never written `cmp` or `Ord` at all. The dependent's surface was spliced
+/// without the `cmp` fragment, the reader had no type to bind the signature to,
+/// and `Ident::cmp` was withheld from a crate that never calls it. An image is part
+/// of this compile — its records are bound and its bodies linked — so a module its
+/// carried types name is kept the way a spliced fragment's own text keeps one.
+///
+/// Only a *type* keeps a module; an item path (`core::mem::swap`) names a module
+/// this crate reaches through a call, which the reader refuses by name rather than
+/// splices.
+pub fn carried_modules(externs: &busty_resolve::Externs) -> Vec<&'static str> {
+    let mut out: Vec<&'static str> = Vec::new();
+    for (_, krate) in externs.crates.iter().chain(externs.reexported.iter()) {
+        for path in busty_resolve::carried_paths(krate) {
+            // Only a `core`/`std` path decides this. A dependency's own module
+            // (`dep::fs::Entry`) is a name this build binds through the image, not a
+            // fragment, and the two `std` modules whose fragments are not one answer
+            // — `alloc` is decided by [`ALLOC_CRATE_WORDS`] and `text` by its own
+            // criterion — are left to them.
+            let mut segments = path.split("::");
+            if !matches!(segments.next(), Some("core" | "std")) {
+                continue;
+            }
+            for segment in segments {
+                let Some(module) = DEMANDED.iter().find(|module| **module == segment) else { continue };
+                if matches!(*module, "text" | "alloc") || out.contains(module) {
+                    continue;
+                }
+                out.push(*module);
+            }
+        }
+    }
+    out
+}
+
+/// Whether a dependency's image carries a type of the `proc_macro` crate.
+///
+/// Every `proc-macro2` image does — `Span::unwrap` answers `proc_macro::Span` —
+/// and a dependent that writes none of those names still binds a signature that
+/// crosses them. The surface is spliced for it as the crate's own text would have
+/// spliced it; a reader with no `Span` to answer refused the item, which is a
+/// statement about this build for a program rustc compiles.
+pub fn carried_proc_macro(externs: &busty_resolve::Externs) -> bool {
+    externs
+        .crates
+        .iter()
+        .chain(externs.reexported.iter())
+        .any(|(_, krate)| busty_resolve::carried_paths(krate).iter().any(|path| path.starts_with("proc_macro::")))
+}
+
 /// The demandable modules this crate's own text names.
 ///
 /// A module is kept when the crate writes one of the names it declares — `Path`
@@ -9218,13 +9272,151 @@ pub fn demand(
     crate_files: &[busty_span::FileId],
     floor: &str,
 ) -> Vec<&'static str> {
+    demand_with(sources, crate_files, floor, &[])
+}
+
+/// [`demand`] with words the crate's own text does not carry — the surface modules
+/// the images it reads name ([`image_demand`]). They are words of the same scan
+/// rather than an addition to its answer, because a fragment spliced for one of
+/// them keeps the modules its own text names exactly as a fragment the crate's text
+/// demanded does: `std::ffi`'s `OsString::cmp` answers `core::cmp::Ordering`, and
+/// that module is spliced by the same rule.
+pub fn demand_with(
+    sources: &busty_span::SourceMap,
+    crate_files: &[busty_span::FileId],
+    floor: &str,
+    extra: &[&str],
+) -> Vec<&'static str> {
     match crate_words(sources, crate_files) {
         None => DEMANDED.to_vec(),
         // The floor is spliced whether or not a module is demanded, so the modules its
         // own text names are demanded by it: `crate::std::sync::atomic::{..}` is a
         // re-export the floor cannot do without, and a closure that ignored the floor
         // dropped `sync` and failed every case's resolution.
-        Some(words) => demanded_by(&words, floor),
+        Some(mut words) => {
+            for word in extra {
+                words.insert(word);
+            }
+            demanded_by(&words, floor)
+        }
+    }
+}
+
+/// The surface fragments the **images** this crate reads spell a path into.
+///
+/// The demand rule reads the crate's own words, and a dependent can carry a record
+/// from a dependency without writing any of them: `quote`'s `impl ToTokens for
+/// CString` is a `trait-method` row whose self type is `std::ffi::CString`, and a
+/// dependent whose text is `fn main() {}` spliced the `ffi` fragment away — so the
+/// row resolved to nothing and was withheld with a warning for a type the dependent
+/// could have named (`CString` in its own text is exactly what puts the fragment
+/// back). The module a record's path names is the word [`demanded_by`] already
+/// keeps a fragment for, so the images supply it here: a dependent of a crate whose
+/// records name `std::ffi::CString` keeps `std::ffi` and carries the row.
+///
+/// Only a path rooted in a shipped crate is read: a record's own `dep::X` is
+/// another image's, whose fragments its own compile already had.
+pub fn image_demand(externs: &busty_resolve::Externs) -> Vec<&'static str> {
+    fn collect<'a>(image: &'a busty_meta::MetaIndex, modules: &mut Vec<&'a str>) {
+        let mut note = |path: &'a str| {
+            let mut segments = path.split("::");
+            let Some(root) = segments.next() else { return };
+            if !matches!(root, "core" | "std" | "alloc") {
+                return;
+            }
+            let Some(module) = segments.next().filter(|module| !module.is_empty()) else { return };
+            if !modules.contains(&module) {
+                modules.push(module);
+            }
+        };
+        image_paths(image, &mut note);
+    }
+    let mut modules: Vec<&str> = Vec::new();
+    for (_, image) in externs.crates.iter().chain(externs.reexported.iter()) {
+        collect(image, &mut modules);
+    }
+    let mut out: Vec<&'static str> = Vec::new();
+    for module in modules {
+        for (name, _) in FRAGMENTS {
+            if !name.is_empty() && *name == module && !out.contains(name) {
+                out.push(name);
+            }
+        }
+    }
+    out
+}
+
+/// Every path one image spells, handed to `note`: the paths its records name a
+/// module by, and the type paths inside their signatures, fields and self types.
+fn image_paths<'a>(image: &'a busty_meta::MetaIndex, note: &mut impl FnMut(&'a str)) {
+    for function in &image.fns {
+        note(&function.path);
+        for param in &function.params {
+            meta_ty_paths(param, note);
+        }
+        meta_ty_paths(&function.ret, note);
+    }
+    for method in &image.methods {
+        note(&method.ty);
+        for param in &method.params {
+            meta_ty_paths(param, note);
+        }
+        meta_ty_paths(&method.ret, note);
+    }
+    for method in &image.trait_methods {
+        note(&method.self_ty);
+        note(&method.trait_path);
+        for param in &method.params {
+            meta_ty_paths(param, note);
+        }
+        meta_ty_paths(&method.ret, note);
+    }
+    for constant in &image.assoc_consts {
+        note(&constant.ty);
+        if let Some(path) = &constant.trait_path {
+            note(path);
+        }
+        meta_ty_paths(&constant.value_ty, note);
+    }
+    for constant in &image.consts {
+        note(&constant.path);
+        meta_ty_paths(&constant.ty, note);
+    }
+    for structure in &image.structs {
+        note(&structure.path);
+        for variant in &structure.variants {
+            for field in &variant.fields {
+                meta_ty_paths(&field.ty, note);
+            }
+        }
+    }
+    for declaration in &image.traits {
+        note(&declaration.path);
+    }
+    for reexport in &image.reexports {
+        note(&reexport.target);
+    }
+    for item in &image.opaque {
+        note(&item.path);
+    }
+}
+
+/// The paths one record type may need resolved through the floor: a type by value,
+/// the target of a reference, and the same inside a container.
+fn meta_ty_paths<'a>(ty: &'a busty_meta::MetaTy, note: &mut impl FnMut(&'a str)) {
+    use busty_meta::MetaTy;
+    match ty {
+        MetaTy::Adt(path) => note(path),
+        MetaTy::Ref { path, .. } => note(path),
+        MetaTy::Slice { elem, .. } | MetaTy::Array { elem, .. } | MetaTy::Vec { elem } | MetaTy::Option { elem } => {
+            meta_ty_paths(elem, note)
+        }
+        MetaTy::Ptr { pointee, .. } => meta_ty_paths(pointee, note),
+        MetaTy::Result { ok, err } => {
+            meta_ty_paths(ok, note);
+            meta_ty_paths(err, note);
+        }
+        _ => {}
     }
 }
 
@@ -9817,6 +10009,36 @@ mod tests {
             splice_text(&mut text, demanded, false, false, false);
             assert_eq!(text.capacity(), text.len(), "the splice reserved {} bytes for {} of text", text.capacity(), text.len());
         }
+    }
+
+    /// A dependent's own words decide the splice, and an image supplies the ones a
+    /// record spells: `std::ffi::CString` as a self type keeps `ffi` for a crate
+    /// whose text is `fn main() {}`. Without it the record was withheld and warned
+    /// about for a type the dependent could have named.
+    #[test]
+    fn an_images_paths_demand_the_surface_they_name() {
+        let image = |path: &str| {
+            let mut index = busty_meta::MetaIndex::default();
+            index.trait_methods.push(busty_meta::MetaTraitMethod {
+                impl_ix: None,
+                trait_path: "dep::ItsTrait".to_owned(),
+                self_ty: path.to_owned(),
+                name: "to_something".to_owned(),
+                symbol: "sym".to_owned(),
+                receiver: busty_meta::MetaReceiver::Ref,
+                params: Vec::new(),
+                ret: busty_meta::MetaTy::Primitive("usize".to_owned()),
+                unsafety: false,
+            });
+            busty_resolve::Externs { crates: vec![("dep".to_owned(), index)], reexported: Vec::new() }
+        };
+        let nothing = busty_resolve::Externs { crates: Vec::new(), reexported: Vec::new() };
+        assert_eq!(image_demand(&nothing), Vec::<&str>::new());
+        assert_eq!(image_demand(&image("std::ffi::CString")), ["ffi"]);
+        // A path the crate's own records carry, or one inside a module that is always
+        // spliced, is not a fragment: only a shipped root names one.
+        assert!(image_demand(&image("dep::ItsType")).is_empty());
+        assert!(image_demand(&image("core::fmt::Formatter")).is_empty());
     }
 
     /// `std::rc` is demand-only, and its two halves are one decision: the module

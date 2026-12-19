@@ -285,7 +285,11 @@ class GateEndToEndTest(unittest.TestCase):
         problems = check_derived.check(base="HEAD~1", cwd=self.dir, writer=True)
         self.assertEqual(len(problems), 1, problems)
         self.assertIn("compiler/driver/src/main.rs", problems[0])
-        self.assertIn("publish only its own five files", problems[0])
+        self.assertIn("publish only its own files", problems[0])
+        # Every one of them named, so a publisher path that stops being published shows
+        # up here as the set shrinking rather than as a silent widening of the exemption.
+        for path in check_derived.PUBLISHED:
+            self.assertIn(path, problems[0])
 
     def test_a_branch_carrying_the_same_five_files_still_fails(self):
         self.publish()
@@ -1060,7 +1064,7 @@ class WriterWorkflowTest(unittest.TestCase):
         finally:
             shutil.rmtree(tree, ignore_errors=True)
 
-    def gate_script(self, tree, waiting="", approve="ok", on_branch=True, running="0"):
+    def gate_script(self, tree, waiting="", approve="ok", on_branch=True, running="0", dispatch="ok"):
         """Run the landing-gate step's shell with `git`, `gh` and `sleep` stubbed.
 
         The step exists because a `pull_request` run caused by a `GITHUB_TOKEN` push is
@@ -1071,6 +1075,12 @@ class WriterWorkflowTest(unittest.TestCase):
         """
         text = self.read("derive.yml")
         block = text[text.index("      - name: Start the gate the landing pull request needs"):]
+        # To the next step, not to the end of the file: a harness that read on ran the
+        # following step's YAML as shell, and it only stayed green while this was the
+        # last step in the workflow.
+        following = block.find("\n      - name:", 1)
+        if following != -1:
+            block = block[:following]
         body = block.split("run: |", 1)[1]
         body = "\n".join(line[10:] if line.startswith(" " * 10) else line
                          for line in body.splitlines())
@@ -1087,6 +1097,7 @@ class WriterWorkflowTest(unittest.TestCase):
                   "echo \"$*\" >> \"$STUB_CALLS\"\n"
                   "case \"$*\" in\n"
                   "  */approve) [ \"$STUB_APPROVE\" = ok ] && exit 0 || exit 1 ;;\n"
+                  "  workflow\\ run*) [ \"$STUB_DISPATCH\" = ok ] && exit 0 || exit 1 ;;\n"
                   "  *'| length'*) echo \"$STUB_RUNNING\" ;;\n"
                   "  *'--jq '*) echo \"$STUB_WAITING\" ;;\n"
                   "esac\n"
@@ -1104,6 +1115,7 @@ class WriterWorkflowTest(unittest.TestCase):
                    REPO="kridaydave/bustycom", STUB_HEAD=head,
                    STUB_REMOTE=head if on_branch else other,
                    STUB_WAITING=waiting, STUB_APPROVE=approve, STUB_RUNNING=running,
+                   STUB_DISPATCH=dispatch,
                    STUB_CALLS=calls, GH_TOKEN="x")
         code = subprocess.run(["bash", "-e", "-o", "pipefail", "-c", body], cwd=tree, env=env,
                               capture_output=True, text=True)
@@ -1135,13 +1147,27 @@ class WriterWorkflowTest(unittest.TestCase):
             self.assertIn("workflow run busty.yml --ref capy/derive", logged,
                           "an approval that was refused left the pull request with no gate: %s" % logged)
 
-            # A gate already running is not a gate to start, and a head with no run at all
-            # is the one state that must read red rather than pass quietly.
+            # A gate already running is not a gate to start.
             code, logged = self.gate_script(tree, running="1")
             self.assertEqual(code.returncode, 0, code.stdout + code.stderr)
             self.assertNotIn("/approve", logged)
-            code, _ = self.gate_script(tree)
-            self.assertEqual(code.returncode, 2, "a landing head with no run at all read green")
+
+            # A head with no run at all is the *ordinary* state for a token-opened pull
+            # request, not a broken one: GitHub starts no run for a `GITHUB_TOKEN` push, so
+            # there is nothing to approve and the dispatch below is the door. It used to
+            # read red here, and 7 of the 8 failing derive runs in the 24 h to 03:06Z died
+            # on that refusal with the record already pushed.
+            code, logged = self.gate_script(tree)
+            self.assertEqual(code.returncode, 0, code.stdout + code.stderr)
+            self.assertIn("workflow run busty.yml --ref capy/derive", logged,
+                          "a head with no run was neither approved nor dispatched: %s" % logged)
+            self.assertNotIn("/approve", logged, "a run that does not exist was approved")
+
+            # What must still read red is a head no run can be started for: a pull request
+            # with no run and a refused dispatch is one that cannot be merged, and saying so
+            # is the difference between this step failing and the merge failing later.
+            code, _ = self.gate_script(tree, dispatch="no")
+            self.assertEqual(code.returncode, 2, "a head with no run and a refused dispatch read green")
             self.assertIn("::error::", code.stdout)
         finally:
             shutil.rmtree(tree, ignore_errors=True)
@@ -3432,17 +3458,32 @@ class MergeQueueTest(unittest.TestCase):
         that only report (`memory`'s row) buy nothing there, and the nightly measures
         them. So the set is pinned: a new job that runs on `push` has to be argued for
         here, in runner slots, and not added in passing.
+
+        `census` is the first job admitted since this rule was written, and the argument
+        is the one a number needs rather than the one a lane would like: how many of
+        `fixtures/distance-tree`'s 22 crates compile was quoted as 11, 10 and 11 again
+        inside one night, and no artifact in hand could say which of the three was a
+        regression, because each was a hand-run over a different trunk. A committed floor
+        needs a measurer, and a measurer on the nightly alone reports a crate that left
+        the set up to a day after the landing that removed it -- which is precisely the
+        failure being fixed. So it runs on a landing: one hosted runner, `build`'s ~2
+        minutes for the release binary plus 42-67 s for the census itself, and no pull
+        request pays any of it (the branch half of the floor is `--check` in `selftest`,
+        which reads two files and no compiler). `distance`, whose subject is the same
+        tree, stays off `push` because its row is a series no merge waits on; this one is
+        a gate over a committed minimum, which is the difference.
         """
         jobs = self.jobs(self.read("busty.yml"))
         # The landing that owns the tip: `settle` verified and let `build` through.
         ran = sorted(name for name, job in jobs.items()
                      if self.runs(self.condition(job, name), "push",
                                   needs={"settle": {"verify": "yes"}}))
-        self.assertEqual(ran, ["build", "llvm-cache", "selftest", "settle", "verdict"],
+        self.assertEqual(ran, ["build", "census", "llvm-cache", "selftest", "settle", "verdict"],
                          "a landing runs %s: a push is the gate (`settle`), the two lanes it lets "
-                         "through (`build` and the corpus gate `selftest`), and `verdict`, which is "
-                         "what turns a silent skip into a red run; everything else waits for the "
-                         "nightly" % ", ".join(ran))
+                         "through (`build` and the corpus gate `selftest`), the census that holds a "
+                         "committed floor and so must read the landing that moved it, and `verdict`, "
+                         "which is what turns a silent skip into a red run; everything else waits "
+                         "for the nightly" % ", ".join(ran))
         # The landing a newer push superseded: the gate stands it down, and `selftest` cannot
         # outlive the build it reads (a job whose `needs` was skipped is skipped), so the
         # whole landing costs one short job.

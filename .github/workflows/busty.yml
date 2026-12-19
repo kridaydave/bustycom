@@ -1780,6 +1780,16 @@ jobs:
           # any conflict at all, and its unlabelled output sent two threads hunting a
           # trunk red that master never had.
           python3 scripts/check_derived.py --simulate --legacy --text
+          # The census floor's branch half, and the whole of it that is cheap: it reads
+          # two files and refuses a branch whose committed floor is lower than master's,
+          # by crate name. No compiler runs here -- a census is 22 crates and it belongs
+          # on master, in the `census` lane (`.github/workflows/busty.yml`). Not on a
+          # push: there the tree *is* master, so "what did this branch do to a committed
+          # floor" has no subject, and the lane measures the real number instead.
+          case '${{ github.event_name }}' in
+            push) echo "census floor: a push is the floor's own tree; the census lane measures it." ;;
+            *) python3 scripts/crate_census.py --check --text ;;
+          esac
 
       - name: The gate, three lanes at once
         # Each lane writes its own log, so a failure is readable and the other two
@@ -3513,6 +3523,65 @@ jobs:
           ./busty stats "$RUN" --text | tee summary.txt
           { echo '### busty'; echo '```'; cat summary.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
 
+  wall:
+    # The only lane in this file that fails a change for being slower.
+    #
+    # Compile speed is the project's second claim and it had no instrument on the merge
+    # path: `benchmark` below summarizes a plan on a schedule, its noise step is
+    # `continue-on-error`, and nothing compares a wall with a recorded value the way
+    # `check_bar.py` compares a peak. `scripts/wall_time.py` is that instrument, and this
+    # job is where it runs.
+    #
+    # Two rungs, three reps each, both arms timed: `tier:10k` at ~1.1 s and `tier:100k` at
+    # ~14 s of compiler time per rep, so the measurement is ~95 s beside a release build.
+    #
+    # A pull request and nothing else. Not a push, for the reason `memory` is not: landings
+    # arrive every 2-3 minutes, `cancel-in-progress` discards most of them, and a cancelled
+    # runner publishes nothing. And not a merge-queue entry either: branch protection does
+    # not require this check, and `test_derived.py`'s merge-queue rule is that an entry pays
+    # for the lanes the merge is gated on and the jobs those need -- so a lane nobody gates
+    # on has no business in a batch's runner budget. A regression it would have caught is
+    # caught on the pull request that carried it.
+    #
+    # What it judges. A wall belongs to a host class, so the floor is recorded per class
+    # and, for any class the record has never seen, as this tree's time over rustc's on
+    # the same rung in the same session -- the quotient the host cancels out of. A rung
+    # the session could not resolve (its own rep spread wider than the ratchet's band) is
+    # exit 5 and a red job, not a pass: a lane that cannot decide has not decided.
+    if: always() && needs.build.result == 'success' && github.event_name == 'pull_request'
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/rust-env
+        with:
+          shared-key: wall
+          workspaces: compiler -> target
+          cache-targets: "false"
+          ir-assembler: false
+
+      - name: Ask the host
+        run: |
+          sudo cpupower frequency-set -g performance 2>/dev/null || true
+          ./busty doctor --json | tee doctor.json
+
+      - name: Build the compiler a wall is a claim about
+        # The whole workspace, not `--bin bustc`: a partial build leaves
+        # `target/release/busty-macro-host` older than the tree, and the driver spawns it.
+        env:
+          CARGO_INCREMENTAL: '0'
+        run: |
+          (cd compiler && cargo build --release)
+          python3 scripts/build_manifest.py write --target compiler/target \
+            --out compiler/target/build-manifest-wall.json --binary release/bustc
+          md5sum compiler/target/release/bustc
+
+      - name: Ratchet the wall-time rows
+        # The floor is `bench/wall-floor.json`, recorded by this instrument on a class it
+        # named. A run on another class judges the ratio to rustc instead, and says so.
+        run: python3 scripts/wall_time.py --bustc compiler/target/release/bustc --reps 3 --text
+
   coverage:
     # A merge-queue entry is a pull request's question asked again, not a landing's: none of
     # these lanes decides the merge, and the push run that follows the landing measures them.
@@ -3644,6 +3713,103 @@ jobs:
           path: |
             distance-run.json
             distance.txt
+          retention-days: 90
+
+  census:
+    # The crate count as a fact rather than a habit. `fixtures/distance-tree` is 22
+    # crates and how many of them compile has been quoted as 11, then 10, then 11
+    # inside one night -- each time a hand-run over a different trunk with a different
+    # binary, and nothing in hand could tell a regression from a measurement. So the
+    # number is a committed floor (`distance/floor.json`: `compiled` and the crate
+    # names behind it) and this lane measures the tree against it.
+    #
+    # **What it fails on**: a crate the floor names that does not compile now, by name
+    # and with the wall it stopped at -- so a regression is caught at the landing that
+    # caused it and not three censuses later. **What it publishes**: the per-crate
+    # table as an artifact, and one line naming two counts that are not the same
+    # number -- `compiled` (the floored one) and `consumable` (of those, the crates a
+    # compiled dependent read the metadata of). **What it will not do**: print a count
+    # from a run that cannot pin what it measured. The sha comes from the build
+    # manifest beside the binary, the toolchain from `compiler/rust-toolchain.toml`,
+    # the crate versions from the tree's lock, and the count from two attempts of one
+    # sha with a fresh tree, `CARGO_TARGET_DIR` and `TMPDIR` apiece; two attempts that
+    # disagree have no number to offer and the lane says so.
+    #
+    # **Master and on demand only, and what a landing pays for it.** A census builds 22
+    # crates twice and gates no merge, so it never takes a runner from the pull-request
+    # lanes that do: the branch half of the floor (`--check`, which refuses a lowered
+    # floor and reads no compiler) runs in `selftest` instead, where it costs a `git
+    # show`. On a landing it is one hosted runner: `build`'s ~2 minutes for the release
+    # binary and 42-67 s for the census itself. What that buys is the sentence the
+    # number has never had -- a count that falls is red **on the landing that caused
+    # it**, by crate name, instead of in a hand-run census three hours later that nobody
+    # can compare with the last one.
+    # `on.push` above is already scoped to `master`, so `push` here means a landing and
+    # nothing else -- written without the `github.ref` clause so that
+    # `harness/tests/test_derived.py` can read the condition and hold this job's cost
+    # against the landing's pinned set.
+    #
+    # `needs: [settle]` and the settle clause are the landing's own rule, the same one
+    # `build` takes: a landing a newer push superseded measures nothing, so a tip that
+    # moved costs one short gate and no census. `always()` because `settle` is skipped on
+    # every event that is not a push, and a job that needs a skipped job is skipped
+    # whatever its own `if` says -- fail open, so a settle that produced no output cannot
+    # turn a dispatch into an empty green run.
+    # The two events are named rather than excluded, because a `merge_group` entry is
+    # held to a pull request's shape everywhere in this file and this lane must not join
+    # it: a batch entry proves what the merge is gated on, and nothing is gated on a
+    # census.
+    needs: [settle]
+    if: always() && (github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && needs.settle.outputs.verify != 'no'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/rust-env
+        with:
+          shared-key: compiler
+          workspaces: compiler -> target
+          cache-targets: "false"
+
+      - name: Build the compiler this census measures, with its manifest
+        # A plain `cargo build --release`, not `-p busty-driver --bin bustc`: the
+        # narrow form runs a stale `busty-macro-host` and invents refusals, and a
+        # census is a list of refusals. The manifest is what makes the count a
+        # measurement of a commit -- without it the run is `unpinned` and the floor
+        # refuses it.
+        env:
+          CARGO_INCREMENTAL: '0'
+        run: |
+          started=$(date +%s)
+          (cd compiler && cargo build --release)
+          wall=$(( $(date +%s) - started ))
+          python3 scripts/build_manifest.py write --target compiler/target \
+            --out compiler/target/build-manifest.json \
+            --binary release/bustc --wall "$wall"
+
+      - name: Count the crates that compile, twice, and hold the floor
+        # `--jobs 1` and `--attempt-reps 2` are the instrument's determinism: one crate
+        # at a time so what a blocked crate is blocked behind is the tree's answer and
+        # not cargo's schedule, and two independent attempts of one sha so a count that
+        # moves between them is refused rather than published. `TMPDIR` is fresh per
+        # attempt and `CARGO_TARGET_DIR` is inside `distance/work`, both created by the
+        # run -- a warm target directory reports `Fresh` for crates it never compiled.
+        run: |
+          set -o pipefail
+          ./scripts/crate_census.py run --text --jobs 1 --attempt-reps 2 \
+            | tee distance-census.txt
+          { echo '### the crate census'; echo '```'; cat distance-census.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Keep the table
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: busty-census-${{ github.sha }}
+          overwrite: true
+          path: |
+            distance-run.json
+            distance-census.json
+            distance-census.txt
           retention-days: 90
 
   refuse-freshness:
