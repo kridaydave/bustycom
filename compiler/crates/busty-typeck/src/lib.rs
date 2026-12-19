@@ -4844,6 +4844,13 @@ struct Checker<'a> {
     /// printed through `&self` stays a read there, and every other read behind a
     /// reference is a move this build refuses.
     in_format_arg: bool,
+    /// Set while a `match`'s scrutinee is being checked. The match reads the
+    /// value's *tag* and its arms take what their own patterns name, so the
+    /// scrutinee itself is never moved: `match self.err.code { E::A(_) => 1, .. }`
+    /// over a field behind `&self` is a read in rustc whatever the enum owns. An
+    /// arm that binds a field by value is the move, and its pattern refuses it
+    /// where the binding is written.
+    match_scrutinee: bool,
     /// Set while the receiver of a method call is being checked. A field of a
     /// temporary is a *borrow* there whenever the method autorefs its receiver —
     /// `cell.borrow_mut().files.len()` reads the field through the guard and never
@@ -5735,6 +5742,7 @@ impl<'a> Checker<'a> {
             next_frame: 1,
             stmt_borrows: Vec::new(),
             in_format_arg: false,
+            match_scrutinee: false,
             collect_receiver: false,
             assign_place: false,
             materialised_locals: Vec::new(),
@@ -35519,6 +35527,7 @@ self.is_place(base)
             next_frame: 1,
             stmt_borrows: Vec::new(),
             in_format_arg: false,
+            match_scrutinee: false,
             collect_receiver: false,
             assign_place: false,
             materialised_locals: Vec::new(),
@@ -38721,7 +38730,13 @@ self.is_place(base)
         span: Span,
         expected: Option<Ty>,
     ) -> Result<(Ty, TExprKind), ()> {
-        let scrutinee = self.check_expr(scrutinee, None)?;
+        // The scrutinee is read for its tag; its arms take what their patterns
+        // name, so the read itself is not a move even where the place is behind a
+        // reference and the type owns a buffer.
+        let outer_scrutinee = std::mem::replace(&mut self.match_scrutinee, true);
+        let scrutinee = self.check_expr(scrutinee, None);
+        self.match_scrutinee = outer_scrutinee;
+        let scrutinee = scrutinee?;
         // A `match self` inside an `&self` method reads through the reference:
         // rustc's default binding mode derefs a reference scrutinee, so the
         // patterns see the type behind it and a scalar payload still copies.
@@ -45752,7 +45767,7 @@ self.function_item_of(segments)
                         );
                         return Err(());
                     }
-                    if owns && !self.in_format_arg && self.place_behind_ref(&place).is_some() {
+                    if owns && !self.in_format_arg && !self.match_scrutinee && self.place_behind_ref(&place).is_some() {
                         self.diags.error(
                             Code::MOVE_OUT_OF_REF,
                             span,
