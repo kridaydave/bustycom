@@ -4979,12 +4979,6 @@ struct Checker<'a> {
     /// nothing, and `let x = Default::default(); x + 1u8;` is `E0790` there while
     /// it compiles if the operator's unification is read as the settlement.
     named_settles: Vec<u32>,
-    /// The variables an operator settled. A binding an arithmetic operator or a
-    /// compound assignment settled is refused even if a later position names it:
-    /// rustc's `E0790` on `let x = Default::default(); x + 1u8;` stands with the
-    /// result annotated `u8`, so the operator is what the refusal is about, not
-    /// the absence of a name.
-    operand_settled: Vec<u32>,
     /// The signature a call's `Fn(..)` bound gives the argument being checked.
     /// The parameter's own type is still an open variable at that point, so the
     /// bound is the only place a generic function named as the argument can read
@@ -5804,7 +5798,6 @@ impl<'a> Checker<'a> {
             deferred_lets: Vec::new(),
             deferred_just: None,
             named_settles: Vec::new(),
-            operand_settled: Vec::new(),
             fn_item_hint: None,
             param_reads: Vec::new(),
             suppress_borrow_note: false,
@@ -14968,7 +14961,12 @@ self.is_place(base)
             }
             _ => None,
         };
-        let left = self.check_borrowed(left, hint)?;
+        // A hint an arithmetic operator hands its operand is a width it reads, not
+        // a position that names the binding: `1u8 + x` is rustc's `E0790`.
+        let left = match hint {
+            Some(_) if !op.is_comparison() => self.without_naming(|checker| checker.check_borrowed(left, hint)),
+            _ => self.check_borrowed(left, hint),
+        }?;
         let left_ty = self.representative(left.ty);
         // An operator on a type whose impl the crate wrote is that impl's method,
         // and the right operand is its argument: it is checked against the
@@ -15002,7 +15000,12 @@ self.is_place(base)
                     && !matches!(right.kind, busty_syntax::ExprKind::Ref { .. })
                     && !self.names_a_reference(right) =>
             {
-                self.check_expr(right, Some(left_ty))?
+                // The right operand is read at the left's width, which is not a
+                // name for a binding still open: `1u8 + x` is rustc's `E0790`.
+                match op.is_comparison() {
+                    true => self.check_expr(right, Some(left_ty))?,
+                    false => self.without_naming(|checker| checker.check_expr(right, Some(left_ty)))?,
+                }
             }
             _ => self.check_expr(right, None)?,
         };
@@ -17822,24 +17825,8 @@ self.is_place(base)
     /// `takes_u8(&mut x)`, and this is the difference between them.
     fn without_naming<R>(&mut self, body: impl FnOnce(&mut Self) -> R) -> R {
         let before = self.named_settles.len();
-        // The bindings this operator finds open are the ones it may bind: a
-        // variable it settles is refused at resolution whatever else names it,
-        // because rustc refuses the statement that names it only here
-        // (`let x = Default::default(); x + 1u8;` is `E0790` even with a `u8`
-        // annotation on the result).
-        let open: Vec<u32> = self
-            .deferred_lets
-            .iter()
-            .map(|deferred| deferred.var)
-            .filter(|var| matches!(self.representative(Ty::GenVar(*var)), Ty::GenVar(_)))
-            .collect();
         let answer = body(self);
         self.named_settles.truncate(before);
-        for var in open {
-            if !matches!(self.representative(Ty::GenVar(var)), Ty::GenVar(_)) && !self.operand_settled.contains(&var) {
-                self.operand_settled.push(var);
-            }
-        }
         answer
     }
 
@@ -17889,10 +17876,7 @@ self.is_place(base)
             // Settled by an operator and never named: rustc's `E0790`, reported
             // here as the sentence this build gives the same call with nothing to
             // settle it.
-            if matches!(settled, Ty::GenVar(_))
-                || !self.named_settles.contains(&deferred.var)
-                || self.operand_settled.contains(&deferred.var)
-            {
+            if matches!(settled, Ty::GenVar(_)) || !self.named_settles.contains(&deferred.var) {
                 self.diags.error(
                     Code::AMBIGUOUS_SELF_TYPE,
                     deferred.span,
@@ -35776,7 +35760,6 @@ self.is_place(base)
             deferred_lets: Vec::new(),
             deferred_just: None,
             named_settles: Vec::new(),
-            operand_settled: Vec::new(),
             fn_item_hint: None,
             param_reads: self.param_reads.clone(),
             created_closures: Vec::new(),
@@ -36033,7 +36016,6 @@ self.is_place(base)
         // is a name this body's deferred `let` was given: `let f = || push(&mut x)`
         // settles `x` exactly as the same call written outside would.
         self.named_settles.extend_from_slice(&sub.named_settles);
-        self.operand_settled.extend_from_slice(&sub.operand_settled);
         self.deferred_parse.extend_from_slice(&sub.deferred_parse);
         self.deferred_none.extend_from_slice(&sub.deferred_none);
         self.deferred_vec.extend_from_slice(&sub.deferred_vec);
@@ -46782,7 +46764,16 @@ self.function_item_of(segments)
                 // `&C` for a `const` item: the borrow names the value's promoted
                 // storage, not the frame slot this build materialised for it.
                 let place = self.promoted_const_place(&place, ty, *mutable, span).unwrap_or(place);
-                let referent = self.representative(ty);
+                // A place whose written type is an open variable is borrowed as a
+                // reference *to that variable*, `GenVar` arm below included: reading
+                // the representative here gave the settled shape instead, so a
+                // borrow written after an operator had settled the binding answered
+                // `PrimRef` and lost the variable the position that names it needs to
+                // see (`let x = Default::default(); x += 1u8; take(&mut x);`).
+                let referent = match ty {
+                    Ty::GenVar(var) if self.deferred_lets.iter().any(|deferred| deferred.var == var) => ty,
+                    _ => self.representative(ty),
+                };
 
                 // A borrow where a raw pointer to the referent is wanted
                 // (`read_at(&x)` for `p: *const u8`, `&buf[0]` for `*mut T`):
@@ -47888,12 +47879,9 @@ self.function_item_of(segments)
                 };
                 (ty, TExprKind::Unary(*op, Box::new(inner)))
             }
-            ExprKind::Binary(op, left, right) => match op.is_comparison() {
-                true => self.check_binary(*op, left, right, span, expected)?,
-                // An arithmetic operator reads its operands' width; it does not
-                // name the type of a binding whose own type is still open.
-                false => self.without_naming(|checker| checker.check_binary(*op, left, right, span, expected))?,
-            },
+            ExprKind::Binary(op, left, right) => {
+                self.check_binary(*op, left, right, span, expected)?
+            }
             ExprKind::Assign(payload) => {
                 let AssignExpr { place, value, compound } = &**payload;
 {
@@ -47972,12 +47960,7 @@ self.function_item_of(segments)
                         // rule keeps it: see `Checker::materialised_locals`.
                         let holds_a_chain = place.projections.is_empty() && self.materialised_locals.contains(&place.local);
                         let outer = std::mem::replace(&mut self.assign_place, holds_a_chain);
-                        // `x += 1u8` names nothing either: rustc's `E0790` on that
-                        // statement alone, and `x += 1u8; takes_u8(&mut x);` accepted.
-                        let value = match compound {
-                            Some(_) => self.without_naming(|checker| checker.check_expr(value, Some(place_ty))),
-                            None => self.check_expr(value, Some(place_ty)),
-                        };
+                        let value = self.check_expr(value, Some(place_ty));
                         self.assign_place = outer;
                         let value = value?;
                         // An assignment is a coercion site, and the one conversion
@@ -48628,7 +48611,15 @@ self.function_item_of(segments)
         }) {
             return self.coerce(span, want, value);
         }
-        let ty = self.expect(span, ty, expected)?;
+        // An arithmetic result meets the position's type, and that is not a use
+        // that names a binding's type: `let x = Default::default(); x = x + 1u8;`
+        // is rustc's `E0790` however the assignment is written. A comparison's
+        // result is a `bool` and names neither side, so it keeps the unification.
+        let arithmetic = matches!(&expr.kind, ExprKind::Binary(op, ..) if !op.is_comparison());
+        let ty = match arithmetic {
+            true => self.without_naming(|checker| checker.expect(span, ty, expected))?,
+            false => self.expect(span, ty, expected)?,
+        };
         Ok(TExpr { ty, ..value })
     }
 }
