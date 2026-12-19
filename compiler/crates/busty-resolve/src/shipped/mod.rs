@@ -98,6 +98,15 @@ pub struct Builtins {
     pub error: Option<DefId>,
     pub display: Option<DefId>,
     pub debug: Option<DefId>,
+    /// `core::fmt`'s four radix traits: the ones a `{:x}`, `{:X}`, `{:o}` or
+    /// `{:b}` names, spliced only for a crate that mentions one of them (see
+    /// `pipeline`'s `CORE_RADIX_IMPLS`). `None` for a crate that did not, which
+    /// is the same answer a placeholder over a type with its own rows gets: the
+    /// trait it would need is not a name this crate has.
+    pub octal: Option<DefId>,
+    pub lower_hex: Option<DefId>,
+    pub upper_hex: Option<DefId>,
+    pub binary: Option<DefId>,
     /// The prelude methods the compiler lowers, by def.
     pub methods: std::collections::HashMap<DefId, busty_store::Intrinsic>,
     /// `std::sync::atomic::Ordering`.

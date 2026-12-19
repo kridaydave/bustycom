@@ -42,7 +42,8 @@ use busty_store::{
 };
 use busty_syntax::{
     AssignExpr, ArmTree, BinOp, BodyTree, CallExpr, CallValueExpr, CastExpr, ClosureExpr, DynBound, ExprKind, ExprTree, FieldExpr, FmtExpr,
-    FmtKind, FmtPiece, FmtSpec, FmtTarget, ForExpr, IfExpr, LetPatStmt, LetStmt, LoopExpr, MacroExpr, MatchExpr,
+    FmtAlign, FmtKind, FmtPiece, FmtSign, FmtSpec, FmtTarget, ForExpr, IfExpr, LetPatStmt, LetStmt, LoopExpr, MacroExpr,
+    MatchExpr,
     MethodCallExpr, PatTree, PlaceTree,
     PathExpr, QualifiedPathExpr, SliceRest, StmtForm, StmtTree, StructLitExpr, TySrc, UnOp, Vis, WhileExpr,
 };
@@ -13038,6 +13039,26 @@ self.is_place(base)
         if matches!(&part, TFmtPart::Char { .. }) {
             return Ok(vec![part]);
         }
+        // A radix type character with no padding of its own — `{:x}`, `{:X}`,
+        // `{:o}`, `{:b}`, and each under `#` — over a type whose own impl writes
+        // the digits. Nothing is carried: the digits are that body's, and the `#`
+        // flag is the sink's (`TFmtPart::SetAlt`), so the body reads
+        // `alternate()` exactly as rustc's does and prefixes its own digits with
+        // `0x`/`0o`/`0b`. A width, a fill or a precision is still refused below,
+        // because rustc pads *through* that body and this build cannot.
+        if matches!(spec.kind, FmtKind::LowerHex | FmtKind::UpperHex | FmtKind::Octal | FmtKind::Binary)
+            && !spec.debug
+            && spec.width == -1
+            && spec.precision == -1
+            && spec.fill == b' '
+            && spec.align == FmtAlign::None
+            && spec.sign == FmtSign::None
+            && !spec.zero
+            && !spec.exp
+            && matches!(&part, TFmtPart::Call { .. } | TFmtPart::Dyn { .. })
+        {
+            return Ok(vec![part]);
+        }
         let wrapped = match &part {
             TFmtPart::Int { .. }
             | TFmtPart::Bool(_)
@@ -13054,7 +13075,11 @@ self.is_place(base)
                 TFmtPart::Char { expr: expr.clone(), spec: *spec }
             }
             TFmtPart::Call { .. } | TFmtPart::Dyn { .. } => {
-                refusal(self.diags, span, "a width or precision on a type's own `Display`/`Debug` impl");
+                refusal(
+                    self.diags,
+                    span,
+                    &format!("a width or precision on a type's own `{}` impl", trait_name(required_trait(spec))),
+                );
                 return Err(());
             }
             _ => {
@@ -13194,11 +13219,41 @@ self.is_place(base)
         Err(())
     }
 
+    /// The `core::fmt` trait a placeholder's type character names, as the def an
+    /// `impl` row hangs from. `None` for a kind this build has no trait for: an
+    /// exponent form (nothing here declares one), and a radix trait in a crate
+    /// that never named one — the floor splices those four on demand, so a crate
+    /// with no `LowerHex` in its source has no row to reach.
+    fn fmt_trait(&self, kind: FmtKind) -> Option<DefId> {
+        let builtins = &self.res.builtins;
+        match kind {
+            FmtKind::Display => builtins.display,
+            FmtKind::Debug => builtins.debug,
+            FmtKind::Octal => builtins.octal,
+            FmtKind::LowerHex => builtins.lower_hex,
+            FmtKind::UpperHex => builtins.upper_hex,
+            FmtKind::Binary => builtins.binary,
+            FmtKind::LowerExp | FmtKind::UpperExp => None,
+        }
+    }
+
+    /// rustc's answer for a placeholder whose type character names a trait the
+    /// value has no impl of: `the trait bound `W: LowerHex` is not satisfied`.
+    fn missing_fmt_trait(&mut self, kind: FmtKind, ty: Ty, span: Span) {
+        let name = self.ty_text(ty);
+        self.diags.error(
+            Code::TRAIT_NOT_IMPLEMENTED,
+            span,
+            format!("the trait bound `{name}: {}` is not satisfied", trait_name(kind)),
+        );
+    }
+
     /// The parts one formatting argument becomes. A tuple is several: its
     /// parentheses and one part per element, which is what rustc's builtin
     /// `Debug` for a tuple writes.
-    fn fmt_parts(&mut self, arg: TExpr, ty: Ty, debug: bool, span: Span) -> Result<Vec<TFmtPart>, ()> {
+    fn fmt_parts(&mut self, arg: TExpr, ty: Ty, kind: FmtKind, span: Span) -> Result<Vec<TFmtPart>, ()> {
         let builtins = self.res.builtins.clone();
+        let debug = matches!(kind, FmtKind::Debug);
         let mut out: Vec<TFmtPart> = Vec::new();
     // An element read through an address (`v[0]`, `for x in &v`) that is itself a
     // container: formatting it reads the inner vector through its three words in
@@ -13236,7 +13291,7 @@ self.is_place(base)
         };
         let pointee = self.representative(pointee);
         let deref = TExpr { ty: pointee, span, kind: TExprKind::Deref(Box::new(arg)) };
-        return self.fmt_parts(deref, pointee, debug, span);
+        return self.fmt_parts(deref, pointee, kind, span);
     }
     // `Box<str>` formats as the text it owns, the same forwarding a `Box<T>` does
     // one arm up: the box's two words are the text view's, so the value is read as
@@ -13303,7 +13358,48 @@ self.is_place(base)
             out.push(part);
             return Ok(out);
         }
-        return self.fmt_parts(inner, pointee_ty, debug, span);
+        return self.fmt_parts(inner, pointee_ty, kind, span);
+    }
+    // A radix type character names one of `core::fmt`'s four digit traits, and
+    // only an integer's digits are this build's own: every other subject's are
+    // its `Octal`/`LowerHex`/`UpperHex`/`Binary` body's, reached as an ordinary
+    // call the way a `Display` impl is. `quote`'s `IdentFragmentAdapter` is a
+    // forwarding `impl<T: IdentFragment + LowerHex> LowerHex` over a newtype, and
+    // the two halves of it — the wrapper's digits and the wrapper's-outside
+    // `{:x}` — are read by the same table a `Debug` derive already is.
+    //
+    // The `#` flag needs nothing here: it is the argument's, set on the sink
+    // before the parts (`TFmtPart::SetAlt`), so the body reads `alternate()` as
+    // rustc's does. A width is the spec's and is refused below, because rustc
+    // pads through the body.
+    if matches!(kind, FmtKind::LowerHex | FmtKind::UpperHex | FmtKind::Octal | FmtKind::Binary)
+        && !matches!(self.representative(ty), Ty::Int(_) | Ty::IntVar(_))
+    {
+        let Some(trait_def) = self.fmt_trait(kind) else {
+            self.missing_fmt_trait(kind, ty, arg.span);
+            return Err(());
+        };
+        let ret = self
+            .res
+            .trait_of(trait_def)
+            .and_then(|decl| decl.methods.iter().find(|method| method.name == "fmt"))
+            .map(|method| method.ret)
+            .unwrap_or(Ty::Unit);
+        if let Ty::Dyn { def: object, .. } = self.representative(ty) {
+            if let Some((slot, index)) = self.res.vtable_slot_of(object, trait_def, "fmt") {
+                if let Some(method) = self.res.trait_method(trait_def, index).cloned() {
+                    let sig = self.store.intern_fn_ptr(FnSig { unsafety: false, params: method.params.clone(), ret: method.ret });
+                    return Ok(vec![TFmtPart::Dyn { slot, sig, expr: Box::new(arg), ret: method.ret }]);
+                }
+            }
+        }
+        match self.res.impl_method(ty, trait_def, "fmt") {
+            Some((callee, inst)) => return Ok(vec![TFmtPart::Call { callee, inst, expr: Box::new(arg), ret }]),
+            None => {
+                self.missing_fmt_trait(kind, ty, arg.span);
+                return Err(());
+            }
+        }
     }
     let part = match ty {
         // A tuple's `{:?}` is its elements between parentheses, which is rustc's
@@ -13684,7 +13780,7 @@ self.is_place(base)
                 span,
                 kind: TExprKind::ReadField { base: Box::new(arg.clone()), deref: false, index: at as u32 },
             };
-            out.extend(self.fmt_parts(element, *member, true, span)?);
+            out.extend(self.fmt_parts(element, *member, FmtKind::Debug, span)?);
         }
         out.push(TFmtPart::TupleClose { len: members.len() });
         Ok(out)
@@ -18614,11 +18710,12 @@ self.is_place(base)
         rest: &[ExprTree],
         span: Span,
     ) -> Result<Option<TExpr>, ()> {
-        let debug = match (trait_name, item) {
-            ("Display", "fmt") => false,
-            ("Debug", "fmt") => true,
+        let fmt_kind = match (trait_name, item) {
+            ("Display", "fmt") => FmtKind::Display,
+            ("Debug", "fmt") => FmtKind::Debug,
             _ => return Ok(None),
         };
+        let debug = matches!(fmt_kind, FmtKind::Debug);
         // `String` is a subject like `str` is: `quote`'s `IdentFragment` forwards
         // it to `Display::fmt` (`ident_fragment.rs:88`), and the rendering reads the
         // value's buffer without moving it — the same read `{}` of a `String` makes.
@@ -18687,7 +18784,7 @@ self.is_place(base)
                 }
             }
         };
-        let parts = self.fmt_parts(value, subject, debug, span)?;
+        let parts = self.fmt_parts(value, subject, fmt_kind, span)?;
         Ok(Some(TExpr {
             ty: Ty::Adt(result),
             span,
@@ -20164,17 +20261,28 @@ self.is_place(base)
             return Ok(());
         }
         for (param, arg) in method.own_params().iter().zip(settled.iter()) {
-            for bound in &param.bounds {
-                if !self.res.bounds_hold(self.store, std::slice::from_ref(param), &[*arg]) {
-                    let trait_name = self.res.trait_name(self.store, *bound);
-                    self.diags.error(
-                        Code::TRAIT_NOT_IMPLEMENTED,
-                        span,
-                        format!("the trait bound `{}: {trait_name}` is not satisfied", self.shown(*arg)),
-                    );
-                    return Err(());
+            if self.res.bounds_hold(self.store, std::slice::from_ref(param), &[*arg]) {
+                continue;
+            }
+            // The bound that failed is the one the sentence names, with the
+            // arguments it was written at: `U: Into<B>` read as the bare `Into`
+            // sends the reader to look for a trait with no target, which is the
+            // one thing the program's own declaration does not say.
+            let mut named = None;
+            for (bound, bound_args) in self.res.param_bounds(param) {
+                if !self.res.bound_holds_in_with(&self.store, *arg, bound, bound_args, &settled) {
+                    named = Some(self.res.bound_name(bound, bound_args, &method.own_params()));
+                    break;
                 }
             }
+            let trait_name = named.or_else(|| param.bounds.first().map(|bound| self.res.trait_name(self.store, *bound)));
+            let Some(trait_name) = trait_name else { continue };
+            self.diags.error(
+                Code::TRAIT_NOT_IMPLEMENTED,
+                span,
+                format!("the trait bound `{}: {trait_name}` is not satisfied", self.shown(*arg)),
+            );
+            return Err(());
         }
         Ok(())
     }
@@ -28753,11 +28861,21 @@ self.is_place(base)
         // i64` is a program at all. Two bounds naming different targets is
         // rustc's `E0282`, never a pick — the value would otherwise convert to
         // whichever bound was met first.
+        // A position that names a type settles the target. One that is still an
+        // inference variable names nothing: rustc reads the target from the
+        // receiver's own bound, because a call whose argument is written
+        // `append(token.into())` gives the argument the callee's open parameter,
+        // and the only `Into` in scope is the one the receiver's declaration
+        // promised. The variable stays the target when no bound names one, which
+        // is the position's own question to answer.
         let target = match expected.map(|ty| self.representative(ty)) {
-            Some(target) => target,
-            None => match self.into_bound_target(receiver, span)? {
+            Some(target) if !mentions_open(target, self.store, 0) => target,
+            settled => match self.into_bound_target(receiver, span)? {
                 Some(target) => target,
-                None => return Ok(None),
+                None => match settled {
+                    Some(target) => target,
+                    None => return Ok(None),
+                },
             },
         };
         let receiver_expr = self.check_expr(receiver, None)?;
@@ -29583,7 +29701,7 @@ self.is_place(base)
         if !scalar && self.res.impl_method(base_ty, display_def, "fmt").is_none() {
             return Ok(None);
         }
-        let parts = self.fmt_parts(receiver_expr, recv_ty, false, span)?;
+        let parts = self.fmt_parts(receiver_expr, recv_ty, FmtKind::Display, span)?;
         Ok(Some(TExpr {
             ty: Ty::String,
             span,
@@ -45932,7 +46050,7 @@ self.function_item_of(segments)
                                 }
                                 _ => arg,
                             };
-                            let made = self.fmt_parts(arg, ty, *debug, span)?;
+                            let made = self.fmt_parts(arg, ty, required_trait(spec), span)?;
                             let made = self.spec_parts(spec, made, ty, span)?;
                             parts.push(TFmtPart::SetAlt(spec.alt));
                             parts.extend(made);

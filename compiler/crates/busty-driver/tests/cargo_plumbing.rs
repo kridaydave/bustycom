@@ -1604,6 +1604,64 @@ fn an_operator_of_a_dependency_crosses() {
     }
 }
 
+/// `.into()` whose **target** is written only on the receiver's bound, across the
+/// image: a call that passes `u.into()` into a parameter the callee left open —
+/// quote's `append<U: Into<TokenTree>>` called with `append(token.into())` — gives
+/// the conversion an inference variable, and the only type that names the target is
+/// the `Into` the receiver's own declaration promised. This build read the target
+/// from the position alone and answered `E0599 no method named into` for a program
+/// rustc builds; it answers the bound now and lowers the call to the dependency's
+/// `from`, which is why the printed value is the one the dependency's body computes.
+///
+/// The annotation-driven and explicit spellings are here beside it, and the control
+/// is the same shape with no impl at all: it still refuses, and the sentence names
+/// the bound's argument rather than the bare trait.
+#[test]
+fn an_into_whose_target_is_its_receivers_bound_crosses() {
+    let dep = "pub struct A(pub u8);\n\
+               pub struct B(pub u8);\n\
+               pub struct C(pub u8);\n\
+               impl From<A> for B { fn from(a: A) -> B { B(a.0 + 1) } }\n";
+    let app = "trait Sink { fn sink<U: Into<dep::B>>(&mut self, u: U) -> dep::B; }\n\
+               struct S;\n\
+               impl Sink for S { fn sink<U: Into<dep::B>>(&mut self, u: U) -> dep::B { u.into() } }\n\
+               impl S { fn add<U: Into<dep::B>>(&mut self, u: U) -> dep::B { self.sink(u.into()) } }\n\
+               fn same<X: From<dep::A>>(x: X) -> X { x }\n\
+               fn main() {\n\
+                   let b: dep::B = dep::A(7).into();\n\
+                   let a = dep::A(3);\n\
+                   let c = dep::B::from(a);\n\
+                   let mut s = S;\n\
+                   let d = s.add(dep::A(5));\n\
+                   let e = same(dep::B(2));\n\
+                   println!(\"{} {} {} {}\", b.0, c.0, d.0, e.0);\n\
+               }\n";
+    let (code, stderr, program) = compile_pair("into-bound-target", dep, app);
+    assert_eq!(code, Some(0), "the conversion's target is read from the bound:\n{stderr}");
+    assert!(!stderr.contains("no method named `into`"), "and the boundless refusal is gone:\n{stderr}");
+    let output = Command::new(&program).output().expect("the program runs");
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "8 4 6 2\n", "the dependency's `from` runs at every spelling");
+
+    let (code, stderr, _) = compile_pair(
+        "into-bound-target-control",
+        dep,
+        "trait Sink { fn sink<U: Into<dep::B>>(&mut self, u: U) -> dep::B; }\n\
+         struct S;\n\
+         impl Sink for S { fn sink<U: Into<dep::B>>(&mut self, u: U) -> dep::B { u.into() } }\n\
+         impl S { fn add<U: Into<dep::B>>(&mut self, u: U) -> dep::B { self.sink(u.into()) } }\n\
+         fn main() { let mut s = S; let d = s.add(dep::C(5)); println!(\"{}\", d.0); }\n",
+    );
+    assert_ne!(code, Some(0), "a receiver with no impl is still refused:\n{stderr}");
+    assert!(
+        stderr.contains("the trait bound `C: Into<B>` is not satisfied"),
+        "and the bound is named with its argument:\n{stderr}"
+    );
+    assert!(
+        !stderr.contains("`C: Into` is not satisfied"),
+        "the truncated spelling is gone, not merely joined:\n{stderr}"
+    );
+}
+
 /// The operator boundary, pinned: an impl that wrote a trait argument other than its
 /// own self type (`impl PartialEq<i64> for F`) is **not** carried, because a
 /// comparison selects its impl by that operand and a row that lost it would run a

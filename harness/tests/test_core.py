@@ -189,6 +189,27 @@ class PeaksTest(unittest.TestCase):
         # Shared pages are split under PSS but counted whole under RSS.
         self.assertLessEqual(pss, rss * 1.01)
 
+    def test_the_tree_records_which_programs_it_held(self):
+        """A whole-tree peak above the process's own is somebody else's kB.
+
+        Whether that somebody is the host's linker or a helper the compiler spawned is
+        the difference between a cost no change can move and a cost this tree moved out
+        of its own address space, so the sampler keeps the names beside the number.
+        A fork caught before its `exec` is not a second program: `Command::new` copies
+        the parent's image and argv first, and charging that would charge every rung
+        that links for the `cc` it had not become yet.
+        """
+        rec = ex.run(["/bin/sh", "-c", "sleep 0.25"], monitor_tree=True)
+        self.assertEqual(rec["exit"], 0)
+        if not rec.get("tree_samples"):
+            why = host.empty_reading("the sampler read no sample of a 250 ms tree")
+            if why:
+                self.skipTest(why)
+        self.assertIn("sleep", rec.get("tree_child_names") or [],
+                      "the child the tree held is named, not just counted")
+        self.assertNotIn("sh", rec.get("tree_child_names") or [],
+                         "a fork matching the root's image and argv is the root's own exec window")
+
     def test_run_records_both_peaks_under_distinct_keys(self):
         # Long enough for the 20 ms sampler to see the process alive.
         rec = ex.run(["/bin/sh", "-c", "sleep 0.2"], monitor_tree=True)

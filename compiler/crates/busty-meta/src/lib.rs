@@ -48,7 +48,7 @@ pub const RUSTC_META_VERSION: &str = "1.99.0";
 /// Our image's magic, version included: a v1 image and a v2 image are different
 /// formats, and a reader that guessed would decode one as the other.
 ///
-/// `BUSTYMETA16` is the first whose image carries a public **`type` alias**
+/// `BUSTYMETA17` is the first whose image carries a public **`type` alias**
 /// (`alias` records: the path, the parameters with the default each declares,
 /// and the right-hand side as the same type spelling every other record uses).
 /// Until it an exported alias was a `withheld` row and nothing else, so
@@ -56,6 +56,16 @@ pub const RUSTC_META_VERSION: &str = "1.99.0";
 /// `Result` exports — was refused by name in a dependent. A v15 reader meets
 /// `alias` and answers [`MetaError::Record`], so the number is the difference
 /// between a version refusal and a rebuild, as every number before it.
+/// `BUSTYMETA16` adds the one safety fact `BUSTYMETA13` left out: whether a
+/// `trait` declaration was written `unsafe trait`. A dependent's `impl` of a
+/// dependency's `pub unsafe trait` was judged against a row that said the trait
+/// was safe, so `impl Pod for S` was accepted where rustc answers `E0200`, and
+/// `unsafe impl FromBytes for S` was refused where rustc accepts — the second
+/// the false refusal every `bytemuck`- or `zerocopy`-shaped crate meets. The
+/// field is on the record that already existed, appended last as the safety of
+/// every callable record is, and a v15 reader handed a v16 image would read the
+/// markers list and stop, so the version is what makes it a refusal rather than
+/// a trait that silently promises nothing.
 ///
 /// `BUSTYMETA15` is the first that can spell the floor's `Result<A, B>` in a
 /// signature (`Result<ok,err>`). `BUSTYMETA12` had no spelling for it, and a
@@ -185,7 +195,7 @@ pub const RUSTC_META_VERSION: &str = "1.99.0";
 /// not what that image says. So a v3 image is refused by name ([`MetaError::Version`])
 /// and the driver turns that into "rebuild the dependency": the dependency is
 /// recompiled, and its new image carries the bodies.
-pub const MAGIC: &str = "BUSTYMETA16";
+pub const MAGIC: &str = "BUSTYMETA17";
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum MetaError {
@@ -807,7 +817,7 @@ pub enum MetaShape {
     /// A signature or field naming a type the image has no spelling for.
     Unspellable,
     /// A `type` alias whose right-hand side names a type the image has no
-    /// spelling for. Since `BUSTYMETA16` the alias itself crosses as an `alias`
+    /// spelling for. Since `BUSTYMETA17` the alias itself crosses as an `alias`
     /// record, so this shape is the one left for a right-hand side the writer
     /// could not write.
     TypeAlias,
@@ -943,6 +953,14 @@ pub struct MetaTrait {
     /// method it never reached a name the trait does not have — so a partial list
     /// is a list no dependent judges against.
     pub whole: bool,
+    /// Whether the declaration was written `unsafe trait`: every `impl` of it,
+    /// in the declaring crate or in this one, must be an `unsafe impl`. Without
+    /// it a dependency's `pub unsafe trait Pod` reached a dependent as an
+    /// ordinary safe trait, which answered both directions wrong — a safe `impl`
+    /// was accepted (rustc: `E0200`) and an `unsafe impl` was refused (rustc
+    /// accepts), the second being the false refusal every `bytemuck`-shaped
+    /// crate meets.
+    pub unsafety: bool,
 }
 
 /// One bound a trait declaration wrote after its colon: the supertrait's path,
@@ -1483,6 +1501,10 @@ pub fn write_meta(index: &MetaIndex) -> Vec<u8> {
         out.push_str(&trait_item.supertraits.iter().map(MetaBound::encode).collect::<Vec<_>>().join("|"));
         out.push('\t');
         out.push_str(&trait_item.markers.join("|"));
+        // The safety, last and never empty: the fact an `impl` of this trait is
+        // held to, and the one an `unsafe impl` of it is exempt for.
+        out.push('\t');
+        out.push_str(if trait_item.unsafety { "unsafe" } else { "safe" });
         out.push('\n');
     }
     for item in &index.opaque {
@@ -1717,6 +1739,7 @@ pub fn read_meta(bytes: &[u8]) -> Result<MetaIndex, MetaError> {
                         .collect::<Result<Vec<_>, _>>()?,
                 };
                 let markers = list(parts.next());
+                let unsafety = read_safety(parts.next(), line)?;
                 index.traits.push(MetaTrait {
                     path: path.to_owned(),
                     params,
@@ -1726,6 +1749,7 @@ pub fn read_meta(bytes: &[u8]) -> Result<MetaIndex, MetaError> {
                     supertraits,
                     markers,
                     whole,
+                    unsafety,
                 });
             }
             Some("withheld") => {
@@ -1861,10 +1885,10 @@ fn unescape(text: &str) -> String {
     out
 }
 
-/// The safety field a `fn`, `method` or `trait-method` record ends with. `safe`
-/// and `unsafe` are the only two spellings, and anything else is a record this
-/// reader cannot answer for: a call the image does not say is unsafe must not be
-/// taken as one that is safe by accident.
+/// The safety field a `fn`, `method`, `trait-method` or `trait` record ends with.
+/// `safe` and `unsafe` are the only two spellings, and anything else is a record
+/// this reader cannot answer for: a call — or an `impl` — the image does not say
+/// is unsafe must not be taken as one that is safe by accident.
 fn read_safety(field: Option<&str>, line: &str) -> Result<bool, MetaError> {
     match field {
         Some("safe") => Ok(false),
@@ -2245,6 +2269,7 @@ mod tests {
             ],
             markers: vec!["Copy".to_owned()],
             whole: true,
+            unsafety: false,
         });
         index.traits.push(MetaTrait {
             path: "de::Reader".to_owned(),
@@ -2255,6 +2280,7 @@ mod tests {
             supertraits: Vec::new(),
             markers: Vec::new(),
             whole: false,
+            unsafety: true,
         });
         index.opaque.push(MetaOpaque { path: "id".to_owned(), shape: MetaShape::Generic });
         index.opaque.push(MetaOpaque { path: "Holder".to_owned(), shape: MetaShape::Unspellable });
@@ -2472,11 +2498,12 @@ mod tests {
         ));
     }
 
-    /// `unsafe` on a function, a method and a trait impl's method: the fact a
-    /// dependent's call site asks the callee's def row for. A record without the
-    /// field is refused rather than read as safe.
+    /// `unsafe` on a function, a method, a trait impl's method and a `trait`
+    /// declaration: the fact a dependent's call site asks the callee's def row
+    /// for, and the one its own `impl` of that trait is held to. A record without
+    /// the field is refused rather than read as safe.
     #[test]
-    fn unsafe_crosses_on_all_three_callable_records() {
+    fn unsafe_crosses_on_every_record_that_carries_it() {
         let mut index = MetaIndex { name: "dep".to_owned(), ..MetaIndex::default() };
         index.fns.push(function("dangerous"));
         index.methods.push(MetaMethod {
@@ -2499,16 +2526,33 @@ mod tests {
             ret: MetaTy::Primitive("i64".to_owned()),
             unsafety: true,
         });
+        index.traits.push(MetaTrait {
+            path: "Pod".to_owned(),
+            params: Vec::new(),
+            methods: vec!["bytes".to_owned()],
+            provided: Vec::new(),
+            assoc_types: Vec::new(),
+            supertraits: Vec::new(),
+            markers: Vec::new(),
+            whole: true,
+            unsafety: true,
+        });
         let bytes = write_meta(&index);
         let read = read_meta(&bytes).unwrap();
         assert_eq!(read, index);
         assert_eq!(read.function("dangerous").map(|function| function.unsafety), Some(true));
         assert_eq!(read.methods_of("Point").next().map(|method| method.unsafety), Some(true));
         assert_eq!(read.trait_methods_of("Point").next().map(|method| method.unsafety), Some(true));
-        // `safe` and `unsafe` are the only two spellings a v13 record has: a
-        // third is a record this reader cannot answer for.
+        assert_eq!(read.traits.iter().find(|item| item.path == "Pod").map(|item| item.unsafety), Some(true));
+        // `safe` and `unsafe` are the only two spellings these records have: a
+        // third is a record this reader cannot answer for, and a `trait` record
+        // that lost the field must not be read as a trait that promises nothing.
         assert!(matches!(
             read_meta(format!("{MAGIC}\nfn\tf\tsym\t\ti64\tmaybe\n").as_bytes()),
+            Err(MetaError::Record(_))
+        ));
+        assert!(matches!(
+            read_meta(format!("{MAGIC}\ntrait\tPod\t\tbytes\t\t\twhole\t\t\n").as_bytes()),
             Err(MetaError::Record(_))
         ));
     }
