@@ -8394,7 +8394,7 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
     // bodies end so it does not read those as a body that silently skipped codegen.
     let crate_bodies = s.store.counts().bodies;
     if !s.diags.has_errors() {
-        let carried = carry_generic_bodies(s, &mut resolution, &body_of, &mut body_cache, inv.lints, &refused_consts);
+        let carried = carry_generic_bodies(s, &mut resolution, &body_of, &mut body_cache, inv.lints, &refused_consts, crate_bodies);
         s.carried = carried;
     }
     // The item pass is the last reader of the crate's source text (deferred
@@ -10825,7 +10825,20 @@ fn carry_generic_bodies(
     body_cache: &mut BodyCache,
     lints: busty_diag::Lints,
     refused_consts: &[DefId],
+    crate_bodies: u32,
 ) -> busty_meta::BodyFile {
+    // The caller read this store's body count **before** calling, and hands it to the
+    // emission check as the end of the crate's own bodies. Checking a generic body
+    // lowers it, and a closure inside one lands in the store as a body this crate
+    // never emits — so a count read *after* this walk makes the self-check accuse a
+    // correct crate of `BUSTY001 a body was lowered and never emitted`, which is
+    // exactly what this mechanism did once (`proc-macro2`, census 12 → 11). The order
+    // is an assertion rather than a comment because tests run in debug.
+    debug_assert_eq!(
+        s.store.counts().bodies,
+        crate_bodies,
+        "the crate's own body count must be read before the carry walk, not after it"
+    );
     let mut file = busty_meta::BodyFile::default();
     let preludes: Vec<busty_span::FileId> = [s.prelude_file, s.core_file].into_iter().flatten().collect();
     // The path a local's type is spelled by: this crate's own published path for a
@@ -14109,6 +14122,50 @@ mod tests {
     /// other part holds it at that pre-split default instead of restating it.
     fn alloc_surface() -> Floor {
         Floor { alloc_crate: true, ..Floor::default() }
+    }
+
+    /// The self-check that a crate's own bodies all reached codegen, **and** the
+    /// boundary the body-carry walk put in it.
+    ///
+    /// `a body was lowered and never emitted` is `BUSTY001`. The carry walk checks a
+    /// generic item's body in order to encode it, and a closure inside one lands in the
+    /// store as a body this crate never emits — it belongs to a template the *dependent*
+    /// emits. So the scan is handed the body count read from before the walk, and the
+    /// three assertions below are the sentence and its boundary: a body of the crate's
+    /// own with no object is `BUSTY001`, the same body with one is not, and a body above
+    /// the count is not the crate's to emit. A guard nothing can falsify is a deleted
+    /// assertion wearing a comment.
+    #[test]
+    fn a_body_lowered_and_never_emitted_is_still_the_sentence() {
+        let mut store = busty_store::Store::new();
+        let file = store.add_file("a.rs", 10).expect("a source file");
+        let def = store.add_def(busty_store::DefRow { file, ..busty_store::DefRow::default() });
+        let body = store.add_body(busty_store::BodyData { owner: def, first_hir: 0, end_hir: 1, stmts: 1 });
+        let mut diags = Diags::new();
+        let res = busty_resolve::register(
+            &mut store,
+            &[],
+            busty_resolve::ConstFns::default(),
+            &busty_resolve::Externs::default(),
+            &[],
+            &[],
+            &mut diags,
+        );
+        let scheduled = std::collections::HashSet::new();
+        let crate_bodies = store.counts().bodies;
+
+        assert!(
+            bodies_without_objects(&store, &res, &[], &[], &scheduled, crate_bodies),
+            "a body of this crate's own that reached no object is `BUSTY001`, not a finished crate"
+        );
+        assert!(
+            !bodies_without_objects(&store, &res, &[def], &[], &scheduled, crate_bodies),
+            "an emitted body is the whole of what the check asks for"
+        );
+        assert!(
+            !bodies_without_objects(&store, &res, &[], &[], &scheduled, body),
+            "a body the carry walk lowered is not the crate's to emit"
+        );
     }
 
     /// The floor's `alloc::rc` re-export and the `"rc"` fragment are one decision.

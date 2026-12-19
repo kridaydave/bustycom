@@ -49,6 +49,7 @@ pub fn ident<T>(value: T) -> T { value }
 pub fn take<T>(a: T, b: T) -> T { let x = a; x }
 pub fn keep<T>(value: T) { let _held = value; }
 pub fn make_pair<T: Copy>(value: T) -> (T, T) { (value, value) }
+pub fn pick<T>(value: T) -> T { let next = |n: u64| n + 1; let _ = next(1); value }
 
 pub struct Tag(pub u64);
 
@@ -175,6 +176,33 @@ fn a_body_the_format_cannot_spell_is_refused_by_name() {
         stderr.contains("`dep::make_pair` is a generic function `dep` declares"),
         "the refusal names the item and the crate:\n{stderr}"
     );
+}
+
+/// A generic item's body is **checked** here whether or not it can be carried, and
+/// checking one lowers it: a closure inside lands in the store as a body this crate
+/// never emits, because it belongs to a template the *dependent* emits. `pick` is that
+/// shape, and it is in `DEP`, so every test in this file builds a dependency the
+/// emission check would accuse of `BUSTY001 a body was lowered and never emitted` if it
+/// were handed a body count read *after* the carry walk rather than before it.
+///
+/// That refusal is a real regression this mechanism caused once — `proc-macro2`
+/// went from compiled to refused, census 12 → 11 — and the census, not any lane
+/// here, is what caught it.
+#[test]
+fn a_generic_items_checked_body_owes_the_crate_no_object() {
+    let dir = scratch("closure-body");
+    let out = dependency(&dir);
+    assert!(out.join("libdep.rlib").exists(), "the dependency compiled, closure and all");
+    let image = std::fs::read_to_string(out.join("libdep.rmeta")).expect("the image");
+    assert!(
+        image.lines().any(|line| line == "withheld\tpick\tgeneric"),
+        "the body is withheld by name, because a closure is not a shape this format carries: {image}"
+    );
+    let reason = image
+        .lines()
+        .find(|line| line.starts_with("withheld-why\tpick\t"))
+        .unwrap_or_else(|| panic!("with the writer's own reason beside it: {image}"));
+    assert!(reason.split('\t').nth(2).is_some_and(|why| why.len() > 8), "and that reason is a sentence: {reason}");
 }
 
 /// A **method** that declares its own type parameters is the same mechanism one
