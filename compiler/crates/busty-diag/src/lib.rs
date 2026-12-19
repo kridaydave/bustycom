@@ -471,6 +471,14 @@ impl Code {
     /// type with a destructor or with interior mutability — leaves the reference
     /// pointing at a frame that is gone.
     pub const RETURNED_TEMPORARY: Code = Code("E0515");
+    /// A temporary borrowed into a place that outlives the statement and read
+    /// afterwards: rustc's E0716, "temporary value dropped while borrowed". A
+    /// `let` extends its initialiser's temporaries to the binding's block; an
+    /// assignment does **not**, so `r = &make();` leaves `r` pointing at a slot
+    /// the statement's end releases, and the first later read of `r` is a read of
+    /// freed storage. Distinct from [`Self::RETURNED_TEMPORARY`], which is about
+    /// a body handing the reference to its caller.
+    pub const TEMPORARY_DROPPED: Code = Code("E0716");
     /// A write to a value a live borrow is reading: rustc's E0502, "cannot borrow
     /// as mutable because it is also borrowed as immutable". This build has no
     /// borrow checker, so the one shape it knows is the one it emits code for that

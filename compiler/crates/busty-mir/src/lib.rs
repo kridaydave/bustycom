@@ -2544,7 +2544,15 @@ impl Builder<'_> {
                         // the shape that emits no MIR here.
                         let place_shaped = busty_typeck::is_place_read(init);
                         if !place_shaped {
-                            let value = self.lower_expr(init)?;
+                            // A wildcard is still a `let` statement, so rustc
+                            // extends the temporaries its initialiser borrows to
+                            // the block as it does for any pattern: `let _ =
+                            // &noisy()` releases the value where the block ends.
+                            let binding_scope = self.scopes.len().saturating_sub(1);
+                            let outer = self.extended_into.replace(binding_scope);
+                            let lowered = self.lower_expr(init);
+                            self.extended_into = outer;
+                            let value = lowered?;
                             // A `Vec` or a `String` owns a buffer rather than
                             // glue, so dropping it is its own statement: rustc
                             // releases `let _ = vec![D];`'s element here, at the
@@ -2579,14 +2587,24 @@ impl Builder<'_> {
                     let (scrutinee_local, own_temp) = match (&init.kind, reads_only, &read_place) {
                         (_, _, Some(place)) => (place.local, false),
                         (TExprKind::Local(local), true, _) => (Local(*local), false),
-                        _ => match self.lower_expr(init)? {
-                            Operand::Copy(local) => (local, true),
-                            value => {
-                                let temp = self.temp(init.ty);
-                                self.assign(temp, Rvalue::Use(value));
-                                (temp, true)
+                        // A `let` extends its initialiser's temporaries whether the
+                        // pattern under it is a bare binding or not, so the slot an
+                        // extended borrow names belongs to the block this statement
+                        // is in — not to the innermost scope lowering happens inside.
+                        _ => {
+                            let binding_scope = self.scopes.len().saturating_sub(1);
+                            let outer = self.extended_into.replace(binding_scope);
+                            let lowered = self.lower_expr(init);
+                            self.extended_into = outer;
+                            match lowered? {
+                                Operand::Copy(local) => (local, true),
+                                value => {
+                                    let temp = self.temp(init.ty);
+                                    self.assign(temp, Rvalue::Use(value));
+                                    (temp, true)
+                                }
                             }
-                        },
+                        }
                     };
                     // The same rule `lower_match` states: a `Read` place's temp is
                     // a copy, and the place keeps the owner.

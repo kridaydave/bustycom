@@ -34,7 +34,7 @@
 
 mod iter;
 
-use busty_diag::{Code, Diags};
+use busty_diag::{Code, Diags, Diagnostic, Label};
 use busty_resolve::{ModuleId, Namespace, Resolution};
 use busty_span::{Footprint, Span};
 use busty_store::{
@@ -10321,6 +10321,12 @@ self.is_place(base)
                 let wildcard = matches!(pattern, PatTree::Wild);
                 let before = self.move_flags();
                 let init = self.check_let_initializer(init, declared)?;
+                // rustc's temporary-lifetime extension is a rule about a `let`
+                // statement, not about the shape of its pattern: `let (r,) =
+                // (&t,)`, `let Some(r) = Some(&t)`, `let S { r } = S { r: &t }`
+                // and even `let _ = &t` all keep the borrowed temporary alive to
+                // the end of the block, exactly as a bare binding does.
+                let init = self.extend_statement_slot(init);
                 let init = match declared {
                     Some(want) => self.coerce_let(stmt.span, want, init)?,
                     None => init,
@@ -45682,9 +45688,11 @@ fn finalize_body(
         mutable,
         param_refs: Vec::new(),
         local_refs: Vec::new(),
+        local_tys: Vec::new(),
         sourced,
         static_locals,
         temporary: vec![false; body.locals.len()],
+        dying: vec![None; body.locals.len()],
         gated_return: false,
         reachable: true,
         lints,
@@ -45719,6 +45727,7 @@ fn finalize_body(
     // question is about.
     ctx.param_refs = body.locals.iter().map(|local| local.param && is_reference(local.ty)).collect();
     ctx.local_refs = body.locals.iter().map(|local| is_reference(local.ty)).collect();
+    ctx.local_tys = body.locals.iter().map(|local| local.ty).collect();
     body.sig.ret = ctx.resolve(body.sig.ret);
     // Every item body that hands back a reference is held to where the borrow
     // comes from. Registration's own rule is narrower — a free function's return is
@@ -45862,6 +45871,19 @@ struct Finalize<'a> {
     /// by `LocalId` — `let r = &Concrete(x);` where the value is not promotable.
     /// It is what tells rustc's E0515 apart from a borrow of a place the body owns.
     temporary: Vec<bool>,
+    /// For each binding, the temporary an assignment stored in it whose slot dies
+    /// with that statement, by `LocalId` — `r = &make();`. A `let` extends its
+    /// initialiser's temporaries; an assignment does not, so the binding names a
+    /// freed slot from the next statement on and every later read of it is rustc's
+    /// E0716. The walk visits statements in source order, so this is set where the
+    /// assignment is met and taken by the first read after it; an assignment that
+    /// stores a place, or a promoted value, writes `None` and clears it.
+    dying: Vec<Option<Span>>,
+    /// The resolved type of each local, by `LocalId`. An assignment's target can
+    /// hold a reference — `&T`, `&String` (this build's `Ty::String`), a slice, an
+    /// object, or a struct whose arguments name one — and only such a place can
+    /// store the statement temporary the assignment leaves behind.
+    local_tys: Vec<Ty>,
     /// Whether this body's return type is one registration accepted on the
     /// strength of its source, so the walk has to prove the source of what it
     /// hands back.
@@ -46775,6 +46797,20 @@ impl Finalize<'_> {
                 }
                 TStmt::Expr(expr) => {
                     self.expr(expr, false);
+                    // An assignment to a reference binding is where the temporary
+                    // it borrows is *not* extended: rustc's rule reaches a `let`
+                    // initialiser only. Record the slot so the first later read of
+                    // the binding can be refused where the value came from.
+                    if let TExprKind::Assign { place, value } = &expr.kind {
+                        let holds_a_reference = self
+                            .local_tys
+                            .get(place.local as usize)
+                            .copied()
+                            .is_some_and(|ty| self.mentions_a_reference(ty, 0));
+                        if place.projections.is_empty() && holds_a_reference {
+                            self.dying[place.local as usize] = self.statement_temporary(value);
+                        }
+                    }
                     if self.diverges(expr) {
                         self.reachable = false;
                     }
@@ -46827,6 +46863,76 @@ impl Finalize<'_> {
                 "a returned borrow of a place this function owns (a returned reference may only borrow from a `&` parameter or the receiver, and this build checks no lifetimes)",
             ),
         }
+        self.ok = false;
+    }
+
+    /// Whether a place of this type can hold a reference, so that storing one in
+    /// it can leave the place naming a slot a statement released. A reference is
+    /// one (`&T`, `&String`, a slice, a `str` view, an object); so is a struct or
+    /// enum whose generic arguments name one, which is where `Holder { r: &t }`
+    /// and `Some(&t)` keep the borrow. The walk follows the arguments only: a field
+    /// of a non-generic struct that happens to be a reference is a shape this
+    /// build has no borrow checker to chase, and its assignment keeps the audit
+    /// the `let` side has.
+    fn mentions_a_reference(&mut self, ty: Ty, depth: usize) -> bool {
+        if depth > 8 {
+            return false;
+        }
+        let ty = self.resolve(ty);
+        if is_reference(ty) || matches!(ty, Ty::String) {
+            return true;
+        }
+        match self.res.decompose(ty) {
+            Some((_, args)) => args.iter().any(|arg| self.mentions_a_reference(*arg, depth + 1)),
+            None => false,
+        }
+    }
+
+    /// The temporary an assigned value borrows whose slot the assigning statement
+    /// releases. rustc's temporary-lifetime extension is a rule about a `let`
+    /// initialiser, so an assignment keeps the statement's life for the slot and a
+    /// read after the statement reads freed storage — E0716. A [`TExprKind::TempExtRef`]
+    /// is a `let`'s extended slot and is never this, and a promoted literal is a
+    /// reference to read-only data, which outlives every statement.
+    ///
+    /// The walk is the same set of wrappers the extension itself reaches through,
+    /// because those are the shapes that carry a borrow into the place rather than
+    /// ending it at the statement: an aggregate literal, a block tail, the branch
+    /// an `if` or a `match` takes, a cast and the `dyn` coercion.
+    fn statement_temporary(&self, expr: &TExpr) -> Option<Span> {
+        match &expr.kind {
+            TExprKind::TempRef { value, .. } => Some(value.span),
+            TExprKind::MakeDyn { value, .. }
+            | TExprKind::Some(value)
+            | TExprKind::Cast { value, .. }
+            | TExprKind::Repeat { value, .. } => self.statement_temporary(value),
+            TExprKind::Tuple(elements) | TExprKind::Array(elements) => {
+                elements.iter().find_map(|element| self.statement_temporary(element))
+            }
+            TExprKind::Struct { fields, .. } => fields.iter().find_map(|field| self.statement_temporary(field)),
+            TExprKind::Block(block) => block.tail.as_deref().and_then(|tail| self.statement_temporary(tail)),
+            TExprKind::If { then, otherwise, .. } => then
+                .tail
+                .as_deref()
+                .and_then(|tail| self.statement_temporary(tail))
+                .or_else(|| otherwise.as_deref().and_then(|other| self.statement_temporary(other))),
+            TExprKind::Match { arms, .. } => arms.iter().find_map(|arm| self.statement_temporary(&arm.body)),
+            _ => None,
+        }
+    }
+
+    /// A read of a binding an assignment left pointing at a freed slot: rustc's
+    /// E0716, reported once, at the temporary the assignment borrowed and under the
+    /// read that outlives it.
+    fn read_of_a_dropped_temporary(&mut self, local: LocalId, read_span: Span) {
+        let Some(freed_at) = self.dying.get_mut(local as usize).and_then(|slot| slot.take()) else { return };
+        let mut diagnostic = Diagnostic::error(Code::TEMPORARY_DROPPED, freed_at, "temporary value dropped while borrowed");
+        diagnostic.labels = vec![
+            Label { span: freed_at, message: "creates a temporary value which is freed while still in use".to_owned() },
+            Label { span: read_span, message: "borrow later used here".to_owned() },
+        ];
+        diagnostic.notes.push("consider using a `let` binding to create a longer lived value".to_owned());
+        self.diags.push(diagnostic);
         self.ok = false;
     }
 
@@ -47058,7 +47164,9 @@ impl Finalize<'_> {
             }
             TExprKind::Break { .. } => {}
             TExprKind::Continue { .. } => {}
-            TExprKind::Bool(_) | TExprKind::Local(_) | TExprKind::Move { .. } => {}
+            TExprKind::Bool(_) => {}
+            TExprKind::Local(local) => self.read_of_a_dropped_temporary(*local, expr.span),
+            TExprKind::Move { place } => self.read_of_a_dropped_temporary(place.local, expr.span),
             // A function item's type is its own and a coercion's is the pointer it
             // became; the value they name needs no further checking.
             TExprKind::FnItem(_) => {}
@@ -47278,7 +47386,13 @@ impl Finalize<'_> {
                 }
             }
             TExprKind::Assign { value, .. } => self.expr(value, false),
-            TExprKind::Read { .. } | TExprKind::Borrow { .. } | TExprKind::MakeSlice { .. } => {}
+            TExprKind::Read { place }
+            | TExprKind::Borrow { place, .. }
+            | TExprKind::MakeSlice { place, .. }
+            | TExprKind::StringView { base: place, .. }
+            | TExprKind::SliceRange { base: place, .. }
+            | TExprKind::SliceGet { base: place, .. }
+            | TExprKind::IndexRef { base: place, .. } => self.read_of_a_dropped_temporary(place.local, expr.span),
             TExprKind::Len(receiver) => self.expr(receiver, false),
             TExprKind::Array(elements) | TExprKind::Tuple(elements) => {
                 for element in elements.iter_mut() {
@@ -47286,7 +47400,10 @@ impl Finalize<'_> {
                 }
             }
             TExprKind::Repeat { value, .. } => self.expr(value, false),
-            TExprKind::Index { index, .. } => self.expr(index, false),
+            TExprKind::Index { base, index } => {
+                self.read_of_a_dropped_temporary(base.local, expr.span);
+                self.expr(index, false)
+            }
             TExprKind::IndexAssign { index, value, .. } => {
                 self.expr(index, false);
                 self.expr(value, false);
