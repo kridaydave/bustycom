@@ -1060,7 +1060,7 @@ class WriterWorkflowTest(unittest.TestCase):
         finally:
             shutil.rmtree(tree, ignore_errors=True)
 
-    def gate_script(self, tree, waiting="", approve="ok", on_branch=True, running="0"):
+    def gate_script(self, tree, waiting="", approve="ok", on_branch=True, running="0", dispatch="ok"):
         """Run the landing-gate step's shell with `git`, `gh` and `sleep` stubbed.
 
         The step exists because a `pull_request` run caused by a `GITHUB_TOKEN` push is
@@ -1071,6 +1071,12 @@ class WriterWorkflowTest(unittest.TestCase):
         """
         text = self.read("derive.yml")
         block = text[text.index("      - name: Start the gate the landing pull request needs"):]
+        # To the next step, not to the end of the file: a harness that read on ran the
+        # following step's YAML as shell, and it only stayed green while this was the
+        # last step in the workflow.
+        following = block.find("\n      - name:", 1)
+        if following != -1:
+            block = block[:following]
         body = block.split("run: |", 1)[1]
         body = "\n".join(line[10:] if line.startswith(" " * 10) else line
                          for line in body.splitlines())
@@ -1087,6 +1093,7 @@ class WriterWorkflowTest(unittest.TestCase):
                   "echo \"$*\" >> \"$STUB_CALLS\"\n"
                   "case \"$*\" in\n"
                   "  */approve) [ \"$STUB_APPROVE\" = ok ] && exit 0 || exit 1 ;;\n"
+                  "  workflow\\ run*) [ \"$STUB_DISPATCH\" = ok ] && exit 0 || exit 1 ;;\n"
                   "  *'| length'*) echo \"$STUB_RUNNING\" ;;\n"
                   "  *'--jq '*) echo \"$STUB_WAITING\" ;;\n"
                   "esac\n"
@@ -1104,6 +1111,7 @@ class WriterWorkflowTest(unittest.TestCase):
                    REPO="kridaydave/bustycom", STUB_HEAD=head,
                    STUB_REMOTE=head if on_branch else other,
                    STUB_WAITING=waiting, STUB_APPROVE=approve, STUB_RUNNING=running,
+                   STUB_DISPATCH=dispatch,
                    STUB_CALLS=calls, GH_TOKEN="x")
         code = subprocess.run(["bash", "-e", "-o", "pipefail", "-c", body], cwd=tree, env=env,
                               capture_output=True, text=True)
@@ -1135,13 +1143,27 @@ class WriterWorkflowTest(unittest.TestCase):
             self.assertIn("workflow run busty.yml --ref capy/derive", logged,
                           "an approval that was refused left the pull request with no gate: %s" % logged)
 
-            # A gate already running is not a gate to start, and a head with no run at all
-            # is the one state that must read red rather than pass quietly.
+            # A gate already running is not a gate to start.
             code, logged = self.gate_script(tree, running="1")
             self.assertEqual(code.returncode, 0, code.stdout + code.stderr)
             self.assertNotIn("/approve", logged)
-            code, _ = self.gate_script(tree)
-            self.assertEqual(code.returncode, 2, "a landing head with no run at all read green")
+
+            # A head with no run at all is the *ordinary* state for a token-opened pull
+            # request, not a broken one: GitHub starts no run for a `GITHUB_TOKEN` push, so
+            # there is nothing to approve and the dispatch below is the door. It used to
+            # read red here, and 7 of the 8 failing derive runs in the 24 h to 03:06Z died
+            # on that refusal with the record already pushed.
+            code, logged = self.gate_script(tree)
+            self.assertEqual(code.returncode, 0, code.stdout + code.stderr)
+            self.assertIn("workflow run busty.yml --ref capy/derive", logged,
+                          "a head with no run was neither approved nor dispatched: %s" % logged)
+            self.assertNotIn("/approve", logged, "a run that does not exist was approved")
+
+            # What must still read red is a head no run can be started for: a pull request
+            # with no run and a refused dispatch is one that cannot be merged, and saying so
+            # is the difference between this step failing and the merge failing later.
+            code, _ = self.gate_script(tree, dispatch="no")
+            self.assertEqual(code.returncode, 2, "a head with no run and a refused dispatch read green")
             self.assertIn("::error::", code.stdout)
         finally:
             shutil.rmtree(tree, ignore_errors=True)
