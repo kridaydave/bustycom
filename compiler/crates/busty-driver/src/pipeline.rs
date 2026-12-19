@@ -11567,11 +11567,11 @@ fn expand_bodies(items: &mut [ItemTree], expansion: &mut dyn Expand, diags: &mut
             // rides in as a block tail and comes back out the same way.
             ItemData::Const(constant) => {
                 if let Some(value) = &constant.value {
-                    let wrap = busty_syntax::BodyTree { stmts: Vec::new(), tail: Some(Box::new(value.clone())) };
+                    let wrap = busty_syntax::BodyTree { stmts: Vec::new(), tail: Some(Box::new((**value).clone())) };
                     match expansion.expand_body(&wrap, diags) {
                         Some(expanded) => {
                             if let Some(tail) = expanded.tail {
-                                constant.value = Some(*tail);
+                                constant.value = Some(std::rc::Rc::new(*tail));
                             } else {
                                 ok = false;
                             }

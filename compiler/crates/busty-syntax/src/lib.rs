@@ -926,8 +926,11 @@ pub struct ConstTree {
     pub name_span: Span,
     pub ty: TySrc,
     /// The initialiser: `None` for a declaration inside a `trait` that wrote no
-    /// default, `Some` for a constant and for a trait constant that did.
-    pub value: Option<ExprTree>,
+    /// default, `Some` for a constant and for a trait constant that did. Shared
+    /// rather than owned because the resolver keeps it too — one table written
+    /// once is one tree in memory — and a big literal array is a node per
+    /// element.
+    pub value: Option<std::rc::Rc<ExprTree>>,
     pub span: Span,
     /// `static K: T = …` rather than `const K: T = …`: one value with an
     /// address, which is what a lookup table is read through.
@@ -4602,7 +4605,7 @@ pub fn rebase_body(body: &mut BodyTree, base: u32) {
         shift(&mut c.name_span, base);
         shift(&mut c.span, base);
         if let Some(value) = &mut c.value {
-            expr(value, base);
+            expr(std::rc::Rc::make_mut(value), base);
         }
     }
     fn fn_tree(f: &mut FnTree, base: u32) {
@@ -6855,7 +6858,7 @@ fn const_tree<S: SpanSource>(constant: &syn::ImplItemConst, attrs: Attrs, lines:
         attrs,
         name_span: lines.span_of(constant.ident.span(), file),
         ty: ty_src(&constant.ty, cfg),
-        value: Some(expr_tree(&constant.expr, lines, file)),
+        value: Some(std::rc::Rc::new(expr_tree(&constant.expr, lines, file))),
         span: lines.span_of(constant.span(), file),
         is_static: false,
         mutable: false,
@@ -6876,7 +6879,7 @@ fn item_const<S: SpanSource>(constant: &syn::ItemConst, attrs: Attrs, lines: &S,
         attrs,
         name_span: lines.span_of(constant.ident.span(), file),
         ty: ty_src(&constant.ty, cfg),
-        value: Some(expr_tree(&constant.expr, lines, file)),
+        value: Some(std::rc::Rc::new(expr_tree(&constant.expr, lines, file))),
         span: lines.span_of(constant.span(), file),
         is_static: false,
         mutable: false,
@@ -6894,7 +6897,7 @@ fn item_static<S: SpanSource>(constant: &syn::ItemStatic, attrs: Attrs, lines: &
         attrs,
         name_span: lines.span_of(constant.ident.span(), file),
         ty: ty_src(&constant.ty, cfg),
-        value: Some(expr_tree(&constant.expr, lines, file)),
+        value: Some(std::rc::Rc::new(expr_tree(&constant.expr, lines, file))),
         span: lines.span_of(constant.span(), file),
         is_static: true,
         mutable: matches!(constant.mutability, syn::StaticMutability::Mut(_)),
@@ -6938,7 +6941,7 @@ fn trait_tree<S: SpanSource>(
                     attrs: attrs_of(&constant.attrs, cfg).unwrap_or_default(),
                     name_span: lines.span_of(constant.ident.span(), file),
                     ty: ty_src(&constant.ty, Some(cfg)),
-                    value: constant.default.as_ref().map(|(_, expr)| expr_tree(expr, lines, file)),
+                    value: constant.default.as_ref().map(|(_, expr)| std::rc::Rc::new(expr_tree(expr, lines, file))),
                     span: lines.span_of(constant.span(), file),
                     is_static: false,
                     mutable: false,

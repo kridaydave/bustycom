@@ -3121,7 +3121,10 @@ pub struct Global {
     /// names nothing: there is no source item, only a `&` on a constant value.
     pub def: DefId,
     pub ty: Ty,
-    pub value: ConstData,
+    /// The value the storage starts with. A `static`'s row shares the fold the
+    /// resolver already holds: one table written once is one copy in memory, and
+    /// every body that reads the name reads it through this handle.
+    pub value: std::rc::Rc<ConstData>,
     /// A **promoted** temporary: a constant value a `&` borrow put in read-only
     /// data rather than a frame, which is what makes that reference `'static`.
     /// It is the row's own index plus one, so two promotions of the same value

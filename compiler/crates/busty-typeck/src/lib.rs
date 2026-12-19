@@ -4137,6 +4137,52 @@ fn refusal(diags: &mut Diags, span: Span, what: &str) {
     diags.error(Code::UNSUPPORTED, span, format!("{what} is not implemented in this build"));
 }
 
+/// Whether an array literal's element is written as data: an integer, `bool` or
+/// `char` literal, the negation of one, or an array of the same. It is the shape a
+/// `static`'s table is, and the one an initialiser folds instead of building a
+/// typed node per element.
+fn literal_element(e: &ExprTree) -> bool {
+    match &e.kind {
+        ExprKind::Int { .. } | ExprKind::Bool(_) | ExprKind::Char(_) => true,
+        ExprKind::Unary(UnOp::Neg, inner) => matches!(inner.kind, ExprKind::Int { .. }),
+        ExprKind::Array { elements } => elements.iter().all(literal_element),
+        _ => false,
+    }
+}
+
+/// One element of an array literal's value, kept as bytes while every element is
+/// one: a table of `u8` is data, and it costs its bytes rather than a node each.
+fn push_array_data(bytes: &mut Option<Vec<u8>>, items: &mut Vec<busty_store::ConstData>, item: busty_store::ConstData) {
+    use busty_store::ConstData;
+    if let Some(out) = bytes {
+        match item {
+            ConstData::Int(value, IntTy::U8) if u8::try_from(value).is_ok() => {
+                out.push(value as u8);
+                return;
+            }
+            other => {
+                // Not a byte after all: what was read so far becomes the first
+                // member of the general aggregate and the rest follow it.
+                items.reserve(out.len() + 1);
+                items.extend(out.iter().map(|byte| ConstData::Int(i128::from(*byte), IntTy::U8)));
+                *bytes = None;
+                items.push(other);
+                return;
+            }
+        }
+    }
+    items.push(item);
+}
+
+/// The value a folded array literal is: its bytes when they still are bytes, the
+/// aggregate otherwise.
+fn array_value(bytes: Option<Vec<u8>>, items: Vec<busty_store::ConstData>) -> busty_store::ConstData {
+    match bytes {
+        Some(bytes) => busty_store::ConstData::Bytes(bytes),
+        None => busty_store::ConstData::Agg(items),
+    }
+}
+
 /// The `BufRead` members rustc *provides* on top of `fill_buf` and `consume`, which
 /// are the two this build's spliced trait declares. One list, because a call is
 /// answered in two places — a concrete or bounded receiver, and a `dyn BufRead`
@@ -4754,6 +4800,11 @@ struct Checker<'a> {
     /// runs at compile time, so no binding of the body that reads the constant is
     /// in its scope.
     in_const: bool,
+    /// While set, the expression being checked is a `static`'s initialiser: its
+    /// value is the folded data, and the tree that spells it is dropped once the
+    /// fold has it. An array literal of literals is folded as it is checked there
+    /// rather than built a node at a time.
+    initializer: bool,
     /// The constants a body names by a qualified path (`tables::TABLE`), with the
     /// local that holds each value: a qualified constant is a place too, so
     /// `tables::TABLE[i]` indexes it.
@@ -5496,6 +5547,7 @@ impl<'a> Checker<'a> {
             const_cycle: false,
             failed_consts: Vec::new(),
             in_const: false,
+            initializer: false,
             qualified_consts: Vec::new(),
             use_scopes: Vec::new(),
             block_scopes: Vec::new(),
@@ -26982,6 +27034,15 @@ self.is_place(base)
             Some(Ty::Array { elem, .. }) => Some(elem.ty(self.store)),
             _ => None,
         };
+        // A `static`'s initialiser is checked for its types and then dropped: the
+        // value the program carries is the fold, not this tree. So a table written
+        // as literal elements is folded to its own data as each element is
+        // checked, and costs its bytes rather than a 160-byte node per element.
+        if self.initializer && elements.iter().all(literal_element) {
+            if let Some(folded) = self.fold_literal_array(elements, expected_elem, span)? {
+                return Ok(folded);
+            }
+        }
         let first = self.check_expr(&elements[0], expected_elem)?;
         let mut checked = Vec::with_capacity(elements.len());
         checked.push(first);
@@ -27016,6 +27077,60 @@ self.is_place(base)
             refusal(self.diags, span, &what);
             Err(())
         }
+    }
+
+    /// An array literal of literals, checked element by element and kept as the
+    /// data it is rather than as one typed node per element.
+    ///
+    /// `None` sends the literal back to the tree path, for an element that turned
+    /// out not to fold after all; every diagnostic is emitted by a `check_expr`
+    /// that succeeded, so the second pass reports nothing twice.
+    fn fold_literal_array(
+        &mut self,
+        elements: &[ExprTree],
+        expected_elem: Option<Ty>,
+        span: Span,
+    ) -> Result<Option<(Ty, TExprKind)>, ()> {
+        let first = self.check_expr(&elements[0], expected_elem)?;
+        let Some(mut elem) = self.element_of(first.ty) else {
+            let what = self.element_refusal(first.ty);
+            refusal(self.diags, span, &what);
+            return Err(());
+        };
+        // The literal checks a body's finalise walk would make, at the element's
+        // own span: this value never enters a body for that walk to reach.
+        self.check_static_literals(&first);
+        let Some(first_data) = self.promoted_data(&first) else { return Ok(None) };
+        drop(first);
+        let mut bytes = matches!(elem, ElemTy::Int(IntTy::U8)).then(|| Vec::with_capacity(elements.len()));
+        let mut data = Vec::new();
+        push_array_data(&mut bytes, &mut data, first_data);
+        for element in &elements[1..] {
+            let checked = self.check_expr(element, Some(elem.ty(self.store)))?;
+            if let Some(settled) = self.element_of(checked.ty) {
+                elem = settled;
+            }
+            self.check_static_literals(&checked);
+            let Some(folded) = self.promoted_data(&checked) else { return Ok(None) };
+            push_array_data(&mut bytes, &mut data, folded);
+        }
+        // The literal is a place a length is written: `[P { .. }, P { .. }]` with a
+        // 40000-element field in `P` is 80000 elements to the backend however small
+        // the count of its elements is.
+        let ty = Ty::Array { elem, len: elements.len() as u64 };
+        let laid_out = self.laid_out_elements(ty);
+        if laid_out > busty_store::MAX_ARRAY_LEN {
+            refusal(
+                self.diags,
+                span,
+                &format!(
+                    "an array literal holding {laid_out} elements in total (more than the {} this backend lays out)",
+                    busty_store::MAX_ARRAY_LEN
+                ),
+            );
+            return Err(());
+        }
+        Ok(Some((ty, TExprKind::ConstData(array_value(bytes, data)))))
     }
 
     /// `vec![...]`: the element type is the first element's (or the expected
@@ -33902,6 +34017,7 @@ self.is_place(base)
             const_cycle: false,
             failed_consts: Vec::new(),
             in_const: false,
+            initializer: false,
             qualified_consts: Vec::new(),
             // A closure body sees the `use` declarations of the blocks it is
             // written in. Its own scope list starts again at 0, so every
@@ -35765,7 +35881,7 @@ self.is_place(base)
         self.expanding_consts.push(def);
         // A constant's initialiser may name another constant of its own module.
         let mut inner = Vec::new();
-        collect_path_names(&value, &mut inner);
+        collect_path_names(&*value, &mut inner);
         inner.sort();
         inner.dedup();
         let outer_module = std::mem::replace(&mut self.module, module);
@@ -35786,7 +35902,7 @@ self.is_place(base)
         // promotes a constant.
         let placed = if is_static { None } else { placed };
         let checked = match placed {
-            Some(data) => Ok(TExpr { ty, span: item_span, kind: TExprKind::ConstData(data) }),
+            Some(data) => Ok(TExpr { ty, span: item_span, kind: TExprKind::ConstData((*data).clone()) }),
             None => match self.folded_const(ty, &value, module, item_span) {
                 Some(checked) => Ok(checked),
                 None => self.check_expr(&value, Some(ty)),
@@ -35863,7 +35979,7 @@ self.is_place(base)
         // type is still open has no layout to place.
         let ty = referent;
         let promoted = self.store.next_promoted();
-        let row = self.store.add_global(busty_store::Global { def: 0, ty, value: data, promoted });
+        let row = self.store.add_global(busty_store::Global { def: 0, ty, value: std::rc::Rc::new(data), promoted });
         let local = self.locals.len() as LocalId;
         self.locals.push(LocalDecl {
             name: String::new(),
@@ -35903,6 +36019,9 @@ self.is_place(base)
                 _ => None,
             },
             TExprKind::Unit => Some(ConstData::Unit),
+            // A value already folded — a nested array of literals in an
+            // initialiser — is the data itself.
+            TExprKind::ConstData(data) => Some(data.clone()),
             TExprKind::Tuple(elements) | TExprKind::Array(elements) => {
                 elements.iter().map(|element| self.promoted_data(element)).collect::<Option<Vec<_>>>().map(ConstData::Agg)
             }
@@ -35936,9 +36055,11 @@ self.is_place(base)
     /// reach, and rustc's rule is the one this build states: a write — and a read
     /// of a `static mut` — is an `unsafe` operation.
     fn materialize_static(&mut self, def: DefId, name: &str, scope: usize) {
-        let Some(item) = self.res.value_item(def).cloned() else { return };
-        let (module, ty, item_span, mutable, value, folded) =
-            (item.module, item.ty, item.span, item.mutable, item.value.clone(), item.folded.clone());
+        let Some(item) = self.res.value_item(def) else { return };
+        let (module, ty, item_span, mutable, checked_once) =
+            (item.module, item.ty, item.span, item.mutable, item.initialiser_checked);
+        let value = std::rc::Rc::clone(&item.value);
+        let folded = item.folded.clone();
         let Some(data) = folded else {
             // The reason the item's initialiser could not be computed is the one
             // refusal: rustc's "constant expression required", naming the shape.
@@ -35959,24 +36080,38 @@ self.is_place(base)
         // `i64` is declared is E0308, `-1` for a `u32` is E0600, `300` for an
         // `i8` is a literal that does not fit, and `"text"` for an `i64` is a
         // mismatch. The fold answers *what value*, never *is it the type*.
-        let outer_module = std::mem::replace(&mut self.module, module);
-        let outer_self = self.self_ty.take();
-        let outer_in_const = std::mem::replace(&mut self.in_const, true);
-        let checked = self.check_expr(&value, Some(ty));
-        self.in_const = outer_in_const;
-        self.module = outer_module;
-        self.self_ty = outer_self;
-        let checked = checked.and_then(|checked| self.expect(item_span, checked.ty, Some(ty)).map(|ty| (checked, ty)));
-        let Ok((checked, checked_ty)) = checked else {
-            self.failed_consts.push(def);
-            return;
+        // The first body that reads the name checks the initialiser, and then
+        // releases the tree it checked: the value the program carries is the fold,
+        // so nothing reads the tree again. A table of ten thousand literals is
+        // then its bytes for the rest of the compile rather than a 40-byte node
+        // per element — and a later body that reads the name checks nothing,
+        // because the check already ran against the same tree the item declared.
+        let ty = if checked_once {
+            ty
+        } else {
+            let outer_module = std::mem::replace(&mut self.module, module);
+            let outer_self = self.self_ty.take();
+            let outer_in_const = std::mem::replace(&mut self.in_const, true);
+            let outer_initializer = std::mem::replace(&mut self.initializer, true);
+            let checked = self.check_expr(&value, Some(ty));
+            self.initializer = outer_initializer;
+            self.in_const = outer_in_const;
+            self.module = outer_module;
+            self.self_ty = outer_self;
+            let checked = checked.and_then(|checked| self.expect(item_span, checked.ty, Some(ty)).map(|ty| (checked, ty)));
+            let Ok((checked, checked_ty)) = checked else {
+                self.failed_consts.push(def);
+                return;
+            };
+            // A `static`'s initialiser never becomes a statement in a body, so the
+            // finalise walk — which is where `-1` for a `u32` is E0600 and `300` for
+            // an `i8` is a literal out of range — never sees it. Run those two checks
+            // over the value here, or a static silently wraps what a `const` refuses.
+            self.check_static_literals(&checked);
+            drop(checked);
+            self.res.release_initialiser(def);
+            checked_ty
         };
-        let ty = checked_ty;
-        // A `static`'s initialiser never becomes a statement in a body, so the
-        // finalise walk — which is where `-1` for a `u32` is E0600 and `300` for an
-        // `i8` is a literal out of range — never sees it. Run those two checks over
-        // the value here, or a static silently wraps what a `const` refuses.
-        self.check_static_literals(&checked);
         let global = self.store.add_global(busty_store::Global { def, ty, value: data, promoted: 0 });
         let local = self.locals.len() as LocalId;
         self.locals.push(LocalDecl {
