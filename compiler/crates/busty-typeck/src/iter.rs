@@ -1923,7 +1923,7 @@ match name.as_str() {
                     self.check_expr(expr, None)?
                 };
                 let mut own = Vec::new();
-                let source = match self.cursor_source(&value) {
+                let source = match self.cursor_source(&value, span)? {
                     Some(source) => Some(source),
                     None => self.sequence_source(&mut own, value, true, false, span)?,
                 };
@@ -1955,14 +1955,21 @@ match name.as_str() {
 
     /// An iterator *value* as a source: `s.chars()` and the two walks a program
     /// can name as types hand the items their own `next()` answers, exactly as
-    /// the receiver of an adapter over a bound iterator does.
-    fn cursor_source(&mut self, value: &TExpr) -> Option<Source> {
-        let Ty::Adt(def) = self.representative(value.ty) else { return None };
+    /// the receiver of an adapter over a bound iterator does — and so does a type
+    /// the crate wrote an `impl Iterator` for, which is the same rule
+    /// [`Checker::declared_iterator_elem`] answers for that receiver. `csv`
+    /// writes `self.iter().zip(other.iter())` over its own two record walks, and
+    /// the right-hand side of a `zip` reaches the sequence model here.
+    fn cursor_source(&mut self, value: &TExpr, span: Span) -> Result<Option<Source>, ()> {
+        let Ty::Adt(def) = self.representative(value.ty) else { return Ok(None) };
         let elem = match self.text_iterator_elem(def) {
             Some(elem) => Some(elem),
-            None => self.named_walk_elem(value.ty),
-        }?;
-        Some(Source::Cursor { value: value.clone(), def, elem })
+            None => match self.named_walk_elem(value.ty) {
+                Some(elem) => Some(elem),
+                None => self.declared_iterator_elem(value.ty, "zip", span)?,
+            },
+        };
+        Ok(elem.map(|elem| Source::Cursor { value: value.clone(), def, elem }))
     }
 
     /// A range written as a value — `1..=6` — as a source: the bounds checked
