@@ -1810,15 +1810,25 @@ fn fmt(&self, f: &mut Formatter) -> Result;
 /// through `u64` would give. `u128` holds every width's magnitude, so one digit
 /// loop serves all twelve types.
 ///
-/// The `#` flag is not read here, and cannot be: `Formatter::alternate` answers
-/// `false` in this build for every body, because a placeholder's flags never
-/// reach the sink (its own doc says so). The prefix a `{:#x}` prints is the
-/// leaf's, and the digits a named `{:x}` prints are these — which is what rustc
-/// prints for both. The one program that would want a prefix from this body,
-/// `{:#x}` of a type whose own `LowerHex` forwards to an integer, is refused by
-/// name ("a width or precision on a type's own `Display`/`Debug` impl") rather
-/// than printed without it.
+/// The `#` flag is read here, as a body reads it: the format lowering sets the
+/// flag on the sink before an argument's parts (`TFmtPart::SetAlt`), so a
+/// `{:#x}` of a type whose own `LowerHex` forwards to an integer prefixes the
+/// digits this body writes — `0xff`, `0o377`, `0b11111111` — which is what rustc
+/// prints. `X` upper-cases the digits and not the prefix: rustc's `{:#X}` of
+/// `255u8` is `0xFF`, so the prefix is `0x` at every radix's letters. A `{:x}`
+/// body sees `false` and writes the digits alone. The prefix a `{:#x}` of an
+/// *integer* prints is not this one: that value never reaches these rows, and its
+/// leaf writes the prefix itself.
 fn write_radix(f: &mut Formatter, value: u128, radix: u128, upper: bool) -> Result {
+if f.alternate() {
+if radix == 16 {
+f.write_str("0x");
+} else if radix == 8 {
+f.write_str("0o");
+} else {
+f.write_str("0b");
+}
+}
 let mut buf: [u8; 128] = [0; 128];
 let mut at: usize = 128;
 let mut rest: u128 = value;
@@ -4804,6 +4814,31 @@ pub enum Ordering {
 Less,
 Equal,
 Greater,
+}
+// rustc's six predicates, each of which is the comparison its name asks for:
+// `is_le` is `!= Greater` rather than `Less || Equal` because that is the
+// comparison rustc's own body makes, and a program can tell the two apart only
+// through a type whose `PartialEq` disagrees with its orderings — which is
+// rustc's problem, not a shape this build answers differently.
+impl Ordering {
+pub fn is_eq(&self) -> bool {
+*self == Ordering::Equal
+}
+pub fn is_ne(&self) -> bool {
+*self != Ordering::Equal
+}
+pub fn is_lt(&self) -> bool {
+*self == Ordering::Less
+}
+pub fn is_le(&self) -> bool {
+*self != Ordering::Greater
+}
+pub fn is_gt(&self) -> bool {
+*self == Ordering::Greater
+}
+pub fn is_ge(&self) -> bool {
+*self != Ordering::Less
+}
 }
 /// rustc's `Reverse<T>`: a transparent newtype whose ordering is the
 /// **opposite** of its payload's, which is the whole of what it is for —
