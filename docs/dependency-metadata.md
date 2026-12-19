@@ -15,12 +15,12 @@ format to be useful: cargo hands the dependent the artifact the first invocation
 wrote, so this compiler writes its own image beside that artifact and reads it
 back.
 
-The image is `BUSTYMETA13`, line-oriented text. Text because a reader has to be
+The image is `BUSTYMETA14`, line-oriented text. Text because a reader has to be
 readable when it goes wrong: a build that cannot read a dependency names the
 record it stopped at, and a byte dump names nothing.
 
 ```
-BUSTYMETA13
+BUSTYMETA14
 crate	helper
 fn	poke	busty_helper_<hash>_1425		i64	unsafe
 method	Point	new	busty_helper_<hash>_1427	-	i64,i64	Point	safe
