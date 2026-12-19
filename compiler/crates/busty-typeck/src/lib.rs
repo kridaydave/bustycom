@@ -379,6 +379,30 @@ pub struct LocalDecl {
     pub untyped: bool,
 }
 
+/// A shared borrow of a place, with the scope that keeps it alive and the binding
+/// that holds it: `let r = &v;` leaves the reference in a local, and rustc's
+/// region for it runs to the last read of that local. A borrow no binding holds —
+/// `f(&v)`, `(&v).len()` — is alive only inside its statement, so it has no
+/// holder and no later write can meet it.
+#[derive(Clone)]
+struct SharedBorrow {
+    place: TPlace,
+    scope: usize,
+    holder: Option<LocalId>,
+}
+
+/// A write to a place a live shared borrow covered, held until the borrowing
+/// binding is read: that read is what proves the borrow outlived the write, which
+/// is rustc's E0502 (a `&mut` borrow taken of the place) or its E0506 (a store
+/// into it).
+#[derive(Clone)]
+struct PendingWrite {
+    holder: LocalId,
+    span: Span,
+    place: TPlace,
+    assignment: bool,
+}
+
 /// One binding's move state, as a branch or a loop join compares it: whether the
 /// whole of it went, and the fields that left without it.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -4775,6 +4799,23 @@ struct Checker<'a> {
     /// writes — so it is refused where a direct write to a sibling field is not,
     /// which is the granularity rustc's borrow checker reaches too.
     frozen_roots: Vec<(LocalId, bool)>,
+    /// S35: the *shared* borrows alone, in the same form. `borrows` keeps both
+    /// mutabilities because a move only asks whether storage is borrowed at all;
+    /// a write asks which, since `let r = &v; v.push(1);` is E0502 for a shared
+    /// borrow and E0499 for an exclusive one.
+    shared_borrows: Vec<SharedBorrow>,
+    /// A write that a live shared borrow covered, waiting for that borrow's last
+    /// use. rustc's conflict is decided on the borrow's *region*, which runs from
+    /// the borrow to its last use, and this build checks a body in source order —
+    /// so the question "was the borrow alive at the write" is answered where the
+    /// answer becomes known: when the binding that holds the borrow is read again.
+    /// `let r = &v; v.push(1);` and `let r = &v; v.push(1); use(r);` differ in
+    /// exactly that, and rustc refuses only the second.
+    pending_writes: Vec<PendingWrite>,
+    /// Set while a probe is walking a shape for its type. A probe's own findings
+    /// are thrown away with the diagnostics it rewinded, so a conflict found there
+    /// must not consume the record the real walk needs.
+    in_probe: u32,
     /// Every borrow of a place this body has taken, with the scope that keeps it
     /// alive. A move empties storage a live borrow promised would stay where it
     /// is — zeroing a field a reference still points at is the one thing a cut
@@ -5682,6 +5723,9 @@ impl<'a> Checker<'a> {
             frozen: Vec::new(),
             pattern_scrutinee: PatternScrutinee::Write,
             frozen_roots: Vec::new(),
+            shared_borrows: Vec::new(),
+            pending_writes: Vec::new(),
+            in_probe: 0,
             borrows: Vec::new(),
             frame: 0,
             next_frame: 1,
@@ -8600,10 +8644,19 @@ impl<'a> Checker<'a> {
         if self.suppress_borrow_note {
             return Ok(());
         }
-        if !self.is_place(inner) {
+        // `&v[i]` borrows an element, and the element of a vector or a slice is
+        // reached through the container's own three words: the borrow the write
+        // question asks about is the container's place, which is why
+        // `let r = &v[0]; v.push(1);` is the same E0502 as `let r = &v;` — rustc
+        // reaches it through `Index`, one borrow of the whole.
+        let element_of = match &inner.kind {
+            ExprKind::Index { base, .. } if !self.is_place(inner) && self.is_place(base) => Some(base.as_ref()),
+            _ => None,
+        };
+        if !self.is_place(inner) && element_of.is_none() {
             return Ok(());
         }
-        let Ok((place, _)) = self.check_place_quietly(inner) else { return Ok(()) };
+        let Ok((place, _)) = self.check_place_quietly(element_of.unwrap_or(inner)) else { return Ok(()) };
         if self
             .stmt_borrows
             .iter()
@@ -8622,8 +8675,28 @@ impl<'a> Checker<'a> {
         }
         self.stmt_borrows.push((place.clone(), mutable, self.frame));
         let scope = *self.scopes.last().unwrap_or(&0);
-        self.borrows.push((place, scope));
+        self.borrows.push((place.clone(), scope));
+        if !mutable {
+            self.shared_borrows.push(SharedBorrow { place, scope, holder: None });
+        }
         Ok(())
+    }
+
+    /// The binding a `let` has just taken the borrow with, if its initialiser is
+    /// one: the borrows recorded since `mark` are this binding's, and the first
+    /// read of it is what says the borrow outlived a write made in between.
+    fn bind_borrow_holder(&mut self, stmt: &TStmt, mark: usize) {
+        let TStmt::Let { local, init: Some(init) } = stmt else { return };
+        // `&v` and `&v[i]` are the two shapes a binding holds: the second is an
+        // `IndexRef`, whose base is the place `note_borrow_of` recorded.
+        if !matches!(init.kind, TExprKind::Borrow { .. } | TExprKind::IndexRef { .. }) {
+            return;
+        }
+        for borrow in &mut self.shared_borrows[mark..] {
+            if borrow.holder.is_none() {
+                borrow.holder = Some(*local);
+            }
+        }
     }
 
     /// `check_place` without the diagnostics: the borrow question is asked about a
@@ -8644,6 +8717,15 @@ impl<'a> Checker<'a> {
         self.borrows
             .iter()
             .find_map(|(borrowed, scope)| (self.scopes.contains(scope) && places_overlap(borrowed, place)).then_some(borrowed))
+    }
+
+    /// The live *shared* borrow whose place overlaps this one, if any: the write
+    /// question. A sibling field is disjoint, so `let r = &s.a; s.b = 1;` stays
+    /// legal, which is the shape `places_overlap` already answers for a move.
+    fn live_shared_borrow_of(&self, place: &TPlace) -> Option<&SharedBorrow> {
+        self.shared_borrows
+            .iter()
+            .find(|borrow| self.scopes.contains(&borrow.scope) && places_overlap(&borrow.place, place))
     }
 
     /// Record that a field left its binding: the parent keeps everything the move
@@ -10383,6 +10465,7 @@ self.is_place(base)
             if matches!(stmt.form, StmtForm::Use(_)) {
                 continue;
             }
+            let borrows_before = self.shared_borrows.len();
             let checked = match self.check_stmt(stmt) {
                 Ok(checked) => checked,
                 Err(()) => {
@@ -10392,6 +10475,7 @@ self.is_place(base)
                     return Err(());
                 }
             };
+            self.bind_borrow_holder(&checked, borrows_before);
             if self.stmt_diverges(&checked) {
                 diverged = true;
             }
@@ -17416,6 +17500,7 @@ self.is_place(base)
                     if receiver_local.is_some() && self.is_place(receiver_tree) {
                         let (place, _) = self.check_place(receiver_tree)?;
                         self.check_place_can_write(&place, span, true)?;
+                        self.check_write_through_shared_borrow(&place, span, false)?;
                     }
                 }
                 false => {}
@@ -21352,6 +21437,7 @@ self.is_place(base)
                     // its value away holds nothing to borrow, and rustc says so with
                     // `E0382` before the macro expands.
                     self.note_static_use(local, &segments[0], expr.span)?;
+                    self.note_read_of_local(local)?;
                     self.read_initialized(local, expr.span)?;
                     let decl = &self.locals[local as usize];
                     if decl.moved {
@@ -23156,7 +23242,14 @@ self.is_place(base)
                         // iterator chain, a generic `I` — is that walk pushed element by
                         // element. Probing the append first keeps the memcpy path for
                         // the argument it was written for.
-                        if let Ok(other) = self.probe_rolled_back(|checked| checked.check_expr_temp_ok(&args[0], Some(Ty::Vec { elem }))) {
+                        if self.probe_rolled_back(|checked| checked.check_expr_temp_ok(&args[0], Some(Ty::Vec { elem })).is_ok()) {
+                            // The probe answered *which* lowering this argument takes; the
+                            // expression it takes has to be built outside it. A probe gives
+                            // its locals back, and an argument's answer can name one: a
+                            // `drain`'s block binds the run it takes out of the vector before
+                            // the call reads it, and a declaration the body no longer carries
+                            // is a statement the fold walks past the end of its table.
+                            let other = self.check_expr_temp_ok(&args[0], Some(Ty::Vec { elem }))?;
                             return Ok(TExpr { ty: Ty::Unit, span, kind: TExprKind::VecExtend { base: place, other: Box::new(other) } });
                         }
                         return self.absorb_walk(receiver, &args[0], "push", span);
@@ -26783,6 +26876,7 @@ self.is_place(base)
                     if receiver_local.is_some() && self.is_place(receiver) {
                         let (place, _) = self.check_place(receiver)?;
                         self.check_place_can_write(&place, span, true)?;
+                        self.check_write_through_shared_borrow(&place, span, false)?;
                     }
                     (receiver_expr, Some(true))
                 }
@@ -33003,8 +33097,17 @@ self.is_place(base)
     /// init flags, the occurrences of a `Copy`-less type parameter and the generic
     /// arguments all come back as they were, so a shape that is only being *probed*
     /// leaves nothing for the next read to trip over.
+    ///
+    /// The answer is a *decision* — a type, or whether the shape fits — and never
+    /// the expression the probe built: the locals an answer minted go back with the
+    /// rest, so an expression kept from here can name a `LocalId` the body carries
+    /// no declaration for. A caller that wants the expression asks the probe which
+    /// lowering answers and builds it again outside.
     fn probe_rolled_back<T>(&mut self, probe: impl FnOnce(&mut Self) -> T) -> T {
         let mark = self.diags.checkpoint();
+        let saved_shared = self.shared_borrows.len();
+        let saved_pending = self.pending_writes.len();
+        self.in_probe += 1;
         let saved_moves = self.move_flags();
         let saved_inits = self.init_flags();
         let saved_reads = self.param_reads.clone();
@@ -33013,6 +33116,9 @@ self.is_place(base)
         let saved_generic = self.generic.clone();
         let saved_locals = self.locals.len();
         let out = probe(self);
+        self.in_probe -= 1;
+        self.shared_borrows.truncate(saved_shared);
+        self.pending_writes.truncate(saved_pending);
         self.locals.truncate(saved_locals);
         self.restore_move_flags(&saved_moves);
         self.restore_init_flags(&saved_inits);
@@ -34693,6 +34799,7 @@ self.is_place(base)
     /// `Statement::Inert` of the place, which zeroes the field so the parent's
     /// release finds nothing there.
     fn read_of_local(&mut self, local: LocalId, span: Span) -> Result<(Ty, TExprKind), ()> {
+        self.note_read_of_local(local)?;
         let was_moved = self.locals[local as usize].moved;
         self.move_out(local, span)?;
         // The positions that read a place without taking it read it here too: a
@@ -35348,6 +35455,9 @@ self.is_place(base)
             frozen: Vec::new(),
             pattern_scrutinee: PatternScrutinee::Write,
             frozen_roots: Vec::new(),
+            shared_borrows: Vec::new(),
+            pending_writes: Vec::new(),
+            in_probe: 0,
             borrows: Vec::new(),
             frame: 0,
             next_frame: 1,
@@ -37883,6 +37993,7 @@ self.is_place(base)
                 let segments = &payload.segments;
                 let local = self.local_of(&segments[0], expr.span)?;
                 self.use_place(local, expr.span)?;
+                self.note_read_of_local(local)?;
                 let ty = self.locals[local as usize].ty;
                 // A capture is a field of the closure's environment: the place
                 // starts at the environment pointer, not at the local.
@@ -38495,7 +38606,54 @@ self.is_place(base)
             self.diags.error(code, span, message);
             return Err(());
         }
+        if !writing {
+            self.check_write_through_shared_borrow(place, span, false)?;
+        }
         Ok(())
+    }
+
+    /// A write to a place a live shared borrow covers. The borrow promised the
+    /// storage would stay readable where it is, and a write through the same
+    /// storage breaks that promise: `let r = &v; v.push(1);` is rustc's E0502 and
+    /// `let r = &v; v = vec![2];` is its E0506, which is the same conflict under
+    /// the two words rustc has for it — the second is an assignment, the first is
+    /// the `&mut` borrow a method call takes of its receiver.
+    ///
+    /// "Covers" is `places_overlap`: the borrow of a sibling field is disjoint, so
+    /// `let r = &s.a; s.b = 1;` stays a program rustc runs, and so does a write to
+    /// either half of a `split_at_mut`. Liveness is the block that took the borrow,
+    /// which is the same answer `live_borrow_of` gives a move — a borrow whose last
+    /// use is behind the write is refused here, exactly as `move_while_borrowed_error`
+    /// already states for the move side.
+    fn check_write_through_shared_borrow(&mut self, place: &TPlace, span: Span, assignment: bool) -> Result<(), ()> {
+        let Some(borrow) = self.live_shared_borrow_of(place) else { return Ok(()) };
+        let Some(holder) = borrow.holder else { return Ok(()) };
+        self.pending_writes.push(PendingWrite { holder, span, place: place.clone(), assignment });
+        Ok(())
+    }
+
+    /// A read of `local`, which may be the first read of a binding whose borrow a
+    /// write in between covered: the borrow outlived the write, which is rustc's
+    /// E0502 when the write asked for a `&mut` and its E0506 when it stored.
+    fn note_read_of_local(&mut self, local: LocalId) -> Result<(), ()> {
+        if self.in_probe > 0 {
+            return Ok(());
+        }
+        let Some(at) = self.pending_writes.iter().position(|pending| pending.holder == local) else { return Ok(()) };
+        let fired = self.pending_writes[at].clone();
+        // rustc reports the conflict once per borrow, at the first write the
+        // borrow's region covers.
+        self.pending_writes.retain(|pending| pending.holder != local);
+        let name = self.place_field_text(&fired.place);
+        let (code, message) = match fired.assignment {
+            true => (Code::ASSIGN_WHILE_BORROWED, format!("cannot assign to `{name}` because it is borrowed")),
+            false => (
+                Code::BORROW_CONFLICT,
+                format!("cannot borrow `{name}` as mutable because it is also borrowed as immutable"),
+            ),
+        };
+        self.diags.error(code, fired.span, message);
+        Err(())
     }
 
     /// `match scrutinee { … }`: one pattern per arm, one type for every body, and
@@ -46848,6 +47006,7 @@ self.function_item_of(segments)
                 }
                 let (base, elem, _) = self.check_index_base(base, span)?;
                 self.check_place_can_write(&base, span, true)?;
+                self.check_write_through_shared_borrow(&base, span, false)?;
                 let index = self.check_expr(index, Some(Ty::Int(IntTy::Usize)))?;
                 let value = self.check_expr(value, Some(elem.ty(self.store)))?;
                 (Ty::Unit, TExprKind::IndexAssign { base, index: Box::new(index), value: Box::new(value) })
@@ -47461,6 +47620,7 @@ self.function_item_of(segments)
                         let value_tree = value;
                         let target_name = place.base.clone();
                         let (place, place_ty) = self.check_place_target(place)?;
+                        self.check_write_through_shared_borrow(&place, span, true)?;
                         let place_ty = self.representative(place_ty);
                         // `a op= b` where the crate implemented the compound trait is
                         // that trait's method: rustc calls `AddAssign::add_assign(&mut
