@@ -447,8 +447,24 @@ jobs:
             sleep 15
           done
           if [ -z "$ids" ]; then
-            echo "::error::no busty run appeared on $head, so the landing pull request carries no gate"
-            exit 2
+            # No run at all is the ordinary case, not a broken one, and it used to end the
+            # job here. A `GITHUB_TOKEN` push is the one event GitHub starts no run for, so
+            # the pull request this job just opened has nothing to approve and nothing
+            # running -- and refusing there left the record BLOCKED with the repair in it,
+            # which is the same red-with-no-owner this writer exists to clear. Seven of the
+            # eight failing derive runs in the 24 h to 03:06Z ended on this line, four of
+            # them (50433269277, 50430916028, 50416594012, 50372427070) with the record
+            # already pushed and a green measurement behind it. The dispatch is the
+            # documented exception to "events from `GITHUB_TOKEN` start no runs", so it is
+            # the door for exactly this head, and it is the belt the approval path already
+            # falls back to further down.
+            echo "no busty run appeared on $head: dispatching the gate for the pull request"
+            gh workflow run busty.yml --ref capy/derive || {
+              echo "::error::no busty run appeared on $head and the dispatch was refused, so the landing pull request carries no gate"
+              exit 2
+            }
+            echo "dispatched busty on capy/derive: that run carries build and selftest to $head"
+            exit 0
           fi
           refused=""
           for id in $ids; do

@@ -2490,7 +2490,7 @@ def lost_cases(artifact, committed):
 
 
 def record_covers_corpus(artifact, committed, corpus=CORPUS, ref="origin/master", record=ARTIFACT,
-                         on_master=False, writer=""):
+                         on_master=False, writer=None):
     """The one rule stated over the *set* of cases rather than over a row.
 
     Every other rule here is stated over a row: `regressions()` iterates the record's
@@ -2544,6 +2544,14 @@ def record_covers_corpus(artifact, committed, corpus=CORPUS, ref="origin/master"
         if writer:
             whose += (" The writer's record pull request is open at %s — merging it clears this, and "
                       "nothing in a change set can." % writer)
+        elif writer is None:
+            # Not "none is open": this lane never got an answer. Saying "none" here is the
+            # one thing the sentence may not do, because it is what sends a thread to
+            # re-derive a record that already has a repair open.
+            whose += (" This lane could not ask GitHub whether a record pull request is open (the token it "
+                      "runs with cannot read pull requests), so the repair may already be waiting on "
+                      "`capy/derive` and this sentence cannot name it: check "
+                      "`gh pr list --head capy/derive --state open` before reading this red as unowned.")
         else:
             whose += (" No record pull request is open: the next writer cut opens one on `capy/derive` "
                       "(`gh pr list --head capy/derive --state open`).")
@@ -2762,7 +2770,7 @@ def union_of(paths, corpus=CORPUS):
 
 
 def gate(artifact, committed, floor, floor_path=FLOOR, fresh=True, tight=False, page_text=None, corpus=CORPUS,
-         ref="origin/master", record=ARTIFACT, on_master=False, writer=""):
+         ref="origin/master", record=ARTIFACT, on_master=False, writer=None):
     """The live run against the floor, and — for the writer — against the record.
 
     Two modes, because they ask two questions and only one of them can be asked on a
@@ -3081,7 +3089,7 @@ def stale_base_problems(ref="origin/master", root=ROOT):
 
 
 def writer_pull_request(ref="origin/master"):
-    """The writer's open record pull request, as one phrase, or `` when none can be read.
+    """The writer's open record pull request as one phrase, `` for none open, `None` for unasked.
 
     Only master's red ever asks the question — a branch reads the same cases as
     `unrecorded` and is not failing — so this is a read of the account's own pull
@@ -3089,24 +3097,34 @@ def writer_pull_request(ref="origin/master"):
     `gh`, no token or a rate limit leaves the sentence naming the branch instead of the
     number, because a gate that refuses to report because it cannot reach GitHub is a
     worse instrument than one that says less.
+
+    What it may not do is answer a question it did not get to ask. `""` is an answer —
+    GitHub was read and holds no open record pull request — and `None` is not: the
+    `selftest` lane runs with `contents: read` and no `pull-requests` scope, so its
+    token is refused this call on every master push, and on 19 Dec the trunk read "No
+    record pull request is open" while `capy/derive` sat open at #1453. Two threads
+    re-derived a record that already had a repair in flight. The sentence is how a
+    reader learns whose red this is, so it distinguishes the two.
     """
     try:
         done = subprocess.run(["gh", "pr", "list", "--head", "capy/derive", "--state", "open",
                                "--json", "number,headRefOid"],
                               cwd=ROOT, capture_output=True, text=True)
     except OSError:
-        return ""
+        return None
     if done.returncode != 0:
-        return ""
+        return None
     try:
         rows = json.loads(done.stdout or "[]")
     except ValueError:
+        return None
+    if not isinstance(rows, list):
+        return None
+    if not rows:
         return ""
-    if not isinstance(rows, list) or not rows or not isinstance(rows[0], dict):
-        return ""
-    number, head = rows[0].get("number"), rows[0].get("headRefOid") or ""
-    if not number:
-        return ""
+    if not isinstance(rows[0], dict) or not rows[0].get("number"):
+        return None
+    number, head = rows[0]["number"], rows[0].get("headRefOid") or ""
     return "#%s on `%s`" % (number, head[:9]) if head else "#%s" % number
 
 
@@ -3410,7 +3428,7 @@ def main(argv=None):
                 problems += gate(artifact, committed, floor, args.floor, fresh=args.as_writer,
                                  tight=args.as_writer, page_text=page_text, corpus=args.corpus,
                                  ref=args.master_ref, record=args.artifact, on_master=on_master,
-                                 writer=writer_pull_request(args.master_ref) if on_master else "")
+                                 writer=writer_pull_request(args.master_ref) if on_master else None)
                 if not args.as_writer:
                     # A branch is judged on master's guarantees rather than on its
                     # own copies of the artifacts: the record in its tree is its
