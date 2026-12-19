@@ -484,6 +484,16 @@ type arguments`), and
 asserts both that the new sentence says the item and its count and that neither of
 the old ones is reachable.
 
+A diagnostic never quotes the placeholder. `Ty::Param` and `Ty::ParamRef` render as
+`{type parameter}` when nothing tells them a name, and that token reached a user's
+refusal once — `` a function that returns a reference (`&{type parameter}`) `` for
+`fn first<T>(v: &Vec<T>) -> &T`, where rustc spells the type `&T`. The sentence now
+reads the name off the declaration, and two checks hold the line from both sides:
+`scripts/check_diagnostics.py` refuses a refusal literal that *hard-codes* one, and
+`compiler/crates/busty-driver/tests/generic_parameter_is_named.rs` reads the sentence
+off the compiler, because a placeholder that arrives through a `format!` slot is
+invisible to a source scan.
+
 What this rules out is also worth stating, because each was a real alternative with a
 real cost: **re-parsing the item's source in the dependent** breaks on `crate::` and
 `super::` paths, imports and `macro_rules` expansion, all of which resolve in the

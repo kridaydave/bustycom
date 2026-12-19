@@ -19755,14 +19755,29 @@ fn signature_of(
         // The sentence keeps the prefix the refusal table already names, and says
         // which of the two things was missing: a `&mut` return through a `&self`
         // receiver has a source, just not one that may hand out a write.
+        //
+        // The type it quotes names the declaration's own parameter, because that is
+        // what the program wrote: `fn first<T>(v: &Vec<T>) -> &T` is refused as
+        // `&T`, and `&{type parameter}` — the placeholder a `Ty::ParamRef` renders
+        // with when nothing tells it which parameter it is — was an internal token
+        // printed into a user's diagnostic, where it reads as the user's own
+        // mistake and names nothing they can look up.
+        let shown_ret = {
+            let param = |index: u32| {
+                res.params(owner).get(index as usize).map(|param| param.name.clone()).unwrap_or_else(|| format!("T{index}"))
+            };
+            match ret {
+                Ty::ParamRef { index, mutable: false } => format!("&{}", param(index)),
+                Ty::ParamRef { index, mutable: true } => format!("&mut {}", param(index)),
+                other => res.ty_name(other),
+            }
+        };
         let message = match mutable_return {
             true => format!(
-                "a function that returns a reference (`{}`) that only a `&mut` parameter or `&mut` receiver can supply (rustc's E0596)",
-                res.ty_name(ret)
+                "a function that returns a reference (`{shown_ret}`) that only a `&mut` parameter or `&mut` receiver can supply (rustc's E0596)"
             ),
             false => format!(
-                "a function that returns a reference (`{}`) with no `&` parameter or receiver to borrow from",
-                res.ty_name(ret)
+                "a function that returns a reference (`{shown_ret}`) with no `&` parameter or receiver to borrow from"
             ),
         };
         refusal(diags, item_span, &message);
