@@ -46901,7 +46901,13 @@ impl Finalize<'_> {
     /// an `if` or a `match` takes, a cast and the `dyn` coercion.
     fn statement_temporary(&self, expr: &TExpr) -> Option<Span> {
         match &expr.kind {
-            TExprKind::TempRef { value, .. } => Some(value.span),
+            // A byte literal is not a slot: MIR puts its bytes in read-only data
+            // and the reference is their address, so nothing dies with the
+            // statement. A `&mut` one keeps its slot and is walked like any other.
+            TExprKind::TempRef { value, mutable } => match byte_blob(value) {
+                Some(_) if !*mutable => None,
+                _ => Some(value.span),
+            },
             TExprKind::MakeDyn { value, .. }
             | TExprKind::Some(value)
             | TExprKind::Cast { value, .. }
