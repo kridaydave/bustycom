@@ -140,6 +140,14 @@ PUBLISHED = {
     "README.md",
     "compiler/corpus/floor.tsv",
     "compiler/corpus/README.md",
+    # The crate census's floor: `compiled` and the crate names behind it. It is a
+    # measurement of the compiler -- 22 crates built with `RUSTC` naming bustc -- so no
+    # branch can take it, and the writer raises it from the `census` lane's own artifact
+    # for the landing (`scripts/crate_census.py --write --as-writer`) rather than building
+    # the tree a second time. It travels alone: a raise that had to carry a corpus
+    # re-measure would be a raise nobody makes, which is how a floor comes to lag the
+    # tree by exactly the last wall that was fixed.
+    "distance/floor.json",
 }
 
 # What the writer may publish is the five plus the promotions record. The record says why
@@ -159,6 +167,12 @@ PUBLISHED_BY_WRITER = PUBLISHED | {PROMOTED}
 # pull request #246, whose landing moves three of the five — the record, the block and
 # the floor — and leaves `compiler/corpus/floor.tsv` and its page untouched.
 MEASURED = {"conformance/scoreboard.json", "README.md"}
+
+# The groups a landing's measurement travels in. A push carrying one member of a group
+# must carry the whole of it -- the record and the block rendered from it are written
+# together -- and each group is a measurement of its own, so a census raise lands without
+# a corpus re-measure and a corpus re-measure lands without one.
+MEASURED_GROUPS = (MEASURED, {"distance/floor.json"})
 
 # Two of the five are pages, and a page is not generated end to end: it carries prose a
 # branch writes (the corpus page says what the corpus tests explain; the README states
@@ -415,7 +429,16 @@ def judged(changes, publisher=False, master_push=False):
             promoted = promoted_cases(changes)
             extra = sorted(path for path in changes
                            if path not in PUBLISHED_BY_WRITER and path not in promoted)
-            missing = sorted(MEASURED - set(touched))
+            # A landing must carry at least one *complete* measurement and no half of
+            # another: the record and the block rendered from it are written together,
+            # the census floor is a measurement of its own, and a path outside every
+            # group is only a measurement when the record's group is there — which is
+            # what makes "the corpus floor alone" a hand edit and not a raise.
+            carried_groups = [group for group in MEASURED_GROUPS if group <= set(touched)]
+            partial = {path for group in MEASURED_GROUPS
+                       if set(touched) & group and not group <= set(touched)
+                       for path in group - set(touched)}
+            missing = sorted(partial | (set() if carried_groups else MEASURED))
             if extra:
                 hand_edit = ""
                 if any(regions.values()):
@@ -423,13 +446,13 @@ def judged(changes, publisher=False, master_push=False):
                                  % (", ".join(path for path in sorted(regions) if regions[path]),
                                     ", ".join("`%s`" % name for path in sorted(regions) for name in regions[path])))
                 problems.append(
-                    "this push touches %d of the publisher's five files and also %d other path(s) (%s)%s. The five "
+                    "this push touches %d of the publisher's files and also %d other path(s) (%s)%s. Those files "
                     "are written by scripts/derive_publish.py from its own measurement; a landing that carries a "
                     "line of code beside them is the hand-edited artifact this gate exists to refuse"
                     % (len(touched), len(extra), ", ".join(extra[:6]), hand_edit))
             elif missing:
                 problems.append(
-                    "this push touches %d of the publisher's five files (%s) and not %s. A measurement rewrites "
+                    "this push touches %d of the publisher's files (%s) and not %s. A measurement rewrites "
                     "the record and the block it renders every time it moves, so a landing that carries one of "
                     "these files by hand — the floor alone, the page alone — is not a measurement"
                     % (len(touched), ", ".join(touched), " or ".join(missing)))
@@ -438,7 +461,7 @@ def judged(changes, publisher=False, master_push=False):
         if publisher:
             if path in PUBLISHED_BY_WRITER or path in promoted_cases(changes):
                 continue
-            problems.append("%s: the writer may publish only its own five files (%s), and this one is not among "
+            problems.append("%s: the writer may publish only its own files (%s), and this one is not among "
                             "them. `--writer` is the publisher's exemption, not a branch's licence to skip the "
                             "gate" % (path, ", ".join(sorted(PUBLISHED))))
             continue
@@ -1594,6 +1617,7 @@ def mutate():
                       "head_text": "page\n" + scoreboard_region.replace("\nx\n", "\ny\n")},
         "compiler/corpus/floor.tsv": {"base_text": "min_programs\t51\n", "head_text": "min_programs\t52\n"},
         "compiler/corpus/README.md": {"base_text": corpus_region, "head_text": corpus_region.replace("\nx\n", "\ny\n")},
+        "distance/floor.json": {"base_text": '{"compiled": 10}\n', "head_text": '{"compiled": 11}\n'},
     }
     cases = [
         ("a rendered region edited by hand", True,
@@ -1668,6 +1692,14 @@ def mutate():
         ("an ordinary landing, touching none of the publisher's five", False,
          {"compiler/driver/src/main.rs": {"base_text": "fn old() {}\n", "head_text": "fn new() {}\n"}},
          False, True),
+        # The census floor is a measurement of its own group: a raise from the trunk's own
+        # census must land without a corpus re-measure, and half the record beside it is
+        # still the hand edit the rule is about.
+        ("a push carrying the census floor alone is a measurement", False,
+         {"distance/floor.json": published["distance/floor.json"]}, False, True),
+        ("a push carrying the census floor beside half the record", True,
+         {"distance/floor.json": published["distance/floor.json"],
+          "conformance/scoreboard.json": published["conformance/scoreboard.json"]}, False, True),
         ("a push touching one of the publisher's five", True,
          {"conformance/floor.json": {"base_text": floor,
                                      "head_text": json.dumps({"min_cases": 11, "min_passed": 9})}},

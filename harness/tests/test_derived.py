@@ -285,7 +285,11 @@ class GateEndToEndTest(unittest.TestCase):
         problems = check_derived.check(base="HEAD~1", cwd=self.dir, writer=True)
         self.assertEqual(len(problems), 1, problems)
         self.assertIn("compiler/driver/src/main.rs", problems[0])
-        self.assertIn("publish only its own five files", problems[0])
+        self.assertIn("publish only its own files", problems[0])
+        # Every one of them named, so a publisher path that stops being published shows
+        # up here as the set shrinking rather than as a silent widening of the exemption.
+        for path in check_derived.PUBLISHED:
+            self.assertIn(path, problems[0])
 
     def test_a_branch_carrying_the_same_five_files_still_fails(self):
         self.publish()

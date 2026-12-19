@@ -40,7 +40,7 @@ ROOT = os.path.dirname(HERE)
 # are reverted when its step said nothing moved, because every run restamps `host` and
 # `measured_at` and `git diff` is therefore never quiet.
 FILES = ("conformance/scoreboard.json", "conformance/floor.json", "README.md",
-         "compiler/corpus/floor.tsv", "compiler/corpus/README.md")
+         "compiler/corpus/floor.tsv", "compiler/corpus/README.md", "distance/floor.json")
 
 # The corpus's own record of what the compiler grew into. It travels with a promotion,
 # because the row is the sentence explaining the header the writer just flipped, and
@@ -59,13 +59,22 @@ def said(path, key, default=None):
         return default
 
 
-def groups(write="write.json", corpus="corpus.json", floors="floors.json"):
-    """Which of the three groups moved, from the reports the steps before this wrote."""
+def groups(write="write.json", corpus="corpus.json", floors="floors.json", census="census.json"):
+    """Which of the four groups moved, from the reports the steps before this wrote.
+
+    The census is its own group and its own measurement: it is raised from the artifact
+    the `census` lane published for this landing (`scripts/crate_census.py --write
+    --as-writer`), not from anything this job measured, so it moves when that lane found
+    a crate the floor does not name and not otherwise. A group that did not move is
+    reverted, which is what keeps one landing's floor raise out of the next landing's
+    commit.
+    """
     return [
         (["conformance/scoreboard.json", "conformance/floor.json", "README.md"],
          said(write, "changed", False) is True),
         (["compiler/corpus/README.md"], said(corpus, "written") is not None),
         (["compiler/corpus/floor.tsv"], said(floors, "raised", False) is True),
+        (["distance/floor.json"], said(census, "raised", False) is True),
     ]
 
 
@@ -490,6 +499,9 @@ def main(argv=None):
     ap.add_argument("--write", default="write.json")
     ap.add_argument("--corpus", default="corpus.json")
     ap.add_argument("--floors", default="floors.json")
+    ap.add_argument("--census", default="census.json",
+                    help="the report the census raise wrote: whether the trunk's own census artifact "
+                         "measured a crate the floor does not name")
     ap.add_argument("--summary", help="a file to append the one line to (the job summary)")
     ap.add_argument("--run-url", default=os.environ.get("DERIVE_RUN_URL"))
     ap.add_argument("--branch", default=BRANCH)
@@ -509,7 +521,7 @@ def main(argv=None):
                 f.write(line + "\n")
 
     code = publish(shell_runner(), note, branch=args.branch, run_url=args.run_url,
-                   moved=groups(args.write, args.corpus, args.floors),
+                   moved=groups(args.write, args.corpus, args.floors, args.census),
                    built=args.built, verdict=args.verdict,
                    promoted=said(args.write, "promoted") or [],
                    retired=said(args.write, "retired") or [])

@@ -334,6 +334,59 @@ jobs:
           if-no-files-found: error
           retention-days: 90
 
+      - name: Raise the census floor from the landing's own census
+        # How many of `fixtures/distance-tree`'s 22 crates compile is a committed floor
+        # (`distance/floor.json`), and the `census` lane measures the trunk against it on
+        # every master push and publishes the per-crate table as an artifact. So this
+        # raises the floor by *reading that measurement* rather than building 22 crates a
+        # second time: same number, same provenance (the artifact's sha and bustc md5 go
+        # into the floor), and no second runner.
+        #
+        # `--write --as-writer` only raises. A measurement at or below the floor writes
+        # nothing, and a regression is the lane's to report by crate name -- this step
+        # never lowers a floor and never fails a landing for slack.
+        #
+        # A landing with no census artifact is a skip with a sentence, never a number: an
+        # absent measurement is the one thing that must not become a floor. `--census` is
+        # deliberately not passed to the land step below, because that step runs the script
+        # from the measured tree and a tree older than this one would refuse the flag; the
+        # default path is the report written here.
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN: ${{ steps.source.outputs.run }}
+        run: |
+          set -euo pipefail
+          echo '{"raised": false, "why": "no census measured this landing"}' > census.json
+          if [ ! -f scripts/crate_census.py ]; then
+            echo "::notice::this tree predates the census floor, so there is nothing to raise"
+            exit 0
+          fi
+          sha="$(git rev-parse HEAD)"
+          if [ -z "$RUN" ]; then
+            echo "::notice::no busty run measured this tree, so there is no census artifact to read: the floor is not raised"
+            exit 0
+          fi
+          if ! gh run download "$RUN" -n "busty-census-$sha" -D "$RUNNER_TEMP/census" 2>/dev/null; then
+            echo "::notice::run $RUN published no busty-census artifact for ${sha:0:9}: the floor is not raised, which is a skip and not a number"
+            exit 0
+          fi
+          artifact="$(python3 -c "import glob,sys; hits=sorted(glob.glob(sys.argv[1] + '/*distance-census.json')); print(hits[0] if hits else '')" "$RUNNER_TEMP/census")"
+          if [ -z "$artifact" ]; then
+            echo "::notice::the census artifact for ${sha:0:9} holds no distance-census.json: the floor is not raised"
+            exit 0
+          fi
+          compiled="$(python3 -c "import json,sys; print(json.load(open(sys.argv[1]))['measurement']['counts']['compiled'])" "$artifact")"
+          floor="$(python3 -c "import json; print(json.load(open('distance/floor.json'))['compiled'])")"
+          if [ "$compiled" -le "$floor" ]; then
+            echo "the trunk measured $compiled compiled against a floor of $floor: nothing to raise"
+            echo "{\"raised\": false, \"compiled\": $compiled, \"floor\": $floor}" > census.json
+            exit 0
+          fi
+          ./scripts/crate_census.py --write --as-writer --artifact "$artifact" --text
+          echo "{\"raised\": true, \"compiled\": $compiled, \"floor\": $floor}" > census.json
+          echo "the floor is raised from this landing's own census: $floor -> $compiled compiled" >> "$GITHUB_STEP_SUMMARY"
+
       - name: Land the derived files, on master or as a pull request
         # Master takes them only when the actor can satisfy its required checks, which a
         # `GITHUB_TOKEN` push cannot: the job used to fail here with `GH006` on every

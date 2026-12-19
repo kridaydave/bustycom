@@ -509,9 +509,13 @@ class PublishTest(unittest.TestCase):
         self.assertTrue(shell.ran("git", "checkout", "--", "compiler/corpus/floor.tsv"))
         self.assertFalse(shell.ran("git", "checkout", "--", "conformance/scoreboard.json"))
 
-    def test_status_asks_only_about_the_five_files(self):
+    def test_status_asks_only_about_the_publishers_files(self):
         # Untracked scratch in a shared workspace is not this run's measurement; asking
         # about the whole tree made a clean landing look like a change to commit.
+        #
+        # The sixth is the crate census's floor, raised from the `census` lane's artifact
+        # for this landing and never from a number typed here, so it is the publisher's
+        # like the other five and is the only set this commit may reach.
         shell = Shell(push_master=(1, "GH006"))
         self.run_publish(shell)
         asked = shell.ran("git", "status")
@@ -521,7 +525,7 @@ class PublishTest(unittest.TestCase):
             self.assertEqual(sorted(argv[4:]),
                              sorted(["README.md", "compiler/corpus/README.md",
                                      "compiler/corpus/floor.tsv", "conformance/floor.json",
-                                     "conformance/scoreboard.json"]), argv)
+                                     "conformance/scoreboard.json", "distance/floor.json"]), argv)
 
     def test_an_empty_read_is_a_failure_and_writes_nothing(self):
         # A `git show` that answers with nothing must never become a committed

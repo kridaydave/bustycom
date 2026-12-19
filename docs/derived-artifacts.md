@@ -46,7 +46,7 @@ master within the hour.
 rendered region's marker names its renderer (`<!-- name:key (rendered from A by B)
 -->`), and a whole-file artifact is listed with its producer. One rule over every
 marked block in the repository, with one exemption: the publisher. There is no
-exemption *list* in the rule — the only paths it will let through are the five
+exemption *list* in the rule — the only paths it will let through are the six
 `scripts/derive_publish.py` commits, named once in `PUBLISHED`, and a change set
 holding one path outside them is refused however its caller was named. The publisher
 says so with `--writer` rather than by titling its commit `chore(derived):`, and the
@@ -54,7 +54,16 @@ workflow names it two ways — the push job's actor, and the `capy/derive` branc
 the pull request it opens when master refuses that push — because a branch writes its
 own commit titles, so a title-matching exemption would be a branch exempting itself.
 The branch name is safe only because the path set is checked: naming `capy/derive`
-buys the five files and nothing else.
+buys the six files and nothing else.
+
+**The six are not one measurement, and the push rule says so.** A landing that carries
+`conformance/scoreboard.json` must carry `README.md`, because the record and the block
+rendered from it are written together; `distance/floor.json` — the crate census's floor, a
+compiler run over 22 crates that no branch can take — is a group of its own, so a census
+raise lands **alone** and a corpus re-measure lands without one. A push carrying half a group
+is the hand edit the rule is about, in either group, and a push carrying a publisher path and
+no complete group at all is still refused: that is what makes "the corpus floor alone" a hand
+edit and a census raise a measurement.
 
 **Two of the five are pages, and a page is not generated end to end.** `README.md` and
 `compiler/corpus/README.md` carry prose a branch writes around the one region the writer
@@ -89,12 +98,13 @@ preconditions green. It checks out *that run's head sha* — never `master` as i
 when the job starts, because the numbers must describe a tree somebody landed — takes the
 build that run uploaded rather than compiling a second time, runs the
 corpus, raises both floors, writes `conformance/scoreboard.json`, re-renders the
-README block, renders the corpus page's table, and commits those five paths as
-`chore(derived):` — or does nothing when master is already what it measured. That
+README block, renders the corpus page's table, raises `distance/floor.json` when the
+landing's own `census` artifact measured a crate it does not name, and commits those
+paths as `chore(derived):` — or does nothing when master is already what it measured. That
 commit's first door is `git push origin HEAD:master`, which a `GITHUB_TOKEN` cannot
 get through (`GH006`: the required checks are expected), so the ordinary door is the
 `capy/derive` pull request `scripts/derive_publish.py` opens or updates with the same
-five files, merged by hand after each landing. `--write`
+files, merged by hand after each landing. `--write`
 refuses to run without `--as-writer`, so the habitual `./scripts/conformance.py
 --write` an agent reaches for is a message naming the writer rather than a fifth copy
 of the numbers. The hourly `derived-write.yml` this replaces is gone: a master nobody

@@ -35,7 +35,8 @@ tool; humans read `results/report.md`, agents drive `./busty`.
   is the reading, the cargo contract it answers, and why an absent ratio is stated rather than guessed.
 - `./scripts/crate_census.py run --text` — how many of those 22 crates compile, as a **committed floor**:
   `distance/floor.json` holds `compiled` and the crate names behind it, a crate leaving that list fails the
-  `census` lane by name, and only `--write --as-writer` raises it. `consumable` (crates a compiled dependent
+  `census` lane by name, and only `--write --as-writer` raises it — which the derive writer does from the
+  landing's own census artifact, so a raise costs no thread and no second build. `consumable` (crates a compiled dependent
   read the metadata of) is published beside it and is a smaller, different number. `--check` is the branch's
   half and reads no compiler; `--mutate` proves each rule fires.
 - `./busty doctor` — host, toolchain, load, available profilers.
