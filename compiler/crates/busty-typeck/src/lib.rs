@@ -4119,6 +4119,19 @@ fn refusal(diags: &mut Diags, span: Span, what: &str) {
     diags.error(Code::UNSUPPORTED, span, format!("{what} is not implemented in this build"));
 }
 
+/// The `BufRead` members rustc *provides* on top of `fill_buf` and `consume`, which
+/// are the two this build's spliced trait declares. One list, because a call is
+/// answered in two places — a concrete or bounded receiver, and a `dyn BufRead`
+/// one — and two lists would drift.
+fn bufread_provided_member(name: &str) -> bool {
+    matches!(name, "read_until" | "read_line" | "lines" | "split" | "has_data_left" | "skip_until")
+}
+
+/// The sentence both receiver spellings give for a provided `BufRead` method.
+fn bufread_provided_message(name: &str) -> String {
+    format!("`{name}`, which rustc's `BufRead` provides on top of the two methods this build's `BufRead` declares (`fill_buf` and `consume`)")
+}
+
 /// The code a write blocked by a live slice walk carries: rustc's E0499 when the
 /// walk's own borrow is exclusive (`for x in &mut v`) and E0502 when the walk only
 /// reads (`for x in &v`), because rustc names the borrow that is already there.
@@ -16541,6 +16554,13 @@ self.is_place(base)
                 );
                 return Err(());
             }
+            // A `dyn BufRead` asking for one of the methods rustc provides: the
+            // object carries the two required ones and no default body, so this is
+            // the same gap the concrete receiver names, not a name that is absent.
+            if bufread_provided_member(name) && self.io_bufread_trait() == Some(trait_def) {
+                refusal(self.diags, name_span, &bufread_provided_message(name));
+                return Err(());
+            }
             self.diags.error(
                 Code::NO_METHOD,
                 name_span,
@@ -25058,6 +25078,20 @@ self.is_place(base)
                         self.diags.error(Code::UNSUPPORTED, name_span, reason);
                         return Err(());
                     }
+                    // rustc's `BufRead` *provides* `read_until`, `read_line`, `lines`
+                    // and `split` on top of `fill_buf` and `consume`; this build writes
+                    // no provided method body, and the two required methods are the one
+                    // surface the trait carries. `E0599` would say the method does not
+                    // exist, which is false about a program rustc compiles — so the gap
+                    // is named, and the two methods that do exist are named with it.
+                    if bufread_provided_member(name) {
+                        if let Some(bufread) = self.io_bufread_trait() {
+                            if self.is_a_bufreader(base_ty, bufread) {
+                                refusal(self.diags, name_span, &bufread_provided_message(name));
+                                return Err(());
+                            }
+                        }
+                    }
                     let out_of_scope = self.res.out_of_scope_trait(self.store, base_ty, name, self.module);
                     let hint = match out_of_scope {
                         Some(trait_def) => format!(
@@ -28784,6 +28818,22 @@ self.is_place(base)
             .iter()
             .find(|decl| decl.name == "Read" && self.res.is_floor(self.res.module_of(decl.def)))
             .map(|decl| decl.def)
+    }
+
+    /// The `std::io::BufRead` this build splices in, by name among the floor's traits.
+    fn io_bufread_trait(&self) -> Option<DefId> {
+        self.res
+            .traits
+            .iter()
+            .find(|decl| decl.name == "BufRead" && self.res.is_floor(self.res.module_of(decl.def)))
+            .map(|decl| decl.def)
+    }
+
+    /// Whether `ty` is a reader this build's `BufRead` answers for — its own impl,
+    /// or a body's parameter bound by it.
+    fn is_a_bufreader(&mut self, ty: Ty, bufread: DefId) -> bool {
+        self.res.impl_method(ty, bufread, "fill_buf").is_some()
+            || self.receiver_bound_args(ty, bufread).is_some()
     }
 
     /// `r.bytes()`: `std::io::Read`'s provided adaptor, written as the modelled
