@@ -23603,7 +23603,7 @@ self.is_place(base)
                                 let ClosureExpr { params, body, by_move, ret } = &**payload;
                                 self.check_closure(args[0].span, params, body, *by_move, ret, Some(&hint))?
                             }
-                            _ => self.check_expr(&args[0], None)?,
+                            _ => self.check_fn_argument(&args[0], &hint)?,
                         };
                         let Some(sig) = self.callable_sig(predicate.ty) else {
                             self.diags.error(Code::NOT_CALLABLE, span, format!("expected a closure, found `{}`", self.shown(predicate.ty)));
@@ -23895,7 +23895,7 @@ self.is_place(base)
                             let ClosureExpr { params, body, by_move, ret } = &**payload;
                             self.check_closure(args[0].span, params, body, *by_move, ret, Some(&hint))?
                         }
-                        _ => self.check_expr(&args[0], None)?,
+                        _ => self.check_fn_argument(&args[0], &hint)?,
                     };
                     let Some(sig) = self.callable_sig(f.ty) else {
                         self.diags.error(Code::NOT_CALLABLE, span, format!("expected a closure, found `{}`", self.shown(f.ty)));
@@ -25124,7 +25124,7 @@ self.is_place(base)
                             let ClosureExpr { params, body, by_move, ret } = &**payload;
                             self.check_closure(args[0].span, params, body, *by_move, ret, Some(&hint))?
                         }
-                        _ => self.check_expr(&args[0], None)?,
+                        _ => self.check_fn_argument(&args[0], &hint)?,
                     };
                     let Some(sig) = self.callable_sig(f.ty) else {
                         self.diags.error(Code::NOT_CALLABLE, span, format!("expected a closure, found `{}`", self.shown(f.ty)));
@@ -25175,7 +25175,7 @@ self.is_place(base)
                             let ClosureExpr { params, body, by_move, ret } = &**payload;
                             self.check_closure(args[0].span, params, body, *by_move, ret, Some(&hint))?
                         }
-                        _ => self.check_expr(&args[0], None)?,
+                        _ => self.check_fn_argument(&args[0], &hint)?,
                     };
                     let Some(sig) = self.callable_sig(f.ty) else {
                         self.diags.error(Code::NOT_CALLABLE, span, format!("expected a closure, found `{}`", self.shown(f.ty)));
@@ -25253,7 +25253,7 @@ self.is_place(base)
                             let ClosureExpr { params, body, by_move, ret } = &**payload;
                             self.check_closure(args[0].span, params, body, *by_move, ret, Some(&hint))?
                         }
-                        _ => self.check_expr(&args[0], None)?,
+                        _ => self.check_fn_argument(&args[0], &hint)?,
                     };
                     let Some(sig) = self.callable_sig(predicate.ty) else {
                         self.diags.error(
@@ -25316,7 +25316,7 @@ self.is_place(base)
                             let ClosureExpr { params, body, by_move, ret } = &**payload;
                             self.check_closure(args[0].span, params, body, *by_move, ret, Some(&hint))?
                         }
-                        _ => self.check_expr(&args[0], None)?,
+                        _ => self.check_fn_argument(&args[0], &hint)?,
                     };
                     let Some(sig) = self.callable_sig(closure.ty) else {
                         self.diags.error(
@@ -25361,7 +25361,7 @@ self.is_place(base)
                             let ClosureExpr { params, body, by_move, ret } = &**payload;
                             self.check_closure(args[0].span, params, body, *by_move, ret, Some(&hint))?
                         }
-                        _ => self.check_expr(&args[0], None)?,
+                        _ => self.check_fn_argument(&args[0], &hint)?,
                     };
                     let Some(sig) = self.callable_sig(closure.ty) else {
                         self.diags.error(
@@ -25571,7 +25571,7 @@ self.is_place(base)
                                 let ClosureExpr { params, body, by_move, ret } = &**payload;
                                 self.check_closure(args[0].span, params, body, *by_move, ret, Some(&hint))?
                             }
-                            _ => self.check_expr(&args[0], None)?,
+                            _ => self.check_fn_argument(&args[0], &hint)?,
                         };
                         let Some(sig) = self.callable_sig(f.ty) else {
                             self.diags.error(Code::NOT_CALLABLE, span, format!("expected a closure, found `{}`", self.shown(f.ty)));
@@ -25637,7 +25637,7 @@ self.is_place(base)
                                 let ClosureExpr { params, body, by_move, ret } = &**body;
                                 self.check_closure(args[0].span, params, body, *by_move, ret, Some(&hint))?
                             }
-                            _ => self.check_expr(&args[0], None)?,
+                            _ => self.check_fn_argument(&args[0], &hint)?,
                         };
                         let Some(sig) = self.callable_sig(f.ty) else {
                             self.diags.error(Code::NOT_CALLABLE, span, format!("expected a closure, found `{}`", self.shown(f.ty)));
@@ -25718,7 +25718,7 @@ self.is_place(base)
                                 let ClosureExpr { params, body, by_move, ret } = &**payload;
                                 self.check_closure(args[0].span, params, body, *by_move, ret, Some(&hint))?
                             }
-                            _ => self.check_expr(&args[0], None)?,
+                            _ => self.check_fn_argument(&args[0], &hint)?,
                         };
                         let Some(sig) = self.callable_sig(closure.ty) else {
                             self.diags.error(
@@ -36350,6 +36350,18 @@ self.is_place(base)
     /// which parameter nothing settled.
     fn params_named(&self, def: DefId) -> Vec<String> {
         self.res.params(def).iter().map(|param| param.name.clone()).collect()
+    }
+
+    /// A function argument a `Fn(..)` bound types, checked with that bound's own
+    /// signature in reach. A trait item written there (`map(Into::into)`) is one
+    /// function per implementing type, and the bound is the only place that names
+    /// it; a closure written in place was already checked against the same
+    /// signature and does not come here.
+    fn check_fn_argument(&mut self, arg: &ExprTree, hint: &FnSig) -> Result<TExpr, ()> {
+        let saved = self.fn_item_hint.replace(hint.clone());
+        let answer = self.check_expr(arg, None);
+        self.fn_item_hint = saved;
+        answer
     }
 
     /// Whether an argument is written as the name of a generic function, the one
