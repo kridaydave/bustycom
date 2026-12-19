@@ -9238,6 +9238,21 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
                 );
                 continue;
             };
+            // A signature this pass cannot spell **withholds the item** rather than
+            // refusing the dependent: `Ident::cmp` over `core::cmp::Ordering` in a
+            // crate that never wrote `cmp` names a floor fragment the dependent did
+            // not demand, and one such row stopped a crate that never calls it. A
+            // dependent that *names* the item is refused by name through the
+            // withheld table instead.
+            let deferred = names_a_result(&function.params, &function.ret);
+            let resolved = match deferred {
+                true => None,
+                false => Some(extern_sig(store, res, &adts, &mut opaques, &function.params, &function.ret)),
+            };
+            if let Some(Err(spelling)) = &resolved {
+                withhold_unspellable(diags, &mut unspellable, &krate.name, function.path.clone(), spelling.clone());
+                continue;
+            }
             let module = ensure_extern_modules(store, res, root, &module_path);
             let name: &str = name;
             let def = push_extern_def(store, name, def_kind::FN);
@@ -9255,7 +9270,7 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
             // bare template — a shape whose layout is nothing like `Result<A,
             // B>`'s. The def and its name are made here regardless, so an import
             // of it binds; only the signature waits.
-            if names_a_result(&function.params, &function.ret) {
+            if deferred {
                 res.deferred.push(DeferredRecord::Fn {
                     krate: krate.name.clone(),
                     record: function.path.clone(),
@@ -9267,20 +9282,7 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
                 });
                 continue;
             }
-            let (params, ret) = match extern_sig(store, res, &adts, &mut opaques, &function.params, &function.ret) {
-                Ok(sig) => sig,
-                Err(spelling) => {
-                    diags.error(
-                        Code::UNSUPPORTED,
-                        Span::DUMMY,
-                        format!(
-                            "the metadata of `{}` gives `{}` a signature this build cannot represent: `{}`",
-                            krate.name, function.path, spelling
-                        ),
-                    );
-                    continue;
-                }
-            };
+            let Some(Ok((params, ret))) = resolved else { continue };
             res.sigs.push(def, FnSig { unsafety: false, params, ret });
             res.extern_symbols.push((def, function.symbol.clone()));
             // A function *item*'s safety is its def row's bit, not its `FnSig`'s —
