@@ -45849,6 +45849,17 @@ impl Finalize<'_> {
                 Some(settled) => Ty::Adt(settled),
                 None => self.representative(ty),
             },
+            // The reference spelling of the same instance: a closure parameter
+            // `&Slot<E>` whose argument the call site settled to `i64` is one
+            // `Ty::Ref` away from the `Ty::Adt` arm above, and left unsettled the
+            // pointee kept the template's open field, which codegen spilled at the
+            // `i32` fallback width: the low half of the value answered and the top
+            // half was whatever the slot held. A reference names its pointee's def,
+            // so the def is the whole of what settles.
+            Ty::Ref { def, mutable } => match self.settle_instance(def) {
+                Some(settled) => Ty::Ref { def: settled, mutable },
+                None => self.representative(ty),
+            },
             // A literal an operator read as the width of a type parameter nothing
             // had determined, and that nothing has determined since: the fallback
             // below would invent `i32` for a program rustc refuses. It reaches here
