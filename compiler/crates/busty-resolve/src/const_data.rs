@@ -640,6 +640,17 @@ fn expr(
         // time until one is known to match.
         ExprKind::Match(payload) => {
             let scrutiny = expr(store, res, ctx, &payload.scrutinee, env, seen, depth)?;
+            // A scrutinee this evaluation has no comparand for is refused, never
+            // folded: `match "hi" { "hi" => 1, _ => 0 }` compares two byte strings
+            // happily and yields a value rustc will not compute — a `str` cannot be
+            // matched in a constant at all (E0658), and a float has no pattern. A
+            // confident answer for a shape the language refuses is the one outcome
+            // worse than a refusal.
+            if matches!(scrutiny, ConstData::Bytes(_) | ConstData::Float(_)) {
+                return Err(LenMiss::Refused(
+                    "a `match` on a string or a float in a `static`, which rustc refuses to match in a constant".to_owned(),
+                ));
+            }
             for arm in &payload.arms {
                 let mut bound: Vec<(String, Binding)> = Vec::new();
                 if !matches_pattern(store, res, ctx, &arm.pattern, &scrutiny, &mut bound)? {

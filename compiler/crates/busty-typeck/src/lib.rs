@@ -4988,6 +4988,12 @@ struct Checker<'a> {
     /// runs at compile time, so no binding of the body that reads the constant is
     /// in its scope.
     in_const: bool,
+    /// How deep the scope stack was each time `in_const` was entered. The
+    /// initialiser's *own* blocks are above that depth and their bindings are
+    /// names inside it — `static N: u32 = { let x = 3; x }` and
+    /// `match 3u32 { x => x }` both read one — while the body's locals, below it,
+    /// run at a different time and are not.
+    const_scope_floor: Vec<usize>,
     /// While set, the expression being checked is a `static`'s initialiser: its
     /// value is the folded data, and the tree that spells it is dropped once the
     /// fold has it. An array literal of literals is folded as it is checked there
@@ -5774,6 +5780,7 @@ impl<'a> Checker<'a> {
             const_cycle: false,
             failed_consts: Vec::new(),
             in_const: false,
+            const_scope_floor: Vec::new(),
             initializer: false,
             qualified_consts: Vec::new(),
             use_scopes: Vec::new(),
@@ -8220,18 +8227,32 @@ impl<'a> Checker<'a> {
     /// The binding a bare name resolves to: the most recent declaration of it in
     /// this block or any block enclosing it.
     fn lookup_local(&self, name: &str) -> Option<LocalId> {
+        // A constant's initialiser runs at compile time: the body's own bindings
+        // are not in its scope, but the constants materialised for the body are,
+        // and so is everything the initialiser itself binds — `static N: u32 =
+        // { let x = 3; x }` reads its own `x`, and `match 3u32 { x => x }` its
+        // own arm. Those bindings sit in blocks the initialiser pushed, which is
+        // what `const_scope_floor` records; the body's sit below it.
+        let floor = match (self.in_const, self.const_scope_floor.last()) {
+            (true, Some(floor)) => Some(*floor),
+            _ => None,
+        };
         let found = self
             .locals
             .iter()
             .enumerate()
             .rev()
             .find(|(index, local)| {
-                local.name == name
-                    && self.scopes.contains(&local.scope)
-                    // A constant's initialiser runs at compile time: the body's
-                    // own bindings are not in its scope, but the constants
-                    // materialised for the body are.
-                    && (!self.in_const || self.const_locals.iter().any(|(_, constant)| *constant as usize == *index))
+                if local.name != name {
+                    return false;
+                }
+                let Some(at) = self.scopes.iter().position(|scope| *scope == local.scope) else { return false };
+                match floor {
+                    None => true,
+                    Some(floor) => {
+                        self.const_locals.iter().any(|(_, constant)| *constant as usize == *index) || at >= floor
+                    }
+                }
             })
             .map(|(index, _)| index as LocalId);
         // A `use` written in a block inside the binding's own block is an inner
@@ -19175,7 +19196,9 @@ self.is_place(base)
                 let outer_module = std::mem::replace(&mut self.module, module);
                 let outer_self = self.self_ty.replace(base);
                 let outer_const = std::mem::replace(&mut self.in_const, true);
+                self.const_scope_floor.push(self.scopes.len());
                 let checked = self.check_expr(&expr, Some(ty));
+                self.const_scope_floor.pop();
                 self.in_const = outer_const;
                 self.self_ty = outer_self;
                 self.module = outer_module;
@@ -19560,6 +19583,20 @@ self.is_place(base)
             if self.res.foreign_member_declared(trait_def, item) {
                 self.refuse_uncarried_member(&trait_name, item, callee_span);
                 return Err(());
+            }
+            // A member the declaration does not carry but the build models beside
+            // it: the modelled `io` traits declare `write` and `flush`, and relate
+            // `write_all`, `bytes`, `size_hint` and their kin to those in a table
+            // rather than as members. `Write::write_all(&mut w, buf)` is the method
+            // spelling with its receiver written out — which is what rustc reads —
+            // so the call is the method's, and the interception that lowers a
+            // provided member runs there. Naming the member absent would be a false
+            // statement about the one surface this build does answer.
+            if !args.is_empty()
+                && self.res.is_floor(self.res.module_of(trait_def))
+                && trait_provided_members(&trait_name).iter().any(|member| *member == item)
+            {
+                return self.check_method_call(&args[0], item, callee_span, &[], &args[1..], span, hint);
             }
             self.diags.error(
                 Code::NO_METHOD,
@@ -35575,6 +35612,7 @@ self.is_place(base)
             const_cycle: false,
             failed_consts: Vec::new(),
             in_const: false,
+            const_scope_floor: Vec::new(),
             initializer: false,
             qualified_consts: Vec::new(),
             // A closure body sees the `use` declarations of the blocks it is
@@ -37690,7 +37728,9 @@ self.is_place(base)
         let outer_module = std::mem::replace(&mut self.module, module);
         let outer_self = self.self_ty.take();
         let outer_in_const = std::mem::replace(&mut self.in_const, true);
+        self.const_scope_floor.push(self.scopes.len());
         let checked = self.check_expr(value, Some(ty));
+        self.const_scope_floor.pop();
         self.in_const = outer_in_const;
         self.module = outer_module;
         self.self_ty = outer_self;
@@ -37810,6 +37850,7 @@ self.is_place(base)
         }
         let outer_self = self.self_ty.take();
         let outer_in_const = std::mem::replace(&mut self.in_const, true);
+        self.const_scope_floor.push(self.scopes.len());
         // A constant whose initialiser folds to a scalar is that value. `size_of`
         // is a call, and rustc evaluates a constant's initialiser at the constant
         // rather than running it at every read; folding it here is what makes
@@ -37828,6 +37869,7 @@ self.is_place(base)
                 None => self.check_expr(&value, Some(ty)),
             },
         };
+        self.const_scope_floor.pop();
         self.in_const = outer_in_const;
         self.self_ty = outer_self;
         self.module = outer_module;
@@ -38064,8 +38106,10 @@ self.is_place(base)
             let outer_module = std::mem::replace(&mut self.module, module);
             let outer_self = self.self_ty.take();
             let outer_in_const = std::mem::replace(&mut self.in_const, true);
+            self.const_scope_floor.push(self.scopes.len());
             let outer_initializer = std::mem::replace(&mut self.initializer, true);
             let checked = self.check_expr(&value, Some(ty));
+            self.const_scope_floor.pop();
             self.initializer = outer_initializer;
             self.in_const = outer_in_const;
             self.module = outer_module;
