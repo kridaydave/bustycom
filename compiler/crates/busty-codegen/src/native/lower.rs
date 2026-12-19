@@ -440,6 +440,28 @@ fn parse_init(ty: &Ty, s: &str) -> Result<Init, String> {
         let bytes = decode_c_string(s)?;
         return Ok(Init::Str(bytes));
     }
+    // A float constant, in either spelling the writer produces: a `double` is
+    // written as `{:.17e}` and a `float` as the 64-bit hex form of the value it
+    // was widened to (see `float_literal`, which writes both). What the object
+    // wants is the bit pattern at the constant's own width, which is what the
+    // writer's `Init::Int` holds and what this rebuilds — `serde_json`'s
+    // `static POW10: [f64; 309]` is the table that reaches it.
+    if matches!(ty, Ty::Float | Ty::Double) {
+        let bits = match s.strip_prefix("0x") {
+            Some(hex) => u64::from_str_radix(hex.trim_ascii(), 16)
+                .ok()
+                .map(|bits| match ty { Ty::Float => u64::from((f64::from_bits(bits) as f32).to_bits()), _ => bits }),
+            None => s
+                .trim_ascii()
+                .parse::<f64>()
+                .ok()
+                .map(|value| match ty { Ty::Float => u64::from((value as f32).to_bits()), _ => value.to_bits() }),
+        };
+        let Some(bits) = bits else {
+            return Err(format!("a float constant `{s}` whose value this reader cannot read"));
+        };
+        return Ok(Init::Int(u128::from(bits), ty.clone()));
+    }
     // int literal
     if let Ok(v) = s.parse::<i128>() { return Ok(Init::Int(v as u128, ty.clone())); }
     // A raw pointer whose value is a number: `inttoptr (i64 5 to ptr)` is how the

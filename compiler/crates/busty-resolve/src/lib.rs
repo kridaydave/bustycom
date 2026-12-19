@@ -21586,6 +21586,72 @@ fn signature_of(
         );
         return None;
     }
+
+    // The other half of rustc's elision rule, and the half a *presence* answer gets
+    // wrong: an elided output lifetime is the input's when the input list writes
+    // **exactly one** lifetime position — a `&self`/`&mut self` receiver is one — and
+    // two `&` parameters are two positions however few lifetime *names* they share. So
+    // `fn f<'a>(x: &'a u32, y: &'a u32) -> &u32` is `E0106` rather than a borrow of
+    // `x`. Accepting it hands the caller a reference nothing tied to one argument, and
+    // this build checks no lifetime that could catch the read.
+    //
+    // The question is asked of every spelling a written `&` answers, which is not the
+    // three names `ref_return` used to carry: a `&u32` is `Ty::PrimRef`, a `&str` is
+    // `Ty::Str`, and a `&String` is `Ty::RefTo`.
+    let borrowed_return = matches!(
+        ret,
+        Ty::Ref { .. }
+            | Ty::PrimRef { .. }
+            | Ty::AppRef { .. }
+            | Ty::RefTo { .. }
+            | Ty::ParamRef { .. }
+            | Ty::GenRef { .. }
+            | Ty::AssocRef { .. }
+            | Ty::Slice { .. }
+            | Ty::Str
+            | Ty::StrMut
+            | Ty::Dyn { owned: false, .. }
+    );
+    let self_borrows = matches!(f.receiver, Some(busty_syntax::ReceiverTree { kind: ReceiverKind::Ref | ReceiverKind::MutRef, .. }));
+    // A parameter whose type *declares* a lifetime supplies a position even when
+    // nothing is written at the use (`fn f(r: R<u32>) -> &u32` over `struct R<'a,
+    // T>`), which the syntactic count cannot see; `names_a_lifetime` is the same
+    // question the zero-position rule above asks, per parameter.
+    let offset = usize::from(receiver.is_some());
+    let input_lifetimes: usize = f
+        .param_lifetimes
+        .iter()
+        .enumerate()
+        .map(|(index, written)| {
+            let declared = params.get(offset + index).copied().is_some_and(|ty| names_a_lifetime(store, res, ty));
+            (*written).max(usize::from(declared))
+        })
+        .sum::<usize>()
+        + usize::from(self_borrows);
+    if borrowed_return && f.ret_elided && !self_borrows && input_lifetimes >= 2 {
+        let named = |index: u32| {
+            res.params(owner).get(index as usize).map(|param| param.name.clone()).unwrap_or_else(|| format!("T{index}"))
+        };
+        let shown_ret = match ret {
+            Ty::ParamRef { index, mutable: false } => format!("&{}", named(index)),
+            Ty::ParamRef { index, mutable: true } => format!("&mut {}", named(index)),
+            other => res.ty_name(other),
+        };
+        let carriers: Vec<String> = f
+            .params
+            .iter()
+            .zip(&f.param_lifetimes)
+            .filter(|(_, positions)| **positions > 0)
+            .map(|(param, _)| format!("`{}`", param.name))
+            .collect();
+        let message = format!(
+            "missing lifetime specifier: `{}` is returned with its lifetime elided, and rustc gives the elided return the input's lifetime only when the parameters write exactly one — this signature writes {input_lifetimes} ({})",
+            shown_ret,
+            carriers.join(", ")
+        );
+        diags.error(Code::MISSING_LIFETIME, f.name_span, message);
+        return None;
+    }
     // A function returning a reference is a lifetime-annotated program, and this
     // build checks no lifetimes: a `&local` returned from a body would dangle, and
     // rustc's borrow checker is what refuses it. Registration therefore proves the
@@ -23129,24 +23195,6 @@ fn register_impl(
                     continue;
                 }
                 seen.push(&method.name);
-                // An override this build cannot honour is worse than a refusal: the
-                // modelled `std::io::Write` provides `write_all` as a body beside the
-                // trait — the `io::write_all` walk over `write` — not as a member an
-                // `impl` may replace, so a declared one would be accepted and then
-                // ignored, and the bytes the override says not to write would be
-                // written. Refused where it is declared, which is the only place that
-                // sees it: a call through `&mut dyn Write` names no concrete type, so
-                // the object path is covered by the declaration being refused rather
-                // than by a check at each call. Dispatching through an override is the
-                // provided-method mechanism's job; until it lands this stays a false
-                // refusal rather than a wrong answer.
-                if method.name == "write_all"
-                    && trait_decl.name == "Write"
-                    && trait_decl.methods.iter().any(|declared| declared.name == "write")
-                {
-                    refusal(diags, method.name_span, "an `impl` of `std::io::Write` that declares `write_all`");
-                    return;
-                }
                 let member = trait_decl.methods.iter().any(|declared| declared.name == method.name)
                     || trait_decl.consts.iter().any(|declared| &declared.name == method.name.as_str())
                     || trait_decl.assoc_types.iter().any(|assoc| assoc.name == method.name)

@@ -1555,6 +1555,19 @@ pub struct FnTree {
     /// rule turns on: a returned reference with no lifetime written and no
     /// parameter to elide from is E0106.
     pub ret_written_lifetime: bool,
+    /// Whether the return type's outermost reference is **elided** — `-> &T`, `-> &mut T`
+    /// or `-> &'_ T`. That is not the complement of [`FnTree::ret_written_lifetime`]: a
+    /// `'_` is spelled and rustc's rule still treats it as elided (rustc answers
+    /// `E0106` for `fn f<'a>(x: &'a u32, y: &'a u32) -> &'_ u32`), and a lifetime
+    /// written inside a trait object is neither the outermost reference's nor elided.
+    pub ret_elided: bool,
+    /// How many lifetime positions each parameter's type writes, one entry per [`FnTree::params`]
+    /// position: its `&`/`&mut`s and the lifetimes the inside of the type mentions (`Ref<'a>`,
+    /// `Ref<'_>`). rustc gives an elided output lifetime the input's only when the input list
+    /// writes **exactly one** such position, counting a `&self`/`&mut self` receiver as one, and
+    /// refuses `E0106` otherwise — two `&` parameters are two positions however few lifetime
+    /// names they share. Carried per parameter so a refusal can name the parameters it counted.
+    pub param_lifetimes: Vec<usize>,
     /// Generic parameters, lifetimes included.
     pub generics: GenericsTree,
     /// A `where` clause. It is not a parameter, and it constrains the item just as
@@ -5253,6 +5266,118 @@ impl<'a> LineIndex<'a> {
 /// function and a method so the two cannot drift: an `impl` method is a function
 /// with a receiver, and nothing else differs.
 ///
+/// Whether a return type's outermost reference leaves its lifetime to elision: `&T`,
+/// `&mut T` and `&'_ T` do, `&'a T` does not. Rust's rule is grammatical — it is the
+/// *written* lifetime that decides — so `'_` is elided even though it is spelled.
+#[cfg(feature = "syn-frontend")]
+fn outermost_lifetime_elided(ty: &syn::Type) -> bool {
+    match ty {
+        syn::Type::Reference(reference) => match &reference.lifetime {
+            None => true,
+            Some(lifetime) => lifetime.ident == "_",
+        },
+        syn::Type::Paren(paren) => outermost_lifetime_elided(&paren.elem),
+        syn::Type::Group(group) => outermost_lifetime_elided(&group.elem),
+        _ => false,
+    }
+}
+
+/// The lifetime **positions** one written parameter type carries, counted the way
+/// rustc's elision rule counts them: distinct lifetimes, not their occurrences.
+///
+/// Each elided borrow is a lifetime parameter of its own (`&u32, &u32` is two), and a
+/// named lifetime is one however many times the type writes it — `fn f<'a>(x: &'a
+/// (u32, &'a u32)) -> &u32` and `fn f<'a>(xs: &'a [&'a str]) -> &str` are one position
+/// each and rustc builds them, while `fn f<'a, 'b>(x: &'a &'b u32) -> &u32` is two.
+/// The sum over the parameter list is what decides an elided output lifetime, so a
+/// count of occurrences refuses the shapes rustc accepts.
+///
+/// Not counted: a lifetime bound on a trait object (`dyn Trait + 'a`) or on an `impl
+/// Trait` parameter. Those are shapes this front end erases with every other lifetime,
+/// and counting them would refuse programs whose elision question this build cannot
+/// read.
+#[cfg(feature = "syn-frontend")]
+fn lifetime_positions(ty: &syn::Type) -> usize {
+    let mut distinct = Distinct::default();
+    collect_lifetimes(ty, &mut distinct);
+    distinct.count()
+}
+
+/// The lifetimes one type writes, kept apart: an elided one is a parameter of its own
+/// each time, and a named one is one parameter per name.
+#[cfg(feature = "syn-frontend")]
+#[derive(Default)]
+struct Distinct {
+    elided: usize,
+    named: Vec<String>,
+}
+
+#[cfg(feature = "syn-frontend")]
+impl Distinct {
+    fn count(&self) -> usize {
+        let mut named: Vec<&str> = self.named.iter().map(String::as_str).collect();
+        named.sort_unstable();
+        named.dedup();
+        self.elided + named.len()
+    }
+}
+
+#[cfg(feature = "syn-frontend")]
+fn collect_lifetimes(ty: &syn::Type, found: &mut Distinct) {
+    use syn::Type;
+    match ty {
+        Type::Reference(reference) => {
+            match &reference.lifetime {
+                // A spelled `'_` is elided exactly as the omitted one is.
+                None => found.elided += 1,
+                Some(lifetime) if lifetime.ident == "_" => found.elided += 1,
+                Some(lifetime) => found.named.push(lifetime.ident.to_string()),
+            }
+            // The pointee's own lifetimes are positions of this parameter too: `&'a &'b
+            // u32` writes two, and rustc refuses an elided return over it.
+            collect_lifetimes(&reference.elem, found);
+        }
+        Type::Slice(slice) => collect_lifetimes(&slice.elem, found),
+        Type::Array(array) => collect_lifetimes(&array.elem, found),
+        Type::Ptr(pointer) => collect_lifetimes(&pointer.elem, found),
+        Type::Paren(paren) => collect_lifetimes(&paren.elem, found),
+        Type::Group(group) => collect_lifetimes(&group.elem, found),
+        Type::Tuple(tuple) => {
+            for element in &tuple.elems {
+                collect_lifetimes(element, found);
+            }
+        }
+        Type::Path(path) => {
+            for segment in &path.path.segments {
+                match &segment.arguments {
+                    syn::PathArguments::AngleBracketed(args) => {
+                        for arg in &args.args {
+                            match arg {
+                                syn::GenericArgument::Lifetime(lifetime) if lifetime.ident == "_" => {
+                                    found.elided += 1;
+                                }
+                                syn::GenericArgument::Lifetime(lifetime) => {
+                                    found.named.push(lifetime.ident.to_string());
+                                }
+                                syn::GenericArgument::Type(inner) => collect_lifetimes(inner, found),
+                                syn::GenericArgument::AssocType(binding) => collect_lifetimes(&binding.ty, found),
+                                _ => {}
+                            }
+                        }
+                    }
+                    syn::PathArguments::Parenthesized(args) => {
+                        for input in &args.inputs {
+                            collect_lifetimes(input, found);
+                        }
+                    }
+                    syn::PathArguments::None => {}
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 /// `block` is `None` for a declaration with no body — an item in an `extern`
 /// block. That is the one shape a signature has without a body here, so it is
 /// also how [`FnTree::foreign`] is set.
@@ -5403,6 +5528,18 @@ fn fn_tree_of_sig<S: SpanSource>(
     }
     let mut generics = generics_tree(&sig.generics, lines, file);
     generics.params.extend(anonymous);
+    let param_lifetimes: Vec<usize> = sig
+        .inputs
+        .iter()
+        .filter_map(|arg| match arg {
+            syn::FnArg::Receiver(_) => None,
+            syn::FnArg::Typed(typed) => Some(lifetime_positions(&typed.ty)),
+        })
+        .collect();
+    let ret_elided = match &sig.output {
+        syn::ReturnType::Default => false,
+        syn::ReturnType::Type(_, ty) => outermost_lifetime_elided(ty),
+    };
     FnTree {
         name: sig.ident.to_string(),
         name_span: lines.span_of(sig.ident.span(), file),
@@ -5421,6 +5558,8 @@ fn fn_tree_of_sig<S: SpanSource>(
             syn::ReturnType::Type(_, ty) => return_writes_a_lifetime(ty),
             syn::ReturnType::Default => false,
         },
+        ret_elided,
+        param_lifetimes,
         generics,
         where_clause: sig.generics.where_clause.is_some(),
         attrs,

@@ -1383,6 +1383,10 @@ fn const_data_ir(
         (Ty::Bool, ConstData::Bool(value)) => Ok(("i1".to_owned(), u8::from(*value).to_string())),
         (Ty::Char, ConstData::Char(value)) => Ok(("i32".to_owned(), value.to_string())),
         (Ty::Int(_), ConstData::Int(value, _)) => Ok((ty_text, value.to_string())),
+        // A float constant is the value's own literal, written the way this
+        // backend writes every float: `double 1.00000000000000000e0`, and the
+        // hex form for an `f32`.
+        (ty @ Ty::Float(_), ConstData::Float(value)) => Ok((ty_text, float_literal(*value, ty))),
         (Ty::Option { elem }, ConstData::Option(inner)) => {
             let element = elem_ty(item, elem);
             // A niche'd option is the payload's own constant, and its `None` the
