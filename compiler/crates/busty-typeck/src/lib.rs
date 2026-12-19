@@ -28814,7 +28814,7 @@ self.is_place(base)
             );
             return Err(());
         }
-        if !self.cut_from_place(ty) {
+        if !self.cut_from_place(ty) && !self.parents_release_by_field(&place) {
             refusal(self.diags, span, &format!("moving a field out of a struct (`{written}`)"));
             return Err(());
         }
@@ -29939,7 +29939,7 @@ self.is_place(base)
             return Err(());
         }
         let owns = self.owns_a_read_value(receiver_expr.ty);
-        if owns && !self.cut_from_place(receiver_expr.ty) {
+        if owns && !self.cut_from_place(receiver_expr.ty) && !self.parents_release_by_field(&place) {
             refusal(self.diags, span, &format!("moving a field out of a struct (`{written}`)"));
             return Err(());
         }
@@ -35237,6 +35237,64 @@ self.is_place(base)
                 None => false,
             },
             Ty::Adt(def) => self.adt_cut_from_place(def),
+            _ => false,
+        }
+    }
+
+    /// Whether a field move out of `place` can be lowered by releasing the
+    /// parent's **surviving** fields instead of emptying the field in place.
+    ///
+    /// rustc allows taking a field out of any value that does not implement
+    /// `Drop` itself, whatever the field's own type is: the parent's destructor
+    /// runs over the fields the move did not take, and the taken field's glue
+    /// belongs to its new owner. The zeros [`Self::cut_from_place`] writes cannot
+    /// express that for a field with a `Drop` of its own — a zeroed `File` closes
+    /// descriptor 0 — so the lowering releases the siblings one place at a time
+    /// and skips the moved field, which needs every step of the place to be a
+    /// field of a struct this build lays out and drops field by field.
+    fn parents_release_by_field(&self, place: &TPlace) -> bool {
+        let Some(decl) = self.locals.get(place.local as usize) else { return false };
+        if place.projections.is_empty() {
+            return false;
+        }
+        let mut ty = decl.ty;
+        for projection in &place.projections {
+            let fields = match self.representative(ty) {
+                Ty::Adt(def) => match self.res.layout(def) {
+                    Some(layout) if !layout.has_tag && !layout.union => {
+                        layout.variants.first().map(|variant| variant.fields.clone())
+                    }
+                    _ => None,
+                },
+                Ty::Tuple(index) => self.store.tuple_of(index).map(<[Ty]>::to_vec),
+                _ => None,
+            };
+            let Some(fields) = fields else { return false };
+            let TProjection::Field(slot) = projection else { return false };
+            let Some(field) = fields.get(*slot as usize).copied() else { return false };
+            ty = field;
+        }
+        // The immediate parent carries no `Drop` of its own: `parent_with_drop`
+        // refuses that shape as rustc's `E0509` before this is asked.
+        true
+    }
+
+    /// The parent type of a field the program read out of a value it built and
+    /// handed to nothing: `Holder { .. }.file` releases the parent's remaining
+    /// fields at the end of the statement, which is the same walk over a
+    /// temporary the place form takes over a binding.
+    fn parent_releases_by_field(&self, parent: Ty) -> bool {
+        match self.representative(parent) {
+            // A parent with a `Drop` of its own is rustc's `E0509` whatever the
+            // field was read from, so the destructor it would run over the hole is
+            // the refusal rather than a release this walk can make.
+            Ty::Adt(def) => match self.res.layout(def) {
+                Some(layout) if !layout.has_tag && !layout.union => {
+                    self.res.drop_method(Ty::Adt(def)).is_none() && layout.variants.first().is_some()
+                }
+                _ => false,
+            },
+            Ty::Tuple(index) => self.store.tuple_of(index).is_some(),
             _ => false,
         }
     }
@@ -44246,7 +44304,7 @@ self.function_item_of(segments)
                             );
                             return Err(());
                         }
-                        if !self.cut_from_place(ty) {
+                        if !self.cut_from_place(ty) && !self.parents_release_by_field(&place) {
                             refusal(
                                 self.diags,
                                 span,
@@ -44339,7 +44397,25 @@ self.function_item_of(segments)
                         // here when the slot it leaves can be emptied, which is what
                         // promises the temporary's own glue that the field is no
                         // longer its to release.
-                        if self.cut_from_place(ty) {
+                        //
+                        // The `Drop` rule is the same one a named place meets: a
+                        // temporary whose type implements `Drop` runs its
+                        // destructor over the hole the move leaves, which is why
+                        // `P { v: … }.v` is rustc's E0509 and not a move.
+                        if let Ty::Adt(def) = self.representative(base_ty) {
+                            if self.res.drop_method(Ty::Adt(def)).is_some() {
+                                self.diags.error(
+                                    Code::MOVE_OUT_OF_DROP,
+                                    span,
+                                    format!(
+                                        "cannot move out of type `{}`, which implements the `Drop` trait",
+                                        self.shown(Ty::Adt(def))
+                                    ),
+                                );
+                                return Err(());
+                            }
+                        }
+                        if self.cut_from_place(ty) || self.parent_releases_by_field(base_ty) {
                             return Ok(TExpr { ty, span, kind: TExprKind::FieldMove { base: Box::new(base), deref, index } });
                         }
                         refusal(
