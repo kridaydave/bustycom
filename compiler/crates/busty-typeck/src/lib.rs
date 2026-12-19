@@ -2683,6 +2683,28 @@ fn mentions_open(ty: Ty, store: &Store, depth: usize) -> bool {
     }
 }
 
+/// Whether a type still names an *application* — a generic path whose arguments
+/// are written but nothing has materialised into an instance yet — one level into
+/// the shapes a settled instantiation is built from. It is the second kind of
+/// "not settled": [`mentions_open`] answers for an inference variable, and an
+/// application is a type the checker has already named but not yet turned into
+/// the instance it denotes (see `Ty::App`'s own note).
+fn mentions_application(ty: Ty, store: &Store, depth: usize) -> bool {
+    if depth > 16 {
+        return false;
+    }
+    match ty {
+        Ty::App(_) | Ty::AppRef { .. } => true,
+        Ty::Option { elem } | Ty::Vec { elem } | Ty::Slice { elem, .. } | Ty::Array { elem, .. } | Ty::BoxSlice { elem } => mentions_application(elem.ty(store), store, depth + 1),
+        Ty::PrimRef { elem, .. } | Ty::OptRef { elem, .. } | Ty::RawPtr { elem, .. } => mentions_application(elem.ty(store), store, depth + 1),
+        Ty::Ptr(pointee) | Ty::Box(pointee) | Ty::BoxUnsized(pointee) | Ty::RefTo { pointee, .. } => {
+            store.pointees.get(pointee as usize).is_some_and(|target| mentions_application(*target, store, depth + 1))
+        }
+        Ty::Tuple(index) => store.tuple_of(index).is_some_and(|elements| elements.iter().any(|element| mentions_application(*element, store, depth + 1))),
+        _ => false,
+    }
+}
+
 /// Drop a body's first local — a closure's unused environment — and renumber
 /// every reference to a later one. A closure that captured nothing has no
 /// environment at all, and its shim therefore has one parameter fewer.
@@ -6778,8 +6800,19 @@ impl<'a> Checker<'a> {
                 // the pair was called two settled types and this refused a
                 // signature master answers.
                 let store = &*self.store;
-                let open = left_args.iter().chain(right_args.iter()).any(|arg| mentions_open(*arg, store, 0));
-                if !open {
+                // An argument that is still open or still an *application* is the
+                // argument that has to agree: `ErrorImpl<ManuallyDrop<$0>>` is the
+                // instance a generic body's own substitution built and
+                // `ErrorImpl<ManuallyDrop<Box<dyn Error>>>` is the one the same
+                // application names once that argument materialises, and the two
+                // are one type. The walk below turns the second into the first
+                // through the `(Adt, App)` arm; the guard has to admit it to get
+                // there.
+                let unsettled = left_args
+                    .iter()
+                    .chain(right_args.iter())
+                    .any(|arg| mentions_open(*arg, store, 0) || mentions_application(*arg, store, 0));
+                if !unsettled {
                     return None;
                 }
                 let mut joined = Vec::with_capacity(left_args.len());
@@ -43787,13 +43820,19 @@ self.function_item_of(segments)
                 let elem = match referent {
                     Ty::PrimRef { elem, .. } => elem,
                     Ty::Ref { def, .. } => ElemTy::Adt(def),
-                    Ty::AppRef { app, .. } => match ElemTy::of(self.store, Ty::App(app)) {
-                        Some(elem) => elem,
-                        None => {
-                            refusal(self.diags, span, "`addr_of!` of a place whose type this build cannot name");
-                            return Err(());
+                    // An application is the instance it names once its arguments
+                    // are in hand, and the address walk reads a *place*: the
+                    // instance's field row is what says how wide its pointee is.
+                    Ty::AppRef { app, .. } => {
+                        let settled = self.settle_app(Ty::App(app), span);
+                        match ElemTy::of_place(self.store, settled) {
+                            Some(elem) => elem,
+                            None => {
+                                refusal(self.diags, span, "`addr_of!` of a place whose type this build cannot name");
+                                return Err(());
+                            }
                         }
-                    },
+                    }
                     Ty::RefTo { pointee, .. } => match self.store.pointee_of(pointee) {
                         Some(ty) => match ElemTy::of_place(self.store, self.representative(ty)) {
                             Some(elem) => elem,
