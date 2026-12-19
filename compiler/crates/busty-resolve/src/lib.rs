@@ -1401,6 +1401,12 @@ pub struct ExternImage {
     /// is one a `use` binds; a name it carries without arms is one a `use` is
     /// refused by, with the reason.
     pub macros: Vec<(String, bool)>,
+    /// The macros the dependency re-exported out of a shipped crate, by the path
+    /// inside that dependency, with the shipped macro each expands as:
+    /// `__private::format` is `format`. A dependent answers the path by expanding
+    /// that macro — anyhow's `bail!` reaches `::anyhow::__private::format_args!`
+    /// this way — and there is no item row to bind.
+    pub macro_reexports: Vec<(String, String)>,
 }
 
 /// An `impl` a dependency's image carries and answers none of: the record names
@@ -1490,6 +1496,12 @@ impl ExternImage {
     pub fn macro_with_arms(&self, name: &str) -> bool {
         self.macros.iter().any(|(exported, arms)| exported == name && *arms)
     }
+
+    /// The shipped macro the re-export at `path` (inside this dependency) expands
+    /// as, when the image records one.
+    pub fn macro_reexport(&self, path: &str) -> Option<&str> {
+        self.macro_reexports.iter().find(|(at, _)| at == path).map(|(_, name)| name.as_str())
+    }
 }
 
 /// One name a crate re-exported with `pub use`: what the name bound, and the
@@ -1499,6 +1511,12 @@ pub struct Reexport {
     pub name: String,
     pub module: Option<ModuleId>,
     pub defs: Vec<DefId>,
+    /// The path the `pub use` walked to, as written: `alloc::format` for
+    /// `pub use alloc::format;`. Empty binds nothing (`defs` and `module` say
+    /// what it named), and a path whose head is a shipped root and whose leaf is
+    /// a macro is the re-export a metadata image records as `macro-reexport`
+    /// rather than as an item.
+    pub target_path: Vec<String>,
 }
 
 /// The crate's tables, empty. `Default` is here for the tests below and for any
@@ -1959,7 +1977,7 @@ impl Resolution {
             let Ok((target, _)) = resolve_leaf(self, store, module, &import.vis, &import.leaf) else {
                 continue;
             };
-            out.push(Reexport { name, module: target.module, defs: target.defs });
+            out.push(Reexport { name, module: target.module, defs: target.defs, target_path: import.leaf.segments.clone() });
         }
         // A public glob re-exports a *set*, not one name: `pub use inner::*` over a
         // private module is the whole public surface of a crate that flattens its
@@ -1994,7 +2012,16 @@ impl Resolution {
                     }
                 };
                 if bound {
-                    out.push(Reexport { name: entry.name, module: entry.module, defs: entry.defs });
+                    // A glob re-exports a set of *items*: no floor macro is a
+                    // member of a module's glob in this build, so the path it
+                    // carries is the entry's own name and can never be read as
+                    // one.
+                    out.push(Reexport {
+                        name: entry.name.clone(),
+                        module: entry.module,
+                        defs: entry.defs,
+                        target_path: vec![entry.name],
+                    });
                 }
             }
         }
@@ -2188,10 +2215,16 @@ impl Resolution {
         None
     }
 
-    /// Whether `last` is a `#[macro_export]` macro of the dependency `module` roots
-    /// whose arms its image carried — the one shape a `use` of a macro binds.
+    /// Whether `last` is a macro of the dependency `module` roots that a `use`
+    /// binds — either a `#[macro_export]` one at the crate root whose arms its
+    /// image carried, or a shipped macro the dependency re-exported at that path.
     pub fn extern_macro_with_arms(&self, module: ModuleId, last: &str) -> bool {
-        self.extern_image_of(module).is_some_and(|(image, inside)| inside.is_empty() && image.macro_with_arms(last))
+        let Some((image, mut inside)) = self.extern_image_of(module) else { return false };
+        if inside.is_empty() && image.macro_with_arms(last) {
+            return true;
+        }
+        inside.push(last.to_owned());
+        image.macro_reexport(&inside.join("::")).is_some()
     }
 
     /// Whether this crate writes a macro named `last` in `module`, or exports one
@@ -10629,6 +10662,11 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
             root,
             withheld: withheld.into_iter().chain(unspellable).collect(),
             macros: krate.macros.iter().map(|mac| (mac.name.clone(), !mac.body.is_empty())).collect(),
+            macro_reexports: krate
+                .macro_reexports
+                .iter()
+                .map(|item| (item.path.clone(), item.name.clone()))
+                .collect(),
         });
     }
 }

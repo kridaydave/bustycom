@@ -48,6 +48,23 @@ pub const RUSTC_META_VERSION: &str = "1.99.0";
 /// Our image's magic, version included: a v1 image and a v2 image are different
 /// formats, and a reader that guessed would decode one as the other.
 ///
+/// `BUSTYMETA19` adds a record kind — `macro-reexport`, a **macro** a crate
+/// re-exported out of a shipped one: anyhow writes `pub use alloc::format;` and
+/// `pub use core::{concat, format_args, stringify};` in its `__private` module,
+/// and `bail!` expands to `::anyhow::__private::format_args!` / `format!`. Until
+/// this version a `macro` record was the only way a macro crossed and it carries
+/// `#[macro_export]` names at the crate root and nothing else, so that path was a
+/// record the image did not have and expansion stopped there. The record carries
+/// the path the `pub use` gave and the shipped macro it expands as, which are not
+/// the same name when the re-export renamed it.
+///
+/// A v18 reader meets `macro-reexport` and answers [`MetaError::Record`] — a
+/// version refusal naming the line rather than a corruption, and a rebuild,
+/// because the record kind is why the number moved. It matters in both
+/// directions here: a reader that *skipped* the kind would answer a dependent's
+/// `dep::__private::format!` as a path the dependency does not export, which is a
+/// false statement about a program rustc builds.
+///
 /// `BUSTYMETA18` is the first whose image carries a public **`type` alias**
 /// (`alias` records: the path, the parameters with the default each declares,
 /// and the right-hand side as the same type spelling every other record uses).
@@ -221,7 +238,7 @@ pub const RUSTC_META_VERSION: &str = "1.99.0";
 /// not what that image says. So a v3 image is refused by name ([`MetaError::Version`])
 /// and the driver turns that into "rebuild the dependency": the dependency is
 /// recompiled, and its new image carries the bodies.
-pub const MAGIC: &str = "BUSTYMETA18";
+pub const MAGIC: &str = "BUSTYMETA19";
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum MetaError {
@@ -1227,6 +1244,33 @@ pub struct MetaReexport {
     pub target: String,
 }
 
+/// A **macro** a crate re-exported: `pub use alloc::format;` inside a module, or
+/// `pub use alloc::concat;` at the crate root, makes a shipped macro a path in
+/// this crate's surface — `pub use core::{concat, format_args, stringify};` is
+/// anyhow's own `__private` module, which its `bail!` and `anyhow!` expand
+/// through.
+///
+/// It is a record kind of its own rather than a [`MetaReexport`], because a macro
+/// is not an item: the path names a name in the macro namespace, and the thing a
+/// dependent does with it is *expand* it, not resolve it to a declaration. What
+/// crosses is the path and the name of the shipped macro that path expands as —
+/// the two differ when the `pub use` renamed it (`pub use alloc::format as fmt;`
+/// is `fmt` a dependent writes and `format` the expansion it needs).
+///
+/// Nothing of the macro itself crosses, and nothing has to: the only re-exports an
+/// image records here are of macros a compiler ships (`alloc::format`,
+/// `core::format_args`), which every crate this build compiles already has. A
+/// crate's re-export of its *own* `macro_rules!` is a different question — the
+/// arms would have to travel — and is not this record.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MetaMacroReexport {
+    /// The path inside this crate the `pub use` gave the macro, with no crate
+    /// name: `__private::format`, or `concat` at the crate root.
+    pub path: String,
+    /// The shipped macro the path expands as: `format`.
+    pub name: String,
+}
+
 /// A public re-export of a **whole crate root**: `pub use quote;` gives the
 /// dependency's root the path `quote` in this crate's surface, and a dependent
 /// that was handed `quote` resolves `dep::quote::Item` to that same crate rather
@@ -1274,6 +1318,10 @@ pub struct MetaIndex {
     /// with their arms' token text.
     pub macros: Vec<MetaMacro>,
     pub reexports: Vec<MetaReexport>,
+    /// The macros this crate re-exported out of a shipped crate, by the path the
+    /// `pub use` gave each: `pub use alloc::format;` makes `__private::format` a
+    /// path a dependent expands.
+    pub macro_reexports: Vec<MetaMacroReexport>,
     /// The whole crate roots this crate re-exported, by the path the `pub use`
     /// gave each: `pub use quote;` makes `quote` a path in this crate's surface.
     pub reexport_crates: Vec<MetaReexportCrate>,
@@ -1691,6 +1739,13 @@ pub fn write_meta(index: &MetaIndex) -> Vec<u8> {
         out.push_str(&item.target);
         out.push('\n');
     }
+    for item in &index.macro_reexports {
+        out.push_str("macro-reexport\t");
+        out.push_str(&item.path);
+        out.push('\t');
+        out.push_str(&item.name);
+        out.push('\n');
+    }
     for item in &index.reexport_crates {
         out.push_str("reexport-crate\t");
         out.push_str(&item.path);
@@ -1957,6 +2012,11 @@ pub fn read_meta(bytes: &[u8]) -> Result<MetaIndex, MetaError> {
                 let path = parts.next().ok_or_else(|| MetaError::Record(line.to_owned()))?;
                 let target = parts.next().ok_or_else(|| MetaError::Record(line.to_owned()))?;
                 index.reexports.push(MetaReexport { path: path.to_owned(), target: target.to_owned() });
+            }
+            Some("macro-reexport") => {
+                let path = parts.next().ok_or_else(|| MetaError::Record(line.to_owned()))?;
+                let name = parts.next().ok_or_else(|| MetaError::Record(line.to_owned()))?;
+                index.macro_reexports.push(MetaMacroReexport { path: path.to_owned(), name: name.to_owned() });
             }
             Some("reexport-crate") => {
                 let path = parts.next().ok_or_else(|| MetaError::Record(line.to_owned()))?;
@@ -2608,6 +2668,37 @@ mod tests {
         let index = read_meta(ours.as_bytes()).expect("this build's own image is readable");
         assert_eq!(index.reexport_crates.len(), 1);
         assert_eq!(index.reexport_crates[0].krate, "quote");
+    }
+
+    /// `BUSTYMETA19`'s record: a shipped macro a crate re-exported, by the path the
+    /// `pub use` gave and the shipped macro it expands as. An image that *skipped*
+    /// the kind would answer a dependent's `dep::__private::format!` as a path the
+    /// dependency does not export, which is a false statement about a program rustc
+    /// builds — so the version line is what keeps the old and the new apart.
+    #[test]
+    fn a_macro_reexport_carries_its_path_and_the_macro_it_expands_as() {
+        let image = format!("{MAGIC}\ncrate\tdep\nmacro-reexport\t__private::format\tformat\n");
+        let index = read_meta(image.as_bytes()).expect("this build's own image is readable");
+        assert_eq!(
+            index.macro_reexports,
+            vec![MetaMacroReexport { path: "__private::format".to_owned(), name: "format".to_owned() }]
+        );
+        // The renaming case is why the two fields are not one name: `pub use
+        // alloc::format as fmt;` gives the path `fmt` and the macro `format`.
+        let renamed = format!("{MAGIC}\ncrate\tdep\nmacro-reexport\t__private::fmt\tformat\n");
+        let index = read_meta(renamed.as_bytes()).expect("a renamed re-export is readable");
+        assert_eq!(index.macro_reexports[0].name, "format");
+        // Written out and read back, the record is the same one.
+        let written = String::from_utf8(write_meta(&index)).expect("text");
+        assert!(written.contains("\nmacro-reexport\t__private::fmt\tformat\n"), "{written}");
+        assert_eq!(read_meta(written.as_bytes()).expect("round trip").macro_reexports, index.macro_reexports);
+        // And an earlier magic carrying the record is a version refusal, not a
+        // corrupt record.
+        let older = "BUSTYMETA18\ncrate\tdep\nmacro-reexport\t__private::format\tformat\n";
+        assert_eq!(
+            read_meta(older.as_bytes()).err(),
+            Some(MetaError::Version { found: "BUSTYMETA18".to_owned() })
+        );
     }
 
     /// A `union` crosses as its own record kind: a dependent that reads it lays

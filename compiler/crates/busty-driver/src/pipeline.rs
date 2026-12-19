@@ -6909,6 +6909,16 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
         if !macros.is_empty() {
             s.expansion.import_macros(krate, &macros);
         }
+        // And the macros it re-exported out of a crate this build ships, because a
+        // dependency's own arms invoke them by path: anyhow's `bail!` writes
+        // `$crate::__private::format_args!`, which is `alloc::format_args` under a
+        // module of anyhow's. Nothing of the macro crosses — the expansion is the
+        // shipped one — so what the engine is handed is the path and the name.
+        let reexports: Vec<(String, String)> =
+            index.macro_reexports.iter().map(|item| (item.path.clone(), item.name.clone())).collect();
+        if !reexports.is_empty() {
+            s.expansion.import_macro_reexports(krate, &reexports);
+        }
     }
     if inv.codegen.incremental.is_some() {
         s.diags.push(busty_diag::Diagnostic::warning(
@@ -9554,6 +9564,18 @@ fn metadata_image(
     index
 }
 
+/// The shipped macro a re-export's target path names, when it names one:
+/// `alloc::format` is the macro `format`, and `core::result::Result::Err` is not
+/// a macro at all. Only paths rooted at a shipped crate are asked about, because a
+/// macro this image cannot expand is one no record here could help.
+fn shipped_macro(res: &busty_resolve::Resolution, target: &[String]) -> Option<String> {
+    let (root, last) = match target {
+        [_, .., last] => (target.first()?, last),
+        _ => return None,
+    };
+    (res.floor_root(root).is_some() && busty_syntax::is_builtin_macro(last)).then(|| last.clone())
+}
+
 /// Bind one crate's public re-exports into its own image.
 ///
 /// A re-export answers to two paths: the one the `pub use` wrote, and the module
@@ -9610,6 +9632,21 @@ fn publish_reexports(
             let mut path = module_path.clone();
             path.push(reexport.name.clone());
             let path = path.join("::");
+            // A `pub use alloc::format;` — a **macro** re-exported out of a crate
+            // this compiler ships. There is no declaration to publish and no item
+            // path to record, so the image carries the one thing a dependent's
+            // expansion asks: the path the `pub use` created, and the shipped macro
+            // it expands as. anyhow's `bail!` is the shape — it expands to
+            // `::anyhow::__private::format_args!`, a path through its own
+            // `__private` module that this record is the only answer to.
+            if reexport.module.is_none() && reexport.defs.is_empty() {
+                if !kind_first {
+                    if let Some(name) = shipped_macro(res, &reexport.target_path) {
+                        index.macro_reexports.push(busty_meta::MetaMacroReexport { path, name });
+                    }
+                }
+                continue;
+            }
             // A re-exported module: the path the `pub use` gave it walks to the same
             // module, so a dependent's `use dep::sub::…` reaches it — when that
             // module is this crate's and published. A module of *another* crate's

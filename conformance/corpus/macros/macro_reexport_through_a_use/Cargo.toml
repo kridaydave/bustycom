@@ -1,0 +1,13 @@
+[package]
+name = "macro_reexport_through_a_use"
+version = "0.0.0"
+edition = "2021"
+
+[[bin]]
+name = "macro_reexport_through_a_use"
+path = "main.rs"
+
+[dependencies]
+crier = { path = "crier" }
+
+[workspace]
