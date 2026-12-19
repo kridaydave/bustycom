@@ -197,11 +197,12 @@ different surface. None of those is exercised here. The divergences that *are* n
   borrowed compiles where rustc says `E0506`. The non-closure forms of both are
   already accepted at master, so this is the borrow checker's existing reach rather
   than something the closure layer removed; no case depends on it either way.
-- **A closure inside a closure may not capture at all** (`BUSTY002`,
-  `corpus/expr/closure_nested_capture.rs`): the name lives in the parent's
-  environment — whether it is the parent's capture, its parameter, or its own local —
-  and this build has no place to put a reference into another environment. A closure
-  inside a closure that captures nothing of the parent's is ordinary and passes.
+- **A closure inside a closure captures through the parent's environment.** The
+  name may be the parent's capture, its parameter or its own local: a capture is a
+  field of the environment the parent was handed, so the inner closure's environment
+  is filled from that field rather than from a slot of the frame
+  (`corpus/expr/closure_nested_capture.rs`), and a name the parent does not itself
+  hold is one the parent captures in turn before the inner one is built.
 - **A generic function read as a value takes the instantiation its position names**
   (`corpus/items/generic_fn_value.rs`): one address is one instantiation's, so the
   expected type is what settles the parameters — an annotated `fn(..)` binding, a

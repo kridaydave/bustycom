@@ -186,9 +186,11 @@ fn an_unsupported_construct_is_a_coded_refusal_through_cargo() {
 
 /// `unwrap_or_default` on a payload whose `Default` is a body this build cannot
 /// run is a coded refusal that names the payload type. A struct with no `Default`
-/// impl at all is the same wall from the other side: rustc calls it a missing
-/// bound, this build cannot read that bound off the type, and either way the
-/// value must not be invented.
+/// impl at all is the same wall from the other side, and the two are now one
+/// report: this build asks for the payload's `Default` the way rustc does and
+/// answers rustc's own `E0277` naming the type and the trait, so a reader gets
+/// the missing bound rather than a build-specific code for a rule both compilers
+/// share. Either way the value must not be invented.
 #[test]
 fn unwrap_or_default_names_the_payload_it_cannot_default() {
     let dir = scratch("no-default-payload");
@@ -201,10 +203,10 @@ fn unwrap_or_default_names_the_payload_it_cannot_default() {
     let build = cargo_build(&dir, None);
     let stderr = String::from_utf8_lossy(&build.stderr);
     assert!(!build.status.success(), "a refused crate must not build\n{stderr}");
-    assert!(stderr.contains("BUSTY002"), "the refusal carries its code:\n{stderr}");
+    assert!(stderr.contains("E0277"), "the refusal carries rustc's code for a missing bound:\n{stderr}");
     assert!(
-        stderr.contains("unwrap_or_default") && stderr.contains("Count"),
-        "the refusal names the method and the payload type it cannot default:\n{stderr}"
+        stderr.contains("Count") && stderr.contains("Default"),
+        "the refusal names the payload type and the trait it is missing:\n{stderr}"
     );
     assert!(!stderr.contains("panicked"), "a refusal is a diagnostic, never a panic:\n{stderr}");
 

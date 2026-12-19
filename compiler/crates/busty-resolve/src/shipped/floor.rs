@@ -159,12 +159,15 @@ const FLOOR_MIRRORS: &[(&str, &str, &[&str])] = &[
     ),
     ("std::panic", "core::panic", &["Location"]),
     ("std::str", "core::str", &["Split", "Lines", "from_utf8"]),
-    // `slice::from_raw_parts` and `slice::Iter` are `core::slice`'s in rustc and
-    // re-exported at `std::slice`, and a crate spells whichever it imports —
-    // `anyhow` writes `use core::slice;` and `ryu` writes `std::slice` under
-    // `std`. `Iter` is spliced only when the crate writes the word, so the row is
-    // skipped for a crate whose `core::slice` never opened.
-    ("core::slice", "std::slice", &["from_raw_parts", "Iter"]),
+    // `slice::from_raw_parts`, `slice::Iter` and `slice::IterMut` are
+    // `core::slice`'s in rustc and re-exported at `std::slice`, and a crate spells
+    // whichever it imports — `anyhow` writes `use core::slice;` and `ryu` writes
+    // `std::slice` under `std`. `Iter`/`IterMut` are spliced only when the crate
+    // writes the word, so the row is skipped for a crate whose `core::slice`
+    // never opened. `IterMut` is the name clap_builder spells at
+    // `std::slice::IterMut`: it writes the type as a field of its own
+    // `flat_map::IterMut`, and `std` shipped the module with the type missing.
+    ("core::slice", "std::slice", &["from_raw_parts", "Iter", "IterMut"]),
     // `ParseIntError` is `core::num`'s in rustc and the text surface's here, and a
     // crate names it by either path: `csv`'s `deserialize_int` answers a
     // `Result<$inttype, ParseIntError>` built by `<$inttype>::from_str_radix`. The

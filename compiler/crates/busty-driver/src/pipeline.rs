@@ -1765,9 +1765,69 @@ f.write_str_debug(self.as_bytes());
 Result::Ok(())
 }
 }
-impl Debug for Box<str> {
+impl<T: Debug> Debug for Option<T> {
 fn fmt(&self, f: &mut Formatter) -> Result {
-f.write_str_debug(self.as_bytes());
+match self {
+Option::None => f.write_str("None"),
+Option::Some(payload) => {
+f.write_str("Some(");
+let answer = Debug::fmt(payload, f);
+f.write_str(")");
+answer
+}
+}
+}
+}
+impl<T: Debug> Debug for Vec<T> {
+fn fmt(&self, f: &mut Formatter) -> Result {
+f.write_str("[");
+let mut first = true;
+let mut at = 0;
+while at < self.len() {
+if first {
+first = false;
+} else {
+f.write_str(", ");
+}
+Debug::fmt(&self[at], f);
+at = at + 1;
+}
+f.write_str("]");
+Result::Ok(())
+}
+}
+/// `impl Debug for` the tuples, which rustc reaches through a builtin impl
+/// per arity and this build has no row for either. A tuple's `Debug` is its
+/// members' own — the same elementwise rule the comparison traits follow —
+/// so each body writes the brackets and hands every member to its own
+/// `Debug::fmt`. Arity decides which impl: `(A, B)` is not `(A, B, C)`.
+impl<A: Debug> Debug for (A,) {
+fn fmt(&self, f: &mut Formatter) -> Result {
+f.write_str("(");
+Debug::fmt(&self.0, f);
+f.write_str(",)");
+Result::Ok(())
+}
+}
+impl<A: Debug, B: Debug> Debug for (A, B) {
+fn fmt(&self, f: &mut Formatter) -> Result {
+f.write_str("(");
+Debug::fmt(&self.0, f);
+f.write_str(", ");
+Debug::fmt(&self.1, f);
+f.write_str(")");
+Result::Ok(())
+}
+}
+impl<A: Debug, B: Debug, C: Debug> Debug for (A, B, C) {
+fn fmt(&self, f: &mut Formatter) -> Result {
+f.write_str("(");
+Debug::fmt(&self.0, f);
+f.write_str(", ");
+Debug::fmt(&self.1, f);
+f.write_str(", ");
+Debug::fmt(&self.2, f);
+f.write_str(")");
 Result::Ok(())
 }
 }"#;
@@ -1784,9 +1844,6 @@ Result::Ok(())
 /// `IdentFragmentAdapter<T: IdentFragment>` is written, and the eight errors that
 /// shape cost it were these four names not existing at all.
 ///
-/// Splice is demand-only, the rule the wrapper operators and the `Debug`
-/// builders already follow: a crate that names none of the four parses none of
-/// this, so `hello` pays nothing for a surface it cannot reach.
 const CORE_RADIX_IMPLS: &str = r#"
 pub trait Octal {
 fn fmt(&self, f: &mut Formatter) -> Result;
@@ -4213,6 +4270,41 @@ None => None,
 }
 }
 }
+// A tuple's `Clone` is elementwise and a **deep** copy: rustc's builtin impl per
+// arity clones every member through its own `Clone`, so a member that owns a buffer
+// is a second owner of a second buffer, never a second owner of the first. Arity
+// decides which impl — `(A, B)` is not `(A, B, C)`. The checker byte-copies a tuple
+// whose members all copy on read; this is what the rest reach.
+impl<A: Clone> Clone for (A,) {
+fn clone(&self) -> (A,) {
+(self.0.clone(),)
+}
+}
+impl<A: Clone, B: Clone> Clone for (A, B) {
+fn clone(&self) -> (A, B) {
+(self.0.clone(), self.1.clone())
+}
+}
+impl<A: Clone, B: Clone, C: Clone> Clone for (A, B, C) {
+fn clone(&self) -> (A, B, C) {
+(self.0.clone(), self.1.clone(), self.2.clone())
+}
+}
+// `Vec<T>: Clone` is rustc's `impl<T: Clone> Clone for Vec<T>`: a fresh buffer with
+// every element cloned into it, which is what a *bound* asks for — a tuple member
+// that is `Option<Vec<OsStr>>` is `Clone` only through this row and the option's.
+// A `v.clone()` on a concrete vector is still the checker's own at the call.
+impl<T: Clone> Clone for Vec<T> {
+fn clone(&self) -> Vec<T> {
+let mut out: Vec<T> = Vec::new();
+let mut at: usize = 0;
+while at < self.len() {
+out.push(self[at].clone());
+at = at + 1;
+}
+out
+}
+}
 // `Hash for String` stays the checker's at the call (`hash` through
 // `write_str`) rather than an impl row.
 impl Default for i8 { fn default() -> i8 { 0 } }
@@ -4916,6 +5008,16 @@ v1
 /// program naming none of it should not parse. Cut out of the floor by the demand
 /// split; the text is unchanged.
 pub(crate) const CORE_OPS: &str = r#"pub mod ops {
+// rustc's `Bound<T>` carries seven derives, and two of them are load-bearing
+// for a caller rather than for the range machinery: clap's
+// `RangedI64ValueParser` holds `(Bound<i64>, Bound<i64>)` in a struct that
+// derives `Copy` and `Debug`, so the field's own row is what decides whether
+// that struct copies at all. `Clone`, `Copy` and `Debug` are written out; the
+// four comparison and hashing derives rustc also gives it are left off, because
+// each is expanded here inside the floor where the crate's words cannot keep
+// `core::fmt`'s builders or `core::hash` spliced — the same reason
+// `ControlFlow` below carries four of its seven.
+#[derive(Clone, Copy, Debug)]
 pub enum Bound<T> {
 Included(T),
 Excluded(T),
@@ -7809,6 +7911,10 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
             );
             return finish(s, inv, input_path.as_deref());
         };
+        // Whether this attempt *took* the body's tree out of its slot: a taken
+        // tree has no second attempt to read, so a body whose tree was taken
+        // cannot be set aside and rechecked below.
+        let mut body_taken = false;
         let ast = match deferred {
             Some(span) => {
                 // The text behind a span is parsed once per body while a burst of
@@ -7848,7 +7954,9 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
             // the retry at its check below), so its eager tree is cloned
             // rather than taken: a taken tree has no second attempt to read.
             None => match job.args.is_empty() && !resolution.has_unsettled_opaque() {
-                true => match s.bodies.get_mut(job.body as usize).and_then(|slot| slot.take()) {
+                true => {
+                    body_taken = true;
+                    match s.bodies.get_mut(job.body as usize).and_then(|slot| slot.take()) {
                     Some(lowered) => lowered.ast,
                     None => {
                         s.diags.error(
@@ -7858,7 +7966,8 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
                         );
                         return finish(s, inv, input_path.as_deref());
                     }
-                },
+                    }
+                }
                 false => match s.bodies.get(job.body as usize).and_then(|slot| slot.as_ref()) {
                     Some(lowered) => lowered.ast.clone(),
                     None => {
@@ -7889,11 +7998,21 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
         // and rechecked once its owner settles, and the first attempt's
         // errors (against a type that was not named yet) must not survive
         // into the build that the retry decides.
-        let swapping = resolution.has_unsettled_opaque();
-        let mut saved_diags = Diags::new();
-        if swapping {
-            saved_diags = std::mem::replace(&mut s.diags, Diags::new());
-        }
+        // While an opaque return is unsettled, this attempt's diagnostics go
+        // to a scratch bag: a body that met an unsettled opaque is set aside
+        // and rechecked once its owner settles, and the first attempt's
+        // errors (against a type that was not named yet) must not survive
+        // into the build that the retry decides. The bag is swapped whatever
+        // this body turns out to meet, because whether it met one is only
+        // known after the check has run.
+        let mut saved_diags = std::mem::replace(&mut s.diags, Diags::new());
+        // A call that answered an opaque `impl Trait` nobody has settled yet is
+        // the one meeting an unify does not see: the method, the field or the
+        // `for` loop over the return is judged against a type the checker
+        // cannot name, and the attempt's errors say "no method named … for
+        // `impl Trait`". The instantiation that settles it was queued by this
+        // attempt, so the body is set aside exactly as the unify case is.
+        let opaque_waits_before = resolution.opaque_waiting;
         let checked = check_body(
             &mut s.store,
             &mut resolution,
@@ -7907,16 +8026,31 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
             &refused_consts,
             &[s.prelude_file, s.core_file].into_iter().flatten().collect::<Vec<_>>(),
         );
-        if swapping {
+        {
+            let attempt_diags = std::mem::replace(&mut s.diags, std::mem::take(&mut saved_diags));
             let attempts = opaque_attempts.get(&job.instance).copied().unwrap_or(0);
-            if checked.as_ref().is_some_and(|checked| checked.opaque_needed) && attempts < 8 {
+            let met_unsettled = !body_taken
+                && (checked.as_ref().is_some_and(|checked| checked.opaque_needed)
+                    || resolution.opaque_waiting != opaque_waits_before);
+            if met_unsettled && attempts < 8 {
                 opaque_attempts.insert(job.instance, attempts + 1);
-                s.diags = saved_diags;
+                // The instantiations this attempt asked for join the list first:
+                // one of them is the body that settles the opaque this attempt
+                // could not read, so it has to run before this body is checked
+                // again — otherwise the retry meets the same unnamed type.
+                if !queue_instances(s, &mut resolution, &body_of, &mut work) {
+                    return finish(s, inv, input_path.as_deref());
+                }
                 work.push_back(job);
                 continue;
             }
-            let mut restored = saved_diags;
-            for diag in s.diags.items() {
+            // `saved_diags` was emptied by the `take` above, whose contents are
+            // `s.diags` now; the bag to keep is that one, with this attempt's
+            // errors on top. Reading `saved_diags` here kept nothing, so every
+            // diagnostic an attempt raised before the swap — a `static`'s
+            // overflow folded while a body read it — was dropped in silence.
+            let mut restored = std::mem::take(&mut s.diags);
+            for diag in attempt_diags.items() {
                 restored.push(diag.clone());
             }
             s.diags = restored;
@@ -7953,33 +8087,8 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
         // The instantiations this body asked for join the work list: the checker
         // created one clone def per (template, arguments) tuple and left its body
         // for this pass, so a call from a call is monomorphised the same way.
-        for instance in std::mem::take(&mut resolution.pending) {
-            // `resolution.pending` is drained to empty here; its capacity is
-            // retained for the next body. That is intentional (the same
-            // scratch is reused), and at link it reads 0 rows.
-            let template = instance.template;
-            // `body_of` is the one row per def this pass already built at seeding
-            // time. The flat scan it replaces read every body in the crate for
-            // every instantiation a template asked for, which is quadratic on a
-            // crate that instantiates much — `tier:100k` instantiates thousands.
-            let Some(body) = body_of.get(&template).copied() else {
-                s.diags.error(
-                    Code::NOT_BUILT,
-                    Span::DUMMY,
-                    format!(
-                        "the instantiation of def {template} (`{}`) has no body: registration and lowering disagree",
-                        s.store.def_name(template).unwrap_or("?")
-                    ),
-                );
-                return finish(s, inv, input_path.as_deref());
-            };
-            work.push_back(Job {
-                instance: instance.def,
-                template,
-                body,
-                args: instance.args,
-                chain: instance.chain,
-            });
+        if !queue_instances(s, &mut resolution, &body_of, &mut work) {
+            return finish(s, inv, input_path.as_deref());
         }
         let Some(mut mir) = busty_mir::build(&s.store, &resolution, &checked, job.body, &mut s.diags) else {
             return finish(s, inv, input_path.as_deref());
@@ -10311,6 +10420,13 @@ fn ty_to_meta(
                 elem: Box::new(MetaTy::Primitive("u8".to_owned())),
                 mutable: false,
             }),
+            // A slice payload of any other element is the slice type its row
+            // names, so `Option<&[Str]>` crosses as the slice it is.
+            ElemTy::Slice(id) => ty_to_meta(*store.pointees.get(id as usize)?, adt_name, store),
+            // The image has no spelling for a `Box` — it has none for `Ty::Box`
+            // either — so an option holding one stays out of the public surface
+            // rather than being written down as the pointee.
+            ElemTy::Box(_) => None,
             ElemTy::IntVar(_) | ElemTy::FloatVar(_) | ElemTy::GenVar(_) => None,
             // The image has no spelling for a tuple; a signature that names one is
             // kept out of the public surface rather than written down wrong.
@@ -10465,6 +10581,48 @@ struct Job {
     /// The templates this instantiation's chain came through, which is what bounds
     /// a generic that instantiates itself.
     chain: Vec<DefId>,
+}
+
+/// The instantiations a checked body asked for join the work list: the checker
+/// created one clone def per (template, arguments) tuple and left its body for
+/// this pass, so a call from a call is monomorphised the same way. `false` when
+/// an instantiation's template has no body at all, which is this build's own
+/// defect and is reported here.
+fn queue_instances(
+    s: &mut Session,
+    resolution: &mut busty_resolve::Resolution,
+    body_of: &std::collections::HashMap<DefId, u32>,
+    work: &mut std::collections::VecDeque<Job>,
+) -> bool {
+    for instance in std::mem::take(&mut resolution.pending) {
+        // `resolution.pending` is drained to empty here; its capacity is
+        // retained for the next body. That is intentional (the same scratch is
+        // reused), and at link it reads 0 rows.
+        let template = instance.template;
+        // `body_of` is the one row per def this pass already built at seeding
+        // time. The flat scan it replaces read every body in the crate for
+        // every instantiation a template asked for, which is quadratic on a
+        // crate that instantiates much — `tier:100k` instantiates thousands.
+        let Some(body) = body_of.get(&template).copied() else {
+            s.diags.error(
+                Code::NOT_BUILT,
+                Span::DUMMY,
+                format!(
+                    "the instantiation of def {template} (`{}`) has no body: registration and lowering disagree",
+                    s.store.def_name(template).unwrap_or("?")
+                ),
+            );
+            return false;
+        };
+        work.push_back(Job {
+            instance: instance.def,
+            template,
+            body,
+            args: instance.args,
+            chain: instance.chain,
+        });
+    }
+    true
 }
 
 /// Push items into the module at `path` — the empty path is the crate root.
@@ -11762,8 +11920,13 @@ fn compact_ty(ty: &mut busty_syntax::TySrc) {
             }
             name.shrink_to_fit();
         }
-        TySrc::Dyn { path, bounds } => {
+        TySrc::Dyn { path, bounds, bindings } => {
             path.shrink_to_fit();
+            bindings.shrink_to_fit();
+            for (name, ty) in bindings.iter_mut() {
+                name.shrink_to_fit();
+                compact_ty(ty);
+            }
             for segment in path.iter_mut() {
                 segment.shrink_to_fit();
             }
@@ -14380,14 +14543,11 @@ mod tests {
             // `match`, structs, methods, plain closures, struct patterns, the
             // bitwise operators and a tuple element that is itself a pattern
             // (`let ((a, b), c) = t`, #995) are constructs this layer implements
-            // now, so the refused cases move one step up: a closure that captures
-            // a capture, and a `&` pattern over a pointee that owns something —
-            // a pattern shape, refused where it is checked. The witness here was
-            // `x @ (a, b)` until TBE-451 implemented `@` with a sub-pattern.
-            (
-                "fn main() { let n = 1; let outer = |x: i32| { let inner = |y: i32| y + n; x + inner(1) }; }",
-                "a closure that captures",
-            ),
+            // now, so the refused cases move one step up: a `&` pattern over a
+            // pointee that owns something — a pattern shape, refused where it is
+            // checked. The witness here was `x @ (a, b)` until TBE-451 implemented
+            // `@` with a sub-pattern, and a closure that captures a capture until
+            // a capture's origin became a place in the creating body.
             (
                 "fn main() { let t = (String::from(\"a\"),); match &t { &(s, ) => println!(\"{}\", s) } }",
                 "a reference pattern whose pointee",

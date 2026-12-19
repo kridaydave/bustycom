@@ -182,7 +182,6 @@ array_len_generic_param.rs	BUSTY002	a generic parameter may not be used in a con
 glob_ambiguous_name.rs	E0659	`pick` is ambiguous
 glob_of_a_struct.rs	E0432	names a struct or a trait, not a module
 glob_ambiguous_module.rs	E0659	`deep` is ambiguous
-tuple_clone_owned.rs	BUSTY002	a `clone` of a tuple whose elements own something
 tuple_field_name.rs	E0609	no field `x` on type
 wide_literal_overflow.rs	BUSTY003	literal out of range for `i128`
 let_uninit_read.rs	E0381	used binding `x` isn't initialized
@@ -219,12 +218,12 @@ returned_constructor_temporary.rs	E0515	cannot return reference to temporary val
 returned_drop_temporary.rs	E0515	cannot return reference to temporary value
 mut_ref_of_const_pointer.rs	E0596	cannot borrow the pointee of a `*const` pointer as mutable
 narrowing_into_bound.rs	E0277	`u64: Into<u32>` is not satisfied
-slice_mutable_return_from_shared.rs	BUSTY002	a function that returns a reference
+slice_mutable_return_from_shared.rs	E0596	cannot borrow `self` as mutable
 slice_return_without_source.rs	BUSTY002	a function that returns a reference
 slice_view_of_local.rs	BUSTY002	a returned borrow of a place this function owns
 slice_view_of_temporary.rs	BUSTY002	a returned borrow of a place this function owns
-ref_return_without_source.rs	BUSTY002	a function that returns a reference
-mutable_ref_from_shared.rs	BUSTY002	a function that returns a reference
+ref_return_without_source.rs	E0596	cannot borrow `x` as mutable
+mutable_ref_from_shared.rs	E0596	cannot borrow `self` as mutable
 alias_default_names_param.rs	BUSTY002	a default on the type parameter `U` that names another parameter of the same item
 alias_default_generic_alias.rs	BUSTY002	a default on the type parameter `E` that applies a generic type alias
 alias_default_not_trailing.rs	BUSTY002	generic parameters with a default must be trailing
@@ -269,7 +268,8 @@ field_through_user_deref_move.rs	E0507	cannot move out of dereference of `W`
 mut_ref_binding_read_twice.rs	E0382	use of moved value
 index_temporary_get_unchecked.rs	BUSTY002	an index into a temporary value
 empty_array_without_type.rs	BUSTY002	an empty array literal
-iter_mut_chain.rs	BUSTY002	`iter_mut` in a chain
 for_mut_temporary.rs	BUSTY002	a `for` loop over `&mut
 product_of_a_non_number.rs	BUSTY002	a `product` of `String`
 scalar_ref_as_ptr.rs	E0599	no method named `as_ptr` found
+trait_assoc_fn_by_path.rs	E0790	cannot call associated function on trait without specifying
+write_through_a_live_borrow.rs	E0502	cannot borrow `v` as mutable because it is also borrowed as immutable

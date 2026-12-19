@@ -4281,6 +4281,94 @@ impl Builder<'_> {
                 self.assign(out, Rvalue::OptionAsRef(self.place(place)));
                 Ok(Operand::Copy(out))
             }
+            // `o.as_deref()` / `o.as_deref_mut()`: the tag is the option's own,
+            // read where the option lives, and the payload's deref step runs only
+            // on the arm that holds a payload — the `None` arm has no payload to
+            // read, exactly as `map`'s closure does not run there. The deref step
+            // is a call the checker resolved (the crate's own `Deref` impl), so
+            // its answer is the reference borrowed from the payload, and the
+            // `{ i1, T }` / niche'd `Some` is the same rvalue `map` builds.
+            TExprKind::OptionAsDeref { place, deref } => {
+                let place = self.place(place);
+                let elem = match expr.ty {
+                    Ty::Option { elem } => elem,
+                    Ty::OptRef { elem, .. } => elem,
+                    _ => return Err(()),
+                };
+                let some_bb = self.new_block();
+                let none_bb = self.new_block();
+                let join = self.new_block();
+                let dest = self.temp(expr.ty);
+                let tag = self.temp(Ty::Bool);
+                self.assign(tag, Rvalue::OptionTag { value: place, negated: false });
+                self.terminate(Terminator::Switch { cond: Operand::Copy(tag), then_bb: some_bb, else_bb: none_bb });
+                self.switch_to(some_bb);
+                let value = self.lower_expr(deref)?;
+                self.assign(dest, Rvalue::OptionSome(value));
+                self.terminate(Terminator::Goto(join));
+                self.switch_to(none_bb);
+                self.assign(dest, Rvalue::OptionNone { elem });
+                self.terminate(Terminator::Goto(join));
+                self.switch_to(join);
+                Ok(Operand::Copy(dest))
+            }
+            // `o.copied()` / `o.cloned()`: the option's own tag, then the item read
+            // out of the address the payload holds — a copy of the pointee, or the
+            // text of a `String` copied into one of its own. The `{ i1, T }` some
+            // branch is the rvalue `map` builds, and the `None` arm reads no
+            // payload, exactly as `map`'s closure does not run there.
+            TExprKind::OptionCopied { value, text } => self.lower_option_copied(expr, value, *text),
+            // `o.get_or_insert(v)` / `o.get_or_insert_with(f)`: the value is built
+            // where the argument is written — rustc evaluates it whether or not the
+            // option already holds one — and written into the option's own slot only
+            // on the arm where the tag is clear. The answer is the payload's address
+            // read out of that slot, which is what makes a write through it a write
+            // into the option. `OptionSome` into a temporary and a store of it is
+            // the one path that writes both halves of a tagged option; a niche'd
+            // option is its payload, so the same store writes the payload alone.
+            TExprKind::OptionGetOrInsert { place, option_ty, value, by_closure } => {
+                let place = self.place(place);
+                // `get_or_insert_with`'s closure is built before the branch — rustc
+                // evaluates the argument whether or not the option holds a payload —
+                // and called only on the arm that inserts.
+                let called = match by_closure {
+                    true => {
+                        let callee = self.lower_expr(value)?;
+                        Some(self.callable_callee(callee, value.ty)?)
+                    }
+                    false => None,
+                };
+                let argument = match by_closure {
+                    true => None,
+                    false => Some(self.lower_expr(value)?),
+                };
+                let tag = self.temp(Ty::Bool);
+                self.assign(tag, Rvalue::OptionTag { value: place.clone(), negated: false });
+                let some_bb = self.new_block();
+                let none_bb = self.new_block();
+                let join = self.new_block();
+                self.terminate(Terminator::Switch { cond: Operand::Copy(tag), then_bb: some_bb, else_bb: none_bb });
+                self.switch_to(some_bb);
+                self.terminate(Terminator::Goto(join));
+                self.switch_to(none_bb);
+                let inserted = match called {
+                    Some(callee) => {
+                        let Ty::Option { elem } = *option_ty else { return Err(()) };
+                        let slot = self.temp(elem.ty(self.store));
+                        self.assign(slot, Rvalue::Call { callee, args: Vec::new() });
+                        Operand::Copy(slot)
+                    }
+                    None => argument.unwrap_or(Operand::Unit),
+                };
+                let some = self.temp(*option_ty);
+                self.assign(some, Rvalue::OptionSome(inserted));
+                self.emit(Statement::Store { place: place.clone(), value: Operand::Copy(some) });
+                self.terminate(Terminator::Goto(join));
+                self.switch_to(join);
+                let out = self.temp(expr.ty);
+                self.assign(out, Rvalue::Borrow(option_payload_place(&place)));
+                Ok(Operand::Copy(out))
+            }
             TExprKind::ForVec { var, vec, label, body } => self.lower_for_vec(*var, vec, label.clone(), body),
             TExprKind::ForArray { var, array, label, body } => self.lower_for_array(*var, array, label.clone(), body),
             // `s.as_bytes()`: the same `{ptr, len}` the `&str` already is, read at
@@ -5678,18 +5766,49 @@ impl Builder<'_> {
                             let Some(capture) = captured.get(index).copied() else { return Err(()) };
                             let field = Projection::Field(index as u32);
                             let place = Place { local, projections: vec![field] };
+                            // The place the value is read from: the local itself, or
+                            // — inside a closure — a field of the environment it was
+                            // handed, which is what `projections` names.
+                            let source = self.place(&TPlace { local: init.local, projections: init.projections.clone() });
                             if init.by_ref {
                                 let Some(pointee) = self.store.pointees.iter().position(|ty| *ty == capture.ty) else {
                                     return Err(());
                                 };
                                 let address = self.temp(Ty::Ptr(pointee as u32));
-                                self.assign(address, Rvalue::Borrow(Place { local: Local(init.local), projections: Vec::new() }));
+                                self.assign(address, Rvalue::Borrow(source));
                                 self.emit(Statement::Store { place, value: Operand::Copy(address) });
                             } else {
                                 let value = self.temp(capture.ty);
-                                self.assign(value, Rvalue::Use(Operand::Copy(Local(init.local))));
+                                self.assign(value, Rvalue::Read(source.clone()));
                                 self.emit(Statement::Store { place, value: Operand::Copy(value) });
+                                // A by-value capture *takes* the value: the closure's
+                                // environment owns it from here, exactly as a `move`
+                                // out of the binding would. The slot it came from is
+                                // therefore cut, or the binding and the environment
+                                // both owned one buffer — the binding's own release
+                                // freed it under the environment, and a closure body
+                                // that moved the capture out again freed it a third
+                                // time (`let t = s;` printed its string and aborted
+                                // with `free(): double free detected in tcache 2`).
+                                if source.projections.is_empty() {
+                                    self.set_flag(source.local, false);
+                                }
+                                self.emit(Statement::Inert(source));
                             }
+                        }
+                        // The environment holds what the captures took, so it is
+                        // that value's owner from here on and has to be released:
+                        // the capture cut the binding it came from, so no other
+                        // place would free it, and a body that moved the capture
+                        // out again owns only what it moved into. The closure
+                        // value is `{ shim, environment }` and nothing nameable
+                        // here can outlive the body that wrote it — a closure type
+                        // is no crate's to spell — so the environment lives to the
+                        // end of this frame, which is also where every `return`,
+                        // `break` and `continue` out of it runs the drop.
+                        self.set_flag(local, true);
+                        if let Some(scope) = self.scopes.first_mut() {
+                            scope.locals.push(local);
                         }
                         Some(local)
                     }
@@ -6711,9 +6830,19 @@ impl Builder<'_> {
         self.assign(held, Rvalue::Use(value));
         let callee = self.lower_expr(f)?;
         let callee_ty = f.ty;
-        let Ty::Option { elem } = option.ty else { return Err(()) };
-        let Ty::Option { elem: out_elem } = expr.ty else { return Err(()) };
-        let _ = out_elem;
+        // A niche'd `Option<&T>`'s payload is the reference the option holds, so the
+        // closure is handed the address rather than the pointee's value.
+        let payload_ty = match option.ty {
+            Ty::Option { elem } => elem.ty(self.store),
+            Ty::OptRef { elem, mutable, raw } => Ty::optref_payload(elem, mutable, raw),
+            _ => return Err(()),
+        };
+        // The answer is an option in either spelling, and the empty arm builds the
+        // same one: `{ i1, pointer }` for a reference payload.
+        let out_elem = match expr.ty {
+            Ty::Option { elem } | Ty::OptRef { elem, .. } => elem,
+            _ => return Err(()),
+        };
         let some_bb = self.new_block();
         let none_bb = self.new_block();
         let join = self.new_block();
@@ -6722,7 +6851,7 @@ impl Builder<'_> {
         self.assign(tag, Rvalue::OptionTag { value: Place::of(held), negated: false });
         self.terminate(Terminator::Switch { cond: Operand::Copy(tag), then_bb: some_bb, else_bb: none_bb });
         self.switch_to(some_bb);
-        let payload = self.temp(elem.ty(self.store));
+        let payload = self.temp(payload_ty);
         self.assign(payload, Rvalue::OptionPayload(Place::of(held)));
         let callee_kind = self.callable_callee(callee, callee_ty)?;
         self.assign(dest, Rvalue::Call { callee: callee_kind, args: vec![Operand::Copy(payload)] });
@@ -6918,6 +7047,51 @@ impl Builder<'_> {
         let mapped = self.temp(mapped_ty);
         self.assign(mapped, Rvalue::Call { callee: callee_kind, args: vec![Operand::Copy(payload)] });
         self.assign(dest, Rvalue::OptionSome(Operand::Copy(mapped)));
+        self.terminate(Terminator::Goto(join));
+        self.switch_to(none_bb);
+        self.assign(dest, Rvalue::OptionNone { elem: out_elem });
+        self.terminate(Terminator::Goto(join));
+        self.switch_to(join);
+        Ok(Operand::Copy(dest))
+    }
+
+    /// `o.copied()` / `o.cloned()`: the option's tag, then the item read out of
+    /// the address its payload holds. `text` is a `String`'s clone — the bytes
+    /// copied into an allocation of their own — and otherwise the item is the
+    /// pointee read by value, which is what a `Copy` payload's `copied` and
+    /// `cloned` both are.
+    fn lower_option_copied(&mut self, expr: &TExpr, value: &TExpr, text: bool) -> Result<Operand, ()> {
+        let held = self.lower_expr(value)?;
+        let local = self.materialise(held, value.ty);
+        let Ty::OptRef { elem, mutable, raw } = value.ty else { return Err(()) };
+        let Ty::Option { elem: out_elem } = expr.ty else { return Err(()) };
+        let reference = Ty::optref_payload(elem, mutable, raw);
+        let some_bb = self.new_block();
+        let none_bb = self.new_block();
+        let join = self.new_block();
+        let dest = self.temp(expr.ty);
+        let tag = self.temp(Ty::Bool);
+        self.assign(tag, Rvalue::OptionTag { value: Place::of(local), negated: false });
+        self.terminate(Terminator::Switch { cond: Operand::Copy(tag), then_bb: some_bb, else_bb: none_bb });
+        self.switch_to(some_bb);
+        let pointer = self.temp(reference);
+        self.assign(pointer, Rvalue::OptionPayload(Place::of(local)));
+        let pointee = Place { local: pointer, projections: vec![Projection::Deref] };
+        let item = match text {
+            true => {
+                let view = self.temp(Ty::Str);
+                self.assign(view, Rvalue::MakeStr(pointee));
+                let owned = self.temp(Ty::String);
+                self.assign(owned, Rvalue::StrToString(Operand::Copy(view)));
+                owned
+            }
+            false => {
+                let copied = self.temp(out_elem.ty(self.store));
+                self.assign(copied, Rvalue::Read(pointee));
+                copied
+            }
+        };
+        self.assign(dest, Rvalue::OptionSome(Operand::Copy(item)));
         self.terminate(Terminator::Goto(join));
         self.switch_to(none_bb);
         self.assign(dest, Rvalue::OptionNone { elem: out_elem });

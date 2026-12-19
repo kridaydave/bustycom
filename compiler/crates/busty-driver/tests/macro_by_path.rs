@@ -207,11 +207,120 @@ fn main() {
     let sentence = String::from_utf8_lossy(&out.stderr).into_owned();
     let _ = std::fs::remove_dir_all(&dir);
     assert!(!out.status.success(), "a macro the image does not carry was accepted:\n{sentence}");
+    // `BUSTY002`, not rustc's `E0433`, and the reason is a fact about the image
+    // rather than about the program: a crate's namespace at a path is its
+    // `#[macro_export]` set *and* whatever it re-exported, and the image carries no
+    // record of a macro re-exported out of another crate. So a missing name cannot
+    // be proved absent — `a_reexported_macro_is_not_called_absent` is the program,
+    // which rustc builds and runs, that proves it.
     assert!(sentence.contains("BUSTY002"), "the refusal carries no code:\n{sentence}");
-    assert!(sentence.contains("nope"), "the refusal does not name the macro:\n{sentence}");
+    assert!(
+        sentence.contains("cannot be proved absent"),
+        "the refusal does not say why this build cannot answer, rather than claiming the name is gone:\n{sentence}"
+    );
+    assert!(sentence.contains("`nope!`"), "the refusal does not name the macro:\n{sentence}");
+    assert!(sentence.contains("`dep`"), "the refusal does not name the crate it asked:\n{sentence}");
+    // Narrowed, not deleted: the sentence this row used to carry — one generic
+    // "not expanded in this build" with no account of the crate — must not answer.
+    assert!(
+        !sentence.contains("the macro path `dep::nope!"),
+        "the generic path refusal still answers a crate whose exported set is in hand:\n{sentence}"
+    );
+    // The same row at item position, which resolves through a different site: the
+    // item walk, whose name is one joined string.
+    let dir = scratch("not-carried-item");
+    let (ok, stderr) = build_dep(&bustc(), &dir, dep);
+    assert!(ok, "the dependency did not build:\n{stderr}");
+    let out = build_user(
+        &bustc(),
+        &dir,
+        "dep::nope!(x);\n\nfn main() {}\n",
+    );
+    let sentence = String::from_utf8_lossy(&out.stderr).into_owned();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(!out.status.success(), "an item-position call of a missing macro was accepted:\n{sentence}");
+    assert!(
+        sentence.contains("BUSTY002") && sentence.contains("cannot be proved absent") && sentence.contains("`nope!`"),
+        "the item-position refusal is not the image-gap refusal naming the macro:\n{sentence}"
+    );
     // rustc's own answer, so the refusal is not accepting a program it refuses.
     let theirs = build_dep(&rustc(), &scratch("not-carried-rustc"), dep);
     assert!(theirs.0, "rustc refused the dependency:\n{}", theirs.1);
     let refused = build_user(&rustc(), &scratch("not-carried-rustc"), user);
     assert!(!refused.status.success(), "rustc accepted a macro call this build refuses");
+}
+
+/// **The row above cannot be `E0433`, and this is the program that says so.** A
+/// crate that re-exports another crate's macro — `pub use inner::m;` — is reachable
+/// by path in rustc, and its image here carries the re-export as no record at all,
+/// so a name missing from the `#[macro_export]` set cannot be proved absent. rustc
+/// builds and runs the program below; this build declines it by name. A test pinning
+/// `E0433` for `dep::nope!` would have made this refusal a false statement about a
+/// correct program, in the direction no lane can see.
+#[test]
+fn a_reexported_macro_is_not_called_absent() {
+    let inner = r#"
+#[macro_export]
+macro_rules! m {
+    () => {
+        5
+    };
+}
+"#;
+    let mid = r#"
+#[macro_export]
+macro_rules! own {
+    () => {
+        1
+    };
+}
+
+pub use inner::m;
+"#;
+    let dir = scratch("reexport");
+    let (ok, stderr) = build_dep(&bustc(), &dir, inner);
+    assert!(ok, "the inner dependency did not build:\n{stderr}");
+    let inner_lib = dir.join("libdep.rlib");
+    let out = Command::new(bustc())
+        .args(["--edition=2021", "--crate-name", "mid", "--crate-type", "lib", "--emit=link,metadata"])
+        .arg("--extern")
+        .arg(format!("inner={}", inner_lib.display()))
+        .arg("-L")
+        .arg(&dir)
+        .arg("-o")
+        .arg(dir.join("libmid.rlib"))
+        .arg({
+            let file = dir.join("mid.rs");
+            std::fs::write(&file, mid).expect("the middle crate");
+            file
+        })
+        .output()
+        .expect("the compiler runs");
+    assert!(
+        out.status.success(),
+        "the re-exporting crate did not build:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let user = "fn main() {\n    println!(\"{}\", mid::m!());\n}\n";
+    let file = dir.join("probe.rs");
+    std::fs::write(&file, user).expect("the program");
+    let refused = Command::new(bustc())
+        .args(["--edition=2021", "--extern"])
+        .arg(format!("mid={}", dir.join("libmid.rlib").display()))
+        .arg("-L")
+        .arg(&dir)
+        .arg("-o")
+        .arg(dir.join("probe"))
+        .arg(&file)
+        .output()
+        .expect("the compiler runs");
+    let sentence = String::from_utf8_lossy(&refused.stderr).into_owned();
+    assert!(
+        sentence.contains("BUSTY002") && sentence.contains("cannot be proved absent"),
+        "a name this build cannot prove absent was answered with something other than the image-gap refusal:\n{sentence}"
+    );
+    // rustc's answer is the opposite one, and that is the whole point of the pin.
+    let theirs = build_dep(&rustc(), &scratch("reexport-rustc"), inner);
+    assert!(theirs.0, "rustc refused the inner dependency:\n{}", theirs.1);
+    let _ = std::fs::remove_dir_all(&dir);
 }
