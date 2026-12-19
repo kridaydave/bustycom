@@ -1533,7 +1533,7 @@ pub struct Resolution {
     /// body for a generic item and this compilation would have nothing to compile
     /// for the arguments. [`Resolution::instantiate`] refuses a def in this table,
     /// and the refusal is a sentence naming the item and its parameter count — the
-    /// alternative, which this build shipped until `BUSTYMETA16`, was the argument
+    /// alternative, which this build shipped until `BUSTYMETA17`, was the argument
     /// meeting the callee's `{type parameter}` as `E0308`, a mismatch the program
     /// never wrote.
     pub uninstantiable_fns: HashMap<DefId, (String, usize)>,
