@@ -4391,6 +4391,25 @@ fn refusal_unpinned(diags: &mut Diags, span: Span, name: &str, params: &[String]
     );
 }
 
+/// Whether a pattern binds a name anywhere — by value or behind a `ref` — which
+/// is what says a `match`'s arm takes something out of its scrutinee and the
+/// read of that scrutinee is a move rather than a discriminant test.
+fn pattern_binds_a_name(pattern: &busty_syntax::PatTree) -> bool {
+    use busty_syntax::PatTree;
+    match pattern {
+        PatTree::Binding { .. } | PatTree::At { .. } => true,
+        PatTree::Variant { args, .. } | PatTree::Tuple { elems: args, .. } => args.iter().any(pattern_binds_a_name),
+        PatTree::Slice { elems, .. } => elems.iter().any(pattern_binds_a_name),
+        PatTree::Struct { fields, .. } => fields.iter().any(|(_, field)| pattern_binds_a_name(field)),
+        PatTree::Reference { pattern, .. } => pattern_binds_a_name(pattern),
+        PatTree::Or { alternatives, .. } => alternatives.iter().any(pattern_binds_a_name),
+        PatTree::Range { lo, hi, .. } => {
+            lo.as_deref().is_some_and(pattern_binds_a_name) || hi.as_deref().is_some_and(pattern_binds_a_name)
+        }
+        PatTree::Wild | PatTree::Literal(_) | PatTree::Unsupported { .. } => false,
+    }
+}
+
 /// The `core::fmt` trait a spec's type character names, as `rustc` spells it in a
 /// diagnostic: `{:x}` of an `f64` is `the trait bound `f64: LowerHex` is not
 /// satisfied`.
@@ -38730,10 +38749,13 @@ self.is_place(base)
         span: Span,
         expected: Option<Ty>,
     ) -> Result<(Ty, TExprKind), ()> {
-        // The scrutinee is read for its tag; its arms take what their patterns
-        // name, so the read itself is not a move even where the place is behind a
-        // reference and the type owns a buffer.
-        let outer_scrutinee = std::mem::replace(&mut self.match_scrutinee, true);
+        // The scrutinee is read for its tag and its arms take what their own
+        // patterns name, so a match that binds nothing is a read even where the
+        // place is behind a reference and the type owns a buffer. An arm that
+        // does bind is the move, and its pattern is answered where the binding is
+        // written — so the read is exempted only when no arm binds at all.
+        let binds = arms.iter().any(|arm| pattern_binds_a_name(&arm.pattern));
+        let outer_scrutinee = std::mem::replace(&mut self.match_scrutinee, !binds);
         let scrutinee = self.check_expr(scrutinee, None);
         self.match_scrutinee = outer_scrutinee;
         let scrutinee = scrutinee?;
