@@ -1,0 +1,13 @@
+[package]
+name = "generic_method_row_crosses"
+version = "0.0.0"
+edition = "2024"
+
+[[bin]]
+name = "generic_method_row_crosses"
+path = "main.rs"
+
+[dependencies]
+helper = { path = "helper" }
+
+[workspace]

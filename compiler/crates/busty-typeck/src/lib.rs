@@ -20388,6 +20388,16 @@ self.is_place(base)
                 );
                 return Err(());
             }
+            // A **withheld** row is asked for first, at this position as at the
+            // method call: since a method's own type parameters cross, the image
+            // withholds `TokenStream::extend` for its *body*, and that sentence —
+            // which quotes the statement that stopped it — is the true one. The
+            // sentence below says the image carries no row for the impl's methods,
+            // which is a weaker claim and now the rarer one.
+            if let Some(reason) = self.res.extern_associated_reason(self.store, self_ty, item) {
+                self.diags.error(Code::UNSUPPORTED, callee_span, reason);
+                return Err(());
+            }
             if refuses_foreign_impl_method(self.diags, &self.res, self_ty, item, callee_span) {
                 return Err(());
             }
@@ -26894,21 +26904,27 @@ self.is_place(base)
                         refusal(self.diags, name_span, &format!("a float method this build does not implement (`{name}`)"));
                         return Err(());
                     }
-                    // A method of an impl a dependency's image carries and answers
-                    // none of — `proc-macro2`'s `impl Extend<TokenTree> for
-                    // TokenStream`, whose `extend` declares a type parameter of its
-                    // own, so no `trait-method` row could name its body. The impl
-                    // is that crate's and this build's metadata has no row to reach
-                    // it with; `E0599` would say even the name does not exist.
-                    if refuses_foreign_impl_method(self.diags, &self.res, base_ty, name, name_span) {
-                        return Err(());
-                    }
                     // A method a dependency's image *withheld* — `zmij`'s
-                    // `Buffer::format<F>` — is a name that crate exports and this
-                    // one cannot reach yet, and `E0599` would say the method does
-                    // not exist, which is false about a program rustc compiles.
+                    // `Buffer::format<F>`, and `proc-macro2`'s `extend`, whose body
+                    // the side file could not carry — is a name that crate exports
+                    // and this one cannot reach yet, and `E0599` would say the
+                    // method does not exist, which is false about a program rustc
+                    // compiles. Asked **before** the impl-with-no-rows sentence:
+                    // that sentence says the image carries no row for the impl's
+                    // methods, which is a weaker claim than the one this record
+                    // makes, and the reason it carries names the statement that
+                    // stopped the body.
                     if let Some(reason) = self.res.extern_associated_reason(self.store, base_ty, name) {
                         self.diags.error(Code::UNSUPPORTED, name_span, reason);
+                        return Err(());
+                    }
+                    // A method of an impl a dependency's image carries and answers
+                    // none of — an impl whose every method declares a type
+                    // parameter of its own, so no `trait-method` row could name its
+                    // body. The impl is that crate's and this build's metadata has
+                    // no row to reach it with; `E0599` would say even the name does
+                    // not exist.
+                    if refuses_foreign_impl_method(self.diags, &self.res, base_ty, name, name_span) {
                         return Err(());
                     }
                     // rustc's `BufRead` *provides* `read_until`, `read_line`, `lines`

@@ -1,0 +1,13 @@
+[package]
+name = "generic_method_body_withheld_refused"
+version = "0.0.0"
+edition = "2024"
+
+[[bin]]
+name = "generic_method_body_withheld_refused"
+path = "main.rs"
+
+[dependencies]
+helper = { path = "helper" }
+
+[workspace]

@@ -10199,6 +10199,7 @@ mod tests {
                 self_ty: path.to_owned(),
                 name: "to_something".to_owned(),
                 symbol: "sym".to_owned(),
+                type_params: Vec::new(),
                 receiver: busty_meta::MetaReceiver::Ref,
                 params: Vec::new(),
                 ret: busty_meta::MetaTy::Primitive("usize".to_owned()),

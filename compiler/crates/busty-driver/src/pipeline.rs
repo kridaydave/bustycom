@@ -8397,8 +8397,14 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
     // bodies, the source text and the expansion are all still alive: the item pass
     // frees them before the archive's peak. What it keeps is the encoded file, a
     // few hundred bytes per item.
+    // The bodies the walk below lowers are the *carried* items' own, and a closure
+    // inside one of them lands in the store as a body this crate never emits — it
+    // has no object because the item it belongs to is a template whose object the
+    // dependent emits. `bodies_without_objects` is told where the crate's own
+    // bodies end so it does not read those as a body that silently skipped codegen.
+    let crate_bodies = s.store.counts().bodies;
     if !s.diags.has_errors() {
-        let carried = carry_generic_bodies(s, &mut resolution, &body_of, &mut body_cache, inv.lints, &refused_consts);
+        let carried = carry_generic_bodies(s, &mut resolution, &body_of, &mut body_cache, inv.lints, &refused_consts, crate_bodies);
         s.carried = carried;
     }
     // The item pass is the last reader of the crate's source text (deferred
@@ -8432,7 +8438,7 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
     // index strings) from stacking on top of parse-era retention.
     crate::trim_heap();
     let preludes = s.preludes();
-    if wants_objects && bodies_without_objects(&s.store, &resolution, &items_with_objects, &preludes, &scheduled) {
+    if wants_objects && bodies_without_objects(&s.store, &resolution, &items_with_objects, &preludes, &scheduled, crate_bodies) {
         // Unreachable while every body is codegen'd; kept as a check so a body
         // that silently skipped codegen cannot pass as a finished crate.
         s.diags.error(Code::NOT_BUILT, Span::DUMMY, "a body was lowered and never emitted");
@@ -8861,7 +8867,14 @@ fn withhold_trait_method(
     res: &busty_resolve::Resolution,
 ) {
     let path = format!("{self_name}::{}", method.name);
-    let shape = withheld_shape(res, method.def);
+    // Either list makes the row generic: a method's own parameters are carried now,
+    // so what is recorded here is the `impl`'s — and asking only the method would
+    // call `impl<T> Foo for Bar<T> { fn id(&self) }` unspellable, which is a
+    // sentence about the wrong layer.
+    let shape = match res.params(method.def).is_empty() && res.params(method.impl_def).is_empty() {
+        true => busty_meta::MetaShape::Unspellable,
+        false => busty_meta::MetaShape::Generic,
+    };
     if index.opaque.iter().any(|item| item.path == path) {
         return;
     }
@@ -8871,12 +8884,51 @@ fn withhold_trait_method(
         format!(
             "the public method `{path}` is not in this crate's metadata image: {}, so a dependent cannot call it",
             match shape {
-                busty_meta::MetaShape::Generic => "it or its `impl` declares type parameters, and this image carries no generics",
+                busty_meta::MetaShape::Generic => {
+                    "its signature names a type parameter, and this image carries no generics for the `impl` it hangs from"
+                }
                 _ => "its signature names a type this image cannot spell",
             }
         ),
     ));
     index.opaque.push(busty_meta::MetaOpaque { path, shape });
+}
+
+/// Record that a **generic** method stayed out of the image, under the path a
+/// dependent names it by, with the side file's own reason when it wrote one.
+///
+/// A generic method whose body could not be carried is the shape this exists for:
+/// publishing its row would let a dependent write the call and be refused at the
+/// instantiation, which names the item and not the statement that stopped it. The
+/// row is withheld instead, and the reason — `a body that ends in a branch`, `a
+/// body with a run-time panic site` — travels to the dependent's own sentence.
+fn withhold_generic_method(
+    index: &mut busty_meta::MetaIndex,
+    carried: &busty_meta::BodyFile,
+    path: &str,
+    diags: &mut Diags,
+) {
+    let why = carried.withheld(path).map(|item| item.why.clone());
+    if !index.opaque.iter().any(|item| item.path == path) {
+        diags.push(busty_diag::Diagnostic::warning(
+            None,
+            Span::DUMMY,
+            match &why {
+                Some(why) => format!(
+                    "the public method `{path}` is not in this crate's metadata image: it declares type parameters and its side body file carries no body for it ({why}), so a dependent cannot call it"
+                ),
+                None => format!(
+                    "the public method `{path}` is not in this crate's metadata image: it declares type parameters and its side body file carries no body for it, so a dependent cannot call it"
+                ),
+            },
+        ));
+        index.opaque.push(busty_meta::MetaOpaque { path: path.to_owned(), shape: busty_meta::MetaShape::Generic });
+    }
+    if let Some(why) = why {
+        if !index.opaque_why.iter().any(|(seen, _)| seen == path) {
+            index.opaque_why.push((path.to_owned(), why));
+        }
+    }
 }
 
 /// Whether a def was declared `unsafe fn`, from the bit its own def row carries.
@@ -9384,6 +9436,9 @@ fn metadata_image(
             // is a shape this format does not spell — stays withheld by name and
             // shape, which is what it was before bodies crossed at all.
             let Some(body) = carried.body(&path) else {
+                if let Some(why) = carried.withheld(&path) {
+                    index.opaque_why.push((path.clone(), why.why.clone()));
+                }
                 index.opaque.push(busty_meta::MetaOpaque { path: path.clone(), shape: busty_meta::MetaShape::Generic });
                 diags.push(busty_diag::Diagnostic::warning(
                     None,
@@ -9658,12 +9713,15 @@ fn metadata_image(
     // than a `MetaTy` (a bare `str` is no `MetaTy`), and the receiver's type is
     // written into the first parameter the way a call lowers it.
     //
-    // What is left out is what a free function of the same shape is left out for:
-    // an `impl` or a method that declares type parameters of its own (the image
-    // carries no generics), and a signature that names a type it cannot spell,
-    // including an associated type the floor cannot answer. A trait's *provided*
-    // method is left out too: its body is the declaration's, and a dependent that
-    // needs one keeps the refusal it has.
+    // A method that declares type parameters of its own carries them, the way a
+    // free function does — `proc-macro2`'s `extend<I: IntoIterator<Item = u8>>` is
+    // the shape, and a dependent cannot write the call without knowing how many
+    // parameters the method takes. What is left out is what a free function of the
+    // same shape is left out for: an **`impl`** that declares type parameters (one
+    // `param:<pos>` cannot name two lists), and a signature that names a type it
+    // cannot spell, including an associated type the floor cannot answer. A
+    // trait's *provided* method is left out too: its body is the declaration's, and
+    // a dependent that needs one keeps the refusal it has.
     let self_token = |ty: Ty| -> Option<String> {
         match ty {
             Ty::StrPointee => Some("str".to_owned()),
@@ -9740,8 +9798,18 @@ fn metadata_image(
             .cloned()
             .collect();
         for method in rows {
-            if !res.params(method.def).is_empty() {
-                withhold_trait_method(&mut index, diags, &method, self_name, res);
+            // The method's **own** type parameters are carried, not withheld: a
+            // dependent can only write `stream.extend(iter::once(self.clone()))`
+            // if it knows `extend` takes one, and its signature spells that
+            // parameter as `param:<pos>` for it to substitute. What stays withheld
+            // is a method whose `impl` declares parameters, because one argument
+            // list cannot say which of the two declared `param:0`.
+            let own_params: Vec<Option<busty_meta::MetaTy>> = vec![None; res.params(method.def).len()];
+            // The body is the half a generic method cannot cross without: see
+            // `publish_methods`. Withheld by name with the writer's reason, never
+            // published to fail at the dependent's instantiation.
+            if !own_params.is_empty() && carried.body(&format!("{self_name}::{}", method.name)).is_none() {
+                withhold_generic_method(&mut index, carried, &format!("{self_name}::{}", method.name), diags);
                 continue;
             }
             // The receiver's own type is not written: `&self` on `u32` is a
@@ -9772,6 +9840,7 @@ fn metadata_image(
                 self_ty: self_name.clone(),
                 name: method.name.clone(),
                 symbol: busty_codegen::item_symbol(&prefix, method.def),
+                type_params: own_params,
                 receiver: match method.receiver {
                     Some(busty_syntax::ReceiverKind::Value) => busty_meta::MetaReceiver::Value,
                     Some(busty_syntax::ReceiverKind::Ref) => busty_meta::MetaReceiver::Ref,
@@ -9795,7 +9864,7 @@ fn metadata_image(
     // the types, so it runs once both lists are known.
     let mut method_types: Vec<(DefId, String)> = kept.clone();
     method_types.extend(published.into_iter().filter(|(def, _)| res.adt(*def).is_some()));
-    publish_methods(&mut index, store, res, &prefix, &shipped_paths, &method_types, diags);
+    publish_methods(&mut index, store, res, &prefix, &shipped_paths, &method_types, carried, diags);
     index.touched_items = index.fns.len() + index.consts.len() + index.structs.len();
     index
 }
@@ -10238,10 +10307,12 @@ fn publish_assoc_const(
 /// and the symbol this crate emitted for it, and its signature is written
 /// receiver-first, the way a call lowers the receiver into argument zero.
 ///
-/// Two shapes are left out and said out loud: a method that declares type
-/// parameters of its own (or sits in an `impl` that does — the image carries no
-/// generics), and one whose signature names a type the image cannot spell. Both
-/// are what a free function with the same shape is refused by.
+/// A method that declares type parameters **of its own** is carried with them, the
+/// way a free function is: its signature spells each as `param:<pos>`, and the
+/// method's own list is what a dependent substitutes into. One shape is left out
+/// and said out loud — a method that sits in an `impl` declaring parameters, whose
+/// `param:<pos>` would name two lists at once — and one whose signature names a
+/// type the image cannot spell.
 fn publish_methods(
     index: &mut busty_meta::MetaIndex,
     store: &mut Store,
@@ -10249,6 +10320,7 @@ fn publish_methods(
     prefix: &str,
     shipped_paths: &[(DefId, String)],
     types: &[(DefId, String)],
+    carried: &busty_meta::BodyFile,
     diags: &mut Diags,
 ) {
     let published_name = |def: DefId| {
@@ -10269,19 +10341,33 @@ fn publish_methods(
             .cloned()
             .collect();
         for method in rows {
-            if !res.params(method.def).is_empty() || !res.params(method.impl_def).is_empty() {
+            // A method in an `impl` that declares its own parameters stays out: its
+            // signature names both lists as `param:<pos>`, and one argument list
+            // cannot fill two. A method that declares parameters *itself* is
+            // published with them, the way a free function is.
+            if !res.params(method.impl_def).is_empty() {
                 let item_path = format!("{type_path}::{}", method.name);
                 diags.push(busty_diag::Diagnostic::warning(
                     None,
                     Span::DUMMY,
                     format!(
-                        "the public method `{item_path}` is not in this crate's metadata image: it or its `impl` declares type parameters, and this image carries no generics, so a dependent cannot call it"
+                        "the public method `{item_path}` is not in this crate's metadata image: its `impl` declares type parameters, and this image carries no generics for an `impl`, so a dependent cannot call it"
                     ),
                 ));
-                index.opaque.push(busty_meta::MetaOpaque { path: item_path, shape: busty_meta::MetaShape::Generic });
+                index.opaque.push(busty_meta::MetaOpaque { path: item_path, shape: busty_meta::MetaShape::GenericImpl });
                 continue;
             }
             let item_path = format!("{type_path}::{}", method.name);
+            let own_params: Vec<Option<busty_meta::MetaTy>> = vec![None; res.params(method.def).len()];
+            // A generic method is published only when its body crossed: a row
+            // without a body would let a dependent write the call and fail at the
+            // instantiation, which is a refusal about the wrong layer. Withheld by
+            // name instead, with the writer's own reason — `a body that ends in a
+            // branch` is the statement that stopped it, and `generic` is not.
+            if !own_params.is_empty() && carried.body(&item_path).is_none() {
+                withhold_generic_method(index, carried, &item_path, diags);
+                continue;
+            }
             let written = method.sig.params.iter().map(|ty| signature_ty(res, store, *ty, &published_name)).collect::<Option<Vec<_>>>();
             let (Some(params), Some(ret)) = (written, signature_ty(res, store, method.sig.ret, &published_name)) else {
                 index.opaque.push(busty_meta::MetaOpaque {
@@ -10301,6 +10387,7 @@ fn publish_methods(
                 ty: type_path.clone(),
                 name: method.name.clone(),
                 symbol: busty_codegen::item_symbol(prefix, method.def),
+                type_params: own_params,
                 receiver: match method.receiver {
                     Some(busty_syntax::ReceiverKind::Value) => busty_meta::MetaReceiver::Value,
                     Some(busty_syntax::ReceiverKind::Ref) => busty_meta::MetaReceiver::Ref,
@@ -10683,8 +10770,9 @@ fn bodies_without_objects(
     emitted: &[DefId],
     preludes: &[busty_span::FileId],
     scheduled: &std::collections::HashSet<DefId>,
+    crate_bodies: u32,
 ) -> bool {
-    (0..store.counts().bodies as DefId).any(|body| {
+    (0..crate_bodies as DefId).any(|body| {
         store
             .bodies
             .get(body as usize)
@@ -10747,7 +10835,20 @@ fn carry_generic_bodies(
     body_cache: &mut BodyCache,
     lints: busty_diag::Lints,
     refused_consts: &[DefId],
+    crate_bodies: u32,
 ) -> busty_meta::BodyFile {
+    // The caller read this store's body count **before** calling, and hands it to the
+    // emission check as the end of the crate's own bodies. Checking a generic body
+    // lowers it, and a closure inside one lands in the store as a body this crate
+    // never emits — so a count read *after* this walk makes the self-check accuse a
+    // correct crate of `BUSTY001 a body was lowered and never emitted`, which is
+    // exactly what this mechanism did once (`proc-macro2`, census 12 → 11). The order
+    // is an assertion rather than a comment because tests run in debug.
+    debug_assert_eq!(
+        s.store.counts().bodies,
+        crate_bodies,
+        "the crate's own body count must be read before the carry walk, not after it"
+    );
     let mut file = busty_meta::BodyFile::default();
     let preludes: Vec<busty_span::FileId> = [s.prelude_file, s.core_file].into_iter().flatten().collect();
     // The path a local's type is spelled by: this crate's own published path for a
@@ -10758,14 +10859,31 @@ fn carry_generic_bodies(
     // body under a path the image does not publish as this crate's — and pay for it
     // in every crate's side file.
     let floor: Vec<busty_span::FileId> = preludes.clone();
-    let candidates: Vec<(DefId, String)> = resolution
+    // The `Self` of a generic method: the check below hands it the body so a
+    // method's `&self` binds, and a free function answers `None`.
+    let candidates: Vec<(DefId, String, Option<Ty>)> = resolution
         .public_generic_fns(&s.store)
         .into_iter()
-        .filter(|(def, _)| {
+        .map(|(def, path)| (def, path, None))
+        .filter(|(def, _, _)| {
             s.store.defs.get(*def as usize).map(|row| !floor.contains(&row.file)).unwrap_or(false)
         })
+        // A generic **method** carries its body the same way and is filed under
+        // `<Self>::<name>` — the string the image spells the record's `self_ty`
+        // and `name` with, and therefore the string a dependent derives the path
+        // from. Its `self` is the impl's own type, which the check below hands the
+        // body so a method's `&self` binds.
+        .chain(
+            resolution
+                .public_generic_methods(&s.store)
+                .into_iter()
+                .filter(|(def, _, _)| {
+                    s.store.defs.get(*def as usize).map(|row| !floor.contains(&row.file)).unwrap_or(false)
+                })
+                .map(|(def, path, self_ty)| (def, path, Some(self_ty))),
+        )
         .collect();
-    for (def, path) in candidates {
+    for (def, path, self_ty) in candidates {
         if file.bodies.len() >= crate::carry::BODY_COUNT_CAP {
             file.withheld.push(busty_meta::WithheldBody {
                 path,
@@ -10837,18 +10955,27 @@ fn carry_generic_bodies(
             &params,
             body_id,
             &args,
-            None,
+            self_ty,
             &mut scratch,
             lints,
             refused_consts,
             &preludes,
         );
+        // The abstract check's own first sentence is the reason, not a summary of
+        // it: a dependent reads this text as "the statement that stopped it", and
+        // "it does not check" sends its reader to look at the whole body.
+        let unchecked = || match scratch.items().iter().find(|item| matches!(item.level, busty_diag::Level::Error)) {
+            Some(first) => format!("it does not check with its own parameters in place of the arguments: {}", first.message),
+            None => "it does not check with its own parameters in place of the arguments".to_owned(),
+        };
         let Some(checked) = checked else {
-            withhold(&mut file, "it does not check with its own parameters in place of the arguments", &path);
+            let why = unchecked();
+            withhold(&mut file, &why, &path);
             continue;
         };
         if scratch.errors() > 0 {
-            withhold(&mut file, "it does not check with its own parameters in place of the arguments", &path);
+            let why = unchecked();
+            withhold(&mut file, &why, &path);
             continue;
         }
         let mut mir_diags = Diags::new();
@@ -10914,7 +11041,7 @@ fn queue_instances(
                 let carried = resolution.loaded_bodies.get(&krate).and_then(|file| file.body(&path)).cloned();
                 match carried {
                     Some(body) => {
-                        if !resolution.install_carried(&mut s.store, template, &body) {
+                        if !resolution.install_carried(&mut s.store, template, &body, &krate) {
                             s.diags.error(
                                 Code::UNSUPPORTED,
                                 Span::DUMMY,
@@ -14005,6 +14132,50 @@ mod tests {
     /// other part holds it at that pre-split default instead of restating it.
     fn alloc_surface() -> Floor {
         Floor { alloc_crate: true, ..Floor::default() }
+    }
+
+    /// The self-check that a crate's own bodies all reached codegen, **and** the
+    /// boundary the body-carry walk put in it.
+    ///
+    /// `a body was lowered and never emitted` is `BUSTY001`. The carry walk checks a
+    /// generic item's body in order to encode it, and a closure inside one lands in the
+    /// store as a body this crate never emits — it belongs to a template the *dependent*
+    /// emits. So the scan is handed the body count read from before the walk, and the
+    /// three assertions below are the sentence and its boundary: a body of the crate's
+    /// own with no object is `BUSTY001`, the same body with one is not, and a body above
+    /// the count is not the crate's to emit. A guard nothing can falsify is a deleted
+    /// assertion wearing a comment.
+    #[test]
+    fn a_body_lowered_and_never_emitted_is_still_the_sentence() {
+        let mut store = busty_store::Store::new();
+        let file = store.add_file("a.rs", 10).expect("a source file");
+        let def = store.add_def(busty_store::DefRow { file, ..busty_store::DefRow::default() });
+        let body = store.add_body(busty_store::BodyData { owner: def, first_hir: 0, end_hir: 1, stmts: 1 });
+        let mut diags = Diags::new();
+        let res = busty_resolve::register(
+            &mut store,
+            &[],
+            busty_resolve::ConstFns::default(),
+            &busty_resolve::Externs::default(),
+            &[],
+            &[],
+            &mut diags,
+        );
+        let scheduled = std::collections::HashSet::new();
+        let crate_bodies = store.counts().bodies;
+
+        assert!(
+            bodies_without_objects(&store, &res, &[], &[], &scheduled, crate_bodies),
+            "a body of this crate's own that reached no object is `BUSTY001`, not a finished crate"
+        );
+        assert!(
+            !bodies_without_objects(&store, &res, &[def], &[], &scheduled, crate_bodies),
+            "an emitted body is the whole of what the check asks for"
+        );
+        assert!(
+            !bodies_without_objects(&store, &res, &[], &[], &scheduled, body),
+            "a body the carry walk lowered is not the crate's to emit"
+        );
     }
 
     /// The floor's `alloc::rc` re-export and the `"rc"` fragment are one decision.

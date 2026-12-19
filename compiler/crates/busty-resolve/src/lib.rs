@@ -1465,6 +1465,11 @@ pub struct ExternImage {
     /// The public items the image could not carry, with the shape that withheld
     /// them, by the path *inside* that dependency (`inner::Holder`, `Named`).
     pub withheld: Vec<(String, busty_meta::MetaShape)>,
+    /// Why a withheld item was withheld, in the writer's own words, by the same
+    /// path. Only a shape whose reason is not the shape's carries one — a generic
+    /// item whose side-file body the writer could not carry — and a refusal that
+    /// quotes it names the statement that stopped the body rather than "generic".
+    pub withheld_why: Vec<(String, String)>,
     /// The `#[macro_export]` macros the dependency put at its crate root, by name,
     /// with whether the image carried the arms. A name the image carries arms for
     /// is one a `use` binds; a name it carries without arms is one a `use` is
@@ -1555,10 +1560,64 @@ pub enum DeferredRecord {
     },
 }
 
+/// A carried method's own type parameters, as the def's `GenericParam` list: the
+/// same shape the real `fn` walk builds from `type_params`, because the two lists
+/// are read by one piece of code that infers a call's arguments.
+///
+/// A method cannot declare a default (rustc forbids it), so the `Option` a record
+/// carries for a `fn` is only ever `None` here; it is spelled the same way so a
+/// reader has one rule.
+fn extern_method_params(
+    store: &mut Store,
+    res: &mut Resolution,
+    adts: &HashMap<String, DefId>,
+    opaques: &mut Opaques,
+    type_params: &[Option<busty_meta::MetaTy>],
+) -> Vec<GenericParam> {
+    type_params
+        .iter()
+        .enumerate()
+        .map(|(at, default)| GenericParam {
+            name: format!("P{at}"),
+            bounds: Vec::new(),
+            markers: Vec::new(),
+            call: None,
+            assoc: Vec::new(),
+            applied: Vec::new(),
+            higher_ranked: Vec::new(),
+            subject: Vec::new(),
+            is_const: false,
+            const_ty: None,
+            default: default.as_ref().and_then(|ty| resolve_meta_ty(store, res, ty, adts, opaques)),
+            span: Span::DUMMY,
+        })
+        .collect()
+}
+
+/// What a withheld item *is*, for the refusal sentence that names it.
+///
+/// The shape says which mechanism withheld the item; the writer's own reason, when
+/// it wrote one, says which statement of the body stopped it — `a \`for\` loop over
+/// \`{type parameter}\``, `a body that ends in a branch`. A generic item withheld for
+/// its body is described by that reason and not by the shape, because "generic, and
+/// this build's metadata carries no generic items" stopped being true the day a
+/// generic item's body began to cross.
+fn withheld_description(shape: busty_meta::MetaShape, why: Option<&str>) -> String {
+    match why {
+        None | Some("") => shape.description().to_owned(),
+        Some(why) => format!("a generic item whose side body file carries no body for it: {why}"),
+    }
+}
+
 impl ExternImage {
     /// The shape that kept `path` (a path inside the dependency) out of its image.
     pub fn withheld(&self, path: &str) -> Option<busty_meta::MetaShape> {
         self.withheld.iter().find(|(item, _)| item == path).map(|(_, shape)| *shape)
+    }
+
+    /// The writer's own reason for withholding `path`, when it wrote one.
+    pub fn withheld_why(&self, path: &str) -> Option<&str> {
+        self.withheld_why.iter().find(|(item, _)| item == path).map(|(_, why)| why.as_str())
     }
 
     /// Whether the dependency exports a macro `name` whose arms the image carried.
@@ -2084,8 +2143,20 @@ impl Resolution {
     /// through [`Resolution::subst_ty`] exactly as it does for the signature. A local
     /// type that does not resolve is `false`: an instantiation whose frames are the
     /// wrong size is worse than a refusal, and the driver refuses it by name.
-    pub fn install_carried(&mut self, store: &mut Store, def: DefId, body: &busty_meta::CarriedBody) -> bool {
-        let paths = std::collections::HashMap::new();
+    pub fn install_carried(&mut self, store: &mut Store, def: DefId, body: &busty_meta::CarriedBody, krate: &str) -> bool {
+        // The body's local types were spelled by the *declaring* crate, by its own
+        // crate-root-relative paths (`Tag`, `inner::Pair`), so each is resolved from
+        // that crate's root and not from this one: `Tag` in this crate's tree is a
+        // different type or no type at all. A path the dependency's root does not
+        // answer is left to `extern_adt`, which is how a body naming a *shipped*
+        // type — `core::fmt::Formatter` — still resolves.
+        let base = self.extern_images.iter().find(|image| image.krate == krate).map(|image| image.root);
+        let mut paths = std::collections::HashMap::new();
+        for path in body_own_paths(body) {
+            if let Some(found) = base.and_then(|base| item_under_root(store, self, base, &path)) {
+                paths.insert(path, found);
+            }
+        }
         let mut opaques = Opaques::default();
         let mut locals = Vec::with_capacity(body.locals.len());
         for ty in &body.locals {
@@ -2158,6 +2229,32 @@ impl Resolution {
                     }
                 }
             }
+        }
+        out
+    }
+
+    /// Every **public generic method** this crate declares, with the path its body
+    /// is filed under: `<Self>::<name>`, spelled exactly as the image spells the
+    /// method record's `self_ty`/`ty` and `name`, because that is how the reader
+    /// derives the path it looks a body up by.
+    ///
+    /// Two shapes are excluded, and each is one the image withholds too: a method
+    /// whose `impl` declares parameters (one `param:<pos>` cannot name two lists),
+    /// and one whose self type has no path of its own — a `str` impl, a primitive.
+    /// Both keep the refusal they have, and the withholding says why.
+    pub fn public_generic_methods(&self, store: &Store) -> Vec<(DefId, String, Ty)> {
+        let mut out = Vec::new();
+        for method in self.methods.iter() {
+            if !matches!(method.vis, busty_syntax::Vis::Public) || self.params(method.def).is_empty() {
+                continue;
+            }
+            if !self.params(method.impl_def).is_empty() {
+                continue;
+            }
+            let head = self.head(method.self_ty);
+            let Ty::Adt(self_def) = head else { continue };
+            let Some(path) = self.declared_path(store, self_def) else { continue };
+            out.push((method.def, format!("{path}::{}", method.name), head));
         }
         out
     }
@@ -2370,7 +2467,13 @@ impl Resolution {
     /// name the image withheld reads as `E0599 cannot find variant `BOLD` in struct
     /// `Eff``, which names a variant the program never wrote.
     pub fn extern_associated_reason(&self, store: &Store, ty: Ty, name: &str) -> Option<String> {
-        let Ty::Adt(def) = ty else { return None };
+        // The head of the receiver's type, not the type itself: `Wrapper<u64>` is an
+        // application, and a withheld method of its generic `impl` is a row the image
+        // names by the *type* alone (`Wrapper::inner`). Asking the written type left
+        // the by-name refusal unreachable for exactly the methods a generic `impl`
+        // withholds, and the answer fell through to `E0599` — "no method named
+        // `inner`", which claims the crate has no such method.
+        let Ty::Adt(def) = self.head(ty) else { return None };
         let module = self.module_of(def);
         let (image, mut inside) = self.extern_image_of(module)?;
         let type_name = store.get_str(store.defs.get(def as usize)?.name)?;
@@ -2381,7 +2484,7 @@ impl Resolution {
         Some(format!(
             "`{}` exports `{path}`, which is {}, so a dependent cannot name it yet",
             image.krate,
-            shape.description()
+            withheld_description(shape, image.withheld_why(&path))
         ))
     }
 
@@ -2394,7 +2497,7 @@ impl Resolution {
             return Some(format!(
                 "`{}` exports `{path}`, which is {}, so a dependent cannot name it yet",
                 image.krate,
-                shape.description()
+                withheld_description(shape, image.withheld_why(&path))
             ));
         }
         // `#[macro_export]` puts a macro at the dependency's crate root and nowhere
@@ -10793,14 +10896,24 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
             if method.unsafety {
                 store.defs[def as usize].sig |= busty_store::def_sig::UNSAFE;
             }
-            res.extern_symbols.push((def, method.symbol.clone()));
+            // A method that declares its own type parameters has no symbol in the
+            // dependency's object, so the dependent instantiates the side file's
+            // body under its own: the same rule the trait-method walk above takes,
+            // and the reason the path is `<ty>::<name>` there and here.
+            let own = extern_method_params(store, res, &adts, &mut opaques, &method.type_params);
+            if own.is_empty() {
+                res.extern_symbols.push((def, method.symbol.clone()));
+            } else {
+                res.carried_sources.insert(def, (krate.name.clone(), format!("{}::{}", method.ty, method.name)));
+            }
+            res.push_params(def, own.clone());
             res.push_method(Method {
                 self_ty: Ty::Adt(adt),
                 impl_def: def,
                 self_def: adt,
                 vis: Vis::Public,
+                params: boxed_method_params(Vec::new(), own),
                 at,
-                params: None,
                 trait_def: None,
                 name: method.name.clone(),
                 def,
@@ -11303,7 +11416,20 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
             }
             let sig = FnSig { unsafety: false, params, ret };
             res.sigs.push(def, sig.clone());
-            res.extern_symbols.push((def, method.symbol.clone()));
+            // The method's **own** type parameters, the same list a `fn` record
+            // carries. A method that declares one has no symbol in the
+            // dependency's object — the declaring crate cannot emit a body with an
+            // unbound parameter — so the dependent instantiates the side file's
+            // body under its own symbol, exactly as it does for a named function,
+            // and linking one by the dependency's name would be an undefined
+            // reference.
+            let own = extern_method_params(store, res, &adts, &mut opaques, &method.type_params);
+            if own.is_empty() {
+                res.extern_symbols.push((def, method.symbol.clone()));
+            } else {
+                res.carried_sources.insert(def, (krate.name.clone(), format!("{}::{}", method.self_ty, method.name)));
+            }
+            res.push_params(def, own.clone());
             if method.unsafety {
                 store.defs[def as usize].sig |= busty_store::def_sig::UNSAFE;
             }
@@ -11317,7 +11443,7 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
                 self_def: def,
                 vis: Vis::Public,
                 at: trait_module,
-                params: None,
+                params: boxed_method_params(Vec::new(), own),
                 trait_def: Some(trait_def),
                 name: method.name.clone(),
                 def,
@@ -11421,6 +11547,7 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
             krate: krate.name.clone(),
             root,
             withheld: withheld.into_iter().chain(unspellable).collect(),
+            withheld_why: krate.opaque_why.clone(),
             macros: krate.macros.iter().map(|mac| (mac.name.clone(), !mac.body.is_empty())).collect(),
             macro_reexports: krate
                 .macro_reexports
@@ -11589,6 +11716,57 @@ fn extern_self_ty(
 /// from the surface's `std::ffi`. Refusing the tree for those two roots withheld
 /// a row whose type the dependent already had, so the impl was refused by name
 /// in a program rustc compiles.
+/// Every type path a carried body names as a bare token, in the declaring crate's
+/// own spelling: the local types and the return type, and nothing for a position
+/// one of the declaration's parameters fills.
+fn body_own_paths(body: &busty_meta::CarriedBody) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut walk = |ty: &busty_meta::MetaTy| {
+        let mut push = |path: &str| out.push(path.to_owned());
+        walk_meta_paths(ty, &mut push);
+    };
+    for ty in &body.locals {
+        walk(ty);
+    }
+    walk(&body.ret);
+    out
+}
+
+/// [`body_own_paths`]'s one walk, shared with anything else that needs a record's
+/// written paths.
+fn walk_meta_paths(ty: &busty_meta::MetaTy, push: &mut impl FnMut(&str)) {
+    use busty_meta::MetaTy;
+    match ty {
+        MetaTy::Adt(path) | MetaTy::Ref { path, .. } => push(path),
+        MetaTy::Array { elem, .. }
+        | MetaTy::ArrayParam { elem, .. }
+        | MetaTy::Slice { elem, .. }
+        | MetaTy::Vec { elem }
+        | MetaTy::Option { elem } => walk_meta_paths(elem, push),
+        MetaTy::Ptr { pointee, .. } => walk_meta_paths(pointee, push),
+        MetaTy::Result { ok, err } => {
+            walk_meta_paths(ok, push);
+            walk_meta_paths(err, push);
+        }
+        _ => {}
+    }
+}
+
+/// The type a path names as declared in the crate rooted at `base`: `Tag` and
+/// `inner::Pair` are the declaring crate's own spellings, and a path that root does
+/// not answer is one this walk has nothing to say about.
+fn item_under_root(store: &Store, res: &Resolution, base: ModuleId, path: &str) -> Option<DefId> {
+    let segments = path_segments(path)?;
+    res.item_path(store, base, &segments, false, Namespace::Type, Span::DUMMY)
+        .ok()
+        .filter(|def| {
+            matches!(
+                store.defs.get(*def as usize).map(|row| row.kind),
+                Some(def_kind::STRUCT | def_kind::ENUM | def_kind::UNION)
+            )
+        })
+}
+
 fn extern_adt(
     store: &Store,
     res: &Resolution,
@@ -11773,10 +11951,12 @@ fn carried_types<'a>(krate: &'a busty_meta::MetaIndex) -> (Vec<&'a busty_meta::M
     for method in &krate.methods {
         written.extend(method.params.iter());
         written.push(&method.ret);
+        written.extend(method.type_params.iter().flatten());
     }
     for method in &krate.trait_methods {
         written.extend(method.params.iter());
         written.push(&method.ret);
+        written.extend(method.type_params.iter().flatten());
     }
     for constant in &krate.consts {
         written.push(&constant.ty);
