@@ -1619,6 +1619,17 @@ pub enum ElemTy {
     /// bytes and pushes, indexes and walks like any other, and `[(); N]` is no
     /// bytes at all.
     Unit,
+    /// `Box<T>` as a payload: `Option<Box<T>>`, which is the `last` field of
+    /// syn's `Punctuated<T, P>` and the shape every parser's trailing-element
+    /// storage has. The row is the *pointee* in [`Store::pointees`], exactly as
+    /// [`Ty::Box`]'s own index and [`ElemTy::RawPtr`] are: an element is `Copy`
+    /// and a pointee need not be, and the width is the box's whatever it holds.
+    ///
+    /// Only a one-word box is this element. `Box<[T]>`, `Box<str>` and a box of a
+    /// type with no size are variants of their own ([`Ty::BoxSlice`],
+    /// [`Ty::BoxStr`], [`Ty::BoxUnsized`]) before an `Option` is built, so none of
+    /// them can arrive here — which is what makes the one-word slot safe.
+    Box(u32),
     /// A function pointer as an element: `[fn(i32) -> i32; 2]`, `Vec<fn(..)>`,
     /// `Option<fn(..)>`, by the row in [`Store::fn_ptrs`] that holds its
     /// [`FnSig`]. One word, exactly as [`Ty::FnPtr`] is, and `Copy` with no
@@ -1751,9 +1762,12 @@ impl ElemTy {
     /// payload it has no `Store` to intern through.
     pub fn inline(self) -> Option<Ty> {
         Some(match self {
-            ElemTy::Vec(_) | ElemTy::Option(_) | ElemTy::Array(_) | ElemTy::RefTo(_) | ElemTy::RawPtr { .. } => {
-                return None
-            }
+            ElemTy::Vec(_)
+            | ElemTy::Option(_)
+            | ElemTy::Array(_)
+            | ElemTy::RefTo(_)
+            | ElemTy::RawPtr { .. }
+            | ElemTy::Box(_) => return None,
             ElemTy::Unit => Ty::Unit,
             ElemTy::Bool => Ty::Bool,
             ElemTy::Char => Ty::Char,
@@ -1795,6 +1809,10 @@ impl ElemTy {
                 ElemTy::RefTo(pointee) | ElemTy::RawPtr { pointee, .. } => {
                     pointees.get(pointee as usize).copied().unwrap_or(Ty::Unit)
                 }
+                // A box's row is its pointee, so the type is a `Box` over the row
+                // rather than the row itself — the one element whose type is a
+                // constructor of its row.
+                ElemTy::Box(pointee) => Ty::Box(pointee),
                 _ => unreachable!("only a container element is out of line"),
             },
         }
@@ -1879,6 +1897,7 @@ impl ElemTy {
             // the mood is part of a raw pointer's identity while its pointee is not
             // readable without the table.
             ElemTy::RefTo(_) => "{ref}".to_owned(),
+            ElemTy::Box(_) => "Box<{struct}>".to_owned(),
             ElemTy::RawPtr { mutable: true, .. } => "*mut {pointee}".to_owned(),
             ElemTy::RawPtr { mutable: false, .. } => "*const {pointee}".to_owned(),
             other => other.ty_ignoring_store().name(),
@@ -2553,6 +2572,11 @@ pub fn elem_size(elem: ElemTy, layouts: &[(DefId, AdtLayout)], tuples: &[Box<[Ty
                 Some(ty) => size_of(*ty, layouts, tuples, pointees),
                 None => 8,
             },
+            // A box's width is the box's own, not its pointee's: one address, the
+            // same word a reference is. The `_ => 24` below is a container's
+            // width, and a box that fell through to it would be a payload three
+            // times its own size.
+            ElemTy::Box(_) => 8,
             // A vector is three words whatever it holds.
             _ => 24,
         },
@@ -2581,6 +2605,7 @@ pub fn elem_align(elem: ElemTy, layouts: &[(DefId, AdtLayout)], tuples: &[Box<[T
                 Some(ty) => align_of(*ty, layouts, tuples, pointees),
                 None => 8,
             },
+            ElemTy::Box(_) => 8,
             _ => 8,
         },
     }
@@ -2638,6 +2663,9 @@ pub fn elem_niche(elem: ElemTy) -> Option<Niche> {
         // one — so the option of one is that address and its `None` is the null
         // word, exactly as the `&str` and `&dyn Trait` rows above already answer.
         ElemTy::Ref { .. } | ElemTy::RefTo(_) => Some(Niche::NULL_WORD),
+        // `Option<Box<T>>` is one word, which is rustc's layout for it and the
+        // reason this element needs no tag: `None` is the address no `Box` holds.
+        ElemTy::Box(_) => Some(Niche::NULL_WORD),
         ElemTy::Char => Some(Niche { at: 0, size: 4, value: 0x11_0000 }),
         _ => None,
     }
@@ -2919,6 +2947,9 @@ fn elem_ty_inline(elem: ElemTy, pointees: &[Ty]) -> Ty {
         Some(ty) => ty,
         None => match elem {
             ElemTy::Option(id) => pointees.get(id as usize).copied().unwrap_or(Ty::Unit),
+            // A box's row is its pointee, so the type is a `Box` over the row —
+            // one address, and the walk above stops at it like any other.
+            ElemTy::Box(pointee) => Ty::Box(pointee),
             _ => Ty::Unit,
         },
     }
@@ -3121,7 +3152,10 @@ pub struct Global {
     /// names nothing: there is no source item, only a `&` on a constant value.
     pub def: DefId,
     pub ty: Ty,
-    pub value: ConstData,
+    /// The value the storage starts with. A `static`'s row shares the fold the
+    /// resolver already holds: one table written once is one copy in memory, and
+    /// every body that reads the name reads it through this handle.
+    pub value: std::rc::Rc<ConstData>,
     /// A **promoted** temporary: a constant value a `&` borrow put in read-only
     /// data rather than a frame, which is what makes that reference `'static`.
     /// It is the row's own index plus one, so two promotions of the same value

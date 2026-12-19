@@ -1357,3 +1357,54 @@ fn self_def_of(res: &Resolution, def: DefId) -> Option<DefId> {
         _ => None,
     }
 }
+
+/// A folded aggregate's `u8` tables, kept as their bytes.
+///
+/// The folder builds an array from its members and does not know the declared
+/// type, so the bytes are taken here, where the type says which arrays are tables
+/// of `u8`. A generated table is the case this exists for: ten thousand `u8`s are
+/// ten thousand bytes of data, not ten thousand value nodes.
+pub(crate) fn tables_as_bytes(store: &Store, res: &Resolution, ty: Ty, data: ConstData) -> ConstData {
+    match (ty, data) {
+        (Ty::Array { elem, len }, ConstData::Agg(members)) if members.len() as u64 == len => {
+            let elem_ty = elem.ty(store);
+            if matches!(elem_ty, Ty::Int(IntTy::U8)) {
+                let bytes: Option<Vec<u8>> = members
+                    .iter()
+                    .map(|member| match member {
+                        ConstData::Int(value, _) => u8::try_from(*value).ok(),
+                        _ => None,
+                    })
+                    .collect();
+                return match bytes {
+                    Some(bytes) => ConstData::Bytes(bytes),
+                    None => ConstData::Agg(members),
+                };
+            }
+            ConstData::Agg(members.into_iter().map(|member| tables_as_bytes(store, res, elem_ty, member)).collect())
+        }
+        (Ty::Adt(def), data) => {
+            let Some(adt) = res.adt(def) else { return data };
+            let is_enum = adt.kind == AdtKind::Enum;
+            let (variant, members) = match data {
+                ConstData::Variant(tag, members) => (tag as usize, members),
+                ConstData::Agg(members) => (0, members),
+                other => return other,
+            };
+            let Some(row) = adt.variants.get(variant) else { return ConstData::Agg(members) };
+            let converted: Vec<ConstData> = members
+                .into_iter()
+                .enumerate()
+                .map(|(index, member)| match row.fields.get(index) {
+                    Some(field) => tables_as_bytes(store, res, field.ty, member),
+                    None => member,
+                })
+                .collect();
+            match is_enum {
+                true => ConstData::Variant(variant as u32, converted),
+                false => ConstData::Agg(converted),
+            }
+        }
+        (_, data) => data,
+    }
+}

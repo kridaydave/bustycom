@@ -464,8 +464,7 @@ impl Builder<'_, '_> {
                 if bytes.len() as u64 != len {
                     return None;
                 }
-                let inits = bytes.iter().map(|byte| Init::Int(u128::from(*byte), IrTy::I8)).collect();
-                Some((ir_ty, Init::Arr(IrTy::I8, inits)))
+                Some((ir_ty, Init::Bytes(bytes.clone())))
             }
             (Ty::Str, ConstData::Bytes(bytes)) => {
                 let label = blob(self, bytes.clone(), true);
