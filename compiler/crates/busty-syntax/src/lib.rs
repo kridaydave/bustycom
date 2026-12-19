@@ -9719,6 +9719,11 @@ pub struct BuiltinExpansion {
     /// definitions — the arms are the compiler's — so an invocation through the
     /// path is expanded by the shipped macro's own name.
     foreign_macro_reexports: Vec<(String, Vec<(String, String)>)>,
+    /// The names a `use` bound to one of those re-exported shipped macros, with
+    /// the scope the import stands in: `use dep::__private::fmt;` binds `fmt` to
+    /// `format`. A re-export carries no arms, so this cannot live in
+    /// `definitions` — the answer is a *name* the compiler expands, not a body.
+    macro_reexport_imports: Vec<(String, String, MacroScope)>,
     /// The names a `use` asked a dependency for, where that dependency exports no
     /// macro of that name. A call of one is refused with the import it came from
     /// rather than as a macro this file never defined.
@@ -9864,11 +9869,13 @@ impl BuiltinExpansion {
     /// this answers is the shipped macro's *name*, which [`expand_macro`] already
     /// expands. A path that names nothing here keeps the refusal that names the
     /// path the source wrote.
-    fn exported_macro_reexport(&self, path: &[String]) -> Option<String> {
+    fn exported_macro_reexport(&self, path: &[String], at: Span) -> Option<String> {
         let (head, rest) = path.split_first()?;
         let inside = rest.join("::");
         if inside.is_empty() {
-            return None;
+            // A bare name: `use dep::__private::fmt;` binds `fmt` to the shipped
+            // `format`, and a re-export carries no arms for `definition` to find.
+            return self.imported_macro_reexport(head, at);
         }
         let krate = self
             .crate_aliases
@@ -9878,6 +9885,22 @@ impl BuiltinExpansion {
             .unwrap_or(head);
         let (_, reexports) = self.foreign_macro_reexports.iter().find(|(name, _)| name == krate)?;
         reexports.iter().find(|(at, _)| *at == inside).map(|(_, name)| name.clone())
+    }
+
+    /// The shipped macro a bare name an import bound expands as: `use
+    /// dep::__private::fmt;` binds `fmt` to `format`. A definition this crate
+    /// writes or exports under that name wins, which is the textual-scope rule
+    /// every other macro lookup here follows.
+    fn imported_macro_reexport(&self, name: &str, at: Span) -> Option<String> {
+        if self.definition(name, at).is_some() || self.root_exports.iter().any(|def| def.name == name) {
+            return None;
+        }
+        let caller = self.context.as_ref()?;
+        self.macro_reexport_imports
+            .iter()
+            .rev()
+            .find(|(bound, _, scope)| bound == name && self.scope_sees(scope, caller))
+            .map(|(_, shipped, _)| shipped.clone())
     }
 
     /// The definition in scope for a call at `at`: the last `macro_rules!` of that
@@ -10293,23 +10316,29 @@ impl BuiltinExpansion {
     /// exports, which is the reading rustc gives it.
     fn bind_imports(&mut self, items: &[ItemTree]) {
         let mut bound = Vec::new();
+        let mut reexported = Vec::new();
         let mut aliases = Vec::new();
         for item in items {
             let ItemData::Use(tree) = &item.data else { continue };
-            self.imported_leaves(&tree.leaves, &mut bound);
+            self.imported_leaves(&tree.leaves, &mut bound, &mut reexported);
             // A glob binds every name the module it names re-exports, and only the
             // ones a `use` outside the module can see: a plain `use mac as other;`
             // is that module's own business.
             let shared = matches!(tree.visibility, Vis::Public | Vis::Crate | Vis::Super | Vis::In(_));
             local_alias_leaves(&tree.leaves, shared, &mut aliases);
         }
-        self.bind_at_module_scope(bound);
+        self.bind_at_module_scope(bound, reexported);
         self.bind_aliases(aliases);
     }
 
     /// The macros one `use` declaration's leaves ask a dependency for: each as the
     /// name the leaf binds and the definition its arms belong to.
-    fn imported_leaves(&mut self, leaves: &[UseLeaf], bound: &mut Vec<(String, macro_rules::Definition)>) {
+    fn imported_leaves(
+        &mut self,
+        leaves: &[UseLeaf],
+        bound: &mut Vec<(String, macro_rules::Definition)>,
+        reexported: &mut Vec<(String, String)>,
+    ) {
         for leaf in leaves {
             let Some(first) = leaf.segments.first() else { continue };
             let krate_name = self
@@ -10318,15 +10347,33 @@ impl BuiltinExpansion {
                 .find(|(bound, _)| bound == first)
                 .map(|(_, krate)| krate.clone())
                 .unwrap_or_else(|| first.clone());
-            let Some((krate, macros)) = self.foreign.iter().find(|(krate, _)| *krate == krate_name) else { continue };
             let rest = &leaf.segments[1..];
+            let Some(last) = rest.last() else { continue };
+            // A path into the dependency's **re-exported** shipped macros: `use
+            // dep::__private::fmt;` binds `fmt` to the shipped macro `format`, and
+            // there are no arms to bind beside it. This is asked before the exported
+            // set, because a crate whose macros are all re-exports of shipped ones
+            // has no `#[macro_export]` name at all and is not in `foreign`.
+            let inside = rest.join("::");
+            let shipped = self
+                .foreign_macro_reexports
+                .iter()
+                .find(|(name, _)| *name == krate_name)
+                .and_then(|(_, paths)| paths.iter().find(|(at, _)| *at == inside))
+                .map(|(_, name)| name.clone());
+            if !leaf.glob {
+                if let Some(shipped) = shipped {
+                    reexported.push((leaf.alias.clone().unwrap_or_else(|| last.clone()), shipped));
+                    continue;
+                }
+            }
+            let Some((krate, macros)) = self.foreign.iter().find(|(krate, _)| *krate == krate_name) else { continue };
             if leaf.glob {
                 if rest.is_empty() {
                     bound.extend(macros.iter().map(|def| (def.name.clone(), def.clone())));
                 }
                 continue;
             }
-            let Some(last) = rest.last() else { continue };
             match macros.iter().find(|def| def.name == *last) {
                 Some(def) => {
                     // The name the import binds, not the name the dependency
@@ -10379,16 +10426,20 @@ impl BuiltinExpansion {
     /// own copies: two modules that both `use dep::shout;` each get their own
     /// binding, because a binding is visible in the module that wrote it and the
     /// later `use` in a *sibling* must not shadow the earlier one.
-    fn bind_at_module_scope(&mut self, bound: Vec<(String, macro_rules::Definition)>) {
-        if bound.is_empty() {
+    fn bind_at_module_scope(&mut self, bound: Vec<(String, macro_rules::Definition)>, reexported: Vec<(String, String)>) {
+        if bound.is_empty() && reexported.is_empty() {
             return;
         }
         let modules = self.module_path();
         let seq = self.position;
+        let scope = MacroScope { modules, seq };
         for (_, def) in bound {
             self.definitions.push(def);
-            self.definition_scopes.push(MacroScope { modules: std::sync::Arc::clone(&modules), seq });
+            self.definition_scopes.push(scope.clone());
             self.definition_imported.push(true);
+        }
+        for (bound_as, shipped) in reexported {
+            self.macro_reexport_imports.push((bound_as, shipped, scope.clone()));
         }
     }
 
@@ -10399,28 +10450,34 @@ impl BuiltinExpansion {
     /// whole block and nothing outside sees it. The binding is pushed under the
     /// scope the block is walked in and popped when the block ends, so a later item
     /// of the same module cannot reach it.
-    fn bind_block_imports(&mut self, body: &BodyTree) -> usize {
-        if self.foreign.is_empty() {
-            return 0;
+    fn bind_block_imports(&mut self, body: &BodyTree) -> (usize, usize) {
+        if self.foreign.is_empty() && self.foreign_macro_reexports.is_empty() {
+            return (0, 0);
         }
         let mut bound = Vec::new();
+        let mut reexported = Vec::new();
         for stmt in &body.stmts {
             if let StmtForm::Use(leaves) = &stmt.form {
-                self.imported_leaves(leaves, &mut bound);
+                self.imported_leaves(leaves, &mut bound, &mut reexported);
             }
         }
-        let Some(scope) = self.context.clone() else { return 0 };
+        let Some(scope) = self.context.clone() else { return (0, 0) };
         let count = bound.len();
+        let reexport_mark = self.macro_reexport_imports.len();
+        for (bound_as, shipped) in reexported {
+            self.macro_reexport_imports.push((bound_as, shipped, scope.clone()));
+        }
         for (_, def) in bound {
             self.definitions.push(def);
             self.definition_scopes.push(scope.clone());
             self.definition_imported.push(true);
         }
-        count
+        (count, reexport_mark)
     }
 
     /// Take back the bindings one block pushed.
-    fn unbind_block_imports(&mut self, count: usize) {
+    fn unbind_block_imports(&mut self, (count, reexport_mark): (usize, usize)) {
+        self.macro_reexport_imports.truncate(reexport_mark);
         if count == 0 {
             return;
         }
@@ -11107,7 +11164,7 @@ impl BuiltinExpansion {
                 // of a shipped macro are the compiler's, so the invocation becomes
                 // the macro's own name and is expanded by it. See
                 // [`BuiltinExpansion::exported_macro_reexport`].
-                let rebinding = self.exported_macro_reexport(path).map(|name| vec![name]);
+                let rebinding = self.exported_macro_reexport(path, expr.span).map(|name| vec![name]);
                 // The rewrite answers with the shipped macro's own name, which is a
                 // bare name however absolute the path that reached it was.
                 let leading_colon = leading_colon && rebinding.is_none();

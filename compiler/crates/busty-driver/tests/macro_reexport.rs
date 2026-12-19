@@ -139,7 +139,10 @@ fn a_macro_reexported_at_the_crate_root_expands_by_path_and_through_a_use() {
 }
 
 /// A re-export that **renamed** the macro records both names: the path a dependent
-/// writes is the alias, and the macro it expands as is the shipped one.
+/// writes is the alias, and the macro it expands as is the shipped one. Both
+/// spellings are pinned — the path, and the `use` a re-export has no arms for —
+/// because the path worked first and the import did not, and half a mechanism
+/// reads as a whole one until someone writes the other spelling.
 #[test]
 fn a_renamed_macro_reexport_expands_as_the_macro_it_renamed() {
     let dir = scratch("aliased");
@@ -149,8 +152,31 @@ fn a_renamed_macro_reexport_expands_as_the_macro_it_renamed() {
         "extern crate alloc;\n\
          pub mod tools {\n    pub use alloc::format as fmt;\n}\n",
     );
-    let out = run_program(&dir, "app", "fn main() { println!(\"{}\", dep::tools::fmt!(\"n={}\", 2)); }\n", &[("dep", &lib)]);
-    assert_eq!(out, "n=2\n", "the alias expands as `format!`");
+    assert_eq!(
+        run_program(&dir, "app", "fn main() { println!(\"{}\", dep::tools::fmt!(\"n={}\", 2)); }\n", &[("dep", &lib)]),
+        "n=2\n",
+        "the alias expands as `format!` by path"
+    );
+    assert_eq!(
+        run_program(
+            &dir,
+            "imported",
+            "use dep::tools::fmt;\nfn main() { println!(\"{}\", fmt!(\"n={}\", 3)); }\n",
+            &[("dep", &lib)]
+        ),
+        "n=3\n",
+        "and through a `use`, which binds a name with no arms of its own"
+    );
+    assert_eq!(
+        run_program(
+            &dir,
+            "imported_as",
+            "use dep::tools::fmt as paste;\nfn main() { println!(\"{}\", paste!(\"n={}\", 4)); }\n",
+            &[("dep", &lib)]
+        ),
+        "n=4\n",
+        "a `use ... as` binds the renamed name to the shipped macro"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
