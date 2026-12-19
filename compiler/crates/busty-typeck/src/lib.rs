@@ -13948,6 +13948,20 @@ self.is_place(base)
         }
         let ty = elem.ty(self.store);
         if self.debug_printable(ty, span)? {
+            // The body the element prints through is the **instantiation**, not
+            // the template: a derived `Debug` for `Pair<T>` is one generic impl,
+            // and MIR names the `fmt` it resolves at the element's own type. The
+            // template's symbol is emitted for nobody, so naming it is
+            // `undefined reference to busty_…` at link — measured on
+            // `println!("{:?}", vec![Pair { .. }])`. Minting it here, where the
+            // checker can, is what MIR then reads back by `(template, args)`.
+            if let Some(debug) = self.res.builtins.debug {
+                if let Some((callee, inst)) = self.res.impl_method_in(self.store, ty, debug, "fmt") {
+                    if !inst.is_empty() {
+                        self.res.instantiate(self.store, callee, &inst);
+                    }
+                }
+            }
             return Ok(());
         }
         let name = self.ty_text(whole);
