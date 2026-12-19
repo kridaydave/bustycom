@@ -13594,6 +13594,42 @@ fn refusal(diags: &mut Diags, span: Span, what: &str) {
     diags.error(Code::UNSUPPORTED, span, format!("{what} is not implemented in this build"));
 }
 
+/// The promises a parameter's own declaration makes: each trait it is bound to,
+/// spelled with the argument list the bound wrote, and each marker bound by name.
+///
+/// This is `Drop`'s question asked of a whole parameter at once — rustc compares
+/// an impl's requirement list with the type declaration's and names the one bound
+/// that differs — so a promise is compared as a *spelling*: `Carrier<u8>` and
+/// `Carrier<u16>` are two promises, and the order they were written in is not a
+/// difference at all.
+///
+/// `?Sized` is left out. It relaxes a bound instead of promising one, and rustc
+/// does not compare it: `struct S<T: ?Sized + Clone>` with
+/// `impl<T: Clone> Drop for S<T>` compiles.
+fn drop_bound_promises(res: &Resolution, store: &Store, param: &GenericParam) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for bound in &param.bounds {
+        let name = res.trait_name(store, *bound);
+        let mut wrote_args = false;
+        for (applied, args) in param.applied.iter().filter(|(applied, _)| applied == bound) {
+            let _ = applied;
+            let spelled: Vec<String> = args.iter().map(|arg| res.ty_name(*arg).to_owned()).collect();
+            out.push(format!("{name}<{}>", spelled.join(", ")));
+            wrote_args = true;
+        }
+        if !wrote_args {
+            out.push(name);
+        }
+    }
+    for marker in &param.markers {
+        if marker.trim_start_matches('?') == "Sized" && marker.starts_with('?') {
+            continue;
+        }
+        out.push(marker.clone());
+    }
+    out
+}
+
 /// The item kind an attribute sits on. `#[repr]` is the one attribute whose answer
 /// depends on it: a struct's layout is the backend's field order, which is C's,
 /// while an enum here is a tag and a payload, which is not any `repr` rustc writes.
@@ -23672,6 +23708,59 @@ fn register_impl(
                     Ty::Adt(def) => def,
                     _ => impl_def,
                 };
+                // rustc's `E0367`, and the `E0277` on its other side: the
+                // destructor runs at every instantiation the type admits, so the
+                // promises this impl makes must be the declaration's, exactly. A
+                // bound the impl wrote and the type did not is `E0367` naming that
+                // bound; a bound the type declares and the impl left out is the
+                // destructor's own unsatisfied obligation. A *tighter* impl is
+                // `E0367` too, and that is the half that is not a matter of taste:
+                // `struct S<T>` with `impl<T: Clone> Drop for S<T>` compiles, and
+                // the destructor then runs at `S<NoClone>`, releasing a value its
+                // body was not written for.
+                //
+                // The declaration's parameters are the *template's*: an impl written
+                // over an instantiation was already stripped of them (`E0366`'s
+                // subject), and comparing against the stripped list would refuse an
+                // impl that writes bounds the template declares.
+                if !params.is_empty() {
+                    let template = res.instantiation_of(head).unwrap_or(head);
+                    let declared = res.params(template).to_vec();
+                    let noun = match res.adt(template).map(|adt| adt.kind) {
+                        Some(busty_store::AdtKind::Enum) => "enum",
+                        Some(busty_store::AdtKind::Union) => "union",
+                        _ => "struct",
+                    };
+                    for (position, param) in params.iter().enumerate() {
+                        let Some(declared) = declared.get(position) else { continue };
+                        if param.is_const || declared.is_const {
+                            continue;
+                        }
+                        let mine = drop_bound_promises(res, store, param);
+                        let theirs = drop_bound_promises(res, store, declared);
+                        let stray = mine.iter().find(|bound| !theirs.contains(bound)).cloned();
+                        if let Some(bound) = stray {
+                            diags.error(
+                                Code::DROP_IMPL_BOUNDS,
+                                param.span,
+                                format!(
+                                    "`Drop` impl requires `{}: {}` but the {noun} it is implemented for does not",
+                                    param.name, bound
+                                ),
+                            );
+                            return;
+                        }
+                        let omitted = theirs.iter().find(|bound| !mine.contains(bound)).cloned();
+                        if let Some(bound) = omitted {
+                            diags.error(
+                                Code::TRAIT_BOUND_NOT_SATISFIED,
+                                tree.self_ty_span,
+                                format!("the trait bound `{}: {}` is not satisfied", param.name, bound),
+                            );
+                            return;
+                        }
+                    }
+                }
                 // The method of *this* impl: two `Drop` impls in one crate are
                 // two bodies, and looking the name up alone would give every type
                 // the first one's glue.

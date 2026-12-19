@@ -65,6 +65,230 @@ fn same_as_rustc(source: &str, name: &str) -> String {
     ours
 }
 
+/// One program's refusal from both compilers: `(ours, theirs)`, with both builds
+/// required to fail. The code is rustc's, so the sentence is rustc's too.
+fn refused_both_ways(source: &str, name: &str) -> (String, String) {
+    let ours = refusal(&bustc(), source, name);
+    let theirs = refusal(Path::new("rustc"), source, name);
+    (ours, theirs)
+}
+
+fn refusal(compiler: &Path, source: &str, name: &str) -> String {
+    let dir = scratch(name);
+    let file = dir.join("main.rs");
+    std::fs::write(&file, source).expect("the program");
+    let out = dir.join("out");
+    std::fs::create_dir_all(&out).expect("an output directory");
+    let built = Command::new(compiler)
+        .args(["--crate-name", "probe", "--edition=2021", "--crate-type", "bin", "--emit=link"])
+        .arg("--out-dir")
+        .arg(&out)
+        .arg(&file)
+        .output()
+        .expect("the compiler runs");
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(!built.status.success(), "{} accepted a program rustc refuses", compiler.display());
+    String::from_utf8_lossy(&built.stderr).into_owned()
+}
+
+/// `E0367` where the impl asks for a bound the type does not declare — the sharp
+/// one, because a value of that type exists and the destructor would run at it.
+#[test]
+fn a_bound_the_type_does_not_declare_is_a_refusal_at_the_impl() {
+    let source = r#"
+struct S<T> {
+    t: T,
+}
+
+impl<T: Clone> Drop for S<T> {
+    fn drop(&mut self) {}
+}
+
+struct NoClone;
+
+fn main() {
+    let _s = S { t: NoClone };
+}
+"#;
+    let (ours, theirs) = refused_both_ways(source, "stray_bound");
+    let sentence = "`Drop` impl requires `T: Clone` but the struct it is implemented for does not";
+    assert!(theirs.contains("error[E0367]"), "rustc's own code\n{theirs}");
+    assert!(ours.contains("error[E0367]"), "the refusal is not rustc's code:\n{ours}");
+    assert!(ours.contains(sentence), "the sentence does not name the stray bound:\n{ours}");
+    assert!(theirs.contains(sentence), "rustc names a different bound than this test pins:\n{theirs}");
+}
+
+/// A *tighter* bound is the same refusal: equality, not a subset.
+#[test]
+fn a_tighter_bound_is_a_refusal_naming_the_bound_the_type_does_not_declare() {
+    let source = r#"
+struct S<T: Clone> {
+    t: T,
+}
+
+impl<T: Clone + Copy> Drop for S<T> {
+    fn drop(&mut self) {}
+}
+
+fn main() {
+    let _s = S { t: 1u8 };
+}
+"#;
+    let (ours, theirs) = refused_both_ways(source, "tighter_bound");
+    assert!(theirs.contains("error[E0367]"), "rustc's own code\n{theirs}");
+    assert!(
+        ours.contains("`Drop` impl requires `T: Copy` but the struct it is implemented for does not"),
+        "the tighter bound is the one to name:\n{ours}"
+    );
+}
+
+/// The other direction: the bound the type declares and the impl left out is the
+/// destructor's own unsatisfied obligation, which rustc reports as `E0277`.
+#[test]
+fn a_bound_the_impl_left_out_is_an_unsatisfied_obligation() {
+    let source = r#"
+struct S<T: Clone> {
+    t: T,
+}
+
+impl<T> Drop for S<T> {
+    fn drop(&mut self) {}
+}
+
+fn main() {
+    let _s = S { t: 1u8 };
+}
+"#;
+    let (ours, theirs) = refused_both_ways(source, "weaker_bound");
+    assert!(theirs.contains("error[E0277]"), "rustc's own code\n{theirs}");
+    assert!(ours.contains("error[E0277]"), "the refusal is not rustc's code:\n{ours}");
+    assert!(ours.contains("the trait bound `T: Clone` is not satisfied"), "the sentence rustc writes:\n{ours}");
+}
+
+/// An enum's name is the noun in the sentence, as rustc's is.
+#[test]
+fn an_enum_is_named_as_an_enum() {
+    let source = r#"
+enum E<T> {
+    A(T),
+    B,
+}
+
+impl<T: Clone> Drop for E<T> {
+    fn drop(&mut self) {}
+}
+
+fn main() {
+    let _e = E::A(1u8);
+}
+"#;
+    let (ours, theirs) = refused_both_ways(source, "enum_bound");
+    assert!(theirs.contains("the enum it is implemented for"), "rustc's own words\n{theirs}");
+    assert!(ours.contains("`Drop` impl requires `T: Clone` but the enum it is implemented for does not"), "{ours}");
+}
+
+/// The rule must not be satisfied by refusing everything. Every spelling a caller
+/// writes of a *conforming* impl compiles, and none of them carries the sentence:
+/// a bound in a `where` clause on either side, bounds written in a different
+/// order, `?Sized`, and an impl that repeats the declaration's bound verbatim.
+#[test]
+fn a_conforming_impl_is_accepted_at_every_spelling() {
+    let cases = [
+        (
+            "inline",
+            r#"
+struct S<T: Tag> {
+    t: T,
+}
+
+impl<T: Tag> Drop for S<T> {
+    fn drop(&mut self) {}
+}
+"#,
+        ),
+        (
+            "where_on_the_impl",
+            r#"
+struct S<T: Tag> {
+    t: T,
+}
+
+impl<T> Drop for S<T>
+where
+    T: Tag,
+{
+    fn drop(&mut self) {}
+}
+"#,
+        ),
+        (
+            "where_on_the_type",
+            r#"
+struct S<T>
+where
+    T: Tag,
+{
+    t: T,
+}
+
+impl<T: Tag> Drop for S<T> {
+    fn drop(&mut self) {}
+}
+"#,
+        ),
+        (
+            "order_and_two_bounds",
+            r#"
+struct S<T: Tag + Named> {
+    t: T,
+}
+
+impl<T: Named + Tag> Drop for S<T> {
+    fn drop(&mut self) {}
+}
+"#,
+        ),
+        (
+            "relaxed_sized",
+            r#"
+struct S<T: ?Sized + Tag> {
+    t: *const T,
+}
+
+impl<T: Tag> Drop for S<T> {
+    fn drop(&mut self) {}
+}
+"#,
+        ),
+    ];
+    for (name, body) in cases {
+        let source = format!(
+            r#"
+trait Tag {{
+    fn tag(&self) -> i64;
+}}
+
+trait Named {{
+    fn name(&self) -> i64;
+}}
+
+{body}
+
+fn main() {{
+    println!("ok");
+}}
+"#
+        );
+        let (ours, stderr, our_code) = build_and_run(&bustc(), &source, &format!("conforming_{name}"));
+        assert!(
+            !stderr.contains("E0367"),
+            "`{name}` is a conforming impl and was refused as E0367:\n{stderr}"
+        );
+        assert_eq!(our_code, 0, "`{name}` did not build:\n{stderr}");
+        assert_eq!(ours, "ok\n");
+    }
+}
+
 /// The bound, the parameter's use in the body, and the two scopes a caller writes:
 /// a local dropped at the end of `main`, and one a block drops early.
 const WRAPS: &str = r#"
