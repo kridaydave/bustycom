@@ -324,6 +324,33 @@ def exe_link(pid: int) -> str:
         return ""
 
 
+def program_name(pid: int) -> str:
+    """The basename of a process's image, falling back to its `comm`.
+
+    `/proc/<pid>/exe` names the whole path and is what a reader compares against;
+    `comm` is the kernel's 15-byte truncation of it (`busty-asm-helper` reads
+    `busty-asm-helpe`), so it is the fallback for a process whose image has already
+    been replaced or removed, not the first choice. Empty when neither can be read.
+    """
+    link = exe_link(pid).removesuffix(DELETED)
+    if link:
+        return os.path.basename(link)
+    try:
+        with open(f"/proc/{pid}/comm") as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+def cmdline(pid: int) -> list:
+    """A process's argv as a list of strings, or [] when it cannot be read."""
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as f:
+            return [w.decode("utf-8", "replace") for w in f.read().split(b"\0") if w]
+    except OSError:
+        return []
+
+
 def _same_program(link: str, expect: str) -> bool:
     if not link or not expect:
         return False
@@ -637,6 +664,19 @@ class TreeSampler(threading.Thread):
         # process too short to poll; a transient empty read is not a denial.
         self.pss_denied = 0
         self.series = []
+        # Every process this tree ever held, by the basename of its image, and the
+        # name of the one holding the peak. A peak that includes a child is a cost
+        # the compiler caused, and a number cannot say whether that child was the
+        # host's linker or a helper the compiler spawned to move work out of its own
+        # address space -- so the identity is kept beside the kB and the gate reads it.
+        self.child_names = set()
+        self.peak_name = None
+        # The root's own image and argv, read once: `Command::new` forks and *then*
+        # execs, so a child caught in that window still looks exactly like the parent,
+        # and a bar that charged it would charge every rung that links for the
+        # `cc` it had not become yet. A descendant with the parent's image *and* the
+        # parent's argv is that fork; one with a different argv is a real re-exec.
+        self._root_image = None
         self.stop = threading.Event()
         # `_started` belongs to threading.Thread; this clock is ours.
         self._t0 = time.perf_counter()
@@ -655,6 +695,16 @@ class TreeSampler(threading.Thread):
                 self.peak = rss
                 self.peak_at_s = round(at, 4)
                 self.peak_pid = self._heaviest(self.pid)
+                self.peak_name = program_name(self.peak_pid)
+                # Only on a new high-water mark, so the walk's cost lands on the
+                # reading it explains rather than on every poll: a tree is a handful
+                # of processes and a compile crosses hundreds of marks, not millions.
+                for child in self._descendants(self.pid):
+                    if self._is_fork_of_root(child):
+                        continue
+                    name = program_name(child)
+                    if name:
+                        self.child_names.add(name)
             if pss:
                 self.pss_seen = True
                 self.pss_samples += 1
@@ -663,6 +713,33 @@ class TreeSampler(threading.Thread):
                 self.series.append((round(at, 4), rss, pss))
             fast = at < self.FAST_WINDOW_S
             self.stop.wait(self.FAST_INTERVAL_S if fast else self.interval_s)
+
+    def _is_fork_of_root(self, pid: int) -> bool:
+        """Whether this descendant is the root before its own `execve`, not a program.
+
+        `fork` copies the image and the argv; `execve` replaces both. A process that
+        still matches the root on *both* has not become anything yet.
+        """
+        if self._root_image is None:
+            self._root_image = (exe_link(self.pid).removesuffix(DELETED), cmdline(self.pid))
+        exe, argv = self._root_image
+        if not exe or not argv:
+            return False
+        if exe_link(pid).removesuffix(DELETED) != exe:
+            return False
+        return cmdline(pid) == argv
+
+    def _descendants(self, root_pid: int) -> list:
+        """Every live descendant of `root_pid`, the root excluded."""
+        found, seen, stack = [], set(), list(children(root_pid))
+        while stack:
+            pid = stack.pop()
+            if pid in seen:
+                continue
+            seen.add(pid)
+            found.append(pid)
+            stack.extend(children(pid))
+        return found
 
     def _heaviest(self, root_pid: int) -> int:
         """The pid inside the tree holding the most, so a peak names its owner."""

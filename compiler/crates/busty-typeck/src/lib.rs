@@ -42,7 +42,8 @@ use busty_store::{
 };
 use busty_syntax::{
     AssignExpr, ArmTree, BinOp, BodyTree, CallExpr, CallValueExpr, CastExpr, ClosureExpr, DynBound, ExprKind, ExprTree, FieldExpr, FmtExpr,
-    FmtKind, FmtPiece, FmtSpec, FmtTarget, ForExpr, IfExpr, LetPatStmt, LetStmt, LoopExpr, MacroExpr, MatchExpr,
+    FmtAlign, FmtKind, FmtPiece, FmtSign, FmtSpec, FmtTarget, ForExpr, IfExpr, LetPatStmt, LetStmt, LoopExpr, MacroExpr,
+    MatchExpr,
     MethodCallExpr, PatTree, PlaceTree,
     PathExpr, QualifiedPathExpr, SliceRest, StmtForm, StmtTree, StructLitExpr, TySrc, UnOp, Vis, WhileExpr,
 };
@@ -4513,6 +4514,13 @@ struct Checker<'a> {
     /// refused for that reason is a refusal by name rather than a mismatch between
     /// two `{generic}` spellings (BUST-807).
     out_of_frame_join: bool,
+    /// The widths a `parse` opened with nothing naming the target. Their cell is
+    /// an integer variable, because that is the answer when the place the value
+    /// goes wants an integer and nothing else — but the place may want any
+    /// `FromStr` type at all, so a unification against one settles the width on
+    /// it instead of refusing, and the body's finalisation turns the node into
+    /// that type's own `from_str` call.
+    deferred_parse: Vec<u32>,
     /// The subset of [`Self::generic`] opened by a `None` written with nothing to
     /// expect, so the E0282 a body that never settles one gets names `None`'s
     /// payload rather than an undetermined call argument.
@@ -5500,6 +5508,7 @@ impl<'a> Checker<'a> {
             use_scopes: Vec::new(),
             block_scopes: Vec::new(),
             item_views: Vec::new(),
+            deferred_parse: Vec::new(),
             deferred_none: Vec::new(),
             deferred_vec: Vec::new(),
             deferred_map: Vec::new(),
@@ -6733,6 +6742,22 @@ impl<'a> Checker<'a> {
             // variables are appended after its creating body's, so the creator can
             // only write into the lower one: keeping the higher index would lose a
             // type the creator settles later (`let h = || 7; let x: i64 = h();`).
+            // A `parse` whose target nothing has named reads its width off the
+            // place the value goes, and that place may want a type that is not an
+            // integer at all: `let n: Num = s.parse().unwrap()` settles the width
+            // on `Num`, and the body's finalisation turns the node into `Num`'s
+            // own `FromStr` call, and a float the prelude's decimal routine. Every
+            // other answer — an integer, another open variable, anything a caller
+            // wrote — keeps the arms below.
+            (Ty::IntVar(i), other) | (other, Ty::IntVar(i))
+                if self.deferred_parse.contains(&i)
+                    && !matches!(other, Ty::Int(_) | Ty::IntVar(_) | Ty::FloatVar(_) | Ty::GenVar(_) | Ty::Param(_)) =>
+            {
+                if let Some(cell) = self.vars.get_mut(i as usize) {
+                    cell.bound = Some(other);
+                }
+                Some(other)
+            }
             (Ty::IntVar(i), Ty::IntVar(j)) => match i == j {
                 true => Some(a),
                 false => {
@@ -13061,6 +13086,26 @@ self.is_place(base)
         if matches!(&part, TFmtPart::Char { .. }) {
             return Ok(vec![part]);
         }
+        // A radix type character with no padding of its own — `{:x}`, `{:X}`,
+        // `{:o}`, `{:b}`, and each under `#` — over a type whose own impl writes
+        // the digits. Nothing is carried: the digits are that body's, and the `#`
+        // flag is the sink's (`TFmtPart::SetAlt`), so the body reads
+        // `alternate()` exactly as rustc's does and prefixes its own digits with
+        // `0x`/`0o`/`0b`. A width, a fill or a precision is still refused below,
+        // because rustc pads *through* that body and this build cannot.
+        if matches!(spec.kind, FmtKind::LowerHex | FmtKind::UpperHex | FmtKind::Octal | FmtKind::Binary)
+            && !spec.debug
+            && spec.width == -1
+            && spec.precision == -1
+            && spec.fill == b' '
+            && spec.align == FmtAlign::None
+            && spec.sign == FmtSign::None
+            && !spec.zero
+            && !spec.exp
+            && matches!(&part, TFmtPart::Call { .. } | TFmtPart::Dyn { .. })
+        {
+            return Ok(vec![part]);
+        }
         let wrapped = match &part {
             TFmtPart::Int { .. }
             | TFmtPart::Bool(_)
@@ -13077,7 +13122,11 @@ self.is_place(base)
                 TFmtPart::Char { expr: expr.clone(), spec: *spec }
             }
             TFmtPart::Call { .. } | TFmtPart::Dyn { .. } => {
-                refusal(self.diags, span, "a width or precision on a type's own `Display`/`Debug` impl");
+                refusal(
+                    self.diags,
+                    span,
+                    &format!("a width or precision on a type's own `{}` impl", trait_name(required_trait(spec))),
+                );
                 return Err(());
             }
             _ => {
@@ -13217,11 +13266,41 @@ self.is_place(base)
         Err(())
     }
 
+    /// The `core::fmt` trait a placeholder's type character names, as the def an
+    /// `impl` row hangs from. `None` for a kind this build has no trait for: an
+    /// exponent form (nothing here declares one), and a radix trait in a crate
+    /// that never named one — the floor splices those four on demand, so a crate
+    /// with no `LowerHex` in its source has no row to reach.
+    fn fmt_trait(&self, kind: FmtKind) -> Option<DefId> {
+        let builtins = &self.res.builtins;
+        match kind {
+            FmtKind::Display => builtins.display,
+            FmtKind::Debug => builtins.debug,
+            FmtKind::Octal => builtins.octal,
+            FmtKind::LowerHex => builtins.lower_hex,
+            FmtKind::UpperHex => builtins.upper_hex,
+            FmtKind::Binary => builtins.binary,
+            FmtKind::LowerExp | FmtKind::UpperExp => None,
+        }
+    }
+
+    /// rustc's answer for a placeholder whose type character names a trait the
+    /// value has no impl of: `the trait bound `W: LowerHex` is not satisfied`.
+    fn missing_fmt_trait(&mut self, kind: FmtKind, ty: Ty, span: Span) {
+        let name = self.ty_text(ty);
+        self.diags.error(
+            Code::TRAIT_NOT_IMPLEMENTED,
+            span,
+            format!("the trait bound `{name}: {}` is not satisfied", trait_name(kind)),
+        );
+    }
+
     /// The parts one formatting argument becomes. A tuple is several: its
     /// parentheses and one part per element, which is what rustc's builtin
     /// `Debug` for a tuple writes.
-    fn fmt_parts(&mut self, arg: TExpr, ty: Ty, debug: bool, span: Span) -> Result<Vec<TFmtPart>, ()> {
+    fn fmt_parts(&mut self, arg: TExpr, ty: Ty, kind: FmtKind, span: Span) -> Result<Vec<TFmtPart>, ()> {
         let builtins = self.res.builtins.clone();
+        let debug = matches!(kind, FmtKind::Debug);
         let mut out: Vec<TFmtPart> = Vec::new();
     // An element read through an address (`v[0]`, `for x in &v`) that is itself a
     // container: formatting it reads the inner vector through its three words in
@@ -13259,7 +13338,7 @@ self.is_place(base)
         };
         let pointee = self.representative(pointee);
         let deref = TExpr { ty: pointee, span, kind: TExprKind::Deref(Box::new(arg)) };
-        return self.fmt_parts(deref, pointee, debug, span);
+        return self.fmt_parts(deref, pointee, kind, span);
     }
     // `Box<str>` formats as the text it owns, the same forwarding a `Box<T>` does
     // one arm up: the box's two words are the text view's, so the value is read as
@@ -13326,7 +13405,48 @@ self.is_place(base)
             out.push(part);
             return Ok(out);
         }
-        return self.fmt_parts(inner, pointee_ty, debug, span);
+        return self.fmt_parts(inner, pointee_ty, kind, span);
+    }
+    // A radix type character names one of `core::fmt`'s four digit traits, and
+    // only an integer's digits are this build's own: every other subject's are
+    // its `Octal`/`LowerHex`/`UpperHex`/`Binary` body's, reached as an ordinary
+    // call the way a `Display` impl is. `quote`'s `IdentFragmentAdapter` is a
+    // forwarding `impl<T: IdentFragment + LowerHex> LowerHex` over a newtype, and
+    // the two halves of it — the wrapper's digits and the wrapper's-outside
+    // `{:x}` — are read by the same table a `Debug` derive already is.
+    //
+    // The `#` flag needs nothing here: it is the argument's, set on the sink
+    // before the parts (`TFmtPart::SetAlt`), so the body reads `alternate()` as
+    // rustc's does. A width is the spec's and is refused below, because rustc
+    // pads through the body.
+    if matches!(kind, FmtKind::LowerHex | FmtKind::UpperHex | FmtKind::Octal | FmtKind::Binary)
+        && !matches!(self.representative(ty), Ty::Int(_) | Ty::IntVar(_))
+    {
+        let Some(trait_def) = self.fmt_trait(kind) else {
+            self.missing_fmt_trait(kind, ty, arg.span);
+            return Err(());
+        };
+        let ret = self
+            .res
+            .trait_of(trait_def)
+            .and_then(|decl| decl.methods.iter().find(|method| method.name == "fmt"))
+            .map(|method| method.ret)
+            .unwrap_or(Ty::Unit);
+        if let Ty::Dyn { def: object, .. } = self.representative(ty) {
+            if let Some((slot, index)) = self.res.vtable_slot_of(object, trait_def, "fmt") {
+                if let Some(method) = self.res.trait_method(trait_def, index).cloned() {
+                    let sig = self.store.intern_fn_ptr(FnSig { unsafety: false, params: method.params.clone(), ret: method.ret });
+                    return Ok(vec![TFmtPart::Dyn { slot, sig, expr: Box::new(arg), ret: method.ret }]);
+                }
+            }
+        }
+        match self.res.impl_method(ty, trait_def, "fmt") {
+            Some((callee, inst)) => return Ok(vec![TFmtPart::Call { callee, inst, expr: Box::new(arg), ret }]),
+            None => {
+                self.missing_fmt_trait(kind, ty, arg.span);
+                return Err(());
+            }
+        }
     }
     let part = match ty {
         // A tuple's `{:?}` is its elements between parentheses, which is rustc's
@@ -13707,7 +13827,7 @@ self.is_place(base)
                 span,
                 kind: TExprKind::ReadField { base: Box::new(arg.clone()), deref: false, index: at as u32 },
             };
-            out.extend(self.fmt_parts(element, *member, true, span)?);
+            out.extend(self.fmt_parts(element, *member, FmtKind::Debug, span)?);
         }
         out.push(TFmtPart::TupleClose { len: members.len() });
         Ok(out)
@@ -18629,11 +18749,12 @@ self.is_place(base)
         rest: &[ExprTree],
         span: Span,
     ) -> Result<Option<TExpr>, ()> {
-        let debug = match (trait_name, item) {
-            ("Display", "fmt") => false,
-            ("Debug", "fmt") => true,
+        let fmt_kind = match (trait_name, item) {
+            ("Display", "fmt") => FmtKind::Display,
+            ("Debug", "fmt") => FmtKind::Debug,
             _ => return Ok(None),
         };
+        let debug = matches!(fmt_kind, FmtKind::Debug);
         // `String` is a subject like `str` is: `quote`'s `IdentFragment` forwards
         // it to `Display::fmt` (`ident_fragment.rs:88`), and the rendering reads the
         // value's buffer without moving it — the same read `{}` of a `String` makes.
@@ -18702,7 +18823,7 @@ self.is_place(base)
                 }
             }
         };
-        let parts = self.fmt_parts(value, subject, debug, span)?;
+        let parts = self.fmt_parts(value, subject, fmt_kind, span)?;
         Ok(Some(TExpr {
             ty: Ty::Adt(result),
             span,
@@ -20186,17 +20307,28 @@ self.is_place(base)
             return Ok(());
         }
         for (param, arg) in method.own_params().iter().zip(settled.iter()) {
-            for bound in &param.bounds {
-                if !self.res.bounds_hold(self.store, std::slice::from_ref(param), &[*arg]) {
-                    let trait_name = self.res.trait_name(self.store, *bound);
-                    self.diags.error(
-                        Code::TRAIT_NOT_IMPLEMENTED,
-                        span,
-                        format!("the trait bound `{}: {trait_name}` is not satisfied", self.shown(*arg)),
-                    );
-                    return Err(());
+            if self.res.bounds_hold(self.store, std::slice::from_ref(param), &[*arg]) {
+                continue;
+            }
+            // The bound that failed is the one the sentence names, with the
+            // arguments it was written at: `U: Into<B>` read as the bare `Into`
+            // sends the reader to look for a trait with no target, which is the
+            // one thing the program's own declaration does not say.
+            let mut named = None;
+            for (bound, bound_args) in self.res.param_bounds(param) {
+                if !self.res.bound_holds_in_with(&self.store, *arg, bound, bound_args, &settled) {
+                    named = Some(self.res.bound_name(bound, bound_args, &method.own_params()));
+                    break;
                 }
             }
+            let trait_name = named.or_else(|| param.bounds.first().map(|bound| self.res.trait_name(self.store, *bound)));
+            let Some(trait_name) = trait_name else { continue };
+            self.diags.error(
+                Code::TRAIT_NOT_IMPLEMENTED,
+                span,
+                format!("the trait bound `{}: {trait_name}` is not satisfied", self.shown(*arg)),
+            );
+            return Err(());
         }
         Ok(())
     }
@@ -23370,11 +23502,23 @@ self.is_place(base)
                     }
                     // The width is what the expectation asks for: `…parse().ok()`
                     // returned as an `Option<u32>` is a `u32`. Nothing here names a
-                    // width, and nothing but an integer can be one, so the variable
-                    // stays open until the expectation binds it. `fresh_var` pushes
-                    // the cell it answers, so its index is the width to watch.
+                    // width, so the variable stays open until the expectation
+                    // binds it. `fresh_var` pushes the cell it answers, so its
+                    // index is the width to watch.
                     let width = self.vars.len() as u32;
                     let payload = self.fresh_var(false);
+                    // Nothing here names the target and no type argument writes
+                    // one: `let n: Num = s.parse().unwrap()` writes the type on
+                    // the *accessor*, so it reaches this width only after `unwrap`
+                    // has handed the payload back, and a place that wants a type
+                    // which is not an integer has to be able to settle it on that
+                    // one. The cell stays an integer variable — a place that names
+                    // no type at all is the integer fallback rustc has no answer
+                    // for either — and `Finalize` turns a width settled on
+                    // anything else into that type's own `FromStr` call.
+                    if named.is_none() && type_args.is_empty() {
+                        self.deferred_parse.push(width);
+                    }
                     // A turbofish names the width instead of leaving it to the
                     // place the result goes: `"12".parse::<u128>()`. The written
                     // type has to be an integer, because that is what a width is.
@@ -28775,11 +28919,21 @@ self.is_place(base)
         // i64` is a program at all. Two bounds naming different targets is
         // rustc's `E0282`, never a pick — the value would otherwise convert to
         // whichever bound was met first.
+        // A position that names a type settles the target. One that is still an
+        // inference variable names nothing: rustc reads the target from the
+        // receiver's own bound, because a call whose argument is written
+        // `append(token.into())` gives the argument the callee's open parameter,
+        // and the only `Into` in scope is the one the receiver's declaration
+        // promised. The variable stays the target when no bound names one, which
+        // is the position's own question to answer.
         let target = match expected.map(|ty| self.representative(ty)) {
-            Some(target) => target,
-            None => match self.into_bound_target(receiver, span)? {
+            Some(target) if !mentions_open(target, self.store, 0) => target,
+            settled => match self.into_bound_target(receiver, span)? {
                 Some(target) => target,
-                None => return Ok(None),
+                None => match settled {
+                    Some(target) => target,
+                    None => return Ok(None),
+                },
             },
         };
         let receiver_expr = self.check_expr(receiver, None)?;
@@ -29605,7 +29759,7 @@ self.is_place(base)
         if !scalar && self.res.impl_method(base_ty, display_def, "fmt").is_none() {
             return Ok(None);
         }
-        let parts = self.fmt_parts(receiver_expr, recv_ty, false, span)?;
+        let parts = self.fmt_parts(receiver_expr, recv_ty, FmtKind::Display, span)?;
         Ok(Some(TExpr {
             ty: Ty::String,
             span,
@@ -34006,6 +34160,7 @@ self.is_place(base)
             dyn_branch: false,
             probing_candidates: false,
             bytes_view_param: false,
+            deferred_parse: Vec::new(),
             deferred_none: Vec::new(),
             deferred_vec: Vec::new(),
             deferred_map: Vec::new(),
@@ -34209,6 +34364,7 @@ self.is_place(base)
         let generic = std::mem::take(&mut sub.generic);
         // A `None` the closure's body opened is one the creating body finalises:
         // one index space, and one body's E0282 text.
+        self.deferred_parse.extend_from_slice(&sub.deferred_parse);
         self.deferred_none.extend_from_slice(&sub.deferred_none);
         self.deferred_vec.extend_from_slice(&sub.deferred_vec);
         self.deferred_map.extend_from_slice(&sub.deferred_map);
@@ -45942,7 +46098,7 @@ self.function_item_of(segments)
                                 }
                                 _ => arg,
                             };
-                            let made = self.fmt_parts(arg, ty, *debug, span)?;
+                            let made = self.fmt_parts(arg, ty, required_trait(spec), span)?;
                             let made = self.spec_parts(spec, made, ty, span)?;
                             parts.push(TFmtPart::SetAlt(spec.alt));
                             parts.extend(made);
@@ -47729,8 +47885,103 @@ impl Finalize<'_> {
             || self.static_locals.get(index).copied().unwrap_or(false)
     }
 
+    /// `s.parse()` where nothing wrote the target: `let n: Num = s.parse().unwrap()`
+    /// writes the type on the *accessor*, so it settles the width the check left
+    /// open only after `unwrap` has handed the payload back. An integer there is
+    /// the width path the node already is; any other type is that type's own
+    /// `FromStr` impl, and the node becomes the call the named-target path builds.
+    /// A width nothing settled is left to the E0284 the walk reports below, and a
+    /// `FromStr` lookup that finds nothing is rustc's `E0277`.
+    fn settle_str_parse(&mut self, expr: &mut TExpr) {
+        let TExprKind::StrParse { width, .. } = expr.kind else { return };
+        let Some(bound) = self.vars.get(width as usize).and_then(|cell| cell.bound) else { return };
+        let settled = resolve_ty(&mut *self.store, &mut *self.res, bound, self.vars, self.generic);
+        let Some(prelude) = self.store.prelude else { return };
+        if matches!(settled, Ty::Int(_) | Ty::IntVar(_) | Ty::FloatVar(_) | Ty::GenVar(_) | Ty::Param(_)) {
+            return;
+        }
+        // A float parses through the prelude's own decimal-to-binary routine,
+        // told which width to round into, exactly as the named-target path does.
+        if let Ty::Float(float) = settled {
+            let body = prelude.parse_float[float.parse_slot()];
+            if body == 0 {
+                self.diags.error(
+                    Code::UNSUPPORTED,
+                    expr.span,
+                    format!("`{}::parse`, whose body the prelude did not register", float.name()),
+                );
+                self.ok = false;
+                return;
+            }
+            let answer = self.res.app(prelude.result, vec![settled, Ty::Adt(prelude.parse_float_error)]);
+            let TExprKind::StrParse { value, .. } = std::mem::replace(&mut expr.kind, TExprKind::Unit) else {
+                return;
+            };
+            expr.kind = TExprKind::Call { callee: body, inst: Vec::new(), args: vec![*value] };
+            expr.ty = answer;
+            return;
+        }
+        let Some(trait_def) = prelude.from_str else { return };
+        let name = self.res.trait_of(trait_def).map_or("FromStr", |decl| decl.name.as_str()).to_owned();
+        let shown = self.res.ty_name(settled);
+        let found = self
+            .res
+            .candidates(settled, "from_str")
+            .into_iter()
+            .find(|method| method.trait_def == Some(trait_def) && method.receiver.is_none());
+        let found = match found {
+            None => {
+                self.diags.error(
+                    Code::TRAIT_NOT_IMPLEMENTED,
+                    expr.span,
+                    format!("the trait bound `{shown}: {name}` is not satisfied: nothing here turns text into a `{shown}`"),
+                );
+                self.ok = false;
+                return;
+            }
+            // A generic impl's arguments come from a candidate test against this
+            // body's own variables, which the check has already left; the
+            // inferred form answers an impl whose header writes no parameter.
+            Some(found) if !found.own_params().is_empty() || found.impl_params().len() > 1 => {
+                self.diags.error(
+                    Code::TRAIT_NOT_IMPLEMENTED,
+                    expr.span,
+                    format!("this build reads `parse` through a `{name}` impl whose header declares no parameter, and the impl for `{shown}` declares one"),
+                );
+                self.ok = false;
+                return;
+            }
+            Some(found) => found,
+        };
+        let inst: Vec<Ty> = match found.impl_params().len() {
+            0 => Vec::new(),
+            _ => vec![settled],
+        };
+        let Some(param) = found.sig.params.first().copied() else { return };
+        let param = self.res.subst_shape(&mut *self.store, param, &inst);
+        let ret = self.res.subst_shape(&mut *self.store, found.sig.ret, &inst);
+        let TExprKind::StrParse { value, .. } = std::mem::replace(&mut expr.kind, TExprKind::Unit) else {
+            return;
+        };
+        // `parse` is `str`'s own method and the check coerced the receiver to
+        // the `&str` the trait declares, so the call takes it as written.
+        if value.ty != param {
+            let wanted = self.res.ty_name(param);
+            self.diags.error(
+                Code::TRAIT_NOT_IMPLEMENTED,
+                expr.span,
+                format!("the `{name}` impl for `{shown}` declares `from_str` with a `{wanted}` parameter, and this build's `parse` hands it a `&str`"),
+            );
+            self.ok = false;
+            return;
+        }
+        expr.kind = TExprKind::Call { callee: found.def, inst, args: vec![*value] };
+        expr.ty = ret;
+    }
+
     fn expr(&mut self, expr: &mut TExpr, negated_literal: bool) {
         self.span = expr.span;
+        self.settle_str_parse(expr);
         expr.ty = self.resolve(expr.ty);
         // An array is a length, not a list: a repeat's count is held to
         // `MAX_REPEAT_LEN` where it is read and a written length to `MAX_ARRAY_LEN`

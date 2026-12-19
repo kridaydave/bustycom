@@ -281,6 +281,11 @@ def run(cmd, cwd=".", env=None, timeout=900, monitor_tree=False, stdin_text="",
         floor = hwm.peak if hwm.samples else maxrss
         rec["rss_gap"] = smp.gap(tree_rss, floor)
         rec["rss_gap_basis"] = "process_hwm_kb" if hwm.samples else "maxrss_kb"
+        # Which programs the tree held, so the tree peak's extra kB can be attributed
+        # to the host's linker or to a helper the compiler spawned itself. A peak with
+        # no name beside it is a cost nobody can charge to an owner.
+        rec["tree_child_names"] = sorted(sampler.child_names)
+        rec["tree_peak_name"] = sampler.peak_name
         if series_path:
             try:
                 sampler.write_series(series_path)
