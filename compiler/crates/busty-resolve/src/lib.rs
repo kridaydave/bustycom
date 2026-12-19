@@ -1518,6 +1518,18 @@ pub struct Resolution {
     /// crate: a call to one is refused by name, because the method it would run
     /// belongs to an impl in the crate that wrote it.
     pub foreign_methods: Vec<(DefId, String, String)>,
+    /// A dependency's generic functions, by def: the path a dependent spells
+    /// (`libra::ident`) and the number of type parameters it declares.
+    ///
+    /// Their parameter lists are registered, so arity is checked as rustc checks
+    /// it; what cannot be done is *instantiate* one, because the image carries no
+    /// body for a generic item and this compilation would have nothing to compile
+    /// for the arguments. [`Resolution::instantiate`] refuses a def in this table,
+    /// and the refusal is a sentence naming the item and its parameter count — the
+    /// alternative, which this build shipped until `BUSTYMETA16`, was the argument
+    /// meeting the callee's `{type parameter}` as `E0308`, a mismatch the program
+    /// never wrote.
+    pub uninstantiable_fns: HashMap<DefId, (String, usize)>,
     /// The items of the shipped `core::fmt` floor, for the formatting dispatch.
     pub builtins: Builtins,
     /// The crate's `fn main`, when it has one.
@@ -7665,6 +7677,15 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
 
     fn instantiate_uncached(&mut self, store: &mut Store, template: DefId, args: &[Ty], chain: Vec<DefId>) -> Option<DefId> {
         let row = store.defs.get(template as usize)?.clone();
+        // A dependency's generic function cannot be instantiated here: its body
+        // belongs to the crate that compiled it, and this build's image carries no
+        // body for a generic item, so a clone def would have nothing to compile.
+        // Refused at the one door every route to an instantiation opens through,
+        // and the report below names the item and its parameters instead of letting
+        // the caller's argument meet the callee's `{type parameter}`.
+        if self.uninstantiable_fns.contains_key(&template) {
+            return None;
+        }
         let clone = match row.kind {
             def_kind::FN | def_kind::METHOD => {
                 let sig = self.sig(template)?.clone();
@@ -9448,6 +9469,44 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
                 imported: false,
                 owner: None,
             });
+            // The declaration's own parameters, so a dependent is held to rustc's
+            // arity: `dep::ident::<u8, u16>` is two arguments because the library
+            // declared two, and a call with fewer is `E0107` naming the number
+            // rather than a type error. The names are the positions' own, as a
+            // foreign type's are — a parameter's bounds are not in the image, so a
+            // bound a use breaks is not checked here.
+            //
+            // What the list does **not** buy is the right to instantiate: this
+            // build's image carries no body for a generic item, so an instantiation
+            // of one could not be compiled in this crate. The def is remembered
+            // beside its count, and [`Resolution::instantiate`] refuses it — the
+            // call is then refused by name and by parameter instead of meeting its
+            // own type parameter as the argument's expected type.
+            if !function.type_params.is_empty() {
+                let mut params = Vec::with_capacity(function.type_params.len());
+                for (at, default) in function.type_params.iter().enumerate() {
+                    let default = default.as_ref().and_then(|ty| resolve_meta_ty(store, res, ty, &adts, &mut opaques));
+                    params.push(GenericParam {
+                        name: format!("P{at}"),
+                        bounds: Vec::new(),
+                        markers: Vec::new(),
+                        call: None,
+                        assoc: Vec::new(),
+                        applied: Vec::new(),
+                        higher_ranked: Vec::new(),
+                        subject: Vec::new(),
+                        is_const: false,
+                        const_ty: None,
+                        default,
+                        span: Span::DUMMY,
+                    });
+                }
+                res.uninstantiable_fns.insert(
+                    def,
+                    (format!("{}::{}", krate.name, function.path), function.type_params.len()),
+                );
+                res.push_params(def, params);
+            }
             // A signature that names the floor's `Result` is settled after the
             // floor's declaration exists: until then the type it names has no
             // parameters to instantiate, and an instantiation would answer the
@@ -12939,6 +12998,7 @@ pub fn register(
     let mut res = Resolution {
         assoc_decl_bounds: Vec::new(),
         builtins: Builtins::default(),
+        uninstantiable_fns: HashMap::new(),
         nested: HashMap::new(),
         block_scoped: HashMap::new(),
         block_imports: Vec::new(),
@@ -18242,6 +18302,21 @@ pub fn report_instantiation_failure(
         return;
     }
     res.reported_instantiation = Some(template);
+    // A dependency's generic function: the item exists, its arity is known, and
+    // what is missing is a body. Said by name and by parameter, because the
+    // sentence this used to be — the argument meeting the callee's `{type
+    // parameter}` as `E0308` — read as a mismatch in the program the user wrote.
+    if let Some((path, count)) = res.uninstantiable_fns.get(&template).cloned() {
+        diags.error(
+            Code::UNSUPPORTED,
+            span,
+            format!(
+                "`{path}` is a generic function of a dependency: it declares {count} type parameter{}, and this build's metadata carries no body for a dependency's generic item, so a dependent cannot instantiate it",
+                if count == 1 { "" } else { "s" },
+            ),
+        );
+        return;
+    }
     if let Some(stuck) = res.stuck_projection.take() {
 // Unreachable from a program, and kept as a guard. Every route to a
 // projection that survives substitution either fails the template's bound

@@ -15,12 +15,12 @@ format to be useful: cargo hands the dependent the artifact the first invocation
 wrote, so this compiler writes its own image beside that artifact and reads it
 back.
 
-The image is `BUSTYMETA15`, line-oriented text. Text because a reader has to be
+The image is `BUSTYMETA16`, line-oriented text. Text because a reader has to be
 readable when it goes wrong: a build that cannot read a dependency names the
 record it stopped at, and a byte dump names nothing.
 
 ```
-BUSTYMETA15
+BUSTYMETA16
 crate	helper
 fn	poke	busty_helper_<hash>_1425		i64	unsafe
 method	Point	new	busty_helper_<hash>_1427	-	i64,i64	Point	safe
@@ -68,8 +68,33 @@ whole type out of the image: a dependent could have written that name, and
 answering it with a shape that has no name would be an answer to something else.
 
 Each `fn` record is the path a dependent spells, the **symbol** the dependency
-exported, the registered signature, and whether the declaration was written
-`unsafe` (`safe` or `unsafe`, last and never empty). The safety is the dependent's
+exported, the declaration's **type parameters** (since `BUSTYMETA16`), the
+registered signature, and whether the declaration was written
+`unsafe` (`safe` or `unsafe`, last and never empty).
+
+The parameters are one field, `|`-joined, `-` for one that declares no default and
+the default's own spelling for one that does — the shape a `struct` and a `trait`
+record already carry — and a function with none writes it empty:
+
+```
+fn	ident	busty_libra_<hash>_189	-	param:0	param:0	safe
+fn	only_first	busty_libra_<hash>_190	-|-	param:0	param:0	safe
+```
+
+That field is the only place a generic function differs from a concrete one. The
+signature cannot say it: `only_first<T, U>(a: T) -> T` names `param:0` and never
+`param:1`, so a record without the list reads as a one-parameter function, and
+`ident::<u8, u16>` was answered *"takes 1 type argument"* about a function that
+takes two. Arity is asked from this list, and a use that writes the wrong number
+gets rustc's `E0107` with the declaration's own count.
+
+The record is **carried** rather than withheld, because naming an item is not
+calling it: a dependent may `use dep::ident;` and need never instantiate it. What
+cannot cross is the item's **body** — see *What a generic item is not* below — so a
+call is refused there, in the language of the item and its parameters, and never as
+the argument mismatch that `E0308 expected {type parameter}, found u32` claimed.
+
+The safety is the dependent's
 whole question at a call site: it is the bit the callee's def row carries and the
 one an `unsafe`-block check asks, so a dependency's `pub unsafe fn` used to be
 callable from a dependent with no block at all. `method` and `trait-method` records
@@ -411,6 +436,60 @@ than the name. Where rustc lints (`pub fn worse() -> Helper`), the dependent get
 hard "type is private" error; this image withholds the function and answers a
 dependent that names one with the shape that withheld it. That divergence is
 stated here rather than papered over.
+
+## What a generic item is not
+
+A dependency's **type** crosses with its parameters and instantiates in the
+dependent: `Wrap { v: 3u32 }` over `pub struct Wrap<T> { pub v: T }` builds, runs and
+prints. A dependency's **function** crosses with its name, its arity and its
+signature, and cannot be *instantiated* — and the difference is not a spelling this
+format forgot, it is a body.
+
+The reason is the pipeline. A generic body in this build is a **template**: it is not
+checked when it is declared, and it is lowered once per instantiation the crate's own
+call sites name (the driver's work list starts with every non-generic body and grows
+from `Resolution::pending`). Three consequences, each measured:
+
+- A generic body is **only ever checked at an instantiation**, so a shape rustc
+  refuses at the declaration is accepted whenever some instantiation happens to
+  typecheck. `pub fn bad<T>(v: T) -> T { v + 1 }` compiles here, and
+  `bad(3u32)` compiles and prints `4`, where rustc reports `E0369` on the
+  declaration. So there is no checked template body for an image to carry: one would
+  have to be built for every generic item of every crate first, and that is new work
+  in the front end for every dependency built.
+- The dependency **emits nothing** for a generic item. A library whose only item is
+  `pub fn ident<T>(v: T) -> T` archives an **empty** `.rlib` — no object at all —
+  while its image names `fn ident busty_libra_<hash>_189 param:0 param:0 safe`, a
+  symbol no object holds. The generator is not the writer and not the linker: the
+  codegen seed list skips every body whose def declares parameters
+  (`!resolution.params(owner).is_empty()`), because there is nothing to lower one
+  *for* until an instantiation names the arguments.
+- The instantiation must be produced **in the dependent**, which is what rustc does
+  without `-Zshare-generics`. That needs no linking change and no ABI change: the
+  clone def is this compilation's own, and its symbol is
+  `busty_<dependent stem>_<clone def>`. It needs the body, and what a body carries is
+  not only statements but **which items it calls** — a `DefId` that belongs to the
+  dependency's compilation and cannot be named in this one. So the body has to cross
+  with its callees spelled as paths the image carries and its types spelled in the
+  `MetaTy` vocabulary the rest of the format already uses.
+
+Until that exists, a call into a dependency's generic item is refused **by name and
+by parameter** — `BUSTY002`, naming the item and the number of type parameters it
+declares — for every route to an instantiation: the inferred call, the turbofish
+call, the turbofish as a value, and a generic function handed to a parameter that
+asks for a callable. Each of those was previously answered with a sentence about the
+program (`E0308 expected {type parameter}, found u32`, `E0107 this function takes 0
+type arguments`), and
+[`function_parameter_arity.rs`](../compiler/crates/busty-driver/tests/function_parameter_arity.rs)
+asserts both that the new sentence says the item and its count and that neither of
+the old ones is reachable.
+
+What this rules out is also worth stating, because each was a real alternative with a
+real cost: **re-parsing the item's source in the dependent** breaks on `crate::` and
+`super::` paths, imports and `macro_rules` expansion, all of which resolve in the
+dependency's namespace; **witness-table codegen** (compile one body for all
+arguments) changes what a generic body means to `size_of` and `TypeId`, which this
+format has already spent a record kind making agree across the boundary.
 
 ## The rlib
 

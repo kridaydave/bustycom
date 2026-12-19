@@ -8551,6 +8551,26 @@ fn read_externs(inv: &Invocation, diags: &mut Diags) -> Option<busty_resolve::Ex
     ok.then_some(busty_resolve::Externs { crates, reexported })
 }
 
+/// A function declaration's own type parameters, in the order written: one entry
+/// per parameter, `None` for one that declares no default and the default's own
+/// spelling for one that does.
+///
+/// It is carried because the signature cannot say it. A parameter that appears
+/// nowhere in the signature — `fn ident<T, U>(a: T) -> T` — leaves no `param:1`
+/// behind, so without this list a dependent reads a generic function as a
+/// concrete one and its arity answer is wrong in both directions. A default this
+/// image cannot spell is written as no default, which is the rule a `struct` and a
+/// `trait` record already follow: a use that omits that argument is refused rather
+/// than given a type the declaration never wrote.
+fn meta_type_params(
+    res: &busty_resolve::Resolution,
+    def: DefId,
+    name: &impl Fn(DefId) -> Option<String>,
+    store: &Store,
+) -> Vec<Option<busty_meta::MetaTy>> {
+    res.params(def).iter().map(|param| param.default.and_then(|ty| ty_to_meta(ty, name, store))).collect()
+}
+
 /// The shape that keeps a public item out of the image: a generic item's
 /// signature names its own type parameters, which the image has no spelling for,
 /// while any other refusal is a type only the crate that wrote it can name.
@@ -9042,6 +9062,7 @@ fn metadata_image(
         index.fns.push(busty_meta::MetaFn {
             path,
             symbol: busty_codegen::item_symbol(&prefix, def),
+            type_params: meta_type_params(res, def, &published_name, store),
             params,
             ret,
             unsafety: unsafe_def(store, def),
@@ -9593,6 +9614,7 @@ fn publish_reexports(
                                     new_fns.push(busty_meta::MetaFn {
                                         path,
                                         symbol: busty_codegen::item_symbol(prefix, *def),
+                                        type_params: meta_type_params(res, *def, &published_name, store),
                                         params,
                                         ret,
                                         unsafety: unsafe_def(store, *def),

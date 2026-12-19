@@ -48,6 +48,19 @@ pub const RUSTC_META_VERSION: &str = "1.99.0";
 /// Our image's magic, version included: a v1 image and a v2 image are different
 /// formats, and a reader that guessed would decode one as the other.
 ///
+/// `BUSTYMETA16` is the first whose `fn` record carries the declaration's
+/// **parameters** — one entry per type parameter, in the order written. Without
+/// them a dependent could not tell a generic function from a concrete one: the
+/// signature of `fn only_first<T, U>(a: T) -> T` names `param:0` and no `param:1`,
+/// so `U` was invisible and the record read as a one-parameter function. Arity is
+/// the whole question an `E0107` asks, and it is the sentence a dependent that
+/// names the item is now refused by: this build carries no body for a
+/// dependency's generic item, so the call cannot be instantiated and the refusal
+/// says which item and how many parameters rather than reporting the type
+/// parameter as a type the caller mismatched. A `BUSTYMETA15` reader meets the
+/// extra field and reads it as a parameter type, so the number is the difference
+/// between a version refusal and a mangled signature, as every number before it.
+///
 /// `BUSTYMETA15` is the first that can spell the floor's `Result<A, B>` in a
 /// signature (`Result<ok,err>`). `BUSTYMETA12` had no spelling for it, and a
 /// signature the writer cannot spell is a row the image does not carry: a
@@ -176,7 +189,7 @@ pub const RUSTC_META_VERSION: &str = "1.99.0";
 /// not what that image says. So a v3 image is refused by name ([`MetaError::Version`])
 /// and the driver turns that into "rebuild the dependency": the dependency is
 /// recompiled, and its new image carries the bodies.
-pub const MAGIC: &str = "BUSTYMETA15";
+pub const MAGIC: &str = "BUSTYMETA16";
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum MetaError {
@@ -452,6 +465,17 @@ pub struct MetaFn {
     /// `module::path::name`, no leading `crate`.
     pub path: String,
     pub symbol: String,
+    /// The **type parameters the declaration writes**, in order: `None` for one
+    /// that declares no default, `Some(ty)` for one that does. The count is what
+    /// an `E0107` asks, and it is the only field that says the item is generic at
+    /// all — a parameter that appears nowhere in the signature (`fn f<T>(a: i64)`)
+    /// leaves no `param:<pos>` behind for a reader to count, so without this list
+    /// the record is indistinguishable from a concrete function's.
+    ///
+    /// The item is carried rather than withheld because a dependent may *import*
+    /// one; what it cannot do is call it, and that refusal names this count
+    /// instead of reporting a type parameter as a type the caller mismatched.
+    pub type_params: Vec<Option<MetaTy>>,
     pub params: Vec<MetaTy>,
     pub ret: MetaTy,
     /// Whether the declaration was written `unsafe fn`. A call to one needs an
@@ -1203,6 +1227,22 @@ pub fn write_meta(index: &MetaIndex) -> Vec<u8> {
         out.push_str(&function.path);
         out.push('\t');
         out.push_str(&function.symbol);
+        // The declaration's own parameters, before the signature that names them:
+        // `-` is one that declares no default and the rest are the default's own
+        // spelling, the same field a `struct` and a `trait` record carry. A
+        // function with none writes the field empty.
+        out.push('\t');
+        out.push_str(
+            &function
+                .type_params
+                .iter()
+                .map(|param| match param {
+                    None => "-".to_owned(),
+                    Some(ty) => ty.encode(),
+                })
+                .collect::<Vec<String>>()
+                .join("|"),
+        );
         out.push('\t');
         out.push_str(&function.params.iter().map(MetaTy::encode).collect::<Vec<_>>().join(","));
         out.push('\t');
@@ -1490,6 +1530,18 @@ pub fn read_meta(bytes: &[u8]) -> Result<MetaIndex, MetaError> {
             Some("fn") => {
                 let path = parts.next().ok_or_else(|| MetaError::Record(line.to_owned()))?;
                 let symbol = parts.next().ok_or_else(|| MetaError::Record(line.to_owned()))?;
+                // The declaration's parameters. Absent and empty are one record: a
+                // function with none writes the field empty.
+                let type_params = match parts.next().unwrap_or("") {
+                    "" => Vec::new(),
+                    text => text
+                        .split('|')
+                        .map(|param| match param {
+                            "-" => Ok(None),
+                            ty => MetaTy::decode(ty).map(Some).ok_or(MetaError::Record(line.to_owned())),
+                        })
+                        .collect::<Result<Vec<Option<MetaTy>>, MetaError>>()?,
+                };
                 let params = parts.next().unwrap_or("");
                 let ret = parts.next().ok_or_else(|| MetaError::Record(line.to_owned()))?;
                 let params = match params.is_empty() {
@@ -1499,6 +1551,7 @@ pub fn read_meta(bytes: &[u8]) -> Result<MetaIndex, MetaError> {
                 index.fns.push(MetaFn {
                     path: path.to_owned(),
                     symbol: symbol.to_owned(),
+                    type_params,
                     params,
                     ret: MetaTy::decode(ret).ok_or_else(|| MetaError::Record(line.to_owned()))?,
                     unsafety: read_safety(parts.next(), line)?,
@@ -1838,10 +1891,52 @@ mod tests {
         MetaFn {
             path: path.to_owned(),
             symbol: "busty_dep_4".to_owned(),
+            type_params: Vec::new(),
             params: vec![MetaTy::Primitive("i64".to_owned()), MetaTy::Str, MetaTy::Slice { elem: Box::new(MetaTy::Primitive("u8".to_owned())), mutable: true }],
             ret: MetaTy::Adt("Point".to_owned()),
             unsafety: true,
         }
+    }
+
+    /// A generic function's parameter list crosses, because the signature alone
+    /// cannot say it: `fn only_first<T, U>(a: T) -> T` names `param:0` and never
+    /// `param:1`, so a record without the list reads as a one-parameter function
+    /// and a dependent's arity question has no answer.
+    #[test]
+    fn a_functions_type_parameters_cross() {
+        let mut generic = function("ident");
+        generic.params = vec![MetaTy::Param(0)];
+        generic.ret = MetaTy::Param(0);
+        generic.type_params = vec![None];
+        let mut index = MetaIndex { name: "libra".to_owned(), ..MetaIndex::default() };
+        index.fns.push(generic);
+        let mut plain = function("plain");
+        plain.type_params = Vec::new();
+        index.fns.push(plain);
+        let read = read_meta(&write_meta(&index)).expect("round trip");
+        assert_eq!(read.function("ident").expect("carried").type_params, vec![None]);
+        assert_eq!(read.function("plain").expect("carried").type_params, Vec::new());
+        // The signature is what it was, beside the list: the field went in front of
+        // it, never through it.
+        assert_eq!(read.function("ident").expect("carried").params, vec![MetaTy::Param(0)]);
+    }
+
+    /// A parameter's default is a type the image spells, and one it cannot spell is
+    /// written as no default — never invented — so a use that omits the argument is
+    /// refused rather than given a type the declaring crate never wrote.
+    #[test]
+    fn a_parameters_default_crosses_when_it_can_be_spelled() {
+        let mut item = function("take");
+        item.params = vec![MetaTy::Param(0)];
+        item.ret = MetaTy::Unit;
+        item.type_params = vec![Some(MetaTy::Primitive("i64".to_owned())), None];
+        let mut index = MetaIndex { name: "dep".to_owned(), ..MetaIndex::default() };
+        index.fns.push(item);
+        let read = read_meta(&write_meta(&index)).expect("round trip");
+        let params = &read.function("take").expect("carried").type_params;
+        assert_eq!(params.len(), 2);
+        assert_eq!(params[0], Some(MetaTy::Primitive("i64".to_owned())));
+        assert_eq!(params[1], None);
     }
 
     /// A trait impl's method crosses beside the impl it came from: the trait's
