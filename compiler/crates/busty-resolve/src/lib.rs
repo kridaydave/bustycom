@@ -4012,6 +4012,12 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
     }
 
     /// The `drop` method a type's glue runs, if it implements `Drop`.
+    ///
+    /// The row is keyed by the type's *head*, because "this is a `Drop` type" is a
+    /// fact about the declaration and not about one instantiation: every answer
+    /// read from this asks whether a release has work to do, and a generic impl
+    /// makes that true at every instantiation. The body an instantiated type
+    /// actually runs is [`Resolution::drop_body`]'s question.
     pub fn drop_method(&self, ty: Ty) -> Option<DefId> {
         let Ty::Adt(def) = ty else { return None };
         let head = match self.head(ty) {
@@ -4019,6 +4025,56 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
             _ => def,
         };
         self.drops.iter().find(|(id, _)| *id == head).map(|(_, method)| *method)
+    }
+
+    /// The `Drop::drop` body a value of this exact type runs, minting it when the
+    /// impl that answers for the type is generic.
+    ///
+    /// A generic impl's row names the *template* method, whose body exists only
+    /// once the impl's parameters are substituted: one body per type is what glue
+    /// calls, so the instantiation is minted here — the first time a type of this
+    /// instantiation is released — and remembered against the type, which is what
+    /// the second release and every later module read.
+    ///
+    /// `None` for a type nothing implements `Drop` for, and for a template whose
+    /// instantiation this build cannot build the body of (the checker has already
+    /// said so at the instantiation it refused).
+    pub fn drop_body(&mut self, store: &mut Store, def: DefId) -> Option<DefId> {
+        if let Some((_, method)) = self.drops.iter().find(|(id, _)| *id == def) {
+            return Some(*method);
+        }
+        let head = match self.head(Ty::Adt(def)) {
+            Ty::Adt(head) => head,
+            _ => def,
+        };
+        if head == def {
+            return None;
+        }
+        let (_, template) = *self.drops.iter().find(|(id, _)| *id == head)?;
+        // An impl written over one instantiation names a body with no parameters of
+        // its own: `impl Drop for W<u8>` is the body every `W<u8>` runs, unchanged.
+        if self.params(template).is_empty() {
+            return Some(template);
+        }
+        let trait_def = self.methods.iter().find(|method| method.def == template).and_then(|method| method.trait_def)?;
+        // The arguments are the impl's own binds at this subject: `impl<T> Drop for
+        // W<T>` at `W<u8>` gives `T = u8`, which is the substitution the body needs.
+        let (found, args) = self.impl_method_args(store, Ty::Adt(def), trait_def, "drop")?;
+        // The method the impl site recorded is the one this header answers with; a
+        // second `Drop` impl for the type is `E0119`, refused before here.
+        if found != template {
+            return None;
+        }
+        // A row laid out at a parameter is not a type any value has: it is a shape
+        // the declaration pass built on the way to the instantiation that settles
+        // it, and a body substituted with a parameter would be a body checked at a
+        // type nothing can be.
+        if !args.iter().all(|arg| self.is_closed(*arg)) {
+            return None;
+        }
+        let clone = self.instantiate(store, template, &args)?;
+        self.drops.push((def, clone));
+        Some(clone)
     }
 
     pub fn trait_name(&self, store: &Store, def: DefId) -> String {
@@ -13916,6 +13972,42 @@ fn visibility_is_plain(res: &Resolution, vis: &Vis, at: ModuleId, span: Span, di
 
 fn refusal(diags: &mut Diags, span: Span, what: &str) {
     diags.error(Code::UNSUPPORTED, span, format!("{what} is not implemented in this build"));
+}
+
+/// The promises a parameter's own declaration makes: each trait it is bound to,
+/// spelled with the argument list the bound wrote, and each marker bound by name.
+///
+/// This is `Drop`'s question asked of a whole parameter at once — rustc compares
+/// an impl's requirement list with the type declaration's and names the one bound
+/// that differs — so a promise is compared as a *spelling*: `Carrier<u8>` and
+/// `Carrier<u16>` are two promises, and the order they were written in is not a
+/// difference at all.
+///
+/// `?Sized` is left out. It relaxes a bound instead of promising one, and rustc
+/// does not compare it: `struct S<T: ?Sized + Clone>` with
+/// `impl<T: Clone> Drop for S<T>` compiles.
+fn drop_bound_promises(res: &Resolution, store: &Store, param: &GenericParam) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for bound in &param.bounds {
+        let name = res.trait_name(store, *bound);
+        let mut wrote_args = false;
+        for (applied, args) in param.applied.iter().filter(|(applied, _)| applied == bound) {
+            let _ = applied;
+            let spelled: Vec<String> = args.iter().map(|arg| res.ty_name(*arg).to_owned()).collect();
+            out.push(format!("{name}<{}>", spelled.join(", ")));
+            wrote_args = true;
+        }
+        if !wrote_args {
+            out.push(name);
+        }
+    }
+    for marker in &param.markers {
+        if marker.trim_start_matches('?') == "Sized" && marker.starts_with('?') {
+            continue;
+        }
+        out.push(marker.clone());
+    }
+    out
 }
 
 /// The item kind an attribute sits on. `#[repr]` is the one attribute whose answer
@@ -24061,16 +24153,70 @@ fn register_impl(
                 }
             }
             Some("Drop") => {
-                // Generic drop glue would have to be substituted per
-                // instantiation, and a value's glue is one body: refused by name.
-                if !params.is_empty() {
-                    refusal(diags, tree.self_ty_span, "a generic `Drop` impl");
-                    return;
-                }
+                // An impl with parameters of its own is one *template*: the body a
+                // value runs is that template's, substituted with the arguments the
+                // instantiated type carries. The row pushed here names the template
+                // and answers every semantic question about the type — a `Drop` type
+                // is a `Drop` type at every instantiation — while codegen asks
+                // [`Resolution::drop_body`] for the body of one instantiation, which
+                // mints it the first time that type is released.
                 let head = match res.head(self_ty) {
                     Ty::Adt(def) => def,
                     _ => impl_def,
                 };
+                // rustc's `E0367`, and the `E0277` on its other side: the
+                // destructor runs at every instantiation the type admits, so the
+                // promises this impl makes must be the declaration's, exactly. A
+                // bound the impl wrote and the type did not is `E0367` naming that
+                // bound; a bound the type declares and the impl left out is the
+                // destructor's own unsatisfied obligation. A *tighter* impl is
+                // `E0367` too, and that is the half that is not a matter of taste:
+                // `struct S<T>` with `impl<T: Clone> Drop for S<T>` compiles, and
+                // the destructor then runs at `S<NoClone>`, releasing a value its
+                // body was not written for.
+                //
+                // The declaration's parameters are the *template's*: an impl written
+                // over an instantiation was already stripped of them (`E0366`'s
+                // subject), and comparing against the stripped list would refuse an
+                // impl that writes bounds the template declares.
+                if !params.is_empty() {
+                    let template = res.instantiation_of(head).unwrap_or(head);
+                    let declared = res.params(template).to_vec();
+                    let noun = match res.adt(template).map(|adt| adt.kind) {
+                        Some(busty_store::AdtKind::Enum) => "enum",
+                        Some(busty_store::AdtKind::Union) => "union",
+                        _ => "struct",
+                    };
+                    for (position, param) in params.iter().enumerate() {
+                        let Some(declared) = declared.get(position) else { continue };
+                        if param.is_const || declared.is_const {
+                            continue;
+                        }
+                        let mine = drop_bound_promises(res, store, param);
+                        let theirs = drop_bound_promises(res, store, declared);
+                        let stray = mine.iter().find(|bound| !theirs.contains(bound)).cloned();
+                        if let Some(bound) = stray {
+                            diags.error(
+                                Code::DROP_IMPL_BOUNDS,
+                                param.span,
+                                format!(
+                                    "`Drop` impl requires `{}: {}` but the {noun} it is implemented for does not",
+                                    param.name, bound
+                                ),
+                            );
+                            return;
+                        }
+                        let omitted = theirs.iter().find(|bound| !mine.contains(bound)).cloned();
+                        if let Some(bound) = omitted {
+                            diags.error(
+                                Code::TRAIT_BOUND_NOT_SATISFIED,
+                                tree.self_ty_span,
+                                format!("the trait bound `{}: {}` is not satisfied", param.name, bound),
+                            );
+                            return;
+                        }
+                    }
+                }
                 // The method of *this* impl: two `Drop` impls in one crate are
                 // two bodies, and looking the name up alone would give every type
                 // the first one's glue.

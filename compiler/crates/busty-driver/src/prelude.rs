@@ -1063,10 +1063,9 @@ Result::Ok(MutexGuard { p: self.p, w: &self.w })
 }
 }
 }
-/// A guard's end of scope puts the word back, and that is the backend's release for
-/// a guard kind rather than a `Drop` impl written here: a generic `Drop` impl is
-/// refused by this build, while a kind's release is one arm per kind in
-/// `busty-codegen`.
+/// A guard's end of scope puts the word back, and the backend reaches it as one arm
+/// per kind in `busty-codegen` — where the word the guard holds is an address it
+/// loads and stores directly — rather than as a `Drop` impl written here.
 pub struct MutexGuard<T> {
 p: __ptr<T>,
 w: &atomic::AtomicUsize,

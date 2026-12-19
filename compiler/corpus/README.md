@@ -717,8 +717,13 @@ because they are runtime behaviour this layer deliberately does not implement:
     yet. A **zero-sized pointee** is refused the same way, whether it is written
     (`Box<Marker>`, `Box<()>`) or inferred (`Box::new(Marker)`): a value with no
     bytes has no allocation to point at.
-  - **A generic `Drop` impl is refused** (`BUSTY002`): glue is one body per type,
-    and a generic impl's would have to be substituted per instantiation.
+  - **A generic `Drop` impl runs one body per instantiation.** `impl<W: io::Write>
+    Drop for Writer<W>` is the shape `csv` writes, and the destructor is the one
+    body nothing calls from a resolved call site: the release names its symbol
+    directly, so the body is minted the first time a type of that instantiation is
+    released and remembered against the type. Bounds on the impl's parameters are
+    the declaration's, as rustc's `E0367` requires, and the body is checked at the
+    instantiation it is minted for.
   - **Reading a field that owns something out of a struct or a temporary is
     refused** (`BUSTY002`, `Holder { b: Box<i64> }` then `let out = h.b;`, and the
     same read off a temporary, `Holder { b: Box::new(1) }.b`). rustc moves the

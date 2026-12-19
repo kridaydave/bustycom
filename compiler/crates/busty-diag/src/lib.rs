@@ -171,6 +171,13 @@ impl Code {
     /// A `main` whose return type is not `()`: rustc reports this against
     /// `Termination`, which is the trait this compiler does not have.
     pub const INVALID_MAIN_RETURN: Code = Code("E0277");
+    /// A `Drop` impl whose bounds on a type parameter are not the type
+    /// declaration's own: rustc's E0367, "the implementor must specify the same
+    /// requirement".
+    pub const DROP_IMPL_BOUNDS: Code = Code("E0367");
+    /// An obligation nothing answers — the trait bound a generic body owes and its
+    /// caller cannot discharge. rustc's E0277, and its first line of words.
+    pub const TRAIT_BOUND_NOT_SATISFIED: Code = Code("E0277");
     pub const TYPE_MISMATCH: Code = Code("E0308");
     /// A `let` given a name that is already bound in the same pattern space, and
     /// any other second definition of one name in a crate.
