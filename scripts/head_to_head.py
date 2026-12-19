@@ -552,6 +552,18 @@ def resolve_rustc(spec, cwd=None):
             path = got
         else:
             path = _toolchain_binary(spec)
+        if not path:
+            # Last, and still not a substitution: a `rustc` on `PATH` is offered, and the
+            # check below refuses it if its own `-vV` names another version. A runner whose
+            # record toolchain is the ambient one (what `--gate` needs first on `PATH`) is
+            # resolved here; a rustup shim is resolved to the binary it dispatches to.
+            found = shutil.which("rustc")
+            if found:
+                rec = ex.run(["rustup", "which", "rustc"], cwd=cwd, timeout=120,
+                             capture_head=4096)
+                got = (rec.get("stdout_head") or "").strip()
+                path = got if rec.get("exit") == 0 and got and os.path.isfile(got) \
+                    else os.path.abspath(found)
     else:
         found = shutil.which(spec)
         if found:
@@ -571,10 +583,13 @@ def resolve_rustc(spec, cwd=None):
     out["path"] = path
     if not ident["vV"]:
         out["refused"] = "`%s -vV` printed nothing, so it is not a compiler" % path
-        return out
-    if RUSTC_SPEC.match(spec) and ident["version"] and not spec.startswith(ident["version"]):
+    elif RUSTC_SPEC.match(spec) and ident["version"] and not spec.startswith(ident["version"]):
         out["refused"] = ("`%s` is rustc %s, not the %s it was asked for"
                           % (path, ident["version"], spec))
+    if out["refused"]:
+        # A refused reference carries no identity: a reader who saw an md5 here could take
+        # the wrong binary for the row's denominator. The sentence names what was found.
+        out.update({"path": None, "vV": None, "version": None, "md5": None, "sysroot": None})
         return out
     out["resolved"] = True
     return out

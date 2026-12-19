@@ -529,10 +529,12 @@ class BothDenominators(unittest.TestCase):
         rec = h2h.resolve_rustc("0.0.0")
         self.assertFalse(rec["resolved"])
         self.assertIsNone(rec["path"])
-        self.assertIn("not installed", rec["refused"])
+        self.assertIn("0.0.0", rec["refused"],
+                      "a channel nobody has must be named, and never quietly swapped for "
+                      "the rustc that happens to be on PATH")
         row, _ = self._row()
         alt = h2h.alt_reading([], row, rec)
-        self.assertIn("not installed", alt["refused"])
+        self.assertIn("0.0.0", alt["refused"])
 
     def test_a_version_channel_resolves_to_the_binary_it_names(self):
         rec = h2h.resolve_rustc(os.path.join(self.tmp, "no-such-rustc"))
