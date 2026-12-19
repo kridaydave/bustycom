@@ -34,6 +34,10 @@ tool; humans read `results/report.md`, agents drive `./busty`.
   compiled or refused with the first wall's `file:line`, and both arms' peak RSS. `docs/tree-distance.md`
   is the reading, the cargo contract it answers, and why an absent ratio is stated rather than guessed.
 - `./busty doctor` — host, toolchain, load, available profilers.
+- `./scripts/check_bar.py --text` — the 10x bar as an exit code, on the `own` (compiler-process)
+  basis. `docs/memory-acceptance-set.md` is *which rows the claim is graded on*: rung, shape, host
+  class, basis, and the two rows that are priced from a recorded start below the bar rather than
+  licensed to pass. `./scripts/head_to_head.py --bustc <path> --text` is the measurement it reads.
 - `./busty stats <run>`, `./busty compare <a> <b>`, `./busty baseline save <run> --as <name>`.
 - `./scripts/differential.py --text` — ordinary code against both compilers: `compiler/probe/` is one small
   program per shape, each compiled and run under `bustc` and `rustc`, compared on stdout bytes, exit
