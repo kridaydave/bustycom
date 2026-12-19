@@ -7106,6 +7106,15 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
             false => wants,
         };
         let mut wants = wants;
+        // A dependency's image may carry a type of the `proc_macro` crate — every
+        // `proc-macro2` image does, because `Span::unwrap` answers
+        // `proc_macro::Span` — and a crate that writes none of those names still
+        // calls through the signature that crosses them. The surface is spliced for
+        // it exactly as the crate's own text would have spliced it: without one, the
+        // reader has no `Span` to bind the carried signature to and refused the item
+        // — an error about this build, for a program rustc compiles. It costs the
+        // surface's 383 lines, and only for a crate that roots such an image.
+        wants.proc_macro = wants.proc_macro || crate::prelude::carried_proc_macro(&externs);
         // A proc-macro build's surface is not a name a crate writes: the crate names
         // `proc_macro` and the surface *is* the shared token tree, so it reaches
         // `Rc` (a stream is shared, not copied), `Vec`/`String` (the trees and their
@@ -7116,7 +7125,22 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
         // at all, and the surface's demand is read from the crate's own words — so the
         // answer is taken against a floor without `core::str` and carried into both.
         let crate_files_now = s.crate_files.clone();
-        let named = crate::prelude::demand(&s.sources, &crate_files_now, &core_prelude(wants));
+        // The images this crate reads are part of the demand scan and not an
+        // addition to its answer: a dependency's record can carry
+        // `std::ffi::CString` as a self type while the dependent writes none of
+        // those words, and a fragment spliced away is a row withheld with a warning
+        // for a type the dependent could have had. A module spliced for the image
+        // then keeps the modules its own text names, by the same rule — and so does
+        // a module a carried record *roots*: `proc-macro2`'s `Ident::cmp` answers
+        // `core::cmp::Ordering` in a crate whose own text names no `cmp` at all, and
+        // a reader with no `cmp` fragment has no type to bind that signature to.
+        let mut image_modules = crate::prelude::image_demand(&externs);
+        for module in crate::prelude::carried_modules(&externs) {
+            if !image_modules.contains(&module) {
+                image_modules.push(module);
+            }
+        }
+        let named = crate::prelude::demand_with(&s.sources, &crate_files_now, &core_prelude(wants), &image_modules);
         // `core::{mem, cmp, ops}` are decided by the same demand set the `std`
         // re-exports are, and only after it is computed: a fragment this crate keeps
         // can name one (`ffi`'s `OsString::cmp` answers `core::cmp::Ordering`), and
@@ -8596,6 +8620,40 @@ fn withheld_shape(res: &busty_resolve::Resolution, def: DefId) -> busty_meta::Me
     }
 }
 
+/// Record that a method of a carried trait `impl` stayed out of the image, under
+/// the path a dependent names it by.
+///
+/// An inherent method that cannot be written owes the same record, and a trait
+/// method owed it too: without one, `TokenStream::extend(…)` written as a path was
+/// `E0599 no function or associated item named`, which claims the name does not
+/// exist about one the crate's `impl` declares. One record per name, because six
+/// `impl Extend<…> for TokenStream` blocks drop one `extend` between them.
+fn withhold_trait_method(
+    index: &mut busty_meta::MetaIndex,
+    diags: &mut Diags,
+    method: &busty_resolve::Method,
+    self_name: &str,
+    res: &busty_resolve::Resolution,
+) {
+    let path = format!("{self_name}::{}", method.name);
+    let shape = withheld_shape(res, method.def);
+    if index.opaque.iter().any(|item| item.path == path) {
+        return;
+    }
+    diags.push(busty_diag::Diagnostic::warning(
+        None,
+        Span::DUMMY,
+        format!(
+            "the public method `{path}` is not in this crate's metadata image: {}, so a dependent cannot call it",
+            match shape {
+                busty_meta::MetaShape::Generic => "it or its `impl` declares type parameters, and this image carries no generics",
+                _ => "its signature names a type this image cannot spell",
+            }
+        ),
+    ));
+    index.opaque.push(busty_meta::MetaOpaque { path, shape });
+}
+
 /// Whether a def was declared `unsafe fn`, from the bit its own def row carries.
 ///
 /// It is the same bit a call site asks for — `require_unsafe_callee` reads
@@ -8643,6 +8701,8 @@ fn meta_trait(
             markers: Vec::new(),
             whole: false,
             unsafety: false,
+            assoc_consts: Vec::new(),
+            private_supertraits: Vec::new(),
         };
     };
     busty_meta::MetaTrait {
@@ -8655,7 +8715,10 @@ fn meta_trait(
             .params(def)
             .iter()
             .skip(1)
-            .map(|param| param.default.and_then(|ty| ty_to_meta(ty, adt_name, store)))
+            .map(|param| busty_meta::MetaParam {
+                default: param.default.and_then(|ty| ty_to_meta(ty, adt_name, store)),
+                is_const: param.is_const,
+            })
             .collect(),
         methods: declaration.methods.iter().map(|method| method.name.clone()).collect(),
         provided: declaration
@@ -8670,6 +8733,43 @@ fn meta_trait(
         // image cannot spell makes the whole bound an unknown one — the supertrait
         // is stated, and the obligation is not asked on arguments this image
         // invented.
+        // The bounds whose path no dependent can name: the sealed idiom,
+        // `pub trait Widget: private::Sealed`. The bound itself cannot cross — its
+        // path names a module the dependent cannot resolve — but the *fact* that
+        // the declaration wrote one does, because nothing outside the crate can
+        // ever satisfy it, which is what an `impl` of the trait here is `E0277`
+        // for. A writer that dropped it instead accepted the `impl`.
+        private_supertraits: declaration
+            .supertraits
+            .iter()
+            .filter(|bound| bound_path(bound.def).is_none())
+            .map(|bound| res.trait_name(store, bound.def))
+            .collect(),
+        // The declaration's associated constants, with the scalar a *provided* one
+        // folded to: an `impl` in a dependent owes every required one (`E0046`) and
+        // reads a provided one by name. A provided constant whose initialiser is not
+        // a scalar this image carries crosses as provided with no value, which a
+        // read here refuses by name rather than answering with a number this image
+        // invented.
+        assoc_consts: declaration
+            .consts
+            .iter()
+            .map(|constant| busty_meta::MetaTraitConst {
+                name: constant.name.clone(),
+                ty: ty_to_meta(constant.ty, adt_name, store).unwrap_or(busty_meta::MetaTy::Opaque { size: 0, align: 1 }),
+                provided: constant.default.is_some(),
+                value: constant.default.as_ref().and_then(|default| {
+                    match busty_resolve::trait_const_value(store, res, res.module_of(def), default) {
+                        Some(busty_resolve::ConstVal::Int(value)) => Some(busty_meta::MetaConstVal::Int(value)),
+                        Some(busty_resolve::ConstVal::Bool(value)) => Some(busty_meta::MetaConstVal::Bool(value)),
+                        // A float, an aggregate, or a default that names `Self`:
+                        // provided with no value, which a dependent is told rather
+                        // than handed a number this image invented.
+                        _ => None,
+                    }
+                }),
+            })
+            .collect(),
         supertraits: declaration
             .supertraits
             .iter()
@@ -9040,7 +9140,45 @@ fn metadata_image(
         }
     }
     for (def, path) in fn_candidates {
+        // A function that declares type parameters of its own has no record this
+        // image can carry: the `fn` record has no field for them, so publishing it
+        // told a dependent the function takes none. Both positions of a call were
+        // then wrong in the same direction: `name_of::<T>()` — the spelling rustc
+        // accepts — was refused `E0107` in the *dependent*, and a bare `name_of()`
+        // was accepted where rustc wants an annotation and died at the link on a
+        // template symbol no object holds. Withheld by name, exactly as a method
+        // that declares its own parameters already is
+        // (`corpus/crate/withheld_method_refused`).
+        if !res.params(def).is_empty() {
+            index.opaque.push(busty_meta::MetaOpaque { path: path.clone(), shape: busty_meta::MetaShape::Generic });
+            diags.push(busty_diag::Diagnostic::warning(
+                None,
+                Span::DUMMY,
+                format!(
+                    "the public function `{path}` is not in this crate's metadata image: it declares its own type parameters, and this image carries no generics, so a dependent cannot call it"
+                ),
+            ));
+            continue;
+        }
         let Some(sig) = res.sig(def).cloned() else { continue };
+        // A function that declares type parameters of its own publishes no body a
+        // dependent could link: the symbol this crate emitted is one instantiation,
+        // and nothing here produces another. Its signature names those parameters
+        // (`param:0`), which a dependent read as a type variable and answered a call
+        // to with `expected {type parameter}, found u8` about a program rustc runs.
+        // So it is `withheld` like a generic method, and a dependent that names it is
+        // refused by the shape instead of being told a type it wrote is wrong.
+        if !res.params(def).is_empty() {
+            index.opaque.push(busty_meta::MetaOpaque { path: path.clone(), shape: busty_meta::MetaShape::Generic });
+            diags.push(busty_diag::Diagnostic::warning(
+                None,
+                Span::DUMMY,
+                format!(
+                    "the public function `{path}` is not in this crate's metadata image: it declares type parameters, and this image carries no generics, so a dependent cannot call it"
+                ),
+            ));
+            continue;
+        }
         // A declaration in an `extern "C"` block names the symbol another object
         // provides, and this crate defines nothing under its own name for one: an
         // image that published the mangled symbol would name a function no object
@@ -9351,6 +9489,7 @@ fn metadata_image(
             .collect();
         for method in rows {
             if !res.params(method.def).is_empty() {
+                withhold_trait_method(&mut index, diags, &method, self_name, res);
                 continue;
             }
             // The receiver's own type is not written: `&self` on `u32` is a
@@ -9371,7 +9510,10 @@ fn metadata_image(
                 }
             }
             let ret = signature_ty(res, store, sig_ret, &published_name);
-            let Some(ret) = ret.filter(|_| spelled) else { continue };
+            let Some(ret) = ret.filter(|_| spelled) else {
+                withhold_trait_method(&mut index, diags, &method, self_name, res);
+                continue;
+            };
             index.trait_methods.push(busty_meta::MetaTraitMethod {
                 impl_ix: *record,
                 trait_path: trait_path.clone(),
@@ -9907,7 +10049,10 @@ fn meta_struct_of<F: Fn(DefId) -> Option<String>>(
         params: res
             .params(def)
             .iter()
-            .map(|param| param.default.and_then(|ty| ty_to_meta(ty, adt_name, store)))
+            .map(|param| busty_meta::MetaParam {
+                default: param.default.and_then(|ty| ty_to_meta(ty, adt_name, store)),
+                is_const: param.is_const,
+            })
             .collect(),
         kind: match adt.kind {
             busty_store::AdtKind::Struct => busty_meta::MetaKind::Struct,
@@ -9926,6 +10071,7 @@ fn meta_struct_of<F: Fn(DefId) -> Option<String>>(
         // `#[repr(align(16))]` type was refused outright and a `#[repr(C)]` one
         // was reordered by its dependent.
         repr: busty_meta::MetaRepr { c_order: adt.c_order, transparent: adt.transparent, align: adt.align },
+        non_exhaustive: adt.non_exhaustive,
         variants: Vec::new(),
     };
     for variant in &adt.variants {
@@ -10090,6 +10236,11 @@ fn ty_to_meta(
             // A fixed array as an element is the array type the row names, so
             // `[[u8; 2]; 3]` is written as the nested array it is.
             ElemTy::Array(id) => ty_to_meta(*store.pointees.get(id as usize)?, adt_name, store),
+            // The image has no spelling for a box, and writing its pointee alone
+            // would record `Option<Box<T>>` as `Option<T>` — a dependent then
+            // handing the crate a value it never asked for. Kept out of the public
+            // surface for that reason, as `Vec` and `RefTo` above are.
+            ElemTy::Box(_) => None,
             // A reference whose pointee is not a struct: `Ty::PrimRef` and
             // `Ty::RefTo` have no spelling in this image either, and writing the
             // pointee alone would record `Vec<&u8>` as `Vec<u8>` — a dependent
@@ -10126,6 +10277,13 @@ fn ty_to_meta(
             Some(MetaTy::Slice { elem: Box::new(elem(element)?), mutable })
         }
         Ty::Array { elem: element, len } => Some(MetaTy::Array { elem: Box::new(elem(element)?), len }),
+        // `[T; N]` with `N` a const parameter of the declaration: there is no
+        // number to write down, and the parameter's position is what a dependent's
+        // instantiation fills. Written as such rather than as the layout the one
+        // instantiation this crate happened to monomorphise has.
+        Ty::ArrayParam { elem: element, param } => {
+            Some(MetaTy::ArrayParam { elem: Box::new(elem(element)?), param })
+        }
         Ty::Vec { elem: element } => Some(MetaTy::Vec { elem: Box::new(elem(element)?) }),
         Ty::Option { elem: element } => Some(MetaTy::Option { elem: Box::new(elem(element)?) }),
         // `*mut T` / `*const T`: carried because a pointer's representation is its
@@ -11607,11 +11765,11 @@ fn expand_bodies(items: &mut [ItemTree], expansion: &mut dyn Expand, diags: &mut
             // rides in as a block tail and comes back out the same way.
             ItemData::Const(constant) => {
                 if let Some(value) = &constant.value {
-                    let wrap = busty_syntax::BodyTree { stmts: Vec::new(), tail: Some(Box::new(value.clone())) };
+                    let wrap = busty_syntax::BodyTree { stmts: Vec::new(), tail: Some(Box::new((**value).clone())) };
                     match expansion.expand_body(&wrap, diags) {
                         Some(expanded) => {
                             if let Some(tail) = expanded.tail {
-                                constant.value = Some(*tail);
+                                constant.value = Some(std::rc::Rc::new(*tail));
                             } else {
                                 ok = false;
                             }

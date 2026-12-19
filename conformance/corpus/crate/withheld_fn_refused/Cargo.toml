@@ -1,0 +1,13 @@
+[package]
+name = "withheld_fn_refused"
+version = "0.0.0"
+edition = "2024"
+
+[[bin]]
+name = "withheld_fn_refused"
+path = "main.rs"
+
+[dependencies]
+helper = { path = "helper" }
+
+[workspace]

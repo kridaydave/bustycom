@@ -232,3 +232,58 @@ fn main() {
     assert!(display.contains("a width or precision on a type's own `Display` impl"), "{}", display);
     assert!(!display.contains("`Display`/`Debug` impl"), "{}", display);
 }
+
+/// `{:x}` of a dependency's type, in a dependent whose own text never names a
+/// radix trait.
+///
+/// The floor writes `Octal`/`LowerHex`/`UpperHex`/`Binary` into `core::fmt` only
+/// for a crate whose words name one (`prelude::names_radix`), because `{:x}` of
+/// an integer is a leaf that prints its own digits. This dependent names none of
+/// them — the placeholder is the whole of its demand — so the only def of
+/// `LowerHex` in its resolution is the one the image's `impl LowerHex for P`
+/// materialised on the way in, and the only answer is the `trait-method` row
+/// beside it. Reading the placeholder's trait off the splice alone refused
+/// `the trait bound `P: LowerHex` is not satisfied` while the image carried both
+/// records.
+#[test]
+fn a_dependents_radix_reaches_the_impl_the_image_carried() {
+    agrees_with_rustc(
+        DEP,
+        r#"
+use dep::P;
+
+fn main() {
+    println!("{:x}", P(255));
+    println!("{:#x}", P(0));
+    println!("{:X}", P(171));
+}
+"#,
+        "carried-radix",
+    );
+}
+
+/// The carried row answers for the type it was written for and for no other: a
+/// dependent that asks the same placeholder of a type the image left out is
+/// rustc's `E0277`, in the sentence rustc writes.
+#[test]
+fn a_carried_radix_row_does_not_answer_for_a_type_without_one() {
+    const DEP_WITHOUT_Q: &str = r#"
+pub struct P(pub u8);
+pub struct Q(pub u8);
+
+impl std::fmt::LowerHex for P {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { std::fmt::LowerHex::fmt(&self.0, f) }
+}
+"#;
+    let dir = scratch("carried-radix-missing");
+    let (built, stderr) = build_dep(&bustc(), &dir, DEP_WITHOUT_Q);
+    assert!(built, "the dependency did not build:\n{stderr}");
+    let out = build_user(&bustc(), &dir, "fn main() { println!(\"{:x}\", dep::Q(1u8)); }");
+    let _ = std::fs::remove_dir_all(&dir);
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(!out.status.success(), "the dependent built a `{{:x}}` of a type with no impl:\n{stderr}");
+    assert!(
+        stderr.contains("error[E0277]: the trait bound `Q: LowerHex` is not satisfied"),
+        "the refusal does not name `Q: LowerHex`:\n{stderr}"
+    );
+}

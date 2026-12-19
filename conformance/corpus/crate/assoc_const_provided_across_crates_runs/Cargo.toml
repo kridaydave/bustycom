@@ -1,0 +1,13 @@
+[package]
+name = "assoc_const_provided_across_crates_runs"
+version = "0.0.0"
+edition = "2024"
+
+[[bin]]
+name = "assoc_const_provided_across_crates_runs"
+path = "main.rs"
+
+[dependencies]
+helper = { path = "helper" }
+
+[workspace]
