@@ -612,6 +612,13 @@ pub struct TraitDef {
     /// implementation the compiler derives and which only an `unsafe impl` may
     /// write. Set for the floor's two, never for a trait the crate declares.
     pub auto: bool,
+    /// Whether the declaration was written `unsafe trait`, in which case only an
+    /// `unsafe impl` may implement it. Read from the declaration itself, and from
+    /// a dependency's `trait` record for a trait this crate did not write: a row
+    /// that lost it answered both directions wrong, accepting `impl Pod for S`
+    /// where rustc says `E0200` and refusing `unsafe impl FromBytes for S` where
+    /// rustc accepts.
+    pub unsafety: bool,
     /// The text this declaration's `#[diagnostic::on_unimplemented(…)]` said a
     /// failed bound on it prints, read from the attribute and left with its
     /// placeholders unfilled: `{Self}` and a declared parameter stand for what the
@@ -8594,6 +8601,7 @@ fn register_items<'a>(
                         prelude: false,
                         builtin: false,
                         auto: false,
+                        unsafety: t.unsafety,
                         on_unimplemented: on_unimplemented_of(&t.attrs),
                         foreign: None,
                         methods_read: false,
@@ -9682,6 +9690,7 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
                 prelude: false,
                 builtin: false,
                 auto: false,
+                unsafety: trait_item.unsafety,
                 on_unimplemented: None,
                 foreign: Some(krate.name.clone()),
                 // A declaration the image says was read part way is one no `impl`
@@ -11146,6 +11155,7 @@ fn ensure_builtin_trait(store: &mut Store, res: &mut Resolution, name: &str) -> 
         prelude: false,
         builtin: true,
         auto: false,
+        unsafety: false,
         on_unimplemented: None,
         foreign: None,
         methods_read: true,
@@ -19937,6 +19947,7 @@ fn operator_trait(store: &mut Store, res: &mut Resolution, name: &str) -> Option
         prelude: false,
         builtin: true,
         auto: false,
+        unsafety: false,
         on_unimplemented: None,
         foreign: None,
         methods_read: true,
@@ -20060,6 +20071,7 @@ fn prelude_trait(store: &mut Store, res: &mut Resolution, path: &str) -> Option<
         prelude: true,
         builtin: false,
         auto: false,
+        unsafety: false,
         on_unimplemented: None,
         foreign: None,
         methods_read: true,
@@ -20246,6 +20258,7 @@ fn register_trait(
         Some(declared) => {
             declared.assoc_types = assoc_types;
             declared.auto = auto;
+            declared.unsafety = tree.unsafety;
         }
         None => res.traits.push(TraitDef {
             def,
@@ -20258,6 +20271,7 @@ fn register_trait(
             prelude: false,
             builtin: false,
             auto,
+            unsafety: tree.unsafety,
             on_unimplemented: on_unimplemented_of(&tree.attrs),
             foreign: None,
             methods_read: false,
@@ -20438,6 +20452,7 @@ fn register_trait(
             prelude: false,
             builtin: false,
             auto: false,
+            unsafety: tree.unsafety,
             on_unimplemented: on_unimplemented_of(&tree.attrs),
             foreign: None,
             methods_read: true,
@@ -20784,9 +20799,19 @@ fn register_impl(
     // threads safely, which is a promise the compiler cannot check and rustc makes
     // only an `unsafe impl` write it. `sync` carries the answer rather than naming
     // the trait by itself: a crate may declare a trait of its own called `Send`.
+    // A trait declared `unsafe trait` is the same obligation written by a person,
+    // and it is asked of the row whichever crate declared it: `bytemuck::Pod`'s
+    // promise holds no better for arriving in a metadata image.
     if let Some(def) = trait_def {
-        let auto = res.trait_of(def).is_some_and(|declared| declared.auto);
-        if auto && !tree.unsafety {
+        let declared = res.trait_of(def);
+        let auto = declared.is_some_and(|declared| declared.auto);
+        // A trait written `unsafe trait` asks for the same declaration: the
+        // invariants it promises are ones the compiler cannot check, so an `impl`
+        // without `unsafe` claims a contract it never made. Read from the row
+        // whether the declaration is this crate's or a dependency's image, because
+        // the promise crosses a crate boundary exactly as it stands inside one.
+        let unsafe_trait = auto || declared.is_some_and(|declared| declared.unsafety);
+        if unsafe_trait && !tree.unsafety {
             diags.error(
                 Code::AUTO_TRAIT_UNSAFE,
                 tree.self_ty_span,
@@ -20798,9 +20823,10 @@ fn register_impl(
             return;
         }
         // The mirror of E0200: `unsafe` is a promise about a trait whose invariants
-        // the compiler cannot check (`Send`, `Sync`), and writing it for any other
-        // trait claims a contract that trait never made.
-        if !auto && tree.unsafety {
+        // the compiler cannot check (`Send`, `Sync`, or any trait written `unsafe
+        // trait`), and writing it for any other trait claims a contract that trait
+        // never made.
+        if !unsafe_trait && tree.unsafety {
             diags.error(
                 Code::IMPL_NOT_UNSAFE,
                 tree.self_ty_span,
@@ -23398,6 +23424,7 @@ mod tests {
             prelude: false,
             builtin: false,
             auto: false,
+            unsafety: false,
             on_unimplemented: None,
             foreign: None,
             methods_read: false,
