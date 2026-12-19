@@ -1629,12 +1629,18 @@ fn a_generic_free_function_of_a_dependency_is_refused_by_name() {
     let (code, stderr) = compile_dependent(&dir, "fn main() { println!(\"{}\", dep::id(3u8)); }\n");
     assert_ne!(code, Some(0), "an uninstantiated generic has no body to link:\n{stderr}");
     assert!(stderr.contains("error[BUSTY002]"), "it is a named refusal:\n{stderr}");
+    // The name binds and the value is refused, so the sentence is about the *body*
+    // the image does not carry — not about the name being unavailable, which was
+    // read as "this crate exports nothing here" and refused `use dep::id;` too.
     assert!(
-        stderr.contains("`dep` exports `id`, which is generic, and this build's metadata carries no generic items"),
+        stderr.contains("`dep::id` is a generic function `dep` declares, and this build's metadata carries no body"),
         "the refusal names the function, the crate and the shape:\n{stderr}"
     );
     assert!(!stderr.contains("mismatched types"), "not a type error about a program rustc runs:\n{stderr}");
     assert!(!stderr.contains("{type parameter}"), "and no type parameter named as a type:\n{stderr}");
+    assert!(!stderr.contains("cannot name it yet"), "and not a claim that the name is unavailable:\n{stderr}");
+    let (code, stderr) = compile_dependent(&dir, "use dep::id;\nfn main() { println!(\"{}\", dep::three()); }\n");
+    assert_eq!(code, Some(0), "importing a generic function is not calling it:\n{stderr}");
     let (code, stderr) = compile_dependent(&dir, "fn main() { println!(\"{}\", dep::three()); }\n");
     assert_eq!(code, Some(0), "the function beside it still crosses:\n{stderr}");
     let output = Command::new(dir.join("out").join("app")).output().expect("the program runs");

@@ -482,6 +482,63 @@ hard "type is private" error; this image withholds the function and answers a
 dependent that names one with the shape that withheld it. That divergence is
 stated here rather than papered over.
 
+## What a generic item is not
+
+A dependency's **type** crosses with its parameters and instantiates in the
+dependent: `Wrap { v: 3u32 }` over `pub struct Wrap<T> { pub v: T }` builds, runs and
+prints. A dependency's **function** does not, because what a call needs is not a
+signature but a body, and this build has none to give.
+
+The reason is the pipeline, and three measurements pin it:
+
+- The dependency **emits nothing** for a generic item. A library whose only item is
+  `pub fn ident<T>(v: T) -> T` archives an **8-byte empty `.rlib`** — `ar t` lists no
+  member — while an older image named `fn ident busty_libra_<hash>_189 param:0
+  param:0 safe`, a symbol no object holds. The actor is not the writer and not the
+  linker: the driver's codegen seed list skips every body whose def declares
+  parameters (`!resolution.params(owner).is_empty()`), because there is nothing to
+  lower a template *for* until an instantiation names the arguments.
+- A generic body is **checked only at an instantiation**, never at its declaration.
+  `pub fn bad<T>(v: T) -> T { v + 1 }` compiles here where rustc answers `E0369`, and
+  `bad(3u32)` compiles and prints `4`. So there is no checked template body for an
+  image to carry; one would have to be built for every generic item of every crate
+  first, which is front-end work on every dependency build.
+- The instantiation would have to be produced **in the dependent**, as rustc does
+  without `-Zshare-generics` — no linking change and no ABI change, since the clone
+  def is the dependent's own — and that needs the body to cross with its **callees
+  spelled as paths**, because a `DefId` belongs to the dependency's compilation and
+  cannot be named in this one.
+
+So the record is withheld by shape (`withheld … generic`) and a call is refused
+naming the item, which is the honest answer while no body crosses.
+
+**The name still binds.** A withheld record is refused wherever it is written, and
+`use dep::ident;` is a program rustc runs — a crate that re-exports a dependency's
+generic function failed to compile for a reason unrelated to anything it does. So a
+withheld `generic` name whose module this image carries is bound in the value
+namespace, and the *value* is what is refused: a call, a turbofish instantiation, or
+the item taken as a function pointer, each naming the item and the crate it came
+from. A path whose head is a **type** rather than a module (`Wrap::make`) is left
+withheld, because a module created for it would shadow the type in the namespace the
+path walk reads — a wrong answer in place of a refusal.
+
+What remains untraded is arity: the image carries no parameter list for a function
+it withholds, so a call with the wrong number of arguments is told the item is
+generic rather than how many parameters it declares. Carrying the item's name and
+arity and refusing at the instantiation is measured in
+`handoffs/BUST-900-cross-crate-generic-bodies.md` (captain's drive), together with
+the design that would let a body cross.
+
+A diagnostic never quotes the placeholder. `Ty::Param` and `Ty::ParamRef` render as
+`{type parameter}` when nothing tells them a name, and that token reached a user's
+refusal once — `` a function that returns a reference (`&{type parameter}`) `` for
+`fn first<T>(v: &Vec<T>) -> &T`, where rustc spells the type `&T`. The sentence now
+reads the name off the declaration, and two checks hold the line from both sides:
+`scripts/check_diagnostics.py` refuses a refusal literal that *hard-codes* one, and
+`compiler/crates/busty-driver/tests/generic_parameter_is_named.rs` reads the sentence
+off the compiler, because a placeholder that arrives through a `format!` slot is
+invisible to a source scan.
+
 ## The rlib
 
 `--emit=link` on a library writes an `ar` archive of the crate's objects, which is

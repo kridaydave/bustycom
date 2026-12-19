@@ -1,6 +1,6 @@
 // kind = "refuse"
 // code = "BUSTY002"
-// phrase = "exports `name_of`, which is generic"
+// phrase = "`helper::name_of` is a generic function `helper` declares"
 // stdout = "helper::My\n"
 // exit = 0
 //
@@ -15,6 +15,10 @@
 // `withheld_method_refused` pins the same rule one record kind over; this row pins
 // it for a free function, and pins the sentence rather than only the code, so a
 // return of "no such function" fails here.
+//
+// The sentence names the *body* this build does not have rather than the name being
+// unavailable: the name binds, so `use helper::name_of;` is a program rustc runs and
+// compiles here, and what a dependent cannot take is a value from it.
 // ---
 fn main() {
     let name = helper::name_of::<helper::My>();
