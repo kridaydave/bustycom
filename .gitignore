@@ -43,6 +43,8 @@ string_as_bytes_out.txt
 # the census's own scratch, artifact and rendered table; `distance/floor.json` is the
 # committed part and is the only file in that directory that is tracked
 /distance/tmp/
+# one census per checkout at a time: `distance/work` is shared by every run in it
+/distance/.census-lock
 /distance-run.json
 distance-census.json
 distance-census.txt

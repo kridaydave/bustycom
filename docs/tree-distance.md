@@ -354,6 +354,13 @@ measured. Each of these is a refusal, not a warning:
   with `--repin` the deliberate way through;
 - **a target directory this run did not create** — a warm `target/` reports `Fresh` for
   crates it never compiled;
+- **a second census in the same checkout.** `distance/work` is one directory for the whole
+  checkout and `stage_tree()` wipes it at the start of every attempt, so two overlapping runs
+  delete each other's trees: measured here, that left a field of **20 crates where the tree has
+  22** — the two blocked behind a refusal were never reported — and a count over a short field
+  reads as if it went up. `crate_census.py run` takes a lock (`distance/.census-lock`) and the
+  second run refuses, naming the pid that holds it; a lock whose process is gone is taken over,
+  so a replaced machine needs no cleanup by hand;
 - **a rerun that disagrees with itself.** `--attempt-reps 2` attempts the tree twice, each
   with a fresh copy of it, a fresh `CARGO_TARGET_DIR` and a fresh `TMPDIR`, and
   `tree_distance.py`'s `determinism` block records both counts and every crate whose status
@@ -372,6 +379,6 @@ invents refusals), runs `./scripts/crate_census.py run --jobs 1 --attempt-reps 2
 `distance-run.json`, `distance-census.json` and the rendered table, and prints both counts
 in the step summary.
 
-Wall: the two-attempt census is **41.8 s** on a 1 vCPU cloud box (`cox.local` class, load
-1.0), of which the rustc reference arm is 23.3 s and each bustc attempt 8.2 s at
+Wall: the two-attempt census is **42-67 s** on a 1 vCPU cloud box (`cox.local` class, load
+1.0-1.9), of which the rustc reference arm is 21-23 s and each bustc attempt 7.5-8.5 s at
 `--jobs 1`; the lane's own build is the long part, and it is the same one `distance` pays.

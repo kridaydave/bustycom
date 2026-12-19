@@ -80,10 +80,62 @@ TREE = os.path.join(ROOT, "fixtures", "distance-tree")
 # whose attempt built anywhere else, because a count off a warm target directory is a
 # fingerprint check and not a compile.
 WORK = "distance/work/"
+LOCK = os.path.join(ROOT, "distance", ".census-lock")
 
 
 class NoBase(Exception):
     """The revision this check needs is not in this clone."""
+
+
+def take_lock():
+    """One census per checkout, because `distance/work` is one directory for it.
+
+    `stage_tree()` wipes that directory at the start of every attempt, so a second run
+    started while the first is building deletes the tree the first is compiling: measured
+    in this checkout, two overlapping runs left a field of 20 crates instead of 22 -- the
+    two that were blocked behind a refusal were never reported -- and a count over a
+    field that is short is the shape that reads as *up* after a regression. So the second
+    run refuses and says which process holds it, rather than measuring a tree that is
+    disappearing under it.
+
+    A lock whose process is gone is taken over: a machine that was replaced mid-run must
+    not need a person to delete a file before the next census can run.
+    """
+    os.makedirs(os.path.dirname(LOCK), exist_ok=True)
+    for _ in range(2):
+        try:
+            fd = os.open(LOCK, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        except FileExistsError:
+            try:
+                with open(LOCK, encoding="utf-8") as f:
+                    other = int(f.read().strip() or 0)
+            except (OSError, ValueError):
+                other = 0
+            if other:
+                try:
+                    os.kill(other, 0)
+                except OSError:
+                    pass
+                else:
+                    raise SystemExit(json.dumps({"error":
+                        "another census is running in this checkout (pid %d) and `distance/work` is one "
+                        "directory for the whole checkout: the second run wipes the trees the first is "
+                        "building, which is how a field comes back short (20 crates instead of 22) and a "
+                        "count reads as if it went up. Wait for it, or remove %s if that process is gone"
+                        % (other, os.path.relpath(LOCK, ROOT))}))
+            os.remove(LOCK)
+            continue
+        with os.fdopen(fd, "w") as f:
+            f.write(str(os.getpid()))
+        return
+    raise SystemExit(json.dumps({"error": "%s could not be taken" % os.path.relpath(LOCK, ROOT)}))
+
+
+def drop_lock():
+    try:
+        os.remove(LOCK)
+    except OSError:
+        pass
 
 
 # ------------------------------------------------------------ reading the inputs
@@ -368,7 +420,11 @@ def instrument(args, tmp):
     command = [sys.executable, os.path.join(ROOT, "scripts", "tree_distance.py"), "run",
                "--bustc", os.path.abspath(bustc), "--profile", args.profile, "--jobs", str(args.jobs),
                "--attempt-reps", str(args.attempt_reps), "--text"]
-    result = subprocess.run(command, cwd=ROOT, env=env, capture_output=True, text=True)
+    take_lock()
+    try:
+        result = subprocess.run(command, cwd=ROOT, env=env, capture_output=True, text=True)
+    finally:
+        drop_lock()
     if not os.path.exists(MEASUREMENT):
         raise SystemExit(json.dumps({"error": "the instrument wrote no %s (exit %d): %s"
                                               % (os.path.relpath(MEASUREMENT, ROOT), result.returncode,
