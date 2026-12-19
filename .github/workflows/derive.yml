@@ -32,7 +32,14 @@ on:
   workflow_dispatch:
     inputs:
       sha:
-        description: "the tree to measure (default: the last successful master push)"
+        # A `workflow_dispatch` input is a **ref**, and `inputs.sha` is interpolated into
+        # `actions/checkout`'s `ref` below -- so a short sha is not something this workflow
+        # can fetch. Given `-f sha=4cdfdab6` (run 50438897752, 19 Dec 03:40Z) the job failed
+        # at `Run actions/checkout@v4: failure` with every later step skipped and `write.json`
+        # never written, which reads like a checkout problem and is an input problem: the
+        # documented escape hatch from a stuck writer was unusable in the form two people
+        # typed it. A branch name, or a full 40-character sha, is what this accepts.
+        description: "the tree to measure: a branch name or a FULL 40-character sha (default: the last successful master push)"
         required: false
 
 concurrency:
