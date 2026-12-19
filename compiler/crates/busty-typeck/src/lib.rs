@@ -6119,10 +6119,9 @@ impl<'a> Checker<'a> {
             // is the length of the slice `self` points at. The distinction the two
             // spellings carry is asked about the *type* (`&T` at `T = [u8]` is the
             // pair, at `T = &[u8]` a word), never about a slice's value.
-            Ty::SlicePointee { elem } => match self.slot_now(elem) {
-                Some(elem) => Ty::Slice { elem, mutable: false, raw: false },
-                None => ty,
-            },
+            Ty::SlicePointee { elem } => {
+                Ty::Slice { elem: self.slot_now(elem).unwrap_or(elem), mutable: false, raw: false }
+            }
             Ty::Array { elem, len } => match self.slot_now(elem) {
                 Some(elem) => Ty::Array { elem, len },
                 None => ty,
@@ -11315,19 +11314,7 @@ self.is_place(base)
                 // substitution share, so a pointee that is itself a reference
                 // (`&&str`, `&&[T]`) is a thin pointer to that value rather than
                 // the value.
-                // A pointee written as a generic parameter of this body is a
-                // *value*: an instantiation records `Ty::SlicePointee` (or a
-                // `DynPointee`) when the parameter is the unsized type, and the
-                // value spelling `Ty::Slice` when it is `&[u8]` — so `&T` is the
-                // fat pair at the first and one thin word at the second. A written
-                // name this build cannot settle that way — an alias to `[u8]` —
-                // keeps the unsized reading below.
-                Some(other) => match match of.as_ref() {
-                    TySrc::Named(name) if self.res.params(self.param_owner).iter().any(|param| &param.name == name) => {
-                        busty_resolve::referenced_value(self.store, other, *mutable)
-                    }
-                    _ => busty_resolve::referenced(self.store, other, *mutable),
-                } {
+                Some(other) => match busty_resolve::referenced(self.store, other, *mutable) {
                     // An associated type bound to the unsized `str` reads back as
                     // `Ty::Str`, so `&Self::Target` is that same `&str` — a written
                     // reference in the pointee (`&&str`) is the only case that is a

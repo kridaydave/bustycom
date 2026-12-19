@@ -16308,34 +16308,6 @@ fn arg_of(
                 None
             }
         }
-        // A bare `[T]` is a type without a size, so it is a legal type argument
-        // exactly at a slot that relaxed `Sized` — `Cow<'a, [u8]>`, a `Ref<'a, [T]>`
-        // — and rustc's `E0277` at every other, on the same rule as `str` and
-        // `dyn Trait` above. The row it carries is `Ty::SlicePointee`, the unsized
-        // spelling, so `&T` at it is the fat pair and `&T` at `T = &[u8]` (a value,
-        // which arrives as `Ty::Slice`) is one word.
-        TySrc::Slice { bare: true, of, .. } => {
-            if !slot.markers.iter().any(|marker| marker == "?Sized") {
-                diags.error(
-                    Code::TRAIT_NOT_IMPLEMENTED,
-                    span,
-                    format!(
-                        "the size for values of type `[{}]` cannot be known at compilation time: `{}` is `Sized` unless it is written `?Sized`, and `[{}]` is not",
-                        of.spelling(),
-                        slot.name,
-                        of.spelling()
-                    ),
-                );
-                return None;
-            }
-            match ty_of(store, res, module, of, scope, what, span, diags).and_then(|inner| ElemTy::of(store, inner)) {
-                Some(elem) => Some(Ty::SlicePointee { elem }),
-                None => {
-                    refusal(diags, span, &format!("a slice of a type this build cannot name an element of ({what})"));
-                    None
-                }
-            }
-        }
         other => ty_of(store, res, module, other, scope, what, span, diags),
     }
 }
@@ -18301,8 +18273,7 @@ pub fn referenced(store: &mut Store, arg: Ty, mutable: bool) -> Option<Ty> {
         // reference to the object, not a word over the object pointer. The
         // reference to the value `&dyn Trait` — `&&dyn Trait` — is answered where
         // the value is known to be one: a written reference's pointee
-        // (`spells_a_reference`), a place borrow, or a parameter's argument
-        // (`referenced_value`).
+        // (`spells_a_reference`) or a place borrow.
         Ty::Dyn { def, owned: false, markers, .. } => Ty::Dyn { def, mutable, owned: false, markers },
         // The value spelling of a slice is the same fat pair: the unsized `[T]` a
         // `?Sized` parameter's argument list carries is `Ty::SlicePointee`, and a
@@ -18365,23 +18336,6 @@ pub fn referenced(store: &mut Store, arg: Ty, mutable: bool) -> Option<Ty> {
             _ => Ty::RefTo { pointee: store.intern_pointee(other), mutable },
         },
     })
-}
-
-/// The reference a *value* of `arg` has: [`referenced`], except that a fat pointer
-/// is a value with a size, so the reference to it is one thin word.
-///
-/// Read where the caller knows its argument is a value rather than the unsized type
-/// of the same spelling — an instantiation's argument list, where `T = &[u8]`
-/// arrives as `Ty::Slice` and `T = [u8]` arrives as `Ty::SlicePointee`. rustc's
-/// `size_of::<&T>()` inside a `fn f<T: ?Sized>(x: &T)` is 8 at the first and 16 at
-/// the second, and the two spellings are what let both answers be given.
-pub fn referenced_value(store: &mut Store, arg: Ty, mutable: bool) -> Option<Ty> {
-    match arg {
-        Ty::Slice { raw: false, .. } | Ty::Dyn { owned: false, .. } => {
-            Some(Ty::RefTo { pointee: store.intern_pointee(arg), mutable })
-        }
-        other => referenced(store, other, mutable),
-    }
 }
 
 /// Whether a written type spells a reference — `&T`, `&mut T`, `*const T`, or the
@@ -21232,6 +21186,27 @@ fn register_impl(
                 let read = match (arg, slot) {
                     (TySrc::Str, Some(slot)) if !slot.is_const && relaxed.get(index).copied().unwrap_or(false) => {
                         Some(Ty::StrPointee)
+                    }
+                    // `impl Borrow<[u8]> for Vec<u8>`: a bare `[T]` at a slot the
+                    // declaration relaxed with `?Sized` is the unsized slice, the
+                    // same reading the `str` arm above takes — and the slot is
+                    // what knows that, so the argument goes through `arg_of`
+                    // exactly as a `?Sized` turbofish argument does.
+                    (TySrc::Slice { bare: true, .. }, Some(_))
+                        if relaxed.get(index).copied().unwrap_or(false) =>
+                    {
+                        arg_of(
+                            store,
+                            res,
+                            module,
+                            arg,
+                            slot.expect("guarded above"),
+                            &format!("the trait `{name}`"),
+                            &header_scope,
+                            &what,
+                            tree.self_ty_span,
+                            diags,
+                        )
                     }
                     (_, Some(slot)) if slot.is_const => arg_of(
                         store,
