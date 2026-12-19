@@ -10047,6 +10047,74 @@ impl BuiltinExpansion {
         self.macro_in_module(&base, last, depth + 1)
     }
 
+    /// The macro a path like `dep::name!` names: the macro `dep` `#[macro_export]`ed
+    /// under `name`, which the metadata image carries as the crate's exported set.
+    ///
+    /// A path is how a dependent reaches an exported macro without a `use`, and how
+    /// a macro of another crate reaches its own sibling — an arm of the image's
+    /// macros writes `$crate::name!`, which this build renders `::dep::name!`, and
+    /// `anyhow`'s `bail!` is exactly that one level in (`$crate::__anyhow!`). The
+    /// crate is looked up through `crate_aliases` first, so `extern crate dep as
+    /// other;` and then `other::name!` is the same macro.
+    ///
+    /// Only the crate's exported root is addressable, so a longer path (`dep::m::n!`)
+    /// answers nothing here — rustc's `E0433` for a plain `macro_rules!`, and this
+    /// build's refusal for anything else.
+    fn exported_macro(&self, krate: &str, name: &str) -> Option<&macro_rules::Definition> {
+        if matches!(krate, "crate" | "self" | "super" | "::") {
+            return None;
+        }
+        let krate_name = self
+            .crate_aliases
+            .iter()
+            .find(|(bound, _)| bound == krate)
+            .map(|(_, krate)| krate.as_str())
+            .unwrap_or(krate);
+        let (_, macros) = self.foreign.iter().find(|(name, _)| name == krate_name)?;
+        macros.iter().find(|def| def.name == name)
+    }
+
+    /// The definition an item-position invocation written as a path names:
+    /// `name!` through textual scope, `crate::name!` through the crate root's
+    /// exported set, and `dep::name!` through a dependency's.
+    ///
+    /// An item-level call site carries its path as one string (`syn`'s segments
+    /// joined), because a `macro_rules!` definition shares the item kind with an
+    /// invocation and only a path keeps the two apart.
+    fn call_definition(&self, name: &str, at: Span) -> Option<macro_rules::Definition> {
+        let segments: Vec<&str> = name.split("::").filter(|segment| !segment.is_empty()).collect();
+        match segments.as_slice() {
+            [only] => self.definition(only, at).cloned(),
+            ["crate", last] => self.definition_at_root(last, at).cloned(),
+            [krate, last] => self.exported_macro(krate, last).cloned(),
+            _ => None,
+        }
+    }
+
+    /// The refusal for an item-position invocation written as a path: which of the
+    /// two things the path could name is missing, in the path's own words.
+    fn no_path_definition(&self, name: &str, span: Span, diags: &mut Diags) {
+        let segments: Vec<&str> = name.split("::").filter(|segment| !segment.is_empty()).collect();
+        let message = match segments.as_slice() {
+            [krate, last] if matches!(*krate, "crate" | "self" | "super") => format!(
+                "cannot find macro `{last}!` by the path `{name}!`: a path reaches a macro at a crate's root, this one names a module of this crate, and the macro it names is not one this module chain writes"
+            ),
+            [krate, last] => match self.foreign.iter().find(|(name, _)| name == krate) {
+                Some((_, macros)) => {
+                    let mut exported: Vec<&str> = macros.iter().map(|def| def.name.as_str()).collect();
+                    exported.sort_unstable();
+                    let carries = match exported.is_empty() {
+                        true => "it exports no macro at all".to_owned(),
+                        false => format!("the macros it exports are {}", exported.iter().map(|name| format!("`{name}!`")).collect::<Vec<_>>().join(", ")),
+                    };
+                    format!("crate `{krate}` exports no macro `{last}!` in the metadata image this build read, and {carries}")
+                }
+                None => format!("the path `{name}!` names no macro this build can expand: `{krate}` is not a crate this build was given with `--extern`, and only a path through one reaches a dependency's macro"),
+            },
+            _ => format!("the path `{name}!` names no macro this build can expand: an exported macro is reachable at its crate's root and nowhere below it"),
+        };
+        diags.error(busty_diag::Code::UNSUPPORTED, span, message);
+    }
 
     /// The macro named `name` that `#[macro_export]` put in the crate root, for a
     /// `crate::name!` path: a definition whose scope is the crate root (`modules`
@@ -10460,8 +10528,14 @@ impl BuiltinExpansion {
             );
             return made;
         };
-        let Some(definition) = self.definition(name, item.span).cloned() else {
-            self.no_definition(name, item.span, diags, "item");
+        let Some(definition) = self.call_definition(name, item.span) else {
+            // A path's refusal names the crate it went through: `dep::name!` is a
+            // question about that crate's exported set, not about this file's
+            // textual scope.
+            match name.contains("::") {
+                true => self.no_path_definition(name, item.span, diags),
+                false => self.no_definition(name, item.span, diags, "item"),
+            }
             return made;
         };
         let tokens = match syn::parse2::<syn::ItemMacro>(item.tokens.clone()) {
@@ -10610,11 +10684,15 @@ impl BuiltinExpansion {
             // exported macro of its own by bare name is written in the defining
             // crate, and so is the call this turn is expanding.
             let caller_origin = std::mem::replace(&mut self.origin, origin);
-            let Some(definition) = self.definition(&invocation.name, invocation.span).cloned() else {
+            let Some(definition) = self.call_definition(&invocation.name, invocation.span) else {
                 // The invocation's place in the walk decides which definitions it
                 // can see, so a macro defined below the block is not in scope —
-                // rustc's "cannot find macro" is the same rule.
-                self.no_definition(&invocation.name, invocation.span, diags, "item");
+                // rustc's "cannot find macro" is the same rule. A path names a
+                // crate's exported set instead, which no place in the walk governs.
+                match invocation.name.contains("::") {
+                    true => self.no_path_definition(&invocation.name, invocation.span, diags),
+                    false => self.no_definition(&invocation.name, invocation.span, diags, "item"),
+                }
                 continue;
             };
             let Some(expanded) = self.expand_tokens(&invocation.name, &definition, invocation.tokens, invocation.span, depth, diags)
@@ -10973,12 +11051,22 @@ impl BuiltinExpansion {
         match &expr.kind {
             ExprKind::Macro(payload) => {
                 let MacroExpr { path, leading_colon, format, first, args, tokens, arguments_error, from_expansion } = &**payload;
+                // The body parser writes a leading `::` as a segment of its own so a
+                // reader that only takes the segments cannot lose the difference
+                // between `m!` and `::m!`. It is the path's absoluteness rather than a
+                // name, and reading it as one made the refusal print `::::::dep::m!`
+                // — and made every path test below see a first segment that names no
+                // crate.
+                let (path, leading_colon): (&[String], bool) = match path.first().map(String::as_str) {
+                    Some("::") => (&path[1..], true),
+                    _ => (path.as_slice(), *leading_colon),
+                };
                 // `crate::name!` reaches the macro `#[macro_export]` put in the crate
                 // root; a path that does not name one is rustc's E0433, not a macro
                 // this build declines to read. `crate::a::b!` for a plain `macro_rules!`
                 // is E0433 in rustc too (only exported macros are path-addressable),
                 // so a middle segment never resolves here.
-                if !*leading_colon && path.len() >= 2 && path[0] == "crate" {
+                if !leading_colon && path.len() >= 2 && path[0] == "crate" {
                     let mname = path.last().cloned().unwrap_or_default();
                     let root = if path.len() == 2 { self.definition_at_root(&mname, expr.span).cloned() } else { None };
                     return match root {
@@ -11002,15 +11090,13 @@ impl BuiltinExpansion {
                 }
                 // `dep::name!` reaches a macro `dep` `#[macro_export]`ed without an
                 // import: an exported macro is at its crate's root, and rustc
-                // resolves a path there as readily as an imported name.
-                if !*leading_colon && path.len() == 2 {
-                    let foreign = self
-                        .foreign
-                        .iter()
-                        .find(|(krate, _)| *krate == path[0])
-                        .and_then(|(_, macros)| macros.iter().find(|def| def.name == path[1]))
-                        .cloned();
-                    if let Some(definition) = foreign {
+                // resolves a path there as readily as an imported name. The
+                // absolute spelling `::dep::name!` is the same path, and is the one
+                // that matters most: `$crate::name!` in an arm the image carried is
+                // written that way here, so `anyhow::bail!` — a `$crate::__anyhow!`
+                // one level in — is this arm.
+                if path.len() == 2 {
+                    if let Some(definition) = self.exported_macro(&path[0], &path[1]).cloned() {
                         return match self.expand_expression(&path[1], &definition, tokens.clone(), expr.span, diags, depth) {
                             Some(expanded) => expanded,
                             None => {
@@ -11020,7 +11106,7 @@ impl BuiltinExpansion {
                         };
                     }
                 }
-                if !*leading_colon && path.len() == 1 {
+                if !leading_colon && path.len() == 1 {
                     if let Some(definition) = self.definition(&path[0], expr.span).cloned() {
                         return match self.expand_expression(&path[0], &definition, tokens.clone(), expr.span, diags, depth) {
                             Some(expanded) => expanded,
@@ -11066,7 +11152,7 @@ impl BuiltinExpansion {
                 // `vec!` reads its own tokens (the `;` form is not an expression
                 // list) and so does `asm!` (`inout(reg) p` is not one either), so a
                 // failed generic parse is no refusal for either.
-                let reads_its_own_tokens = !*leading_colon
+                let reads_its_own_tokens = !leading_colon
                     && ((path.len() == 1 && path[0] == "vec")
                         // `stringify!` prints whatever tokens it is given, and its
                         // argument need not be an expression: `syn` writes
@@ -11102,7 +11188,7 @@ impl BuiltinExpansion {
                 // `panic!` is the exception: a message that is formatted rather than
                 // static falls through to the formatter below, whose arguments are
                 // the expanded ones.
-                if !*leading_colon && path.len() == 1 && PRELUDE_MACROS.contains(&path[0].as_str()) {
+                if !leading_colon && path.len() == 1 && PRELUDE_MACROS.contains(&path[0].as_str()) {
                     let debug_assertions = self.cfg.holds(&Cfg::Name("debug_assertions".to_owned()));
                     if let Some(kind) =
                         builtin_prelude_macro(&path[0], tokens, expr.span, *from_expansion, debug_assertions, diags)
@@ -11126,7 +11212,7 @@ impl BuiltinExpansion {
                 let args: Vec<ExprTree> = args.iter().map(|arg| self.expr(arg, diags, failed, depth)).collect();
                 match expand_macro(
                     path,
-                    *leading_colon,
+                    leading_colon,
                     format.as_deref(),
                     first.as_ref(),
                     &args,
