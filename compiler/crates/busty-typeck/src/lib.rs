@@ -25711,6 +25711,7 @@ self.is_place(base)
                         self.expect(span, elem_ty, Some(sig.params[0]))?;
                     }
                     let out_ty = self.expect(span, sig.ret, None)?;
+                    let out_ty = self.payload_instantiation(out_ty, span);
                     // A function answering a reference answers the `OptRef`
                     // shape (`Option<&OsStr>` is a tag beside an address),
                     // as the `OptRef` receiver's own `map` already reads it.
@@ -26158,6 +26159,7 @@ self.is_place(base)
                             self.expect(span, elem_ty, Some(sig.params[0]))?;
                         }
                         let out_ty = self.expect(span, sig.ret, None)?;
+                        let out_ty = self.payload_instantiation(out_ty, span);
                         let result_ty = match self.representative(out_ty) {
                             Ty::Ref { def, mutable: out_mutable } => Ty::OptRef { elem: ElemTy::Adt(def), mutable: out_mutable, raw: false },
                             Ty::PrimRef { elem: out_elem, mutable: out_mutable } => Ty::OptRef { elem: out_elem, mutable: out_mutable, raw: false },
@@ -38276,6 +38278,18 @@ self.is_place(base)
         }
     }
 
+    /// A payload's type, with an open application settled into the instantiation
+    /// it names first. `Some(Pair { .. })` over a crate's own generic struct is an
+    /// `Option` of `Pair<u64>`: the literal is an [`Ty::App`] while its arguments
+    /// are being inferred, and an element is a shape the store names by `DefId`, so
+    /// the application has to become the instantiation before the payload question
+    /// can be answered. An argument that never settles settles nothing here, and
+    /// the caller then refuses the payload by name exactly as it did before.
+    fn payload_instantiation(&mut self, ty: Ty, span: Span) -> Ty {
+        let settled = self.settled(ty);
+        self.settle_app(settled, span)
+    }
+
     /// The option an element read out of a sequence answers: the element's own
     /// `Option<T>`, and `Option<&T>` — the [`Ty::OptRef`] shape the program writes
     /// — when the element is a reference. `Vec::<&u8>::pop` answering
@@ -38328,6 +38342,7 @@ self.is_place(base)
                 let _ = self.unify(open, Ty::Option { elem });
                 return Ok(TExpr { ty: Ty::Option { elem }, span, kind: TExprKind::Some(Box::new(value)) });
             }
+            let value_ty = self.payload_instantiation(value_ty, span);
             let Some(opt_ty) = Self::option_of_payload(value_ty) else {
                 refusal(
                     self.diags,
@@ -38387,7 +38402,7 @@ self.is_place(base)
                     // first: `Some((1, 2))` is an option of a tuple whose members
                     // are integer literals, and an unsettled row is a shape MIR
                     // has no lowering for (a `BUSTY001` from `{:?}` of one).
-                    let value_ty = self.settled(value.ty);
+                    let value_ty = self.payload_instantiation(value.ty, span);
                     let value = TExpr { ty: value_ty, ..value };
                     let Some(opt_ty) = Self::option_of_payload(value_ty) else {
                         refusal(
