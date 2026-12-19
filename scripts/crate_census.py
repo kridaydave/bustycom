@@ -323,13 +323,19 @@ def branch_problems(local, master):
     out = []
     if local["compiled"] < master["compiled"]:
         out.append(
-            "the floor is %d compiled on this branch and %d on master: it is a minimum that only rises, so this "
-            "is a post-hoc edit of a claim about the tree rather than a measurement of it" % (local["compiled"], master["compiled"]))
+            "the committed floor names %d crates and master's names %d: it is a minimum that only rises, so a "
+            "branch whose copy of it is lower has edited a claim about the tree rather than measured one"
+            % (local["compiled"], master["compiled"]))
     named = set(local["crates"])
     for name in master["crates"]:
         if name not in named:
-            out.append("%s leaves the floor: a crate that compiled on master and does not here is a regression to "
-                       "report by name, never a floor to lower" % name)
+            # Not "left the floor": nothing was compiled to leave it. A branch behind a
+            # floor-raising landing is the ordinary way this reads, and so is a real
+            # regression -- so the sentence says which list a crate is in and where it is
+            # missing from, and never that it stopped compiling.
+            out.append("%s is present in master's list and absent from this branch's: either this branch's copy "
+                       "of the floor predates a raise or a real regression is being papered over, and a census of "
+                       "this head is what tells the two apart" % name)
     if local["crates_total"] < master["crates_total"]:
         out.append("the field is %s crates on this branch and %s on master: the denominator is part of the number, "
                    "and a smaller one makes the same count read as a larger fraction"
@@ -480,6 +486,23 @@ def master_floor(asked="origin/master"):
                  "clone needs one of them fetched" % asked)
 
 
+# Nothing is compiled on `--check` without an artifact: both floor files are committed JSON.
+# The basis is a field and a printed line rather than a footnote, because the ordinary case
+# -- a branch behind a floor-raising landing -- used to print a regression claim ("`anyhow`
+# leaves the floor: a crate that compiled on master and does not here") that this command
+# never measured, and a reader had no way to tell a comparison from a measurement.
+CHECK_BASIS = "comparing committed files only, nothing was compiled"
+
+
+def comparison_lines(local, master, ref, found):
+    """The branch's half as a reader sees it: what was compared, then what differs."""
+    return (["floor: " + CHECK_BASIS,
+             "floor: %d compiled on this branch, %d on %s (%d of %d names unchanged)"
+             % (local["compiled"], master["compiled"], ref,
+                len(set(local["crates"]) & set(master["crates"])), len(master["crates"]))]
+            + ["  - " + problem for problem in found])
+
+
 def check(args):
     if args.artifact:
         floor = floor_of(load_json(FLOOR, "the floor"), FLOOR_PATH)
@@ -489,7 +512,9 @@ def check(args):
         for problem in found:
             lines.append("  - " + problem)
         print("\n".join(lines) if args.text else json.dumps(
-            {"ok": not found, "line": headline(measurement), "problems": found,
+            {"ok": not found, "basis": "the artifact named on the command line: %d crates compiled in it"
+                                       % len(compiled_names(measurement)),
+             "line": headline(measurement), "problems": found,
              "floor": floor["compiled"], "compiled": (measurement.get("counts") or {}).get("compiled"),
              "consumable": len(consumable_names(measurement))}, indent=2))
         return 2 if found else 0
@@ -511,13 +536,11 @@ def check(args):
                                   "census" % (ref, FLOOR_PATH)}))
         return 0
     found = branch_problems(local, master)
-    print(json.dumps({"ok": not found, "branch": local["compiled"], "master": master["compiled"],
+    print(json.dumps({"ok": not found, "basis": CHECK_BASIS,
+                      "branch": local["compiled"], "master": master["compiled"],
                       "branch_names": len(local["crates"]), "master_names": len(master["crates"]),
                       "problems": found}, indent=2) if not args.text else
-          "\n".join(["floor: %d compiled on this branch, %d on %s (%d of %d names unchanged)"
-                     % (local["compiled"], master["compiled"], ref,
-                        len(set(local["crates"]) & set(master["crates"])), len(master["crates"]))]
-                    + ["  - " + problem for problem in found]))
+          "\n".join(comparison_lines(local, master, ref, found)))
     return 2 if found else 0
 
 

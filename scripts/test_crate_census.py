@@ -177,10 +177,46 @@ class NoNumberFromAnUnpinnedRun(unittest.TestCase):
         self.assertEqual(refusal(["disagrees with itself", "beta 1.0.0"], found), [], found)
 
 
+class AComparisonIsNotAMeasurement(unittest.TestCase):
+    """`--check` without an artifact compiles nothing, and its output has to say so.
+
+    The ordinary case is a branch behind a floor-raising landing: its committed floor names
+    11, master's names 12, and the crate in the difference compiles fine. The sentence used
+    to read "`anyhow` leaves the floor: a crate that compiled on master and does not here",
+    which is a regression claim this command never measured — the same class of defect as an
+    instrument that names a reading it did not take.
+    """
+
+    def test_the_branch_half_names_its_basis(self):
+        lines = crate_census.comparison_lines(
+            {"compiled": 11, "crates": ["alpha 1.0.0"], "crates_total": 3},
+            {"compiled": 12, "crates": ["alpha 1.0.0", "beta 1.0.0"], "crates_total": 3},
+            "origin/master", [])
+        self.assertIn("floor: comparing committed files only, nothing was compiled", lines,
+                      "a branch comparison does not say that nothing was compiled, so a list "
+                      "difference reads as a measurement")
+        self.assertTrue(lines[1].startswith("floor: 11 compiled on this branch, 12 on origin/master"),
+                        lines[1])
+
+    def test_a_name_in_the_difference_is_a_list_difference(self):
+        found = crate_census.branch_problems(
+            {"compiled": 1, "crates": ["alpha 1.0.0"], "crates_total": 3},
+            {"compiled": 2, "crates": ["alpha 1.0.0", "beta 1.0.0"], "crates_total": 3})
+        self.assertEqual(refusal(["beta 1.0.0", "present in master's list and absent from this "
+                                 "branch's"], found), [], found)
+        self.assertFalse([problem for problem in found if "compiled on master" in problem],
+                         "a crate absent from a committed list is still reported as having "
+                         "compiled on master: nothing was compiled to know that")
+
+    def test_the_count_difference_names_the_two_lists(self):
+        found = crate_census.branch_problems(
+            {"compiled": 1, "crates": ["alpha 1.0.0"], "crates_total": 3},
+            {"compiled": 2, "crates": ["alpha 1.0.0", "beta 1.0.0"], "crates_total": 3})
+        self.assertEqual(refusal(["the committed floor names 1 crates and master's names 2"], found),
+                         [], found)
+
+
 class TheFloorOnlyRises(unittest.TestCase):
-    def test_a_branch_that_removed_a_name_is_refused_by_name(self):
-        found = crate_census.branch_problems({"compiled": 1, "crates": ["alpha 1.0.0"], "crates_total": 3}, FLOOR)
-        self.assertEqual(refusal(["beta 1.0.0", "regression to report by name"], found), [], found)
 
     def test_a_branch_that_left_the_floor_alone_passes(self):
         self.assertEqual(crate_census.branch_problems(FLOOR, FLOOR), [])
