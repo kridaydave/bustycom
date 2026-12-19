@@ -3592,6 +3592,21 @@ class LaneOrderTest(unittest.TestCase):
         self.assertIn("needs.build.result == 'success'", condition,
                       "`in-process` runs on a tree whose build failed")
 
+    def test_the_arm_waits_for_the_required_lane_that_measures_beside_it(self):
+        """On one machine the arm's compile is the fourth load on four cores.
+
+        `selftest` was measured four times a day on a hosted runner with three lanes at once
+        and its sampler tests passed; run 50478359976 ran the same three lanes plus this arm's
+        `--features llvm` compile and failed `test_core.PeaksTest` with a reading that named
+        the `sh` window before its `exec` — a host reading that is wrong rather than empty, so
+        no refusal catches it. The required lane is the one that must not move, so the arm
+        waits for it: same corpus, same shard count, later.
+        """
+        job = self.jobs(self.read("busty.yml"))["in-process"]
+        self.assertIn("selftest", self.needs(job),
+                      "`in-process` runs beside the required lane again, and on the box its "
+                      "compile is the load that makes `selftest`'s host readings wrong")
+
     def test_the_wall_is_ordered_behind_the_lanes_that_load_the_box(self):
         """A wall lane cannot share a machine with the lanes whose load it refuses.
 

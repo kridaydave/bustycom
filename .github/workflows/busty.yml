@@ -3099,7 +3099,18 @@ jobs:
     # is push-only, and a job that needs a skipped one is skipped whatever its own `if`
     # says. On a red build this lane is skipped rather than reading a tree that does not
     # compile, which is not silence — `verdict` names the arm's conclusion.
-    needs: build
+    #
+    # **It waits for `selftest` since 19 Dec**, and that edge is the required lane's quiet
+    # box rather than this lane's turn. While every lane is on `poopmachine`, this one's
+    # compile is a fourth load on four cores beside `selftest`'s three lanes, and the
+    # required lane carries host readings that a loaded box gets wrong rather than empty:
+    # run 50478359976 failed `test_core.PeaksTest.test_the_tree_records_which_programs_it_held`
+    # (the sampler named the `sh` window before its `exec`) with this arm compiling on the
+    # same machine, on a branch that touches neither the compiler nor the harness. Three lanes
+    # on four cores is the concurrency `selftest` had on the image and passed with; four is
+    # not. This lane is not required, so it is the one that moves, and the arm's own verdict
+    # is unchanged — it reads the same corpus at the same shard count, later.
+    needs: [build, selftest]
     if: always() && needs.build.result == 'success' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || github.event_name == 'pull_request')
     # `GRADED_RUNNER` on every event, and this lane is the one that left the box instead of
     # joining it. It carries LLVM 23.1.3's development headers and builds and selects the
