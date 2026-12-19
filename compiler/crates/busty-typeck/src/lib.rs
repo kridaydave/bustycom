@@ -26005,8 +26005,14 @@ self.is_place(base)
                     // option holds, so the item is read out of the address it
                     // names: `copied` is `T: Copy`'s read (rustc's E0277 when it
                     // is not), and `cloned` is that same read for a copyable
-                    // payload, the text copied for a `String`, and a named
-                    // refusal for the rest — those `Clone` bodies are not here.
+                    // payload and the text copied for a `String`. An item that
+                    // owns storage is its own `Clone`, asked through the adapter
+                    // exactly as `o.cloned()`'s body asks it — `x.clone()` on the
+                    // reference the payload is — so a dependency's carried body
+                    // and a parameter's declared bound answer here as they do at
+                    // a direct call. A pointee whose `Clone` is reached nowhere
+                    // from here refuses by name rather than being byte-copied
+                    // into two owners of one buffer.
                     ("copied" | "cloned", 0) => {
                         // rustc implements both on `Option<&T>` alone: a raw
                         // pointer's option has neither method at all.
@@ -26046,8 +26052,27 @@ self.is_place(base)
                                 return Err(());
                             }
                             (false, false) => {
-                                refusal(self.diags, span, &format!("a `cloned` on an `Option<&{}>` whose `Clone` is a body this build cannot run", self.shown(pointee)));
-                                return Err(());
+                                // The answer is an `Option` of the item's type, so a
+                                // payload this build cannot name an `Option` of
+                                // refuses here — before any `Clone` is asked for,
+                                // and with the sentence `copied`'s arm already
+                                // writes for the same wall.
+                                if Self::option_of_payload(pointee).is_none() {
+                                    refusal(self.diags, span, &format!("a `{name}` on an `Option` of `{}` (this build has no value of that type)", self.shown(pointee)));
+                                    return Err(());
+                                }
+                                // The item's own `Clone`, resolved where
+                                // `x.clone()` resolves it. The probe decides
+                                // whether the adapter can answer at all, so a
+                                // pointee with no reachable `Clone` keeps a named
+                                // refusal at the `cloned` span rather than the
+                                // inner call's sentence at a synthetic one.
+                                let cloned = self.option_cloned_through_its_clone(receiver, span);
+                                let Some(cloned) = cloned else {
+                                    refusal(self.diags, span, &format!("a `cloned` on an `Option<&{}>` whose `Clone` is not reachable from here", self.shown(pointee)));
+                                    return Err(());
+                                };
+                                return Ok(cloned);
                             }
                         };
                         return Ok(TExpr {
@@ -33456,6 +33481,81 @@ self.is_place(base)
             })),
         };
         self.check_expr(&block, None)
+    }
+
+    /// `o.cloned()` over an item this build cannot copy by reading it: rustc's
+    /// `impl<'a, T: Clone> Option<&'a T>::cloned` is `self.map(|x| x.clone())`, so
+    /// the item's own `Clone` is asked by writing that body down and checking it —
+    /// `match o { Some(x) => Some(x.clone()), None => None }` — rather than by
+    /// reading the pointee's bytes, which for a payload that owns storage would be
+    /// two owners of one buffer.
+    ///
+    /// The `clone` inside is the **direct** call on the reference the pattern
+    /// binds, so it resolves where `x.clone()` resolves: the pointee's own impl
+    /// row, a dependency's carried body, or a parameter's declared bound. Nothing
+    /// here names `Clone for &T` — the adapter's item type is the reference and
+    /// the body wanted is the pointee's, which is what the direct call already
+    /// answers.
+    ///
+    /// The check runs under a probe first, so a pointee with no reachable `Clone`
+    /// answers `None` with no diagnostics of its own and the caller can refuse by
+    /// name at the `cloned` span instead of at a synthetic one.
+    fn option_cloned_through_its_clone(&mut self, receiver: &ExprTree, span: Span) -> Option<TExpr> {
+        let item = "<the item this cloned copies>";
+        let at = |name: &str| ExprTree {
+            span,
+            kind: ExprKind::Path(Box::new(PathExpr { segments: vec![name.to_owned()], span, type_args: Vec::new() })),
+        };
+        let cloned = ExprTree {
+            span,
+            kind: ExprKind::MethodCall(Box::new(MethodCallExpr {
+                receiver: Box::new(at(item)),
+                name: "clone".to_owned(),
+                name_span: span,
+                type_args: Vec::new(),
+                args: Vec::new(),
+            })),
+        };
+        // `Some(<item>.clone())` rather than `Option::Some(..)`: the variant's own
+        // constructor is the name rustc's body reaches, and the bare one is the
+        // shape this build's `match` already binds.
+        let some = ExprTree {
+            span,
+            kind: ExprKind::Call(Box::new(CallExpr {
+                callee: vec!["Some".to_owned()],
+                callee_span: span,
+                type_args: Vec::new(),
+                args: vec![cloned],
+            })),
+        };
+        let tree = ExprTree {
+            span,
+            kind: ExprKind::Match(Box::new(MatchExpr {
+                scrutinee: Box::new(receiver.clone()),
+                arms: vec![
+                    ArmTree {
+                        pattern: PatTree::Variant {
+                            path: vec!["Some".to_owned()],
+                            path_span: span,
+                            args: vec![PatTree::Binding { name: item.to_owned(), mutable: false, by_ref: None, span }],
+                            parens: true,
+                            rest: None,
+                        },
+                        guard: None,
+                        body: some,
+                        span,
+                    },
+                    ArmTree {
+                        pattern: PatTree::Variant { path: vec!["None".to_owned()], path_span: span, args: Vec::new(), parens: false, rest: None },
+                        guard: None,
+                        body: at("None"),
+                        span,
+                    },
+                ],
+            })),
+        };
+        self.probe_rolled_back(|check| check.check_expr(&tree, None).ok())?;
+        self.check_expr(&tree, None).ok()
     }
 
     /// How many `*` a value of `ty` stands behind before it *is* a `Vec`: the
