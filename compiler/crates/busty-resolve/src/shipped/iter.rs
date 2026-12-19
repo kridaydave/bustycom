@@ -51,9 +51,9 @@ fn locate(store: &Store, res: &Resolution, out: &mut Builtins) {
         .or_else(|| item(store, res, &["__busty_alloc_crate", "vec", "IntoIter"]));
 }
 
-/// The four adaptors a crate may name as a *type*: rustc's `Map<I, F>`,
-/// `Cloned<I>`, `Copied<I>` and `Flatten<I>`, which a crate holds in struct fields
-/// and steps with `next()`/`next_back()`.
+/// The adaptors a crate may name as a *type*: rustc's `Map<I, F>`, `Cloned<I>`,
+/// `Copied<I>`, `Flatten<I>` and `Peekable<I>`, which a crate holds in struct
+/// fields and steps with `next()`/`next_back()`/`peek()`.
 ///
 /// This build's iterator is the sequence a chain materialised — a chain bound to a
 /// name is a `Vec` of its items, and `next` takes from the front of it — so each
@@ -61,22 +61,33 @@ fn locate(store: &Store, res: &Resolution, out: &mut Builtins) {
 /// declarations in the prelude exist so the name resolves in an import; the type
 /// behind it is [`adaptor_ty`], which computes the item from the arguments rustc's
 /// adaptor carries.
+///
+/// `Peekable` is the one of the five whose *own* machinery is absent rather than
+/// merely unnamed: rustc's holds the item it has already pulled in
+/// `Option<I::Item>` and answers `peek` with a borrow of that cache, which is a
+/// reference to an associated type — a type this build cannot spell (#BUST-912).
+/// A materialised sequence needs no cache, because nothing has been taken out of
+/// it yet: `peek` reads the front and `next` takes it, so the name is the same
+/// sequence the chain already is and the two methods are the sequence's own
+/// `first` and `next`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Adaptor {
     Map,
     Cloned,
     Copied,
     Flatten,
+    Peekable,
 }
 
-/// Which adaptor type `def` is, when it is one of the four. A def this build does
-/// not declare — a crate's own `Map` — is not one, and keeps its own meaning.
+/// Which adaptor type `def` is, when it is one of them. A def this build does not
+/// declare — a crate's own `Map` — is not one, and keeps its own meaning.
 pub fn adaptor(store: &Store, res: &Resolution, def: DefId) -> Option<Adaptor> {
     for (name, kind) in [
         ("Map", Adaptor::Map),
         ("Cloned", Adaptor::Cloned),
         ("Copied", Adaptor::Copied),
         ("Flatten", Adaptor::Flatten),
+        ("Peekable", Adaptor::Peekable),
     ] {
         if item(store, res, &["core", "iter", name]) == Some(def) {
             return Some(kind);
@@ -85,16 +96,17 @@ pub fn adaptor(store: &Store, res: &Resolution, def: DefId) -> Option<Adaptor> {
     None
 }
 
-/// `Map<I, F>`/`Cloned<I>`/`Copied<I>`/`Flatten<I>` as the type this build has
-/// for it: the sequence the chain produces, `Vec<item>`, with the item read from
-/// the written arguments.
+/// `Map<I, F>`/`Cloned<I>`/`Copied<I>`/`Flatten<I>`/`Peekable<I>` as the type this
+/// build has for it: the sequence the chain produces, `Vec<item>`, with the item
+/// read from the written arguments.
 ///
 /// `Map`'s item is the function's answer, `Cloned`'s and `Copied`'s the value
-/// behind the item it was handed, and `Flatten`'s is the element of the sequence
-/// that item is. The argument naming the source is only read for the type it *is*:
-/// the adaptors below it in the chain were already read this way, so an inner
-/// `Flatten<I>` is the `Vec` this function answered for it.
-pub fn adaptor_ty(store: &mut Store, res: &Resolution, kind: Adaptor, args: &[Ty]) -> Option<Ty> {
+/// behind the item it was handed, `Flatten`'s is the element of the sequence that
+/// item is, and `Peekable`'s is the item of the walk it wraps — a lookahead hands
+/// the same items as the walk under it. The argument naming the source is only read
+/// for the type it *is*: the adaptors below it in the chain were already read this
+/// way, so an inner `Flatten<I>` is the `Vec` this function answered for it.
+pub fn adaptor_ty(store: &mut Store, res: &mut Resolution, kind: Adaptor, args: &[Ty]) -> Option<Ty> {
     let source = *args.first()?;
     let elem = match kind {
         Adaptor::Map => {
@@ -106,6 +118,7 @@ pub fn adaptor_ty(store: &mut Store, res: &Resolution, kind: Adaptor, args: &[Ty
             ElemTy::of(store, ret)?
         }
         Adaptor::Cloned | Adaptor::Copied => walk_item(store, res, source)?.pointee(store)?,
+        Adaptor::Peekable => walk_item(store, res, source)?,
         Adaptor::Flatten => {
             let inner = walk_item(store, res, source)?;
             let inner_ty = match inner {
@@ -139,22 +152,33 @@ pub fn adaptor_ty(store: &mut Store, res: &Resolution, kind: Adaptor, args: &[Ty
 }
 
 /// The item the sequence a converter was handed yields: `Vec<T>` and a materialised
-/// adaptor value hand `T`, `slice::Iter<T>` hands `&T`, and `vec::IntoIter<T>`
-/// hands `T`.
-fn walk_item(store: &mut Store, res: &Resolution, ty: Ty) -> Option<ElemTy> {
+/// adaptor value hand `T`, `slice::Iter<T>` hands `&T`, `vec::IntoIter<T>` hands
+/// `T`, and a type a crate wrote a `Iterator` impl for hands whatever that impl
+/// binds `Item` to.
+fn walk_item(store: &mut Store, res: &mut Resolution, ty: Ty) -> Option<ElemTy> {
     if let Ty::Vec { elem } = ty {
         return Some(elem);
     }
     let (template, args) = res.decompose(ty)?;
-    let argument = *args.first()?;
-    if builtin(store, res, "slice", "Iter") == Some(template) {
-        let element = ElemTy::of(store, argument)?;
-        return reference_elem(store, element, false);
+    if let Some(argument) = args.first() {
+        if builtin(store, res, "slice", "Iter") == Some(template) {
+            let element = ElemTy::of(store, *argument)?;
+            return reference_elem(store, element, false);
+        }
+        if into_iter(store, res) == Some(template) {
+            return ElemTy::of(store, *argument);
+        }
     }
-    if into_iter(store, res) == Some(template) {
-        return ElemTy::of(store, argument);
+    // Another adaptor named as the source: `Peekable<Cloned<I>>` hands what
+    // `Cloned<I>` does, and the item of an inner adaptor is the answer
+    // [`adaptor_ty`] already gives for it.
+    if let Some(kind) = adaptor(store, res, template) {
+        let inner = adaptor_ty(store, res, kind, &args)?;
+        return ElemTy::of(store, inner);
     }
-    None
+    let iterator = builtin(store, res, "iter", "Iterator")?;
+    let item = res.assoc_unique(store, ty, iterator, "Item")?;
+    ElemTy::of(store, item)
 }
 
 /// A shipped item by path, under the two roots a program spells `core` by.
@@ -179,7 +203,7 @@ pub fn shipped_iterator_path(store: &Store, res: &Resolution, segments: &[String
     }
     if matches!(root.as_str(), "core" | "std")
         && module == "iter"
-        && matches!(name.as_str(), "Map" | "Cloned" | "Copied" | "Flatten")
+        && matches!(name.as_str(), "Map" | "Cloned" | "Copied" | "Flatten" | "Peekable")
     {
         return item(store, res, &["core", "iter", name]);
     }

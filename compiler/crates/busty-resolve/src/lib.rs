@@ -19493,10 +19493,10 @@ fn ty_of(
             if res.is_option_def(def) {
                 return option_ty(store, res, module, args, scope, what, span, diags);
             }
-            // `core::iter::{Map, Cloned, Flatten}`: the three adaptors a crate
-            // may name as a type. This build's iterator is the sequence a chain
-            // materialised, so each name is the `Vec` of the items it hands — see
-            // [`shipped::iter::adaptor_ty`], which the checker asks the same
+            // `core::iter::{Map, Cloned, Copied, Flatten, Peekable}`: the adaptors
+            // a crate may name as a type. This build's iterator is the sequence a
+            // chain materialised, so each name is the `Vec` of the items it hands —
+            // see [`shipped::iter::adaptor_ty`], which the checker asks the same
             // question of, so a declaration's field and a body's annotation cannot
             // disagree about what the name is.
             if let Some(kind) = shipped::iter::adaptor(store, res, def) {
@@ -19506,6 +19506,13 @@ fn ty_of(
                 }
                 return match shipped::iter::adaptor_ty(store, res, kind, &concrete) {
                     Some(ty) => Some(ty),
+                    // The item is not nameable yet when the sequence is a type the
+                    // crate wrote a `Iterator` impl for and this is the field pass:
+                    // the impls are read after every field, so the binding is the
+                    // one thing this pass cannot see. Silent, so the field is
+                    // deferred and asked again where the impls exist; the refusal
+                    // below is for the attempt after that one.
+                    None if !res.impls_read && !res.building.is_empty() => None,
                     None => {
                         refusal(
                             diags,

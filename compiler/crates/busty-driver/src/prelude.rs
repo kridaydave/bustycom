@@ -7261,8 +7261,8 @@ pub fn names_exact_size<'a>(texts: impl Iterator<Item = &'a str>) -> bool {
     texts.into_iter().any(|text| code_names(text, "ExactSizeIterator"))
 }
 
-/// Whether the crate writes one of the four adaptors it may name as a *type*:
-/// `Map`, `Cloned`, `Copied` or `Flatten`.
+/// Whether the crate writes one of the adaptors it may name as a *type*: `Map`,
+/// `Cloned`, `Copied`, `Flatten` or `Peekable`.
 ///
 /// A crate reaches one by importing it (`use std::iter::{Cloned, Copied, Flatten,
 /// Map};`) or by spelling the path, and both write the whole word — which is the
@@ -7275,6 +7275,7 @@ pub fn names_iter_adaptors<'a>(texts: impl Iterator<Item = &'a str>) -> bool {
             || code_names(text, "Cloned")
             || code_names(text, "Copied")
             || code_names(text, "Flatten")
+            || code_names(text, "Peekable")
     })
 }
 

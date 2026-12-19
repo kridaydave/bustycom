@@ -3546,8 +3546,8 @@ fn next_back(&mut self) -> Option<Self::Item>;
 }
 "#;
 
-/// `core::iter::{Map, Cloned, Copied, Flatten}`: the four adaptors a crate may
-/// name as a *type*, spliced only for a crate that writes one of them.
+/// `core::iter::{Map, Cloned, Copied, Flatten, Peekable}`: the adaptors a crate
+/// may name as a *type*, spliced only for a crate that writes one of them.
 ///
 /// `clap_builder` holds `Map<Flatten<vec::IntoIter<Vec<AnyValue>>>, fn(AnyValue) ->
 /// T>` in a struct field and steps it with `next()`/`next_back()`, so the names have
@@ -3584,6 +3584,13 @@ pub struct Copied<I> {
 /// `core::iter::Flatten`: rustc's `flatten` adapter, a walk whose item is itself a
 /// sequence, handing that sequence's elements.
 pub struct Flatten<I> {
+}
+/// `core::iter::Peekable`: rustc's lookahead — a walk that can read its next item
+/// without taking it. `csv` holds one in a record iterator's field and calls
+/// `next` and `peek` on it, and a field of rustc's own `Option<I::Item>` cache is
+/// a reference to an associated type, which is the machinery this build does not
+/// have. A materialised sequence needs no cache: `peek` is the sequence's `first`.
+pub struct Peekable<I> {
 }
 "#;
 
