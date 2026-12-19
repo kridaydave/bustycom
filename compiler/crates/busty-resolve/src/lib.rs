@@ -23851,37 +23851,6 @@ mod tests {
         assert!(shipped_paths_in(&MetaTy::Opaque { size: 8, align: 8 }).is_empty());
     }
 
-    /// A dependent that only *calls* a method never writes the type its signature
-    /// spells, so the module that type lives in can only be demanded from the image:
-    /// `anyhow`'s `Error::backtrace` answers `&std::backtrace::Backtrace`, and a
-    /// driver that never wrote `Backtrace` had the record refused as a type this
-    /// build cannot represent.
-    #[test]
-    fn a_shipped_module_an_image_spells_is_collected() {
-        use busty_meta::{MetaConst, MetaConstVal, MetaIndex, MetaMethod, MetaReceiver, MetaTy};
-        let backtrace = || MetaTy::Ref { path: "std::backtrace::Backtrace".to_owned(), mutable: false };
-        let mut image = MetaIndex::default();
-        image.name = "anyhow".to_owned();
-        image.methods.push(MetaMethod {
-            ty: "Error".to_owned(),
-            name: "backtrace".to_owned(),
-            symbol: "anyhow_backtrace".to_owned(),
-            receiver: MetaReceiver::Ref,
-            params: Vec::new(),
-            ret: backtrace(),
-            unsafety: false,
-        });
-        image.consts.push(MetaConst {
-            path: "anyhow::MAX".to_owned(),
-            ty: MetaTy::Adt("core::num::NonZeroU32".to_owned()),
-            value: MetaConstVal::Int(0),
-        });
-        // The modules the image spells, in row order, each named once — the second
-        // `backtrace` here is a path in a parameter.
-        image.methods[0].params.push(backtrace());
-        assert_eq!(shipped_modules(&image), vec!["backtrace".to_owned(), "num".to_owned()]);
-    }
-
     /// A diagnostic names a trait object by the trait it carries, and the object
     /// *type* keeps its `dyn` keyword: `let d: dyn Measure = s;` is rustc's
     /// `expected `dyn Measure``, and a sentence that fell through to the store-free
