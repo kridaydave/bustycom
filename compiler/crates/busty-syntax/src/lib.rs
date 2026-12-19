@@ -832,6 +832,13 @@ pub struct GenericsTree {
     /// the same bound set `<T: Clone, U: Iterator>` writes, so it is carried rather
     /// than only counted.
     pub where_preds: Vec<WherePredTree>,
+    /// Whether the list wrote at least one lifetime parameter. Lifetimes are
+    /// erased from `params` — a region is not a type this build carries — but the
+    /// *presence* of one is the fact rustc's elision rule turns on: a declaration
+    /// that wrote `<'a, T>` gives a signature naming it an input lifetime, so
+    /// `struct Ref<'a, T>(..); fn f(r: Ref<Self>) -> &Backtrace` elides legally
+    /// even though neither the parameter's syntax nor its fields show a `&`.
+    pub has_lifetime: bool,
 }
 
 impl GenericsTree {
@@ -5242,6 +5249,25 @@ impl<'a> LineIndex<'a> {
 /// block. That is the one shape a signature has without a body here, so it is
 /// also how [`FnTree::foreign`] is set.
 #[cfg(feature = "syn-frontend")]
+
+/// Whether a return type writes a lifetime anywhere a reader of it can see one:
+/// on its own `&`, or inside the trait object it points at — `&(dyn StdError +
+/// Send + Sync + 'static)` writes its lifetime in the object, and the parentheses
+/// a source puts around the object are not part of what it means.
+fn return_writes_a_lifetime(ty: &syn::Type) -> bool {
+    match ty {
+        syn::Type::Reference(reference) => {
+            reference.lifetime.is_some() || return_writes_a_lifetime(&reference.elem)
+        }
+        syn::Type::Paren(paren) => return_writes_a_lifetime(&paren.elem),
+        syn::Type::Group(group) => return_writes_a_lifetime(&group.elem),
+        syn::Type::TraitObject(object) => {
+            object.bounds.iter().any(|bound| matches!(bound, syn::TypeParamBound::Lifetime(_)))
+        }
+        _ => false,
+    }
+}
+
 fn fn_tree_of_sig<S: SpanSource>(
     sig: &syn::Signature,
     attrs: Attrs,
@@ -5379,8 +5405,12 @@ fn fn_tree_of_sig<S: SpanSource>(
             syn::ReturnType::Default => TySrc::Unit,
             syn::ReturnType::Type(_, ty) => ty_src(ty, cfg),
         },
+        // A reference written with its own lifetime, or one to a trait object that
+        // carries one: `-> &(dyn StdError + Send + Sync + 'static)` writes its
+        // lifetime inside the object, and rustc's elision rule does not apply to
+        // it at all, so neither may the E0106 refusal.
         ret_written_lifetime: match &sig.output {
-            syn::ReturnType::Type(_, ty) => matches!(&**ty, syn::Type::Reference(reference) if reference.lifetime.is_some()),
+            syn::ReturnType::Type(_, ty) => return_writes_a_lifetime(ty),
             syn::ReturnType::Default => false,
         },
         generics,
@@ -6646,6 +6676,7 @@ fn generics_tree<S: SpanSource>(generics: &syn::Generics, lines: &S, file: FileI
     let cfg = lines.cfg_set();
     let mut params = Vec::new();
     let mut unsupported = None;
+    let mut has_lifetime = false;
     for param in &generics.params {
         match param {
             syn::GenericParam::Type(ty) => {
@@ -6665,7 +6696,9 @@ fn generics_tree<S: SpanSource>(generics: &syn::Generics, lines: &S, file: FileI
             // `struct S { r: &str }` are one type here. It is not carried as an
             // `unsupported` name, because there is nothing left for a later phase to
             // have to drop: the parameter list is what survives erasure.
-            syn::GenericParam::Lifetime(_) => {}
+            syn::GenericParam::Lifetime(_) => {
+                has_lifetime = true;
+            }
             // `const N: usize` is a parameter standing for a value. It is the one
             // const type this build reads: an array length and a repeat count are
             // `usize`, and a const of any other type would be a value no shape here
@@ -6687,7 +6720,7 @@ fn generics_tree<S: SpanSource>(generics: &syn::Generics, lines: &S, file: FileI
         }
     }
     let where_preds = generics.where_clause.as_ref().map(|clause| where_preds_tree(clause, lines, file)).unwrap_or_default();
-    GenericsTree { params, unsupported, where_clause: generics.where_clause.is_some(), where_preds }
+    GenericsTree { params, unsupported, where_clause: generics.where_clause.is_some(), where_preds, has_lifetime }
 }
 
 #[cfg(feature = "syn-frontend")]

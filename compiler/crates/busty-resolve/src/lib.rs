@@ -17181,7 +17181,7 @@ fn note_lifetime_params(res: &mut Resolution, def: DefId, generics: &busty_synta
     // instead, where it cannot be lost: a field that *is* or *contains* a
     // reference means the declaration wrote a lifetime, because rustc requires
     // one for such a field to exist.
-    if generics.params.iter().any(|param| param.name.starts_with('\'')) || fields.iter().any(|field| ty_src_has_reference(&field.ty)) {
+    if generics.has_lifetime || fields.iter().any(|field| ty_src_has_reference(&field.ty)) {
         res.lifetime_adts.push(def);
     }
 }
