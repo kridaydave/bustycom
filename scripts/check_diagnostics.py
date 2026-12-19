@@ -84,6 +84,27 @@ RULES = [
     ("deref", re.compile(r"(?<![&\w*])\*\s*(?!const\b|mut\b)[A-Za-z_]")),
 ]
 
+# The internal placeholders a `Ty` renders with when nothing tells it a name — the
+# words a message must never print, because a reader checking their program against
+# `{type parameter}` is looking at a token this compiler invented. `Ty::Param`,
+# `Ty::ParamRef` and the unnamed struct/enum/tuple fallbacks are the producers.
+#
+# This half is lexical for a different reason from the five rules above: a
+# placeholder usually arrives through `{}` (the *value* of a `Ty`), which no source
+# scan can see. What it can see is a message that hard-codes one — and a refusal
+# corpus case's `phrase =` header, which is where a new expected message is written
+# down before the case runs. A message that reaches a user with a placeholder in it
+# is a defect in the sentence, and the test for that class is in the driver
+# (`crates/busty-driver/tests/generic_parameter_is_named.rs`), where the sentence is
+# read off the compiler instead of off its source.
+#
+# Only the placeholders that carry a **space** are listed, and that is the rule's
+# guarantee rather than a selection: `format!` takes an identifier as a named
+# argument, so a brace group with a space in it can only be a literal this compiler
+# prints. `{struct}`, `{tuple}` and `{vec}` are left out for exactly that reason —
+# each is also a shape a message *could* fill from a named argument.
+PLACEHOLDERS = ("{type parameter}", "{associated type}", "{const parameter}", "{function pointer}")
+
 # Fragments that are a real program's text or a language form that a rule above
 # would otherwise flag. A new entry must say why it is not a fabrication.
 ALLOW = {
@@ -216,6 +237,8 @@ def mask_comments(src):
 
 def fragment_problem(fragment):
     """The rule a backticked fragment breaks, or None when it is clean."""
+    if any(token in fragment for token in PLACEHOLDERS):
+        return "placeholder"
     if fragment in ALLOW:
         return None
     # A command-line flag (`--emit=obj -o ...`) is not Rust source.
@@ -293,6 +316,24 @@ def scan(root):
     return problems, read
 
 
+def placeholder_mutation_caught():
+    """Does the scan catch a message that hard-codes an internal placeholder?"""
+    with tempfile.TemporaryDirectory() as work:
+        crate = os.path.join(work, "compiler", "crates", "probe", "src")
+        os.makedirs(crate)
+        sample = (
+            "fn refusal(_: &mut (), what: &str) { let _ = what; }\n"
+            "fn probe(diags: &mut (), shown: &str) {\n"
+            "    refusal(diags, &format!(\"a reference (`{shown}`) with no source\"));\n"
+            "    refusal(diags, \"a reference (`&{type parameter}`) with no source\");\n"
+            "}\n"
+        )
+        with open(os.path.join(crate, "lib.rs"), "w", encoding="utf-8") as f:
+            f.write(sample)
+        problems, _ = scan(work)
+        return any(p["rule"] == "placeholder" for p in problems)
+
+
 def mutation_caught():
     """Does the scan catch a fabricated expression in a message? True when it does."""
     with tempfile.TemporaryDirectory() as work:
@@ -326,10 +367,15 @@ def main(argv=None):
                      "fragment": "no message fragment was read at all, so nothing was checked"}]
     mutation = None
     if args.mutate:
-        mutation = mutation_caught()
-        if not mutation:
+        caught = mutation_caught()
+        held = placeholder_mutation_caught()
+        mutation = caught and held
+        if not caught:
             problems.append({"file": None, "line": None, "rule": "mutation",
                              "fragment": "a fabricated `w.n.take()` in a refusal literal was not caught"})
+        if not held:
+            problems.append({"file": None, "line": None, "rule": "mutation",
+                             "fragment": "a refusal literal carrying `{type parameter}` was not caught"})
     payload = {"ok": not problems, "fragments": read, "mutation": mutation, "problems": problems}
     if args.text:
         for p in problems:
