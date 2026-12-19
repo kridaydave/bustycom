@@ -7851,7 +7851,7 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
     // read by nobody once the indexes existed, and at `tier:100k` scale they
     // were a second full copy of every instance's arguments held through the
     // whole item pass.
-    let mut drops_seen = resolution.layouts.len();
+    let mut drops_seen = 0usize;
     let mut builtin_index: busty_codegen::ByDef<busty_store::BuiltinAdt> =
         resolution.builtin_adts().into_iter().map(|row| (row.def, row)).collect();
     // The emitters that read an instantiation's arguments (`BTreeEntry`'s key and
@@ -7859,13 +7859,13 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
     // itself, which already holds one row per instantiation: an index built beside
     // it was a second `Box<[Ty]>` per ADT instance — 956 kB at `tier:100k` — and a
     // per-item fold to keep it current, for a lookup that table answers.
-    let mut drops_index: busty_codegen::ByDef<busty_store::DefId> = resolution
-        .layouts
-        .iter()
-        .filter_map(|(def, _)| {
-            resolution.drop_method(busty_store::Ty::Adt(*def)).map(|method| (*def, method))
-        })
-        .collect();
+    // The drop bodies an instantiation runs are minted as the types are released,
+    // so this index is filled by the per-item fold below rather than built here:
+    // `drops_seen` starts at zero so that the first item folds every layout the
+    // declaration pass made, exactly as the old up-front walk did. A minted body is
+    // an instantiation like any other, and `queue_instances` schedules it — which
+    // is why the fold runs before this item's codegen and is followed by one.
+    let mut drops_index: busty_codegen::ByDef<busty_store::DefId> = busty_codegen::ByDef::default();
     let mut externs_index: busty_codegen::ByDef<String> = resolution.extern_symbols.iter().cloned().collect();
     // The `extern "C"` declarations: a call to one is a SysV call to a symbol this
     // crate does not define, which is the one fact the module text carries as
@@ -8233,18 +8233,52 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
             }
         }
         codegen_instances_seen = resolution.instances.len();
-        let drops_new = resolution
-            .layouts
-            .iter()
-            .skip(drops_seen)
-            .filter_map(|(def, _)| {
-                resolution.drop_method(busty_store::Ty::Adt(*def)).map(|method| (*def, method))
-            })
-            .collect::<Vec<_>>();
-        for &(def, method) in &drops_new {
-            drops_index.push(def, method);
+        // A generic impl's body is one per instantiation, and the type's release is
+        // the only thing that reaches it: `drop_body` mints it and leaves its body
+        // on `resolution.pending`, so the queue below is what compiles it. Without
+        // that call the glue names a symbol nothing defines and the link fails —
+        // which is why the fold is followed by one, here, rather than left to the
+        // next body's own queueing (a program with one body would never reach it).
+        let folded_upto = resolution.layouts.len();
+        let layouts_new: Vec<busty_store::DefId> =
+            resolution.layouts.iter().skip(drops_seen).map(|(def, _)| *def).collect();
+        for def in layouts_new {
+            match resolution.drop_body(&mut s.store, def) {
+                Some(method) => drops_index.push(def, method),
+                // A type whose impl is generic and whose arguments are settled must
+                // get a body: glue that released only the fields would run no
+                // destructor at all and say nothing, which is the one answer a
+                // build cannot report later. A layout laid out at a parameter is
+                // not that — no value of it exists — so it is left alone.
+                None => {
+                    let generic = resolution
+                        .drop_method(busty_store::Ty::Adt(def))
+                        .is_some_and(|method| !resolution.params(method).is_empty());
+                    let settled = resolution.instance(def).is_some_and(|row| {
+                        !row.args.iter().any(|arg| {
+                            matches!(
+                                arg,
+                                busty_store::Ty::Param(_) | busty_store::Ty::GenVar(_) | busty_store::Ty::IntVar(_) | busty_store::Ty::FloatVar(_) | busty_store::Ty::Assoc(_)
+                            )
+                        })
+                    });
+                    if generic && settled {
+                        s.diags.error(
+                            Code::NOT_BUILT,
+                            Span::DUMMY,
+                            format!(
+                                "the `Drop` body a value of def {def} (`{}`) runs was not instantiated: the impl declares parameters and the instantiation they settle was refused here",
+                                s.store.def_name(def).unwrap_or("?")
+                            ),
+                        );
+                    }
+                }
+            }
         }
-        drops_seen = resolution.layouts.len();
+        drops_seen = folded_upto;
+        if !queue_instances(s, &mut resolution, &body_of, &mut work) {
+            return finish(s, inv, input_path.as_deref());
+        }
         let (builtin, drops) = (&builtin_index, &drops_index);
         let instance_args = &resolution.instances;
         let symbol = match resolution.main == Some(job.instance) {

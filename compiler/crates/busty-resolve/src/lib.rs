@@ -3776,6 +3776,12 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
     }
 
     /// The `drop` method a type's glue runs, if it implements `Drop`.
+    ///
+    /// The row is keyed by the type's *head*, because "this is a `Drop` type" is a
+    /// fact about the declaration and not about one instantiation: every answer
+    /// read from this asks whether a release has work to do, and a generic impl
+    /// makes that true at every instantiation. The body an instantiated type
+    /// actually runs is [`Resolution::drop_body`]'s question.
     pub fn drop_method(&self, ty: Ty) -> Option<DefId> {
         let Ty::Adt(def) = ty else { return None };
         let head = match self.head(ty) {
@@ -3783,6 +3789,56 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
             _ => def,
         };
         self.drops.iter().find(|(id, _)| *id == head).map(|(_, method)| *method)
+    }
+
+    /// The `Drop::drop` body a value of this exact type runs, minting it when the
+    /// impl that answers for the type is generic.
+    ///
+    /// A generic impl's row names the *template* method, whose body exists only
+    /// once the impl's parameters are substituted: one body per type is what glue
+    /// calls, so the instantiation is minted here — the first time a type of this
+    /// instantiation is released — and remembered against the type, which is what
+    /// the second release and every later module read.
+    ///
+    /// `None` for a type nothing implements `Drop` for, and for a template whose
+    /// instantiation this build cannot build the body of (the checker has already
+    /// said so at the instantiation it refused).
+    pub fn drop_body(&mut self, store: &mut Store, def: DefId) -> Option<DefId> {
+        if let Some((_, method)) = self.drops.iter().find(|(id, _)| *id == def) {
+            return Some(*method);
+        }
+        let head = match self.head(Ty::Adt(def)) {
+            Ty::Adt(head) => head,
+            _ => def,
+        };
+        if head == def {
+            return None;
+        }
+        let (_, template) = *self.drops.iter().find(|(id, _)| *id == head)?;
+        // An impl written over one instantiation names a body with no parameters of
+        // its own: `impl Drop for W<u8>` is the body every `W<u8>` runs, unchanged.
+        if self.params(template).is_empty() {
+            return Some(template);
+        }
+        let trait_def = self.methods.iter().find(|method| method.def == template).and_then(|method| method.trait_def)?;
+        // The arguments are the impl's own binds at this subject: `impl<T> Drop for
+        // W<T>` at `W<u8>` gives `T = u8`, which is the substitution the body needs.
+        let (found, args) = self.impl_method_args(store, Ty::Adt(def), trait_def, "drop")?;
+        // The method the impl site recorded is the one this header answers with; a
+        // second `Drop` impl for the type is `E0119`, refused before here.
+        if found != template {
+            return None;
+        }
+        // A row laid out at a parameter is not a type any value has: it is a shape
+        // the declaration pass built on the way to the instantiation that settles
+        // it, and a body substituted with a parameter would be a body checked at a
+        // type nothing can be.
+        if !args.iter().all(|arg| self.is_closed(*arg)) {
+            return None;
+        }
+        let clone = self.instantiate(store, template, &args)?;
+        self.drops.push((def, clone));
+        Some(clone)
     }
 
     pub fn trait_name(&self, store: &Store, def: DefId) -> String {
@@ -23605,12 +23661,13 @@ fn register_impl(
                 }
             }
             Some("Drop") => {
-                // Generic drop glue would have to be substituted per
-                // instantiation, and a value's glue is one body: refused by name.
-                if !params.is_empty() {
-                    refusal(diags, tree.self_ty_span, "a generic `Drop` impl");
-                    return;
-                }
+                // An impl with parameters of its own is one *template*: the body a
+                // value runs is that template's, substituted with the arguments the
+                // instantiated type carries. The row pushed here names the template
+                // and answers every semantic question about the type — a `Drop` type
+                // is a `Drop` type at every instantiation — while codegen asks
+                // [`Resolution::drop_body`] for the body of one instantiation, which
+                // mints it the first time that type is released.
                 let head = match res.head(self_ty) {
                     Ty::Adt(def) => def,
                     _ => impl_def,
