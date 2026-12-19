@@ -680,6 +680,14 @@ class TreeSampler(threading.Thread):
         # `Command::new` forks and *then* execs, so a child in that window still looks
         # exactly like the parent, and a bar that charged it would charge every rung
         # that links for the `cc` it had not become yet. Naming waits for the exec.
+        #
+        # This set is never pruned, so a pid the kernel recycles inside one sampled
+        # run is not read again and the program that inherited it goes unnamed. That
+        # is under-reporting and nothing worse: the kB a name sits beside comes from
+        # the walk on every poll, never from this set, so no peak moves. Exactness
+        # would be a `pid -> starttime` map keyed on `/proc/<pid>/stat` field 22; the
+        # box's `pid_max` is not small, and a chip-lifetime run spawns hundreds of
+        # processes rather than tens of thousands.
         self._named = set()
         self.stop = threading.Event()
         # `_started` belongs to threading.Thread; this clock is ours.
@@ -726,6 +734,15 @@ class TreeSampler(threading.Thread):
         is compared against is the root's *now*, not one cached on the first sample: a
         cache taken before the root's own exec never matches the root again, and every
         fork of the root then reads as a program.
+
+        The fork guard is **root-scoped**, and that is the whole of its reach: it names
+        no pid whose own argv is empty, and it withholds a pid that matches the *root* on
+        image and argv. A grandchild is never compared with *its own parent*, so a helper
+        that forks and only then execs -- `cc` forking `as` -- can have the child named
+        `cc` for the few ms before its exec, and because that pid is then marked named,
+        the program it becomes is not read under it. The cost is a name in a set and
+        never a byte of a peak: the kB beside the names comes from the walk on every
+        poll, and the peak's owner is read by pid.
         """
         root = self._identity(self.pid)
         if not root[1]:
