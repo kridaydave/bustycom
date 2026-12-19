@@ -373,6 +373,17 @@ impl Builder<'_, '_> {
             (Ty::Bool, ConstData::Bool(value)) => Some((IrTy::I1, Init::Int(u128::from(*value), IrTy::I1))),
             (Ty::Char, ConstData::Char(value)) => Some((IrTy::I32, Init::Int(u128::from(*value), IrTy::I32))),
             (Ty::Int(_), ConstData::Int(value, _)) => Some((ir_ty.clone(), Init::Int(*value as u128, ir_ty))),
+            // A float constant's bytes are the value's bit pattern at the width
+            // its type lays out — four for an `f32`, eight for an `f64` — and
+            // the initialiser writes those bytes little-endian into the object,
+            // which is exactly how rustc places a float table.
+            (Ty::Float(kind), ConstData::Float(value)) => {
+                let bits = match kind {
+                    busty_store::FloatTy::F32 => u128::from((*value as f32).to_bits()),
+                    busty_store::FloatTy::F64 => u128::from(value.to_bits()),
+                };
+                Some((ir_ty.clone(), Init::Int(bits, ir_ty)))
+            }
             (Ty::Option { elem }, ConstData::Option(inner)) => {
                 let element = elem_ty(self.item, elem);
                 // A niche'd option is the payload's own constant, and its `None` the

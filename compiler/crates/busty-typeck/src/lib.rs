@@ -35,7 +35,7 @@
 mod iter;
 
 use busty_diag::{Code, Diags, Diagnostic, Label};
-use busty_resolve::{ModuleId, Namespace, Resolution};
+use busty_resolve::{trait_provided_members, ModuleId, Namespace, Resolution};
 use busty_span::{Footprint, Span};
 use busty_store::{
     def_sig, AdtDef, AdtKind, CallKind, Capture, DefId, ElemTy, FieldName, FloatTy, FnSig, IntTy, Store, Ty,
@@ -4394,6 +4394,11 @@ fn walk_conflict(name: &str, exclusive: bool) -> String {
 /// parameter` (E0283) when none comes; this build settles every use at the
 /// expression that reads it, so the sentence is rustc's and the parameter it names
 /// is the one nothing pinned.
+/// Whether a type is still a variable the body's unification has not settled.
+fn open_ty(ty: Ty) -> bool {
+    matches!(ty, Ty::GenVar(_) | Ty::IntVar(_) | Ty::FloatVar(_))
+}
+
 fn refusal_unpinned(diags: &mut Diags, span: Span, name: &str, params: &[String]) {
     let subject = match params {
         [one] => format!("type of the type parameter `{one}`"),
@@ -5015,6 +5020,12 @@ struct Checker<'a> {
     /// runs at compile time, so no binding of the body that reads the constant is
     /// in its scope.
     in_const: bool,
+    /// How deep the scope stack was each time `in_const` was entered. The
+    /// initialiser's *own* blocks are above that depth and their bindings are
+    /// names inside it — `static N: u32 = { let x = 3; x }` and
+    /// `match 3u32 { x => x }` both read one — while the body's locals, below it,
+    /// run at a different time and are not.
+    const_scope_floor: Vec<usize>,
     /// While set, the expression being checked is a `static`'s initialiser: its
     /// value is the folded data, and the tree that spells it is dropped once the
     /// fold has it. An array literal of literals is folded as it is checked there
@@ -5807,6 +5818,7 @@ impl<'a> Checker<'a> {
             const_cycle: false,
             failed_consts: Vec::new(),
             in_const: false,
+            const_scope_floor: Vec::new(),
             initializer: false,
             qualified_consts: Vec::new(),
             use_scopes: Vec::new(),
@@ -8253,18 +8265,32 @@ impl<'a> Checker<'a> {
     /// The binding a bare name resolves to: the most recent declaration of it in
     /// this block or any block enclosing it.
     fn lookup_local(&self, name: &str) -> Option<LocalId> {
+        // A constant's initialiser runs at compile time: the body's own bindings
+        // are not in its scope, but the constants materialised for the body are,
+        // and so is everything the initialiser itself binds — `static N: u32 =
+        // { let x = 3; x }` reads its own `x`, and `match 3u32 { x => x }` its
+        // own arm. Those bindings sit in blocks the initialiser pushed, which is
+        // what `const_scope_floor` records; the body's sit below it.
+        let floor = match (self.in_const, self.const_scope_floor.last()) {
+            (true, Some(floor)) => Some(*floor),
+            _ => None,
+        };
         let found = self
             .locals
             .iter()
             .enumerate()
             .rev()
             .find(|(index, local)| {
-                local.name == name
-                    && self.scopes.contains(&local.scope)
-                    // A constant's initialiser runs at compile time: the body's
-                    // own bindings are not in its scope, but the constants
-                    // materialised for the body are.
-                    && (!self.in_const || self.const_locals.iter().any(|(_, constant)| *constant as usize == *index))
+                if local.name != name {
+                    return false;
+                }
+                let Some(at) = self.scopes.iter().position(|scope| *scope == local.scope) else { return false };
+                match floor {
+                    None => true,
+                    Some(floor) => {
+                        self.const_locals.iter().any(|(_, constant)| *constant as usize == *index) || at >= floor
+                    }
+                }
             })
             .map(|(index, _)| index as LocalId);
         // A `use` written in a block inside the binding's own block is an inner
@@ -18546,6 +18572,32 @@ self.is_place(base)
                 return Err(());
             }
         }
+        // A provided member an `impl` writes for itself has no slot in the object's
+        // table: `vtable_methods` walks the *declaration*, and the modelled
+        // `io::Write` relates `write_all` to `write` in a table beside the trait
+        // rather than as a member the declaration carries. A call through the
+        // object therefore runs this build's walk over the required member and the
+        // override is gone — silently, which is the one thing an accepted override
+        // must never be. Refused here because this is the last place the concrete
+        // type is still named; the non-overriding object is untouched, and its call
+        // through the same table is what the trait's walk is for.
+        let trait_name = self.res.trait_name(self.store, trait_def);
+        if let Some(name) = trait_provided_members(&trait_name).iter().find(|name| {
+            self.res.vtable_slot(trait_def, name).is_none()
+                && self.res.impl_method_in(self.store, concrete, trait_def, name).is_some_and(|(def, _)| {
+                    self.res.methods.iter().any(|row| row.def == def && row.provided.is_none())
+                })
+        }) {
+            let ty_name = self.shown(concrete);
+            refusal(
+                self.diags,
+                span,
+                &format!(
+                    "`&dyn {trait_name}` over the type `{ty_name}`, which writes its own `{name}`: this build's table for `dyn {trait_name}` carries the trait's declared members and no slot for a provided one, so a call to `{name}` through the object would run the trait's own walk instead of that `impl`'s body"
+                ),
+            );
+            return Err(());
+        }
         let _ = concrete;
         Ok(TExpr { ty: expected, kind: TExprKind::MakeDyn { value: Box::new(found), trait_def, vtable: NO_VTABLE }, span })
     }
@@ -19253,7 +19305,9 @@ self.is_place(base)
                 let outer_module = std::mem::replace(&mut self.module, module);
                 let outer_self = self.self_ty.replace(base);
                 let outer_const = std::mem::replace(&mut self.in_const, true);
+                self.const_scope_floor.push(self.scopes.len());
                 let checked = self.check_expr(&expr, Some(ty));
+                self.const_scope_floor.pop();
                 self.in_const = outer_const;
                 self.self_ty = outer_self;
                 self.module = outer_module;
@@ -19639,6 +19693,20 @@ self.is_place(base)
                 self.refuse_uncarried_member(&trait_name, item, callee_span);
                 return Err(());
             }
+            // A member the declaration does not carry but the build models beside
+            // it: the modelled `io` traits declare `write` and `flush`, and relate
+            // `write_all`, `bytes`, `size_hint` and their kin to those in a table
+            // rather than as members. `Write::write_all(&mut w, buf)` is the method
+            // spelling with its receiver written out — which is what rustc reads —
+            // so the call is the method's, and the interception that lowers a
+            // provided member runs there. Naming the member absent would be a false
+            // statement about the one surface this build does answer.
+            if !args.is_empty()
+                && self.res.is_floor(self.res.module_of(trait_def))
+                && trait_provided_members(&trait_name).iter().any(|member| *member == item)
+            {
+                return self.check_method_call(&args[0], item, callee_span, &[], &args[1..], span, hint);
+            }
             self.diags.error(
                 Code::NO_METHOD,
                 callee_span,
@@ -19666,6 +19734,17 @@ self.is_place(base)
                 if let Some(call) = self.probe_without_moving(|c| c.into_call(&args[0], span, Some(want)))? {
                     return Ok(call);
                 }
+            }
+            // The path *wrote* the trait, and rustc's scope rule is about a method
+            // call: a `Trait::item(…)` needs no `use` of the trait, because the path
+            // is the import. `check_assoc_on` reaches the impl by the bare name,
+            // which does apply that rule, so the impl this trait's own path names is
+            // asked for first. serde_json writes `de::Error::invalid_type(…)` for
+            // `serde_core`'s trait, which no `use` in that file brings in — and the
+            // bare lookup then reported the name missing from a type that has it
+            // through exactly this trait.
+            if let Some(call) = self.trait_item_call(want, trait_def, item, args, span, callee_span)? {
+                return Ok(call);
             }
             return self.check_assoc_on(want, &trait_name, item, callee_span, args, hint, span, &[]);
         };
@@ -23670,7 +23749,7 @@ self.is_place(base)
                                 let ClosureExpr { params, body, by_move, ret } = &**payload;
                                 self.check_closure(args[0].span, params, body, *by_move, ret, Some(&hint))?
                             }
-                            _ => self.check_expr(&args[0], None)?,
+                            _ => self.check_fn_argument(&args[0], &hint)?,
                         };
                         let Some(sig) = self.callable_sig(predicate.ty) else {
                             self.diags.error(Code::NOT_CALLABLE, span, format!("expected a closure, found `{}`", self.shown(predicate.ty)));
@@ -23962,7 +24041,7 @@ self.is_place(base)
                             let ClosureExpr { params, body, by_move, ret } = &**payload;
                             self.check_closure(args[0].span, params, body, *by_move, ret, Some(&hint))?
                         }
-                        _ => self.check_expr(&args[0], None)?,
+                        _ => self.check_fn_argument(&args[0], &hint)?,
                     };
                     let Some(sig) = self.callable_sig(f.ty) else {
                         self.diags.error(Code::NOT_CALLABLE, span, format!("expected a closure, found `{}`", self.shown(f.ty)));
@@ -25191,7 +25270,7 @@ self.is_place(base)
                             let ClosureExpr { params, body, by_move, ret } = &**payload;
                             self.check_closure(args[0].span, params, body, *by_move, ret, Some(&hint))?
                         }
-                        _ => self.check_expr(&args[0], None)?,
+                        _ => self.check_fn_argument(&args[0], &hint)?,
                     };
                     let Some(sig) = self.callable_sig(f.ty) else {
                         self.diags.error(Code::NOT_CALLABLE, span, format!("expected a closure, found `{}`", self.shown(f.ty)));
@@ -25242,7 +25321,7 @@ self.is_place(base)
                             let ClosureExpr { params, body, by_move, ret } = &**payload;
                             self.check_closure(args[0].span, params, body, *by_move, ret, Some(&hint))?
                         }
-                        _ => self.check_expr(&args[0], None)?,
+                        _ => self.check_fn_argument(&args[0], &hint)?,
                     };
                     let Some(sig) = self.callable_sig(f.ty) else {
                         self.diags.error(Code::NOT_CALLABLE, span, format!("expected a closure, found `{}`", self.shown(f.ty)));
@@ -25320,7 +25399,7 @@ self.is_place(base)
                             let ClosureExpr { params, body, by_move, ret } = &**payload;
                             self.check_closure(args[0].span, params, body, *by_move, ret, Some(&hint))?
                         }
-                        _ => self.check_expr(&args[0], None)?,
+                        _ => self.check_fn_argument(&args[0], &hint)?,
                     };
                     let Some(sig) = self.callable_sig(predicate.ty) else {
                         self.diags.error(
@@ -25383,7 +25462,7 @@ self.is_place(base)
                             let ClosureExpr { params, body, by_move, ret } = &**payload;
                             self.check_closure(args[0].span, params, body, *by_move, ret, Some(&hint))?
                         }
-                        _ => self.check_expr(&args[0], None)?,
+                        _ => self.check_fn_argument(&args[0], &hint)?,
                     };
                     let Some(sig) = self.callable_sig(closure.ty) else {
                         self.diags.error(
@@ -25428,7 +25507,7 @@ self.is_place(base)
                             let ClosureExpr { params, body, by_move, ret } = &**payload;
                             self.check_closure(args[0].span, params, body, *by_move, ret, Some(&hint))?
                         }
-                        _ => self.check_expr(&args[0], None)?,
+                        _ => self.check_fn_argument(&args[0], &hint)?,
                     };
                     let Some(sig) = self.callable_sig(closure.ty) else {
                         self.diags.error(
@@ -25638,7 +25717,7 @@ self.is_place(base)
                                 let ClosureExpr { params, body, by_move, ret } = &**payload;
                                 self.check_closure(args[0].span, params, body, *by_move, ret, Some(&hint))?
                             }
-                            _ => self.check_expr(&args[0], None)?,
+                            _ => self.check_fn_argument(&args[0], &hint)?,
                         };
                         let Some(sig) = self.callable_sig(f.ty) else {
                             self.diags.error(Code::NOT_CALLABLE, span, format!("expected a closure, found `{}`", self.shown(f.ty)));
@@ -25704,7 +25783,7 @@ self.is_place(base)
                                 let ClosureExpr { params, body, by_move, ret } = &**body;
                                 self.check_closure(args[0].span, params, body, *by_move, ret, Some(&hint))?
                             }
-                            _ => self.check_expr(&args[0], None)?,
+                            _ => self.check_fn_argument(&args[0], &hint)?,
                         };
                         let Some(sig) = self.callable_sig(f.ty) else {
                             self.diags.error(Code::NOT_CALLABLE, span, format!("expected a closure, found `{}`", self.shown(f.ty)));
@@ -25785,7 +25864,7 @@ self.is_place(base)
                                 let ClosureExpr { params, body, by_move, ret } = &**payload;
                                 self.check_closure(args[0].span, params, body, *by_move, ret, Some(&hint))?
                             }
-                            _ => self.check_expr(&args[0], None)?,
+                            _ => self.check_fn_argument(&args[0], &hint)?,
                         };
                         let Some(sig) = self.callable_sig(closure.ty) else {
                             self.diags.error(
@@ -30809,6 +30888,18 @@ self.is_place(base)
         });
         let Ok(probed) = probed else { return Ok(None) };
         let receiver_ty = self.representative(probed);
+        // An `impl` that writes its own `write_all` is that body's call: the walk
+        // below is what an impl that *omits* the member gets, and read first it
+        // would take the member away from the one that declared it. serde_json's
+        // `WriterFormatter` is the shape that makes this an answer rather than a
+        // preference — its `write` calls `write_all`, so lowering the call from
+        // `write` walked back into `write` — and `None` here leaves the ordinary
+        // lookup, which finds the impl's row, to make the call.
+        if self.res.impl_method(base_of_auto_deref(receiver_ty), write_trait, "write_all").is_some_and(|(def, _)| {
+            self.res.methods.iter().any(|row| row.def == def && row.provided.is_none())
+        }) {
+            return Ok(None);
+        }
         // The helper's name, and the argument standing for `&mut self`: a receiver
         // that is already a `&mut` is one, and a place of a writer is borrowed.
         let (helper, receiver_arg) = match receiver_ty {
@@ -35657,6 +35748,7 @@ self.is_place(base)
             const_cycle: false,
             failed_consts: Vec::new(),
             in_const: false,
+            const_scope_floor: Vec::new(),
             initializer: false,
             qualified_consts: Vec::new(),
             // A closure body sees the `use` declarations of the blocks it is
@@ -36195,16 +36287,19 @@ self.is_place(base)
     }
 
     /// `Trait::method` written as a value: `iter().filter_map(ValueEnum::to_possible_value)`,
-    /// `items.map(Val::tag)`. The path names the trait's declaration, and the
-    /// function it stands for is one per implementing type — `Self`, which the
-    /// spelling does not describe. The position's own signature is what settles it,
-    /// the road [`Typeck::instantiated_fn_item`] takes for a generic free function's
-    /// name: the step's `FnMut(&Color) -> _` makes `Self` `Color`.
+    /// `items.map(Val::tag)`, `parse().map(Into::into)`. The path names the trait's
+    /// declaration, and the function it stands for is one per implementing type —
+    /// `Self`, which the spelling does not describe. The position's own signature is
+    /// what settles it, the road [`Typeck::instantiated_fn_item`] takes for a generic
+    /// free function's name: the step's `FnMut(&Color) -> _` makes `Self` `Color`,
+    /// and `.map(Into::into)`'s `FnMut(u8) -> Number` makes `Self` `u8` and the
+    /// trait's own argument `Number`.
     ///
-    /// A method the declaration gave a receiver is what makes the name a value at
-    /// all. An associated function has none, so no `impl` is named anywhere — in a
-    /// value position as in a call — and rustc refuses the name itself, `E0790`,
-    /// before anything asks what the position wanted.
+    /// A method the declaration gave a receiver takes that receiver as the item's
+    /// first parameter. An associated function has none (`From::from`,
+    /// `Default::default`), so the position's signature is the whole of the item's
+    /// shape — and where nothing in the position names an implementing type, rustc
+    /// refuses the name itself, `E0790`, for either spelling.
     ///
     /// `Ok(None)` when the qualifier denotes something other than a trait, or the
     /// trait declares no method of that name; the caller's own sentences answer
@@ -36222,7 +36317,13 @@ self.is_place(base)
         let Some(method) = declared.methods.iter().find(|method| method.name == name).cloned() else {
             return Ok(None);
         };
-        let Some(receiver) = method.receiver else {
+        let declared_name = declared.name.clone();
+        let pin = expected.and_then(|ty| self.expected_sig(ty)).or_else(|| self.fn_item_hint.clone());
+        // Nothing in the position names an implementing type, so the path names
+        // no function at all: rustc's E0790, which is its answer whether or not
+        // the declaration gave the item a receiver (`Into::into`, `From::from`,
+        // `Clone::clone` alone are one diagnostic).
+        let Some(pin) = pin else {
             self.diags.error(
                 Code::TRAIT_ASSOC_FN_BY_PATH,
                 span,
@@ -36230,21 +36331,20 @@ self.is_place(base)
             );
             return Err(());
         };
-        let pin = expected.and_then(|ty| self.expected_sig(ty)).or_else(|| self.fn_item_hint.clone());
-        let Some(pin) = pin else {
-            refusal_unpinned(self.diags, span, written, &["Self".to_owned()]);
-            return Err(());
-        };
-        let settled_self = self.fresh_generic(span);
-        let receiver_ty = match receiver {
+        // `Self`, and the trait's own parameters after it: `Into<U>` writes the
+        // target type in the position's signature and nowhere else, so every
+        // parameter gets a variable the unification below can settle.
+        let declared_params = self.res.params(trait_def).len().max(1);
+        let args: Vec<Ty> = (0..declared_params).map(|_| self.fresh_generic(span)).collect();
+        let receiver_ty = method.receiver.map(|receiver| match receiver {
             busty_syntax::ReceiverKind::Value => Ty::Param(0),
             busty_syntax::ReceiverKind::Ref => Ty::ParamRef { index: 0, mutable: false },
             busty_syntax::ReceiverKind::MutRef => Ty::ParamRef { index: 0, mutable: true },
-        };
-        let args = [settled_self];
+        });
         let shape = FnSig {
             unsafety: pin.unsafety,
-            params: std::iter::once(receiver_ty)
+            params: receiver_ty
+                .into_iter()
                 .chain(method.params.iter().copied())
                 .map(|ty| self.res.subst_shape(&mut *self.store, ty, &args))
                 .collect(),
@@ -36257,31 +36357,113 @@ self.is_place(base)
             self.fn_item_mismatch(&pin, &shape, written, span);
             return Err(());
         }
-        let self_ty = self.settled(settled_self);
-        if matches!(self.representative(self_ty), Ty::GenVar(_) | Ty::IntVar(_) | Ty::FloatVar(_)) {
+        let mut settled: Vec<Ty> = args.iter().map(|ty| self.settled(*ty)).collect();
+        // A conversion's target is the one parameter a position often names
+        // *after* the value is checked — `.map(Into::into).collect::<Vec<_>>()`
+        // gives the step no output type yet. The crate's own `From` impl for the
+        // settled source is what settles it: one impl names one function, and two
+        // name none, so nothing is picked.
+        if matches!(declared_name.as_str(), "Into" | "From") && settled.len() == 2 {
+            let (source, target) = match declared_name.as_str() {
+                "Into" => (settled[0], 1),
+                _ => (settled[1], 0),
+            };
+            if !open_ty(self.representative(source)) && open_ty(self.representative(settled[target])) {
+                if let Some(named) = self.sole_conversion_target(source) {
+                    self.unify(settled[target], named);
+                    settled = args.iter().map(|ty| self.settled(*ty)).collect();
+                }
+            }
+        }
+        if settled.iter().any(|ty| open_ty(self.representative(*ty))) {
             refusal_unpinned(self.diags, span, written, &["Self".to_owned()]);
             return Err(());
         }
+        let self_ty = settled[0];
+        let trait_args = settled[1..].to_vec();
         // The receiver the position names is the type the method has to be
         // implemented for: `map(Val::take)` over an `iter()`'s `&S` items is
         // rustc's `&S: Val` is not satisfied, not the `take` of the `S` behind them.
-        if !self.res.implements(self.store, self_ty, trait_def) {
+        // The trait's own arguments go with it, because `u8: Into<u64>` is the
+        // question `Into::into` at `fn(u8) -> u64` asks and `u8: Into` is not.
+        if !self.res.implements_args(self.store, self_ty, trait_def, &trait_args, &[], &[]) {
             let what = self.shown(self_ty);
             let trait_name = self.res.trait_name(self.store, trait_def);
+            let applied = match trait_args.is_empty() {
+                true => trait_name,
+                false => {
+                    let shown: Vec<String> = trait_args.iter().map(|ty| self.shown(*ty)).collect();
+                    format!("{trait_name}<{}>", shown.join(", "))
+                }
+            };
             self.diags.error(
                 Code::TRAIT_NOT_IMPLEMENTED,
                 span,
-                format!("the trait bound `{what}: {trait_name}` is not satisfied (`{written}` names a function of that trait)"),
+                format!("the trait bound `{what}: {applied}` is not satisfied (`{written}` names a function of that trait)"),
             );
             return Err(());
         }
-        match self.method_item_value(self_ty, Some(trait_def), name, written, span)? {
-            Some(item) => Ok(Some(self.item_value_at(item, span, expected)?)),
-            None => {
-                refusal(self.diags, span, &format!("using `{written}` as a value (a function pointer)"));
-                Err(())
+        if let Some(item) = self.method_item_value(self_ty, Some(trait_def), name, written, span)? {
+            return Ok(Some(self.item_value_at(item, span, expected)?));
+        }
+        // `Into::into` at a conversion a crate wrote is that crate's `From`
+        // impl read backwards — one impl's `from` is the body a call runs — so
+        // the address the value takes is the impl's own function.
+        let conversion = match (declared_name.as_str(), trait_args.as_slice()) {
+            ("Into", [target]) => Some((*target, self_ty)),
+            ("From", [source]) => Some((self_ty, *source)),
+            _ => None,
+        };
+        if let Some((carrier, source)) = conversion {
+            if let Some(from_def) = self.res.builtin_trait_def("From") {
+                if let Some((method, _inst)) = self.conversion_method(carrier, from_def, &[source], "from", span) {
+                    let ty = Ty::FnItem(method.def);
+                    let item = TExpr { ty, span, kind: TExprKind::FnItem(method.def) };
+                    return Ok(Some(self.item_value_at(item, span, expected)?));
+                }
+            }
+            // The conversion holds — `u8: Into<u64>` is the widening this build
+            // runs as a cast — and no crate wrote an impl whose body the address
+            // could name. Refusing says which of the two is missing; a value would
+            // have to be an address this build never emits.
+            refusal(
+                self.diags,
+                span,
+                &format!("`{written}` at a conversion this build runs as a cast, with no `From` impl whose body the address would name,"),
+            );
+            return Err(());
+        }
+        refusal(self.diags, span, &format!("using `{written}` as a value (a function pointer)"));
+        Err(())
+    }
+
+    /// The target type of a conversion whose source is settled and whose target is
+    /// not: the one `From` impl the crate wrote for that source. `.map(
+    /// Into::into)` is this question — the step's output type is named further
+    /// along the chain. Two impls for one source name no single function.
+    fn sole_conversion_target(&mut self, source: Ty) -> Option<Ty> {
+        let from_def = self.res.builtin_trait_def("From")?;
+        let written: Vec<(Ty, Ty)> = self
+            .res
+            .impls_of(from_def)
+            .filter_map(|header| match header.trait_args() {
+                [arg] => Some((*arg, header.self_ty)),
+                _ => None,
+            })
+            .collect();
+        let source = self.representative(source);
+        let mut target: Option<Ty> = None;
+        for (arg, self_ty) in written {
+            if matches!(arg, Ty::Param(_) | Ty::ParamRef { .. }) || self.representative(arg) != source {
+                continue;
+            }
+            match target {
+                Some(seen) if self.representative(seen) != self.representative(self_ty) => return None,
+                Some(_) => {}
+                None => target = Some(self_ty),
             }
         }
+        target
     }
 
     /// A function item in a position that wants a function pointer is the address
@@ -36344,6 +36526,18 @@ self.is_place(base)
         self.res.params(def).iter().map(|param| param.name.clone()).collect()
     }
 
+    /// A function argument a `Fn(..)` bound types, checked with that bound's own
+    /// signature in reach. A trait item written there (`map(Into::into)`) is one
+    /// function per implementing type, and the bound is the only place that names
+    /// it; a closure written in place was already checked against the same
+    /// signature and does not come here.
+    fn check_fn_argument(&mut self, arg: &ExprTree, hint: &FnSig) -> Result<TExpr, ()> {
+        let saved = self.fn_item_hint.replace(hint.clone());
+        let answer = self.check_expr(arg, None);
+        self.fn_item_hint = saved;
+        answer
+    }
+
     /// Whether an argument is written as the name of a generic function, the one
     /// expression a call's `Fn(..)` bound has to instantiate.
     fn names_generic_fn(&mut self, arg: &ExprTree) -> bool {
@@ -36356,8 +36550,17 @@ self.is_place(base)
                 // the type the qualifier settles is where its candidates answer
                 // from: `.map(PossibleValue::new)` needs the step's signature as
                 // much as `.map(new_possible_value)` does.
-                let Some(ty) = self.try_type_path(qualifier, *span).map(|def| self.alias_denoted(def)) else {
-                    return false;
+                let named = self.try_type_path(qualifier, *span).map(|def| self.alias_denoted(def));
+                // A prelude trait's name resolves the way a call's qualifier does:
+                // `.map(Into::into)` names the step's argument signature because
+                // `Into` is in every module's scope without a `use`.
+                let ty = match (named, qualifier) {
+                    (Some(ty), _) => ty,
+                    (None, [single]) => match self.res.prelude_trait_def(self.store, single) {
+                        Some(trait_def) => Ty::Adt(trait_def),
+                        None => return false,
+                    },
+                    (None, _) => return false,
                 };
                 // `Trait::method` is the same shape one step further out: the
                 // function is one per implementing type, which only the position's
@@ -37661,7 +37864,9 @@ self.is_place(base)
         let outer_module = std::mem::replace(&mut self.module, module);
         let outer_self = self.self_ty.take();
         let outer_in_const = std::mem::replace(&mut self.in_const, true);
+        self.const_scope_floor.push(self.scopes.len());
         let checked = self.check_expr(value, Some(ty));
+        self.const_scope_floor.pop();
         self.in_const = outer_in_const;
         self.module = outer_module;
         self.self_ty = outer_self;
@@ -37781,6 +37986,7 @@ self.is_place(base)
         }
         let outer_self = self.self_ty.take();
         let outer_in_const = std::mem::replace(&mut self.in_const, true);
+        self.const_scope_floor.push(self.scopes.len());
         // A constant whose initialiser folds to a scalar is that value. `size_of`
         // is a call, and rustc evaluates a constant's initialiser at the constant
         // rather than running it at every read; folding it here is what makes
@@ -37799,6 +38005,7 @@ self.is_place(base)
                 None => self.check_expr(&value, Some(ty)),
             },
         };
+        self.const_scope_floor.pop();
         self.in_const = outer_in_const;
         self.self_ty = outer_self;
         self.module = outer_module;
@@ -38035,8 +38242,10 @@ self.is_place(base)
             let outer_module = std::mem::replace(&mut self.module, module);
             let outer_self = self.self_ty.take();
             let outer_in_const = std::mem::replace(&mut self.in_const, true);
+            self.const_scope_floor.push(self.scopes.len());
             let outer_initializer = std::mem::replace(&mut self.initializer, true);
             let checked = self.check_expr(&value, Some(ty));
+            self.const_scope_floor.pop();
             self.initializer = outer_initializer;
             self.in_const = outer_in_const;
             self.module = outer_module;
@@ -45298,9 +45507,21 @@ self.function_item_of(segments)
                     let path_ty: Option<Ty> = if qualifier.len() == 1 && qualifier[0] == "Self" {
                         self.self_ty
                     } else if qualifier.len() == 1 {
-                        self.param_ty(&qualifier[0])
+                        let named = self
+                            .param_ty(&qualifier[0])
                             .or_else(|| primitive_ty(&qualifier[0]))
-                            .or_else(|| self.try_type_path(qualifier, span).map(|def| self.alias_denoted(def)))
+                            .or_else(|| self.try_type_path(qualifier, span).map(|def| self.alias_denoted(def)));
+                        match named {
+                            Some(ty) => Some(ty),
+                            // A prelude trait with no `use` to bind its name:
+                            // `Into::into`, `From::from`, `Clone::clone` are paths
+                            // rustc resolves because the prelude puts the trait in
+                            // every module's scope — the same branch a call
+                            // (`Clone::clone(&s)`) already takes. The prelude flag
+                            // is the whole gate, so a bare `Borrow::borrow` refuses
+                            // exactly as rustc does.
+                            None => self.res.prelude_trait_def(self.store, &qualifier[0]).map(Ty::Adt),
+                        }
                     } else if let Some(head) = self.assoc_path_head(&qualifier[0]) {
                         match self.assoc_type_below(head, &qualifier[1..], span) {
                             Some(ty) => Some(ty),
@@ -48741,6 +48962,19 @@ fn derived_order(res: &Resolution, def: DefId) -> Option<DefId> {
         && method.sig.params.len() == 2
         && borrowed_self;
     shaped.then_some(method.def)
+}
+
+/// The type a method is looked up on when the receiver is a reference: the
+/// pointee's own type, or an applied type's template. This is the step
+/// `check_method_call` takes before the three letters of `base_ty` above, and the
+/// one a caller asking about an `impl`'s own member has to take too — the table
+/// files a method under the implementing type, never under a borrow of it.
+fn base_of_auto_deref(ty: Ty) -> Ty {
+    match ty {
+        Ty::Ref { def, .. } => Ty::Adt(def),
+        Ty::AppRef { app, .. } => Ty::App(app),
+        other => other,
+    }
 }
 
 fn has_table(concrete: Ty) -> bool {

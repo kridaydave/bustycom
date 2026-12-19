@@ -12,7 +12,7 @@
 //! accepts must be one rustc evaluates the same way.
 
 use busty_store::{AdtKind, ConstData, DefId, ElemTy, FieldName, IntTy, Store, Ty};
-use busty_syntax::{BodyTree, ExprKind, ExprTree, StmtForm, UnOp};
+use busty_syntax::{BodyTree, ExprKind, ExprTree, PatTree, PathExpr, StmtForm, UnOp};
 
 use crate::{LenMiss, LenVal, ModuleId, Namespace, Resolution};
 
@@ -347,6 +347,11 @@ fn expr(
 ) -> Result<ConstData, LenMiss> {
     match &e.kind {
         ExprKind::Int { value, suffix } => Ok(ConstData::Int(value.get(), suffix.unwrap_or(ctx.hint))),
+        // A float literal is the value it wrote: `serde_json`'s `static POW10`
+        // is 309 of them, and a table of powers of ten is data, not code. The
+        // *type* is what says how wide the value is laid out, so the fold keeps
+        // the number and each emitter takes the bits of its own width.
+        ExprKind::Float { value, .. } => Ok(ConstData::Float(*value)),
         ExprKind::Bool(value) => Ok(ConstData::Bool(*value)),
         ExprKind::Char(value) => Ok(ConstData::Char(*value)),
         ExprKind::Unit => Ok(ConstData::Unit),
@@ -627,9 +632,231 @@ fn expr(
         // method rather than folding it as something it is not.
         ExprKind::MethodCall(payload) => method_value(store, res, ctx, payload, env, seen, depth),
         ExprKind::Call(call) => call_value(store, res, ctx, call, env, seen, depth),
+        // `match` over a value this evaluation already folded. A table built by a
+        // `const fn` tests its cursor against ranges and variants —
+        // `serde_json`'s `HEX0`/`HEX1` are `match decode_hex_val_slow(ch as u8) {
+        // Some(val) => …, None => -1 }`, evaluated once at the `static` — and the
+        // arms are folded here exactly as an `if` chain would be, one arm at a
+        // time until one is known to match.
+        ExprKind::Match(payload) => {
+            let scrutiny = expr(store, res, ctx, &payload.scrutinee, env, seen, depth)?;
+            // A scrutinee this evaluation has no comparand for is refused, never
+            // folded: `match "hi" { "hi" => 1, _ => 0 }` compares two byte strings
+            // happily and yields a value rustc will not compute — a `str` cannot be
+            // matched in a constant at all (E0658), and a float has no pattern. A
+            // confident answer for a shape the language refuses is the one outcome
+            // worse than a refusal.
+            if matches!(scrutiny, ConstData::Bytes(_) | ConstData::Float(_)) {
+                return Err(LenMiss::Refused(
+                    "a `match` on a string or a float in a `static`, which rustc refuses to match in a constant".to_owned(),
+                ));
+            }
+            for arm in &payload.arms {
+                let mut bound: Vec<(String, Binding)> = Vec::new();
+                if !matches_pattern(store, res, ctx, &arm.pattern, &scrutiny, &mut bound)? {
+                    continue;
+                }
+                let base = env.len();
+                env.extend(bound);
+                let held = match &arm.guard {
+                    None => Ok(true),
+                    Some(guard) => match expr(store, res, ctx, guard, env, seen, depth) {
+                        Ok(ConstData::Bool(value)) => Ok(value),
+                        Ok(_) => Err(LenMiss::Refused("a `match` guard that is not a `bool`".to_owned())),
+                        Err(miss) => Err(miss),
+                    },
+                };
+                let value = match held {
+                    Ok(false) => {
+                        env.truncate(base);
+                        continue;
+                    }
+                    Ok(true) => expr(store, res, ctx, &arm.body, env, seen, depth),
+                    Err(miss) => Err(miss),
+                };
+                env.truncate(base);
+                return value;
+            }
+            Err(LenMiss::Refused("a `match` whose arms this evaluation cannot tell apart from the value".to_owned()))
+        }
         other => Err(LenMiss::Refused(format!(
             "`{other:?}` in a `static` this build evaluates"
         ))),
+    }
+}
+
+/// Whether one arm's pattern matches a value this evaluation holds, binding the
+/// names it introduces into `bound`.
+///
+/// A shape no arm here reads is a **refusal**, not a non-match: a pattern this
+/// evaluation cannot decide would silently fall through to the next arm and take a
+/// value the program never reaches. The shapes a table's `const fn` writes —
+/// wildcards, bindings, literals, ranges, `Option`'s and a declared enum's
+/// variants, and `A | B` — are the ones below.
+fn matches_pattern(
+    store: &mut Store,
+    res: &mut Resolution,
+    ctx: Ctx,
+    pattern: &PatTree,
+    value: &ConstData,
+    bound: &mut Vec<(String, Binding)>,
+) -> Result<bool, LenMiss> {
+    match pattern {
+        PatTree::Wild => Ok(true),
+        // `x` binds, `None` does not: rustc resolves a pattern's name as a variant
+        // or a constant first and binds only what names nothing. `serde_json`'s
+        // table writes the unit variant, which this layer parses as a binding.
+        PatTree::Binding { name, .. } => {
+            if name == "None" && res.variant_binding(ctx.module, "None").is_none() {
+                return Ok(matches!(value, ConstData::Option(None)));
+            }
+            if let Some((def, tag)) = res.variant_binding(ctx.module, name) {
+                if res.adt(def).and_then(|adt| adt.variants.get(tag as usize)).is_some_and(|row| row.fields.is_empty()) {
+                    return Ok(data_eq(value, &ConstData::Variant(tag, Vec::new())) == Some(true));
+                }
+            }
+            bound.push((name.clone(), Binding { value: value.clone(), fields: None }));
+            Ok(true)
+        }
+        PatTree::At { name, pattern, .. } => {
+            bound.push((name.clone(), Binding { value: value.clone(), fields: None }));
+            matches_pattern(store, res, ctx, pattern, value, bound)
+        }
+        PatTree::Literal(literal) => {
+            let held = expr(store, res, ctx, literal, &mut Vec::new(), &mut Vec::new(), 0)?;
+            Ok(data_eq(value, &held) == Some(true))
+        }
+        PatTree::Range { lo, hi, inclusive, .. } => {
+            let ConstData::Int(held, _) = value else {
+                return Err(LenMiss::Refused("a range pattern over a value that is not an integer".to_owned()));
+            };
+            let mut at = |end: &Option<Box<PatTree>>| -> Result<Option<i128>, LenMiss> {
+                let Some(end) = end else { return Ok(None) };
+                let folded = expr(store, res, ctx, &end_literal(res, end)?, &mut Vec::new(), &mut Vec::new(), 0)?;
+                match folded {
+                    ConstData::Int(value, _) => Ok(Some(value)),
+                    _ => Err(LenMiss::Refused("a range pattern whose end is not an integer".to_owned())),
+                }
+            };
+            let low = at(lo)?;
+            let high = at(hi)?;
+            let above = low.is_none_or(|low| *held >= low);
+            let below = high.is_none_or(|high| match inclusive {
+                true => *held <= high,
+                false => *held < high,
+            });
+            Ok(above && below)
+        }
+        PatTree::Or { alternatives, .. } => {
+            for alternative in alternatives {
+                let mut attempt = bound.clone();
+                if matches_pattern(store, res, ctx, alternative, value, &mut attempt)? {
+                    *bound = attempt;
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+        // `Some(p)` over the builtin `Option`, and a declared enum's variant: the
+        // arm's own sub-patterns are matched against the payload, in order.
+        PatTree::Variant { path, path_span, args, .. } => {
+            let payload: Vec<ConstData> = match value {
+                ConstData::Option(Some(inner)) if path.last().map(String::as_str) == Some("Some") => vec![(**inner).clone()],
+                ConstData::Option(None) if path.last().map(String::as_str) == Some("None") => Vec::new(),
+                ConstData::Variant(tag, members) => match variant_of_call(store, res, ctx, path, *path_span) {
+                    Some((_, named)) if named == *tag => members.clone(),
+                    _ => return Ok(false),
+                },
+                ConstData::Agg(members) => {
+                    // A tuple struct's pattern is a `Variant` with a struct path.
+                    match variant_of_call(store, res, ctx, path, *path_span) {
+                        Some((def, 0)) if res.adt(def).is_some_and(|adt| adt.kind == AdtKind::Struct) => members.clone(),
+                        _ => return Ok(false),
+                    }
+                }
+                _ => return Ok(false),
+            };
+            if payload.len() != args.len() {
+                return Ok(false);
+            }
+            for (pattern, value) in args.iter().zip(payload.iter()) {
+                if !matches_pattern(store, res, ctx, pattern, value, bound)? {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        }
+        PatTree::Tuple { elems, .. } => {
+            let ConstData::Agg(members) = value else { return Ok(false) };
+            if members.len() != elems.len() {
+                return Ok(false);
+            }
+            for (pattern, value) in elems.iter().zip(members.iter()) {
+                if !matches_pattern(store, res, ctx, pattern, value, bound)? {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        }
+        other => Err(LenMiss::Refused(format!("the pattern `{other:?}` in a `const fn` this evaluation folds"))),
+    }
+}
+
+/// A range pattern's written end as the literal expression it is: the fold
+/// evaluates a `const fn`'s patterns the way it evaluates its expressions, and the
+/// syntax keeps an end as a pattern so a nested range can be reported.
+fn end_literal(res: &Resolution, end: &PatTree) -> Result<ExprTree, LenMiss> {
+    match end {
+        PatTree::Literal(literal) => Ok(literal.clone()),
+        PatTree::Binding { .. } | PatTree::Wild => Err(LenMiss::Refused(
+            "a range pattern with a named or open end, which this evaluation cannot read".to_owned(),
+        )),
+        other => Err(LenMiss::Refused(format!("the range end `{other:?}` in a `const fn` this evaluation folds"))),
+    }
+}
+
+/// Whether two values this evaluation built are the same value. Structural, in the
+/// bit patterns the fold already carries: an `Int` is compared at its own width's
+/// bit pattern, which is what makes `-1` an `i16` and `0xFFFF` one value.
+fn data_eq(left: &ConstData, right: &ConstData) -> Option<bool> {
+    match (left, right) {
+        (ConstData::Int(a, ta), ConstData::Int(b, tb)) => {
+            if ta.bits() == tb.bits() {
+                Some(a == b)
+            } else {
+                Some(wrap_int(*a, *ta) == wrap_int(*b, *tb))
+            }
+        }
+        (ConstData::Bool(a), ConstData::Bool(b)) => Some(a == b),
+        (ConstData::Char(a), ConstData::Char(b)) => Some(a == b),
+        (ConstData::Float(a), ConstData::Float(b)) => Some(a.to_bits() == b.to_bits()),
+        (ConstData::Unit, ConstData::Unit) => Some(true),
+        (ConstData::Bytes(a), ConstData::Bytes(b)) => Some(a == b),
+        (ConstData::Option(a), ConstData::Option(b)) => match (a, b) {
+            (None, None) => Some(true),
+            (Some(a), Some(b)) => data_eq(a, b),
+            _ => Some(false),
+        },
+        (ConstData::Variant(at, a), ConstData::Variant(bt, b)) => {
+            if at != bt || a.len() != b.len() {
+                return Some(false);
+            }
+            a.iter().zip(b.iter()).try_fold(true, |same, (a, b)| Some(same && data_eq(a, b)?))
+        }
+        (ConstData::Agg(a), ConstData::Agg(b)) => {
+            if a.len() != b.len() {
+                return Some(false);
+            }
+            a.iter().zip(b.iter()).try_fold(true, |same, (a, b)| Some(same && data_eq(a, b)?))
+        }
+        (ConstData::Repeat(a, al), ConstData::Repeat(b, bl)) => {
+            if al != bl {
+                return Some(false);
+            }
+            data_eq(a, b)
+        }
+        (ConstData::FnAddr(a), ConstData::FnAddr(b)) => Some(a == b),
+        _ => Some(false),
     }
 }
 

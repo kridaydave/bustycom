@@ -3200,6 +3200,14 @@ pub enum ConstData {
     /// rather than a declared enum, so its value is its own node: an `i1` and the
     /// payload's bytes.
     Option(Option<Box<ConstData>>),
+    /// A float literal, as its value. How it is spelled is the *type's* answer —
+    /// an `f32` is four bytes of `(value as f32)` and an `f64` eight of
+    /// `value` — so the value stays the number the literal wrote and each
+    /// emitter takes the bits its own type lays out. A table of them is what
+    /// `serde_json`'s `static POW10: [f64; 309]` is, and no integer can stand in
+    /// for one: the bit pattern of `1e100` as a `u128` is not a number any
+    /// reader of the object would recover.
+    Float(f64),
     /// The bytes of a string or byte-string literal. How they are spelled is the
     /// *type's* answer — a `&str` is the array's address beside its length, a
     /// `[u8; N]` is the bytes themselves, a `&[u8]` / `&[u8; N]` is an address —
