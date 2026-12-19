@@ -6076,8 +6076,18 @@ impl<'a> Checker<'a> {
     /// `|__a0, __a1| Ctor(__a0, __a1)`. A closure with no captures *is* the value a
     /// function pointer is, so one helper answers every position: a `map` step, a
     /// `fn(..)` slot, and a call through a binding.
-    fn constructor_value(&mut self, path: Vec<String>, adt_def: DefId, variant: u32, span: Span, expected: Option<Ty>) -> Result<TExpr, ()> {
+    fn constructor_value(&mut self, path: Vec<String>, adt_def: DefId, variant: u32, span: Span, expected: Option<Ty>, refusal_text: String) -> Result<TExpr, ()> {
         let Some(declared) = self.res.adt(adt_def).and_then(|adt| adt.variants.get(variant as usize)).cloned() else { return Err(()) };
+        // A constructor with **no** fields is `fn() -> Self` — a value that takes
+        // nothing — and this build has no function item to give it: the closure that
+        // stands in for one is built per field, and a zero-arity one is a value the
+        // corpus pins as refused (`tuple_struct_as_value`, `paren_variant_as_value`).
+        // Refusing it here keeps those assertions true; the shapes a crate actually
+        // passes to an adapter take at least one field.
+        if declared.fields.is_empty() {
+            refusal(self.diags, span, &refusal_text);
+            return Err(());
+        }
         let params = self.res.params(adt_def).len();
         // The instantiation: the expected type when it names this struct, and
         // otherwise one open parameter per generic, which the position settles — the
@@ -6132,7 +6142,7 @@ impl<'a> Checker<'a> {
             // item (`fn(..) -> E`), which this build answers with a closure that
             // captures nothing — see [`Checker::constructor_value`].
             let path: Vec<String> = written.split("::").map(str::to_owned).collect();
-            let value = self.constructor_value(path, variant_enum, variant, span, None)?;
+            let value = self.constructor_value(path, variant_enum, variant, span, None, format!("a variant constructor used as a value (`{written}`, a function pointer)"))?;
             let TExprKind::Closure { id, captures } = value.kind else {
                 return Err(());
             };
@@ -45872,7 +45882,14 @@ self.function_item_of(segments)
                                 })
                             });
                         if let Some(ctor) = ctor {
-                            return self.constructor_value(segments.clone(), ctor, 0, span, expected);
+                            return self.constructor_value(
+                                segments.clone(),
+                                ctor,
+                                0,
+                                span,
+                                expected,
+                                format!("using `{written}` as a value (a function pointer)"),
+                            );
                         }
                         // A variant a module bound by a `use` is a value under that
                         // module: `pub use core::result::Result::Err;` in a private
@@ -46059,7 +46076,14 @@ self.function_item_of(segments)
                         // rustc's constructor function item: a closure that
                         // captures nothing, in [`Checker::constructor_value`].
                         true => {
-                            let value = self.constructor_value(segments.clone(), adt_def, variant, span, expected)?;
+                            let value = self.constructor_value(
+                                segments.clone(),
+                                adt_def,
+                                variant,
+                                span,
+                                expected,
+                                format!("a variant constructor used as a value (`{}`, a function pointer)", segments.join("::")),
+                            )?;
                             let TExprKind::Closure { id, captures } = value.kind else { return Err(()) };
                             (value.ty, TExprKind::Closure { id, captures })
                         }
@@ -46118,7 +46142,14 @@ self.function_item_of(segments)
                             // A tuple struct's constructor is a function item in
                             // rustc, and this build has no symbol for one — see
                             // [`Checker::constructor_value`].
-                            return self.constructor_value(vec![name.clone()], adt_def, 0, span, expected);
+                            return self.constructor_value(
+                                vec![name.clone()],
+                                adt_def,
+                                0,
+                                span,
+                                expected,
+                                format!("using `{name}` as a value (a function pointer)"),
+                            );
                         }
                         // A generic unit struct's value is an instantiation whose
                         // arguments the context supplies: `let m: PhantomData<&[u8]>

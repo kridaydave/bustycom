@@ -8,10 +8,12 @@
 // binding all take one; this build has no symbol for a constructor, so the name
 // becomes a closure that captures nothing and answers the struct.
 //
-// The last three lines are the neighbours the rule must leave alone: a **unit**
-// struct named bare is a *value* of its own type and not a function at all (a rule
-// this must not sweep in), `Bytes(&[9])` is a call that has always worked, and
-// `Vec<Bytes>` names the struct in a *type* position.
+// The neighbours: a **unit** struct named bare is a *value* of its own type and not
+// a function at all, `Bytes(&[9])` is a call that has always worked, and
+// `Vec<Bytes>` names the struct in a *type* position. A constructor with **no**
+// fields (`struct P();`, `let p = P;`) stays refused — `compiler/corpus/refusals/
+// tuple_struct_as_value.rs` and `paren_variant_as_value.rs` are that assertion, and
+// this rule deliberately does not reach them.
 // ---
 struct Bytes<'a>(&'a [u8]);
 
