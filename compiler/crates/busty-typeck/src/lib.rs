@@ -27498,9 +27498,9 @@ self.is_place(base)
                 }
                 busty_syntax::ReceiverKind::Ref => (receiver_expr, Some(false)),
                 busty_syntax::ReceiverKind::MutRef => {
-                    if receiver_local.is_some() && self.is_place(receiver) {
+                    self.check_mutable_receiver(receiver, receiver_local, receiver_ty, span, true)?;
+                    if self.is_place(receiver) {
                         let (place, _) = self.check_place(receiver)?;
-                        self.check_place_can_write(&place, span, true)?;
                         self.check_write_through_shared_borrow(&place, span, false)?;
                     }
                     (receiver_expr, Some(true))
@@ -27580,13 +27580,7 @@ self.is_place(base)
                     (receiver_expr, Some(false))
                 }
                 busty_syntax::ReceiverKind::MutRef => {
-                    // A `&mut` borrow needs a place that may be written: a frozen
-                    // binding is E0594, a field of one is named by the place, and a
-                    // temporary gets rustc's mutable temporary.
-                    if receiver_local.is_some() && self.is_place(receiver) {
-                        let (place, _) = self.check_place(receiver)?;
-                        self.check_place_can_write(&place, span, false)?;
-                    }
+                    self.check_mutable_receiver(receiver, receiver_local, receiver_ty, span, false)?;
                     (receiver_expr, Some(true))
                 }
             },
@@ -32372,6 +32366,75 @@ self.is_place(base)
         }))
     }
 
+    /// The receiver of one of the tables that answers a *name* before the
+    /// lookup runs — `add`, `read`, `as_ptr`, `cast`, `is_null` — read as a
+    /// value without the read taking it.
+    ///
+    /// Those tables ask one question of the receiver first: what is its type.
+    /// Read through `check_expr`, a place behind a reference answers that
+    /// question by refusing a move it was never going to make —
+    /// `self.0.bounds.add(e)`, where `Bounds::add` takes `&mut self`, reported
+    /// `cannot move out of `self.0.bounds` which is behind a reference`
+    /// (`csv`'s wall at `src/byte_record.rs:400`), and a method of `Inner`
+    /// reached through a `Box` field refused the same way. The lookup below
+    /// has the method; the table does not. A place is read as its own place,
+    /// which is the receiver form every call already uses, and only a receiver
+    /// that is not a place is checked as an expression.
+    fn receiver_value(&mut self, receiver: &ExprTree) -> Result<TExpr, ()> {
+        match self.is_place(receiver) {
+            true => {
+                let (place, ty) = self.check_place(receiver)?;
+                Ok(TExpr { ty, span: receiver.span, kind: TExprKind::Read { place } })
+            }
+            false => self.check_expr(receiver, None),
+        }
+    }
+
+    /// A `&mut` receiver's own borrow: a binding that is not `mut`, or one a
+    /// `for` loop holds frozen, is refused by name; so is a place the caller
+    /// reached through a `&` — `self.0.add(v)` inside a `&self` method asks for
+    /// a write the method was not lent, which rustc answers `E0596` on the
+    /// field as written.
+    ///
+    /// The field case was unreachable while the pointer-spelled names refused
+    /// every receiver behind a reference as a move — `receiver_value` above —
+    /// so `Bounds::add` was refused for the wrong reason and a plain
+    /// `self.inner.bump(v)` in a `&self` method was accepted for none.
+    fn check_mutable_receiver(
+        &mut self,
+        receiver: &ExprTree,
+        receiver_local: Option<LocalId>,
+        receiver_ty: Ty,
+        span: Span,
+        writing: bool,
+    ) -> Result<(), ()> {
+        if !self.is_place(receiver) {
+            return Ok(());
+        }
+        let (place, _) = self.check_place(receiver)?;
+        if receiver_local.is_some() {
+            return self.check_place_can_write(&place, span, writing);
+        }
+        if self.place_write_state(&place).1 {
+            let written = self.receiver_text(receiver, &place);
+            // A receiver the method is reached *through* is borrowed at its
+            // pointee: rustc names `*self.0` for a `Box` field and `self.inner`
+            // for a field that is the method's own type.
+            let through = match self.representative(receiver_ty) {
+                Ty::Box(_) | Ty::RawPtr { .. } => true,
+                other => self.smart_pointer_word(other).is_some(),
+            };
+            let written = if through { format!("*{written}") } else { written };
+            self.diags.error(
+                Code::BORROW_AS_MUTABLE,
+                span,
+                format!("cannot borrow `{written}` as mutable, as it is behind a `&` reference"),
+            );
+            return Err(());
+        }
+        Ok(())
+    }
+
     /// `arr.as_ptr()` / `arr.as_mut_ptr()` and the slice forms: the address of
     /// the first element. An array place is borrowed and the reference cast to
     /// the raw pointer (one word either way); a slice value's data word is
@@ -32527,7 +32590,7 @@ self.is_place(base)
                 }
             }
         }
-        let value = self.check_expr(receiver, None)?;
+        let value = self.receiver_value(receiver)?;
         if let Ty::Slice { elem, .. } = self.representative(value.ty) {
             let to = Ty::RawPtr { elem, mutable };
             let data = TExpr { ty: to, span, kind: TExprKind::SliceDataPtr { value: Box::new(value) } };
@@ -32594,7 +32657,7 @@ self.is_place(base)
         // ordinary lookup then reported as E0382 on a program rustc compiles. The
         // caller puts the marks back, because whether this is the call is only known
         // once the receiver's type is read here.
-        let value = self.check_expr(receiver, None)?;
+        let value = self.receiver_value(receiver)?;
         let (mutable, elem) = match self.representative(value.ty) {
             Ty::RawPtr { mutable, elem } => (mutable, elem),
             _ => return Ok(None),
@@ -32642,7 +32705,7 @@ self.is_place(base)
         span: Span,
         expected: Option<Ty>,
     ) -> Result<Option<TExpr>, ()> {
-        let value = self.check_expr(receiver, None)?;
+        let value = self.receiver_value(receiver)?;
         let (mutable, elem) = match self.representative(value.ty) {
             Ty::RawPtr { mutable, elem } => (mutable, elem),
             _ => return Ok(None),
@@ -32686,7 +32749,7 @@ self.is_place(base)
         arguments: &[ExprTree],
         span: Span,
     ) -> Result<Option<TExpr>, ()> {
-        let value = self.check_expr(receiver, None)?;
+        let value = self.receiver_value(receiver)?;
         let (mutable, elem) = match self.representative(value.ty) {
             Ty::RawPtr { mutable, elem } => (mutable, elem),
             _ => return Ok(None),
@@ -32729,7 +32792,7 @@ self.is_place(base)
         span: Span,
         expected: Option<Ty>,
     ) -> Result<Option<TExpr>, ()> {
-        let value = self.check_expr(receiver, None)?;
+        let value = self.receiver_value(receiver)?;
         let (mutable, elem) = match self.representative(value.ty) {
             Ty::RawPtr { mutable, elem } => (mutable, elem),
             _ => return Ok(None),
@@ -32788,7 +32851,7 @@ self.is_place(base)
         span: Span,
         expected: Option<Ty>,
     ) -> Result<Option<TExpr>, ()> {
-        let value = self.check_expr(receiver, None)?;
+        let value = self.receiver_value(receiver)?;
         let (mutable, _) = match self.representative(value.ty) {
             Ty::RawPtr { mutable, elem } => (mutable, elem),
             Ty::Slice { .. } | Ty::Str => return Ok(None),
