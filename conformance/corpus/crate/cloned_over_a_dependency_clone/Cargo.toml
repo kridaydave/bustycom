@@ -1,0 +1,13 @@
+[package]
+name = "cloned_over_a_dependency_clone"
+version = "0.0.0"
+edition = "2021"
+
+[[bin]]
+name = "cloned_over_a_dependency_clone"
+path = "main.rs"
+
+[dependencies]
+shapes = { path = "shapes" }
+
+[workspace]
