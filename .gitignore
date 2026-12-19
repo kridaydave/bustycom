@@ -40,7 +40,12 @@ string_as_bytes_out.txt
 
 # The distance measurement: scratch trees, target directories and its artifact
 /distance/work/
+# the census's own scratch, artifact and rendered table; `distance/floor.json` is the
+# committed part and is the only file in that directory that is tracked
+/distance/tmp/
 /distance-run.json
+distance-census.json
+distance-census.txt
 distance.txt
 
 # A build tree of this checkout, when it is a symlink to a shared target dir.
