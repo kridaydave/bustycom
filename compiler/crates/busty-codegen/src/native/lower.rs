@@ -1114,8 +1114,28 @@ pub fn parse_type_prefix(s: &str) -> Result<(Ty, &str), String> {
         return Ok((Ty::Struct(fields), &s[e+1..]));
     }
     if s.starts_with('[') {
-        // [N x T]
-        let e = s.find(']').ok_or("array type")?;
+        // `[N x T]`, where `T` is any type including another array: the closing
+        // bracket is the *matching* one, so `[[2 x i64]; 2]` spelled as
+        // `[2 x [2 x i64]]` reads past the inner `]` rather than stopping at it.
+        let e = {
+            let b = s.as_bytes();
+            let mut depth = 0i32;
+            let mut found = None;
+            for (i, &c) in b.iter().enumerate() {
+                match c {
+                    b'[' => depth += 1,
+                    b']' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            found = Some(i);
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            found.ok_or("array type")?
+        };
         let inner = &s[1..e];
         let mut it = inner.splitn(2, " x ");
         let n: u64 = it.next().unwrap_or("0").trim_ascii().parse().unwrap_or(0);
