@@ -96,6 +96,11 @@ pub enum Init {
     Agg(Vec<(Ty, Init)>),
     /// `[<ty> <init>, …]`: an array constant, every element the same type.
     Arr(Ty, Vec<Init>),
+    /// A table of 8-bit integers as its bytes. The text spells one out a member at
+    /// a time and the object writes the same bytes one member at a time, so a
+    /// table of ten thousand literals is ten thousand bytes here and not a node
+    /// each.
+    Bytes(Vec<u8>),
 }
 #[derive(Clone, Debug)]
 pub struct Declare { pub ret: Ty, pub name: String, pub params: Vec<Ty>, pub variadic: bool, /// `declare ccc …`: the callee is another object's C function, called with SysV.
@@ -453,6 +458,13 @@ fn parse_init(ty: &Ty, s: &str) -> Result<Init, String> {
     // untyped table a vtable is.
     if s.starts_with('[') && s.ends_with(']') {
         let inner = &s[1..s.len() - 1];
+        if let Ty::Array(_, elem) = ty {
+            if **elem == Ty::I8 {
+                if let Some(bytes) = parse_byte_array(inner) {
+                    return Ok(Init::Bytes(bytes));
+                }
+            }
+        }
         let parts = split_top(inner, ',');
         if parts.iter().all(|part| {
             let p = part.trim_ascii();
@@ -492,6 +504,21 @@ fn parse_init(ty: &Ty, s: &str) -> Result<Init, String> {
         "a `static` initialiser this reader cannot read (`{s}`): the text writer and the reader disagree, and a zero here would be a wrong constant rather than a missing one"
     ))
 }
+/// `i8 3, i8 5, …` read as the bytes themselves. `None` when a member is not a
+/// plain `i8` literal, which sends the array back to the general reader.
+fn parse_byte_array(inner: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    if inner.trim_ascii().is_empty() {
+        return Some(out);
+    }
+    for part in split_top(inner, ',') {
+        let rest = part.trim_ascii().strip_prefix("i8 ").or_else(|| part.trim_ascii().strip_prefix("i8\t"))?;
+        let value: i64 = rest.trim_ascii().parse().ok()?;
+        out.push((value as i8) as u8);
+    }
+    Some(out)
+}
+
 pub fn decode_c_string(s: &str) -> Result<Vec<u8>, String> {
     // s like c"...\00..."  (LLVM escapes: \XX hex)
     let start = s.find('"').ok_or("no quote")?;

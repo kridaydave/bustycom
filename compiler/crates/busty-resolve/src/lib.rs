@@ -828,7 +828,9 @@ pub struct ValueItem {
     pub module: ModuleId,
     pub name: String,
     pub ty: Ty,
-    pub value: ExprTree,
+    /// The initialiser, shared: the fold keeps it for the life of the compile and
+    /// a body that reads the name borrows it rather than copying a table.
+    pub value: std::rc::Rc<ExprTree>,
     pub is_static: bool,
     /// `static mut NAME: T`: a place whose writes need an `unsafe` block.
     pub mutable: bool,
@@ -837,7 +839,12 @@ pub struct ValueItem {
     /// `None` for a `const` (whose value is the initialiser itself) and for a
     /// `static` whose initialiser could not be folded, with the reason in
     /// [`ValueItem::fold_refusal`].
-    pub folded: Option<busty_store::ConstData>,
+    pub folded: Option<std::rc::Rc<busty_store::ConstData>>,
+    /// Whether a `static`'s initialiser tree was released once its types were
+    /// checked: the value the program carries is the fold, and nothing reads the
+    /// tree again. The flag is what tells a second body that reads the name not to
+    /// check an initialiser that is no longer there.
+    pub initialiser_checked: bool,
     pub fold_refusal: Option<String>,
     pub span: Span,
 }
@@ -2502,6 +2509,22 @@ impl Resolution {
     /// name belongs to, and the only place it belongs.
     pub fn block_of(&self, def: DefId) -> Option<(FileId, u32)> {
         self.block_scoped.get(&def).copied()
+    }
+
+    /// Release a `static`'s initialiser tree once its types are checked.
+    ///
+    /// A `static`'s value is the fold, not the initialiser: the tree exists to be
+    /// checked, and a checked tree of a ten-thousand-element table is 40 bytes an
+    /// element held for the rest of the compile. Replacing it with the unit value
+    /// drops the elements, and the flag says the check already ran.
+    pub fn release_initialiser(&mut self, def: DefId) {
+        let Some(item) = self.values.iter_mut().find(|item| item.def == def) else { return };
+        if item.initialiser_checked {
+            return;
+        }
+        let span = item.span;
+        item.value = std::rc::Rc::new(ExprTree { span, kind: busty_syntax::ExprKind::Unit });
+        item.initialiser_checked = true;
     }
 
     /// A module-level constant or static by def.
@@ -9862,11 +9885,12 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
                 module,
                 name: name.to_owned(),
                 ty,
-                value,
+                value: std::rc::Rc::new(value),
                 is_static: false,
                 mutable: false,
                 folded: None,
                 fold_refusal: None,
+                initialiser_checked: false,
                 span: Span::DUMMY,
             });
         }
@@ -14025,7 +14049,10 @@ pub fn register(
         if c.value.is_none() {
             continue;
         }
-        let Some(value) = c.value.clone() else { continue };
+        // The fold reads the tree where it is rather than a copy of it: a
+        // ten-thousand-element table is 40 bytes an element, and a copy of it held
+        // across the fold is a second one the peak pays for and nobody reads.
+        let Some(initialiser) = c.value.as_ref() else { continue };
         let span = store.defs.get(*def as usize).map(|row| Span::new(row.file, row.span_lo, 0)).unwrap_or(Span::DUMMY);
         // The constant's own scope, block included: a `static` a body declares names
         // the types that body's `use` declarations brought into it, exactly as a
@@ -14053,8 +14080,8 @@ pub fn register(
                     // resolver mutably: a `static` a body declares names what the
                     // block around it declared or imported.
                     let (owner, block) = (res.nested.get(def).copied(), res.block_scoped.get(def).copied());
-                    match const_data::fold(store, &mut res, *module, ty, &value, &mut seen, owner, block) {
-                        Ok(data) => (Some(data), None),
+                    match const_data::fold(store, &mut res, *module, ty, initialiser, &mut seen, owner, block) {
+                        Ok(data) => (Some(const_data::tables_as_bytes(store, &res, ty, data)), None),
                         Err(LenMiss::Refused(reason)) => (None, Some(reason)),
                         Err(LenMiss::Waiting) => (None, Some("an initialiser this pass could not settle".to_owned())),
                     }
@@ -14065,10 +14092,11 @@ pub fn register(
                 module: *module,
                 name: c.name.clone(),
                 ty,
-                value,
+                value: c.value.clone().unwrap_or_else(|| std::rc::Rc::new(ExprTree { span, kind: busty_syntax::ExprKind::Unit })),
                 is_static: c.is_static,
                 mutable: c.mutable,
-                folded,
+                folded: folded.map(std::rc::Rc::new),
+                initialiser_checked: false,
                 fold_refusal,
                 span,
             });
@@ -20728,7 +20756,7 @@ fn register_trait(
         else {
             return;
         };
-        consts.push(TraitConst { name: constant.name.clone(), ty, span: constant.span, default: constant.value.clone() });
+        consts.push(TraitConst { name: constant.name.clone(), ty, span: constant.span, default: constant.value.as_deref().cloned() });
     }
     if let Some(declared) = res.traits.iter_mut().find(|declared| declared.def == def) {
         declared.consts = consts;
@@ -23653,7 +23681,7 @@ fn register_const(
         // where it is read, and the checker decides there whether the initialiser is
         // a constant expression or code that runs.
         None => match constant.value.clone() {
-            Some(value) => ConstInit::Inlined(value),
+            Some(value) => ConstInit::Inlined((*value).clone()),
             None => return,
         },
     };
