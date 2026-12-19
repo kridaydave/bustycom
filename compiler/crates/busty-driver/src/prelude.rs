@@ -6473,7 +6473,16 @@ pub fn demanded_by(words: &std::collections::HashSet<&str>, floor: &str) -> Vec<
     // type the checker reads as `Ordering` in the crate's scope, and the crate
     // never spells that name: `compiler/corpus`'s `p54_str_order` refused with
     // `E0425: cannot find type Ordering` until this row existed.
-    if !kept.contains(&"cmp") && (words.contains("Ord") || words.contains("PartialOrd")) {
+    //
+    // `partial_cmp` is the third spelling with the same need and the one that is
+    // not caught by the module's own name: the crate writes a method whose answer
+    // is an `Option<Ordering>`, so `core::cmp` has to be spliced for a program that
+    // names no `Ord`, no `PartialOrd` and no `cmp` at all. Without this row every
+    // `partial_cmp` — on a float, on a slice, on a `&str` — reached the checker with
+    // no `core::cmp` in the prelude and read as a method the type does not have.
+    if !kept.contains(&"cmp")
+        && (words.contains("Ord") || words.contains("PartialOrd") || words.contains("partial_cmp"))
+    {
         kept.push("cmp");
     }
     loop {

@@ -20578,9 +20578,12 @@ self.is_place(base)
     /// A method call: resolve through the receiver's type, check the receiver
     /// against the method's own receiver (borrowing it when the method asks for a
     /// reference), then the arguments.
-    /// `a.cmp(&b)` where `a` is a tuple, an `Option`, an array or a `Vec` — the
-    /// shapes whose order this build lowers as an instruction or a kernel, and for
-    /// which no `impl` is written anywhere.
+    /// `a.cmp(&b)` where `a` is a tuple, an `Option`, an array, a `Vec`, a slice or
+    /// a number — the shapes whose order this build lowers as an instruction or a
+    /// kernel, and for which no `impl` is written anywhere. `a.partial_cmp(&b)` is
+    /// the same walk one question further on: `None` where an element pair is
+    /// unordered, which is the one thing `<`, `>` and `==` can say between them
+    /// and `Ordering`'s three values cannot.
     ///
     /// It is the operator, not `Ord::cmp`'s body: `<` and `>` are asked of the two
     /// operands and the answer is the three values `core::cmp::Ordering` declares,
@@ -20589,22 +20592,39 @@ self.is_place(base)
     /// answers `None` here, and the ordinary lookup reports the method missing.
     fn aggregate_cmp_call(
         &mut self,
+        name: &str,
         receiver: &ExprTree,
         other: &ExprTree,
         span: Span,
     ) -> Result<Option<TExpr>, ()> {
+        // `partial_cmp` is the trait's borrowed spelling of the same walk, and its
+        // answer is an `Option`: the pair is *unordered* exactly where neither `<`
+        // nor `>` nor `==` holds, which is what a `NaN` makes of a float or of a
+        // slice holding one.
+        let partial = name == "partial_cmp";
         // `cmp` takes `&self` and `&Self`: the argument is written borrowed, and
         // the comparison itself borrows both sides, so the `&` is unwrapped rather
-        // than measured.
-        let ExprKind::Ref { inner: borrowed, mutable: false } = &other.kind else { return Ok(None) };
-        fn comparable(this: &Checker<'_>, ty: Ty) -> bool {
-            matches!(
-                this.representative(ty),
+        // than measured. A bare value where the declared `&Self` belongs is an
+        // argument of the wrong type — `E0308` — and only a receiver this function
+        // answers can say so, so the read happens after the receiver is settled.
+        fn comparable(this: &Checker<'_>, ty: Ty, partial: bool) -> bool {
+            match this.representative(ty) {
                 // Text compares by its bytes, which is the `<` and `>` this build
                 // already lowers for a `String` and a `&str`: `Ident::cmp` in
                 // `proc-macro2` compares two identifiers as their text.
-                Ty::Tuple(_) | Ty::Option { .. } | Ty::Array { .. } | Ty::Vec { .. } | Ty::String
-            )
+                Ty::Tuple(_)
+                | Ty::Option { .. }
+                | Ty::Array { .. }
+                | Ty::Vec { .. }
+                | Ty::Slice { .. }
+                | Ty::String
+                | Ty::Int(_) => true,
+                // A float is `PartialOrd` and not `Ord`, so `partial_cmp` is the
+                // only one of the two it has — `f64::cmp` is rustc's `E0599`, and
+                // answering it here would accept a program rustc refuses.
+                Ty::Float(_) => partial,
+                _ => false,
+            }
         }
         // The receiver is a place when it can be borrowed as one, which is what
         // keeps a comparison from moving what it looks at; anything else is read
@@ -20612,7 +20632,7 @@ self.is_place(base)
         let mark = self.diags.checkpoint();
         let left = match self.is_place(receiver) {
             true => match self.check_place(receiver) {
-                Ok((place, ty)) if comparable(self, ty) => ComparisonOperand::Place(place, ty),
+                Ok((place, ty)) if comparable(self, ty, partial) => ComparisonOperand::Place(place, ty),
                 Ok(_) => return Ok(None),
                 Err(()) => {
                     self.diags.rewind(mark);
@@ -20621,7 +20641,7 @@ self.is_place(base)
             },
             false => {
                 let checked = self.check_borrowed(receiver, None)?;
-                if !comparable(self, checked.ty) {
+                if !comparable(self, checked.ty, partial) {
                     return Ok(None);
                 }
                 ComparisonOperand::Value(checked.clone(), checked.ty)
@@ -20631,9 +20651,49 @@ self.is_place(base)
         // `None` settles its element: `o.cmp(&None)` names no payload, and the
         // comparison that follows is the one that decides it.
         let receiver_ty = left.ty();
+        // A slice receiver is already the view the method takes: `&b[..]` *is* the
+        // `&[T]` `cmp` declares, and unwrapping the written `&` would leave a bare
+        // range, which this build reads as a value and refuses. So the `&` stays
+        // for a slice and is read through for every other shape, whose `&Self` is a
+        // reference to a value.
+        let slice_receiver = matches!(self.representative(receiver_ty), Ty::Slice { .. });
+        let borrowed = match (&other.kind, slice_receiver) {
+            (ExprKind::Ref { inner, mutable: false }, false) => inner.as_ref(),
+            (_, true) => other,
+            // A bare value where the method declares `&Self` is `E0308`, not
+            // `E0599`: the method exists. A number's borrow is its primitive
+            // reference, so the checker can name the argument's own type; for the
+            // aggregate shapes the reference type is not one this build writes down
+            // and the ordinary lookup keeps the sentence it already had.
+            _ => {
+                let Some(borrowed_ty) = (match self.representative(receiver_ty) {
+                    Ty::Int(int) => Some(Ty::PrimRef { elem: ElemTy::Int(int), mutable: false }),
+                    Ty::Float(float) => Some(Ty::PrimRef { elem: ElemTy::Float(float), mutable: false }),
+                    _ => None,
+                }) else {
+                    return Ok(None);
+                };
+                let probe = self.diags.checkpoint();
+                match self.check_expr(other, Some(borrowed_ty)) {
+                    // The argument was refused in the checker's own words, which
+                    // for a pair this far apart is already rustc's `E0308`.
+                    Err(()) => return Err(()),
+                    Ok(found) => {
+                        let found = self.shown(found.ty);
+                        self.diags.rewind(probe);
+                        self.diags.error(
+                            Code::TYPE_MISMATCH,
+                            span,
+                            format!("mismatched types: expected `&{}`, found `{found}`", self.shown(receiver_ty)),
+                        );
+                        return Err(());
+                    }
+                }
+            }
+        };
         let right = match self.is_place(borrowed) {
             true => match self.check_place(borrowed) {
-                Ok((place, ty)) if comparable(self, ty) => ComparisonOperand::Place(place, ty),
+                Ok((place, ty)) if comparable(self, ty, partial) => ComparisonOperand::Place(place, ty),
                 Ok(_) => return Ok(None),
                 Err(()) => {
                     self.diags.rewind(mark);
@@ -20642,25 +20702,27 @@ self.is_place(base)
             },
             false => {
                 let checked = self.check_borrowed(borrowed, Some(receiver_ty))?;
-                if !comparable(self, checked.ty) {
+                if !comparable(self, checked.ty, partial) {
                     return Ok(None);
                 }
                 ComparisonOperand::Value(checked.clone(), checked.ty)
             }
         };
-        // The method exists only where the type is `Ord`, which is stricter than
-        // the operator: `(f64,).cmp(..)` is `E0599` in rustc because the tuple is
-        // `PartialOrd` and not `Ord`, and answering it from `<` would accept a
-        // program rustc refuses. The bound is the same elementwise one a call site
-        // asks, so the two answers cannot disagree.
+        // The method exists only where the type is `Ord` — or, for `partial_cmp`,
+        // `PartialOrd`, which is the weaker of the two and the one a float has. The
+        // order trait is stricter than the operator: `(f64,).cmp(..)` is `E0599` in
+        // rustc because the tuple is `PartialOrd` and not `Ord`, and answering it
+        // from `<` would accept a program rustc refuses. The bound is the same
+        // elementwise one a call site asks, so the two answers cannot disagree.
         // Text is `Ord` by construction: the comparison below is the byte order
         // `<` already answers, and it is total. The trait table's ground predicate
         // names the borrowed spellings and not the owned `String`, so asking it
         // here would report `Ident::cmp` missing on a type rustc has it for.
-        let text = matches!(self.representative(left.ty()), Ty::String);
+        let text = matches!(self.representative(receiver_ty), Ty::String);
         if !text {
-            let Some(ord) = self.res.builtin_trait_def("Ord") else { return Ok(None) };
-            if !self.res.bound_holds_in_with(self.store, left.ty(), ord, &[], &[]) {
+            let wanted = if partial { "PartialOrd" } else { "Ord" };
+            let Some(order) = self.res.builtin_trait_def(wanted) else { return Ok(None) };
+            if !self.res.bound_holds_in_with(self.store, receiver_ty, order, &[], &[]) {
                 return Ok(None);
             }
         }
@@ -20672,18 +20734,52 @@ self.is_place(base)
         let right_ty = right.ty();
         let left_place = self.materialise_operand(left, left_ty, span, &mut stmts);
         let right_place = self.materialise_operand(right, right_ty, span, &mut stmts);
-        let left = ComparisonOperand::Place(left_place, left_ty);
-        let right = ComparisonOperand::Place(right_place, right_ty);
-        let Some(Ok((_, below))) = self.comparison_call(BinOp::Lt, left.clone(), right.clone(), span) else {
+        let Some(below) = self.ordering_question(BinOp::Lt, &left_place, &right_place, receiver_ty, span) else {
             return Ok(None);
         };
-        let Some(Ok((_, above))) = self.comparison_call(BinOp::Gt, left, right, span) else {
+        // "Is the right operand below the left" rather than "is the left above the
+        // right": they are the same question for an ordered pair and *not* the same
+        // one for a partial order. An array's `>` is `!(a <= b)`, which a `NaN` at
+        // one position answers `true` to because that position is neither less nor
+        // equal — so a `partial_cmp` built on `>` would give `Some(Greater)` where
+        // rustc gives `None`. `b < a` is false for that pair, which is the answer.
+        let Some(above) = self.ordering_question(BinOp::Lt, &right_place, &left_place, receiver_ty, span) else {
             return Ok(None);
         };
-        let Some(ordering) = self.ordering_value(below, above, span) else {
-            return Ok(None);
+        let answer = if partial {
+            // `==` is the third question, and `<`/`>`/`==` are all false for a
+            // `NaN` at any position — which is exactly the pair `Ordering` cannot
+            // name, so it is rustc's `None` and not an invented direction.
+            let Some(equal) = self.ordering_question(BinOp::Eq, &left_place, &right_place, receiver_ty, span) else {
+                return Ok(None);
+            };
+            match self.partial_ordering_value(below, above, equal, span) {
+                Some(answer) => answer,
+                None => return Ok(None),
+            }
+        } else {
+            match self.ordering_value(below, above, span) {
+                Some(answer) => answer,
+                None => return Ok(None),
+            }
         };
-        Ok(Some(self.in_operand_slots(stmts, ordering, span)))
+        Ok(Some(self.in_operand_slots(stmts, answer, span)))
+    }
+
+    /// One of the questions an `Ordering` is answered from, over two operands
+    /// already bound in places. A number's is the comparison instruction itself —
+    /// the same `Binary` `<`, `>` and `==` lower to, which no `impl` stands behind —
+    /// and every other shape's is the walk [`Self::comparison_call`] answers for
+    /// that operator, so the method and the operator cannot come apart.
+    fn ordering_question(&mut self, op: BinOp, left: &TPlace, right: &TPlace, ty: Ty, span: Span) -> Option<TExprKind> {
+        let read = |place: &TPlace| TExpr { ty, span, kind: TExprKind::Read { place: place.clone() } };
+        if matches!(self.representative(ty), Ty::Int(_) | Ty::Float(_)) {
+            return Some(TExprKind::Binary(op, Box::new(read(left)), Box::new(read(right))));
+        }
+        match self.comparison_call(op, ComparisonOperand::Place(left.clone(), ty), ComparisonOperand::Place(right.clone(), ty), span) {
+            Some(Ok((_, kind))) => Some(kind),
+            _ => None,
+        }
     }
 
     /// `core::cmp::Ordering`'s three values from the two questions `<` and `>` ask,
@@ -20735,6 +20831,60 @@ self.is_place(base)
                 })),
             },
         })
+    }
+
+    /// `PartialOrd::partial_cmp`'s answer from the three questions `<`, `>` and
+    /// `==` ask: the same three values wrapped in `Some`, and `None` where none of
+    /// the three holds — which is what an unordered pair is, and what a `NaN` makes
+    /// of a float or of a slice holding one. The kernel already answers that pair
+    /// with a sign of its own (`busty_elem_cmp`'s `2`), and the operators read it
+    /// as `false` rather than inventing a direction; this is that same answer in
+    /// the method's shape.
+    ///
+    /// `None` when the crate's `Ordering` does not carry all three variants, for
+    /// the reason [`Self::ordering_value`] gives.
+    fn partial_ordering_value(
+        &mut self,
+        below: TExprKind,
+        above: TExprKind,
+        equal: TExprKind,
+        span: Span,
+    ) -> Option<TExpr> {
+        let ordering_path = ["core".to_owned(), "cmp".to_owned(), "Ordering".to_owned()];
+        let ordering = self
+            .res
+            .builtin_trait_def("Ord")
+            .and_then(|_| self.res.item_path(self.store, self.module, &ordering_path, false, Namespace::Type, Span::DUMMY).ok())?;
+        let named = |this: &Self, name: &str| this.variant_index(ordering, name);
+        let (Some(less), Some(equal_variant), Some(greater)) = (named(self, "Less"), named(self, "Equal"), named(self, "Greater"))
+        else {
+            return None;
+        };
+        let option_ty = Ty::Option { elem: ElemTy::Adt(ordering) };
+        let some = |which: u32| TExpr {
+            ty: option_ty,
+            span,
+            kind: TExprKind::Some(Box::new(TExpr {
+                ty: Ty::Adt(ordering),
+                span,
+                kind: TExprKind::Struct { def: ordering, inst: Vec::new(), variant: Some(which), fields: Vec::new() },
+            })),
+        };
+        let chain = |cond: TExprKind, value: TExpr, otherwise: TExpr| TExpr {
+            ty: option_ty,
+            span,
+            kind: TExprKind::If {
+                cond: Box::new(TExpr { ty: Ty::Bool, span, kind: cond }),
+                then: TBlock { stmts: Vec::new(), tail: Some(Box::new(value)), ty: option_ty, diverges: false },
+                otherwise: Some(Box::new(otherwise)),
+            },
+        };
+        let none = TExpr { ty: option_ty, span, kind: TExprKind::None { elem: ElemTy::Adt(ordering) } };
+        Some(chain(
+            below,
+            some(less),
+            chain(above, some(greater), chain(equal, some(equal_variant), none)),
+        ))
     }
 
     /// An answer whose operands were bound into slots of their own — the block
@@ -20948,12 +21098,14 @@ self.is_place(base)
                 return Ok(call);
             }
         }
-        // `a.cmp(&b)` on a tuple, an `Option`, an array or a `Vec`: rustc's
-        // `Ord::cmp`, answered from the operator this build already lowers — the
-        // two questions `<` and `>` ask, in `Ordering`'s own order. Nothing is
-        // declared for these shapes, so E0599 would name a method rustc has.
-        if name == "cmp" && args.len() == 1 && type_args.is_empty() {
-            if let Some(call) = self.aggregate_cmp_call(receiver, &args[0], span)? {
+        // `a.cmp(&b)` on a tuple, an `Option`, an array, a `Vec`, a slice or a
+        // number, and `a.partial_cmp(&b)` on any of those a float can stand in for:
+        // rustc's `Ord`/`PartialOrd`, answered from the operator this build already
+        // lowers — the questions `<` and `>` ask, in `Ordering`'s own order.
+        // Nothing is declared for these shapes, so E0599 would name a method rustc
+        // has.
+        if matches!(name, "cmp" | "partial_cmp") && args.len() == 1 && type_args.is_empty() {
+            if let Some(call) = self.aggregate_cmp_call(name, receiver, &args[0], span)? {
                 return Ok(call);
             }
         }
@@ -25067,6 +25219,22 @@ self.is_place(base)
                     // build does not — `sqrt`, `is_nan` — so it is named as that
                     // rather than as a method the program never declared.
                     if matches!(self.representative(base_ty), Ty::Float(_)) {
+                        // `Ord::cmp` on a float is the one name here rustc does not
+                        // have either: a float is `PartialOrd` and not `Ord`, so the
+                        // method is absent for both compilers and `E0599` is the
+                        // true sentence. Answering it from the builtin table would
+                        // give a float an order rustc denies it.
+                        if name == "cmp" {
+                            self.diags.error(
+                                Code::NO_METHOD,
+                                name_span,
+                                format!(
+                                    "no method named `{name}` found for {} in the current scope",
+                                    self.res.type_kind_name(base_ty)
+                                ),
+                            );
+                            return Err(());
+                        }
                         refusal(self.diags, name_span, &format!("a float method this build does not implement (`{name}`)"));
                         return Err(());
                     }
