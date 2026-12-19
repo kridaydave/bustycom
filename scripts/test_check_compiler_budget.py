@@ -148,6 +148,10 @@ class BudgetCheck(unittest.TestCase):
              "python3 scripts/test_stub_body_audit.py -v",
              "python3 scripts/test_head_to_head.py -v",
              "python3 scripts/test_check_bar.py -v",
+             # The wall ratchet joined the lane with the `wall` job that runs it: a gate
+             # nothing runs from CI is a script, and this is the list that says which
+             # checks a merge actually waits on.
+             "python3 scripts/test_wall_time.py -v",
              # #979 put the host settlement in front of the bar sweep and did not add it
              # here, so the contract described a lane that had already grown a command and
              # this check read red on master for a reason no branch had caused. It is a

@@ -3941,6 +3941,8 @@ impl Footprint for Store {
                 })
                 .sum::<u64>()
             + busty_span::vec_capacity_bytes(&self.pointees)
+            + busty_span::vec_capacity_bytes(&self.vtables)
+            + self.vtables.iter().map(|row| busty_span::vec_capacity_bytes(&row.methods)).sum::<u64>()
             + busty_span::vec_capacity_bytes(&self.fn_ptrs)
             + self.fn_ptrs.iter().map(|sig| busty_span::vec_capacity_bytes(&sig.params)).sum::<u64>()
             + self.strings.bytes.capacity() as u64
@@ -4168,5 +4170,46 @@ mod tests {
                 assert_eq!(decoded.code(), code, "`from_code({code})` answers a variant whose own id is {}", decoded.code());
             }
         }
+    }
+
+    /// A resident-bytes row that omits a table is an instrument that reports the
+    /// table's cost as zero, and a budget quoted from it is a budget with a hole.
+    /// `vtables` was that row: 800 tables read +192 B against the direct arm,
+    /// only the dyn *types*, while 52.5 kB of tables sat in the store unread.
+    #[test]
+    fn the_vtable_rows_and_their_method_lists_are_in_the_footprint() {
+        let mut store = Store::new();
+        let file = store.add_file("a.rs", 10).unwrap();
+        let method = store.add_def(DefRow { file, ..DefRow::default() });
+        let tables = 64u32;
+        let methods = 8usize;
+        // One trait per table, because the pair is interned: a table is distinct
+        // when either side of it is, and reusing one trait for every row would
+        // measure one table sixty-four times.
+        let traits: Vec<DefId> =
+            (0..tables).map(|_| store.add_def(DefRow { file, ..DefRow::default() })).collect();
+        let row = std::mem::size_of::<VTableRow>() as u64;
+        let before = store.resident_bytes();
+
+        for (i, trait_def) in traits.iter().copied().enumerate() {
+            let id = store.intern_vtable(VTableRow {
+                trait_def,
+                concrete: Ty::Int(IntTy::I32),
+                methods: vec![method; methods],
+            });
+            assert_eq!(id, i as u32, "each row is a distinct (trait, type) pair");
+        }
+        let after = store.resident_bytes();
+
+        // The rows themselves, and each row's own method list: the nested vectors
+        // are a second allocation per table, and counting only the headers would
+        // make a wide vtable look like a narrow one.
+        let rows = tables as u64 * row;
+        let lists = tables as u64 * methods as u64 * std::mem::size_of::<DefId>() as u64;
+        assert!(
+            after - before >= rows + lists,
+            "vtables grew by {} B for {tables} tables of {methods} methods; the rows alone are {rows} B and their lists {lists} B",
+            after - before
+        );
     }
 }

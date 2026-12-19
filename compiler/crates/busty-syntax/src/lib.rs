@@ -982,6 +982,10 @@ pub struct TraitTree {
     /// Macro items, counted and refused by name rather than dropped: a dropped
     /// one makes a use of it an unresolved name.
     pub other_items: usize,
+    /// Whether the declaration was written `unsafe trait`: every `impl` of it
+    /// must be an `unsafe impl`, a promise about a contract the compiler cannot
+    /// check — `bytemuck`'s `Pod` and `zerocopy`'s `FromBytes` are the shapes.
+    pub unsafety: bool,
     pub attrs: Attrs,
 }
 
@@ -6988,6 +6992,7 @@ fn trait_tree<S: SpanSource>(
         consts,
         assoc_types,
         other_items,
+        unsafety: item.unsafety.is_some(),
         attrs,
     }
 }
@@ -12189,7 +12194,7 @@ fn module_dir_of(path: &std::path::Path) -> Option<std::path::PathBuf> {
 
 #[cfg(feature = "syn-frontend")]
 impl BuiltinExpansion {
-    /// A field written with a `macro_rules!` in a **type** position — `Token![#]`.
+    /// A type written with a `macro_rules!` where a type goes — `Token![#]`.
     ///
     /// The type grammar carries a macro invocation as the spelling it was written
     /// with (`TySrc::Unsupported("the type `Token ! [#]`")`): an item's types are
@@ -12197,6 +12202,9 @@ impl BuiltinExpansion {
     /// rustc expands the arm and this build refused the field by name. `syn` writes
     /// 158 field types this way and they all failed together, because one arm of its
     /// `Token!` definition had a matcher this build would not read.
+    ///
+    /// The invocation sits at any depth of the type, not only at its head:
+    /// [`BuiltinExpansion::expand_one_type`] descends to it.
     ///
     /// It runs **per item inside the walk**, where the item's own scope is current:
     /// a pass over the finished tree resolves a definition written in `mod token;`
@@ -12229,13 +12237,69 @@ impl BuiltinExpansion {
     /// One function's parameter and return types.
     fn expand_fn_types(&mut self, f: &mut FnTree, diags: &mut Diags) {
         for param in &mut f.params {
-            self.expand_one_type(&mut param.ty, param.span, diags);
+            self.expand_one_type(&mut param.ty, param.span, diags, 0);
         }
-        self.expand_one_type(&mut f.ret, f.name_span, diags);
+        self.expand_one_type(&mut f.ret, f.name_span, diags, 0);
     }
 
-    /// One written type, replaced by what the macro it names expands to.
-    fn expand_one_type(&mut self, ty: &mut TySrc, span: Span, diags: &mut Diags) {
+    /// One written type: the invocation is reached **wherever it sits** in it.
+    ///
+    /// `syn` writes `Token![…]` a level down as often as at the head —
+    /// `Option<(Token![=], Expr)>` for a variant's discriminant, `Punctuated<Field,
+    /// Token![,]>` for a struct's fields — so a walk that reads only the type's
+    /// head expands a bare `Token![#]` field and refuses every nested one. The
+    /// descent below is the positions a type can hold another type in: a generic
+    /// argument, a tuple element, an array's element, the pointee of a `&`, a bare
+    /// or reference slice, a pointer, a `fn`'s parameters and return, and a
+    /// qualified path's self type and trait arguments.
+    ///
+    /// What this widens is where an invocation is *found*, never what it accepts:
+    /// an expansion whose tokens are not a type — a *statement* or an *item* macro
+    /// invoked where a type goes — leaves the written type exactly as it was, so
+    /// the refusal that names it still fires.
+    fn expand_one_type(&mut self, ty: &mut TySrc, span: Span, diags: &mut Diags, depth: usize) {
+        if matches!(ty, TySrc::Unsupported(_)) {
+            self.expand_written_invocation(ty, span, diags, depth);
+            return;
+        }
+        match ty {
+            TySrc::App { args, .. } => {
+                for arg in args.iter_mut() {
+                    self.expand_one_type(arg, span, diags, depth);
+                }
+            }
+            TySrc::Tuple(elements) => {
+                for element in elements.iter_mut() {
+                    self.expand_one_type(element, span, diags, depth);
+                }
+            }
+            TySrc::Ref { of, .. } | TySrc::Slice { of, .. } | TySrc::Ptr { of, .. } => {
+                self.expand_one_type(of, span, diags, depth);
+            }
+            TySrc::Array { elem, .. } => self.expand_one_type(elem, span, diags, depth),
+            TySrc::Fn { params, ret, .. } => {
+                for param in params.iter_mut() {
+                    self.expand_one_type(param, span, diags, depth);
+                }
+                self.expand_one_type(ret, span, diags, depth);
+            }
+            TySrc::Qualified { self_ty, trait_args, .. } => {
+                self.expand_one_type(self_ty, span, diags, depth);
+                for arg in trait_args.iter_mut() {
+                    self.expand_one_type(arg, span, diags, depth);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// A type the grammar carried as a spelling, replaced by what the macro it
+    /// names expands to — and then read again, because an expansion may write
+    /// another invocation (`Token![,]`'s arm could write `Option<Token![,]>`).
+    /// `depth` is the expansion depth the same [`macro_rules::RECURSION_LIMIT`]
+    /// bounds for a body, so a type that expands to itself refuses instead of
+    /// growing without a bound.
+    fn expand_written_invocation(&mut self, ty: &mut TySrc, span: Span, diags: &mut Diags, depth: usize) {
         let TySrc::Unsupported(text) = ty else { return };
         // The grammar carries the refusal's own sentence, `the type `Token ! [#]``,
         // so the type is what the backticks hold.
@@ -12248,22 +12312,22 @@ impl BuiltinExpansion {
             return;
         };
         let Some(definition) = self.definition(&name, span).cloned() else { return };
-        let Some(expanded) = self.expand_tokens(&name, &definition, invocation.mac.tokens.clone(), span, 1, diags) else {
+        let Some(expanded) = self.expand_tokens(&name, &definition, invocation.mac.tokens.clone(), span, depth, diags) else {
             return;
         };
         let Ok(read_syn) = syn::parse2::<syn::Type>(expanded) else { return };
         let read = ty_src(&read_syn, Some(&self.cfg));
         if !matches!(read, TySrc::Unsupported(_)) {
             *ty = read;
+            self.expand_one_type(ty, span, diags, depth + 1);
         }
     }
 
     /// One field list: every field whose written type is a macro invocation is
     /// replaced by the type its expansion writes.
     fn expand_field_types(&mut self, fields: &mut [FieldTree], diags: &mut Diags, depth: usize) {
-        let _ = depth;
         for field in fields.iter_mut() {
-            self.expand_one_type(&mut field.ty, field.span, diags);
+            self.expand_one_type(&mut field.ty, field.span, diags, depth);
         }
     }
 }
@@ -15585,6 +15649,81 @@ mod tests {
         );
         assert!(!diags.has_errors(), "{:?}", diags.items());
         assert_eq!(body_of(&items, "main").stmts.len(), 1);
+    }
+
+    /// The struct an expansion test names, read out of the expanded items.
+    fn struct_fields<'a>(items: &'a [ItemTree], name: &str) -> &'a [FieldTree] {
+        let item = items
+            .iter()
+            .find(|item| item.kind == ItemKind::Struct && names(item, name))
+            .unwrap_or_else(|| panic!("the struct `{name}`: {:?}", items.iter().map(|i| i.kind).collect::<Vec<_>>()));
+        let ItemData::Struct(tree) = &item.data else { panic!("a struct's tree") };
+        &tree.fields
+    }
+
+    fn names(item: &ItemTree, name: &str) -> bool {
+        match &item.data {
+            ItemData::Struct(tree) => tree.name == name,
+            _ => false,
+        }
+    }
+
+    #[test]
+    fn a_type_position_invocation_inside_a_generic_argument_is_expanded() {
+        // `syn`'s `named: Punctuated<Field, Token![,]>`: the invocation is the
+        // applied type's *argument*, so a walk over the type's head never reaches it.
+        let (items, diags) = expand_all(
+            "macro_rules! token { [,] => { comma }; }\nstruct comma;\nstruct held { p: Option<token![,]> }\nfn main() { }\n",
+        );
+        assert!(!diags.has_errors(), "{:?}", diags.items());
+        assert_eq!(
+            struct_fields(&items, "held")[0].ty,
+            TySrc::App { name: "Option".to_owned(), args: vec![TySrc::Named("comma".to_owned())] }
+        );
+    }
+
+    #[test]
+    fn a_type_position_invocation_inside_a_tuple_type_is_expanded() {
+        // `syn`'s `discriminant: Option<(Token![=], Expr)>`: two levels down, the
+        // tuple's first element, itself inside a generic argument.
+        let (items, diags) = expand_all(
+            "macro_rules! token { [=] => { eq }; }\nstruct eq;\nstruct held { p: Option<(token![=], u8)> }\nfn main() { }\n",
+        );
+        assert!(!diags.has_errors(), "{:?}", diags.items());
+        assert_eq!(
+            struct_fields(&items, "held")[0].ty,
+            TySrc::App {
+                name: "Option".to_owned(),
+                args: vec![TySrc::Tuple(vec![TySrc::Named("eq".to_owned()), TySrc::Int(IntTy::U8)])],
+            }
+        );
+    }
+
+    #[test]
+    fn an_invocation_whose_expansion_is_not_a_type_still_refuses_in_type_position() {
+        // The widening is over the positions the walk *reads*, never over what it
+        // accepts: a macro that writes a statement expands to tokens that are not a
+        // type, and the field keeps the spelling that refuses it.
+        let (items, diags) = expand_all(
+            "macro_rules! statement { [] => { let x = 1; }; }\nstruct held { p: Option<statement![]> }\nfn main() { }\n",
+        );
+        assert!(!diags.has_errors(), "{:?}", diags.items());
+        assert!(
+            matches!(
+                &struct_fields(&items, "held")[0].ty,
+                TySrc::App { args, .. } if matches!(args.as_slice(), [TySrc::Unsupported(_)])
+            ),
+            "left as written: {:?}",
+            struct_fields(&items, "held")[0].ty
+        );
+    }
+
+    #[test]
+    fn an_invocation_no_rule_matches_still_refuses_inside_a_generic_argument() {
+        let (_, diags) = expand_all(
+            "macro_rules! token { [,] => { u8 }; }\nstruct held { p: Option<token![nosuch]> }\nfn main() { }\n",
+        );
+        assert!(diags.has_errors(), "an argument no rule matches is not an expansion");
     }
 
     #[test]

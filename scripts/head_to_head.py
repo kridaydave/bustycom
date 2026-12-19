@@ -810,6 +810,12 @@ def _run_arm(compiler, entry, index, out_dir, timeout):
         "tree_peak_kb": rec.get("tree_rss_kb"),
         "tree_pss_kb": rec.get("tree_pss_kb"),
         "tree_samples": rec.get("tree_samples"),
+        # Which programs the tree held while this rep ran, and the one holding the
+        # peak: a whole-tree figure above the process's own is somebody else's kB, and
+        # whether that somebody is the host's linker or a helper this compiler spawned
+        # is a different claim about the tree. The gate reads these by name.
+        "tree_child_names": rec.get("tree_child_names") or [],
+        "tree_peak_name": rec.get("tree_peak_name"),
         "wall_ms": rec.get("wall_ms"),
         # `wait4`'s own-time for this process: every thread it ran, no child it
         # waited on. The pair to `wall_ms`, which carries a linker on a bin rung.
@@ -936,6 +942,11 @@ def _arm_summary(runs):
         "process_maxrss_kb": [r.get("process_maxrss_kb") for r in kept],
         "process_peak_basis": sorted({r.get("process_peak_basis") or "maxrss_kb" for r in kept}),
         "tree_peak_kb": tree,
+        # The union over this arm's reps: a child that appeared in one rep is part of
+        # what the tree peak can contain, and a rung that spawned a helper once spawned
+        # it every time.
+        "tree_child_names": sorted({n for r in kept for n in (r.get("tree_child_names") or [])}),
+        "tree_peak_names": sorted({r.get("tree_peak_name") for r in kept if r.get("tree_peak_name")}),
         "tree_median_mb": _mb(_median(tree)),
         "spread_kb": (max(peaks) - min(peaks)) if len(peaks) > 1 else 0,
         "noise_floor_kb": round(_mad_scaled(peaks), 1),
@@ -1286,6 +1297,11 @@ def measure(entries, bustc, reps, warmup, out_dir, timeout, budget, deadline,
         }
         row["arms"]["rustc"]["compiler"] = "rustc"
         row["arms"]["bustc"]["compiler"] = bustc
+        # What the compiler's own tree actually held this run, by program name, and
+        # which of them held the peak. `children` above says what the *rung* links,
+        # which is a design; this says who was really there while it was measured.
+        row["children_comms"] = row["arms"]["bustc"].get("tree_child_names") or []
+        row["peak_owner"] = (row["arms"]["bustc"].get("tree_peak_names") or [None])[0]
         if row["status"] in ("refused", "timeout"):
             # The peak a compiler reached before it stopped is recorded, never
             # rendered as a comparable one: it is the cost of a partial run. The
