@@ -107,10 +107,44 @@ permissions:
   actions: read
 
 env:
-  # Where a pull-request lane runs. ONE place by design, so the host is decided in two
-  # places in this file and a lane joins a host by taking one of them.
+  # Where every lane of this workflow runs: two anchors and no inline host, so the host is
+  # decided here and a lane joins one of them by taking it.
   #
-  # The split is by **what a lane measures**, not by which host has room this hour. A lane
+  # **On 19 Dec both anchors name the box, on every event**, because the hosted pool is
+  # dispatching nothing. Measured at 10:19Z, when this was written: **9 runs `queued` and 0
+  # `in_progress`** in this repository for over an hour; the hand-dispatched run 50475270461
+  # for #1497 expanded into its seven job objects and its three real lanes then sat `queued`
+  # on `ubuntu-24.04` with an empty `runner_name`; and all three `poopmachine` runners
+  # answered `online, busy=false` after a 10:14Z restart that changed nothing, so the
+  # listeners were healthy and had no work. A hosted minute this account cannot allocate is
+  # not a cheaper minute, it is a lane that does not run — the same sentence this file wrote
+  # on 15 Dec in the other direction. Slow beats stopped.
+  #
+  # This is a capacity outage and not a re-judgement of the split the paragraphs below
+  # measure. They are kept because they are the numbers a *revert* is argued from, and the
+  # revert is two values: `GRADED_RUNNER` back to `ubuntu-24.04`, and this anchor's
+  # `pull_request` clause back, which is exactly `aac4334`. It is due when hosted dispatch
+  # answers again, read off a pull request's `selftest` picked up on `ubuntu-24.04` with a
+  # `runner_name` set and a wait under a minute.
+  #
+  # Three costs are named rather than discovered later:
+  #
+  #   - `memory` grades a resident peak, and a row from the box is a different host class:
+  #     the same binary read 9.82x on a busy box and 10.46x on a quiet one. While this lasts
+  #     the lane answers the required check, and its number is not a publishable row of the
+  #     graded class — it is never compared with a `cox.local` row.
+  #   - `selftest`, `in-process` and the nightly's measurement lanes take 2-4x their image
+  #     wall on four cores shared three ways (`selftest` 36.0 min against 15.3), so the
+  #     fleet's ceiling is ~4.3 pull requests an hour. That is the number to read a queue
+  #     against while this lasts, and the 15 Dec record below is what a queue past it looks
+  #     like.
+  #   - the **trunk rule** in the block below — no landing and no nightly holds a box runner —
+  #     is suspended with the rest of the split: a trunk run that cannot start is not a rule
+  #     kept, it is a run lost. It returns with the revert, and `preflight` names a trunk lane
+  #     on the box the moment it is watched again.
+  #
+  # The split those paragraphs describe is by **what a lane measures**, not by which host has
+  # room this hour. A lane
   # whose subject is the tree — does this tree compile, does this corpus case still print
   # what rustc prints, is this refusal still true of the build on master — reads the same
   # answer on either host, and it belongs on the box whenever the box is the host with
@@ -119,8 +153,8 @@ env:
   # `GRADED_RUNNER` below, and it is never a candidate for this anchor however idle the box
   # is: an idle box is precisely the host a graded row must not be taken on.
   #
-  # Today the box is the host that runs and the image is the host that queues. Measured at
-  # 15:22Z on 16 Dec, at `b5aa83e`: three pull requests queued at 15:09, 15:14 and 15:15 and
+  # On 16 Dec the box was the host that ran and the image was the host that queued. Measured
+  # at 15:22Z that day, at `b5aa83e`: three pull requests queued at 15:09, 15:14 and 15:15 and
   # **no job of this workflow in progress anywhere in the repository**; the last job to
   # finish anywhere was 14:53:29Z (a trunk run the next landing cancelled), so a full queue
   # sat on an idle pool for 28 minutes. The two hosted jobs that did start were 47 and 58
@@ -141,14 +175,17 @@ env:
   # nothing, and the box's rate beats zero. If the image starts answering again, the 15 Dec
   # numbers are the argument for going back and they are the paragraph above this one.
   #
-  # **A pull request only**, and that half is about reliability rather than subject. A
+  # **A pull request only** (the rule of the split, suspended for the outage above), and that
+  # half is about reliability rather than subject. A
   # landing and the nightly verify the trunk, and their verdict is what everybody reads; a
   # laptop asleep at 02:00 IST, when the nightly's cron runs, would leave master with no
   # verdict at all, which this repository has already paid for once. A merge-queue entry is
   # held to a pull request's shape everywhere else in this file but stays on the image too:
   # `memory` is one of the two required checks and it cannot be served anywhere else. So
   # exactly one event names the box — `pull_request` — and every other event, a landing and
-  # the nightly and a queue entry and a dispatch alike, takes a hosted runner.
+  # the nightly and a queue entry and a dispatch alike, takes a hosted runner. That is the
+  # value `aac4334` holds and the one the revert restores; the outage version names the box on
+  # every event, so a landing and the nightly are on the box too.
   #
   # That second half is the **trunk rule**, and it is the reason this anchor is written as an
   # equality rather than as a list of the events that are *not* a pull request: nobody waits
@@ -175,7 +212,7 @@ env:
   # the box, and a box that answers everybody but this run is named as starvation instead of
   # being excused as saturation.
   #
-  # The lanes on this anchor on 18 Dec are `build`, `refuse-freshness` and `preflight`, and the
+  # The lanes on this anchor on 18 Dec were `build`, `refuse-freshness` and `preflight`, and the
   # last two joined for reasons that each have their own run in their own comment. The
   # measurement that added them is the one from 16 Dec repeated at 09:20Z-10:10Z on 17 Dec, and
   # it is worse: fifteen pull-request runs held `selftest` queued on `ubuntu-24.04` and not one
@@ -231,13 +268,19 @@ env:
   # workflow reader rejects a bracketed sequence in an anchored value, and every job copying
   # it dies at *Set up job* while still reporting a runner name. A string selector needs no
   # JSON, and `poopmachine` is carried by all three of our runners and by no hosted image.
-  PR_LANE_RUNNER: &pr-lane-runner ${{ github.event_name == 'pull_request' && 'poopmachine' || 'ubuntu-24.04' }}
+  PR_LANE_RUNNER: &pr-lane-runner poopmachine
 
   # The lanes whose verdicts are readings of the machine, plus the two lanes that outgrew the
-  # box. They are on their own anchor rather than an inline `ubuntu-24.04` so that this file
-  # has exactly two places a host is decided, and this one is the host a measurement is taken
-  # on and the host a required lane is given when it does not fit in the box — the half of the
-  # split above that does not move with capacity.
+  # box, and every lane of the trunk. They are on their own anchor rather than an inline
+  # image so that this file has exactly two places a host is decided — which is what makes the
+  # outage a value change and not an edit to every call site.
+  #
+  # **On 19 Dec this anchor is the box too** (`poopmachine`), for the reason at the top of
+  # this block: nothing is dispatching on the hosted side. The paragraphs below are the
+  # measurements that put these lanes here on a working day and they are the revert argument,
+  # not an argument against the outage value. The two costs of it while it lasts: `memory`'s
+  # row is a box row and must not be read as a graded one, and `selftest` is a third of the
+  # fleet for 36 minutes rather than 15.
   #
   #   `memory`      grades the 10x block. The graded row is judged on `cox.local`, and a
   #                 laptop row is a different host class: the same binary read 9.82x on a
@@ -262,8 +305,9 @@ env:
   # was asked both — and that answered the second one differently on 18 Dec once the box's
   # three runners were counted as the ceiling they are. A lane that leaves this anchor has to
   # be shown to be short *and* to be off the merge bar; `build` and `refuse-freshness` are the
-  # two lanes that are.
-  GRADED_RUNNER: &graded-runner ubuntu-24.04
+  # two lanes that are. Every lane the trunk runs takes this anchor — `settle`, `verdict`,
+  # `census`, the nightly's measurement lanes — so it is also the anchor a revert flips first.
+  GRADED_RUNNER: &graded-runner poopmachine
 
 jobs:
   settle:
@@ -300,7 +344,7 @@ jobs:
     # for the superseding tip is **queued or running**, and otherwise keeps its own
     # verification open and verifies its own tree at the cap.
     if: github.event_name == 'push'
-    runs-on: ubuntu-24.04
+    runs-on: *graded-runner
     timeout-minutes: 8
     outputs:
       verify: ${{ steps.wait.outputs.verify }}
@@ -750,6 +794,11 @@ jobs:
     # lane measures must never be the queue that lane is in. Measured work: one `git diff`
     # on a two-commit checkout.
     #
+    # On 19 Dec it takes `GRADED_RUNNER`, which is the box for the outage at the top of this
+    # file. The work is unchanged — one `git diff` — and the reason above is why this job is
+    # the first one the revert moves back: while the required lanes are on the box, their
+    # decider is queued behind them.
+    #
     # Not on a landing: a push measures the trunk, which the decider answers `run` for without
     # reading the change set, and a landing's lanes are pinned by
     # `test_a_landing_pays_for_the_build_and_the_corpus_gate_and_nothing_else` — a job that
@@ -757,7 +806,7 @@ jobs:
     # there. A skipped `peak` does not take `build` or `verdict` with it: both carry
     # `always()`, and `memory` does not run on a push at all.
     if: github.event_name != 'push'
-    runs-on: ubuntu-24.04
+    runs-on: *graded-runner
     timeout-minutes: 5
     outputs:
       peak: ${{ steps.peak.outputs.peak }}
@@ -1209,7 +1258,7 @@ jobs:
     # evidence: it falls back to `needs` with a warning rather than manufacturing a red.
     if: always()
     needs: [settle, peak, build, selftest, memory, in-process]
-    runs-on: ubuntu-24.04
+    runs-on: *graded-runner
     timeout-minutes: 5
     steps:
       - name: Fail when a required lane never started
@@ -1413,11 +1462,12 @@ jobs:
     # not a verdict: the arm's own `Ask the compiler which backend it selected` step is what
     # proves the headers it linked are LLVM 23.
     if: github.event_name == 'push' || github.event_name == 'schedule'
-    # Hosted, and the literal rather than the anchor: the anchor resolves to this image on
-    # both events this job runs on anyway, and the entry it warms is only readable by the
-    # runners of the host that saved it — a warm install on the box would fill the box's own
-    # apt and cargo caches and never be seen by the `ubuntu-24.04` runner the arm now runs on.
-    runs-on: ubuntu-24.04
+    # The anchor, so that a host move is one value: an entry is only readable by the runners
+    # of the host that saved it, and while `GRADED_RUNNER` is the box (the outage at the top
+    # of this file) it is the box's apt and cargo caches the arm reads. The box carries LLVM
+    # 23.1.3's development headers already, so here the install is a cache warm and nothing
+    # else; on a hosted runner it is the ~48 s install the arm needs.
+    runs-on: *graded-runner
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
@@ -1432,7 +1482,10 @@ jobs:
     # As of 18 Dec a pull request, a landing, a merge-queue entry and the nightly all run it on
     # the hosted image (`GRADED_RUNNER`), and the verdicts are the same instrument on either
     # host because a case verdict is bytes, an exit code and a row count — never a reading of
-    # the host. It ran on the box for a day (#965) because the box had valgrind, and valgrind
+    # the host. **On 19 Dec it is back on the box with the rest of the file** (the outage in
+    # `GRADED_RUNNER`'s block), at 36.0 minutes of a three-runner pool rather than 15.3 — the
+    # wall the round-seven record below says a fleet cannot carry, accepted because no pool at
+    # all is worse. It ran on the box for a day (#965) because the box had valgrind, and valgrind
     # was never the reason to choose a host: `scripts/gate_lanes.sh` probes for it and installs
     # it from apt where sudo is available, on either machine.
     #
@@ -2013,7 +2066,7 @@ jobs:
     # them, which is where the published series has always come from. Nothing is
     # deleted: each lane is one label or one dispatch away.
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
-    runs-on: ubuntu-24.04
+    runs-on: *graded-runner
     needs: selftest
     timeout-minutes: 90
     steps:
@@ -2149,7 +2202,13 @@ jobs:
     # the `busty-macro-host` binary is built beside `bustc` so no proc-macro rung can refuse
     # for a host the release build did not make.
     #
-    # Hosted on every event but a push. It was on the box for one
+    # **On 19 Dec it is on the box again**, with the rest of the file (the outage in
+    # `GRADED_RUNNER`'s block), and the failure recorded in the next paragraph is the first
+    # thing to read if it comes back red there: `flat_ingest exit 2` on every registry crate
+    # is an environment defect and not a memory regression, and its row is a box row that is
+    # never compared with the graded class.
+    #
+    # Hosted on every event but a push until then. It was on the box for one
     # round and the ingest failed there: `real_source.py` reads the pinned crates
     # out of `~/.cargo/registry/src/<hash>/`, and on the box the registry the job
     # built is not the tree that glob describes — every registry crate came back
@@ -3376,7 +3435,7 @@ jobs:
     # A merge-queue entry is a pull request's question asked again, not a landing's: none of
     # these lanes decides the merge, and the push run that follows the landing measures them.
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
-    runs-on: ubuntu-24.04
+    runs-on: *graded-runner
     needs: selftest
     timeout-minutes: 180
     steps:
@@ -3448,7 +3507,7 @@ jobs:
     # A merge-queue entry is a pull request's question asked again, not a landing's: none of
     # these lanes decides the merge, and the push run that follows the landing measures them.
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
-    runs-on: ubuntu-24.04
+    runs-on: *graded-runner
     needs: selftest
     # The one lane in this file that had no bound, so a wedged `busty run` could hold a
     # runner until the six-hour default. The number is derived from the lane's own contract
@@ -3550,7 +3609,7 @@ jobs:
     # exit 5 and a red job, not a pass: a lane that cannot decide has not decided.
     if: always() && needs.build.result == 'success' && github.event_name == 'pull_request'
     needs: build
-    runs-on: ubuntu-24.04
+    runs-on: *graded-runner
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
@@ -3586,7 +3645,7 @@ jobs:
     # A merge-queue entry is a pull request's question asked again, not a landing's: none of
     # these lanes decides the merge, and the push run that follows the landing measures them.
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
-    runs-on: ubuntu-24.04
+    runs-on: *graded-runner
     needs: selftest
     # One crate per case, cargo check to metadata only. GitHub bills a 2-core
     # ubuntu-24.04 runner at ~$0.008/min. Measured three times: 100 crates in
@@ -3666,7 +3725,7 @@ jobs:
     # the dispatches, which is where the series gets its points: `docs/tree-distance.md`
     # says so, so a reader of the page knows which heads it measured.
     if: (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'heavy'))
-    runs-on: ubuntu-24.04
+    runs-on: *graded-runner
     needs: build
     timeout-minutes: 30
     steps:
@@ -3739,7 +3798,9 @@ jobs:
     # crates twice and gates no merge, so it never takes a runner from the pull-request
     # lanes that do: the branch half of the floor (`--check`, which refuses a lowered
     # floor and reads no compiler) runs in `selftest` instead, where it costs a `git
-    # show`. On a landing it is one hosted runner: `build`'s ~2 minutes for the release
+    # show`. On a landing it is one runner — `GRADED_RUNNER`, which is the box while the
+    # outage at the top of this file lasts, and so it shares the fleet with the lanes it
+    # gates rather than taking a hosted one: `build`'s ~2 minutes for the release
     # binary and 42-67 s for the census itself. What that buys is the sentence the
     # number has never had -- a count that falls is red **on the landing that caused
     # it**, by crate name, instead of in a hand-run census three hours later that nobody
@@ -3761,7 +3822,7 @@ jobs:
     # census.
     needs: [settle]
     if: always() && (github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && needs.settle.outputs.verify != 'no'))
-    runs-on: ubuntu-24.04
+    runs-on: *graded-runner
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4

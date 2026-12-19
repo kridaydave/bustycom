@@ -89,11 +89,19 @@ jobs:
     # night of twenty-six landings almost no push run survives. Its tree is still a tree the
     # author landed, so the writer measures it -- with a build it makes itself, since the
     # cancelled run never uploaded one, and with no verdict, which the pull request body says.
+    #
+    # On the box since 19 Dec, and that is the one thing about this workflow the hosted
+    # outage changed: a writer that never gets a runner keeps `distance/floor.json` and the
+    # conformance scoreboard frozen, and nothing else here depends on the host -- the artifact
+    # names are read either way (`target` from a hosted build, the target tree from a
+    # self-hosted one). It competes with the lanes for the box's three runners on a landing,
+    # and the queue's shape is the reason the writer runs second in the concurrency
+    # conditions above rather than first.
     if: |
       github.event_name == 'workflow_dispatch' ||
       (github.event.workflow_run.event == 'push' &&
        github.event.workflow_run.head_branch == 'master')
-    runs-on: ubuntu-24.04
+    runs-on: poopmachine
     timeout-minutes: 60
     permissions:
       contents: write

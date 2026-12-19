@@ -1866,13 +1866,25 @@ class SelfHostedLaneTest(unittest.TestCase):
     the rule this class holds is now three lanes and two reasons: a lane whose number is the
     host's (`memory`), and a lane that does not fit in the box's share of it (`in-process`,
     `selftest`). The required check is admitted by the second reason on the arithmetic above,
-    and `test_the_required_lane_is_not_on_the_box_on_any_event` is what stops it drifting back
-    on an impression.
+    and `test_the_required_lane_on_the_box_is_the_anchor_that_says_so` is what stops it
+    drifting back on an impression.
 
-    What this class reads out of the workflow, in the currency a reader can check: that the
-    lane anchor resolves to the box for a pull request and the image otherwise, that no other
-    lane names a non-hosted label, that the lanes with a host reason or a wall of their own
-    keep their own anchor, and that `preflight` derives the lanes it watches from
+    **Round eight, 19 Dec, is an outage and not a measurement**: the hosted pool stopped
+    dispatching altogether — 9 runs `queued` and **0 `in_progress`** for over an hour, a
+    hand-dispatched run that expanded into its seven job objects and then sat every real lane
+    `queued` on `ubuntu-24.04` with an empty `runner_name`, while all three `poopmachine`
+    runners reported `online, busy=false` through a restart. Both anchors are the box until
+    that returns, on every event including a landing and the nightly, and this class now holds
+    the two things that survive the outage: that the host is still decided at two anchors
+    rather than inline, and that the required lane still follows a routing rather than a
+    special case. The costs are written where they are paid — `selftest` at 36.0 minutes of a
+    three-runner pool is a fleet ceiling of ~4.3 pull requests an hour, and `memory`'s row on
+    the box is a box row that is never compared with the graded class.
+
+    What this class reads out of the workflow, in the currency a reader can check: that no job
+    names a host inline, that both anchors resolve to the box while the outage lasts, that the
+    lanes with a host reason or a wall of their own keep their own anchor, and that `preflight`
+    derives the lanes it watches from
     the labels a run actually asked for instead of a list that can drift, holding the run
     open past `SLOW_S` when the label answers everybody but it.
     """
@@ -1923,49 +1935,46 @@ class SelfHostedLaneTest(unittest.TestCase):
             return self.anchor(found[1:]) or found
         return found
 
-    def test_the_lane_anchor_is_the_box_for_a_pull_request_and_the_image_for_the_trunk(self):
-        """The host is decided in one place, and it decides by subject and by event.
+    def test_the_lane_anchor_is_the_box_on_every_event(self):
+        """The host is decided at two anchors, and on 19 Dec both of them are the box.
 
-        Two claims, and each has a failure that costs a merge. The subject claim: a lane whose
-        verdict reads the tree lands on the box when the box is the host with capacity, and a
-        graded lane never does. The event claim: a landing and the nightly verify the trunk, so
-        their selector must fall through to the image — a queued job never fails, and a laptop
-        asleep at the nightly's cron would leave master with no verdict and nothing saying so.
+        The structural claim is the one that outlives the outage: every job takes one of two
+        anchors rather than naming a host inline, so the host moves in two values and a lane
+        joins a host by taking one of them. The claim about where they point is a capacity
+        reading, and it is written as the reading it is: on 19 Dec the hosted pool had 9 runs
+        `queued` and **0 `in_progress`** for over an hour, one hand-dispatch expanded into its
+        seven job objects and then sat every real lane `queued` on `ubuntu-24.04` with an empty
+        `runner_name`, and all three `poopmachine` runners were `online, busy=false`.
 
-        The rule is read as the resolved selector rather than as the literal text of each job,
-        because the anchor holds an expression and only its value says where the job lands.
+        A lane with no host is not a stricter bar, it is no bar, so every selector here is read
+        as a resolution: a job that resolves to a hosted image while that pool dispatches
+        nothing is a job that sits `queued` until somebody notices.
         """
         text = self.read(".github/workflows/busty.yml")
         self.assertIn("PR_LANE_RUNNER: &%s" % self.ANCHOR, text,
                       "the workflow no longer defines the lane-runner anchor, so the host is "
                       "decided in more than one place again")
         self.assertIn("GRADED_RUNNER: &%s" % self.GRADED_ANCHOR, text,
-                      "the workflow no longer defines the graded anchor, so the two lanes the "
-                      "box is not for are selected inline again")
+                      "the workflow no longer defines the graded anchor, so every lane the "
+                      "trunk runs is selected inline again")
         live = self.anchor(self.ANCHOR)
-        self.assertIn("github.event_name == 'pull_request'", live,
-                      "the lane anchor no longer scopes itself to a pull request (%r): on a push "
-                      "it would put the trunk's own verdict on a machine that can be closed" % live)
-        self.assertIn("'poopmachine'", live,
-                      "the lane anchor no longer names the box (%r), so the pull-request queue is "
-                      "back on an image this account cannot allocate" % live)
-        self.assertTrue(live.rstrip().endswith("'ubuntu-24.04' }}") or live == "ubuntu-24.04",
-                        "the lane anchor's fallback is not the hosted image (%r): a landing and "
-                        "the nightly read the trunk verdict and must not fall through to a "
-                        "machine somebody can shut" % live)
-        lanes = set(self.LANES)
+        self.assertIn("poopmachine", live,
+                      "the lane anchor no longer names the box (%r): on 19 Dec the hosted pool "
+                      "was dispatching nothing, so every lane it names sits queued with an "
+                      "empty `runner_name`" % live)
+        self.assertNotIn("||", live,
+                         "the lane anchor has an event branch again (%r): the outage value is "
+                         "one host on every event, and a fallback here is a route back to the "
+                         "pool that is not dispatching" % live)
         for name, job in self.jobs().items():
-            selector = self.selector(job)
-            on_box = "poopmachine" in selector or "self-hosted" in selector
-            if on_box and "*%s" % self.ANCHOR not in (self.value(job, "runs-on") or ""):
-                self.fail("`%s` asks for the box inline rather than through `%s`: the host is "
-                          "decided in one place, so that a lane joins a host by taking an anchor"
-                          % (name, self.ANCHOR))
-            if on_box and name not in lanes:
-                self.fail("`%s` resolves to the box but is not one of the lanes whose subject is "
-                          "the tree (%s): a lane whose verdict reads a byte, a millisecond or a "
-                          "ratio belongs on `%s`" % (name, ", ".join(sorted(lanes)),
-                                                     self.GRADED_ANCHOR))
+            resolved = self.selector(job)
+            self.assertIn("poopmachine", resolved,
+                          "`%s` resolves to %r rather than the box: while hosted dispatch is "
+                          "dead a hosted job has no runner and no failure to show for it"
+                          % (name, resolved))
+            self.assertTrue((self.value(job, "runs-on") or "").startswith("*"),
+                            "`%s` names its host inline rather than through an anchor: the host "
+                            "is decided in two places, so that it moves in two values" % name)
 
     def test_the_lanes_the_machine_is_the_subject_of_keep_their_own_anchor(self):
         """`memory` grades a number, and `in-process` does not fit in an hour on the box.
@@ -1996,9 +2005,11 @@ class SelfHostedLaneTest(unittest.TestCase):
                              "`%s` left the graded anchor: it grades a number another host "
                              "cannot claim, or its wall does not fit in the box's share of it"
                              % name)
-        self.assertEqual(self.anchor(self.GRADED_ANCHOR), "ubuntu-24.04",
-                         "the graded anchor is not the hosted image: `memory` grades a number "
-                         "this machine cannot produce a comparable reading for")
+        self.assertEqual(self.anchor(self.GRADED_ANCHOR), "poopmachine",
+                         "the graded anchor is not the box: since 19 Dec every lane of this "
+                         "file runs there (the outage in the workflow's `env:` block), and the "
+                         "rows it carries are box rows — `memory`'s is never compared with the "
+                         "graded class, and its own comment says so")
         text = self.read(".github/workflows/busty.yml")
         self.assertIn("development headers", text,
                       "the workflow no longer names the headers the LLVM arm links, so the next "
@@ -2009,77 +2020,75 @@ class SelfHostedLaneTest(unittest.TestCase):
         self.assertIn("valgrind", text,
                       "the workflow no longer says what `selftest` needs on the host it runs on")
 
-    def test_the_required_lane_is_not_on_the_box_on_any_event(self):
-        """The synthetic case for round seven: the merge bar is answered by the image, always.
+    def test_the_required_lane_takes_the_routing_rather_than_a_host_of_its_own(self):
+        """The merge bar follows the anchor, and the anchor is one literal on every event.
 
-        `selftest` has moved host five times in eight days on five measurements, and every one
-        of those moves was argued from the queue rather than from the lane's own cost. The
-        arithmetic that settled it is not a queue: the box has three runners and this lane takes
-        85% of the box-time a pull request asks for (36.0 minutes against 6.2 for `build`,
-        `preflight` and `refuse-freshness` together), so the whole pool's ceiling is 4.3 pull
-        requests an hour and a required check is the last lane that should be paid for out of
-        it. This case is written so that moving it back needs a number rather than an
-        impression: it resolves every job's selector for every event the workflow runs on and
-        holds both the lane's host and the set of lanes the box carries.
+        Round seven's subject was that the required check must not be paid for out of a
+        three-runner pool: 36.0 minutes of that pool against 15.3 on the image, a ceiling of 4.3
+        pull requests an hour. On 19 Dec the image answered nothing at all, so the same lane is
+        on the box and the same arithmetic is the fleet's ceiling for as long as the outage
+        lasts — written where it is paid, in the anchor's block and in this lane's own comment.
 
-        Read as a resolution rather than as text, because `runs-on` holds an anchor whose value
-        is an expression: the lane is on the image on every event only if its own selector is
-        the graded anchor *and* that anchor is a literal image — an anchor that grew a
-        `pull_request` branch would put the required check back on the box without touching the
-        job.
+        What this holds is the shape of the decision rather than its current value: `selftest`
+        takes the graded anchor instead of a host of its own, that anchor is a literal rather
+        than an expression, and no lane of this file is left on a hosted image while hosted
+        dispatch is dead. A revert is two values and this case reads both of them.
         """
         jobs = self.jobs()
         self.assertIn("selftest", jobs, "the workflow no longer has a `selftest` job")
         self.assertEqual(self.value(jobs["selftest"], "runs-on"), "*%s" % self.GRADED_ANCHOR,
-                         "`selftest` left the graded anchor: the required lane is the one lane "
-                         "that must not be paid for out of a three-runner pool, and it was "
-                         "36.0 min of that pool against 15.3 min on the image for the same "
-                         "three lanes")
-        self.assertNotIn("selftest", self.LANES,
-                         "`selftest` is listed as a lane the box carries: three runners over "
-                         "42.2 minutes per pull request is 4.3 pull requests an hour, which is "
-                         "the queue thirty-five pull requests sat in on 18 Dec")
+                         "`selftest` grew a host of its own: the required lane follows the "
+                         "routing, so that moving it is a change to the anchor every graded "
+                         "lane shares")
         anchor = self.anchor(self.GRADED_ANCHOR)
         self.assertNotIn("||", anchor,
                          "the graded anchor is an expression again (%r): a lane on it would "
-                         "resolve to the box on the events it does not name, and the required "
-                         "check would be on the pool that cannot carry it" % anchor)
-        self.assertEqual(anchor, "ubuntu-24.04",
-                         "the graded anchor is no longer the hosted image (%r)" % anchor)
-        # The other half of the placement: which lanes the box does carry, read the same way.
-        on_box = {name for name, job in jobs.items()
-                  if "poopmachine" in (self.selector(job) or "")}
-        self.assertEqual(on_box, set(self.LANES),
-                         "the lanes on the box are %s and the anchor's comments say %s: a lane "
-                         "joining the box without being named is a lane whose wall nobody "
-                         "measured" % (", ".join(sorted(on_box)), ", ".join(sorted(self.LANES))))
+                         "resolve to the pool that is not dispatching on the events it does not "
+                         "name" % anchor)
+        self.assertEqual(anchor, "poopmachine",
+                         "the graded anchor is not the box (%r), and on 19 Dec the hosted pool "
+                         "was dispatching nothing" % anchor)
+        # The other half of the placement: nothing left on a host that is not answering.
+        hosted = sorted(name for name, job in jobs.items()
+                        if "ubuntu-" in (self.selector(job) or ""))
+        self.assertEqual(hosted, [],
+                         "`%s` still resolve to a hosted image, and a hosted job on 19 Dec is a "
+                         "job with no runner and no failure to show for it"
+                         % ", ".join(hosted))
         self.assertIn("selftest", MergeQueueTest.REQUIRED,
                       "`selftest` is no longer a required check name: the placement holds only "
                       "while the lane branch protection wants is the lane this host answers")
 
-    def test_a_landing_and_the_nightly_stay_on_hosted(self):
-        """A landing is the run whose answer is read, and the nightly is where nobody asks."""
+    def test_a_landing_and_the_nightly_are_on_the_box_while_the_outage_lasts(self):
+        """A landing, the nightly and a dispatch take the same host as everything else.
+
+        Round seven kept them on the image because a landing's verdict is what everybody reads
+        and a laptop asleep at the nightly's cron must not leave master unverified. That rule
+        needs an image that dispatches; on 19 Dec the image dispatched nothing, so a trunk lane
+        there was a trunk run without a verdict too, only a later one. So the trunk's own lanes
+        take the graded anchor like the rest, and a revert restores the split for them first:
+        the box's three runners are the pool a pull-request head queues in.
+        """
         jobs = self.jobs()
-        hosted = [name for name, job in jobs.items()
-                  if (self.value(job, "runs-on") or "").endswith("ubuntu-24.04")]
-        for name in ("distance", "compat", "codegen", "benchmark", "coverage"):
-            self.assertIn(name, hosted,
-                          "`%s` moved off the hosted image: it runs on the nightly, and the "
-                          "nightly is where the box is not asked for anything" % name)
+        for name in ("settle", "verdict", "census", "distance", "compat", "codegen",
+                     "benchmark", "coverage", "wall"):
+            self.assertIn(name, jobs, "the workflow no longer has a `%s` job" % name)
+            self.assertIn("poopmachine", self.selector(jobs[name]) or "",
+                          "`%s` does not resolve to the box: while hosted dispatch is dead it "
+                          "is a lane that never starts" % name)
         verified = {"settle": {"verify": "yes"}}
         push = [name for name, job in jobs.items()
                 if MergeQueueTest.runs(self, MergeQueueTest.condition(self, job, name), "push",
                                        needs=verified)]
         for name in ("build", "selftest"):
             self.assertIn(name, push, "`%s` no longer runs on a landing" % name)
-        # And a landing's selector is the image, not the box: these two jobs are the trunk's
-        # verdict on every push, so their `runs-on` expression has to fall through on an event
-        # that is not a pull request. Read off the anchor's fallback branch, because the job
-        # that owns that expression is the anchor, not the lane.
-        fallback = self.anchor(self.ANCHOR)
-        self.assertIn("|| 'ubuntu-24.04'", fallback,
-                      "the lane anchor has no hosted fallback (%r): `build` and `selftest` run on "
-                      "a landing and on the nightly, and neither can wait on a laptop" % fallback)
+        # A landing still has to reach the box on its own, because `settle` stands in front of
+        # it and is the one job whose host cannot be an event expression: it is push-only, so
+        # an anchor that named the image on a push would strand every landing in front of the
+        # gate.
+        self.assertIn("poopmachine", self.selector(jobs["settle"]) or "",
+                      "`settle` runs on a landing and does not resolve to the box, so every "
+                      "landing's `build` and `selftest` wait behind a job that will never start")
 
     def test_an_offline_worker_is_named_and_not_a_silent_queue(self):
         jobs = self.jobs()
@@ -3603,16 +3612,14 @@ class LaneOrderTest(unittest.TestCase):
         # `peak` is the one unrequired lane a required check may still need, and only because
         # of what it is: the declaration that decides whether `memory` runs at all, which cannot
         # be a step of `memory` (a job's `if` cannot read its own steps) and cannot be skipped
-        # by reading another lane's output (`needs` is the only way). So the edge is allowed
-        # with its own guard: a decider on the shared box would reintroduce exactly the
-        # starvation above, one 90-second compile of indirection later.
+        # by reading another lane's output (`needs` is the only way). The guard that survives
+        # the outage is that the edge carries no wait: `peak` declares no `needs`, so it is
+        # eligible the moment the run is, and it takes the anchor rather than a host of its own
+        # so that it cannot be left on a pool the rest of the file has moved off.
         peak = self.jobs(self.read("busty.yml"))["peak"]
-        self.assertNotIn("poopmachine", peak,
-                         "`peak` asks for the box, so the edge a required check takes to it is the "
-                         "starvation this class removes")
-        self.assertIn("runs-on: ubuntu-24.04", peak,
-                      "`peak` is not pinned to a hosted runner, so it can be queued behind the box "
-                      "the required checks no longer wait for")
+        self.assertIn("runs-on: *graded-runner", peak,
+                      "`peak` names its host inline instead of taking the anchor, so the decider "
+                      "a required check is gated on keeps a host of its own")
         self.assertEqual(self.needs(peak), [],
                          "`peak` waits for another lane, so the decision a required check is "
                          "gated on can itself be queued")
