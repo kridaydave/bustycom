@@ -1514,6 +1514,18 @@ Result::Ok(_) => __busty_panic(),
 }
 }
 }
+// `expect` is `unwrap` with rustc's message in front of it: the text the program
+// wrote, a colon, and the error's `Debug`. That makes it the one method here with
+// a bound, and one rustc writes too, so it sits in an `impl` of its own — an
+// `Err` without a `Debug` still answers `is_ok` and `unwrap`.
+impl<T, E: crate::core::fmt::Debug> Result<T, E> {
+pub fn expect(self, msg: &str) -> T {
+match self {
+Result::Ok(value) => value,
+Result::Err(error) => panic!("{}: {:?}", msg, error),
+}
+}
+}
 fn __busty_panic<T>() -> T {
 loop {}
 }
