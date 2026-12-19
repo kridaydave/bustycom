@@ -179,19 +179,31 @@ class NoNumberFromAnUnpinnedRun(unittest.TestCase):
 
 class TheFloorOnlyRises(unittest.TestCase):
     def test_a_branch_that_removed_a_name_is_refused_by_name(self):
-        found = crate_census.branch_problems({"compiled": 1, "crates": ["alpha 1.0.0"]}, FLOOR)
+        found = crate_census.branch_problems({"compiled": 1, "crates": ["alpha 1.0.0"], "crates_total": 3}, FLOOR)
         self.assertEqual(refusal(["beta 1.0.0", "regression to report by name"], found), [], found)
 
     def test_a_branch_that_left_the_floor_alone_passes(self):
         self.assertEqual(crate_census.branch_problems(FLOOR, FLOOR), [])
 
     def test_a_branch_that_raised_the_floor_passes(self):
-        raised = {"compiled": 3, "crates": ["alpha 1.0.0", "beta 1.0.0", "gamma 1.0.0"]}
+        raised = {"compiled": 3, "crates": ["alpha 1.0.0", "beta 1.0.0", "gamma 1.0.0"], "crates_total": 3}
         self.assertEqual(crate_census.branch_problems(raised, FLOOR), [])
+
+    def test_a_branch_that_shrank_the_field_is_refused(self):
+        # `crates_total` is in the floor so that a regression that removes a crate's
+        # dependents from the census cannot lower the denominator instead of the count.
+        found = crate_census.branch_problems(dict(FLOOR, crates_total=2), FLOOR)
+        self.assertEqual(refusal(["denominator is part of the number"], found), [], found)
 
     def test_a_floor_whose_count_and_names_disagree_is_not_a_floor(self):
         with self.assertRaises(SystemExit):
-            crate_census.floor_of({"compiled": 3, "crates": ["alpha 1.0.0"]}, "the floor")
+            crate_census.floor_of({"compiled": 3, "crates": ["alpha 1.0.0"], "crates_total": 3}, "the floor")
+
+    def test_a_floor_with_no_field_size_is_not_a_floor(self):
+        # Omission is the dodge: a floor that does not say how many crates the field
+        # held cannot be checked against a field that shrank.
+        with self.assertRaises(SystemExit):
+            crate_census.floor_of({"compiled": 2, "crates": ["alpha 1.0.0", "beta 1.0.0"]}, "the floor")
 
     def test_the_writer_refuses_without_as_writer(self):
         buffer = io.StringIO()

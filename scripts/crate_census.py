@@ -121,8 +121,13 @@ def floor_of(data, what="the floor"):
             "%s says `compiled` is %d and lists %d crate(s): the count is the number of names it "
             "carries, so one of the two was edited without the other" % (what, compiled, len(crates)))
     total = data.get("crates_total")
-    if total is not None and (not isinstance(total, int) or isinstance(total, bool) or total < compiled):
-        problems.append("%s: `crates_total` is %r and must be an integer at least `compiled`" % (what, total))
+    if not isinstance(total, int) or isinstance(total, bool):
+        problems.append("%s: `crates_total` is %r and must be the integer number of crates the census field "
+                        "held. It is required: a break in the middle of the graph takes a crate's dependents out "
+                        "of the field, so the denominator is part of the number" % (what, total))
+    elif isinstance(compiled, int) and total < compiled:
+        problems.append("%s: `crates_total` is %d and `compiled` is %d: the field cannot be smaller than what "
+                        "compiled out of it" % (what, total, compiled))
     if problems:
         raise SystemExit(json.dumps({"error": "; ".join(problems)}))
     return data
@@ -273,6 +278,10 @@ def branch_problems(local, master):
         if name not in named:
             out.append("%s leaves the floor: a crate that compiled on master and does not here is a regression to "
                        "report by name, never a floor to lower" % name)
+    if local["crates_total"] < master["crates_total"]:
+        out.append("the field is %s crates on this branch and %s on master: the denominator is part of the number, "
+                   "and a smaller one makes the same count read as a larger fraction"
+                   % (local.get("crates_total"), master["crates_total"]))
     return out
 
 
@@ -528,8 +537,8 @@ def mutate():
     here is a fiction: a real measurement with one field moved, so the rule fires on
     the field it names and nothing else.
     """
-    floor = {"compiled": 2, "crates": ["alpha 1.0.0", "beta 1.0.0"], "profile": "release", "jobs": 1,
-             "lockfile_sha256": "aa" * 32}
+    floor = {"compiled": 2, "crates": ["alpha 1.0.0", "beta 1.0.0"], "crates_total": 3, "profile": "release",
+             "jobs": 1, "lockfile_sha256": "aa" * 32}
     base = {
         "summary": {"sha": "0123456789abcdef", "short": "012345678", "bustc_md5": "cd" * 16, "sha_source": "the "
                     "build manifest beside the binary"},
@@ -588,13 +597,16 @@ def mutate():
                   problems(moved(attempt={"target": "compiler/target"}), floor, "1.96.1")))
     cases.append(("a wider job count is another field", ["--jobs 1"],
                   problems(moved(jobs=4), floor, "1.96.1")))
+    cases.append(("a branch that shrank the field fails", ["denominator is part of the number"],
+                  branch_problems({"compiled": 2, "crates": ["alpha 1.0.0", "beta 1.0.0"], "crates_total": 2},
+                                  dict(floor, crates_total=3))))
     cases.append(("a field that shrank is not the same census", ["field is 2 crates", "denominator"],
                   problems(moved(counts={"crates": 2, "compiled": 2}),
                           dict(floor, crates_total=3), "1.96.1")))
     cases.append(("a lowered floor fails the branch rule", ["beta 1.0.0"],
-                  branch_problems({"compiled": 1, "crates": ["alpha 1.0.0"]}, floor)))
+                  branch_problems({"compiled": 1, "crates": ["alpha 1.0.0"], "crates_total": 3}, floor)))
     cases.append(("a lowered count alone fails the branch rule", ["only rises"],
-                  branch_problems({"compiled": 1, "crates": ["alpha 1.0.0", "beta 1.0.0"]}, floor)))
+                  branch_problems({"compiled": 1, "crates": ["alpha 1.0.0", "beta 1.0.0"], "crates_total": 3}, floor)))
 
     failures = 0
     for name, expected, found in cases:
