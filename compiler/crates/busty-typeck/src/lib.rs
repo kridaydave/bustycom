@@ -20118,17 +20118,28 @@ self.is_place(base)
             return Ok(());
         }
         for (param, arg) in method.own_params().iter().zip(settled.iter()) {
-            for bound in &param.bounds {
-                if !self.res.bounds_hold(self.store, std::slice::from_ref(param), &[*arg]) {
-                    let trait_name = self.res.trait_name(self.store, *bound);
-                    self.diags.error(
-                        Code::TRAIT_NOT_IMPLEMENTED,
-                        span,
-                        format!("the trait bound `{}: {trait_name}` is not satisfied", self.shown(*arg)),
-                    );
-                    return Err(());
+            if self.res.bounds_hold(self.store, std::slice::from_ref(param), &[*arg]) {
+                continue;
+            }
+            // The bound that failed is the one the sentence names, with the
+            // arguments it was written at: `U: Into<B>` read as the bare `Into`
+            // sends the reader to look for a trait with no target, which is the
+            // one thing the program's own declaration does not say.
+            let mut named = None;
+            for (bound, bound_args) in self.res.param_bounds(param) {
+                if !self.res.bound_holds_in_with(&self.store, *arg, bound, bound_args, &settled) {
+                    named = Some(self.res.bound_name(bound, bound_args, &method.own_params()));
+                    break;
                 }
             }
+            let trait_name = named.or_else(|| param.bounds.first().map(|bound| self.res.trait_name(self.store, *bound)));
+            let Some(trait_name) = trait_name else { continue };
+            self.diags.error(
+                Code::TRAIT_NOT_IMPLEMENTED,
+                span,
+                format!("the trait bound `{}: {trait_name}` is not satisfied", self.shown(*arg)),
+            );
+            return Err(());
         }
         Ok(())
     }
@@ -28707,11 +28718,21 @@ self.is_place(base)
         // i64` is a program at all. Two bounds naming different targets is
         // rustc's `E0282`, never a pick — the value would otherwise convert to
         // whichever bound was met first.
+        // A position that names a type settles the target. One that is still an
+        // inference variable names nothing: rustc reads the target from the
+        // receiver's own bound, because a call whose argument is written
+        // `append(token.into())` gives the argument the callee's open parameter,
+        // and the only `Into` in scope is the one the receiver's declaration
+        // promised. The variable stays the target when no bound names one, which
+        // is the position's own question to answer.
         let target = match expected.map(|ty| self.representative(ty)) {
-            Some(target) => target,
-            None => match self.into_bound_target(receiver, span)? {
+            Some(target) if !mentions_open(target, self.store, 0) => target,
+            settled => match self.into_bound_target(receiver, span)? {
                 Some(target) => target,
-                None => return Ok(None),
+                None => match settled {
+                    Some(target) => target,
+                    None => return Ok(None),
+                },
             },
         };
         let receiver_expr = self.check_expr(receiver, None)?;
