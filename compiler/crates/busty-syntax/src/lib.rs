@@ -7926,9 +7926,10 @@ fn stmt_tree_inner<S: SpanSource>(s: &syn::Stmt, lines: &S, file: FileId) -> Stm
     match s {
         syn::Stmt::Local(local) => {
             // syn wraps an annotated binding in `Pat::Type`, so `let x: i32 = 1`
-            // arrives as a typed pattern around an identifier pattern. Only a
-            // single name may carry an annotation: a pattern with a type is a
-            // construct this build does not have, and it is refused by name.
+            // arrives as a typed pattern around an identifier pattern. The type is
+            // taken aside here and travels with whichever statement shape the
+            // pattern turns out to be: a bare name is a [`LetStmt`] with it, and a
+            // pattern is a [`LetPatStmt`] that checks the pattern against it.
             let (pat, annotated) = match &local.pat {
                 syn::Pat::Type(typed) => (typed.pat.as_ref(), Some(ty_src(&typed.ty, cfg))),
                 other => (other, None),
@@ -7966,17 +7967,13 @@ fn stmt_tree_inner<S: SpanSource>(s: &syn::Stmt, lines: &S, file: FileId) -> Stm
                     })),
                 },
                 // A pattern binding, or any binding with an `else` clause: the
-                // shape and the refutability are the checker's question, so both
-                // halves are carried rather than judged here.
-                (Some(_), _, Some(_)) => StmtTree {
-                    span,
-                    form: StmtForm::Unsupported(format!("a pattern with a type annotation (`{}`)", quote::quote!(#pat))),
-                },
-                (Some(init), _, None) => StmtTree {
+                // shape, the refutability and the written type are the checker's
+                // question, so all three are carried rather than judged here.
+                (Some(init), _, annotated) => StmtTree {
                     span,
                     form: StmtForm::LetPat(Box::new(LetPatStmt {
                         pattern: pat_tree(pat, lines, file),
-                        ty: None,
+                        ty: annotated,
                         init: expr_tree(&init.expr, lines, file),
                         otherwise: init.diverge.as_ref().map(|(_, block)| expr_tree(block, lines, file)),
                     })),
