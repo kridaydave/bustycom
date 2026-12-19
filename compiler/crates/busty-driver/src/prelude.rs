@@ -2295,24 +2295,47 @@ raw: i32,
 /// what `Display` asks of it.
 message: String,
 }
+/// `Error::new`'s payload, standing in for rustc's `Into<Box<dyn Error + Send +
+/// Sync>>`: this build has no object box to put a payload in, so it keeps the
+/// payload's rendering instead — the whole use `Display` makes of one.
+///
+/// The set is rustc's, as far as it can be checked: `&str` and `String` are the
+/// two `From` impls std ships for the box, and the blanket over `Error` is every
+/// other error type. A payload outside it — `io::Error::new(kind, 7)` — is
+/// `E0277` here as in rustc, which is why the bound is this trait and not
+/// `Display`: a `Display` bound accepted a number that rustc refuses.
+pub trait ErrorPayload {
+fn message(&self) -> String;
+}
+impl ErrorPayload for &str {
+fn message(&self) -> String {
+String::from(*self)
+}
+}
+impl ErrorPayload for String {
+fn message(&self) -> String {
+self.clone()
+}
+}
+impl<E: crate::core::error::Error> ErrorPayload for E {
+fn message(&self) -> String {
+format!("{}", self)
+}
+}
 impl Error {
 /// The error a writer that accepts no bytes answers: rustc's
 /// `ErrorKind::WriteZero`, with no `errno` behind it.
 pub fn write_zero() -> Error {
 Error { code: ErrorKind::WriteZero.code(), raw: 0, message: String::new() }
 }
-/// rustc's `Error::new`: an error of this kind carrying a payload. rustc's
-/// bound is `E: Into<Box<dyn Error + Send + Sync>>`, which is how `&str`,
-/// `String` and any `Error` type are accepted and a number is not; this build
-/// has no object box to put one in, so it takes the payload's rendering — the
-/// whole use `Display` makes of it. A payload rustc refuses (an integer, say)
-/// is therefore accepted here, which is the one divergence and it is stated.
-pub fn new<E: crate::core::fmt::Display>(kind: ErrorKind, error: E) -> Error {
-Error { code: kind.code(), raw: 0, message: format!("{}", error) }
+/// rustc's `Error::new`: an error of this kind carrying a payload, which
+/// `Display` prints instead of the kind's own sentence.
+pub fn new<E: ErrorPayload>(kind: ErrorKind, error: E) -> Error {
+Error { code: kind.code(), raw: 0, message: error.message() }
 }
 /// rustc's `Error::other`: `new(ErrorKind::Other, error)`.
-pub fn other<E: crate::core::fmt::Display>(error: E) -> Error {
-Error { code: ErrorKind::Other.code(), raw: 0, message: format!("{}", error) }
+pub fn other<E: ErrorPayload>(error: E) -> Error {
+Error { code: ErrorKind::Other.code(), raw: 0, message: error.message() }
 }
 pub fn kind(&self) -> ErrorKind {
 loop {}
