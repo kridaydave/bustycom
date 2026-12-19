@@ -188,8 +188,11 @@ def measure_shape(shape, sizes, bustc, reps, warmup, out_dir, timeout, budget, d
     for size in sizes:
         entry = build(shape, size, out_dir)
         sub = os.path.join(out_dir, "runs", shape, size)
-        r_runs, b_runs, outcome = h2h.sweep(entry, "rustc", bustc, reps, warmup, sub,
-                                           timeout, budget, deadline)
+        # The alt arm is `None` on a two-arm sweep: `head_to_head.sweep` answers
+        # `(rustc_runs, bustc_runs, alt_runs, outcome)` since the memory artifact
+        # began naming its reference compiler and carrying both denominators.
+        r_runs, b_runs, _alt_runs, outcome = h2h.sweep(entry, "rustc", bustc, reps, warmup, sub,
+                                                      timeout, budget, deadline)
         # One mapping, in `h2h`: a local default of `measured` here let a rung this
         # harness stopped at its wall enter the slope with a partial peak.
         status = h2h.status_of(outcome)
