@@ -2237,10 +2237,21 @@ DirectoryNotEmpty,
 /// bytes, which is rustc's own error for one that cannot progress.
 WriteZero,
 /// `InvalidData`: bytes that are not the text they claim to be —
-/// `fs::read_to_string` on a file that is not UTF-8. Last, because the
-/// enum's variant order is its tag and a variant inserted above would move
-/// every code below it.
+/// `fs::read_to_string` on a file that is not UTF-8.
 InvalidData,
+/// `Interrupted`: `EINTR`, a call the signal handler cut short.
+Interrupted,
+/// `TimedOut`: a pipe or descriptor that answered nothing in time.
+TimedOut,
+/// `BrokenPipe`: `EPIPE`, a write to a reader that has gone.
+BrokenPipe,
+/// `WouldBlock`: a non-blocking call with nothing ready.
+WouldBlock,
+/// `UnexpectedEof`: the input ended inside what it said it would carry —
+/// serde_json's `io::Error::new(ErrorKind::UnexpectedEof, …)`. Appended at
+/// the end rather than slotted into rustc's order, because the enum's variant
+/// index is the code an `Error` carries and every code below one would move.
+UnexpectedEof,
 }
 impl PartialEq for ErrorKind {
 pub fn eq(&self, other: &ErrorKind) -> bool {
@@ -2263,6 +2274,11 @@ ErrorKind::Other => 6,
 ErrorKind::DirectoryNotEmpty => 7,
 ErrorKind::WriteZero => 8,
 ErrorKind::InvalidData => 9,
+ErrorKind::Interrupted => 10,
+ErrorKind::TimedOut => 11,
+ErrorKind::BrokenPipe => 12,
+ErrorKind::WouldBlock => 13,
+ErrorKind::UnexpectedEof => 14,
 }
 }
 }
@@ -2272,12 +2288,54 @@ code: u8,
 /// The `errno` the failing call left, or `0` for an error this build
 /// makes itself (a failed `parse`, which has no OS call behind it).
 raw: i32,
+/// The text a payload carried — `io::Error::new(kind, e)`'s `e`, rendered —
+/// and empty for an error the kernel made or the kind alone names. rustc
+/// keeps the payload in a `Box<dyn Error + Send + Sync>` and renders it where
+/// the error is printed; this build keeps its rendering, which is the whole of
+/// what `Display` asks of it.
+message: String,
+}
+/// `Error::new`'s payload, standing in for rustc's `Into<Box<dyn Error + Send +
+/// Sync>>`: this build has no object box to put a payload in, so it keeps the
+/// payload's rendering instead — the whole use `Display` makes of one.
+///
+/// The set is rustc's, as far as it can be checked: `&str` and `String` are the
+/// two `From` impls std ships for the box, and the blanket over `Error` is every
+/// other error type. A payload outside it — `io::Error::new(kind, 7)` — is
+/// `E0277` here as in rustc, which is why the bound is this trait and not
+/// `Display`: a `Display` bound accepted a number that rustc refuses.
+pub trait ErrorPayload {
+fn message(&self) -> String;
+}
+impl ErrorPayload for &str {
+fn message(&self) -> String {
+String::from(*self)
+}
+}
+impl ErrorPayload for String {
+fn message(&self) -> String {
+self.clone()
+}
+}
+impl<E: crate::core::error::Error> ErrorPayload for E {
+fn message(&self) -> String {
+format!("{}", self)
+}
 }
 impl Error {
 /// The error a writer that accepts no bytes answers: rustc's
 /// `ErrorKind::WriteZero`, with no `errno` behind it.
 pub fn write_zero() -> Error {
-Error { code: ErrorKind::WriteZero.code(), raw: 0 }
+Error { code: ErrorKind::WriteZero.code(), raw: 0, message: String::new() }
+}
+/// rustc's `Error::new`: an error of this kind carrying a payload, which
+/// `Display` prints instead of the kind's own sentence.
+pub fn new<E: ErrorPayload>(kind: ErrorKind, error: E) -> Error {
+Error { code: kind.code(), raw: 0, message: error.message() }
+}
+/// rustc's `Error::other`: `new(ErrorKind::Other, error)`.
+pub fn other<E: ErrorPayload>(error: E) -> Error {
+Error { code: ErrorKind::Other.code(), raw: 0, message: error.message() }
 }
 pub fn kind(&self) -> ErrorKind {
 loop {}
@@ -2291,6 +2349,67 @@ false => Some(self.raw),
 }
 }
 }
+/// rustc derives `Debug` for `ErrorKind`, and a program that prints a kind —
+/// `assert_eq!(err.kind(), ErrorKind::InvalidData)`'s message, a
+/// `Debug`-formatted error — needs the variant's own name.
+impl Debug for ErrorKind {
+pub fn fmt(&self, f: &mut crate::core::fmt::Formatter) -> crate::core::fmt::Result {
+match self {
+ErrorKind::NotFound => f.write_str("NotFound"),
+ErrorKind::PermissionDenied => f.write_str("PermissionDenied"),
+ErrorKind::AlreadyExists => f.write_str("AlreadyExists"),
+ErrorKind::IsADirectory => f.write_str("IsADirectory"),
+ErrorKind::NotADirectory => f.write_str("NotADirectory"),
+ErrorKind::InvalidInput => f.write_str("InvalidInput"),
+ErrorKind::Other => f.write_str("Other"),
+ErrorKind::DirectoryNotEmpty => f.write_str("DirectoryNotEmpty"),
+ErrorKind::WriteZero => f.write_str("WriteZero"),
+ErrorKind::InvalidData => f.write_str("InvalidData"),
+ErrorKind::Interrupted => f.write_str("Interrupted"),
+ErrorKind::TimedOut => f.write_str("TimedOut"),
+ErrorKind::BrokenPipe => f.write_str("BrokenPipe"),
+ErrorKind::WouldBlock => f.write_str("WouldBlock"),
+ErrorKind::UnexpectedEof => f.write_str("UnexpectedEof"),
+}
+}
+}
+/// rustc derives `Debug` for `io::Error`, and its two shapes are what a program
+/// that prints one reads: `Custom { kind: InvalidData, error: "boom" }` for an
+/// error a payload made, and `Os { code: 2, kind: NotFound, message: "…" }` for
+/// one the kernel made.
+impl Debug for Error {
+pub fn fmt(&self, f: &mut crate::core::fmt::Formatter) -> crate::core::fmt::Result {
+if self.raw != 0 {
+f.write_str("Os { code: ");
+f.write_int(self.raw as i64);
+f.write_str(", kind: ");
+crate::core::fmt::Debug::fmt(&self.kind(), f);
+f.write_str(", message: ");
+crate::core::fmt::Debug::fmt(&__busty_strerror(self.raw), f);
+f.write_str(" }");
+} else if self.message.is_empty() {
+f.write_str("Kind(");
+crate::core::fmt::Debug::fmt(&self.kind(), f);
+f.write_str(")");
+} else {
+f.write_str("Custom { kind: ");
+crate::core::fmt::Debug::fmt(&self.kind(), f);
+f.write_str(", error: ");
+crate::core::fmt::Debug::fmt(&self.message.as_str(), f);
+f.write_str(" }");
+}
+crate::core::fmt::Result::Ok(())
+}
+}
+/// `impl std::error::Error for io::Error`: the trait serde_json forwards
+/// `source` through. rustc keeps the payload in a box and answers the payload's
+/// own `source`; this build keeps the payload's *rendering*, so there is no
+/// object left to ask and the answer is `None`.
+impl crate::core::error::Error for Error {
+fn source(&self) -> Option<&dyn crate::core::error::Error> {
+None
+}
+}
 /// rustc's rendering: the C library's text for the `errno`, then the
 /// number — `No such file or directory (os error 2)`. An error this build
 /// synthesised has no `errno` (a failed `parse`), and prints the kind's
@@ -2298,8 +2417,16 @@ false => Some(self.raw),
 impl Display for Error {
 pub fn fmt(&self, f: &mut crate::core::fmt::Formatter) -> crate::core::fmt::Result {
 match self.raw == 0 {
+// A payload is what rustc prints, and the kind's own name is only the
+// answer when there is none: `io::Error::new(ErrorKind::InvalidData,
+// "boom")` prints `boom`, and `io::Error::from(ErrorKind::InvalidData)`
+// prints `invalid data`.
 true => {
+if self.message.is_empty() {
 f.write_str(kind_name(self.kind()));
+} else {
+f.write_str(self.message.as_str());
+}
 }
 false => {
 f.write_str(__busty_strerror(self.raw));
@@ -2323,6 +2450,11 @@ ErrorKind::Other => "uncategorized error",
 ErrorKind::DirectoryNotEmpty => "directory not empty",
 ErrorKind::WriteZero => "failed to write whole buffer",
 ErrorKind::InvalidData => "invalid data",
+ErrorKind::Interrupted => "interrupted function call",
+ErrorKind::TimedOut => "timed out",
+ErrorKind::BrokenPipe => "broken pipe",
+ErrorKind::WouldBlock => "operation would block",
+ErrorKind::UnexpectedEof => "unexpected end of file",
 }
 }
 fn __busty_strerror(raw: i32) -> &'static str {
@@ -2467,7 +2599,7 @@ fn seek(&mut self, pos: SeekFrom) -> Result<u64>;
 /// produced it.
 impl From<ErrorKind> for Error {
 pub fn from(kind: ErrorKind) -> Error {
-Error { code: kind.code(), raw: 0 }
+Error { code: kind.code(), raw: 0, message: String::new() }
 }
 }
 /// `std::io::BufRead`: a reader that hands out the bytes it has buffered, and the

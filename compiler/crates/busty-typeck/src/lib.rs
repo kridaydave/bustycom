@@ -4416,6 +4416,25 @@ fn refusal_unpinned(diags: &mut Diags, span: Span, name: &str, params: &[String]
     );
 }
 
+/// Whether a pattern binds a name anywhere — by value or behind a `ref` — which
+/// is what says a `match`'s arm takes something out of its scrutinee and the
+/// read of that scrutinee is a move rather than a discriminant test.
+fn pattern_binds_a_name(pattern: &busty_syntax::PatTree) -> bool {
+    use busty_syntax::PatTree;
+    match pattern {
+        PatTree::Binding { .. } | PatTree::At { .. } => true,
+        PatTree::Variant { args, .. } | PatTree::Tuple { elems: args, .. } => args.iter().any(pattern_binds_a_name),
+        PatTree::Slice { elems, .. } => elems.iter().any(pattern_binds_a_name),
+        PatTree::Struct { fields, .. } => fields.iter().any(|(_, field)| pattern_binds_a_name(field)),
+        PatTree::Reference { pattern, .. } => pattern_binds_a_name(pattern),
+        PatTree::Or { alternatives, .. } => alternatives.iter().any(pattern_binds_a_name),
+        PatTree::Range { lo, hi, .. } => {
+            lo.as_deref().is_some_and(pattern_binds_a_name) || hi.as_deref().is_some_and(pattern_binds_a_name)
+        }
+        PatTree::Wild | PatTree::Literal(_) | PatTree::Unsupported { .. } => false,
+    }
+}
+
 /// The `core::fmt` trait a spec's type character names, as `rustc` spells it in a
 /// diagnostic: `{:x}` of an `f64` is `the trait bound `f64: LowerHex` is not
 /// satisfied`.
@@ -4881,6 +4900,13 @@ struct Checker<'a> {
     /// printed through `&self` stays a read there, and every other read behind a
     /// reference is a move this build refuses.
     in_format_arg: bool,
+    /// Set while a `match`'s scrutinee is being checked. The match reads the
+    /// value's *tag* and its arms take what their own patterns name, so the
+    /// scrutinee itself is never moved: `match self.err.code { E::A(_) => 1, .. }`
+    /// over a field behind `&self` is a read in rustc whatever the enum owns. An
+    /// arm that binds a field by value is the move, and its pattern refuses it
+    /// where the binding is written.
+    match_scrutinee: bool,
     /// Set while the receiver of a method call is being checked. A field of a
     /// temporary is a *borrow* there whenever the method autorefs its receiver —
     /// `cell.borrow_mut().files.len()` reads the field through the guard and never
@@ -5784,6 +5810,7 @@ impl<'a> Checker<'a> {
             statement: 0,
             last_read: Vec::new(),
             in_format_arg: false,
+            match_scrutinee: false,
             collect_receiver: false,
             assign_place: false,
             materialised_locals: Vec::new(),
@@ -35801,6 +35828,7 @@ self.is_place(base)
             statement: 0,
             last_read: Vec::new(),
             in_format_arg: false,
+            match_scrutinee: false,
             collect_receiver: false,
             assign_place: false,
             materialised_locals: Vec::new(),
@@ -39126,7 +39154,16 @@ self.is_place(base)
         span: Span,
         expected: Option<Ty>,
     ) -> Result<(Ty, TExprKind), ()> {
-        let scrutinee = self.check_expr(scrutinee, None)?;
+        // The scrutinee is read for its tag and its arms take what their own
+        // patterns name, so a match that binds nothing is a read even where the
+        // place is behind a reference and the type owns a buffer. An arm that
+        // does bind is the move, and its pattern is answered where the binding is
+        // written — so the read is exempted only when no arm binds at all.
+        let binds = arms.iter().any(|arm| pattern_binds_a_name(&arm.pattern));
+        let outer_scrutinee = std::mem::replace(&mut self.match_scrutinee, !binds);
+        let scrutinee = self.check_expr(scrutinee, None);
+        self.match_scrutinee = outer_scrutinee;
+        let scrutinee = scrutinee?;
         // A `match self` inside an `&self` method reads through the reference:
         // rustc's default binding mode derefs a reference scrutinee, so the
         // patterns see the type behind it and a scalar payload still copies.
@@ -46169,7 +46206,7 @@ self.function_item_of(segments)
                         );
                         return Err(());
                     }
-                    if owns && !self.in_format_arg && self.place_behind_ref(&place).is_some() {
+                    if owns && !self.in_format_arg && !self.match_scrutinee && self.place_behind_ref(&place).is_some() {
                         self.diags.error(
                             Code::MOVE_OUT_OF_REF,
                             span,
