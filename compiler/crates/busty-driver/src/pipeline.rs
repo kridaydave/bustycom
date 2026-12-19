@@ -7106,6 +7106,15 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
             false => wants,
         };
         let mut wants = wants;
+        // A dependency's image may carry a type of the `proc_macro` crate — every
+        // `proc-macro2` image does, because `Span::unwrap` answers
+        // `proc_macro::Span` — and a crate that writes none of those names still
+        // calls through the signature that crosses them. The surface is spliced for
+        // it exactly as the crate's own text would have spliced it: without one, the
+        // reader has no `Span` to bind the carried signature to and refused the item
+        // — an error about this build, for a program rustc compiles. It costs the
+        // surface's 383 lines, and only for a crate that roots such an image.
+        wants.proc_macro = wants.proc_macro || crate::prelude::carried_proc_macro(&externs);
         // A proc-macro build's surface is not a name a crate writes: the crate names
         // `proc_macro` and the surface *is* the shared token tree, so it reaches
         // `Rc` (a stream is shared, not copied), `Vec`/`String` (the trees and their
@@ -7116,18 +7125,22 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
         // at all, and the surface's demand is read from the crate's own words — so the
         // answer is taken against a floor without `core::str` and carried into both.
         let crate_files_now = s.crate_files.clone();
-        // A dependency's image spells paths of its own, and a module only an image
-        // names — `std::backtrace`, from `anyhow`'s `Error::backtrace` — is one this
-        // compile still has to resolve: the demand scan reads the crate's text, so the
-        // images' modules join the demand set beside its words.
-        let image_modules: Vec<String> = externs
-            .crates
-            .iter()
-            .chain(externs.reexported.iter())
-            .flat_map(|(_, image)| busty_resolve::shipped_modules(image))
-            .collect();
-        let image_words: Vec<&str> = image_modules.iter().map(String::as_str).collect();
-        let named = crate::prelude::demand(&s.sources, &crate_files_now, &core_prelude(wants), &image_words);
+        // The images this crate reads are part of the demand scan and not an
+        // addition to its answer: a dependency's record can carry
+        // `std::ffi::CString` as a self type while the dependent writes none of
+        // those words, and a fragment spliced away is a row withheld with a warning
+        // for a type the dependent could have had. A module spliced for the image
+        // then keeps the modules its own text names, by the same rule — and so does
+        // a module a carried record *roots*: `proc-macro2`'s `Ident::cmp` answers
+        // `core::cmp::Ordering` in a crate whose own text names no `cmp` at all, and
+        // a reader with no `cmp` fragment has no type to bind that signature to.
+        let mut image_modules = crate::prelude::image_demand(&externs);
+        for module in crate::prelude::carried_modules(&externs) {
+            if !image_modules.contains(&module) {
+                image_modules.push(module);
+            }
+        }
+        let named = crate::prelude::demand_with(&s.sources, &crate_files_now, &core_prelude(wants), &image_modules);
         // `core::{mem, cmp, ops}` are decided by the same demand set the `std`
         // re-exports are, and only after it is computed: a fragment this crate keeps
         // can name one (`ffi`'s `OsString::cmp` answers `core::cmp::Ordering`), and
@@ -8607,6 +8620,40 @@ fn withheld_shape(res: &busty_resolve::Resolution, def: DefId) -> busty_meta::Me
     }
 }
 
+/// Record that a method of a carried trait `impl` stayed out of the image, under
+/// the path a dependent names it by.
+///
+/// An inherent method that cannot be written owes the same record, and a trait
+/// method owed it too: without one, `TokenStream::extend(…)` written as a path was
+/// `E0599 no function or associated item named`, which claims the name does not
+/// exist about one the crate's `impl` declares. One record per name, because six
+/// `impl Extend<…> for TokenStream` blocks drop one `extend` between them.
+fn withhold_trait_method(
+    index: &mut busty_meta::MetaIndex,
+    diags: &mut Diags,
+    method: &busty_resolve::Method,
+    self_name: &str,
+    res: &busty_resolve::Resolution,
+) {
+    let path = format!("{self_name}::{}", method.name);
+    let shape = withheld_shape(res, method.def);
+    if index.opaque.iter().any(|item| item.path == path) {
+        return;
+    }
+    diags.push(busty_diag::Diagnostic::warning(
+        None,
+        Span::DUMMY,
+        format!(
+            "the public method `{path}` is not in this crate's metadata image: {}, so a dependent cannot call it",
+            match shape {
+                busty_meta::MetaShape::Generic => "it or its `impl` declares type parameters, and this image carries no generics",
+                _ => "its signature names a type this image cannot spell",
+            }
+        ),
+    ));
+    index.opaque.push(busty_meta::MetaOpaque { path, shape });
+}
+
 /// Whether a def was declared `unsafe fn`, from the bit its own def row carries.
 ///
 /// It is the same bit a call site asks for — `require_unsafe_callee` reads
@@ -9052,6 +9099,24 @@ fn metadata_image(
     }
     for (def, path) in fn_candidates {
         let Some(sig) = res.sig(def).cloned() else { continue };
+        // A function that declares type parameters of its own publishes no body a
+        // dependent could link: the symbol this crate emitted is one instantiation,
+        // and nothing here produces another. Its signature names those parameters
+        // (`param:0`), which a dependent read as a type variable and answered a call
+        // to with `expected {type parameter}, found u8` about a program rustc runs.
+        // So it is `withheld` like a generic method, and a dependent that names it is
+        // refused by the shape instead of being told a type it wrote is wrong.
+        if !res.params(def).is_empty() {
+            index.opaque.push(busty_meta::MetaOpaque { path: path.clone(), shape: busty_meta::MetaShape::Generic });
+            diags.push(busty_diag::Diagnostic::warning(
+                None,
+                Span::DUMMY,
+                format!(
+                    "the public function `{path}` is not in this crate's metadata image: it declares type parameters, and this image carries no generics, so a dependent cannot call it"
+                ),
+            ));
+            continue;
+        }
         // A declaration in an `extern "C"` block names the symbol another object
         // provides, and this crate defines nothing under its own name for one: an
         // image that published the mangled symbol would name a function no object
@@ -9368,6 +9433,7 @@ fn metadata_image(
             .collect();
         for method in rows {
             if !res.params(method.def).is_empty() {
+                withhold_trait_method(&mut index, diags, &method, self_name, res);
                 continue;
             }
             // The receiver's own type is not written: `&self` on `u32` is a
@@ -9388,7 +9454,10 @@ fn metadata_image(
                 }
             }
             let ret = signature_ty(res, store, sig_ret, &published_name);
-            let Some(ret) = ret.filter(|_| spelled) else { continue };
+            let Some(ret) = ret.filter(|_| spelled) else {
+                withhold_trait_method(&mut index, diags, &method, self_name, res);
+                continue;
+            };
             index.trait_methods.push(busty_meta::MetaTraitMethod {
                 impl_ix: *record,
                 trait_path: trait_path.clone(),

@@ -7949,9 +7949,10 @@ fn stmt_tree_inner<S: SpanSource>(s: &syn::Stmt, lines: &S, file: FileId) -> Stm
     match s {
         syn::Stmt::Local(local) => {
             // syn wraps an annotated binding in `Pat::Type`, so `let x: i32 = 1`
-            // arrives as a typed pattern around an identifier pattern. Only a
-            // single name may carry an annotation: a pattern with a type is a
-            // construct this build does not have, and it is refused by name.
+            // arrives as a typed pattern around an identifier pattern. The type is
+            // taken aside here and travels with whichever statement shape the
+            // pattern turns out to be: a bare name is a [`LetStmt`] with it, and a
+            // pattern is a [`LetPatStmt`] that checks the pattern against it.
             let (pat, annotated) = match &local.pat {
                 syn::Pat::Type(typed) => (typed.pat.as_ref(), Some(ty_src(&typed.ty, cfg))),
                 other => (other, None),
@@ -7989,17 +7990,13 @@ fn stmt_tree_inner<S: SpanSource>(s: &syn::Stmt, lines: &S, file: FileId) -> Stm
                     })),
                 },
                 // A pattern binding, or any binding with an `else` clause: the
-                // shape and the refutability are the checker's question, so both
-                // halves are carried rather than judged here.
-                (Some(_), _, Some(_)) => StmtTree {
-                    span,
-                    form: StmtForm::Unsupported(format!("a pattern with a type annotation (`{}`)", quote::quote!(#pat))),
-                },
-                (Some(init), _, None) => StmtTree {
+                // shape, the refutability and the written type are the checker's
+                // question, so all three are carried rather than judged here.
+                (Some(init), _, annotated) => StmtTree {
                     span,
                     form: StmtForm::LetPat(Box::new(LetPatStmt {
                         pattern: pat_tree(pat, lines, file),
-                        ty: None,
+                        ty: annotated,
                         init: expr_tree(&init.expr, lines, file),
                         otherwise: init.diverge.as_ref().map(|(_, block)| expr_tree(block, lines, file)),
                     })),
@@ -10543,12 +10540,21 @@ impl BuiltinExpansion {
                     None => made.extend(self.expand_item(&item, diags, depth + 1, item_dir.as_deref(), item_mod_dir.as_deref())),
                 },
                 ItemKind::Mod => {
-                    // An inline module a macro wrote is expanded like a written one.
-                    // A `mod name;` names a *file*: normally the parse phase loads it,
-                    // but a macro wrote this declaration after that phase ran, so it
-                    // is read here — beside the invocation (`dir/name.rs` or
+                    // A `mod name;` names a *file*: normally the parse phase loads
+                    // it, but a macro wrote this declaration after that phase ran, so
+                    // it is read here — beside the invocation (`dir/name.rs` or
                     // `dir/name/mod.rs`), which is `serde`'s `crate_root!` emitting
                     // `mod de;`.
+                    //
+                    // Its *items* are not expanded here: this arm runs inside
+                    // `expand_item` and the module is spliced back into the list the
+                    // caller walks, so `expand_items` reaches it once and expands it
+                    // there — with the module path, the module-entry mark and
+                    // `#[macro_use]` the walk carries. Expanding them here as well
+                    // walked every one of them twice and registered every macro the
+                    // module writes twice, which rustc refuses as `E0428` for an
+                    // exported one (`serde_core`'s `private::doc`, reached through
+                    // `crate_root!()`).
                     if matches!(&item.data, ItemData::Mod(module) if module.items.is_none()) {
                         let (module_name, has_path) = match &item.data {
                             ItemData::Mod(module) => (module.name.clone(), module.attrs.has("path")),
@@ -10559,27 +10565,6 @@ impl BuiltinExpansion {
                                 module.file = Some(path.display().to_string());
                                 module.items = Some(loaded);
                             }
-                        }
-                    }
-                    if let ItemData::Mod(tree) = &mut item.data {
-                        if let Some(nested) = &mut tree.items {
-                            // Two directories for the same reason as `expand_items`: a
-                            // module file's `mod name;` children resolve in
-                            // `module_dir_of`, its relative `include!` beside the file
-                            // itself; an inline module's items keep the walk's both.
-                            let (child_include, child_mod) = match &tree.file {
-                                Some(file) => (
-                                    std::path::Path::new(file).parent().map(std::path::Path::to_path_buf),
-                                    module_dir_of(std::path::Path::new(file)),
-                                ),
-                                None => (item_dir.clone(), item_mod_dir.clone()),
-                            };
-                            self.module.push(tree.name.clone());
-                            let entry = self.position;
-                            self.module_entry.push(entry);
-                            self.expand_items(nested, diags, depth + 1, child_include.as_deref(), child_mod.as_deref());
-                            self.module_entry.pop();
-                            self.module.pop();
                         }
                     }
                     made.push(item);

@@ -1347,7 +1347,9 @@ fn an_item_the_image_withholds_is_refused_by_its_shape() {
 /// cannot spell, and it used to be a hard `BUSTY002` for the whole dependent: five
 /// such names in `proc-macro2` stopped `quote` at its import line. The item is
 /// withheld instead, the writer's own policy, so a dependent that never names it
-/// builds.
+/// builds — and since a carried record's path keeps the floor module it names, a
+/// dependent that *does* name it now binds the type and builds too, answering rustc's
+/// bytes.
 ///
 /// **The dependent's own words are no longer the whole demand.** A crate that only
 /// *calls* a dependency's method never writes the type its signature names —
@@ -1373,10 +1375,18 @@ fn a_signature_an_image_spells_demands_the_module_that_carries_it() {
     let output = Command::new(dir.join("out").join("app")).output().expect("the program runs");
     assert_eq!(String::from_utf8_lossy(&output.stdout), "3\n");
 
-    let (code, stderr) = compile_dependent(&dir, "fn main() { println!(\"{:?}\", dep::order()); }\n");
-    assert_eq!(code, Some(0), "a dependent that names it builds: the image's spelling demands `cmp`:\n{stderr}");
+    // A dependent that names it now builds too: a carried record's path keeps the floor
+    // module it names, so `core::cmp::Ordering` is spellable in a crate that writes no
+    // `cmp` of its own — which is rustc's answer, and the bytes are the assertion rather
+    // than the exit code. A shape no crumb of the image can spell is still withheld by
+    // name; `an_item_the_image_withholds_is_refused_by_its_shape` pins that.
+    let (code, stderr) = compile_dependent(
+        &dir,
+        "fn main() { let a = dep::order(); println!(\"{:?} {}\", a, a == core::cmp::Ordering::Less); }\n",
+    );
+    assert_eq!(code, Some(0), "the answer's own type is spellable and the call builds:\n{stderr}");
     let output = Command::new(dir.join("out").join("app")).output().expect("the program runs");
-    assert_eq!(String::from_utf8_lossy(&output.stdout), "Less\n");
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "Less true\n", "rustc's bytes");
 
     let (code, stderr) = compile_dependent(
         &dir,
@@ -1541,6 +1551,94 @@ fn a_withheld_method_of_a_dependency_is_refused_by_name() {
     assert_eq!(code, Some(0), "a method the image carries still resolves:\n{stderr}");
     let output = Command::new(dir.join("out").join("app")).output().expect("the program runs");
     assert_eq!(String::from_utf8_lossy(&output.stdout), "7\n");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A **generic method of a carried trait impl**: `impl Extend<u8> for S` writes
+/// `extend<I: IntoIterator<Item = u8>>`. The impl crosses as a `trait-impl` record,
+/// so `S: Extend<u8>` holds and rustc resolves the call — and the method declares a
+/// type parameter of its own, so no `trait-method` row can name the body it runs.
+///
+/// Both spellings used to be `E0599`: `no method named `extend` found for struct
+/// `S`` and `no function or associated item named `extend` found`. That sentence
+/// sends a reader to check a name the dependency exports and the impl carries. This
+/// is `quote`'s first wall (`tokens.extend(…)` at `to_tokens.rs:275`, over
+/// `impl Extend<TokenTree> for TokenStream`).
+///
+/// The last half is the control that keeps the sentence honest: a name `Extend` does
+/// not declare is still rustc's `E0599`, because the trait is what the refusal names
+/// and `extnd` is not one of its methods.
+#[test]
+fn a_generic_trait_method_of_a_dependency_is_refused_by_name() {
+    let dir = scratch("generic-trait-method");
+    compile_dependency(
+        &dir,
+        "pub struct S(pub u8);\n\
+         impl core::iter::Extend<u8> for S {\n\
+             fn extend<I: IntoIterator<Item = u8>>(&mut self, it: I) { self.0 += it.into_iter().count() as u8; }\n\
+         }\n\
+         impl S { pub fn count(&self) -> u8 { self.0 } }\n",
+    );
+    let sentence = "a call to `extend` on struct `S`, which `dep` gives an `impl` of \
+                    the trait `core::iter::Extend`: that impl's body is the crate's own \
+                    and this build's metadata carries no row for its methods, so the \
+                    call across this crate boundary is not implemented in this build";
+    for (what, source) in [
+        ("a method call", "fn main() { let mut s = dep::S(1); s.extend(vec![1u8, 2u8]); }\n"),
+        ("a path call", "fn main() { let mut s = dep::S(1); dep::S::extend(&mut s, vec![1u8, 2u8]); }\n"),
+    ] {
+        let (code, stderr) = compile_dependent(&dir, source);
+        assert_ne!(code, Some(0), "{what} is not answerable across the boundary:\n{stderr}");
+        assert!(stderr.contains("error[BUSTY002]"), "{what} is a named refusal:\n{stderr}");
+        assert!(stderr.contains(sentence), "{what} names the method, the type, the trait and the crate:\n{stderr}");
+        assert!(!stderr.contains("no method named"), "{what} does not claim the method is missing:\n{stderr}");
+        assert!(
+            !stderr.contains("no function or associated item named"),
+            "{what} does not claim the associated item is missing:\n{stderr}"
+        );
+    }
+    let (code, stderr) = compile_dependent(&dir, "fn main() { let mut s = dep::S(1); s.extnd(vec![1u8]); }\n");
+    assert_ne!(code, Some(0), "a name `Extend` does not declare is still a refusal:\n{stderr}");
+    assert!(
+        stderr.contains("no method named `extnd` found for struct `S` in the current scope"),
+        "and it is rustc's own sentence, because the trait does not declare the name:\n{stderr}"
+    );
+    assert!(!stderr.contains("BUSTY002"), "with no mechanism named for it:\n{stderr}");
+    let (code, stderr) = compile_dependent(&dir, "fn main() { let mut s = dep::S(1); s.extend(vec![1u8, 2u8]); println!(\"{}\", s.count()); }\n");
+    assert_ne!(code, Some(0), "the wall is the call into the impl, not the method beside it:\n{stderr}");
+    let (code, stderr) = compile_dependent(&dir, "fn main() { let s = dep::S(1); println!(\"{}\", s.count()); }\n");
+    assert_eq!(code, Some(0), "a method the image carries still resolves:\n{stderr}");
+    let output = Command::new(dir.join("out").join("app")).output().expect("the program runs");
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "1\n");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A **generic free function**: `pub fn id<T>(x: T) -> T`. The image carried its
+/// signature with the parameter spelled `param:0`, which the reader rebuilt as a type
+/// variable, so `dep::id(3u8)` answered `E0308 mismatched types: expected {type
+/// parameter}, found u8` — a wrong sentence about a program rustc runs and prints `3`
+/// from, and one that names a type nobody wrote.
+///
+/// The function is `withheld` instead: this build emits no body for an instantiation
+/// it never made, so a call to one across the boundary is refused by the shape that
+/// stops it. The old sentence must stay gone, both halves of it.
+#[test]
+fn a_generic_free_function_of_a_dependency_is_refused_by_name() {
+    let dir = scratch("generic-free-fn");
+    compile_dependency(&dir, "pub fn id<T>(x: T) -> T { x }\npub fn three() -> u8 { 3 }\n");
+    let (code, stderr) = compile_dependent(&dir, "fn main() { println!(\"{}\", dep::id(3u8)); }\n");
+    assert_ne!(code, Some(0), "an uninstantiated generic has no body to link:\n{stderr}");
+    assert!(stderr.contains("error[BUSTY002]"), "it is a named refusal:\n{stderr}");
+    assert!(
+        stderr.contains("`dep` exports `id`, which is generic, and this build's metadata carries no generic items"),
+        "the refusal names the function, the crate and the shape:\n{stderr}"
+    );
+    assert!(!stderr.contains("mismatched types"), "not a type error about a program rustc runs:\n{stderr}");
+    assert!(!stderr.contains("{type parameter}"), "and no type parameter named as a type:\n{stderr}");
+    let (code, stderr) = compile_dependent(&dir, "fn main() { println!(\"{}\", dep::three()); }\n");
+    assert_eq!(code, Some(0), "the function beside it still crosses:\n{stderr}");
+    let output = Command::new(dir.join("out").join("app")).output().expect("the program runs");
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "3\n");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

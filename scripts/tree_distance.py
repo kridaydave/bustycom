@@ -29,7 +29,15 @@ build (measured while writing this script: rustc itself produced one
   ./scripts/tree_distance.py run                 # one JSON object on stdout
   ./scripts/tree_distance.py run --text          # the summary line and the crate table
   ./scripts/tree_distance.py run --reps 3        # three reference reps, spread reported
+  ./scripts/tree_distance.py run --attempt-reps 2 # attempt twice; refuse a count they disagree on
   ./scripts/tree_distance.py wrap LOG -- CMD...  # internal: the measured wrapper
+
+`--attempt-reps` is the determinism check `scripts/crate_census.py` gates on: each
+attempt gets a fresh copy of the tree, a fresh `CARGO_TARGET_DIR` and a fresh
+`TMPDIR`, and the `determinism` block records both counts and every crate whose
+status moved. When they disagree the run exits 2 and `--text` prints the
+disagreement instead of the summary line — a census whose rerun disagrees with
+itself has no number to publish, only a defect in the instrument to report.
 
 A count on its own is not comparable across shas. `summary.line` is the one line
 two runs are compared by -- `N of M compiled at <sha> with <flags> and bustc <md5>`
@@ -429,6 +437,12 @@ def build_arm(tag, compiler, tree, profile, jobs, timeout):
         "messages": messages,
         "invocations": invocations,
         "stderr_tail": stderr[-4000:],
+        # Where this arm built, named so a reader can see it was a directory this run
+        # created rather than a cache another tree left. `crate_census.py --check`
+        # reads these; an arm that built somewhere else has measured another tree's
+        # artifacts and its count is not this sha's.
+        "target": target,
+        "tmp": tmp,
     }
 
 
@@ -901,11 +915,35 @@ def run(args):
     reference_rows = classify(reference, names)
     reference_peaks = peaks(reference, names)
 
-    attempt = build_arm("bustc", os.path.abspath(bustc), tree, args.profile, args.jobs, args.timeout)
+    # The attempt, `--attempt-reps` times. A rerun at one sha is how a census proves
+    # the count is the tree's and not the instrument's: every rep gets its own tree
+    # copy, its own `CARGO_TARGET_DIR` and its own `TMPDIR` (`stage_tree` wipes the
+    # work directory between calls), so a rep that agrees did so from nothing.
+    attempt_reps = max(1, args.attempt_reps)
+    attempts = [
+        build_arm(
+            "bustc" if attempt_reps == 1 else "bustc-r%d" % rep,
+            os.path.abspath(bustc),
+            tree,
+            args.profile,
+            args.jobs,
+            args.timeout,
+        )
+        for rep in range(attempt_reps)
+    ]
+    attempt = attempts[0]
     attempt_rows = classify(
         attempt, names, argument_refusals(attempt, names, os.path.abspath(bustc), tree)
     )
     attempt_peaks = peaks(attempt, names)
+    # Only the *status* is compared: a rep that compiled a crate and reported the same
+    # wall in another sentence is the same field. The probes are not re-run per rep --
+    # they answer what classed a refusal, not whether the crate compiled.
+    rep_status = [
+        {package: row["status"] for package, row in (attempt_rows if index == 0
+                                                    else classify(arm, names)).items()}
+        for index, arm in enumerate(attempts)
+    ]
 
     packages = set(reference_rows) | set(attempt_rows)
     rows = {}
@@ -940,6 +978,26 @@ def run(args):
     }
     split = refusals([rows[p] for p in sorted(rows)])
     reachable = consumable({p: r for p, r in attempt_rows.items()}, nodes)
+
+    # A count is a number a person quotes, so it has to be a number the instrument
+    # reproduces. One rep cannot fail this; two can, and when they disagree the
+    # difference is in the instrument (a cached artifact, a shared target directory,
+    # a race) and not in the tree -- so no count is published.
+    differing = sorted(
+        package
+        for package in set().union(*rep_status)
+        if len({rep.get(package) for rep in rep_status}) > 1
+    )
+    determinism = {
+        "reps": attempt_reps,
+        "agree": not differing,
+        "counts": [sum(1 for status in rep.values() if status == "compiled") for rep in rep_status],
+        "differing": [
+            {"package": package, "statuses": [rep.get(package) for rep in rep_status]}
+            for package in differing
+        ],
+        "targets": [os.path.relpath(arm["target"], ROOT) for arm in attempts],
+    }
 
     ref_peak = max(reference_peaks.values()) if reference_peaks else None
     got_peak = max(attempt_peaks.values()) if attempt_peaks else None
@@ -1041,7 +1099,10 @@ def run(args):
             "timed_out": attempt["timed_out"],
             "wall_s": attempt["wall_s"],
             "crates_measured": len(attempt_rows),
+            "target": os.path.relpath(attempt["target"], ROOT),
+            "tmp": os.path.relpath(attempt["tmp"], ROOT),
         },
+        "determinism": determinism,
         "reference": {"exit": reference["exit"], "timed_out": reference["timed_out"],
                       "wall_s": reference["wall_s"]},
     }
@@ -1051,10 +1112,36 @@ def run(args):
         return result, 2
     if attempt["timed_out"]:
         return result, 3
+    if not determinism["agree"]:
+        # Broken instrument, not a broken tree: `--text` prints the disagreement
+        # instead of the summary line, so no count is published from this run.
+        result["error"] = (
+            "the attempt disagrees with itself across %d reps at one sha (%s)"
+            % (determinism["reps"],
+               ", ".join("%s %s" % (row["package"], "/".join(str(s) for s in row["statuses"]))
+                         for row in determinism["differing"])))
+        return result, 2
     return result, 0
 
 
 def text(result):
+    det = result.get("determinism") or {}
+    if det.get("reps", 1) > 1 and not det.get("agree", True):
+        # The one case where no count is published at all: two attempts at one sha
+        # disagree, so the number belongs to the instrument's mood and not to the
+        # tree. Saying which crates moved is the whole value of the run.
+        lines = [
+            "THE INSTRUMENT DISAGREES WITH ITSELF: %d attempts at one sha compiled %s"
+            % (det["reps"], " / ".join("%d crates" % count for count in det["counts"])),
+        ]
+        for row in det["differing"]:
+            lines.append("  %s: %s" % (row["package"], " then ".join(str(s) for s in row["statuses"])))
+        lines.append(
+            "No count is published from this run. Every rep gets a fresh tree, `CARGO_TARGET_DIR` "
+            "and `TMPDIR`, so a crate that moved between two reps of one sha is a defect in this "
+            "measurement or in the host, never a crate that changed."
+        )
+        return "\n".join(lines)
     lines = []
     summary = result["summary"]
     lines.append(summary["line"])
@@ -1152,6 +1239,12 @@ def main():
     runner.add_argument("--profile", default="release", choices=["dev", "release"])
     runner.add_argument("--jobs", type=int, default=1, help="cargo jobs; 1 keeps peak RSS comparable")
     runner.add_argument("--reps", type=int, default=1, help="reference reps, for a noise reading")
+    runner.add_argument(
+        "--attempt-reps",
+        type=int,
+        default=1,
+        help="attempt the tree this many times and refuse a count the reps disagree on",
+    )
     runner.add_argument("--timeout", type=int, default=1800)
     runner.add_argument("--text", action="store_true")
     runner.add_argument("--compact", action="store_true")
