@@ -65,6 +65,34 @@ def run(*args):
 
 
 class SliceBlockTest(unittest.TestCase):
+    def test_the_clock_columns_appear_only_when_the_artifact_has_them(self):
+        """A column of dashes is a table claiming a reading it does not have.
+
+        The stamp artifacts committed today were written before the driver recorded a
+        clock (`us` from the run's start, `dur_us` since the previous boundary), so the
+        rendered block is byte-identical to what it was: adding the columns
+        unconditionally would publish eleven rows of `—` under a heading that says
+        microseconds. One stamp carrying a clock turns them on for all of them, which is
+        what a re-measure does.
+        """
+        artifact = json.load(open(ARTIFACT))
+        subject = next(s for s in compiler_slice.SUBJECTS if s.artifact.endswith("phase-stamps.json"))
+        plain = compiler_slice.render(subject, artifact)
+        self.assertNotIn("us (dur_us)", plain)
+        self.assertFalse(any("dur_us" in stamp for stamp in artifact["stamps"]))
+
+        timed = json.loads(json.dumps(artifact))
+        for index, stamp in enumerate(timed["stamps"]):
+            stamp["us"] = index * 3000
+            stamp["dur_us"] = 3000
+        block = compiler_slice.render(subject, timed)
+        self.assertIn("| phase | us (dur_us) | VmHWM (kB) |", block)
+        self.assertIn("| %s | 0 (3000) | %d |" % (timed["stamps"][0]["phase"],
+                                                  timed["stamps"][0]["vm_hwm_kb"]), block)
+        self.assertIn("taken around the boundary's own readings", block)
+        for stamp in timed["stamps"]:
+            self.assertIn("| %s | %d (3000) | " % (stamp["phase"], stamp["us"]), block)
+
     def test_the_page_rederives_from_the_artifact(self):
         result = run("--check")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
