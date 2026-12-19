@@ -1,0 +1,13 @@
+[package]
+name = "cross_crate_macro_reexported"
+version = "0.0.0"
+edition = "2021"
+
+[[bin]]
+name = "cross_crate_macro_reexported"
+path = "main.rs"
+
+[dependencies]
+mid = { path = "mid" }
+
+[workspace]

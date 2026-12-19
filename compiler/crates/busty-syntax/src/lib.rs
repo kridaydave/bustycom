@@ -10154,12 +10154,26 @@ impl BuiltinExpansion {
     }
 
     /// The refusal for an item-position invocation written as a path: which of the
-    /// two things the path could name is missing, in the path's own words.
+    /// things the path could name is missing, in the path's own words.
+    ///
+    /// A name absent from a set this build holds — this crate's exported root, or a
+    /// crate whose `--extern` image it read — is rustc's `E0433`: the program is
+    /// wrong and the import is what to fix. A path this build cannot resolve for its
+    /// own reasons stays `BUSTY002`, which is the honest "wait for us".
     fn no_path_definition(&self, name: &str, span: Span, diags: &mut Diags) {
         let segments: Vec<&str> = name.split("::").filter(|segment| !segment.is_empty()).collect();
-        let message = match segments.as_slice() {
-            [krate, last] if matches!(*krate, "crate" | "self" | "super") => format!(
-                "cannot find macro `{last}!` by the path `{name}!`: a path reaches a macro at a crate's root, this one names a module of this crate, and the macro it names is not one this module chain writes"
+        let (code, message) = match segments.as_slice() {
+            [krate, last] if *krate == "crate" => (
+                busty_diag::Code::RESOLVE_FAILED,
+                format!(
+                    "cannot find macro `{last}!` in this crate's root: a path reaches only a macro `#[macro_export]` put there, and this crate writes none of that name"
+                ),
+            ),
+            [krate, last] if matches!(*krate, "self" | "super") => (
+                busty_diag::Code::UNSUPPORTED,
+                format!(
+                    "cannot find macro `{last}!` by the path `{name}!`: a path reaches a macro at a crate's root, this one names a module of this crate, and the macro it names is not one this module chain writes"
+                ),
             ),
             [krate, last] => match self.foreign.iter().find(|(name, _)| name == krate) {
                 Some((_, macros)) => {
@@ -10169,13 +10183,22 @@ impl BuiltinExpansion {
                         true => "it exports no macro at all".to_owned(),
                         false => format!("the macros it exports are {}", exported.iter().map(|name| format!("`{name}!`")).collect::<Vec<_>>().join(", ")),
                     };
-                    format!("crate `{krate}` exports no macro `{last}!` in the metadata image this build read, and {carries}")
+                    (
+                        busty_diag::Code::UNSUPPORTED,
+                        format!("crate `{krate}` exports no macro `{last}!` in the metadata image this build read, and {carries}: a re-export `{krate}` made of another crate's macro leaves no record here, so a name missing from it cannot be proved absent"),
+                    )
                 }
-                None => format!("the path `{name}!` names no macro this build can expand: `{krate}` is not a crate this build was given with `--extern`, and only a path through one reaches a dependency's macro"),
+                None => (
+                    busty_diag::Code::UNSUPPORTED,
+                    format!("the path `{name}!` names no macro this build can expand: `{krate}` is not a crate this build was given with `--extern`, and only a path through one reaches a dependency's macro"),
+                ),
             },
-            _ => format!("the path `{name}!` names no macro this build can expand: an exported macro is reachable at its crate's root and nowhere below it"),
+            _ => (
+                busty_diag::Code::UNSUPPORTED,
+                format!("the path `{name}!` names no macro this build can expand: an exported macro is reachable at its crate's root and nowhere below it"),
+            ),
         };
-        diags.error(busty_diag::Code::UNSUPPORTED, span, message);
+        diags.error(code, span, message);
     }
 
     /// The macro named `name` that `#[macro_export]` put in the crate root, for a
@@ -11212,6 +11235,34 @@ impl BuiltinExpansion {
                                 keep(ExprKind::Unsupported(kind_name(&expr.kind)))
                             }
                         };
+                    }
+                    // A name missing from that set is **not** rustc's `E0433`: a
+                    // crate's namespace at a path is its `#[macro_export]` set *and*
+                    // whatever it re-exported, and the image leaves no record for a
+                    // macro re-exported out of another crate (`pub use inner::m;`
+                    // writes nothing), so this build cannot prove the name is absent.
+                    // `mid::m!()` for exactly that shape is a program rustc builds and
+                    // runs, which the corpus pins as `cross_crate_macro_reexported`.
+                    // Declining is the true answer; the sentence says why, rather than
+                    // naming a path this build never read.
+                    if let Some((_, macros)) = self.foreign.iter().find(|(name, _)| *name == path[0]) {
+                        let mut exported: Vec<&str> = macros.iter().map(|def| def.name.as_str()).collect();
+                        exported.sort_unstable();
+                        let carries = match exported.is_empty() {
+                            true => "it carries none".to_owned(),
+                            false => format!("it carries {}", exported.iter().map(|name| format!("`{name}!`")).collect::<Vec<_>>().join(", ")),
+                        };
+                        diags.error(
+                            busty_diag::Code::UNSUPPORTED,
+                            expr.span,
+                            format!(
+                                "`{name}!` through crate `{krate}` is not expanded in this build: that crate's metadata image carries the macros it `#[macro_export]`ed ({carries}) and no record of a macro it re-exported from another crate, so a name missing from it cannot be proved absent",
+                                name = path[1],
+                                krate = path[0]
+                            ),
+                        );
+                        *failed = true;
+                        return keep(ExprKind::Unsupported(kind_name(&expr.kind)));
                     }
                 }
                 if !leading_colon && path.len() == 1 {
