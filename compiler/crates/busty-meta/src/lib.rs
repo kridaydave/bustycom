@@ -926,6 +926,18 @@ pub struct MetaReexport {
     pub target: String,
 }
 
+/// A public re-export of a **whole crate root**: `pub use quote;` gives the
+/// dependency's root the path `quote` in this crate's surface, and a dependent
+/// that was handed `quote` resolves `dep::quote::Item` to that same crate rather
+/// than to a module of `dep`'s own. The record carries the crate's name because
+/// that is the only thing a dependent can resolve it by: the root is not a module
+/// this image publishes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MetaReexportCrate {
+    pub path: String,
+    pub krate: String,
+}
+
 /// One dependency's decoded index: the items, types and impls a crate may refer
 /// to, resolved lazily by name path.
 #[derive(Default, Debug, PartialEq, Eq)]
@@ -958,6 +970,9 @@ pub struct MetaIndex {
     /// with their arms' token text.
     pub macros: Vec<MetaMacro>,
     pub reexports: Vec<MetaReexport>,
+    /// The whole crate roots this crate re-exported, by the path the `pub use`
+    /// gave each: `pub use quote;` makes `quote` a path in this crate's surface.
+    pub reexport_crates: Vec<MetaReexportCrate>,
     /// The file names of the archives *this* crate was linked against, by base
     /// name. A dependent's link line needs them: cargo passes only the direct
     /// dependencies as `--extern`, and rustc gets the rest from the image.
@@ -1346,6 +1361,13 @@ pub fn write_meta(index: &MetaIndex) -> Vec<u8> {
         out.push_str(&item.target);
         out.push('\n');
     }
+    for item in &index.reexport_crates {
+        out.push_str("reexport-crate\t");
+        out.push_str(&item.path);
+        out.push('\t');
+        out.push_str(&item.krate);
+        out.push('\n');
+    }
     out.into_bytes()
 }
 
@@ -1585,6 +1607,11 @@ pub fn read_meta(bytes: &[u8]) -> Result<MetaIndex, MetaError> {
                 let path = parts.next().ok_or_else(|| MetaError::Record(line.to_owned()))?;
                 let target = parts.next().ok_or_else(|| MetaError::Record(line.to_owned()))?;
                 index.reexports.push(MetaReexport { path: path.to_owned(), target: target.to_owned() });
+            }
+            Some("reexport-crate") => {
+                let path = parts.next().ok_or_else(|| MetaError::Record(line.to_owned()))?;
+                let krate = parts.next().ok_or_else(|| MetaError::Record(line.to_owned()))?;
+                index.reexport_crates.push(MetaReexportCrate { path: path.to_owned(), krate: krate.to_owned() });
             }
             Some(kind @ ("struct" | "enum" | "union")) => {
                 let path = parts.next().ok_or_else(|| MetaError::Record(line.to_owned()))?;

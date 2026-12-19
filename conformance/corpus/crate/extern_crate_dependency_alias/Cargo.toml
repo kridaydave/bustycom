@@ -1,0 +1,13 @@
+[package]
+name = "extern_crate_dependency_alias"
+version = "0.0.0"
+edition = "2024"
+
+[[bin]]
+name = "extern_crate_dependency_alias"
+path = "main.rs"
+
+[dependencies]
+helper = { path = "helper" }
+
+[workspace]

@@ -183,8 +183,11 @@ pub enum ItemData {
     Union(StructTree),
     /// `extern crate name;`, with the name it binds in this crate: `krate` is the
     /// crate named, `bind` the name a `use` reaches it through (the same, unless
-    /// the item writes `extern crate name as alias;`).
-    ExternCrate { krate: String, bind: String },
+    /// the item writes `extern crate name as alias;`). `krate` is `self` for the
+    /// item that names the crate being compiled, which rustc accepts only with a
+    /// rename. `vis` is the item's own, because the name it binds is an item of the
+    /// declaring module: `mod m { extern crate std as s; }` is `E0603` outside it.
+    ExternCrate { krate: String, bind: String, vis: Vis },
     /// Every other item: one row in the store, refused by name if a body needs it.
     Other,
 }
@@ -6299,7 +6302,7 @@ fn item_tree_spans<S: SpanSource>(item: &syn::Item, spans: &S, file: FileId, cfg
             syn::Item::ExternCrate(extern_crate) => {
                 let krate = extern_crate.ident.to_string();
                 let bind = extern_crate.rename.as_ref().map(|(_, alias)| alias.to_string()).unwrap_or_else(|| krate.clone());
-                ItemData::ExternCrate { krate, bind }
+                ItemData::ExternCrate { krate, bind, vis: vis_of(&extern_crate.vis) }
             }
             _ => ItemData::Other,
         },
@@ -10090,7 +10093,7 @@ impl BuiltinExpansion {
         for item in items {
             match item.kind {
                 ItemKind::ExternCrate => {
-                    let ItemData::ExternCrate { krate, bind } = &item.data else { continue };
+                    let ItemData::ExternCrate { krate, bind, .. } = &item.data else { continue };
                     if bind != krate
                         && !self.crate_aliases.iter().any(|(bound, _)| bound == bind)
                     {
