@@ -302,6 +302,10 @@ tree against it.**
 ./scripts/crate_census.py --mutate --text      # every rule proved to fail on its own mutation
 ```
 
+`--write` is the derive writer's (`scripts/derive_publish.py`, `.github/workflows/derive.yml`)
+and nobody else's: it reads the census artifact the landing's own push uploaded. A person
+running it by hand is reproducing a raise, not deciding one.
+
 ### The floor
 
 `distance/floor.json` is `compiled` and the `crate version` names it is the count of, and
@@ -316,6 +320,14 @@ a run. `--check` with no artifact is a branch's half and reads no compiler at al
 branch's floor against master's through `git show`, refusing a lower count or a name that
 left the list, by name. That is the whole of the floor a pull request can pay for; a census
 is 22 crates twice and it belongs on master.
+
+**The raise is the writer's, from the trunk's own census.** `census` publishes the per-crate
+table for every master push, and the derive writer reads that artifact and raises the floor
+from it (`scripts/crate_census.py --write --as-writer`) — no second 22-crate build, and the
+number keeps its provenance because the floor records the artifact's sha and bustc md5. A
+landing with no artifact is a skip with a sentence, never a number. The lane itself never
+fails a landing for slack: a crate that starts compiling must not redden the trunk, and a
+floor a person has to raise by hand is a floor that lags.
 
 **A crate that leaves the compiled set fails by name**, with the status and the wall it
 stopped at rather than a total that moved:
