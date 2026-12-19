@@ -199,6 +199,24 @@ class CacheKeyWiringTest(unittest.TestCase):
                       "cannot print it")
         self.assertIn('wall=(--wall "$BUSTY_BUILD_WALL")', workflow,
                       "the wall is not passed on to `build_manifest.py write`")
+        # Every step that writes a manifest in the same breath as it compiles a binary has
+        # to record what that compile cost — `selftest`, `memory` and `distance` build their
+        # own binaries now, and the required check is the lane whose red a warm tree used to
+        # explain. A manifest written without a wall there is the instrument missing exactly
+        # where it is needed.
+        misses = []
+        at = 0
+        while True:
+            at = workflow.find("build_manifest.py write", at + 1)
+            if at < 0:
+                break
+            call = workflow[at:at + 400]
+            line = workflow.rfind("\n", 0, at)
+            step = workflow[max(0, line - 2000):at]
+            if "cargo build" in step.split("- name:")[-1] and "wall" not in call:
+                misses.append(step.split("- name:")[-1].splitlines()[0].strip())
+        self.assertFalse(misses, "these steps compile a binary and write a manifest with no wall "
+                                 "recorded: %s" % ", ".join(misses))
         self.assertIn('echo "wall_s=$wall" >> "$GITHUB_OUTPUT"', workflow,
                       "the compile step measures no wall for the manifest to carry")
         lanes = read(os.path.join(ROOT, "scripts", "gate_lanes.sh"))
