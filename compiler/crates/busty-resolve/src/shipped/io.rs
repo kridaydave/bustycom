@@ -12,6 +12,20 @@ pub(super) const AREA: Area = Area {
             "take",
         ]),
         TraitRow::members("Seek").provides(&["rewind", "seek_relative", "stream_len", "stream_position"]),
+        // `BufRead`'s two required methods are declared in the spliced source; the
+        // rest are rustc's provided ones, which a call site may name. rustc's
+        // supertrait `Read` is declared with it, so an impl of `BufRead` alone is
+        // still refused the way rustc refuses it.
+        TraitRow::members("BufRead").provides(&[
+            "consume",
+            "fill_buf",
+            "has_data_left",
+            "lines",
+            "read_line",
+            "read_until",
+            "skip_until",
+            "split",
+        ]),
         // `core::fmt::Write` and `std::io::Write` carry the same name and a name
         // either one declares is allowed, so the row is their union: `write_fmt`
         // is both libraries' member.

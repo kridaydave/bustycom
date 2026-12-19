@@ -1,0 +1,10 @@
+[package]
+name = "use_binds_the_module_through_an_alias"
+version = "0.0.0"
+edition = "2024"
+[[bin]]
+name = "use_binds_the_module_through_an_alias"
+path = "main.rs"
+[dependencies]
+helper = { path = "helper" }
+[workspace]

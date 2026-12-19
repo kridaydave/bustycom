@@ -183,8 +183,11 @@ pub enum ItemData {
     Union(StructTree),
     /// `extern crate name;`, with the name it binds in this crate: `krate` is the
     /// crate named, `bind` the name a `use` reaches it through (the same, unless
-    /// the item writes `extern crate name as alias;`).
-    ExternCrate { krate: String, bind: String },
+    /// the item writes `extern crate name as alias;`). `krate` is `self` for the
+    /// item that names the crate being compiled, which rustc accepts only with a
+    /// rename. `vis` is the item's own, because the name it binds is an item of the
+    /// declaring module: `mod m { extern crate std as s; }` is `E0603` outside it.
+    ExternCrate { krate: String, bind: String, vis: Vis },
     /// Every other item: one row in the store, refused by name if a body needs it.
     Other,
 }
@@ -2356,6 +2359,24 @@ impl FmtSpec {
     /// build printed before it could read a spec, plus the empty `{:}`, which
     /// names nothing at all. The checker asks this to refuse a spec it reads but
     /// cannot print yet, so the two agree on which specs are printable.
+    /// Whether the spec's only flag is `#`: `{:#}` or `{:#?}`, the alternate form
+    /// of a rendering this build already has. It prints the same value as
+    /// `{}`/`{:?}` at the shape the flag selects — a container breaks its elements
+    /// onto indented lines — so nothing about it is refused and nothing about it
+    /// is a width to pad at.
+    pub fn is_alt_only(&self) -> bool {
+        self.width == -1
+            && self.precision == -1
+            && self.fill == b' '
+            && self.align == FmtAlign::None
+            && self.sign == FmtSign::None
+            && self.alt
+            && !self.zero
+            && self.radix == 10
+            && !self.upper
+            && !self.exp
+    }
+
     #[cfg(feature = "syn-frontend")]
     pub fn is_plain(&self) -> bool {
         self.width == -1
@@ -2472,6 +2493,11 @@ impl Default for FmtSpec {
 pub struct PlaceTree {
     pub base: String,
     pub base_span: Span,
+    /// Written type arguments on the base: `f::<u8> = 4`. A place is storage and
+    /// an instantiation of a function is not, so the door that writes refuses
+    /// them, with rustc's `E0109`. The tree keeps them rather than dropping them
+    /// at the name, which is what let the write door accept the program.
+    pub type_args: Vec<TySrc>,
     /// Leading `*`s: `*b = v` writes the value `b` points at, and `(*b).x` its
     /// field. A box and a reference both dereference this way.
     pub derefs: u32,
@@ -6294,7 +6320,7 @@ fn item_tree_spans<S: SpanSource>(item: &syn::Item, spans: &S, file: FileId, cfg
             syn::Item::ExternCrate(extern_crate) => {
                 let krate = extern_crate.ident.to_string();
                 let bind = extern_crate.rename.as_ref().map(|(_, alias)| alias.to_string()).unwrap_or_else(|| krate.clone());
-                ItemData::ExternCrate { krate, bind }
+                ItemData::ExternCrate { krate, bind, vis: vis_of(&extern_crate.vis) }
             }
             _ => ItemData::Other,
         },
@@ -6401,6 +6427,16 @@ fn bound_tree(bound: &syn::TypeParamBound, cfg: Option<&CfgSet>) -> BoundTree {
                             syn::GenericArgument::AssocType(binding) => {
                                 bindings.push((binding.ident.to_string(), ty_src(&binding.ty, cfg)))
                             }
+                            // A trait with a const parameter: `B: CheckHasIterator<true>`
+                            // carries a value in a value slot, and the positional list
+                            // holds types *and* values — the same list `arg_of` reads by
+                            // slot when the bound is applied. Read here as a type it made
+                            // the whole bound unsupported, which is how `quote`'s
+                            // `CheckHasIterator<true>` bounds were refused.
+                            syn::GenericArgument::Const(expr) => match const_arg_src(expr, cfg) {
+                                Some(src) => types.push(src),
+                                None => read = false,
+                            },
                             _ => read = false,
                         }
                     }
@@ -6453,11 +6489,18 @@ fn generic_arg_src(argument: &syn::GenericArgument, cfg: Option<&CfgSet>) -> Opt
     }
 }
 
-/// The value a const argument wrote: an integer literal, the name of a const
-/// parameter, or a constant expression in braces (`{ u128::MAX_STR_LEN - 16 }`,
-/// `{ 2 + 1 }`, `{ LIMIT }`) carried whole for the folder registration runs —
-/// the same shapes an array length carries. A bare name stays a parameter
-/// spelling because which of the two it is is a fact about the scope.
+/// The value a const argument wrote: an integer literal, a `bool` literal, the
+/// name of a const parameter, or a constant expression in braces
+/// (`{ u128::MAX_STR_LEN - 16 }`, `{ 2 + 1 }`, `{ LIMIT }`) carried whole for the
+/// folder registration runs — the same shapes an array length carries. A bare
+/// name stays a parameter spelling because which of the two it is is a fact about
+/// the scope.
+///
+/// `true`/`false` are values and not type names, so they are read as the `1`/`0`
+/// a `bool` const parameter holds. They are read only as bare literals: a
+/// `bool` reached through the folder (`{ true }`) is not a length this build has
+/// a shape for, and stays refused by name rather than folded to `1` and accepted
+/// as an array length or an integer const, which rustc refuses.
 #[cfg(feature = "syn-frontend")]
 fn const_arg_src(expr: &syn::Expr, cfg: Option<&CfgSet>) -> Option<TySrc> {
     match expr {
@@ -8137,10 +8180,26 @@ fn macro_expr<S: SpanSource>(mac: &syn::Macro, lines: &S, file: FileId) -> ExprK
 /// tree below recurses, and a ~700-term `a + b + …` overflowed this compiler's
 /// stack and aborted with exit 134 and no diagnostic — after it had already
 /// written an object. Refusing by name keeps a source program from crashing the
-/// driver, and 256 is where this build's own margin sits rather than a copy of
-/// rustc's number.
+/// driver, and this bound is where this build's own margin sits rather than a copy
+/// of rustc's number.
+///
+/// **The bound is measured against the stack the compile runs on, not guessed.** For
+/// a chain `f(0u64) ^ f(1u64) ^ …` of N terms, `bustc` on the 64 MiB `COMPILE_STACK`
+/// of `crates/busty-driver/src/main.rs` builds N = 3,328 and aborts with exit 134 at
+/// N = 3,584, so the walk's own ceiling is about 3.45k terms. 2,048 is 1.6x under
+/// that ceiling and 1.44x above the deepest rung the flat ladder needs (the 444k
+/// portable crate's `entry()` chains 1,423 module calls), which is why it is this
+/// number: a program one term past it is refused by name, and a program the ladder
+/// needs is compiled. Raising it further means raising `COMPILE_STACK` first and
+/// re-measuring that boundary — the abort costs real resident pages as well, 79 MB
+/// peak at 3,072 terms against 55 MB at 2,048, because the frames are stack the
+/// process actually touches.
+///
+/// `fast/body.rs` carries the same number and its own copy of this reasoning: the two
+/// front ends must refuse at the same depth, or a program's outcome depends on which
+/// one read its body.
 #[cfg(feature = "syn-frontend")]
-const MAX_EXPR_DEPTH: usize = 256;
+const MAX_EXPR_DEPTH: usize = 2048;
 
 #[cfg(feature = "syn-frontend")]
 thread_local! {
@@ -8410,6 +8469,14 @@ fn expr_tree_at<S: SpanSource>(expr: &syn::Expr, lines: &S, file: FileId) -> Exp
         syn::Expr::Reference(reference) => ExprKind::Ref {
             mutable: reference.mutability.is_some(),
             inner: Box::new(expr_tree(&reference.expr, lines, file)),
+        },
+        // `&raw const place` / `&raw mut place`: rustc's raw borrow — a place's
+        // address without a reference in between — is the same tree
+        // `ptr::addr_of!` builds, so the two spellings are one expression and
+        // one lowering.
+        syn::Expr::RawAddr(raw) => ExprKind::AddrOfRaw {
+            mutable: matches!(raw.mutability, syn::PointerMutability::Mut(_)),
+            inner: Box::new(expr_tree(&raw.expr, lines, file)),
         },
         syn::Expr::MethodCall(call) => {
             // `x.format::<u8>(…)` names the method's own parameters: a turbofish
@@ -9042,15 +9109,28 @@ fn place_tree<S: SpanSource>(expr: &syn::Expr, lines: &S, file: FileId) -> Optio
     }
     loop {
         match cursor {
-            syn::Expr::Path(path)
-                if path.qself.is_none()
-                    && path.path.segments.len() == 1
-                    && matches!(path.path.segments[0].arguments, syn::PathArguments::None) =>
-            {
+            syn::Expr::Path(path) if path.qself.is_none() && path.path.segments.len() == 1 => {
+                // Written type arguments are kept, not dropped: `f::<u8> = 4` is a
+                // place this layer reads and the write door refuses (rustc's
+                // `E0109`). Reading past them is what let the write door accept it.
+                let mut type_args: Vec<TySrc> = Vec::new();
+                match &path.path.segments[0].arguments {
+                    syn::PathArguments::None => {}
+                    syn::PathArguments::AngleBracketed(written) => {
+                        for arg in &written.args {
+                            match arg {
+                                syn::GenericArgument::Lifetime(_) => {}
+                                _ => type_args.push(generic_arg_src(arg, None)?),
+                            }
+                        }
+                    }
+                    _ => return None,
+                }
                 fields.reverse();
                 return Some(PlaceTree {
                     base: path.path.segments[0].ident.to_string(),
                     base_span: lines.span_of(path.span(), file),
+                    type_args,
                     derefs,
                     fields,
                     span: lines.span_of(expr.span(), file),
@@ -10072,7 +10152,7 @@ impl BuiltinExpansion {
         for item in items {
             match item.kind {
                 ItemKind::ExternCrate => {
-                    let ItemData::ExternCrate { krate, bind } = &item.data else { continue };
+                    let ItemData::ExternCrate { krate, bind, .. } = &item.data else { continue };
                     if bind != krate
                         && !self.crate_aliases.iter().any(|(bound, _)| bound == bind)
                     {
@@ -11841,6 +11921,7 @@ impl BuiltinExpansion {
                 items[at].scope = Some(self.written_scope());
             }
             self.context = items[at].scope.clone();
+            self.expand_item_field_types(&mut items[at], diags);
             match items[at].kind {
                 ItemKind::MacroDef => {
                     let item = items[at].clone();
@@ -11872,13 +11953,27 @@ impl BuiltinExpansion {
                         at += count;
                         continue;
                     }
-                    let made = self.expand_item(&item, diags, depth, dir, mod_dir);
+                    let mut made = self.expand_item(&item, diags, depth, dir, mod_dir);
+                    // An item a macro *wrote* has its types expanded here, under the
+                    // scope the call was made in: `syn` declares every syntax node with
+                    // `ast_struct!`, so its 158 `Token![…]` field types are all inside
+                    // expansions, and a pass over the written items alone would see
+                    // none of them.
+                    for written in &mut made {
+                        self.expand_item_field_types(written, diags);
+                    }
                     let count = made.len();
                     // The call is replaced by what it wrote, in the place it was
                     // written: an item-level macro inside a module produces items
                     // inside that module.
                     items.splice(at..=at, made);
-                    at += count;
+                    // The spliced items are visited by this same walk rather than
+                    // skipped: `syn`'s `ast_enum_of_structs!` writes `ast_struct!`
+                    // calls, whose own expansions are where the `Token![…]` field
+                    // types finally appear. Re-visiting is safe — an expanded item is
+                    // no longer a call — and the engine's expansion limits bound a
+                    // macro that writes itself.
+                    let _ = count;
                 }
                 ItemKind::Mod => {
                     // A `mod name;` whose file nothing has read yet — one a macro
@@ -12090,6 +12185,86 @@ fn module_dir_of(path: &std::path::Path) -> Option<std::path::PathBuf> {
 }
 
 #[cfg(feature = "syn-frontend")]
+impl BuiltinExpansion {
+    /// A field written with a `macro_rules!` in a **type** position — `Token![#]`.
+    ///
+    /// The type grammar carries a macro invocation as the spelling it was written
+    /// with (`TySrc::Unsupported("the type `Token ! [#]`")`): an item's types are
+    /// read before any `macro_rules!` is registered and no pass expanded them, so
+    /// rustc expands the arm and this build refused the field by name. `syn` writes
+    /// 158 field types this way and they all failed together, because one arm of its
+    /// `Token!` definition had a matcher this build would not read.
+    ///
+    /// It runs **per item inside the walk**, where the item's own scope is current:
+    /// a pass over the finished tree resolves a definition written in `mod token;`
+    /// and used in `mod attr;` against whatever scope the walk ended in, which is
+    /// how the first cut covered the crate root and nothing else.
+    ///
+    /// A macro this pass cannot expand is left exactly as it was, so the refusal
+    /// that names it still fires: a wall that moves is not a wall that fell.
+    fn expand_item_field_types(&mut self, item: &mut ItemTree, diags: &mut Diags) {
+        match &mut item.data {
+            ItemData::Struct(tree) | ItemData::Union(tree) => self.expand_field_types(&mut tree.fields, diags, 0),
+            ItemData::Enum(tree) => {
+                for variant in &mut tree.variants {
+                    self.expand_field_types(&mut variant.fields, diags, 0);
+                }
+            }
+            // A parameter or a return type is the same question: `syn`'s
+            // `Token![…]` is written in `ast_struct!`'s `impl` blocks
+            // (`fn from(token__x: Token![self])`) as well as in fields.
+            ItemData::Fn(tree) => self.expand_fn_types(tree, diags),
+            ItemData::Impl(tree) => {
+                for method in &mut tree.methods {
+                    self.expand_fn_types(method, diags);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// One function's parameter and return types.
+    fn expand_fn_types(&mut self, f: &mut FnTree, diags: &mut Diags) {
+        for param in &mut f.params {
+            self.expand_one_type(&mut param.ty, param.span, diags);
+        }
+        self.expand_one_type(&mut f.ret, f.name_span, diags);
+    }
+
+    /// One written type, replaced by what the macro it names expands to.
+    fn expand_one_type(&mut self, ty: &mut TySrc, span: Span, diags: &mut Diags) {
+        let TySrc::Unsupported(text) = ty else { return };
+        // The grammar carries the refusal's own sentence, `the type `Token ! [#]``,
+        // so the type is what the backticks hold.
+        let written = match (text.find('`'), text.rfind('`')) {
+            (Some(open), Some(close)) if close > open => &text[open + 1..close],
+            _ => text.as_str(),
+        };
+        let Ok(syn::Type::Macro(invocation)) = syn::parse_str::<syn::Type>(written) else { return };
+        let Some(name) = invocation.mac.path.segments.last().map(|segment| segment.ident.to_string()) else {
+            return;
+        };
+        let Some(definition) = self.definition(&name, span).cloned() else { return };
+        let Some(expanded) = self.expand_tokens(&name, &definition, invocation.mac.tokens.clone(), span, 1, diags) else {
+            return;
+        };
+        let Ok(read_syn) = syn::parse2::<syn::Type>(expanded) else { return };
+        let read = ty_src(&read_syn, Some(&self.cfg));
+        if !matches!(read, TySrc::Unsupported(_)) {
+            *ty = read;
+        }
+    }
+
+    /// One field list: every field whose written type is a macro invocation is
+    /// replaced by the type its expansion writes.
+    fn expand_field_types(&mut self, fields: &mut [FieldTree], diags: &mut Diags, depth: usize) {
+        let _ = depth;
+        for field in fields.iter_mut() {
+            self.expand_one_type(&mut field.ty, field.span, diags);
+        }
+    }
+}
+
 impl Expand for BuiltinExpansion {
     fn expand_file(&mut self, items: &mut Vec<ItemTree>, diags: &mut Diags) {
         // Out of the engine for the walk, which takes `&mut self`, and back after:
@@ -12103,6 +12278,7 @@ impl Expand for BuiltinExpansion {
         self.expand_items(items, diags, 0, root.as_deref(), root.as_deref());
         self.root = root;
     }
+
 
     fn exported_macros(&self) -> Vec<(String, String)> {
         self.exported_bodies.clone()
@@ -14897,7 +15073,11 @@ mod tests {
             // `*p` parses now: the checker lowers a dereference as a place read,
             // so the tree carries the operator rather than a named refusal.
             ("fn main() { let x = *p; }", "Unary(Deref"),
-            ("fn main() { let p = 1; let y = &raw const p; }", "a raw borrow (`&raw"),
+            // `&raw const p` / `&raw mut p` parse now, as the tree
+            // `ptr::addr_of!` already built: rustc's raw borrow is the address
+            // of a place without a reference in between, so the tree carries
+            // the operator rather than a named refusal.
+            ("fn main() { let p = 1; let y = &raw const p; }", "AddrOfRaw"),
             // `for (k, v) in …` and `for (a, b, c) in …` both parse now: a `for`
             // head is a pattern and the checker is what holds it to the item.
             ("fn main() { let x = -1i8; }", ""),

@@ -1,0 +1,13 @@
+[package]
+name = "pub_use_a_crate_as_another_name"
+version = "0.0.0"
+edition = "2024"
+
+[[bin]]
+name = "pub_use_a_crate_as_another_name"
+path = "main.rs"
+
+[dependencies]
+mid = { path = "mid" }
+
+[workspace]

@@ -21,6 +21,12 @@
 //! that adds the retention, in the run's own artifact, rather than a year later in
 //! a profile.
 //!
+//! Each boundary also carries a clock: `us`, microseconds since the run started,
+//! and `dur_us`, the microseconds since the boundary before it. The memory columns
+//! answer what a phase holds; without these two, no artifact in the repo answered
+//! what a phase *cost*, and a wall regression had to be bisected from outside the
+//! compiler.
+//!
 //! What the stamps are *not* is a monotone series. `VmHWM` reads as a high-water
 //! mark, but the kernel lowers it when reclaim runs (`reset_mm_hiwater_rss`), so a
 //! reading can come in under the one before it — this test caught exactly that on
@@ -1409,13 +1415,27 @@ pub fn fill(&self) -> char {
 ' '
 }
 /// Whether the `#` flag was written, as a `Display`/`Debug` body reads
-/// it: `anstyle`'s `Style` picks its reset form under `{:#}`. Like
-/// `width`, `align` and `fill` above, this build does not carry a
-/// placeholder's flags down to the sink, so the flag an impl asks about
-/// here always reads `false` — the same named divergence, where a value's
-/// own `fmt` cannot see the spec it was written under.
+/// it: `anstyle`'s `Style` picks its reset form under `{:#}`, and a
+/// derived `Debug` breaks its fields onto indented lines. The flag is
+/// the argument's own: the printer sets it from the placeholder's spec
+/// before the argument's bytes, so the impl a value reaches sees the
+/// spec it was written under and nothing else.
 pub fn alternate(&self) -> bool {
-false
+loop {}
+}
+/// Record the flag the next argument was written under. A leaf, set by
+/// the format string's own lowering, never by source.
+pub fn set_alternate(&mut self, on: bool) {
+loop {}
+}
+/// One level in or out of the alternate form's indentation.
+pub fn pretty_indent(&mut self, delta: i64) {
+loop {}
+}
+/// The alternate form's line break: a newline, then the indentation the
+/// containers entered so far add up to.
+pub fn pretty_break(&mut self) {
+loop {}
 }
 /// Append one Unicode scalar, encoded as UTF-8.
 pub fn write_char(&mut self, c: char) -> Result {
@@ -1509,17 +1529,36 @@ has_fields: bool,
 impl<'a> DebugStruct<'a> {
 /// One `name: value` pair. The first writes the struct's name and
 /// the opening brace; every later one writes the separator.
+///
+/// Under `{:#?}` the shape is rustc's alternate one: a break and one
+/// level of indentation per field, and a comma after each — `S {\n    a:
+/// 1,\n}` — which is what a `PadAdapter` writes for rustc's builder.
 pub fn field<T: Debug>(&mut self, name: &str, value: &T) -> &mut DebugStruct<'a> {
+let pretty = self.f.alternate();
 if !self.has_fields {
 self.has_fields = true;
 self.f.write_str(self.name);
-self.f.write_str(" { ");
+self.f.write_str(" {");
+if pretty {
+self.f.pretty_indent(1);
+} else {
+self.f.write_str(" ");
+}
+} else if pretty {
+self.f.write_str(",");
 } else {
 self.f.write_str(", ");
 }
+if pretty {
+self.f.pretty_break();
+}
 self.f.write_str(name);
 self.f.write_str(": ");
+if pretty {
+write!(self.f, "{:#?}", value);
+} else {
 write!(self.f, "{:?}", value);
+}
 self
 }
 /// Close the struct: a ` }` after the last field, and the bare name
@@ -1527,7 +1566,14 @@ self
 /// struct's derived `Debug`.
 pub fn finish(&mut self) -> Result {
 if self.has_fields {
+if self.f.alternate() {
+self.f.write_str(",");
+self.f.pretty_indent(-1);
+self.f.pretty_break();
+self.f.write_str("}");
+} else {
 self.f.write_str(" }");
+}
 } else {
 self.f.write_str(self.name);
 }
@@ -1541,20 +1587,40 @@ name: &'a str,
 fields: usize,
 }
 impl<'a> DebugTuple<'a> {
+/// One payload. Under `{:#?}` each one is its own indented line with a
+/// trailing comma, rustc's `Some(\n    [\n        1,\n    ],\n)`.
 pub fn field<T: Debug>(&mut self, value: &T) -> &mut DebugTuple<'a> {
+let pretty = self.f.alternate();
 if self.fields == 0 {
 self.f.write_str(self.name);
 self.f.write_str("(");
+if pretty {
+self.f.pretty_indent(1);
+}
+} else if pretty {
+self.f.write_str(",");
 } else {
 self.f.write_str(", ");
 }
 self.fields = self.fields + 1;
+if pretty {
+self.f.pretty_break();
+}
+if pretty {
+write!(self.f, "{:#?}", value);
+} else {
 write!(self.f, "{:?}", value);
+}
 self
 }
 pub fn finish(&mut self) -> Result {
 if self.fields == 0 {
 self.f.write_str(self.name);
+} else if self.f.alternate() {
+self.f.write_str(",");
+self.f.pretty_indent(-1);
+self.f.pretty_break();
+self.f.write_str(")");
 } else {
 self.f.write_str(")");
 }
@@ -1568,13 +1634,26 @@ has_fields: bool,
 }
 impl<'a> DebugList<'a> {
 pub fn entry<T: Debug>(&mut self, value: &T) -> &mut DebugList<'a> {
+let pretty = self.f.alternate();
 if !self.has_fields {
 self.has_fields = true;
 self.f.write_str("[");
+if pretty {
+self.f.pretty_indent(1);
+}
+} else if pretty {
+self.f.write_str(",");
 } else {
 self.f.write_str(", ");
 }
+if pretty {
+self.f.pretty_break();
+}
+if pretty {
+write!(self.f, "{:#?}", value);
+} else {
 write!(self.f, "{:?}", value);
+}
 self
 }
 /// rustc's `DebugList::entries`: one entry per item of an iterator.
@@ -1595,6 +1674,11 @@ self
 }
 pub fn finish(&mut self) -> Result {
 if self.has_fields {
+if self.f.alternate() {
+self.f.write_str(",");
+self.f.pretty_indent(-1);
+self.f.pretty_break();
+}
 self.f.write_str("]");
 } else {
 self.f.write_str("[]");
@@ -3076,6 +3160,15 @@ const CORE_SLICE: &str = r#"    pub mod slice {
             at: usize,
         }
 
+        /// `core::slice::IterMut`: the name rustc gives a mutable slice walk. This
+        /// build writes a mutable walk as a `for` loop over `&mut v` rather than as
+        /// a value, so the type exists for the positions that *name* it — a
+        /// signature, a marker `impl` — and `syn`'s `impl TrivialDrop for
+        /// slice::IterMut<'_, T>` is exactly such a position.
+        pub struct IterMut<'a, T> {
+            at: usize,
+        }
+
         impl<'a, T> Iter<'a, T> {
             /// The rest of the slice: what `as_str` is to `Chars`.
             pub fn as_slice(&self) -> &'a [T] {
@@ -3346,6 +3439,21 @@ type Item;
 type IntoIter: Iterator<Item = Self::Item>;
 fn into_iter(self) -> Self::IntoIter;
 }
+/// rustc's blanket `impl<I: Iterator> IntoIterator for I`: every iterator is its
+/// own `IntoIterator`, and `into_iter` is the value itself. A `for` loop has the
+/// rule in its lowering, but a crate that *writes* the call — `proc-macro2`'s
+/// `RcVec<T>` is an `Iterator` and hands one to `DebugList::entries` — reaches
+/// the method by name, and without this row the name is `E0599` for a program
+/// rustc runs. `impl IntoIterator for <an iterator>` is rustc's `E0119` beside
+/// it, which coherence reports here too: `param_covers` asks this impl's bound
+/// of the other impl's subject.
+impl<I: Iterator> IntoIterator for I {
+type Item = <I as Iterator>::Item;
+type IntoIter = I;
+fn into_iter(self) -> I {
+self
+}
+}
 /// `core::iter::FromIterator`: how a collection is built from a walk. `A`
 /// is the item and the method is generic over the source iterator, which
 /// is rustc's own shape — so an `impl FromIterator<T> for Local` written
@@ -3395,6 +3503,12 @@ pub struct Map<I, F> {
 /// `core::iter::Cloned`: rustc's `cloned` adapter, a walk over `&T` items that
 /// hands `T`.
 pub struct Cloned<I> {
+}
+/// `core::iter::Empty`: rustc's `empty()`, a walk that yields nothing. A name a
+/// crate holds in a signature or a marker `impl` (`syn`'s `impl TrivialDrop for
+/// iter::Empty<T>`); the value itself is `core::iter::empty()`, which answers the
+/// sequence model's empty vector.
+pub struct Empty<T> {
 }
 /// `core::iter::Copied`: rustc's `copied` adapter, a walk over `&T` items that
 /// hands `T` where the element is copyable rather than cloneable.
@@ -5532,14 +5646,15 @@ impl Phase {
 #[derive(Clone, Debug)]
 pub struct Stamp {
     pub phase: Phase,
-    /// Milliseconds from this run's first stamp boundary to this one.
-    ///
-    /// The memory rows say what a phase holds; this says what it spends, and until it
-    /// existed no artifact here could say which phase a wall came from. It is the
-    /// driver's own clock read at the boundary, so it charges no child: on a rung that
-    /// links, the linker's seconds are in the wall the harness measured and not here.
-    /// Zero on a run that asked for no stamps and therefore read no clock.
-    pub ms: u64,
+    /// Microseconds from the run's start to this boundary, taken before the
+    /// boundary's own readings. A phase's own time is this row minus the one
+    /// above it.
+    pub us: u64,
+    /// Microseconds since the previous boundary, measured so that no phase is
+    /// charged for a boundary's instrument: returning the burst's freed pages and
+    /// reading `/proc/self/status` sit between this boundary and the next one's
+    /// start, not inside either phase.
+    pub dur_us: u64,
     /// `VmHWM` in kB: the kernel's peak resident set for this process.
     pub vm_hwm_kb: u64,
     /// `VmRSS` in kB: what happened to be resident when the phase ended.
@@ -5580,9 +5695,6 @@ pub struct PhaseStamps {
     /// reached, written beside the readings so a stopped run can never be read as
     /// a finished one.
     pub stop: Option<(String, bool)>,
-    /// The origin every `Stamp::ms` is measured from. `None` on a run that asked for no
-    /// stamps, where no clock is read at all.
-    pub t0: Option<std::time::Instant>,
     /// The synthesised preludes' own `(defs, hir, bodies)`, read with the first
     /// stamp: the library's share of a store whose rows are otherwise the
     /// program's. There are two preludes — `core`'s formatting floor and this
@@ -5593,19 +5705,30 @@ pub struct PhaseStamps {
     /// says what the process was carrying when the boundary was crossed, which is
     /// the number a peak is made of.
     pub heap: Vec<crate::accounting::Reading>,
+    /// When the run began, for the stamps' time column. Set when the run asks for
+    /// stamps at all, so a run that asked for none pays no clock read.
+    started: Option<std::time::Instant>,
+    /// When the last boundary's readings finished, which is where the next one's
+    /// `dur_us` starts from.
+    marked: Option<std::time::Instant>,
 }
 
 impl PhaseStamps {
     /// The stamps a run was asked for, if it was asked at all.
     pub fn from_env() -> PhaseStamps {
         let path = std::env::var_os("BUSTY_PHASE_STAMPS").map(PathBuf::from);
+        // The clock starts when the run does, so the first phase's row is its own
+        // extent rather than a zero, and a run that asked for no stamps reads no
+        // clock at all.
+        let at = path.as_ref().map(|_| std::time::Instant::now());
         PhaseStamps {
             stamps: Vec::new(),
-            t0: path.as_ref().map(|_| std::time::Instant::now()),
             path,
             stop: None,
             prelude_rows: None,
             heap: Vec::new(),
+            started: at,
+            marked: at,
         }
     }
 
@@ -5621,6 +5744,9 @@ impl PhaseStamps {
     /// the phase did to the code being compiled. The prelude's own rows are
     /// carried beside the reading and printed once, so nothing is merely dropped.
     pub fn stamp(&mut self, phase: Phase, store: &Store, preludes: &[busty_span::FileId]) {
+        let at = std::time::Instant::now();
+        let started = *self.started.get_or_insert(at);
+        let dur_us = self.marked.map(|mark| at.duration_since(mark).as_micros() as u64).unwrap_or(0);
         // Return the burst's freed pages before reading: a stamp taken over
         // glibc's retained arenas prices the largest transient tree, not the
         // structure this boundary holds (see `crate::trim_heap`).
@@ -5632,11 +5758,18 @@ impl PhaseStamps {
         if prelude != (0, 0, 0) {
             self.prelude_rows = Some(prelude);
         }
-        let ms = self.t0.map(|t0| t0.elapsed().as_millis() as u64).unwrap_or(0);
-        self.stamps.push(Stamp { phase, ms, vm_hwm_kb, vm_rss_kb, counts: program });
+        self.stamps.push(Stamp {
+            phase,
+            us: at.duration_since(started).as_micros() as u64,
+            dur_us,
+            vm_hwm_kb,
+            vm_rss_kb,
+            counts: program,
+        });
         if crate::accounting::enabled() {
             self.heap.push(crate::accounting::boundary(phase.name()));
         }
+        self.marked = Some(std::time::Instant::now());
     }
 
     /// Write the run's readings as one JSON object. Called on every path out of
@@ -5657,7 +5790,10 @@ impl PhaseStamps {
             "  \"input\": {},\n",
             json_string(&input.map(|p| p.display().to_string()).unwrap_or_default())
         ));
-        json.push_str("  \"units\": \"kB; VmHWM and VmRSS from /proc/self/status; ms is this process's clock at the boundary\",\n");
+        json.push_str("  \"units\": \"kB; VmHWM and VmRSS from /proc/self/status\",\n");
+    json.push_str(
+        "  \"time\": \"us; `us` is microseconds from the run's start to the boundary, `dur_us` the microseconds since the previous boundary, both taken around a boundary's own readings so no phase is charged for one\",\n",
+    );
         json.push_str(
             "  \"counts\": \"the program's own store rows; the synthesised prelude's are excluded and reported as prelude_rows\",\n",
         );
@@ -5676,9 +5812,10 @@ impl PhaseStamps {
     json.push_str("  \"stamps\": [\n");
         for (i, stamp) in self.stamps.iter().enumerate() {
             json.push_str(&format!(
-                "    {{\"phase\": \"{}\", \"ms\": {}, \"vm_hwm_kb\": {}, \"vm_rss_kb\": {}, \"defs\": {}, \"hir\": {}, \"bodies\": {}}}",
+                "    {{\"phase\": \"{}\", \"us\": {}, \"dur_us\": {}, \"vm_hwm_kb\": {}, \"vm_rss_kb\": {}, \"defs\": {}, \"hir\": {}, \"bodies\": {}}}",
                 stamp.phase.name(),
-                stamp.ms,
+                stamp.us,
+                stamp.dur_us,
                 stamp.vm_hwm_kb,
                 stamp.vm_rss_kb,
                 stamp.counts.defs,
@@ -6503,8 +6640,8 @@ impl Session {
             // empty name and no position, which is what rustc emits for one.
             return busty_diag::Located::default();
         };
-        let (line, column) = line_column(&file.src, span.lo as usize);
-        let (line_end, column_end) = line_column(&file.src, span.hi() as usize);
+        let (line, column) = file.line_column(span.lo as usize);
+        let (line_end, column_end) = file.line_column(span.hi() as usize);
         busty_diag::Located {
             file_name: file.name.clone(),
             line_start: line,
@@ -6552,15 +6689,6 @@ impl Session {
         }
         Ok(())
     }
-}
-
-/// The 1-based line and the 1-based character column of a byte offset.
-fn line_column(text: &str, offset: usize) -> (u32, u32) {
-    let upto = text.get(..offset.min(text.len())).unwrap_or("");
-    let line = upto.matches('\n').count() as u32 + 1;
-    let line_start = upto.rfind('\n').map(|i| i + 1).unwrap_or(0);
-    let column = upto[line_start..].chars().count() as u32 + 1;
-    (line, column)
 }
 
 /// Compile one invocation. Returns rustc's status for it.
@@ -7300,6 +7428,15 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
         && !s.preludes().is_empty()
         && !crate::prelude::classify(&mut s.store, &mut resolution, &mut s.diags)
     {
+        return stop_at(s, inv, Phase::Resolve, input_path.as_deref());
+    }
+    // A dependency's signature that names the floor's `Result` was left unbound
+    // while its image was read, because `Result` had no parameters then and an
+    // instantiation would have answered the bare template — the shape that made a
+    // `Result` across a crate boundary a segfault rather than a value. The floor's
+    // table is installed now, so the records settle here, before anything reads a
+    // signature.
+    if !s.diags.has_errors() && !resolution.settle_extern_results(&mut s.store, &mut s.diags) {
         return stop_at(s, inv, Phase::Resolve, input_path.as_deref());
     }
     if s.accounting {
@@ -8367,7 +8504,51 @@ fn read_externs(inv: &Invocation, diags: &mut Diags) -> Option<busty_resolve::Ex
             }
         }
     }
-    ok.then_some(busty_resolve::Externs { crates })
+    if !ok {
+        return None;
+    }
+    // The crates a direct dependency re-exported as a whole: `syn`'s `pub use
+    // quote;` is a path a dependent of `syn` may name, and cargo hands a dependent
+    // only its *direct* dependencies, so the archive is found the way the link line
+    // finds it — by the base name the image recorded, in the `-L` search paths and
+    // beside the archive that named it. An image that resolves nowhere is left out:
+    // a dependent that names that path is then told the re-exported crate is not
+    // one this build was handed, rather than handed a name that resolves to nothing.
+    let mut reexported: Vec<(String, busty_meta::MetaIndex)> = Vec::new();
+    let mut wanted: Vec<(String, Vec<String>)> = crates
+        .iter()
+        .flat_map(|(_, index)| index.reexport_crates.iter().map(move |item| (item.krate.clone(), index.deps.clone())))
+        .collect();
+    let mut at = 0;
+    while at < wanted.len() {
+        let (name, deps) = wanted[at].clone();
+        at += 1;
+        if crates.iter().any(|(_, index)| index.name == name) || reexported.iter().any(|(seen, _)| seen == &name) {
+            continue;
+        }
+        // Cargo writes `lib<name>-<hash>.rlib`; a build with no `-C extra-filename`
+        // writes `lib<name>.rlib`. Both are the same crate whose image named it.
+        let base = deps.iter().find(|base| {
+            base.strip_prefix("lib")
+                .and_then(|rest| rest.strip_prefix(name.as_str()))
+                .is_some_and(|rest| rest.starts_with('-') || rest.starts_with('.'))
+        });
+        let Some(base) = base else { continue };
+        let candidates = inv
+            .codegen
+            .link_search
+            .iter()
+            .map(|dir| std::path::Path::new(dir).join(base))
+            .chain(inv.externs.iter().filter_map(|extern_crate| extern_crate.path.parent().map(|dir| dir.join(base))));
+        let Some(archive) = candidates.into_iter().find(|candidate| candidate.is_file()) else { continue };
+        let Ok(bytes) = std::fs::read(meta_path(&archive)) else { continue };
+        let Ok(index) = busty_meta::read_meta(&bytes) else { continue };
+        for item in &index.reexport_crates {
+            wanted.push((item.krate.clone(), index.deps.clone()));
+        }
+        reexported.push((name, index));
+    }
+    ok.then_some(busty_resolve::Externs { crates, reexported })
 }
 
 /// The shape that keeps a public item out of the image: a generic item's
@@ -8764,6 +8945,18 @@ fn metadata_image(
             index.structs.push(structure);
         }
     }
+    // The functions and constants a module publishes, by def and path. Collected
+    // before either is spelled, because a signature's spelling borrows the
+    // resolver mutably and the module tree is a borrow of it.
+    //
+    // A `pub const` follows the same surface rule as a function: one whose
+    // initialiser folds to a scalar is written with its value, so a dependent
+    // reads the value where it names the constant — in a `use`, in a path, in a
+    // length. One that does not fold (a float, an aggregate, a constant this
+    // build cannot evaluate) is said out loud and left out, exactly as a function
+    // whose signature cannot be spelled is.
+    let mut fn_candidates: Vec<(DefId, String)> = Vec::new();
+    let mut const_candidates: Vec<(String, busty_resolve::ValueItem)> = Vec::new();
     for (module_id, (module, path)) in modules.iter().zip(module_paths.iter()).enumerate() {
         let Some(module_path) = path else { continue };
         // An item inside a private module is not part of the surface, however it
@@ -8779,99 +8972,80 @@ fn metadata_image(
             if shipped_def(store, preludes, def) {
                 continue;
             }
-            if store.defs.get(def as usize).map(|row| row.kind) != Some(busty_store::def_kind::FN) {
+            let kind = store.defs.get(def as usize).map(|row| row.kind);
+            if kind == Some(busty_store::def_kind::CONST) {
+                let Some(item) = res.value_item(def).cloned() else { continue };
+                let Some(name) = store.get_str(entry.name) else { continue };
+                let mut item_path = module_path.clone();
+                item_path.push(name.to_owned());
+                let path = item_path.join("::");
+                // A `static` is a place, not a value: the constant record carries a
+                // folded value, so a dependent could not read the storage the other
+                // crate owns. Withheld by name rather than skipped, because the crate
+                // does export it.
+                if item.is_static {
+                    index.opaque.push(busty_meta::MetaOpaque { path, shape: busty_meta::MetaShape::Static });
+                    continue;
+                }
+                const_candidates.push((path, item));
                 continue;
             }
-            let Some(sig) = res.sig(def) else { continue };
+            if kind != Some(busty_store::def_kind::FN) {
+                continue;
+            }
             let Some(name) = store.get_str(entry.name) else { continue };
             let mut item_path = module_path.clone();
             item_path.push(name.to_owned());
-            let path = item_path.join("::");
-            // A declaration in an `extern "C"` block names the symbol another object
-            // provides, and this crate defines nothing under its own name for one: an
-            // image that published the mangled symbol would name a function no object
-            // holds. A dependent reaches a C function by declaring it itself, which
-            // is the reading this build supports.
-            if res.c_abi.get(def).is_some() {
-                index.opaque.push(busty_meta::MetaOpaque { path: path.clone(), shape: busty_meta::MetaShape::Foreign });
-                diags.push(busty_diag::Diagnostic::warning(
-                    None,
-                    Span::DUMMY,
-                    format!(
-                        "the public function `{path}` is not in this crate's metadata image: it is declared in an `extern \"C\"` block, so the symbol it names belongs to another object and a dependent declares it itself"
-                    ),
-                ));
-                continue;
-            }
-            let Some(params) = sig.params.iter().map(|ty| ty_to_meta(*ty, &published_name, store)).collect::<Option<Vec<_>>>() else {
-                index.opaque.push(busty_meta::MetaOpaque { path: path.clone(), shape: withheld_shape(res, def) });
-                diags.push(busty_diag::Diagnostic::warning(
-                    None,
-                    Span::DUMMY,
-                    format!(
-                        "the public function `{path}` is not in this crate's metadata image: a parameter's type is not a type this image can spell, so a dependent cannot call it"
-                    ),
-                ));
-                continue;
-            };
-            let Some(ret) = ty_to_meta(sig.ret, &published_name, store) else {
-                index.opaque.push(busty_meta::MetaOpaque { path: path.clone(), shape: withheld_shape(res, def) });
-                diags.push(busty_diag::Diagnostic::warning(
-                    None,
-                    Span::DUMMY,
-                    format!(
-                        "the public function `{path}` is not in this crate's metadata image: its return type is not a type this image can spell, so a dependent cannot call it"
-                    ),
-                ));
-                continue;
-            };
-            index.fns.push(busty_meta::MetaFn {
-                path,
-                symbol: busty_codegen::item_symbol(&prefix, def),
-                params,
-                ret,
-                unsafety: unsafe_def(store, def),
-            });
+            fn_candidates.push((def, item_path.join("::")));
         }
     }
-    // Public constants, the same surface rule: a `pub const` whose initialiser
-    // folds to a scalar is written with its value, so a dependent reads the
-    // value where it names the constant — in a `use`, in a path, in a length.
-    // One that does not fold (a float, an aggregate, a constant this build
-    // cannot evaluate) is said out loud and left out, exactly as a function
-    // whose signature cannot be spelled is.
-    let mut const_candidates: Vec<(String, busty_resolve::ValueItem)> = Vec::new();
-    for (module_id, (module, path)) in modules.iter().zip(module_paths.iter()).enumerate() {
-        let Some(module_path) = path else { continue };
-        if !public_module[module_id] {
+    for (def, path) in fn_candidates {
+        let Some(sig) = res.sig(def).cloned() else { continue };
+        // A declaration in an `extern "C"` block names the symbol another object
+        // provides, and this crate defines nothing under its own name for one: an
+        // image that published the mangled symbol would name a function no object
+        // holds. A dependent reaches a C function by declaring it itself, which
+        // is the reading this build supports.
+        if res.c_abi.get(def).is_some() {
+            index.opaque.push(busty_meta::MetaOpaque { path: path.clone(), shape: busty_meta::MetaShape::Foreign });
+            diags.push(busty_diag::Diagnostic::warning(
+                None,
+                Span::DUMMY,
+                format!(
+                    "the public function `{path}` is not in this crate's metadata image: it is declared in an `extern \"C\"` block, so the symbol it names belongs to another object and a dependent declares it itself"
+                ),
+            ));
             continue;
         }
-        for entry in &module.values {
-            if !matches!(entry.vis, busty_syntax::Vis::Public) || entry.imported {
-                continue;
-            }
-            let def = entry.def;
-            if shipped_def(store, preludes, def) {
-                continue;
-            }
-            if store.defs.get(def as usize).map(|row| row.kind) != Some(busty_store::def_kind::CONST) {
-                continue;
-            }
-            let Some(item) = res.value_item(def).cloned() else { continue };
-            let Some(name) = store.get_str(entry.name) else { continue };
-            let mut item_path = module_path.clone();
-            item_path.push(name.to_owned());
-            let path = item_path.join("::");
-            // A `static` is a place, not a value: the constant record carries a
-            // folded value, so a dependent could not read the storage the other
-            // crate owns. Withheld by name rather than skipped, because the crate
-            // does export it.
-            if item.is_static {
-                index.opaque.push(busty_meta::MetaOpaque { path, shape: busty_meta::MetaShape::Static });
-                continue;
-            }
-            const_candidates.push((path, item));
-        }
+        let Some(params) = sig.params.iter().map(|ty| signature_ty(res, store, *ty, &published_name)).collect::<Option<Vec<_>>>() else {
+            index.opaque.push(busty_meta::MetaOpaque { path: path.clone(), shape: withheld_shape(res, def) });
+            diags.push(busty_diag::Diagnostic::warning(
+                None,
+                Span::DUMMY,
+                format!(
+                    "the public function `{path}` is not in this crate's metadata image: a parameter's type is not a type this image can spell, so a dependent cannot call it"
+                ),
+            ));
+            continue;
+        };
+        let Some(ret) = signature_ty(res, store, sig.ret, &published_name) else {
+            index.opaque.push(busty_meta::MetaOpaque { path: path.clone(), shape: withheld_shape(res, def) });
+            diags.push(busty_diag::Diagnostic::warning(
+                None,
+                Span::DUMMY,
+                format!(
+                    "the public function `{path}` is not in this crate's metadata image: its return type is not a type this image can spell, so a dependent cannot call it"
+                ),
+            ));
+            continue;
+        };
+        index.fns.push(busty_meta::MetaFn {
+            path,
+            symbol: busty_codegen::item_symbol(&prefix, def),
+            params,
+            ret,
+            unsafety: unsafe_def(store, def),
+        });
     }
     for (path, item) in &const_candidates {
         let Some(ty) = ty_to_meta(item.ty, &published_name, store) else {
@@ -9139,29 +9313,16 @@ fn metadata_image(
             if !res.params(method.def).is_empty() {
                 continue;
             }
-            // An associated type in the signature — `fn to_kebab_case(&self) ->
-            // Self::Owned` — is the impl's own binding where the floor answers it:
-            // `<str as ToOwned>::Owned` is `String`, and a projection nothing
-            // answers keeps the method out rather than writing a type it guessed.
-            let mut normalize = |res: &mut busty_resolve::Resolution, store: &mut Store, ty: Ty| -> Option<Ty> {
-                let Ty::Assoc(id) = ty else { return Some(ty) };
-                let row = res.projection_row(id)?;
-                let name = store.get_str(row.name)?.to_owned();
-                let bound = res.assoc_bindings(store, row.self_ty, Some(row.trait_def), &name);
-                match bound.as_slice() {
-                    [one] => Some(*one),
-                    _ => None,
-                }
-            };
             // The receiver's own type is not written: `&self` on `u32` is a
             // `&u32` this image has no spelling for, and the receiver is the self
             // type under a kind the record already carries — the reader rebuilds
             // it, so the two spellings cannot disagree.
-            let written = method.sig.params.iter().skip(usize::from(method.receiver.is_some()));
+            let written = method.sig.params.iter().skip(usize::from(method.receiver.is_some())).copied().collect::<Vec<Ty>>();
+            let sig_ret = method.sig.ret;
             let mut params = Vec::with_capacity(method.sig.params.len());
             let mut spelled = true;
             for param in written {
-                match normalize(res, store, *param).and_then(|ty| ty_to_meta(ty, &published_name, store)) {
+                match signature_ty(res, store, param, &published_name) {
                     Some(meta) => params.push(meta),
                     None => {
                         spelled = false;
@@ -9169,7 +9330,7 @@ fn metadata_image(
                     }
                 }
             }
-            let ret = normalize(res, store, method.sig.ret).and_then(|ty| ty_to_meta(ty, &published_name, store));
+            let ret = signature_ty(res, store, sig_ret, &published_name);
             let Some(ret) = ret.filter(|_| spelled) else { continue };
             index.trait_methods.push(busty_meta::MetaTraitMethod {
                 impl_ix: *record,
@@ -9200,7 +9361,7 @@ fn metadata_image(
     // the types, so it runs once both lists are known.
     let mut method_types: Vec<(DefId, String)> = kept.clone();
     method_types.extend(published.into_iter().filter(|(def, _)| res.adt(*def).is_some()));
-    publish_methods(&mut index, &*store, &*res, &prefix, &shipped_paths, &method_types, diags);
+    publish_methods(&mut index, store, res, &prefix, &shipped_paths, &method_types, diags);
     index.touched_items = index.fns.len() + index.consts.len() + index.structs.len();
     index
 }
@@ -9273,12 +9434,27 @@ fn publish_reexports(
                     continue;
                 }
                 let inner = module_paths.get(module as usize).cloned().flatten();
-                let foreign = res.extern_image_of(module).is_some();
-                match inner.filter(|inner| !inner.is_empty() && public_module[module as usize] && !foreign) {
+                let foreign = res.extern_image_of(module);
+                match inner.filter(|inner| !inner.is_empty() && public_module[module as usize] && foreign.is_none()) {
                     Some(inner) => {
                         index.reexports.push(busty_meta::MetaReexport { path: path.clone(), target: inner.join("::") })
                     }
-                    None => index.opaque.push(busty_meta::MetaOpaque { path: path.clone(), shape: busty_meta::MetaShape::Module }),
+                    // `pub use quote;` — a whole crate root under this crate's name
+                    // for it. The root is another crate's, so no path in this image
+                    // reaches it; what a dependent can resolve is the crate, and it
+                    // has that crate only when cargo handed it over. Recorded by name
+                    // and answered there, rather than withheld as a dead end.
+                    None => match &foreign {
+                        Some((image, inside)) if inside.is_empty() && !image.krate.is_empty() => index
+                            .reexport_crates
+                            .push(busty_meta::MetaReexportCrate { path: path.clone(), krate: image.krate.clone() }),
+                        _ => match res.is_floor(module).then(|| res.module_name(module)).filter(|name| !name.contains("::")) {
+                            Some(krate) => index
+                                .reexport_crates
+                                .push(busty_meta::MetaReexportCrate { path: path.clone(), krate }),
+                            None => index.opaque.push(busty_meta::MetaOpaque { path: path.clone(), shape: busty_meta::MetaShape::Module }),
+                        },
+                    },
                 }
                 continue;
             }
@@ -9599,8 +9775,8 @@ fn publish_assoc_const(
 /// are what a free function with the same shape is refused by.
 fn publish_methods(
     index: &mut busty_meta::MetaIndex,
-    store: &Store,
-    res: &busty_resolve::Resolution,
+    store: &mut Store,
+    res: &mut busty_resolve::Resolution,
     prefix: &str,
     shipped_paths: &[(DefId, String)],
     types: &[(DefId, String)],
@@ -9615,12 +9791,17 @@ fn publish_methods(
     };
     for (def, type_path) in types {
         let self_ty = Ty::Adt(*def);
-        for method in res.methods.with_head(self_ty) {
-            if method.trait_def.is_some() || !matches!(method.vis, busty_syntax::Vis::Public) {
-                continue;
-            }
-            let item_path = format!("{type_path}::{}", method.name);
+        // Collected before they are spelled: a signature's spelling borrows the
+        // resolver mutably, and the method table is a borrow of it.
+        let rows: Vec<busty_resolve::Method> = res
+            .methods
+            .with_head(self_ty)
+            .filter(|method| method.trait_def.is_none() && matches!(method.vis, busty_syntax::Vis::Public))
+            .cloned()
+            .collect();
+        for method in rows {
             if !res.params(method.def).is_empty() || !res.params(method.impl_def).is_empty() {
+                let item_path = format!("{type_path}::{}", method.name);
                 diags.push(busty_diag::Diagnostic::warning(
                     None,
                     Span::DUMMY,
@@ -9631,9 +9812,9 @@ fn publish_methods(
                 index.opaque.push(busty_meta::MetaOpaque { path: item_path, shape: busty_meta::MetaShape::Generic });
                 continue;
             }
-            let spell = |ty: Ty| ty_to_meta(ty, &published_name, store);
-            let written = || method.sig.params.iter().map(|ty| spell(*ty)).collect::<Option<Vec<_>>>();
-            let (Some(params), Some(ret)) = (written(), spell(method.sig.ret)) else {
+            let item_path = format!("{type_path}::{}", method.name);
+            let written = method.sig.params.iter().map(|ty| signature_ty(res, store, *ty, &published_name)).collect::<Option<Vec<_>>>();
+            let (Some(params), Some(ret)) = (written, signature_ty(res, store, method.sig.ret, &published_name)) else {
                 index.opaque.push(busty_meta::MetaOpaque {
                     path: item_path.clone(),
                     shape: busty_meta::MetaShape::Unspellable,
@@ -9745,6 +9926,84 @@ fn meta_struct_of<F: Fn(DefId) -> Option<String>>(
 /// One type as this compiler's metadata image spells it. `None` is a type the
 /// image has no spelling for — a closure, a generic, a function pointer — which
 /// is a function kept out of the public surface rather than written down wrong.
+/// Spell one type a public signature names.
+///
+/// Two spellings [`ty_to_meta`] cannot give on its own, and both sit on the same
+/// path — a trait method's answer:
+///
+/// - an **associated type** — `fn to_kebab_case(&self) -> Self::Owned` — is the
+///   impl's own binding where the floor answers it: `<str as ToOwned>::Owned` is
+///   `String`. A projection nothing answers keeps the method out of the image
+///   rather than writing a type it guessed.
+/// - the floor's **`Result<A, B>`**: the one generic application this image
+///   names, and it has to be written with its arguments. As an `Adt` path it
+///   would lose them (a bare `Result` is a type that takes two), and every
+///   dependency's `impl FromStr` returns one — `FromStr::from_str` is
+///   `Result<Self, Self::Err>` — so without this spelling the row is dropped and
+///   a dependent's `"4".parse()` silently takes the *integer* parse instead.
+fn signature_ty(
+    res: &mut busty_resolve::Resolution,
+    store: &mut Store,
+    ty: Ty,
+    adt_name: &impl Fn(DefId) -> Option<String>,
+) -> Option<busty_meta::MetaTy> {
+    spell_signature_ty(res, store, ty, adt_name, 0)
+}
+
+/// [`signature_ty`]'s recursion. The bound is not a type's depth but an
+/// associated type's: `type Item = Self::Item` written in an impl is a binding
+/// that answers itself, and a walk without a stop would not return.
+fn spell_signature_ty(
+    res: &mut busty_resolve::Resolution,
+    store: &mut Store,
+    ty: Ty,
+    adt_name: &impl Fn(DefId) -> Option<String>,
+    depth: u32,
+) -> Option<busty_meta::MetaTy> {
+    if depth > 8 {
+        return None;
+    }
+    match ty {
+        Ty::Assoc(id) => {
+            let row = res.projection_row(id)?;
+            let name = store.get_str(row.name)?.to_owned();
+            let bound = res.assoc_bindings(store, row.self_ty, Some(row.trait_def), &name);
+            match bound.as_slice() {
+                [one] => spell_signature_ty(res, store, *one, adt_name, depth + 1),
+                _ => None,
+            }
+        }
+        ty => match result_operands(res, store, ty) {
+            Some((ok, err)) => Some(busty_meta::MetaTy::Result {
+                ok: Box::new(spell_signature_ty(res, store, ok, adt_name, depth + 1)?),
+                err: Box::new(spell_signature_ty(res, store, err, adt_name, depth + 1)?),
+            }),
+            None => ty_to_meta(ty, adt_name, store),
+        },
+    }
+}
+
+/// The two arguments of a `Result<A, B>` this crate instantiated, and nothing for
+/// any other type.
+///
+/// Two spellings ask the same question, because the answer moves: an open
+/// application still decomposes (`Pair<u8>` written in a signature the checker
+/// has not finished), while a *concrete* instantiation is a def whose row the
+/// item pass freed by the time this writer runs — `result_instances` is what
+/// survives it.
+fn result_operands(res: &busty_resolve::Resolution, store: &Store, ty: Ty) -> Option<(Ty, Ty)> {
+    let result = store.prelude?.result;
+    if let Some((template, args)) = res.decompose(ty) {
+        if template == result && args.len() == 2 {
+            return Some((args[0], args[1]));
+        }
+    }
+    match ty {
+        Ty::Adt(def) => res.result_instance(def).filter(|(template, ..)| *template == result).map(|(_, ok, err)| (ok, err)),
+        _ => None,
+    }
+}
+
 fn ty_to_meta(
     ty: Ty,
     adt_name: &impl Fn(DefId) -> Option<String>,
@@ -9788,6 +10047,9 @@ fn ty_to_meta(
             // `Option<Option<T>>` in a signature is one a dependent has to
             // recognise, so it is written down rather than dropped.
             ElemTy::Option(id) => ty_to_meta(*store.pointees.get(id as usize)?, adt_name, store),
+            // A fixed array as an element is the array type the row names, so
+            // `[[u8; 2]; 3]` is written as the nested array it is.
+            ElemTy::Array(id) => ty_to_meta(*store.pointees.get(id as usize)?, adt_name, store),
             // A reference whose pointee is not a struct: `Ty::PrimRef` and
             // `Ty::RefTo` have no spelling in this image either, and writing the
             // pointee alone would record `Vec<&u8>` as `Vec<u8>` — a dependent
@@ -11041,7 +11303,7 @@ fn compact_tree(items: &mut Vec<ItemTree>) {
             }
             ItemData::Const(constant) => compact_const(constant),
             ItemData::Macro(path) => path.shrink_to_fit(),
-            ItemData::ExternCrate { krate, bind } => {
+            ItemData::ExternCrate { krate, bind, .. } => {
                 krate.shrink_to_fit();
                 bind.shrink_to_fit();
             }
@@ -15322,12 +15584,11 @@ mod tests {
         s.stamps = PhaseStamps {
             stamps: Vec::new(),
             path: Some(stamp_path.clone()),
-            // The clock the `ms` column is measured from: `from_env` sets it, and a
-            // fixture that builds the struct by hand has to say so itself.
-            t0: Some(std::time::Instant::now()),
             stop: None,
             prelude_rows: None,
             heap: Vec::new(),
+            started: None,
+            marked: None,
         };
         assert_eq!(compile(&inv, &mut s), Status::Success);
         let text = std::fs::read_to_string(&stamp_path).expect("the run wrote its stamps");
@@ -15363,6 +15624,29 @@ mod tests {
         // Not a monotone series: the kernel lowers VmHWM when reclaim runs. What
         // must hold is that every reading is a reading.
         assert!(s.stamps.stamps.iter().all(|stamp| stamp.vm_rss_kb > 0), "a zero reading is a stamp that never happened");
+        // The time column is a clock, so it can be read for a phase's share: the
+        // clock only moves forward, the last row is the run's wall, and the phase
+        // rows add up to it. A column that were a placeholder would fail one.
+        let stamps = &s.stamps.stamps;
+        assert!(
+            stamps.windows(2).all(|pair| pair[0].us <= pair[1].us),
+            "a boundary was reached before the one above it"
+        );
+        assert!(stamps.last().is_some_and(|last| last.us > 0), "the run took no time at all");
+        // The rows between the first boundary and the last do not sum to the span
+        // exactly, and the difference is the instrument's own cost: each boundary
+        // returns the burst's freed pages and reads `/proc`, and those readings sit
+        // between two `dur_us` marks rather than inside either. A phase row is
+        // therefore the phase and never the report, and the report stays small
+        // enough to be one.
+        assert_eq!(stamps[0].dur_us, 0, "the first boundary had nothing before it to measure");
+        let summed: u64 = stamps.iter().map(|stamp| stamp.dur_us).sum();
+        let span = stamps.last().unwrap().us - stamps[0].us;
+        let report = span.saturating_sub(summed);
+        assert!(
+            report <= 2_000 * stamps.len() as u64,
+            "the stamps cost {report} us of a {span} us run: that is the instrument, not the phases"
+        );
     }
 
     /// A body asked for again inside the window is a lookup: this is the shape a

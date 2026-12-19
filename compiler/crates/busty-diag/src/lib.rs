@@ -340,6 +340,15 @@ impl Code {
     pub const TRAIT_NOT_FOUND: Code = Code("E0405");
     /// An applied type whose argument count is not the declaration's.
     pub const GENERIC_ARGS: Code = Code("E0107");
+    /// A generic argument in the wrong slot: a type written where the template
+    /// declared a const parameter, or a value where it declared a type. rustc's
+    /// `E0747`, whose two sentences are "type provided when a constant was
+    /// expected" and "constant provided when a type was expected".
+    pub const GENERIC_ARG_KIND: Code = Code("E0747");
+    /// A const argument whose value is not the type its parameter declared —
+    /// `Flag<3>` where the parameter is a `bool`. rustc's `E0308` at the argument,
+    /// which is the `E0308` this build already carries for a mismatched write.
+    pub const CONST_ARG_TYPE: Code = Code("E0308");
     /// Type arguments written on something that is not a generic item: rustc's
     /// `type arguments are not allowed on local variable`, for `let f = 3;` then
     /// `f::<u8>` read, borrowed or called.
@@ -462,6 +471,14 @@ impl Code {
     /// type with a destructor or with interior mutability — leaves the reference
     /// pointing at a frame that is gone.
     pub const RETURNED_TEMPORARY: Code = Code("E0515");
+    /// A temporary borrowed into a place that outlives the statement and read
+    /// afterwards: rustc's E0716, "temporary value dropped while borrowed". A
+    /// `let` extends its initialiser's temporaries to the binding's block; an
+    /// assignment does **not**, so `r = &make();` leaves `r` pointing at a slot
+    /// the statement's end releases, and the first later read of `r` is a read of
+    /// freed storage. Distinct from [`Self::RETURNED_TEMPORARY`], which is about
+    /// a body handing the reference to its caller.
+    pub const TEMPORARY_DROPPED: Code = Code("E0716");
     /// A write to a value a live borrow is reading: rustc's E0502, "cannot borrow
     /// as mutable because it is also borrowed as immutable". This build has no
     /// borrow checker, so the one shape it knows is the one it emits code for that

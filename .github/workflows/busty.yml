@@ -146,8 +146,26 @@ env:
   # laptop asleep at 02:00 IST, when the nightly's cron runs, would leave master with no
   # verdict at all, which this repository has already paid for once. A merge-queue entry is
   # held to a pull request's shape everywhere else in this file but stays on the image too:
-  # `memory` is one of the two required checks and it cannot be served anywhere else. So the
-  # expression gives the queue to the box and keeps the merge path on the image.
+  # `memory` is one of the two required checks and it cannot be served anywhere else. So
+  # exactly one event names the box — `pull_request` — and every other event, a landing and
+  # the nightly and a queue entry and a dispatch alike, takes a hosted runner.
+  #
+  # That second half is the **trunk rule**, and it is the reason this anchor is written as an
+  # equality rather than as a list of the events that are *not* a pull request: nobody waits
+  # on a trunk run, so no lane of a landing may hold one of the box's three runners, because
+  # that capacity is the only thing a pull-request head can be queued behind. Measured on
+  # 18 Dec, over the 12h40m to 21:43Z (170 runs, 921 jobs): the box served **141 jobs and
+  # every one of them was a `pull_request`** — none on `push`, none on `workflow_run`, none
+  # on a dispatch. The same window's landings took 98 hosted jobs and their `derive` children
+  # 17, picked up at a median 0.1 min against the box's 113, so the trunk really is on the
+  # pool that answers and the box really is the queue a pull-request head sits in.
+  #
+  # The rule is checked by reading the job objects of one event at a time, never this file:
+  #
+  #   gh api "repos/$REPO/actions/runs/<id>/jobs" --jq '.jobs[] | [.name, .runner_name] | @tsv'
+  #
+  # A trunk run whose jobs name a `poopmachine` runner is that rule broken; a `pull_request`
+  # run whose lanes name one is this anchor working.
   #
   # Nothing either of these two lanes needs is a property of that host: the toolchain is the
   # pin `rust-env` installs on either machine, valgrind is on the box (`valgrind-3.28.1`) and
@@ -712,52 +730,45 @@ jobs:
             sleep 20
           done
 
-  build:
-    # One compile, for every gate that runs the compiler. `cargo test --no-run`
-    # builds the test binaries as well as `bustc`, so the gate below runs them
-    # instead of building them.
+  peak:
+    # Whether this change can move the compiler's own peak, decided once, before the lanes
+    # that read the answer start. `run` unless the change set is provably inert — the
+    # default is the measurement, so a decision that could not be made is a lane that runs.
     #
-    # A pull request runs on `poopmachine` and a landing on the hosted image (see
-    # `PR_LANE_RUNNER`), which is the split by subject and not by convenience: what this job
-    # produces is a `bustc` and a tar of the tree, and both read the same on either host. It
-    # ran on the box for a day (#965) and was moved back when the box was the slower queue;
-    # on 16 Dec the image was the queue that served nothing, and the box's 0.7 min is a
-    # runner this lane did not otherwise have. The one thing the box must not do is fail for
-    # want of a toolchain: `rustup: command not found` is what kept it reverted, so the
-    # composite below installs rustup when it is absent (and treats a rustup whose shims
-    # point at nothing as absent), installs the pinned channel only when that channel is not
-    # already there, and never reaches the network for what is present.
+    # It is a job of its own rather than a step of `build` because the two required lanes no
+    # longer `need` `build`: `selftest` and `memory` compile what they measure on the host
+    # they run on, so that neither can be queued behind a box lane, and a job's outputs are
+    # only readable through `needs`. On 18 Dec the merge bar's clock ran a median **153.6
+    # minutes** behind `build`'s queue (39 pull-request runs, 09:03-21:43Z, p90 290, max
+    # 367) while the hosted pool picked up every job it was given in 0.1 minutes — so the
+    # edge that mattered was `selftest`/`memory` → `build`, which is a hosted required check
+    # waiting on a box lane, not the trunk. This job is what keeps the delivered narrowing
+    # (a corpus row, a doc page, a harness test does not pay for the ladder) while the answer
+    # is now available without the box in the path.
     #
-    # `timeout-minutes` is deliberately short: a hung build must fail the check in
-    # minutes, not hold a merge open. (It does not cover a worker that is offline — a
-    # queued job has no timeout — which is what `preflight` exists to name.)
-    needs: [settle]
-    # `always()` because `settle` is skipped on every event that is not a push, and a
-    # job that needs a skipped job is skipped whatever its own `if` says. On a push the
-    # condition is the settle job's answer: `no` means a newer landing owns the tip.
-    # Fail open. `settle` has to say `no` in so many words for a landing to skip its
-    # build; a settle that produced nothing (a step that did not run, a token that could
-    # not read the tip) must not be able to turn a landing into an empty green run. On
-    # 108e8406 the whole run read `success` with eleven skipped jobs because this asked
-    # for `== 'yes'` and got an empty string, and the E0063 break it should have caught
-    # surfaced three minutes later on the next landing instead.
-    if: always() && (github.event_name != 'push' || needs.settle.outputs.verify != 'no')
-    runs-on: *pr-lane-runner
-    timeout-minutes: 20
+    # Its own host is the image, for the same reason: an anchor that decides what a required
+    # lane measures must never be the queue that lane is in. Measured work: one `git diff`
+    # on a two-commit checkout.
+    #
+    # Not on a landing: a push measures the trunk, which the decider answers `run` for without
+    # reading the change set, and a landing's lanes are pinned by
+    # `test_a_landing_pays_for_the_build_and_the_corpus_gate_and_nothing_else` — a job that
+    # runs on every push has to be argued for in runner slots, and this one would buy nothing
+    # there. A skipped `peak` does not take `build` or `verdict` with it: both carry
+    # `always()`, and `memory` does not run on a push at all.
+    if: github.event_name != 'push'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
     outputs:
-      # Whether this change can move the compiler's own peak, decided once here because
-      # every lane that needs it already waits for this job. `run` unless the change set
-      # is provably inert — the default is the measurement, so a decision that could not
-      # be made is a lane that runs (see the decider below).
       peak: ${{ steps.peak.outputs.peak }}
       peak_reason: ${{ steps.peak.outputs.peak_reason }}
     steps:
       - uses: actions/checkout@v4
         with:
-          # Two commits, because the peak decider below diffs this checkout against the
-          # commit it was made from: `HEAD^1` is the pull request's base tip and
-          # `HEAD^1..HEAD` is exactly what this change does to the tree. Depth 1 carries
-          # neither, and the depth difference is one commit on a 40 s lane.
+          # Two commits, because the decider below diffs this checkout against the commit
+          # it was made from: `HEAD^1` is the pull request's base tip and `HEAD^1..HEAD` is
+          # exactly what this change does to the tree. Depth 1 carries neither, and the
+          # depth difference is one commit on a lane this short.
           fetch-depth: 2
 
       - name: Decide whether this change can move the compiler's own peak
@@ -816,6 +827,46 @@ jobs:
             esac
           done <<< "$changed"
           decide skip "$(printf '%s' "$changed" | tr '\n' ' ' | cut -c1-240) — every changed path is inert for the compiler's own peak (corpus rows, prose, harness or script tests)"
+
+  build:
+    # One compile, for the gates that still take the handoff: `derive` on a landing and
+    # `in-process`, which both read this job's `bustc` out of the artifact. `selftest` and
+    # `memory` build their own now — see their `needs` — so that the two required checks
+    # cannot be queued behind this lane's host.
+    #
+    # A pull request runs on `poopmachine` and a landing on the hosted image (see
+    # `PR_LANE_RUNNER`), which is the split by subject and not by convenience: what this job
+    # produces is a `bustc` and a tar of the tree, and both read the same on either host. It
+    # ran on the box for a day (#965) and was moved back when the box was the slower queue;
+    # on 16 Dec the image was the queue that served nothing, and the box's 0.7 min is a
+    # runner this lane did not otherwise have. The one thing the box must not do is fail for
+    # want of a toolchain: `rustup: command not found` is what kept it reverted, so the
+    # composite below installs rustup when it is absent (and treats a rustup whose shims
+    # point at nothing as absent), installs the pinned channel only when that channel is not
+    # already there, and never reaches the network for what is present.
+    #
+    # `timeout-minutes` is deliberately short: a hung build must fail the check in
+    # minutes, not hold a merge open. (It does not cover a worker that is offline — a
+    # queued job has no timeout — which is what `preflight` exists to name.)
+    needs: [settle, peak]
+    # `always()` because `settle` is skipped on every event that is not a push, and a
+    # job that needs a skipped job is skipped whatever its own `if` says. On a push the
+    # condition is the settle job's answer: `no` means a newer landing owns the tip.
+    # Fail open. `settle` has to say `no` in so many words for a landing to skip its
+    # build; a settle that produced nothing (a step that did not run, a token that could
+    # not read the tip) must not be able to turn a landing into an empty green run. On
+    # 108e8406 the whole run read `success` with eleven skipped jobs because this asked
+    # for `== 'yes'` and got an empty string, and the E0063 break it should have caught
+    # surfaced three minutes later on the next landing instead.
+    if: always() && (github.event_name != 'push' || needs.settle.outputs.verify != 'no')
+    runs-on: *pr-lane-runner
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # One commit: the peak decider moved to the `peak` job, which is where the
+          # two-commit diff is read now.
+          fetch-depth: 1
 
       - name: Give this job scratch and a build tree of its own
         id: scratch
@@ -908,10 +959,19 @@ jobs:
         #   they measure in their own job now, where it lands in parallel with the
         #   gate instead of in front of it, and `build_manifest.py write` refuses a
         #   binary older than the checkout there exactly as it did here.
+        id: compile
         env:
           CARGO_INCREMENTAL: '0'
         run: |
+          # The wall this step took, recorded beside the binary rather than inferred from
+          # the job's duration: a build that finishes in 40 s where its sibling took 5m39s
+          # is the tell that one of them restored a tree instead of compiling this one, and
+          # a reader should not have to compare two runs' timings by hand to see it.
+          started=$(date +%s)
           cd compiler && cargo build -p busty-driver --bin bustc
+          wall=$(( $(date +%s) - started ))
+          echo "wall_s=$wall" >> "$GITHUB_OUTPUT"
+          echo "compiled debug/bustc in ${wall}s"
 
       - name: Refuse to package a binary older than the checkout, and record what this build is
         # `compiler/target` is restored from a cache keyed on the lockfile, not on the
@@ -931,10 +991,21 @@ jobs:
         # pull requests that are each green against their own ref can be jointly red,
         # and the master push run is the first thing that sees the pair —
         # `docs/derived-artifacts.md`.)
+        #
+        # The wall reaches this step through the environment rather than as an expression in
+        # the command line, because the step's own shell is also run outside Actions by
+        # `harness/tests/test_derived.py::BuildFreshnessTest` — and a body that only parses
+        # under Actions is a step nothing can test. An unset wall writes a manifest with no
+        # wall rather than a wall of zero: `describe` then says nothing about one, which is
+        # the honest reading of a build that did not measure itself.
+        env:
+          BUSTY_BUILD_WALL: ${{ steps.compile.outputs.wall_s }}
         run: |
+          wall=()
+          if [ -n "${BUSTY_BUILD_WALL:-}" ]; then wall=(--wall "$BUSTY_BUILD_WALL"); fi
           python3 scripts/build_manifest.py write --target compiler/target \
             --out compiler/target/build-manifest.json \
-            --binary debug/bustc
+            --binary debug/bustc "${wall[@]}"
 
       - name: Package this run's build for the gate
         # A tar, not the directory: a tree left for the next job to pick up lost
@@ -1137,7 +1208,7 @@ jobs:
     # whatever the graph says. An unreadable job list is a transient API failure, not
     # evidence: it falls back to `needs` with a warning rather than manufacturing a red.
     if: always()
-    needs: [settle, build, selftest, memory, in-process]
+    needs: [settle, peak, build, selftest, memory, in-process]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -1151,8 +1222,8 @@ jobs:
           LANE_SELFTEST: ${{ needs.selftest.result }}
           LANE_MEMORY: ${{ needs.memory.result }}
           LANE_INPROCESS: ${{ needs.in-process.result }}
-          PEAK: ${{ needs.build.outputs.peak }}
-          PEAK_REASON: ${{ needs.build.outputs.peak_reason }}
+          PEAK: ${{ needs.peak.outputs.peak }}
+          PEAK_REASON: ${{ needs.peak.outputs.peak_reason }}
         shell: bash
         run: |
           set -uo pipefail
@@ -1186,10 +1257,10 @@ jobs:
           esac
           # `memory` is a nightly's lane: it is off a landing by design and required everywhere else.
           #
-          # A `skipped` memory is a pass only when `build` declared it: the lane is scoped to
+          # A `skipped` memory is a pass only when `peak` declared it: the lane is scoped to
           # changes that can move the compiler's own peak, and a skip with no declaration
           # behind it is the failure this job exists for — so the two are read together and
-          # the declared one is printed rather than swallowed. `peak` empty (a build that
+          # the declared one is printed rather than swallowed. `peak` empty (a job that
           # produced no decision, a re-run of an old attempt) lands in the fail branch.
           # A cancelled `memory` is not the landing's exemption and not a skip by
           # declaration: it measured nothing, on any event, so it is named on all of them.
@@ -1207,7 +1278,7 @@ jobs:
                     echo ""
                     echo "$PEAK_REASON"
                     echo ""
-                    echo "The \`memory\` lane is unchanged and still blocks every change that can move the compiler's own peak; \`build\` decided this change set cannot. The decision and its reason are in \`build\`'s \`Decide whether this change can move the compiler's own peak\` step."
+                    echo "The \`memory\` lane is unchanged and still blocks every change that can move the compiler's own peak; \`peak\` decided this change set cannot. The decision and its reason are in the \`peak\` job's \`Decide whether this change can move the compiler's own peak\` step."
                   } >> "$GITHUB_STEP_SUMMARY"
                 else
                   bad="$bad memory=$LANE_MEMORY(no declaration: peak='${PEAK:-}')"
@@ -1428,8 +1499,11 @@ jobs:
     # #608: a leaf needing an `always()`-rescued middle job skips when its own `if` has no
     # `always()` and runs when it does.
     #
-    # `needs.build.result == 'success'` is what the condition was always meant to say: run
-    # when the build built, never on a red or skipped one.
+    # It now carries the stand-down clause itself, because the `needs` that used to say it
+    # for this lane is gone: `needs.build.result == 'success'` meant "run when the build
+    # built, never on a red or skipped one", and the one way `build` was legitimately
+    # skipped is a landing superseded by a newer one. `settle`'s `verify` is that answer
+    # read directly, which is what `build`'s own `if` already does.
     #
     # The cap is 60 and not 30, and the sentence this proves is the point: **a threshold
     # tuned for an idle box kills a lane that is working on a saturated one.** This is a
@@ -1450,9 +1524,30 @@ jobs:
     # cap: measured over the same window on the same box, `build` is 0.7 min (worst of five,
     # 1.8) and `refuse-freshness` 0.2 min, so a raise there would buy a longer hang on a
     # wedged lane, not a lane back.
-    if: always() && needs.build.result == 'success'
+    #
+    # **It no longer needs `build`.** A required check that `needs:` a box lane inherits that
+    # lane's queue, and the split moved only the *pool* answering this job, not the edge in
+    # front of it: on 18 Dec, over 09:03-21:43Z, a pull request's `selftest` was queued a
+    # median **153.6 minutes** after `build` was queued (39 runs, p90 290, max 367) while
+    # this job's own host answered in 0.1 minutes. So the bar was being served by a fast pool
+    # and released by a slow one, and the required check reported two and a half hours late
+    # with nothing about the tree at fault. This job compiles what its corpus lane runs, from
+    # this checkout, in the step below — the same `cargo build` the box lane runs, one extra
+    # cold compile billed to a pool that was idle — and the edge is gone. `build` still runs
+    # for a landing and for the lanes that take its handoff (`derive`, `in-process`).
+    #
+    # What that compile costs, measured rather than guessed: the box's own `build` job is a
+    # median 1.8 minutes end to end of which the compile is ~80 s (run 49258325265), and this
+    # lane's `rust-env` restores the compiler workspace's target cache, so the first build
+    # here is a partial recompile of a cached tree. Against that, the 153.6-minute median the
+    # edge cost.
+    #
+    # The stand-down condition is `build`'s, kept verbatim: a landing superseded by a newer
+    # one does not verify its own tree, and a required lane that skips must fail the run —
+    # `verdict` is what makes that red, not this `if`.
+    if: always() && (github.event_name != 'push' || needs.settle.outputs.verify != 'no')
     runs-on: *graded-runner
-    needs: build
+    needs: [settle]
     timeout-minutes: 60
     env:
       # `harness/tests/test_denominator.py`'s two sampler tests measure a live
@@ -1484,8 +1579,8 @@ jobs:
         # reason: the lanes need scratch on the 237 GB disk rather than in `/tmp`
         # (a 3.8 GB tmpfs shared with every other job here — the conformance lane
         # staged into it and died with `Errno 122`, run 48109943711), and the build
-        # arrives as a tar this run wrote, which the next step unpacks into a tree
-        # that is this job's alone.
+        # step compiles into a tree this job owns rather than into a checkout another
+        # job on this worker may be reading.
         if: runner.environment == 'self-hosted'
         shell: bash
         run: |
@@ -1519,22 +1614,41 @@ jobs:
           ir-assembler: true
           cache-targets: ${{ runner.environment == 'self-hosted' && 'false' || 'true' }}
 
-      - name: Take this run's build
-        # The artifact this run's `build` job uploaded, unpacked into this job's
-        # tree and held to the manifest that names the commit and the source bytes
-        # it was built from. The composite is the one place that logic lives, so a
-        # lane that only reads the tree cannot disagree with another about what it
-        # unpacked. Why the artifact is named for the run and why it travels as a
-        # tar rather than a path is in that action.
-        uses: ./.github/actions/take-build
-        with:
-          target: ${{ env.BUSTY_TARGET_ROOT }}
-          # The driver the corpus lane runs. The test binaries are `debug/deps`,
-          # which the archive does NOT carry — shipping them costs ~1.9 GB to every
-          # consumer of this artifact to save a relink inside the compiler lane — so
-          # `cargo test` below builds them here, and a handoff that lost the driver
-          # fails here rather than being rebuilt quietly.
-          binaries: debug/bustc
+      - name: Compile the driver this gate runs, and record what it built
+        # This job's own build, not `build`'s artifact: the required check must not be
+        # released by the lane it used to wait for (see the note on `needs`). Two things
+        # are kept from the handoff path, because they are what made it trustworthy —
+        # the stale-binary refusal and the record of the tree it came from.
+        #
+        # `cargo build` with no package selection, not `-p busty-driver --bin bustc`:
+        # `busty-macro-host` is a separate crate that the driver spawns out of its own
+        # directory, so a build that names the driver alone leaves the host behind and a
+        # proc-macro corpus case then refuses with `the proc-macro host binary ... is not
+        # where the compiler looked` (BUST-710, BUST-795). The whole-workspace build is
+        # what both the box lane and the documented local recipe run.
+        #
+        # `write` refuses a `bustc` older than a source it should have read — the hazard
+        # a restored `compiler/target` cache opens, since a cache is keyed on the
+        # lockfile and not on the source — and records `head_sha`, a digest over the
+        # source bytes, and the binary's own sha256. `verify` is the reader's half and
+        # refuses a manifest whose head is not this checkout, so the lane cannot report on
+        # a binary from another tree.
+        env:
+          CARGO_INCREMENTAL: '0'
+        run: |
+          # The compile's own wall, recorded beside the binary: this is the lane whose red
+          # a warm tree used to explain, and a build of 47 s here beside a five-minute
+          # sibling is the tell. It travels in the manifest so the lane can print it.
+          started=$(date +%s)
+          (cd compiler && cargo build)
+          wall=$(( $(date +%s) - started ))
+          python3 scripts/build_manifest.py write --target compiler/target \
+            --out compiler/target/build-manifest.json \
+            --binary debug/bustc --wall "$wall"
+          python3 scripts/build_manifest.py verify \
+            --manifest compiler/target/build-manifest.json \
+            --target compiler/target --binary debug/bustc
+          md5sum compiler/target/debug/bustc
 
       - name: Gate the published conformance pair against itself
         # `--gate` on the branch no longer compares the live run to the committed
@@ -1968,7 +2082,10 @@ jobs:
     # `ast_census` takes four shapes at 5k; the tier sweep takes `tiers`;
     # `real-source` takes the pinned crates; the store is measured at three rungs of
     # its own; and on a pull request `bin:hello` and `bin:workload` are measured once
-    # for the link-path row, which nothing else measures.
+    # for the link-path row, which nothing else measures. The bar's own sweep walks
+    # the coverage rows as a second `head_to_head` call (`check_bar.py --cover all`)
+    # on the schedule, a dispatch and a `heavy` row, never on a pull request: a real
+    # crate at its own size, and a rung above 100k in each shape.
     #
     # Not on a push. A landing used to queue this job and lose it: landings arrive
     # every 2-3 minutes, the job needs about 5.5, and `cancel-in-progress`
@@ -1995,14 +2112,32 @@ jobs:
     # rung inputs, this workflow) still runs it. `verdict` reads the same two outputs and
     # prints the reason, so a skip is never silent, and a skip this job cannot point at a
     # declaration for still fails the run.
-    if: always() && needs.build.result == 'success' && github.event_name != 'push' && needs.build.outputs.peak != 'skip'
-    # `needs: build` for the debug driver in the run's handoff, and for nothing
-    # else: the shipped `--release` driver is compiled in this job's own tree, by
-    # the step that measures it. That moved here for the wall — 52 s of `build`
-    # (run 49258325265) is 52 s every pull request's required check waits for,
-    # while this lane runs beside it with a runner and a 288 s job that `selftest`'s
-    # 436 s bounds — and the manifest `build` writes still says which checkout its
-    # half came from, with a second one written beside the release build.
+    if: always() && github.event_name != 'push' && needs.peak.outputs.peak != 'skip'
+    # **No `needs: build`.** This was the last edge from a required check to a box lane:
+    # `memory` took the debug driver out of `build`'s handoff, so the graded row could not
+    # start until `build` got a `poopmachine` runner — and on 18 Dec, 09:03-21:43Z, a pull
+    # request's `selftest` was queued a median 153.6 minutes after `build` was (39 runs, p90
+    # 290) while this lane's own host answered in 0.1 minutes. The lane now compiles both
+    # profiles it reads, in this job's tree, from this checkout, and records what it built:
+    # one `build-manifest.json` naming `debug/bustc` and `release/bustc`.
+    #
+    # The graded row is a number about the compiler that ships, so the provenance rules
+    # that guarded the handoff guard this path instead, and none of them is relaxed:
+    # `build_manifest.py write` refuses a binary older than any source the build should
+    # have read (the stale-binary hazard a restored cache opens — this job's `rust-env`
+    # caches no target tree, so its build is cold), `verify` refuses a manifest whose
+    # `head_sha` is not this checkout, and `head_to_head.py` records the same
+    # `head_record(ROOT)` head into the artifact beside the binary's `stale` reading, which
+    # `check_bar.py` refuses the row without (exit 7). A row that cannot say which tree it
+    # measured is not published; a binary older than the tree is refused rather than
+    # footnoted.
+    #
+    # What the two builds cost against that: the box's whole `build` job is a median 1.8
+    # min end to end with ~80 s of compile (run 49258325265), and the release link it used
+    # to do here — 52 s — is unchanged. The debug tree it used to receive as an artifact is
+    # now a compile of the same crate graph on a four-core hosted runner that was idle, and
+    # the `busty-macro-host` binary is built beside `bustc` so no proc-macro rung can refuse
+    # for a host the release build did not make.
     #
     # Hosted on every event but a push. It was on the box for one
     # round and the ingest failed there: `real_source.py` reads the pinned crates
@@ -2012,7 +2147,11 @@ jobs:
     # passed this job on a hosted runner. That is an environment dependence, not a
     # measurement, and the box is where it must not be debugged. The full four-rung
     # ladder on master needs a memory ceiling the box does not have either.
-    needs: build
+    #
+    # `peak` and nothing else: the answer to "can this change move the graded peak" comes
+    # from a job on this same host, so the gate that decides whether this lane runs is not
+    # a queue this lane could be stuck behind.
+    needs: [peak]
     # `GRADED_RUNNER`, never the anchor: this lane grades the 10x block, and the graded
     # row is judged on `cox.local`. A laptop row is a different host class and must never
     # be compared to it.
@@ -2058,13 +2197,14 @@ jobs:
       - uses: ./.github/actions/rust-env
         with:
           shared-key: memory
-          # One entry per line, `manifest -> target`: the store's crate and the
-          # bench crate are what this job builds. `compiler -> target` is not here
-          # any more: this job builds no part of the compiler, it takes the run's
-          # handoff.
+          # One entry per line, `manifest -> target`: the store's crate, the bench
+          # crate, and the compiler workspace, which this job compiles itself now that
+          # it takes no handoff. The `memory` key is what keeps that build's registry
+          # warm; `cache-targets` below keeps the tree cold on purpose.
           workspaces: |
             experiments/flat-store -> target
             bench/app -> target
+            compiler -> target
           # Registry only, and not `true` as it was: restoring `bench/app/target`
           # gave `cargo build` a dep-info file whose build-script output was gone
           # ("could not parse/generate dep info at .../build/serde_derive/.../out",
@@ -2081,38 +2221,45 @@ jobs:
           sudo cpupower frequency-set -g performance 2>/dev/null || true
           ./busty doctor --json | tee doctor.json
 
-      - name: Take this run's build
-        # The debug driver, which the shape and phase instruments are written
-        # around. `head_to_head.py` has no default for `--bustc` any more, so no
-        # step can pick one by silence.
+      - name: Build both profiles this row reads, and record what it built
+        # This job's own build of both binaries the lane runs, from this checkout:
+        # `release/bustc` is what the ladder and the bar are about, `debug/bustc` is what
+        # the shape, phase and arena instruments are written around, and
+        # `release/busty-macro-host` is what the release driver spawns out of its own
+        # directory.
         #
-        # The `release` profile is NOT in the handoff any more: it was 52 s of
-        # `build`, and `build` is the run's serial prefix — `selftest` waits for it
-        # — while this lane is off the merge path with a runner of its own. So the
-        # shipped driver the ladder and the bar gate are about is compiled here, in
-        # the next step, from this checkout: 52 s on a hosted four-core runner
-        # (run 49258325265) inside a lane of 288 s that `selftest`'s 436 s bounds.
-        # `build`'s manifest, verified by this step for the binary it did carry, is
-        # joined by a second one naming the release build this job made.
-        uses: ./.github/actions/take-build
-        with:
-          binaries: debug/bustc
-
-      - name: Build the shipped profile this row is about
-        # Same command, same profile config, same refusal as `build`'s: a `bustc`
-        # cargo restored or an earlier step left behind is older than a source it
-        # should have read, and `build_manifest.py write` names the source and fails
-        # rather than letting a memory row describe a tree nobody shipped. Its own
-        # manifest, because this job's debug tree came from the artifact and its
-        # release tree did not.
+        # The debug build is `cargo build` with no package selection, never
+        # `-p busty-driver --bin bustc`: `busty-macro-host` is a separate crate, so a build
+        # that names the driver alone leaves the host behind and a proc-macro rung refuses
+        # with `the proc-macro host binary ... is not where the compiler looked`
+        # (BUST-710, BUST-795). The release build names the host explicitly for the same
+        # reason, since the release profile's fat LTO is per binary and the driver looks
+        # for the host beside itself.
+        #
+        # One manifest for both, written where `build` writes its own and by the same
+        # script: `write` refuses a `bustc` older than any source it should have read —
+        # this job's tree is cold (`cache-targets: "false"`), so a binary older than the
+        # checkout can only be one that was not built here — and `verify` refuses a
+        # manifest whose `head_sha` is not this checkout. The graded row then names the
+        # same head through `head_to_head.py`'s `head_record`, and `check_bar.py` refuses
+        # a row without it (exit 7).
         env:
           CARGO_INCREMENTAL: '0'
         run: |
-          (cd compiler && cargo build --release -p busty-driver --bin bustc)
+          started=$(date +%s)
+          (cd compiler && cargo build)
+          wall=$(( $(date +%s) - started ))
+          (cd compiler && cargo build --release -p busty-driver -p busty-macro-host)
           python3 scripts/build_manifest.py write --target compiler/target \
-            --out compiler/target/build-manifest-release.json \
-            --binary release/bustc
-          md5sum compiler/target/release/bustc
+            --out compiler/target/build-manifest.json \
+            --binary debug/bustc --binary release/bustc --wall "$wall"
+          python3 scripts/build_manifest.py verify \
+            --manifest compiler/target/build-manifest.json \
+            --target compiler/target \
+            --binary debug/bustc --binary release/bustc
+          md5sum compiler/target/debug/bustc compiler/target/release/bustc \
+            compiler/target/release/busty-macro-host
+          echo "- build manifest: \`compiler/target/build-manifest.json\`, head \`$(python3 -c 'import json; print(json.load(open("compiler/target/build-manifest.json"))["head_sha"])')\`" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Measure peak memory head to head, bustc against rustc
         # The number the 10x bar is about, taken on both compilers with one argv,
@@ -2162,7 +2309,7 @@ jobs:
             > memory/head-to-head/sweep.md
           cat memory/head-to-head/sweep.md >> "$GITHUB_STEP_SUMMARY"
           ./scripts/head_to_head.py --bustc "$PWD/compiler/target/release/bustc" \
-            --tiers "$HEAD_TIERS" --portable "$PORTABLE_RUNGS" \
+            --tiers "$HEAD_TIERS" --portable "$PORTABLE_RUNGS" --crates "" \
             --reps "$REPS" --warmup "$WARMUP" --aa --out memory/head-to-head --text \
             --budget-s 5400 --input-timeout 1800 \
             | tee memory/head-to-head/stdout.txt
@@ -2229,7 +2376,7 @@ jobs:
           # step on a good measurement.
           mkdir -p memory/scaling
           ./scripts/head_to_head.py --bustc "$PWD/compiler/target/release/bustc" \
-            --tiers "" --portable "$SCALING_RUNGS" \
+            --tiers "" --portable "$SCALING_RUNGS" --crates "" \
             --reps 2 --warmup 1 --attribution --out memory/scaling --text \
             | tee memory/scaling/stdout.txt
           cat memory/scaling/summary.md >> "$GITHUB_STEP_SUMMARY"
@@ -2306,6 +2453,23 @@ jobs:
         # host. The base build is a minute of the same cargo cache this job already
         # warms, and the A/B itself is the cheap arm (about a second per rung here;
         # only straddling rungs are measured).
+        #
+        # `--cover` adds the coverage rows, and only on the lanes that own the wide
+        # ladder: `unicode-ident` at its own size and `tier:200k`/`portable:200k`, a
+        # rung above 100k in each shape, at three reps in a second sweep. They are the
+        # rows the claim is about -- a real crate, and the size where the ratio stops
+        # clearing 10x on the flat shape -- and the merge block does not walk them
+        # because a pull request cannot move them and pays two minutes of the scarcest
+        # runner to read them. They are `SHORT_START` rows in `scripts/check_bar.py`:
+        # measured every time this label or the schedule runs, printed with their
+        # shortfall from the bar, and failed when they fall below the value recorded
+        # there. Cost on the scheduled lane: about 10 minutes on top of a 5-10 minute
+        # job, and 0 s on every pull request. `tier:200k` is 7 of those minutes: a
+        # 34 s bustc compile and a 16 s rustc one, each rep, four rounds -- and the
+        # sampler's freezes make the rustc arm read ~140 s instead of 16 s, which is
+        # the instrument's known cost on a big peak, not a slow compiler. That is the
+        # price of two rows nothing priced before; the alternative was a claim about
+        # real crates and scale with no row of either.
         run: |
           set +e
           mkdir -p memory/bar
@@ -2346,7 +2510,7 @@ jobs:
             exit 8
           fi
           ./scripts/check_bar.py --bustc "$PWD/compiler/target/release/bustc" $against \
-            --out memory/bar --text 2>&1 | tee memory/bar/report.txt
+            --cover "$COVER" --out memory/bar --text 2>&1 | tee memory/bar/report.txt
           code=${PIPESTATUS[0]}
           echo "check_bar exit: $code"
           case "$code" in
@@ -2368,6 +2532,13 @@ jobs:
             7) echo "::error::the row cannot be shown to be about a build of this tree -- either the compiler is older than this tree, or the artifact carries no freshness reading at all -- so it describes a different compiler; rebuild and re-run; see memory/bar/report.txt" ; exit 7 ;;
             *) echo "::error::check_bar.py exited $code, which is this job's own fault" ; exit "$code" ;;
           esac
+        env:
+          # The same rule the ladder above follows, written out for the same reason: a
+          # pull request that has not asked for `heavy` is the narrow case, and a merge
+          # queue entry carries no labels so it takes the narrow path too. Everything
+          # else -- the nightly, a dispatch, a `heavy` row -- prices the coverage rows
+          # as well.
+          COVER: ${{ (github.event_name == 'pull_request' || github.event_name == 'merge_group') && !contains(github.event.pull_request.labels.*.name, 'heavy') && 'none' || 'all' }}
 
       # The link-path row, under the pull request it measured. Kriday asked for
       # `bustc` against `rustc` at every PR with the numbers in a comment, and the
@@ -2414,7 +2585,7 @@ jobs:
           set -o pipefail
           mkdir -p memory/pr-head-to-head
           set +e
-          ./scripts/head_to_head.py --bins hello,workload --tiers '' --portable '' \
+          ./scripts/head_to_head.py --bins hello,workload --tiers '' --portable '' --crates '' \
             --bustc "$PWD/compiler/target/release/bustc" \
             --reps 5 --warmup 1 --budget-s 240 --input-timeout 120 \
             --out memory/pr-head-to-head --text 2>&1 | tee memory/pr-head-to-head/measure.txt
@@ -3269,6 +3440,16 @@ jobs:
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
     needs: selftest
+    # The one lane in this file that had no bound, so a wedged `busty run` could hold a
+    # runner until the six-hour default. The number is derived from the lane's own contract
+    # rather than from a percentile, and the reason is stated with it: this job has been
+    # `skipped` in every run since 17 Dec (the nightly fails ahead of it), so there is no
+    # measured distribution of its wall to take one from, and inventing a percentile would
+    # be the guess the rule against guessing exists for. What bounds an honest run is the
+    # plan's own budget — `./busty run --plan cargo --budget-s 1800` — which makes the driver
+    # exit 3 rather than run on, plus checkout, `rust-env` and the artifact save. 45 leaves
+    # that 50% of headroom, so only a hang reaches it.
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - uses: ./.github/actions/rust-env
@@ -3500,10 +3681,12 @@ jobs:
         env:
           CARGO_INCREMENTAL: '0'
         run: |
+          started=$(date +%s)
           (cd compiler && cargo build --release -p busty-driver --bin bustc)
+          wall=$(( $(date +%s) - started ))
           python3 scripts/build_manifest.py write --target compiler/target \
             --out compiler/target/build-manifest.json \
-            --binary release/bustc
+            --binary release/bustc --wall "$wall"
 
       - name: Measure the distance to the tree
         run: |

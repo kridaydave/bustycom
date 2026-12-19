@@ -1114,8 +1114,28 @@ pub fn parse_type_prefix(s: &str) -> Result<(Ty, &str), String> {
         return Ok((Ty::Struct(fields), &s[e+1..]));
     }
     if s.starts_with('[') {
-        // [N x T]
-        let e = s.find(']').ok_or("array type")?;
+        // `[N x T]`, where `T` is any type including another array: the closing
+        // bracket is the *matching* one, so `[[2 x i64]; 2]` spelled as
+        // `[2 x [2 x i64]]` reads past the inner `]` rather than stopping at it.
+        let e = {
+            let b = s.as_bytes();
+            let mut depth = 0i32;
+            let mut found = None;
+            for (i, &c) in b.iter().enumerate() {
+                match c {
+                    b'[' => depth += 1,
+                    b']' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            found = Some(i);
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            found.ok_or("array type")?
+        };
         let inner = &s[1..e];
         let mut it = inner.splitn(2, " x ");
         let n: u64 = it.next().unwrap_or("0").trim_ascii().parse().unwrap_or(0);
@@ -1647,10 +1667,10 @@ impl<'a> FnCtx<'a> {
 /// names an offset rather than a destination — a wide store through either is how
 /// the emitter writes into a buffer.
 pub fn check_store_widths(module: &Module) -> Result<(), String> {
-    /// Record what one pointer names. A name the module reuses for two different
-    /// pointer types — `%bufp` is a `%fmt.sink` field in one function and a byte
-    /// cursor in another — cannot be followed, so it becomes unknown rather than
-    /// whichever assignment came last.
+    /// Record what one pointer names. One body may size one name two ways — an
+    /// alloca in `entry` and a `getelementptr` over it later — and a name with
+    /// two sizes cannot be followed, so it becomes unknown rather than whichever
+    /// assignment came last.
     fn record<'a>(
         pointee: &mut FxHashMap<&'a str, Option<u64>>,
         unknown: &mut FxHashSet<&'a str>,
@@ -1683,9 +1703,15 @@ pub fn check_store_widths(module: &Module) -> Result<(), String> {
     }
 
     let named = &module.named;
-    let mut pointee: FxHashMap<&str, Option<u64>> = FxHashMap::default();
-    let mut unknown: FxHashSet<&str> = FxHashSet::default();
+    // One body at a time. Every body's temps start again at zero — `%g1` is a
+    // `Vec` glue's field cursor and, in the next glue, the pointer a `Box` hands
+    // its pointee — so a name sizes the storage the body that minted it wrote,
+    // and nothing else. Read module-wide, two bodies that agree on a name but not
+    // on what it holds answer for each other, and a store that fits its own
+    // destination reads as an overflow of a stranger's slot.
     for def in &module.defines {
+        let mut pointee: FxHashMap<&str, Option<u64>> = FxHashMap::default();
+        let mut unknown: FxHashSet<&str> = FxHashSet::default();
         for block in &def.blocks {
             for instr in &block.instrs {
                 match instr {
@@ -1740,8 +1766,6 @@ pub fn check_store_widths(module: &Module) -> Result<(), String> {
                 }
             }
         }
-    }
-    for def in &module.defines {
         for block in &def.blocks {
             for instr in &block.instrs {
                 let Instr::Store { ty, dst: Operand::Var(dest), .. } = instr else { continue };
@@ -1894,6 +1918,17 @@ mod store_width_tests {
         let ir = "define void @f() {\n  %s = alloca { i8, i32 }\n  %f0 = getelementptr inbounds { i8, i32 }, ptr %s, i64 0, i32 0\n  %f1 = getelementptr inbounds { i8, i32 }, ptr %s, i64 0, i32 1\n  store i8 1, ptr %f0\n  store i32 2, ptr %f1\n  store i64 3, ptr %f0\n  ret void\n}";
         let error = check_store_widths(&module(ir)).expect_err("a word into a one-byte field must be refused");
         assert!(error.contains("(%f0)"), "{error}");
+    }
+
+    #[test]
+    fn a_name_two_bodies_share_is_sized_by_the_body_that_stored_through_it() {
+        // Every body's temps start again at zero, so `%g1` is a field cursor in
+        // one glue and, in the next, the pointer a `Box` hands its pointee. The
+        // 24-byte store fits the string it zeroes; the eight-byte member was a
+        // different variable in a different body, and answering for it refuses a
+        // program rustc accepts.
+        let ir = "define void @glue_v(ptr %p) {\n  %g1 = getelementptr inbounds { ptr, i64, i64 }, ptr %p, i32 0, i32 0\n  store ptr null, ptr %g1\n  ret void\n}\ndefine void @glue_box(ptr %p) {\n  %g2 = load ptr, ptr %p\n  store { ptr, i64, i64 } zeroinitializer, ptr %g2\n  store { ptr, i64, i64 } zeroinitializer, ptr %g1\n  ret void\n}";
+        assert!(check_store_widths(&module(ir)).is_ok());
     }
 }
 

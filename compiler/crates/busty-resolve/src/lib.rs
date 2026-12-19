@@ -77,6 +77,12 @@ use busty_syntax::{
 #[derive(Default)]
 pub struct Externs {
     pub crates: Vec<(String, MetaIndex)>,
+    /// The crates a direct dependency re-exported as a whole — `syn`'s `pub use
+    /// quote;` — read from the archives the dependency was linked against because
+    /// cargo hands a dependent only its *direct* dependencies as `--extern`. A
+    /// dependent that was handed one of these itself keeps its own image; this list
+    /// is what answers the re-exported path when it was not.
+    pub reexported: Vec<(String, MetaIndex)>,
 }
 
 /// One module of the tree. The crate root is [`CRATE_ROOT`]; every other module
@@ -1217,6 +1223,10 @@ fn open_head(head: Ty) -> bool {
             | Ty::Assoc(_)
             | Ty::AssocRef { .. }
             | Ty::ConstParam(_)
+            // An array whose length is a parameter covers every length, so no one
+            // head names it: `impl<A, const N: usize> Mk for [A; N]` answers a call
+            // on `[u8; 3]` and on `[i64; 5]` alike.
+            | Ty::ArrayParam { .. }
     ) || matches!(
         head,
         Ty::Array { elem, .. } | Ty::Vec { elem } | Ty::Option { elem } | Ty::RawPtr { elem, .. } | Ty::Slice { elem, .. }
@@ -1348,6 +1358,56 @@ pub struct ExternImage {
     pub macros: Vec<(String, bool)>,
 }
 
+/// One record an image wrote whose signature names the floor's `Result`, kept
+/// until that type can be instantiated.
+///
+/// A signature is bound while the images are read, which is **before** the
+/// floor's own items get their parameter lists: at that moment `Result` is a
+/// declaration with no parameters, so `instantiate` answers the bare template —
+/// and `Result`'s template is not `Result<A, B>`'s layout, which is how a
+/// `Result` crossing the boundary once compiled into a **segfault**. So the
+/// record's def and name are made at bind time (an import of it must bind) and
+/// its signature is settled by [`Resolution::settle_extern_results`], which the
+/// driver calls once the floor's table is installed.
+#[derive(Clone, Debug)]
+pub enum DeferredRecord {
+    Fn {
+        krate: String,
+        record: String,
+        def: DefId,
+        symbol: String,
+        params: Vec<busty_meta::MetaTy>,
+        ret: busty_meta::MetaTy,
+        adts: HashMap<String, DefId>,
+    },
+    Method {
+        krate: String,
+        record: String,
+        def: DefId,
+        symbol: String,
+        self_ty: Ty,
+        receiver: Option<ReceiverKind>,
+        params: Vec<busty_meta::MetaTy>,
+        ret: busty_meta::MetaTy,
+        adts: HashMap<String, DefId>,
+    },
+    TraitMethod {
+        krate: String,
+        record: String,
+        def: DefId,
+        symbol: String,
+        self_ty: Ty,
+        receiver: Option<ReceiverKind>,
+        params: Vec<busty_meta::MetaTy>,
+        ret: busty_meta::MetaTy,
+        trait_module: ModuleId,
+        trait_def: DefId,
+        name: String,
+        impl_def: DefId,
+        adts: HashMap<String, DefId>,
+    },
+}
+
 impl ExternImage {
     /// The shape that kept `path` (a path inside the dependency) out of its image.
     pub fn withheld(&self, path: &str) -> Option<busty_meta::MetaShape> {
@@ -1429,6 +1489,31 @@ pub struct Resolution {
     /// path a dependent wrote into a crate this build *did* read is answered with
     /// the shape that withheld the item rather than as a name that does not exist.
     pub extern_images: Vec<ExternImage>,
+    /// The records an image wrote whose signature names the floor's `Result`, in
+    /// the order the images were read: their signatures are settled once the
+    /// floor's own declaration has parameters. See [`DeferredRecord`].
+    deferred: Vec<DeferredRecord>,
+    /// The instantiations of the floor's `Result` this crate built, by the def
+    /// [`Resolution::instantiate`] made for them, as `(ok, err)`.
+    ///
+    /// The image writer reads it *after* the item pass, and
+    /// [`Resolution::drop_pass_tables`] has by then freed the instantiation rows
+    /// that would answer the same question — so a signature that names
+    /// `Result<A, B>` would have no way to say which two types it is. The rows
+    /// are the size of the distinct `Result`s a crate builds, and the table that
+    /// answers `4` cannot be recomputed later.
+    result_instances: HashMap<DefId, (DefId, Ty, Ty)>,
+    /// The names an `extern crate self as name;` item at the crate root gave the
+    /// crate's own root. rustc answers such a name from every module, and through a
+    /// leading `::`, exactly as it answers a crate in the extern prelude — this is
+    /// how `syn` names itself in its own nested modules.
+    self_aliases: Vec<String>,
+    /// The crates a dependency re-exported wholesale, by the crate's own name, with
+    /// the module that roots the image this build read for it. The module is a child
+    /// of the crate root under a name no source can spell, so the re-exported path
+    /// is the only way a program reaches it — which is rustc's rule for a crate a
+    /// dependent did not name.
+    reexport_roots: Vec<(String, ModuleId)>,
     /// The methods a dependency's traits declare, by trait def, method name and
     /// crate: a call to one is refused by name, because the method it would run
     /// belongs to an impl in the crate that wrote it.
@@ -1819,6 +1904,13 @@ impl Resolution {
         self.floor_roots.iter().find(|(root, _)| root == name).map(|(_, id)| *id)
     }
 
+    /// Whether an `extern crate self as name;` item at the crate root gave this
+    /// name to the crate's own root, which is what makes `name::` start a path
+    /// from the root the way a crate name does.
+    fn self_alias(&self, name: &str) -> bool {
+        self.self_aliases.iter().any(|alias| alias == name)
+    }
+
     /// Whether `module` already imports a name `name`.
     ///
     /// A spliced library root can provide a module by re-export rather than by
@@ -1886,6 +1978,13 @@ impl Resolution {
         }
         if let Some(root) = self.floor_root(name) {
             return Some(root);
+        }
+        // `extern crate self as name;` makes the crate's own root answer to that
+        // name from every module and through a leading `::`, which is rustc's rule
+        // for the item and the reason `syn` can write `syn::Token` in its own
+        // `scan_expr`. It is not a module of the crate: the answer is the root.
+        if self.self_alias(name) {
+            return Some(CRATE_ROOT);
         }
         let root = self.child(store, CRATE_ROOT, name)?.module;
         self.extern_images.iter().any(|image| image.root == root).then_some(root)
@@ -2485,6 +2584,19 @@ impl Resolution {
             // arm the sentence fell through to `Ty::name`, which has no store and
             // can only spell `dyn {trait}`.
             Ty::DynPointee { def, markers } => format!("dyn {}{}", self.trait_name_of(def), markers.suffix()),
+            // A raw pointer to a trait object is spelled by its pointee, and the
+            // pointee is the object type: the element's own name would read
+            // `*const &dyn T`, which is a pointer to a *reference* — a type no
+            // program writes — and that sentence sent a reader looking for a bug
+            // in their own program where the build had none to show.
+            Ty::RawPtr { elem: ElemTy::Dyn { def, markers, .. }, mutable } => {
+                format!("*{} dyn {}{}", if mutable { "mut" } else { "const" }, self.trait_name_of(def), markers.suffix())
+            }
+            // Every other pointee is named by its own element row: `*const u8`,
+            // `*const [u8]`, `*const &Thing`.
+            Ty::RawPtr { elem, mutable } => {
+                format!("*{} {}", if mutable { "mut" } else { "const" }, self.ty_name_in(elem))
+            }
             // A container is named by its element under this module's own spelling,
             // so a diagnostic that ends at a field's type reads `[MaybeUninit<u8>; 40]`
             // rather than `[{struct}; 40]`: `Ty::name` renders an element it cannot
@@ -3084,6 +3196,41 @@ impl Resolution {
     /// by that limit rather than as a name that does not exist.
     pub fn foreign_member_carried(&self, trait_def: DefId, item: &str) -> bool {
         self.foreign_member_row(trait_def, item).is_some()
+    }
+
+    /// Whether `ty` is one of the floor's sorted-table walk structs, which rustc
+    /// declares as an `Iterator` and this build carries no impl row for.
+    ///
+    /// The floor cannot write the row: a walk's `next` reads the entry at its cursor
+    /// through `busty_btree_key_at`/`busty_btree_val_at`, "which no prelude body can
+    /// call" (`busty-driver/src/prelude.rs:1646`), and it is the *checker* that steps
+    /// these types — `btree_walk_of` (`busty-typeck`) answers `next`, `next_back`,
+    /// `len` and `size_hint` on the type itself. So the trait answer belongs here, by
+    /// shape, the way `Vec`'s and the ranges' do, and a bound `type Iter: Iterator`
+    /// over one of them stops reading `E0277`.
+    ///
+    /// quote 1.0.47's `RepAsIteratorExt` is the shape: `type Iter = btree_set::Iter<'q, T>`
+    /// under a declaration that promises only `Iterator` — no `Item` binding, so
+    /// nothing here has to build the item tuple this build's `&self` answers cannot
+    /// intern.
+    fn walk_iterates(&self, ty: Ty) -> bool {
+        let Some((def, _)) = self.shape(ty) else { return false };
+        let module = self.module_of(def);
+        if !self.is_floor(module) {
+            return false;
+        }
+        let Some(adt) = self.adt(def) else { return false };
+        // `module_name` is the whole path (`std::collections::btree_map`), and the
+        // walk's is the last segment of it.
+        let path = self.module_name(module);
+        match path.rsplit("::").next().unwrap_or_default() {
+            "btree_map" => matches!(
+                adt.name.as_str(),
+                "Iter" | "IterMut" | "IntoIter" | "Keys" | "Values" | "ValuesMut" | "IntoValues"
+            ),
+            "btree_set" => adt.name == "Iter",
+            _ => false,
+        }
     }
 
     /// What a subject yields under `IntoIterator`, for the shapes this build's `for`
@@ -3695,6 +3842,14 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
             if !self.is_closed(arg) {
                 return true;
             }
+            // A call bound is part of the set: `impl<F: FnOnce(u8)> Tag for F` is a
+            // row a struct does not reach, and reading the bound set without it
+            // made that row answer for every type — both impls' methods became
+            // candidates for one call, and the pair that wrote the row at all read
+            // as an `E0119` rustc does not report.
+            if param.call.as_ref().is_some_and(|call| self.call_bound_refutes(store, call, arg)) {
+                return false;
+            }
             self.param_bounds(param).into_iter().all(|(bound, bound_args)| {
                 self.bound_holds_in(store, arg, bound, bound_args, args)
                     && (!param.higher_ranked.contains(&bound) || self.higher_ranked_holds(arg, bound))
@@ -3834,11 +3989,18 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
             // same way they do in `subst_ty`: a literal builds its field types from
             // this path, so a length has to become a number here too.
             Ty::ConstParam(index) => args.get(index as usize).copied().unwrap_or(ty),
-            Ty::ArrayParam { elem, param } => match args.get(param as usize).copied() {
-                Some(Ty::Const(len)) => Ty::Array { elem, len },
-                Some(Ty::ConstParam(index)) => Ty::ArrayParam { elem, param: index },
-                _ => ty,
-            },
+            // An array whose length is a parameter: the length folds to the
+            // argument at its slot, and the element substitutes like any other —
+            // `[T; N]` under `[u8, 3]` is `[u8; 3]`, and leaving the element alone
+            // read `T` back as a parameter of the instantiation it had none of.
+            Ty::ArrayParam { elem, param } => {
+                let elem = self.subst_elem(store, elem, args);
+                match args.get(param as usize).copied() {
+                    Some(Ty::Const(len)) => Ty::Array { elem, len },
+                    Some(Ty::ConstParam(index)) => Ty::ArrayParam { elem, param: index },
+                    _ => Ty::ArrayParam { elem, param },
+                }
+            }
             Ty::Adt(def) => match self.instance(def).cloned() {
                 Some(row) => {
                     let mapped: Vec<Ty> = row.args.iter().map(|arg| self.subst_shape(store, *arg, args)).collect();
@@ -4455,6 +4617,7 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
         rhs: Ty,
         bare: Option<bool>,
     ) -> Option<(DefId, Vec<Ty>)> {
+        let wanted = rhs;
         let rhs = self.head(rhs);
         if let Some(found) = self.impl_method_where(ty, trait_def, name, |header| {
             if let Some(want) = bare {
@@ -4470,6 +4633,28 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
             }
         }) {
             return Some(found);
+        }
+        // A header that wrote its own parameter as the compared type compares
+        // against whatever the call names: `impl<U, T: PartialEq<U>> PartialEq<U> for
+        // Sp<T>` is the header clap_derive's `Spanned<T>` writes, and its subject
+        // says nothing about `U` — the right operand does. Asked only after the
+        // exact pass, so a header that named one type still wins over one that
+        // named none, and the slot is filled here because `header_binds` reads the
+        // subject alone.
+        for header in self.impls_of(trait_def) {
+            let [Ty::Param(index)] = header.trait_args() else { continue };
+            let Some(mut binds) = self.header_binds(header, ty) else { continue };
+            match binds.get_mut(*index as usize) {
+                Some(slot) if slot.is_none() => *slot = Some(wanted),
+                _ => continue,
+            }
+            let Some(method) = self.methods.iter().find(|method| {
+                method.trait_def == Some(trait_def) && method.name == name && method.impl_def == header.def
+            }) else {
+                continue;
+            };
+            let inst: Vec<Ty> = binds.into_iter().map(|bind| bind.unwrap_or(Ty::Unit)).collect();
+            return Some((method.def, inst));
         }
         // An impl from a dependency's image wrote no trait arguments the image
         // carries — a carried row is `impl PartialEq for P`, never
@@ -4870,6 +5055,9 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
         let mut out: Vec<Ty> = Vec::new();
         for (template, params, assoc, trait_args) in headers {
             let Some((_, binding)) = assoc.iter().find(|(declared, _)| declared == name) else { continue };
+            if matches!(template, Ty::Param(_)) && trait_def.is_some_and(|def| self.is_into_iterator_trait(def)) && sequence_into_iter(self_ty) {
+                continue;
+            }
             let mut binds: Vec<Option<Ty>> = vec![None; params.len()];
             if !self.match_template(&store.pointees, template, self_ty, &mut binds) {
                 continue;
@@ -4890,6 +5078,12 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
             }
         }
         out
+    }
+
+    /// Whether this trait is the floor's `IntoIterator`, whose impls the `for` lowering
+    /// owns for the sequence shapes.
+    fn is_into_iterator_trait(&self, trait_def: DefId) -> bool {
+        self.traits.iter().any(|decl| decl.def == trait_def && decl.name == "IntoIterator")
     }
 
     /// Whether this trait declares the associated type `name` itself.
@@ -4954,11 +5148,28 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
                 continue;
             }
             let Some((_, binding)) = header.assoc().iter().find(|(declared, _)| declared == name) else { continue };
+            if matches!(header.self_ty, Ty::Param(_)) && self.is_into_iterator_trait(trait_def) && sequence_into_iter(self_ty) {
+                continue;
+            }
             let mut binds: Vec<Option<Ty>> = vec![None; header.params().len()];
             if !self.match_template(&store.pointees, header.self_ty, self_ty, &mut binds) {
                 continue;
             }
             if !self.trait_args_match(store, &header.trait_args(), args, &mut binds, &[]) {
+                continue;
+            }
+            // A blanket impl asks a bound of its parameter, and a row whose bound
+            // does not hold is not an answer for this instantiation: rustc's
+            // `impl<I: Iterator> IntoIterator for I` binds `IntoIter = I` for the
+            // iterators it reaches and for nothing else, so reading it as the first
+            // row that matched gave `Vec<i64>: IntoIterator → IntoIter = Vec<i64>` —
+            // a type that is no iterator — where the answer is
+            // `alloc::vec::IntoIter<i64>`. Only a *settled* row is refuted: a slot
+            // nothing bound is a parameter the question leaves open, and reading it
+            // as refuted throws away rows that answer (serde_core's
+            // `SeqDs<I, E>` names its item only through a binding).
+            let filled: Vec<Ty> = binds.iter().map(|slot| slot.unwrap_or(Ty::Unit)).collect();
+            if binds.iter().all(|slot| slot.is_some()) && !self.bounds_hold(store, header.params(), &filled) {
                 continue;
             }
             found = Some((binds, *binding));
@@ -5118,6 +5329,23 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
     }
 
     fn implements_args_inner(&self, store: &Store, ty: Ty, trait_def: DefId, args: &[Ty], own: &[GenericParam], subst: &[Ty]) -> bool {
+        // A comparison trait's argument defaults to `Self` — rustc declares
+        // `trait PartialEq<Rhs: ?Sized = Self>` — so an obligation that wrote none
+        // asks about the subject against itself: the `Eq: PartialEq` supertrait
+        // rustc's own floor writes bare, and every `impl PartialEq for X` this build
+        // fills from the default. Reading the empty list as "no arguments" is what
+        // made every `impl Eq`'s supertrait unanswerable once the parameter existed.
+        let defaulted;
+        let args = if args.is_empty()
+            && self
+                .trait_of(trait_def)
+                .is_some_and(|decl| decl.builtin && matches!(decl.name.as_str(), "PartialEq" | "PartialOrd"))
+        {
+            defaulted = [ty];
+            &defaulted[..]
+        } else {
+            args
+        };
         // A reference is a type of its own, and the question is asked of it first:
         // `where &'a Bag: IntoIterator` is answered by `impl IntoIterator for
         // &'a Bag`, and the erasure below reads the same obligation as one about
@@ -5189,11 +5417,21 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
         // order are the integers, `bool`, `char` and `&str` — a float is not `Ord`
         // and not `Eq`, which is why the two groups are asked separately. No impl
         // row spells either, the way none spells `u8: Copy`.
-        if args.is_empty() && self.scalar(ty) {
+        if self.scalar(ty) {
             if let Some(decl) = self.trait_of(trait_def).filter(|decl| decl.builtin) {
                 let total = !matches!(self.head(ty), Ty::Float(_));
-                if matches!(decl.name.as_str(), "PartialEq" | "PartialOrd")
-                    || (total && matches!(decl.name.as_str(), "Eq" | "Ord" | "Hash"))
+                // The comparison traits now name the type they compare against, and
+                // a scalar compares against its own type: rustc's builtin impl is
+                // `impl PartialEq for u8`, written bare, so the argument a bound
+                // filled from the default is `ty` itself. `u8: PartialEq<i64>` is
+                // `E0277` in rustc and stays that here.
+                let written = args.first().map(|arg| match *arg {
+                    Ty::Param(index) => subst.get(index as usize).copied().unwrap_or(*arg),
+                    other => other,
+                });
+                let same = args.is_empty() || (args.len() == 1 && written == Some(ty));
+                if (same && matches!(decl.name.as_str(), "PartialEq" | "PartialOrd"))
+                    || (total && args.is_empty() && matches!(decl.name.as_str(), "Eq" | "Ord" | "Hash"))
                 {
                     return true;
                 }
@@ -5236,7 +5474,7 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
         // only the first: a type with its own `impl Iterator` is asked of the
         // impls below rather than refused because it is not a vector.
         if self.traits.iter().any(|decl| decl.def == trait_def && decl.name == "Iterator")
-            && (self.builtin_iter_item(ty).is_some() || matches!(ty, Ty::Vec { .. }))
+            && (self.builtin_iter_item(ty).is_some() || matches!(ty, Ty::Vec { .. }) || self.walk_iterates(ty))
         {
             return true;
         }
@@ -5440,19 +5678,7 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
             if !self.solve_assoc_slots(header.params(), own, &mut binds) {
                 return false;
             }
-            header.params().iter().enumerate().all(|(index, param)| {
-                let Some(arg) = binds.get(index).copied().flatten() else { return param.bounds.is_empty() };
-                // An argument that is the asking impl's own parameter is answered by
-                // its header, through the supertrait chain.
-                if let Ty::Param(open) = arg {
-                    if own.get(open as usize).is_some_and(|mine| {
-                        param.bounds.iter().all(|bound| mine.bounds.iter().any(|declared| self.implies(*declared, *bound)))
-                    }) {
-                        return true;
-                    }
-                }
-                self.param_answers(store, param, arg, &binds)
-            })
+            self.row_parameters_answer(store, header.params(), &binds, own)
         })
     }
 
@@ -5466,9 +5692,56 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
     /// PartialEq` is `[u8]`'s answer from its element rather than a missing impl.
     fn param_answers(&self, store: &Store, param: &GenericParam, arg: Ty, binds: &[Option<Ty>]) -> bool {
         let subst: Vec<Ty> = binds.iter().map(|slot| (*slot).unwrap_or(Ty::Unit)).collect();
+        // A call bound is part of what the row promises, and it is the field the
+        // bound set was read without — so a row `impl<F: FnOnce(..)> T for F`
+        // answered for a struct and both impls' methods became candidates.
+        if param.call.as_ref().is_some_and(|call| self.call_bound_refutes(store, call, arg)) {
+            return false;
+        }
         self.param_bounds(param)
             .into_iter()
             .all(|(bound, bound_args)| self.bound_holds_in_with(store, arg, bound, bound_args, &subst))
+    }
+
+    /// Whether every parameter of an impl row is answered by the types the match
+    /// bound it to — the one rule both questions about a row read, so that the
+    /// obligation a supertrait makes and the obligation a bound makes cannot
+    /// disagree about `impl<T: Sealed> Wrapper<T>`.
+    ///
+    /// An argument that is the *asking* impl's own parameter is answered by its
+    /// header rather than by the type: `impl<I: Sealed> IndexMut<I> for V` owes
+    /// `V: Index<I>`, and the `Index` impl's `where I: Sealed` is a bound the
+    /// outer impl already wrote. Without that reading the inner row's bound was
+    /// asked of an open parameter, which nothing can answer, and rustc's E0277
+    /// appeared on an impl pair rustc accepts (`serde_json`'s `Value`).
+    fn row_parameters_answer(&self, store: &Store, params: &[GenericParam], binds: &[Option<Ty>], own: &[GenericParam]) -> bool {
+        params.iter().enumerate().all(|(index, param)| {
+            let Some(arg) = binds.get(index).copied().flatten() else {
+                return param.bounds.is_empty() && param.markers.is_empty();
+            };
+            if !param.markers.is_empty() && !self.markers_hold(store, &param.markers, arg) {
+                return false;
+            }
+            if !self.is_closed(arg) {
+                // A parameter the row declares no bound on asks nothing of the
+                // argument, open or not: `impl<T> Copy for PhantomData<T>` is
+                // answered for a field type written with the enclosing impl's own
+                // `E`, which is the shape every `serde_core` deserializer has.
+                if param.bounds.is_empty() {
+                    return true;
+                }
+                return match arg {
+                    Ty::Param(open) => own.get(open as usize).is_some_and(|mine| {
+                        param.bounds.iter().all(|bound| mine.bounds.iter().any(|declared| self.implies(*declared, *bound)))
+                    }),
+                    // An open argument that is not the asking impl's own parameter
+                    // is a shape this build cannot read, and the bounds on it are
+                    // not decided either way.
+                    _ => true,
+                };
+            }
+            self.param_answers(store, param, arg, binds)
+        })
     }
 
     /// Fill the slots an impl row's own bindings determine, and refute the row when
@@ -5706,16 +5979,42 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
         // The member list is the only thing the ground predicate cannot see, which
         // is what this variant exists for.
         if elementwise {
-            let members: Option<Vec<Ty>> = match matched {
-                Ty::Tuple(index) => store.tuple_of(index).map(|elements| elements.to_vec()),
-                Ty::Option { elem } | Ty::Vec { elem } => Some(vec![elem.ty(store)]),
-                Ty::Array { elem, .. } | Ty::Slice { elem, .. } => Some(vec![elem.ty(store)]),
-                _ => None,
+            let members = |shape: Ty| -> Option<Vec<Ty>> {
+                match shape {
+                    Ty::Tuple(index) => store.tuple_of(index).map(|elements| elements.to_vec()),
+                    Ty::Option { elem } | Ty::Vec { elem } => Some(vec![elem.ty(store)]),
+                    Ty::Array { elem, .. } | Ty::Slice { elem, .. } => Some(vec![elem.ty(store)]),
+                    _ => None,
+                }
             };
-            if let Some(members) = members {
-                return members
-                    .iter()
-                    .all(|member| self.bound_holds_in_with(store, *member, bound, bound_args, subst));
+            let member_list = members;
+            if let Some(members) = member_list(matched) {
+                // The argument the bound wrote follows the members the same way the
+                // subject does: `(A, B): PartialEq<(C, D)>` is `A: PartialEq<C>` and
+                // `B: PartialEq<D>`, and a bound that wrote nothing — or wrote the
+                // subject itself, which is what the comparison traits' `Rhs = Self`
+                // default fills — asks each member of itself. Reading the argument as
+                // written asked `u8: PartialOrd<(u8, u8)>` of every member and
+                // refused `fn pick<T: Ord>(a: T, b: T)` at a tuple.
+                let paired = match bound_args {
+                    [] => None,
+                    [single] if *single == arg || *single == matched => None,
+                    [single] => match member_list(*single) {
+                        Some(list) if list.len() == members.len() => Some(list),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                return members.iter().enumerate().all(|(index, member)| {
+                    // A trait that takes no argument (`Ord`, `Eq`, `Hash`) keeps
+                    // writing none: the member is not its argument.
+                    let written: &[Ty] = match &paired {
+                        Some(list) => std::slice::from_ref(&list[index]),
+                        None if bound_args.is_empty() => &[],
+                        None => std::slice::from_ref(member),
+                    };
+                    self.bound_holds_in_with(store, *member, bound, written, subst)
+                });
             }
         }
         self.bound_holds_in(store, arg, bound, bound_args, subst)
@@ -6208,6 +6507,25 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
                 }
                 _ => false,
             },
+            // `impl<A, const N: usize> Mk for [A; N]`: the header's length is its
+            // own const parameter, so the receiver's length is what that parameter
+            // stands for here — `N = 3` for a `[u8; 3]`, which is the whole of what
+            // a call on an array of that length has to know. The element binds as it
+            // does in the fixed-length arm above.
+            Ty::ArrayParam { elem, param } => match actual {
+                Ty::Array { elem: theirs, len } => {
+                    self.match_template_elem(elem, theirs, binds)
+                        && match binds.get_mut(param as usize) {
+                            Some(slot @ None) => {
+                                *slot = Some(Ty::Const(len));
+                                true
+                            }
+                            Some(Some(bound)) => *bound == Ty::Const(len),
+                            None => false,
+                        }
+                }
+                _ => false,
+            },
             // `impl<T> Serialize for [T]` against a receiver of `&[M]`: the
             // element binds the impl's parameter exactly as a vector's does, the
             // same call and not a slice-shaped special case. The mutability has to
@@ -6344,11 +6662,75 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
         }
         let arg = self.representative_arg(other);
         if !self.is_closed(arg) {
-            return true;
+            // An argument that is open is not automatically a possible one. A
+            // *bare* parameter may be filled by anything, so it keeps every
+            // candidate; a local type whose own parameter is still open
+            // (`Builder<T>` beside `impl<I: Iterator> IntoIterator for I`) is an
+            // iterator only if the crate writes such an impl, and rustc's overlap
+            // check reads the absence of one as no overlap. Reading it as covered
+            // refused `impl<T> IntoIterator for RcVecBuilder<T>` — proc-macro2's
+            // own impl — as E0119 the moment the blanket impl existed.
+            return match arg {
+                Ty::Param(_) | Ty::GenVar(_) => true,
+                _ => self.param_bounds(mine).into_iter().all(|(bound, bound_args)| self.a_row_could_answer(store, arg, bound, bound_args)),
+            };
+        }
+        // A call bound is a promise like any other, and it is the third field of
+        // the set: `F: FnOnce(TokenMarker) -> T` reaches a closure, a function
+        // pointer and a function item and nothing else, so the blanket impl over
+        // `F` and the concrete impl on `End` are two impls rustc tells apart.
+        // Reading the bound set without it made that pair an `E0119` rustc does
+        // not report, which is syn's `lookahead.rs:322`/`:336` and four more.
+        if mine.call.as_ref().is_some_and(|call| self.call_bound_refutes(store, call, arg)) {
+            return false;
         }
         self.param_bounds(mine)
             .into_iter()
             .all(|(bound, bound_args)| self.bound_holds_in(store, arg, bound, bound_args, &[]))
+    }
+
+    /// Whether some impl row of `bound` could be the one an open argument takes:
+    /// the question a blanket impl's overlap asks of a local type whose parameter
+    /// is not settled yet. A row whose own parameters cover the argument's head is
+    /// the possibility rustc's overlap check allows for; no such row is rustc's
+    /// "these two cannot meet".
+    fn a_row_could_answer(&self, store: &Store, arg: Ty, bound: DefId, bound_args: &[Ty]) -> bool {
+        self.impls.iter().any(|row| {
+            row.trait_def == Some(bound)
+                && self.overlaps_direction(store, row.self_ty, row.params(), arg)
+                && self.trait_args_meet(store, &row.trait_args(), row.params(), bound_args, &[])
+        })
+    }
+
+    /// Whether `arg` is a type that cannot satisfy a call bound here.
+    ///
+    /// The call traits are the one promise this build answers by shape rather than
+    /// by an impl row: a closure, a function pointer and a function item are the
+    /// only three things callable here, and a closure's own kind sits on
+    /// `CallKind::satisfies`' lattice — the rule `busty-typeck`'s
+    /// `call_bound_failure` checks at a call. The signature is not compared: two
+    /// impls whose `Fn` bounds differ in argument types are still a pair rustc
+    /// reports, and this is the question coherence asks — whether a subject is
+    /// admissible at all.
+    ///
+    /// An unknown shape is **never** refused: a box, a reference, an object, an
+    /// opaque and an open type are all left to the call site, so the only
+    /// regression this can cause is a refusal rustc also makes.
+    fn call_bound_refutes(&self, store: &Store, call: &CallBound, arg: Ty) -> bool {
+        match arg {
+            // A closure carries the kind it satisfies, so the lattice answers for it.
+            Ty::Closure(id) => store.closures.get(id as usize).is_some_and(|row| !row.kind.satisfies(call.kind)),
+            Ty::FnPtr(_) | Ty::FnItem(_) => false,
+            Ty::Bool | Ty::Char | Ty::Int(_) | Ty::Float(_) | Ty::Unit | Ty::Never => true,
+            Ty::Str | Ty::StrMut | Ty::StrPointee | Ty::String => true,
+            Ty::Tuple(_) | Ty::Array { .. } | Ty::Slice { .. } | Ty::Vec { .. } | Ty::Option { .. } => true,
+            Ty::PrimRef { .. } | Ty::AppRef { .. } => true,
+            // A nominal type of this crate: the call traits are not implementable by
+            // hand in Rust, so a struct or an enum is callable only through a
+            // `Fn`-shaped trait object, which is a `Ty::Dyn`.
+            Ty::Adt(_) | Ty::App(_) => true,
+            _ => false,
+        }
     }
 
     fn overlaps_direction(&self, store: &Store, template: Ty, params: &[GenericParam], other: Ty) -> bool {
@@ -6380,7 +6762,7 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
             // exception — `[T; 2]`, `Vec<T>`, `Option<T>` — because the element
             // binds its parameter the way an ADT's argument does, so the pair is
             // judged by the same match the call site uses.
-            if !matches!(template, Ty::Array { elem, .. } | Ty::Vec { elem } | Ty::Option { elem } if elem.is_open()) {
+            if !matches!(template, Ty::Array { elem, .. } | Ty::Vec { elem } | Ty::Option { elem } if elem.is_open()) && !matches!(template, Ty::ArrayParam { .. }) {
                 return (template == other).then(|| vec![None; params.len()]);
             }
             let mut binds: Vec<Option<Ty>> = vec![None; params.len()];
@@ -6670,6 +7052,12 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
                     // reference is to the number the binding named, which is what
                     // `&u8` is everywhere else.
                     other => match ElemTy::of(store, other) {
+                        // A fixed array is an element of a *sequence*, not a
+                        // reference's pointee: `&[u8; N]` has always been the
+                        // pointer row (`RefTo`), which is what the `&mut [T; N]`
+                        // to `&mut [T]` coercion and every diagnostic over one are
+                        // written against.
+                        Some(ElemTy::Array(_)) => Some(Ty::RefTo { pointee: store.intern_pointee(other), mutable }),
                         Some(elem) if !elem.is_open() && !elem.owns_a_block() => Some(Ty::PrimRef { elem, mutable }),
                         // A binding that is not a reference's pointee makes this
                         // instantiation impossible rather than silently wrong.
@@ -6698,11 +7086,18 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
             // whose length is still a parameter becomes a concrete array once the
             // value arrives: this is the one place a length becomes a number.
             Ty::ConstParam(index) => args.get(index as usize).copied(),
-            Ty::ArrayParam { elem, param } => match args.get(param as usize).copied() {
-                Some(Ty::Const(len)) => Some(Ty::Array { elem, len }),
-                Some(Ty::ConstParam(index)) => Some(Ty::ArrayParam { elem, param: index }),
-                _ => Some(ty),
-            },
+            // An array whose length is a parameter: the length folds to the
+            // argument at its slot and the element substitutes like any other, so
+            // `[T; N]` under `[u8, 3]` is `[u8; 3]`. The element was left alone
+            // here, which read `T` back as a parameter of a scope it belonged to.
+            Ty::ArrayParam { elem, param } => {
+                let elem = self.subst_elem(store, elem, args);
+                match args.get(param as usize).copied() {
+                    Some(Ty::Const(len)) => Some(Ty::Array { elem, len }),
+                    Some(Ty::ConstParam(index)) => Some(Ty::ArrayParam { elem, param: index }),
+                    _ => Some(Ty::ArrayParam { elem, param }),
+                }
+            }
             Ty::Adt(def) => {
                 let row = self.instance(def).cloned();
                 match row {
@@ -7064,6 +7459,142 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
     /// another template, parameter-typed) arguments: one clone def, its signature
     /// or its fields substituted, and — for a function — a body waiting for the
     /// item pass.
+    /// The template an instantiation of a `Result`-named enum came from beside
+    /// its two types, by the def that instantiation made.
+    ///
+    /// [`Resolution::instantiate`] records every one it builds, because the image
+    /// writer reads a signature *after* [`Resolution::drop_pass_tables`] has freed
+    /// the instantiation rows — and a signature is where a crate hands a `Result`
+    /// to a dependent. The template travels so a caller can hold the answer to the
+    /// `Result` it means: an enum a *crate* declares and calls `Result` is
+    /// recorded too, and it is a different type.
+    pub fn result_instance(&self, def: DefId) -> Option<(DefId, Ty, Ty)> {
+        self.result_instances.get(&def).copied()
+    }
+
+    /// Settle the records the images wrote whose signature names the floor's
+    /// `Result`, and answer whether every one of them resolved.
+    ///
+    /// The driver calls this once the floor's own table is installed: until then
+    /// `Result` is a declaration with no parameters, `instantiate` answers the
+    /// bare template, and the bare template's layout is nothing like
+    /// `Result<A, B>`'s — a `Result` returned across a crate boundary then reaches
+    /// a dependent as the wrong number of bytes, which is a **segfault** and not
+    /// the refusal this build owes a shape it cannot do.
+    pub fn settle_extern_results(&mut self, store: &mut Store, diags: &mut Diags) -> bool {
+        if self.deferred.is_empty() {
+            return true;
+        }
+        let deferred = std::mem::take(&mut self.deferred);
+        let mut opaques = Opaques::default();
+        let mut ok = true;
+        for record in deferred {
+            let (krate, path, def, symbol) = match &record {
+                DeferredRecord::Fn { krate, record, def, symbol, .. }
+                | DeferredRecord::Method { krate, record, def, symbol, .. }
+                | DeferredRecord::TraitMethod { krate, record, def, symbol, .. } => {
+                    (krate.clone(), record.clone(), *def, symbol.clone())
+                }
+            };
+            let settled: Result<(), String> = match &record {
+                DeferredRecord::Fn { params, ret, adts, .. } => {
+                    extern_sig(store, &mut *self, adts, &mut opaques, params, ret).map(|(params, ret)| {
+                        self.sigs.push(def, FnSig { unsafety: false, params, ret });
+                        self.extern_symbols.push((def, symbol.clone()));
+                    })
+                }
+                DeferredRecord::Method { params, ret, adts, self_ty, receiver, .. } => {
+                    let self_ty = *self_ty;
+                    let receiver = *receiver;
+                    extern_sig(store, &mut *self, adts, &mut opaques, params, ret).and_then(|(mut params, ret)| {
+                        if let Some(kind) = receiver {
+                            let ty = extern_receiver_ty(store, self_ty, kind)
+                                .ok_or_else(|| "a receiver this build cannot spell".to_owned())?;
+                            params.insert(0, ty);
+                        }
+                        let sig = FnSig { unsafety: false, params, ret };
+                        self.sigs.push(def, sig.clone());
+                        self.extern_symbols.push((def, symbol.clone()));
+                        self.push_method(Method {
+                            self_ty,
+                            impl_def: def,
+                            self_def: def,
+                            vis: Vis::Public,
+                            at: match self_ty {
+                                Ty::Adt(adt) => self.module_of(adt),
+                                _ => CRATE_ROOT,
+                            },
+                            params: None,
+                            trait_def: None,
+                            name: path.rsplit("::").next().unwrap_or("").to_owned(),
+                            def,
+                            receiver,
+                            sig,
+                            provided: None,
+                        });
+                        Ok(())
+                    })
+                }
+                DeferredRecord::TraitMethod {
+                    params,
+                    ret,
+                    adts,
+                    self_ty,
+                    receiver,
+                    trait_module,
+                    trait_def,
+                    name,
+                    impl_def,
+                    ..
+                } => {
+                    let self_ty = *self_ty;
+                    let receiver = *receiver;
+                    let trait_module = *trait_module;
+                    let trait_def = *trait_def;
+                    let name = name.clone();
+                    let impl_def = *impl_def;
+                    extern_sig(store, &mut *self, adts, &mut opaques, params, ret).and_then(|(mut params, ret)| {
+                        if let Some(kind) = receiver {
+                            let ty = extern_receiver_ty(store, self_ty, kind)
+                                .ok_or_else(|| "a receiver this build cannot spell".to_owned())?;
+                            params.insert(0, ty);
+                        }
+                        let sig = FnSig { unsafety: false, params, ret };
+                        self.sigs.push(def, sig.clone());
+                        self.extern_symbols.push((def, symbol.clone()));
+                        self.push_method(Method {
+                            self_ty,
+                            impl_def,
+                            self_def: def,
+                            vis: Vis::Public,
+                            at: trait_module,
+                            params: None,
+                            trait_def: Some(trait_def),
+                            name,
+                            def,
+                            receiver,
+                            sig,
+                            provided: None,
+                        });
+                        Ok(())
+                    })
+                }
+            };
+            if let Err(spelling) = settled {
+                diags.error(
+                    Code::UNSUPPORTED,
+                    Span::DUMMY,
+                    format!("the metadata of `{krate}` gives `{path}` a signature this build cannot represent: `{spelling}`"),
+                );
+                ok = false;
+            }
+        }
+        for (def, adt) in opaques.pending {
+            self.set_adt(def, adt);
+        }
+        ok
+    }
+
     pub fn instantiate(&mut self, store: &mut Store, template: DefId, args: &[Ty]) -> Option<DefId> {
         // A def with no parameters is its own instantiation: instantiating it
         // again would clone a body for a tuple it does not have.
@@ -7105,6 +7636,23 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
         let clone = built?;
         self.instances.push(InstRow { def: clone, template, args: args.to_vec().into_boxed_slice() });
         self.clones.entry(template).or_default().insert(args.to_vec().into_boxed_slice(), clone);
+        // The floor's `Result` is the one template whose instantiation the image
+        // writer needs after the instantiation rows are gone: a signature that
+        // hands a `Result` to a dependent has to say which two types it carries.
+        if let [ok, err] = args {
+            let named_result = store
+                .defs
+                .get(template as usize)
+                .filter(|row| row.kind == def_kind::ENUM)
+                .and_then(|row| store.get_str(row.name))
+                .is_some_and(|name| name == "Result");
+            // A floor module holds the compiler's own `Result`; a crate's enum of
+            // that name is recorded too, and the template the row carries is what
+            // keeps the two apart where it is read.
+            if named_result && self.is_floor(self.module_of(template)) {
+                self.result_instances.insert(clone, (template, *ok, *err));
+            }
+        }
         // An instantiation of an intrinsic is the same primitive under a new def:
         // `Command::args` over an `IntoIterator` is checked once per element shape,
         // and the MIR builder has to find the instance in the table or it lowers the
@@ -7187,6 +7735,17 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
         };
         Some(clone)
     }
+}
+
+/// Whether `ty`'s `IntoIterator` is the `for` lowering's rather than rustc's blanket
+/// impl's: a `Vec` and an array are the sequences this build walks, and its model
+/// makes both `Iterator`s as well (`builtin_iter_item`), so the blanket
+/// `impl<I: Iterator> IntoIterator for I` would reach them and bind
+/// `IntoIter = Vec<i64>` — a value that is no iterator, where the lowering's answer is
+/// `alloc::vec::IntoIter<i64>`. rustc's `Vec` is not an `Iterator` and takes its own
+/// `impl IntoIterator`, so leaving these two shapes to the lowering is what rustc says.
+fn sequence_into_iter(ty: Ty) -> bool {
+    matches!(ty, Ty::Vec { .. } | Ty::Array { .. })
 }
 
 /// One `dyn Trait + …` bound list, as the source wrote it. The refusal that names
@@ -7536,7 +8095,9 @@ fn mentions_projection(store: &Store, ty: Ty) -> bool {
             .is_some_and(|parts| parts.iter().any(|part| mentions_projection(store, *part))),
         // A nested option's row holds the option itself, whose own recursion
         // walks its payload.
-        ElemTy::Option(id) => store.pointees.get(id as usize).is_some_and(|inner| mentions_projection(store, *inner)),
+        ElemTy::Option(id) | ElemTy::Array(id) => {
+            store.pointees.get(id as usize).is_some_and(|inner| mentions_projection(store, *inner))
+        }
         _ => false,
     };
     match ty {
@@ -7576,7 +8137,9 @@ fn comparable_shape(store: &Store, res: &Resolution, ty: Ty) -> bool {
         ElemTy::Assoc(_) | ElemTy::Param(_) | ElemTy::GenVar(_) | ElemTy::IntVar(_) | ElemTy::FloatVar(_) => false,
         // A container as an element: its row holds the inner element, which this
         // comparison does not read — the same rule the projection arm takes.
-        ElemTy::Vec(_) => false,
+        // A fixed array is the same shape read the same way: `[T; 3]` against
+        // `[u8; 3]` is `T` against `u8`, and that is a parameter.
+        ElemTy::Vec(_) | ElemTy::Array(_) => false,
         // A reference names its pointee in the row, and is comparable exactly when
         // that is — `&Self::Item` against `&u8` is the same question as
         // `Self::Item` against `u8`.
@@ -7871,7 +8434,7 @@ fn register_items<'a>(
     index: &mut DefIndex,
     pending: &mut Vec<(DefId, PendingItem<'a>, ModuleId)>,
     impls: &mut Vec<(DefId, &'a ImplTree, Span, bool)>,
-    extern_crates: &mut Vec<(ModuleId, String, String)>,
+    extern_crates: &mut Vec<(ModuleId, String, String, Vis, Span)>,
     owners: &Hoisted,
     diags: &mut Diags,
 ) {
@@ -8093,11 +8656,11 @@ fn register_items<'a>(
                     continue;
                 }
             }
-            (ItemData::ExternCrate { krate, bind }, _) => {
+            (ItemData::ExternCrate { krate, bind, vis }, _) => {
                 // The crate's name is bound after the floor and the `--extern`
                 // crates are registered, because the module it names (`alloc`) is a
                 // spliced module that does not exist yet at this point in the walk.
-                extern_crates.push((module, krate.clone(), bind.clone()));
+                extern_crates.push((module, krate.clone(), bind.clone(), vis.clone(), item.span));
             }
             (ItemData::Use(tree), _) => {
                 for leaf in &tree.leaves {
@@ -8209,28 +8772,98 @@ fn register_module(
 /// a proc-macro build, so `proc_macro::TokenStream` written without the item is
 /// `E0433` under rustc and is refused here for the same reason. Only the item binds
 /// the name, and the module stays out of the floor roots.
+/// Whether a record's written types name the floor's `Result`, which is the one
+/// spelling a signature cannot make until the floor's declaration has parameters.
+fn names_a_result(params: &[busty_meta::MetaTy], ret: &busty_meta::MetaTy) -> bool {
+    params.iter().any(names_a_result_in) || names_a_result_in(ret)
+}
+
+fn names_a_result_in(ty: &busty_meta::MetaTy) -> bool {
+    match ty {
+        busty_meta::MetaTy::Result { .. } => true,
+        busty_meta::MetaTy::Slice { elem, .. }
+        | busty_meta::MetaTy::Array { elem, .. }
+        | busty_meta::MetaTy::Vec { elem }
+        | busty_meta::MetaTy::Option { elem } => names_a_result_in(elem),
+        busty_meta::MetaTy::Ptr { pointee, .. } => names_a_result_in(pointee),
+        _ => false,
+    }
+}
+
+/// One image record's written types, as this crate's signature: `Err` is the
+/// spelling that stopped it, quoted by the caller.
+fn extern_sig(
+    store: &mut Store,
+    res: &mut Resolution,
+    adts: &HashMap<String, DefId>,
+    opaques: &mut Opaques,
+    params: &[busty_meta::MetaTy],
+    ret: &busty_meta::MetaTy,
+) -> Result<(Vec<Ty>, Ty), String> {
+    let mut written = Vec::with_capacity(params.len());
+    for param in params {
+        match resolve_meta_ty(store, res, param, adts, opaques) {
+            Some(ty) => written.push(ty),
+            None => return Err(param.encode()),
+        }
+    }
+    match resolve_meta_ty(store, res, ret, adts, opaques) {
+        Some(ty) => Ok((written, ty)),
+        None => Err(ret.encode()),
+    }
+}
+
+/// The type a method's receiver has, from the self type and the kind the record
+/// carries: the writer leaves the receiver out because `&u32` and `&String` are
+/// references its image has no spelling for, and one of the two spellings would
+/// be a guess.
+fn extern_receiver_ty(store: &mut Store, self_ty: Ty, kind: ReceiverKind) -> Option<Ty> {
+    let mutable = matches!(kind, ReceiverKind::MutRef);
+    match (self_ty, kind) {
+        (ty, ReceiverKind::Value) => Some(ty),
+        (Ty::Adt(def), _) => Some(Ty::Ref { def, mutable }),
+        (Ty::StrPointee, ReceiverKind::Ref) => Some(Ty::Str),
+        (Ty::StrPointee, _) => Some(Ty::StrMut),
+        (ty, _) => ElemTy::of(store, ty)
+            .filter(|elem| matches!(elem, ElemTy::Str | ElemTy::String) || elem.ty(store) == ty)
+            .map(|elem| Ty::PrimRef { elem, mutable }),
+    }
+}
+
 fn bind_extern_crates(
     store: &mut Store,
     res: &mut Resolution,
-    crates: &[(ModuleId, String, String)],
+    crates: &[(ModuleId, String, String, Vis, Span)],
     diags: &mut Diags,
 ) {
-    for (module, krate, bind) in crates {
+    for (module, krate, bind, vis, span) in crates {
         if res.child(store, *module, bind).is_some() {
             continue;
         }
-        // `extern crate self as syn;` names *this* crate: the item binds `name` to
-        // the crate root, so `name::…` is a path the crate already answers — it is
-        // how `syn` reaches its own `token::…` from a macro it expands in itself.
-        // Nothing is stood up and nothing joins the floor: the target is the root
-        // this module tree was built from.
+        // `extern crate self as name;` — the crate being compiled, named inside
+        // itself so `name::` starts a path from its root. rustc requires the
+        // rename: `extern crate self;` is refused because `self` is a keyword
+        // rather than a name a program can spell, and it says so with no code.
         if krate == "self" {
+            if bind == "self" {
+                // rustc's own sentence, with the reason: `self` is a keyword and not
+                // a name a path can start with, so the item has nothing to bind.
+                diags.error(
+                    Code::UNSUPPORTED,
+                    *span,
+                    "`extern crate self;` requires renaming: the item names the crate this build is compiling, and `self` is a keyword rather than a name a path can start with",
+                );
+                continue;
+            }
             res.modules.modules[*module as usize].children.push(Child {
                 name: store.intern_str(bind),
                 module: CRATE_ROOT,
-                vis: Vis::Public,
-                imported: true,
+                vis: vis.clone(),
+                imported: false,
             });
+            if *module == CRATE_ROOT && !res.self_alias(bind) {
+                res.self_aliases.push(bind.clone());
+            }
             continue;
         }
         // A crate this build has already stood up at the crate root — a spliced
@@ -8262,12 +8895,18 @@ fn bind_extern_crates(
             res.modules.modules[*module as usize].children.push(Child {
                 name: store.intern_str(bind),
                 module: target,
-                vis: Vis::Public,
+                vis: vis.clone(),
                 imported: true,
             });
             continue;
         }
         let target = match krate.as_str() {
+            // `extern crate self as name;` is the crate naming itself: rustc binds
+            // `name` to the crate root, and a crate that writes it — `syn` does, so its
+            // own `macro_rules!` can name `$crate`-like paths — sees its own items
+            // under that name. Without this arm the item reported `can't find crate
+            // for `self``, which names a crate no crate is.
+            "self" => Some(CRATE_ROOT),
             "alloc" => res.child(store, CRATE_ROOT, "__busty_alloc_crate").map(|child| child.module),
             "proc_macro" => res.child(store, CRATE_ROOT, "__busty_proc_macro_crate").map(|child| child.module),
             _ => None,
@@ -8287,7 +8926,7 @@ fn bind_extern_crates(
         res.modules.modules[*module as usize].children.push(Child {
             name: store.intern_str(bind),
             module: target,
-            vis: Vis::Public,
+            vis: vis.clone(),
             imported: true,
         });
     }
@@ -8454,14 +9093,42 @@ fn withhold_unspellable(
 /// The images are read in the order [`image_order`] answers, so a row may name a
 /// type another image declares and find it declared.
 fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, diags: &mut Diags) {
+    // Every image this build roots at the crate root: the `--extern` crates under
+    // the name the build addresses them by, in the order [`image_order`] answers so
+    // a row may name a type another image declares — and then the crates a
+    // dependency re-exported wholesale, under a name no source can spell, which a
+    // dependent names through the re-export path and nowhere else.
+    let mut plan: Vec<(String, &MetaIndex, bool)> = Vec::new();
     for index in image_order(&externs.crates) {
         let (addressed_as, krate) = &externs.crates[index];
+        let extern_name = match addressed_as.is_empty() {
+            true => krate.name.clone(),
+            false => addressed_as.clone(),
+        };
+        plan.push((extern_name, krate, true));
+    }
+    for (name, krate) in &externs.reexported {
+        if plan.iter().any(|(direct, _, _)| direct == name || direct == &krate.name) {
+            continue;
+        }
+        // The root is created here rather than by the registration below, because a
+        // dependency's image may bind a re-export of a crate this list names after
+        // it: every path a re-export can reach exists before any of them is bound.
+        let hidden = format!("\u{1}reexport_{name}");
+        let root = push_floor_module(res, CRATE_ROOT, &hidden);
+        res.modules.modules[CRATE_ROOT as usize].children.push(Child {
+            name: store.intern_str(&hidden),
+            module: root,
+            vis: Vis::Private,
+            imported: false,
+        });
+        res.reexport_roots.push((name.clone(), root));
+        plan.push((hidden, krate, false));
+    }
+    for (extern_name, krate, visible) in plan {
+        let extern_name = extern_name.as_str();
         // The name the dependent spells. `--extern other=libdep.rlib` renames the
         // crate, so the image's own name is not the name in scope.
-        let extern_name = match addressed_as.is_empty() {
-            true => krate.name.as_str(),
-            false => addressed_as.as_str(),
-        };
         if extern_name.is_empty() {
             diags.error(Code::UNSUPPORTED, Span::DUMMY, "a dependency's metadata names no crate");
             continue;
@@ -8469,11 +9136,11 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
         // A name the crate root already holds — a module of the same name, or the
         // shipped `std` — is a conflict the crate's own tree wins; rustc refuses
         // it, and resolving the dependency under the same name would silently
-        // change what a path means. A `use dep;` at the root is that same name and
-        // not a rival to it, which is what `imports_module_named` leaves out.
-        if res.child(store, CRATE_ROOT, extern_name).is_some()
-            || res.imports_module_named(CRATE_ROOT, extern_name)
-            || res.floor_root(extern_name).is_some()
+        // change what a path means.
+        if visible
+            && (res.child(store, CRATE_ROOT, extern_name).is_some()
+                || res.imports_module_named(CRATE_ROOT, extern_name)
+                || res.floor_root(extern_name).is_some())
         {
             diags.error(
                 Code::UNSUPPORTED,
@@ -8484,13 +9151,19 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
             );
             continue;
         }
-        let root = push_floor_module(res, CRATE_ROOT, extern_name);
-        res.modules.modules[CRATE_ROOT as usize].children.push(Child {
-            name: store.intern_str(extern_name),
-            module: root,
-            vis: Vis::Public,
-            imported: false,
-        });
+        let root = match res.child(store, CRATE_ROOT, extern_name) {
+            Some(child) => child.module,
+            None => {
+                let root = push_floor_module(res, CRATE_ROOT, extern_name);
+                res.modules.modules[CRATE_ROOT as usize].children.push(Child {
+                    name: store.intern_str(extern_name),
+                    module: root,
+                    vis: if visible { Vis::Public } else { Vis::Private },
+                    imported: false,
+                });
+                root
+            }
+        };
         // The modules the dependency publishes, before the items inside them: a
         // `use dep::inner;` imports a module and not an item, so a module with
         // nothing the image carries at its top level would otherwise be a name
@@ -8749,26 +9422,19 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
                 );
                 continue;
             };
-            let mut params = Vec::with_capacity(function.params.len());
-            let mut failed = None;
-            for param in &function.params {
-                match resolve_meta_ty(store, res, param, &adts, &mut opaques) {
-                    Some(ty) => params.push(ty),
-                    None => {
-                        failed = Some(param.encode());
-                        break;
-                    }
-                }
-            }
-            let ret = resolve_meta_ty(store, res, &function.ret, &adts, &mut opaques);
-            if failed.is_some() || ret.is_none() {
-                withhold_unspellable(
-                    diags,
-                    &mut unspellable,
-                    &krate.name,
-                    function.path.clone(),
-                    failed.unwrap_or_else(|| function.ret.encode()),
-                );
+            // A signature this pass cannot spell **withholds the item** rather than
+            // refusing the dependent: `Ident::cmp` over `core::cmp::Ordering` in a
+            // crate that never wrote `cmp` names a floor fragment the dependent did
+            // not demand, and one such row stopped a crate that never calls it. A
+            // dependent that *names* the item is refused by name through the
+            // withheld table instead.
+            let deferred = names_a_result(&function.params, &function.ret);
+            let resolved = match deferred {
+                true => None,
+                false => Some(extern_sig(store, res, &adts, &mut opaques, &function.params, &function.ret)),
+            };
+            if let Some(Err(spelling)) = &resolved {
+                withhold_unspellable(diags, &mut unspellable, &krate.name, function.path.clone(), spelling.clone());
                 continue;
             }
             let module = ensure_extern_modules(store, res, root, &module_path);
@@ -8782,7 +9448,26 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
                 imported: false,
                 owner: None,
             });
-            res.sigs.push(def, FnSig { unsafety: false, params, ret: ret.unwrap() });
+            // A signature that names the floor's `Result` is settled after the
+            // floor's declaration exists: until then the type it names has no
+            // parameters to instantiate, and an instantiation would answer the
+            // bare template — a shape whose layout is nothing like `Result<A,
+            // B>`'s. The def and its name are made here regardless, so an import
+            // of it binds; only the signature waits.
+            if deferred {
+                res.deferred.push(DeferredRecord::Fn {
+                    krate: krate.name.clone(),
+                    record: function.path.clone(),
+                    def,
+                    symbol: function.symbol.clone(),
+                    params: function.params.clone(),
+                    ret: function.ret.clone(),
+                    adts: adts.clone(),
+                });
+                continue;
+            }
+            let Some(Ok((params, ret))) = resolved else { continue };
+            res.sigs.push(def, FnSig { unsafety: false, params, ret });
             res.extern_symbols.push((def, function.symbol.clone()));
             // A function *item*'s safety is its def row's bit, not its `FnSig`'s —
             // the same rule a locally declared function is registered under, and
@@ -8808,29 +9493,6 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
                 );
                 continue;
             };
-            let mut params = Vec::with_capacity(method.params.len());
-            let mut failed = None;
-            for param in &method.params {
-                match resolve_meta_ty(store, res, param, &adts, &mut opaques) {
-                    Some(ty) => params.push(ty),
-                    None => {
-                        failed = Some(param.encode());
-                        break;
-                    }
-                }
-            }
-            let ret = resolve_meta_ty(store, res, &method.ret, &adts, &mut opaques);
-            if failed.is_some() || ret.is_none() {
-                withhold_unspellable(
-                    diags,
-                    &mut unspellable,
-                    &krate.name,
-                    format!("{}::{}", method.ty, method.name),
-                    failed.unwrap_or_else(|| method.ret.encode()),
-                );
-                continue;
-            }
-            let Some(ret) = ret else { continue };
             let receiver = match method.receiver {
                 busty_meta::MetaReceiver::Value => Some(ReceiverKind::Value),
                 busty_meta::MetaReceiver::Ref => Some(ReceiverKind::Ref),
@@ -8838,6 +9500,34 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
                 busty_meta::MetaReceiver::None => None,
             };
             let def = push_extern_def(store, &method.name, def_kind::FN);
+            if names_a_result(&method.params, &method.ret) {
+                res.deferred.push(DeferredRecord::Method {
+                    krate: krate.name.clone(),
+                    record: format!("{}::{}", method.ty, method.name),
+                    def,
+                    symbol: method.symbol.clone(),
+                    self_ty: Ty::Adt(adt),
+                    receiver,
+                    params: method.params.clone(),
+                    ret: method.ret.clone(),
+                    adts: adts.clone(),
+                });
+                continue;
+            }
+            let (params, ret) = match extern_sig(store, res, &adts, &mut opaques, &method.params, &method.ret) {
+                Ok(sig) => sig,
+                Err(spelling) => {
+                    diags.error(
+                        Code::UNSUPPORTED,
+                        Span::DUMMY,
+                        format!(
+                            "the metadata of `{}` gives `{}::{}` a signature this build cannot represent: `{}`",
+                            krate.name, method.ty, method.name, spelling
+                        ),
+                    );
+                    continue;
+                }
+            };
             // A function *item*'s registered signature is never unsafe: the def
             // row carries that bit, which is the same rule the `fn` record above
             // is registered under.
@@ -9237,34 +9927,45 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
                 );
                 continue;
             };
-            let mut params = Vec::with_capacity(method.params.len());
-            let mut failed = None;
-            for param in &method.params {
-                match resolve_meta_ty(store, res, param, &adts, &mut opaques) {
-                    Some(ty) => params.push(ty),
-                    None => {
-                        failed = Some(param.encode());
-                        break;
-                    }
-                }
-            }
-            let ret = resolve_meta_ty(store, res, &method.ret, &adts, &mut opaques);
-            if failed.is_some() || ret.is_none() {
-                withhold_unspellable(
-                    diags,
-                    &mut unspellable,
-                    &krate.name,
-                    format!("{}::{}", method.self_ty, method.name),
-                    failed.unwrap_or_else(|| method.ret.encode()),
-                );
-                continue;
-            }
-            let Some(ret) = ret else { continue };
             let receiver = match method.receiver {
                 busty_meta::MetaReceiver::Value => Some(ReceiverKind::Value),
                 busty_meta::MetaReceiver::Ref => Some(ReceiverKind::Ref),
                 busty_meta::MetaReceiver::MutRef => Some(ReceiverKind::MutRef),
                 busty_meta::MetaReceiver::None => None,
+            };
+            let def = push_extern_def(store, &method.name, def_kind::FN);
+            let impl_def = method.impl_ix.and_then(|ix| impl_defs.get(ix).copied().flatten()).unwrap_or(def);
+            if names_a_result(&method.params, &method.ret) {
+                res.deferred.push(DeferredRecord::TraitMethod {
+                    krate: krate.name.clone(),
+                    record: format!("{}::{}", method.self_ty, method.name),
+                    def,
+                    symbol: method.symbol.clone(),
+                    self_ty,
+                    receiver,
+                    params: method.params.clone(),
+                    ret: method.ret.clone(),
+                    trait_module,
+                    trait_def,
+                    name: method.name.clone(),
+                    impl_def,
+                    adts: adts.clone(),
+                });
+                continue;
+            }
+            let (params, ret) = match extern_sig(store, res, &adts, &mut opaques, &method.params, &method.ret) {
+                Ok(sig) => sig,
+                Err(spelling) => {
+                    diags.error(
+                        Code::UNSUPPORTED,
+                        Span::DUMMY,
+                        format!(
+                            "the metadata of `{}` gives `{}::{}` a signature this build cannot represent: `{}`",
+                            krate.name, method.self_ty, method.name, spelling
+                        ),
+                    );
+                    continue;
+                }
             };
             // The receiver is the self type under the kind the record carries: the
             // writer leaves it out because `&u32` and `&String` are references this
@@ -9272,16 +9973,7 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
             // guess.
             let mut params = params;
             if let Some(kind) = receiver {
-                let receiver_ty = match (self_ty, kind) {
-                    (ty, ReceiverKind::Value) => Some(ty),
-                    (Ty::Adt(def), _) => Some(Ty::Ref { def, mutable: matches!(kind, ReceiverKind::MutRef) }),
-                    (Ty::StrPointee, ReceiverKind::Ref) => Some(Ty::Str),
-                    (Ty::StrPointee, _) => Some(Ty::StrMut),
-                    (ty, _) => ElemTy::of(store, ty)
-                        .filter(|elem| matches!(elem, ElemTy::Str | ElemTy::String) || elem.ty(store) == ty)
-                        .map(|elem| Ty::PrimRef { elem, mutable: matches!(kind, ReceiverKind::MutRef) }),
-                };
-                let Some(receiver_ty) = receiver_ty else {
+                let Some(receiver_ty) = extern_receiver_ty(store, self_ty, kind) else {
                     diags.error(
                         Code::UNSUPPORTED,
                         Span::DUMMY,
@@ -9294,7 +9986,6 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
                 };
                 params.insert(0, receiver_ty);
             }
-            let def = push_extern_def(store, &method.name, def_kind::FN);
             let sig = FnSig { unsafety: false, params, ret };
             res.sigs.push(def, sig.clone());
             res.extern_symbols.push((def, method.symbol.clone()));
@@ -9305,7 +9996,6 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
             // projection or a vtable reaches the body through the impl it
             // selected (`impl_method_args` asks by `header.def`), which is the
             // same wiring a local impl has.
-            let impl_def = method.impl_ix.and_then(|ix| impl_defs.get(ix).copied().flatten()).unwrap_or(def);
             res.push_method(Method {
                 self_ty,
                 impl_def,
@@ -9342,10 +10032,47 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
         // after the items they name exist, in a fixpoint because one re-export may
         // name another's path.
         bind_extern_reexports(store, res, root, &krate.reexports);
+        // A whole crate root this dependency re-exported — `syn`'s `pub use quote;`
+        // — is a path a dependent may name, and the root it names is the crate
+        // itself. Bound to the image this build read for that crate: its own
+        // `--extern` one when cargo handed it over, the archive the dependency was
+        // linked against when it did not (the driver reads those, because cargo
+        // passes a dependent only its direct dependencies), and withheld by name
+        // when neither is there.
+        let mut withheld: Vec<(String, busty_meta::MetaShape)> =
+            krate.opaque.iter().map(|item| (item.path.clone(), item.shape)).collect();
+        for item in &krate.reexport_crates {
+            let Some((module_path, name)) = split_item_path(&item.path) else { continue };
+            let target = ensure_extern_modules(store, res, root, &module_path);
+            if res.child(store, target, name).is_some() {
+                continue;
+            }
+            // The crate's own root, and never a module of *this* crate that shares
+            // its name: a local `mod quote` would make `dep::quote::x` resolve to a
+            // different item than `quote::x` does, which is the wrong answer this
+            // family of shapes exists to prevent.
+            let crate_root = res
+                .floor_root(&item.krate)
+                .filter(|root| res.module_name(*root) == item.krate)
+                .or_else(|| {
+                    let root = res.child(store, CRATE_ROOT, &item.krate)?.module;
+                    res.extern_image_of(root).filter(|(_, inside)| inside.is_empty()).map(|_| root)
+                })
+                .or_else(|| res.reexport_roots.iter().find(|(seen, _)| *seen == item.krate).map(|(_, root)| *root));
+            match crate_root {
+                Some(crate_root) => res.modules.modules[target as usize].children.push(Child {
+                    name: store.intern_str(name),
+                    module: crate_root,
+                    vis: Vis::Public,
+                    imported: true,
+                }),
+                None => withheld.push((item.path.clone(), busty_meta::MetaShape::Foreign)),
+            }
+        }
         res.extern_images.push(ExternImage {
             krate: krate.name.clone(),
             root,
-            withheld: krate.opaque.iter().map(|item| (item.path.clone(), item.shape)).chain(unspellable).collect(),
+            withheld: withheld.into_iter().chain(unspellable).collect(),
             macros: krate.macros.iter().map(|mac| (mac.name.clone(), !mac.body.is_empty())).collect(),
         });
     }
@@ -9649,7 +10376,7 @@ fn shipped_paths_in(ty: &busty_meta::MetaTy) -> Vec<String> {
 /// dependency declares carries its parameters and return as well as its self type.
 fn resolve_meta_ty(
     store: &mut Store,
-    res: &Resolution,
+    res: &mut Resolution,
     ty: &busty_meta::MetaTy,
     adts: &HashMap<String, DefId>,
     opaques: &mut Opaques,
@@ -9676,6 +10403,32 @@ fn resolve_meta_ty(
         MetaTy::Array { elem, len } => Some(Ty::Array { elem: resolve_elem_ty(store, res, elem, adts, opaques)?, len: *len }),
         MetaTy::Vec { elem } => Some(Ty::Vec { elem: resolve_elem_ty(store, res, elem, adts, opaques)? }),
         MetaTy::Option { elem } => Some(Ty::Option { elem: resolve_elem_ty(store, res, elem, adts, opaques)? }),
+        // The floor's `Result<A, B>`, by its two arguments. It is *instantiated*
+        // rather than applied: a signature's type has to be the type the
+        // dependency laid out — `Result<Num, String>` has the discriminant and the
+        // widest payload's bytes — and an open application carries a template
+        // whose layout a dependent's codegen would read as an empty enum.
+        //
+        // `instantiate` answers `None` until the floor's own declaration is
+        // registered, which is *after* this pass: at bind time `params` for
+        // `Result` is empty and `instantiate` would answer the bare template, so
+        // the records that name one are deferred to
+        // [`Resolution::settle_extern_results`] rather than spelled wrong here.
+        MetaTy::Result { ok, err } => {
+            let ok = resolve_meta_ty(store, res, ok, adts, opaques)?;
+            let err = resolve_meta_ty(store, res, err, adts, opaques)?;
+            // The floor's `Result` by the def the prelude table answers, and only
+            // when it is a type with parameters: `instantiate` on a template with
+            // none answers the template itself, whose layout is nothing like
+            // `Result<A, B>`'s. A crate whose own text never demanded the
+            // declaration gets a refusal here, which is what this build owes a
+            // shape it cannot do — never a `Result` laid out as the template.
+            let result = store.prelude.map(|prelude| prelude.result).filter(|def| *def != 0)?;
+            if res.params(result).is_empty() {
+                return None;
+            }
+            res.instantiate(store, result, &[ok, err]).map(Ty::Adt)
+        }
         // A raw pointer is one type in this build's store (there is no const/mut
         // distinction in `Ty::Ptr`), so the mood is carried for the reader that
         // would need it and does not change the type it rebuilds.
@@ -9749,7 +10502,7 @@ struct Opaques {
 
 fn resolve_elem_ty(
     store: &mut Store,
-    res: &Resolution,
+    res: &mut Resolution,
     ty: &busty_meta::MetaTy,
     adts: &HashMap<String, DefId>,
     opaques: &mut Opaques,
@@ -10419,6 +11172,18 @@ fn ensure_builtin_trait(store: &mut Store, res: &mut Resolution, name: &str) -> 
     if matches!(name, "From" | "Into" | "TryFrom" | "TryInto" | "AsRef" | "AsMut") {
         params.push(param("U"));
     }
+    // rustc's comparison traits declare the type they compare against and default
+    // it to `Self`: `trait PartialEq<Rhs: ?Sized = Self>`. A bare `T: PartialEq` and
+    // `impl PartialEq for X` therefore still write one type — `trait_required` reads
+    // the default, so nothing has to supply an argument — while `T: PartialEq<U>`
+    // gets the row it names. Without the parameter this was `E0107` on syn's
+    // `Ident: PartialEq<I>` in `Path::is_ident` and on clap_derive's
+    // `impl<U, T: PartialEq<U>> PartialEq<U> for Sp<T>`.
+    if matches!(name, "PartialEq" | "PartialOrd") {
+        let mut rhs = param("Rhs");
+        rhs.default = Some(Ty::Param(0));
+        params.push(rhs);
+    }
     res.push_params(def, params);
     def
 }
@@ -10445,6 +11210,7 @@ fn builtin_trait_methods(store: &Store, res: &Resolution, name: &str) -> Vec<Tra
     };
     let self_ty = Ty::Param(0);
     let self_ref = Ty::ParamRef { index: 0, mutable: false };
+    let arg_ref = Ty::ParamRef { index: 1, mutable: false };
     let arg_ty = Ty::Param(1);
     let shaped = |mname: &str| method(mname, Some(ReceiverKind::Ref), vec![Ty::ParamRef { index: 0, mutable: true }], Ty::Unit);
     match name {
@@ -10452,10 +11218,12 @@ fn builtin_trait_methods(store: &Store, res: &Resolution, name: &str) -> Vec<Tra
         // `ne` is rustc's provided method and no impl here writes it: the row
         // declares only what an impl must write (`eq`), exactly the required
         // set below, or every shim `impl PartialEq` disagrees with its trait.
-        "PartialEq" => vec![method("eq", Some(ReceiverKind::Ref), vec![self_ref], Ty::Bool)],
+        // `eq(&self, other: &Rhs)`: the argument is the declared type, not the
+        // receiver's — `impl PartialEq<Mark> for W` compares a `W` against a `Mark`.
+        "PartialEq" => vec![method("eq", Some(ReceiverKind::Ref), vec![arg_ref], Ty::Bool)],
         "PartialOrd" => ["lt", "le", "gt", "ge"]
             .iter()
-            .map(|mname| method(mname, Some(ReceiverKind::Ref), vec![self_ref], Ty::Bool))
+            .map(|mname| method(mname, Some(ReceiverKind::Ref), vec![arg_ref], Ty::Bool))
             .collect(),
         "Ord" => {
             let ordering = ["core".to_owned(), "cmp".to_owned(), "Ordering".to_owned()];
@@ -10562,6 +11330,21 @@ pub fn resolve_leaf(
         };
         let module = leaf_modules(res, store, from, segments, leaf.leading_colon)?;
         return Ok((Target { module: Some(module), defs: Vec::new(), variants: Vec::new() }, alias.clone()));
+    }
+    // `use quote;` — one segment, and the name a crate in the extern prelude
+    // answers to. A name the module being written *declares* comes first: `mod m {
+    // pub mod helper { … } pub fn f() { use helper; } }` binds `m::helper`, and the
+    // extern prelude is only consulted when this module holds nothing of that name.
+    // What the branch binds is the crate's root, so `mid::quote::x` in a dependent is
+    // the same item `quote::x` is.
+    if segments.len() == 1
+        && !matches!(segments[0].as_str(), "crate" | "self" | "super")
+        && res.child(store, from, &segments[0]).is_none()
+    {
+        if let Some(root) = res.crate_root_named(store, &segments[0]) {
+            let name = leaf.alias.clone().unwrap_or_else(|| segments[0].clone());
+            return Ok((Target { module: Some(root), defs: Vec::new(), variants: Vec::new() }, name));
+        }
     }
     // `use crate::a::{self}` imports the module itself, under its own name.
     if segments.last().is_some_and(|last| last == "self") {
@@ -11151,6 +11934,10 @@ fn bind(
                 && existing.module == child
                 && res.crate_root_named(store, name) == Some(child)
             {
+                let held = res.modules.modules[module as usize].children.iter_mut().find(|held| store.get_str(held.name) == Some(name));
+                if let Some(held) = held {
+                    held.imported = true;
+                }
                 return;
             }
             let code = collides_existing_child(existing);
@@ -12229,6 +13016,10 @@ pub fn register(
         macros: Vec::new(),
         proc_macro_derives: Vec::new(),
         extern_images: Vec::new(),
+        deferred: Vec::new(),
+        result_instances: HashMap::new(),
+        self_aliases: Vec::new(),
+        reexport_roots: Vec::new(),
         foreign_methods: Vec::new(),
         ambiguous: Vec::new(),
         glob_variants: Vec::new(),
@@ -12271,7 +13062,7 @@ pub fn register(
     //    types wait for every name to exist.
     let mut pending: Vec<(DefId, PendingItem<'_>, ModuleId)> = Vec::new();
     let mut impls: Vec<(DefId, &ImplTree, Span, bool)> = Vec::new();
-    let mut extern_crates: Vec<(ModuleId, String, String)> = Vec::new();
+    let mut extern_crates: Vec<(ModuleId, String, String, Vis, Span)> = Vec::new();
     let mut index = DefIndex::of(store);
     register_items(store, &mut res, &root.items, CRATE_ROOT, &mut index, &mut pending, &mut impls, &mut extern_crates, &owners, diags);
     // After the items, because a `core` module the crate (or the driver's prelude)
@@ -13271,6 +14062,12 @@ pub fn register(
                     // is one the build answers itself (`Iterator`, `Into`,
                     // `Display`), and there is no row to disagree with.
                     None if !res.impls.iter().any(|other| other.trait_def == Some(supertrait.def)) => {}
+                    // The impl's own parameter is the subject and the binding asked
+                    // is that same parameter's projection — `impl<I: Iterator>
+                    // IntoIterator for I` with `IntoIter = I` owes `I:
+                    // Iterator<Item = <I as Iterator>::Item>`. There is no row to
+                    // read because the instantiation is what binds it.
+                    None if projection_identity(store, &res, header.self_ty, supertrait.def, name, *wanted) => {}
                     // Nothing in the crate says what the instantiation binds `name`
                     // to, so the promise is not kept — rustc's E0277 on the bound
                     // rather than a refusal of the surface: the surface is read, the
@@ -13340,7 +14137,22 @@ pub fn register(
                     continue;
                 }
                 for (assoc_name, wanted) in &bound.bindings {
-                    let wanted = res.subst_ty(store, *wanted, &decl_args);
+                    let mut wanted = res.subst_ty(store, *wanted, &decl_args);
+                    // The declaration writes its own names in a bound — `type
+                    // IntoIter: Iterator<Item = Self::Item>` — so substituting this
+                    // header's self type leaves a projection over that type, `<S as
+                    // Trait>::Item`, which is the binding this same header already
+                    // wrote: `Self::Item` *is* `type Item = T` here. Comparing the
+                    // projection itself against the answer refused proc-macro2's
+                    // `impl<T> IntoIterator for RcVecBuilder<T>`, which rustc accepts.
+                    if let Some(Ty::Assoc(id)) = wanted {
+                        let own_carrier = res.projection_row(id).is_some_and(|row| row.trait_def == trait_def && row.self_ty == header.self_ty);
+                        if own_carrier {
+                            if let Some((_, own)) = header.assoc().iter().find(|(written, _)| written == assoc_name) {
+                                wanted = Some(*own);
+                            }
+                        }
+                    }
                     let answered = res
                         .assoc_binding_for(store, *binding, bound.def, &args, assoc_name)
                         .or_else(|| header_binding(&header, bound.def, &args, assoc_name));
@@ -13362,6 +14174,11 @@ pub fn register(
                         // to disagree with — the same tolerance the supertrait
                         // bindings get.
                         (None, _) if !res.impls.iter().any(|other| other.trait_def == Some(bound.def)) => {}
+                        // The subject is the impl's own parameter and the binding is
+                        // that parameter's projection: an identity, as the
+                        // supertrait bindings above accept.
+                        (None, Some(wanted))
+                            if projection_identity(store, &res, *binding, bound.def, assoc_name, wanted) => {}
                         // A bound this build cannot read is refused rather than
                         // accepted: the obligation is an identity, and answering
                         // part of it silently is how a wrong binding ships.
@@ -13846,23 +14663,6 @@ fn reference_pointee(ty: Ty) -> bool {
             | Ty::StrPointee
             | Ty::Dyn { .. }
     )
-}
-
-/// Whether this type is a container the header cannot key a call against even
-/// though its element is one of the enclosing item's parameters: an array whose
-/// length is that parameter (`[A; N]`, which would need one impl to answer for
-/// every length, and nothing here keys a call on a const).
-///
-/// Nothing else is one any more. A vector, an option or a slice of the parameter
-/// has a template arm in [`Resolution::match_template_in`], so a call settles
-/// which impl it means — `impl<T> Serialize for Option<T>` and `impl<T>
-/// Serialize for [T]` are serde's own headers. The slice needed its receiver
-/// spelled as well as its template arm, because a slice's `&self` is the
-/// two-word view (`Ty::Slice`) rather than a reference to a settled self type. A
-/// box never was one: its pointee is a `Ty` row rather than an element, so
-/// `Box<A>` is keyed by `candidate_fits` like any other pointer.
-fn open_container_element(ty: Ty) -> bool {
-    matches!(ty, Ty::ArrayParam { .. })
 }
 
 /// Whether a reference type names a type parameter anywhere inside it: `S<T>` does,
@@ -14662,6 +15462,16 @@ fn apply_bound(
                     .skip(1)
                     .map(|param| param.markers.iter().any(|marker| marker == "?Sized"))
                     .collect();
+                // The trait's own const parameters, by position: a bound written
+                // over one is `B: CheckHasIterator<true>`, and its argument is a
+                // value in a value slot — `ty_of` refuses a constant by name
+                // because a constant is not a type.
+                let value_slots: Vec<Option<GenericParam>> = res
+                    .params(def)
+                    .iter()
+                    .skip(1)
+                    .map(|param| param.is_const.then(|| param.clone()))
+                    .collect();
                 for (index, arg) in args.iter().enumerate() {
                     // A bare `str` as a bound argument (`T: AsRef<str>`) is the
                     // trait's own argument: the pointee where the declaration
@@ -14675,7 +15485,11 @@ fn apply_bound(
                         continue;
                     }
                     let what = format!("a type argument of the bound `{name}`");
-                    match ty_of(store, res, module, arg, &scope, &what, span, diags) {
+                    let read_arg = match value_slots.get(index).and_then(|slot| slot.as_ref()) {
+                        Some(slot) => arg_of(store, res, module, arg, slot, name, &scope, &what, span, diags),
+                        None => ty_of(store, res, module, arg, &scope, &what, span, diags),
+                    };
+                    match read_arg {
                         Some(ty) => concrete.push(ty),
                         None => read = false,
                     }
@@ -15301,8 +16115,11 @@ fn assoc_type_of(
 /// One written argument at the slot the template declared for it: a type where the
 /// parameter is a type, and a value where it is a const parameter. The two slots
 /// are not interchangeable — `Cell<T, 3>` reads `3` as a length and `Cell<3, T>`
-/// as rustc's `E0747` — so a spelling in the wrong slot is refused by name here
-/// rather than carried to a phase that would read it as the other kind.
+/// as a type — so a spelling in the wrong slot is rustc's `E0747` here rather than
+/// carried to a phase that would read it as the other kind. A value that *is* in a
+/// const slot is also checked against the type the parameter declared
+/// ([`const_arg_mismatch`]), or `Flag<3>` on a `const B: bool` compiles at a
+/// layout rustc never produced.
 #[allow(clippy::too_many_arguments)]
 fn arg_of(
     store: &mut Store,
@@ -15317,14 +16134,14 @@ fn arg_of(
     diags: &mut Diags,
 ) -> Option<Ty> {
     if slot.is_const {
-        return match arg {
-            TySrc::Const(value) => Some(Ty::Const(*value)),
+        let value = match arg {
+            TySrc::Const(value) => *value,
             // A constant expression (`enc::<{ u128::MAX_STR_LEN - 16 }>`)
             // folds against the constants this crate declared, exactly as an
             // array length does; a miss waits for the pass that reads them.
             TySrc::ConstExpr(expr) => match array_len_value(store, res, module, &expr.expr_tree()) {
-                LenFold::Value(value) => Some(Ty::Const(value)),
-                LenFold::Waiting => None,
+                LenFold::Value(value) => value,
+                LenFold::Waiting => return None,
                 LenFold::Refused(reason) => {
                     refusal(
                         diags,
@@ -15335,70 +16152,36 @@ fn arg_of(
                             slot.name
                         ),
                     );
-                    None
+                    return None;
                 }
             },
-            // `Cell<T, N>` inside `impl<…, const N: usize>`: the value the
-            // instantiation supplies reaches the argument position it stood in.
             // `Cell<T, N>` inside `impl<…, const N: usize>`: the value the
             // instantiation supplies reaches the argument position it stood in. A
             // bare name reaches here as a `Named` type, because which of the two
             // it is is a fact about the scope.
             TySrc::ConstParam(name) | TySrc::Named(name) => {
                 match scope.params.iter().position(|param| &param.name == name) {
-                    Some(index) if scope.params[index].is_const => Some(Ty::ConstParam(index as u32)),
-                    _ => {
-                        refusal(
-                            diags,
-                            span,
-                            &format!(
-                                "`{name}` is not a const parameter of this item, and the `{}` of `{owner}` is one: {what}",
-                                slot.name
-                            ),
-                        );
-                        None
-                    }
+                    Some(index) if scope.params[index].is_const => return Some(Ty::ConstParam(index as u32)),
+                    // A name that is not this item's const parameter is a type
+                    // written at a value's slot — rustc's `E0747`, "type provided
+                    // when a constant was expected".
+                    _ => return wrong_slot(diags, span, true, what),
                 }
             }
+            // Every other spelling is a type — `Arr<u8>` where `N` is a value.
             other => {
-                refusal(
-                    diags,
-                    span,
-                    &format!(
-                        "`{}` written where the const parameter `{}` of `{owner}` expects a value: {what}",
-                        other.describe(),
-                        slot.name
-                    ),
-                );
-                None
+                let _ = other;
+                return wrong_slot(diags, span, true, what);
             }
         };
+        if let Some((code, message)) = const_arg_mismatch(slot.const_ty, value) {
+            diags.error(code, span, format!("{message}: {what}"));
+            return None;
+        }
+        return Some(Ty::Const(value));
     }
     match arg {
-        TySrc::Const(value) => {
-            refusal(
-                diags,
-                span,
-                &format!("the constant `{value}` written where the type parameter `{}` of `{owner}` expects a type: {what}", slot.name),
-            );
-            None
-        }
-        TySrc::ConstExpr(_) => {
-            refusal(
-                diags,
-                span,
-                &format!("{} written where the type parameter `{}` of `{owner}` expects a type: {what}", arg.describe(), slot.name),
-            );
-            None
-        }
-        TySrc::ConstParam(name) => {
-            refusal(
-                diags,
-                span,
-                &format!("the const parameter `{name}` written where the type parameter `{}` of `{owner}` expects a type: {what}", slot.name),
-            );
-            None
-        }
+        TySrc::Const(_) | TySrc::ConstExpr(_) | TySrc::ConstParam(_) => wrong_slot(diags, span, false, what),
         // `str` is a type without a size. A type parameter promises `Sized` unless
         // it relaxes the bound to `?Sized`, so `str` is a legal argument exactly at
         // a relaxed slot — `Cow<'a, str>`, `Wrapper<str>`, `Box<str>`'s pointee —
@@ -15448,6 +16231,53 @@ fn arg_of(
             }
         }
         other => ty_of(store, res, module, other, scope, what, span, diags),
+    }
+}
+
+/// The `E0747` for a generic argument written at the other kind of slot, in
+/// rustc's own two sentences. `Arr<u8>` where `N` stands for a value is "type
+/// provided when a constant was expected"; `Buf<3>` where `T` stands for a type is
+/// "constant provided when a type was expected". The two slots are not
+/// interchangeable and the reading is by slot, so this is decided here rather than
+/// by a phase that would carry the spelling to a layout it was never written for.
+fn wrong_slot(diags: &mut Diags, span: Span, value_expected: bool, what: &str) -> Option<Ty> {
+    let message = match value_expected {
+        true => "type provided when a constant was expected",
+        false => "constant provided when a type was expected",
+    };
+    diags.error(Code::GENERIC_ARG_KIND, span, format!("{message}: {what}"));
+    None
+}
+
+/// Whether a written constant is a value of the const parameter's declared type.
+///
+/// `Flag<3>` where the parameter is a `bool` is rustc's `E0308` at the argument,
+/// and `Small<300>` where it is a `u8` is its "literal out of range for `u8`".
+/// Neither is a spelling question: the argument is a well-formed value in a
+/// well-formed slot, and it is the value's *type* that does not fit. Read here or
+/// not at all — a `3` carried into a `bool` slot is a program that compiles at a
+/// layout rustc never produced.
+///
+/// `None` when the parameter declared a type this build carries no width for (a
+/// `char`, whose arguments this build does not spell yet) or when the value fits.
+pub fn const_arg_mismatch(declared: Option<Ty>, value: u64) -> Option<(Code, String)> {
+    match declared {
+        Some(Ty::Bool) if value > 1 => Some((Code::CONST_ARG_TYPE, "mismatched types: expected `bool`, found integer".to_owned())),
+        Some(Ty::Int(int)) if !const_value_fits(int, value) => {
+            Some((Code::LITERAL_OUT_OF_RANGE, format!("literal out of range for `{}`: {value}", int.name())))
+        }
+        _ => None,
+    }
+}
+
+/// Whether a written constant (always non-negative here, because a signed value
+/// arrives as a folded expression this build reads as magnitude) is inside
+/// `int`'s width.
+fn const_value_fits(int: IntTy, value: u64) -> bool {
+    let bits = int.bits();
+    match int.signed() {
+        true => bits >= 128 || (value as u128) < (1u128 << (bits - 1)),
+        false => bits >= 128 || (value as u128) < (1u128 << bits),
     }
 }
 
@@ -17120,13 +17950,20 @@ fn ty_of(
             },
             None => None,
         },
-        // `*const dyn Trait` / `*mut dyn Trait`: a pointer to an unsized object is
-        // the object's own two words, exactly as `&dyn Trait` is, and for the same
-        // reason — the pointee has no size for a thin word to address.
+        // `*const dyn Trait` / `*mut dyn Trait`: a raw pointer to a trait object
+        // is the object's own two words — the value's address beside its table —
+        // and it is a *raw pointer* rather than the reference `&dyn Trait` is,
+        // because the two differ in what may be done with them: a reference
+        // borrows, a raw pointer is read through `unsafe`. The element carries
+        // the pair, so the width is the element's and the pointer's mood is
+        // part of what a dereference through it is allowed to write.
         TySrc::Ptr { mutable, of } if matches!(of.as_ref(), TySrc::Dyn { .. }) => {
             let TySrc::Dyn { path, bounds } = of.as_ref() else { unreachable!("guarded above") };
             let (def, markers) = dyn_object(store, res, module, path, bounds, what, span, diags)?;
-            Some(Ty::Dyn { def, mutable: *mutable, owned: false, markers })
+            Some(Ty::RawPtr {
+                elem: ElemTy::Dyn { def, mutable: *mutable, owned: false, markers },
+                mutable: *mutable,
+            })
         }
         TySrc::Ptr { mutable, of } => match ty_of(store, res, module, of, scope, what, span, diags) {
             // A fat pointer: `*const [T]` is the slice's own pair of words and
@@ -17379,6 +18216,9 @@ pub fn referenced(store: &mut Store, arg: Ty, mutable: bool) -> Option<Ty> {
         // those are a pointer to the value, the `RefTo` row below, so a deref
         // reads the value and not the word it happens to start with.
         other => match ElemTy::of(store, other) {
+            // An array is a sequence's element and not a reference's pointee: the
+            // pointer row is what `&[T; N]` has always been.
+            Some(ElemTy::Array(_)) => Ty::RefTo { pointee: store.intern_pointee(other), mutable },
             Some(elem) if !elem.owns_a_block() && !matches!(elem, ElemTy::Str | ElemTy::Bytes) => {
                 Ty::PrimRef { elem, mutable }
             }
@@ -20076,14 +20916,22 @@ fn register_impl(
         }
         None => return,
     };
-    // `impl<A> Mk for [A; N]`: a trait impl whose self type is an array whose length
-    // is the impl's own const parameter. One block would have to answer for every
-    // length and nothing here keys a call on a const, so the header is refused by
-    // name rather than registered for a call that can never settle it.
-    if trait_def.is_some() && open_container_element(self_ty) {
-        refusal(diags, tree.self_ty_span, &format!("a trait `impl` for {}", res.ty_name(self_ty)));
-        return;
-    }
+    // `impl<A, const N: usize> Mk for [A; N]`: a trait impl whose self type is an
+    // array whose length is the impl's own const parameter. It registers like any
+    // other header — `match_template_in`'s array arm binds `N` to the receiver's
+    // length, so a call on `[u8; 3]` settles the impl at `A = u8, N = 3` — and it
+    // is filed as a blanket impl, because no single head covers every length it is
+    // written for.
+    //
+    // A method that borrows `self` is the one shape whose receiver this build
+    // spells differently: `&[T; N]` is the two-word slice view here (`&[u8]`), so
+    // the borrow an open-element header's method takes is that view — the
+    // `(ReceiverKind::Ref, Ty::Slice …)` row below, one element further in. It
+    // carries no *length*, and `N` is not settled from the receiver then either:
+    // it is settled before the call, by `match_template_in`'s array arm from the
+    // receiver's own length, and the call itself builds the two words from the
+    // array's place (`typeck`'s method-call receiver, the `MakeSlice` a written
+    // `&arr` already gets).
     // `impl<K> Carrier<K> for u64`: the header's own type arguments, resolved in
     // the block's parameter scope so `K` is the impl's parameter. A trait that
     // takes none is `impl Show<u8> for X` — rustc's `E0107` — and a trait that
@@ -20675,6 +21523,19 @@ fn register_impl(
                     // the header.
                     (ReceiverKind::Ref, Ty::Slice { elem, .. }) => Ty::Slice { elem, mutable: false, raw: false },
                     (ReceiverKind::MutRef, Ty::Slice { elem, .. }) => Ty::Slice { elem, mutable: true, raw: false },
+                    // `impl<const N: usize, T> Trait for [T; N]` with `fn f(&self)`:
+                    // the borrow of an array whose element is open is the slice view
+                    // for the same reason a slice header's is, because this build
+                    // spells `&[T; N]` as that pair. A *concrete* element keeps the
+                    // one-word borrow below: `&[u64; N]` is the address of the
+                    // array, which is what `impl<const N: usize> Mk for [u64; N]`'s
+                    // `&self` already takes and its bodies already read through.
+                    (ReceiverKind::Ref, Ty::ArrayParam { elem, .. }) if elem.is_open() => {
+                        Ty::Slice { elem, mutable: false, raw: false }
+                    }
+                    (ReceiverKind::MutRef, Ty::ArrayParam { elem, .. }) if elem.is_open() => {
+                        Ty::Slice { elem, mutable: true, raw: false }
+                    }
                     // `impl Display for dyn Expected`: a borrow of the object is
                     // the two-word value a `&dyn Trait` parameter already is, so
                     // the receiver is that row and the body's `Expected::fmt(self,
@@ -20688,6 +21549,10 @@ fn register_impl(
                     // address of the value, which is what `&0` already is here
                     // ([`Ty::PrimRef`]) and what `*self` reads back through.
                     (ReceiverKind::Ref, other) => match ElemTy::of(store, other) {
+                        // A fixed array is a sequence's element, never a
+                        // reference's: `impl Show for [T; 3]`'s `&self` is the
+                        // pointer row, which is what `self[0]` reads through.
+                        Some(ElemTy::Array(_)) => Ty::RefTo { pointee: store.intern_pointee(other), mutable: false },
                         Some(elem) if !elem.is_open() && !elem.owns_a_block() => Ty::PrimRef { elem, mutable: false },
                         // `impl ToOwned for String`, `impl Mk for Vec<u8>`: the
                         // borrow of a container is the `RefTo` row a written
@@ -20713,6 +21578,7 @@ fn register_impl(
                         }
                     },
                     (ReceiverKind::MutRef, other) => match ElemTy::of(store, other) {
+                        Some(ElemTy::Array(_)) => Ty::RefTo { pointee: store.intern_pointee(other), mutable: true },
                         Some(elem) if !elem.is_open() && !elem.owns_a_block() => Ty::PrimRef { elem, mutable: true },
                         _ if reference_pointee(other) => {
                             Ty::RefTo { pointee: store.intern_pointee(other), mutable: true }
@@ -20849,7 +21715,15 @@ fn register_impl(
                     // count and the receiver are still the trait's; the types are
                     // not comparable, so they are left uncompared rather than
                     // reported as the block's mistake.
-                    let undeclared_argument = trait_args.len() > res.params(trait_def).len().saturating_sub(1);
+                    // ... and the same is true of a block whose written argument this
+                    // build could not name at all: `impl PartialEq<&str> for V` writes
+                    // a text view, and the header kept the spelling instead of a
+                    // substitution, so its `eq` reads as `&Self` here and `&&str`
+                    // there. The argument is the block's own record; the count and
+                    // the receiver are still the trait's.
+                    let unwritten_argument = res.written_open_args(impl_def).is_some();
+                    let undeclared_argument = unwritten_argument
+                        || trait_args.len() > res.params(trait_def).len().saturating_sub(1);
                     if wrong.is_empty() && !undeclared_argument {
                         // Which pieces read a projection, read before the
                         // substitution below takes the store mutably.
@@ -20873,7 +21747,21 @@ fn register_impl(
                         for ((expected, projected), written) in
                             resolved.iter().zip(projected.iter()).zip(sig.params[skip..].iter())
                         {
+                            // `str` and `&str` are one type in this build — the
+                            // unsized pointee and the view — so an impl that wrote
+                            // the view where the trait substituted the pointee is
+                            // the same type and not the block's mistake:
+                            // `impl PartialEq<&str> for V` writes `other: &&str` for
+                            // rustc's `&Rhs`, and the two spellings never meet as
+                            // `Ty`s.
+                            let text_view = |one: Ty, other: Ty| {
+                                let view = |ty: Ty| matches!(ty, Ty::Str | Ty::StrPointee);
+                                let refers =
+                                    |ty: Ty| matches!(ty, Ty::Ref { .. } | Ty::PrimRef { .. } | Ty::RefTo { .. });
+                                (view(one) && refers(other)) || (refers(one) && view(other))
+                            };
                             if *projected
+                                || text_view(*expected, *written)
                                 || !comparable_shape(store, res, *expected)
                                 || !comparable_shape(store, res, *written)
                             {
@@ -21362,11 +22250,18 @@ fn obligation_holds_args(store: &Store, res: &Resolution, subject: Ty, bound: De
             if !res.match_template(&store.pointees, row.self_ty, subject, &mut binds) && !res.match_template(&store.pointees, subject, row.self_ty, &mut binds) {
                 return false;
             }
+            // A parameter the *self type* does not settle is settled by the
+            // argument list: `impl<I> Index<I> for V where I: Sealed` asked
+            // `V: Index<I>` binds its own `I` to the asking impl's `I`. Without
+            // this the slot stayed empty and its bounds were read against
+            // `Ty::Unit`, which refused an impl pair rustc accepts.
+            if !res.trait_args_match(store, &row.trait_args(), args, &mut binds, &[]) {
+                return false;
+            }
             if !res.solve_assoc_slots(&row.params(), own, &mut binds) {
                 return false;
             }
-            let filled: Vec<Ty> = binds.iter().map(|slot| slot.unwrap_or(Ty::Unit)).collect();
-            if !res.bounds_hold(store, &row.params(), &filled) {
+            if !res.row_parameters_answer(store, row.params(), &binds, own) {
                 return false;
             }
             row.trait_args()
@@ -21412,6 +22307,32 @@ fn obligation_holds_args(store: &Store, res: &Resolution, subject: Ty, bound: De
         }
     }
     res.implements_args(store, subject, bound, args, own, &[])
+}
+
+/// Whether `wanted` is the subject's own projection over `trait_def` — asked of the
+/// subject itself, which is an identity rather than a promise and so has no impl row
+/// to read. rustc's blanket `impl<I: Iterator> IntoIterator for I` binds
+/// `IntoIter = I` and therefore owes `I: Iterator<Item = <I as Iterator>::Item>`: on
+/// an open parameter the answer *is* the projection, and the instantiation is what
+/// settles it. A closed subject keeps the row's answer, and a projection of any other
+/// bearer is a different question.
+fn projection_identity(store: &Store, res: &Resolution, subject: Ty, trait_def: DefId, name: &str, wanted: Ty) -> bool {
+    if !matches!(subject, Ty::Param(_)) {
+        return false;
+    }
+    owns_projection(store, res, subject, trait_def, name, wanted)
+}
+
+/// Whether `wanted` is `<subject as trait_def>::name` — the subject's own projection
+/// over that trait. `trait_def` is the trait the obligation is about; `name` is the
+/// associated type it asks.
+fn owns_projection(store: &Store, res: &Resolution, subject: Ty, trait_def: DefId, name: &str, wanted: Ty) -> bool {
+    let Ty::Assoc(id) = wanted else { return false };
+    res.projection_row(id).is_some_and(|row| {
+        row.trait_def == trait_def
+            && row.self_ty == subject
+            && store.get_str(row.name).is_some_and(|written| written == name)
+    })
 }
 
 /// The binding the asking impl's own header wrote for `trait_def`'s `name`, at
@@ -21890,6 +22811,9 @@ fn check_coherence(store: &Store, res: &Resolution, diags: &mut Diags) {
         // accepted silently (rustc's E0119) on both the array and the container
         // arms.
         Ty::Array { elem, .. } | Ty::Vec { elem } | Ty::Option { elem } if elem.is_open() => ImplHead::Blanket,
+        // An array whose length is a parameter reaches every length, so no one
+        // nominal head covers the impls written for it.
+        Ty::ArrayParam { .. } => ImplHead::Blanket,
         other => match res.shape_of(other) {
             Some((def, _)) => ImplHead::Nominal(def),
             None => ImplHead::Plain(other),

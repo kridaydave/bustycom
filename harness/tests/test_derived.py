@@ -1318,11 +1318,19 @@ class BuildPrefixTest(unittest.TestCase):
                                   % (job, binary, sorted(written)))
 
     def test_a_lane_that_runs_the_shipped_driver_builds_it(self):
-        for job in ("memory", "distance"):
+        # The command each lane builds it with, named per lane: `distance` builds the driver
+        # alone, and `memory` builds it beside `busty-macro-host` since 18 Dec, because that
+        # host is a separate crate the release driver spawns out of its own directory and a
+        # driver without one refuses a proc-macro input (BUST-710, BUST-795).
+        commands = {
+            "memory": "cargo build --release -p busty-driver -p busty-macro-host",
+            "distance": "cargo build --release -p busty-driver --bin bustc",
+        }
+        for job, command in commands.items():
             block = self.jobs()[job]
-            self.assertIn("cargo build --release -p busty-driver --bin bustc", block,
-                          "`%s` runs `release/bustc` and does not build it; the handoff no "
-                          "longer carries that profile" % job)
+            self.assertIn(command, block,
+                          "`%s` runs `release/bustc` and does not build it that way; the "
+                          "handoff no longer carries that profile" % job)
             self.assertIn("--binary release/bustc", block,
                           "`%s` builds the release driver without holding it to "
                           "`build_manifest.py write`'s stale-binary refusal" % job)
@@ -2718,7 +2726,11 @@ class PeakLaneTest(unittest.TestCase):
     def body(self):
         text = self.read(".github/workflows/busty.yml")
         start = text.index(self.STEP)
-        end = text.index("\n      - ", start + len(self.STEP))
+        # The step is the last one in its job since 18 Dec, so the block ends at whichever
+        # comes first: the next step, or the next job's key at two-space indent.
+        following = [m.start() for m in re.finditer(r"(?m)^      - |^  [A-Za-z][\w-]*:$",
+                                                    text[start + len(self.STEP):])]
+        end = start + len(self.STEP) + following[0]
         block = text[start:end]
         self.assertIn("id: peak", block, "the decider has no `id`, so nothing can read its answer")
         return textwrap.dedent("\n".join(line[10:] if line.startswith(" " * 10) else line
@@ -2886,13 +2898,18 @@ class MergeQueueTest(unittest.TestCase):
         for job in set(re.findall(r"needs\.(\w+)\.result", expression)):
             if job not in (needs or {}):
                 expression = expression.replace("needs.%s.result" % job, repr("success"))
-        # `build`'s peak decision, and its default is the fail-open one the step itself
-        # has: a caller that is not asking about the declaration gets a lane that runs, so
-        # every other case here stays about the condition it is testing. A case that *is*
-        # about the declaration supplies it.
-        if ("needs.build.outputs.peak" in expression
-                and "peak" not in (needs or {}).get("build", {})):
-            expression = expression.replace("needs.build.outputs.peak", repr("run"))
+        # The peak declaration, read from whichever job publishes it — `build` until 18 Dec,
+        # the `peak` job after — and its default is the fail-open one the decider itself has:
+        # a caller not asking about the declaration gets a lane that runs, so every other case
+        # here stays about the condition it is testing. A case that *is* about the declaration
+        # supplies `{"peak": {"peak": "skip"}}`.
+        for job in set(re.findall(r"needs\.(\w+)\.outputs\.peak\b", expression)):
+            answer = (needs or {}).get(job, {})
+            if "peak" in answer:
+                continue
+            expression = re.sub(r"needs\.%s\.outputs\.peak(_reason)?" % job,
+                                lambda m: repr("run") if not m.group(1) else repr(""),
+                                expression)
         expression = (expression.replace("github.event.pull_request.labels.*.name", "labels")
                                .replace("github.event_name", "event")
                                .replace("github.event.action", "action")
@@ -3292,18 +3309,22 @@ class MergeQueueTest(unittest.TestCase):
     def test_the_peak_declaration_is_what_skips_the_memory_lane(self):
         """`memory` skips on one value and runs on everything else, including nothing.
 
-        The lane's `if` reads `build`'s decision, and the direction of the default is the
-        whole safety argument: a build that produced no decision (`''`, a re-run of an
-        older attempt) must run the lane, not skip it.
+        The lane's `if` reads the `peak` job's decision — `build`'s until 18 Dec, when the
+        two required checks stopped needing `build` — and the direction of the default is the
+        whole safety argument: a decider that produced no decision (`''`, a re-run of an older
+        attempt) must run the lane, not skip it.
         """
         jobs = self.jobs(self.read("busty.yml"))
         condition = self.condition(jobs["memory"], "memory")
-        self.assertIn("needs.build.outputs.peak", condition,
+        self.assertIn("needs.peak.outputs.peak", condition,
                       "`memory` no longer reads the peak decision, so the lane either always "
                       "runs (the wall this change is about) or skips for another reason")
+        self.assertEqual(self.needs(jobs["memory"]), ["peak"],
+                         "`memory` is a required check: the only thing it may need is the job "
+                         "that decides whether it runs, and a lane it is queued behind is the "
+                         "starvation this edge exists to remove")
         for peak, runs in (("run", True), ("skip", False), ("", True), ("garbage", True)):
-            self.assertEqual(self.runs(condition, "pull_request",
-                                       needs={"build": {"result": "success", "peak": peak}}),
+            self.assertEqual(self.runs(condition, "pull_request", needs={"peak": {"peak": peak}}),
                              runs, "`memory` with peak=%r runs=%s" % (peak, not runs))
 
     def test_every_required_check_starts_on_a_merge_queue_entry(self):
@@ -3341,8 +3362,19 @@ class MergeQueueTest(unittest.TestCase):
                 pending.append(need)
         # `verdict` runs on every event, including this one, and it is the job that turns a
         # required check reporting `skipped` into a red entry — the one extra job a queue
-        # entry should pay for, because it is the one that notices a lane did not start.
+        # entry should pay for, because it is the one that notices a lane did not start. Its
+        # own `needs` join the roots for the same reason the required pair's do: since 18 Dec
+        # the required checks no longer reach `build`, and the only thing that still puts
+        # `build` on a queue entry is that `verdict` reads its result by name — an entry whose
+        # `build` did not run is an entry `verdict` cannot tell from a broken one.
         wanted.add("verdict")
+        pending.append("verdict")
+        while pending:
+            for need in self.needs(jobs[pending.pop()]):
+                if need in wanted or not self.runs(self.condition(jobs[need], need), "merge_group"):
+                    continue
+                wanted.add(need)
+                pending.append(need)
         ran = sorted(name for name, job in jobs.items()
                      if self.runs(self.condition(job, name), "merge_group"))
         self.assertEqual(ran, sorted(wanted),
@@ -3427,9 +3459,16 @@ class MergeQueueTest(unittest.TestCase):
         self.assertFalse(self.runs(self.condition(jobs["build"], "build"), "push",
                                    needs={"settle": {"verify": "no"}}),
                          "a superseded landing still builds")
-        self.assertIn("build", self.needs(jobs["selftest"]),
-                      "`selftest` does not need the build, so it can run for a landing whose build "
-                      "the gate stood down and read an artifact that was never made")
+        # `selftest` used to inherit this from `needs: build`; since 18 Dec it compiles what it
+        # measures, so the clause has to be its own. The property is unchanged: a landing the
+        # gate stood down measures nothing.
+        self.assertNotIn("build", self.needs(jobs["selftest"]),
+                         "`selftest` reads a box lane again: that edge is the queue this change "
+                         "removed, and 153.6 minutes of a pull request's merge bar with it")
+        self.assertFalse(self.runs(self.condition(jobs["selftest"], "selftest"), "push",
+                                   needs={"settle": {"verify": "no"}}),
+                         "a superseded landing's `selftest` runs, so a landing the gate stood down "
+                         "still spends its longest lane on a tree a newer landing owns")
 
     def test_a_merge_queue_entry_measures_the_pull_request_ladder(self):
         memory = self.jobs(self.read("busty.yml"))["memory"]
@@ -3451,8 +3490,9 @@ class LaneOrderTest(unittest.TestCase):
 
     GitHub hands a free runner to whichever job is next eligible across every run in the
     account, not to the run that asked first — so eligibility, not intent, decides who gets
-    the slot. `selftest` and `memory` both `needs: build`; a lane with no `needs` is
-    eligible from second zero and can hold the runner the required pair is waiting for.
+    the slot. `selftest` and `memory` `needs:` `settle` and `peak` since 18 Dec and `build`
+    before that; a lane with no `needs` is eligible from second zero and can hold the runner
+    the required pair is waiting for.
     Measured on 15 Dec over 80 pull-request runs (18:35Z-23:23Z): `in-process` queued a p90
     of 5.6 minutes and a worst of 52.9 against `build`'s 0.1, and in the 22:37Z/22:47Z
     burst it held a slot 12.7 and 14.7 minutes while `build`'s 0.5-minute job waited 35.5
@@ -3515,10 +3555,26 @@ class LaneOrderTest(unittest.TestCase):
         jobs = self.jobs(self.read("busty.yml"))
         for name in self.REQUIRED:
             for need in self.needs(jobs[name]):
-                self.assertIn(need, ("settle", "build"),
+                self.assertIn(need, ("settle", "build", "peak"),
                               "`%s` is required and needs `%s`, which no merge waits on: an ordering "
                               "that makes a required lane wait on an unrequired one is the starvation "
                               "this rule removes, in the other direction" % (name, need))
+        # `peak` is the one unrequired lane a required check may still need, and only because
+        # of what it is: the declaration that decides whether `memory` runs at all, which cannot
+        # be a step of `memory` (a job's `if` cannot read its own steps) and cannot be skipped
+        # by reading another lane's output (`needs` is the only way). So the edge is allowed
+        # with its own guard: a decider on the shared box would reintroduce exactly the
+        # starvation above, one 90-second compile of indirection later.
+        peak = self.jobs(self.read("busty.yml"))["peak"]
+        self.assertNotIn("poopmachine", peak,
+                         "`peak` asks for the box, so the edge a required check takes to it is the "
+                         "starvation this class removes")
+        self.assertIn("runs-on: ubuntu-24.04", peak,
+                      "`peak` is not pinned to a hosted runner, so it can be queued behind the box "
+                      "the required checks no longer wait for")
+        self.assertEqual(self.needs(peak), [],
+                         "`peak` waits for another lane, so the decision a required check is "
+                         "gated on can itself be queued")
 
     def test_the_arm_is_written_after_the_lanes_that_decide_landings(self):
         """Definition order is the tie-break when several jobs become eligible at once.

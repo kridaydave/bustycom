@@ -36,6 +36,32 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
+/// The retirements this tree's own record covers, counted on the eligibility
+/// `scripts/check_derived.py` applies: a row of `retirements.tsv` counts when the
+/// refusal file it retires is **gone** from `refusals/` and the replacement program
+/// it names is **present**. A row whose case came back, or whose replacement is
+/// missing, excuses nothing — a stale record must not hold a floor down.
+fn recorded_retirements(corpus: &Path) -> usize {
+    let Ok(table) = std::fs::read_to_string(corpus.join("retirements.tsv")) else { return 0 };
+    table
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .filter_map(|line| {
+            let mut fields = line.split('\t');
+            let case = fields.next()?.trim();
+            let replacement = fields.next()?.trim();
+            if case.is_empty() || replacement.is_empty() {
+                return None;
+            }
+            let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+            let gone = !root.join(case).exists();
+            let replaced = root.join(replacement).exists();
+            (gone && replaced).then_some(())
+        })
+        .count()
+}
+
 fn repo_corpus() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus")
 }
@@ -447,11 +473,22 @@ fn every_refusal_carries_its_code_and_names_what_it_met() {
     // keeps the table honest is the bijection in `the_refusal_table_names_every_
     // refusal_once` below: every file in `refusals/` has exactly one row naming it,
     // so a row cannot vanish with its coverage and a row cannot be stated twice.
+    //
+    // The floor is compared against the table **plus the retirements this tree
+    // records**, because a ruler that only counts rows cannot see a row that went
+    // on purpose. `scripts/check_derived.py` was taught the same thing (#1322) and
+    // reads the same record with the same eligibility; without it, master's floor
+    // sitting exactly on its own count leaves every branch that retires one
+    // refusal under the bound, and the strictest reader of `floor.tsv` silently
+    // becomes the gate. What still fails here is an unrecorded removal: a row
+    // deleted with no `retirements.tsv` entry, or one whose replacement program is
+    // missing, is not excused by anything.
     let minimum = floor(&corpus, "min_refusals");
     let entries = refusal_rows(&corpus);
+    let retired = recorded_retirements(&corpus);
     assert!(
-        entries.len() >= minimum,
-        "the refusal table has {} entries and the floor is {minimum}",
+        entries.len() + retired >= minimum,
+        "the refusal table has {} entries and {retired} recorded retirement(s), and the floor is {minimum}",
         entries.len()
     );
     let failures = refusal_failures(&corpus, "corpus");

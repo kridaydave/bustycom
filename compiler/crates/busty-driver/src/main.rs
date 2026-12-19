@@ -10,7 +10,20 @@ use std::process::ExitCode;
 /// exactly that. rustc runs its own work on a thread it sizes for this reason; the
 /// depth limits in the front end and the type checker refuse long before this
 /// bound, and this is the margin behind them.
-const COMPILE_STACK: usize = 64 * 1024 * 1024;
+///
+/// **The bound is set from a measurement in the profile that costs the most, and the
+/// two profiles do not cost the same.** For a chain `1 ^ 1 ^ …` of N terms, the
+/// release binary on a 64 MiB stack builds N = 3,328 and aborts at 3,584; the debug
+/// binary, whose frames are not shared between match arms, builds N = 320 and aborts
+/// at 384 — about 190 kB of stack per term against release's 19 kB. `cargo test` and
+/// every corpus lane run the debug binary, so the 256-term expression budget was
+/// really saying "the debug profile's stack", and the raise to 2,048 in
+/// `busty-syntax` could not be honest at 64 MiB in either profile. 512 MiB is that
+/// budget at the cap with margin in the worse profile: 2,048 terms of debug frames is
+/// ~390 MB, and the same program in release touches ~40 MB. It is a reservation, not
+/// a commitment — pages are touched only as the walk goes deep, and `hello`'s judged
+/// peak does not move.
+const COMPILE_STACK: usize = 512 * 1024 * 1024;
 
 /// The process's allocator, wrapped so a run asked to be measured can be asked
 /// how many bytes it is holding at any boundary. Installed here rather than in the

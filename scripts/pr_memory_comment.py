@@ -19,10 +19,19 @@ What the comment has to carry, because a ratio without it is not publishable:
   * the binary's md5 (and sha256, and the profile it was built with), so a row
     names the compiler it measured rather than "the branch";
   * `rustc -vV`, read by the harness in the directory the arm ran in;
+  * **both denominators**: the canonical reference `rustc <version>` on the face
+    of the table's header and of every row -- the graded class's pin, which is
+    what the bar's ratio is a multiple of -- and, beside that ratio, the same
+    row's reading against the gate toolchain, with `rustc <version>` spelled;
   * each input's sha256 -- the source file's for `hello` -- and, for a tier, the
     generated tree's digest plus `src/lib.rs`'s own;
   * the 1-minute load as each arm started, per rung, per arm;
   * the rep count, the interleaving and the ratio's observed range.
+
+A memory ratio has two members and neither is a footnote. `rustc 1.96.1` and
+`rustc 1.100.1` are worth up to 15% of the same physical row at the larger rungs
+(BUST-857: 9.209x against the first, 8.977x against the second, on one binary and
+one fixture), so a row that names one number has not said which compiler it beat.
 
 A measurement that did not happen is a comment too. Every way `bustc` can fail
 to produce a peak -- a refusal, a wall, a missing binary, a harness that died --
@@ -61,6 +70,7 @@ MARKER = "<!-- busty-memory-comment: v1 -->"
 # `memory/head-to-head` block published a debug emitter as the sweep.
 COMMAND = ("./scripts/head_to_head.py --bins hello --tiers '' --portable '' "
            "--bustc \"$PWD/compiler/target/release/bustc\" "
+           "--rustc 1.96.1 --rustc-alt 1.100.1 "
            "--reps 5 --warmup 1 --budget-s 240 --input-timeout 120 "
            "--out memory/pr-head-to-head --text")
 
@@ -90,6 +100,23 @@ def _md5(path):
 def _mb(kb):
     """A peak, or an em dash: a cell with no reading must not print `None`."""
     return "—" if kb is None else "%.1f MB" % (kb / 1000.0)
+
+
+RUSTC_VERSION = re.compile(r"rustc (\d+\.\d+\.\d+)")
+
+
+def _reference_name(ref):
+    """`rustc 1.96.1` for a reference block, and None when it named nothing."""
+    if not ref:
+        return None
+    version = ref.get("version")
+    if not version:
+        match = RUSTC_VERSION.search(ref.get("vV") or "")
+        version = match.group(1) if match else None
+    if version:
+        return "rustc %s" % version
+    first = (ref.get("vV") or "").strip().splitlines()
+    return first[0].strip() if first else None
 
 
 def _load(arm):
@@ -150,6 +177,23 @@ def _tree_ratio_cell(row):
         return "same as own"
     cell = _claimed_cell(ratio, loser="rustc lower")
     return cell.replace("**", "")
+
+
+def _alt_cell(row):
+    """The same row against the gate toolchain, or the reason there is no figure.
+
+    It is a reading, not a second headline: the canonical ratio is the one the bar
+    is judged on, and this shows what the same binary and the same rung read against
+    the compiler `--gate` runs. A reference that did not measure is named as that --
+    never a zero, never a blank that could be read as one.
+    """
+    alt = row.get("alt")
+    if not alt:
+        return "— (not measured)"
+    ratio = alt.get("own_ratio") or {}
+    if ratio.get("value") is None:
+        return "— (not measured)"
+    return _claimed_cell(ratio, loser="rustc lower").replace("**", "")
 
 
 def _own_median(arm):
@@ -224,6 +268,14 @@ def _facts(payload, command):
     rust_version = rustc.splitlines()[0].strip() if rustc.strip() else "-"
     host_line = next((line.split(":", 1)[1].strip() for line in rustc.splitlines()
                       if line.startswith("host:")), "")
+    # Both denominators. The canonical one is the bar's -- if the artifact's reference
+    # block is missing (an older artifact), the version is read off `rustc.vV`, which
+    # is the same compiler the canonical ratio was taken against.
+    reference = payload.get("reference") or {}
+    canonical_name = (_reference_name(reference.get("canonical"))
+                      or (_reference_name({"vV": rustc}))
+                      or "-")
+    alt_name = _reference_name(reference.get("alt"))
     sources = {}
     for entry in payload.get("inputs") or []:
         sources[entry.get("name")] = entry
@@ -232,6 +284,7 @@ def _facts(payload, command):
     return {"md5": md5, "sha256": sha256, "profile": bustc.get("profile"),
             "head_sha": payload.get("head_sha"), "head_dirty": payload.get("head_dirty"),
             "rust_version": rust_version, "host_line": host_line,
+            "reference": canonical_name, "alt_reference": alt_name,
             "cpu": host.get("cpu"), "kernel": host.get("kernel"), "noise": noise,
             "hostname": host.get("hostname"),
             "sources": sources, "command": command}
@@ -251,19 +304,28 @@ def render(payload, facts, sha=None, run_url=None):
                  "Informational: not a required check, and it never blocks a merge."
                  % ("" if len(measured) == 1 else "s"))
     lines.append("")
-    lines.append("| rung | `--crate-type` | rustc own | bustc own | **ratio (own)** "
-                 "| ratio range | whole tree (rustc / bustc) | tree ratio | spawns children |")
-    lines.append("| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |")
+    # Both denominators, each with its version on its face: a version column, because a
+    # prose sentence above a table is what stopped a reader noticing which compiler a
+    # row had beaten.
+    alt_header = ("**ratio (own), %s** (the gate toolchain)" % facts["alt_reference"]
+                  if facts.get("alt_reference") else "ratio (own), the gate toolchain")
+    lines.append("| rung | reference | `--crate-type` | rustc own | bustc own "
+                 "| **ratio (own), %s** | ratio range | %s | whole tree (rustc / bustc) "
+                 "| tree ratio | spawns children |"
+                 % (facts.get("reference") or "rustc", alt_header))
+    lines.append("| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |")
     for row in rows:
         arms = row.get("arms") or {}
         rustc_arm, bustc_arm = arms.get("rustc") or {}, arms.get("bustc") or {}
         tree = ("%s / %s" % (_mb(rustc_arm.get("median_kb")), _mb(bustc_arm.get("median_kb")))
                 if bustc_arm.get("median_kb") else "—")
-        lines.append("| %s | %s | %s | %s | %s | %s | %s | %s | %s |"
-                     % (_rung_name(row), _crate(row),
+        lines.append("| %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s |"
+                     % (_rung_name(row), facts.get("reference") or "rustc", _crate(row),
                         _mb(_own_median(rustc_arm)), _mb(_own_median(bustc_arm)),
-                        _ratio_cell(row), _range_cell(row), tree, _tree_ratio_cell(row),
-                        _spawns(row)))
+                        _ratio_cell(row), _range_cell(row), _alt_cell(row), tree,
+                        _tree_ratio_cell(row), _spawns(row)))
+    lines.append("")
+    lines.append(_reference_paragraph(facts, rows))
     lines.append("")
     lines.append("**Which number is which.** *own* is the compiler process's high-water mark "
                  "(`VmHWM`) — the peak of the process doing the compiling, and the number a "
@@ -297,6 +359,38 @@ def render(payload, facts, sha=None, run_url=None):
     lines.append("**The 10x bar.** " + _bar_paragraph(measured))
     lines.append("")
     return "\n".join(lines + _dependencies(facts, payload, sha, run_url)) + "\n"
+
+
+def _reference_paragraph(facts, rows):
+    """Which compiler the ratio is a multiple of, and what the other denominator reads.
+
+    A memory ratio has two members. The record's published 9.19x at 444k lines is 9.209x
+    against `rustc 1.96.1` -- the graded class's pin, and the bar's canonical denominator
+    -- and 8.977x against `rustc 1.100.1`, which is what `--gate` runs: same binary,
+    same fixture, same session, 0.23 ratio points apart, and 2.28 on the fanout shape.
+    So both are published, each named, and neither is ever shown alone.
+    """
+    canonical = facts.get("reference") or "the canonical reference"
+    alt = facts.get("alt_reference")
+    parts = ["**Which compiler the ratio beats.** The **ratio (own)** column is `bustc`'s "
+             "own peak against **%s**, the graded class's pin and the bar's canonical "
+             "denominator." % canonical]
+    if alt:
+        parts.append("The column beside it is the same rung and the same `bustc` series "
+                     "against **%s**, the toolchain the `--gate` lane runs, measured in the "
+                     "same rounds and the same reps -- a second reference, never a second "
+                     "headline." % alt)
+    else:
+        parts.append("No second reference compiler was recorded for this artifact, so the "
+                     "gate toolchain's reading of this row is not published here; a row that "
+                     "names one number has not said which compiler it beat.")
+    spent = [r for r in rows if (r.get("alt") or {}).get("refused")]
+    if alt and spent:
+        parts.append("On %s the gate toolchain's arm did not measure (%s), which is why that "
+                     "cell says so rather than carrying a number."
+                     % (", ".join(_rung_name(r) for r in spent),
+                        spent[0]["alt"]["refused"].split(";")[0].lower()))
+    return " ".join(parts)
 
 
 def _speed_table(rows):
@@ -412,6 +506,18 @@ def _dependencies(facts, payload, sha, run_url):
     if facts.get("rust_version"):
         lines.append("- `%s`" % facts["rust_version"]
                      + (" on `%s`" % facts["host_line"] if facts.get("host_line") else ""))
+    # Both denominators with the identity that separates them: a version and an md5, so a
+    # reader can say which binary's peak each ratio was a multiple of.
+    reference = (payload or {}).get("reference") or {}
+    for label, key in (("the bar's denominator", "canonical"), ("the gate toolchain", "alt")):
+        ref = reference.get(key) or {}
+        name = _reference_name(ref)
+        if not name:
+            continue
+        digest = ref.get("md5") or "-"
+        lines.append("- %s: `%s`, md5 `%s`%s"
+                     % (label, name, digest,
+                        " at `%s`" % ref["path"] if ref.get("path") else ""))
     for name, entry in (facts.get("sources") or {}).items():
         if not entry:
             continue

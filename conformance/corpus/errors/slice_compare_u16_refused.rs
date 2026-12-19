@@ -1,6 +1,4 @@
-// kind = "refuse"
-// code = "BUSTY002"
-// phrase = "a comparison of slices whose element is wider than a byte"
+// kind = "pass"
 // stdout = "false\n"
 // exit = 0
 //
@@ -8,6 +6,10 @@
 // equal by a walk that measured the first byte of each element. The same wrong answer
 // as `&[i32]`, one width down, which is why the width rule is a rule and not a
 // special case for 32-bit elements.
+//
+// The promotion landed with the slice's element order: `00 01` against `00 00` is
+// `256 > 0` in the value's order and `memcmp`'s answer the other way round, so this
+// row also pins that the width reaches the comparator and not only the count.
 // ---
 fn main() {
     let e = [256u16];

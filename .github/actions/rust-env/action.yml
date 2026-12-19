@@ -153,9 +153,70 @@ runs:
         }
         rustup toolchain list
 
+    # The key `Swatinem/rust-cache` builds is `<prefix>-<shared key>-<os>-<rustc pins>-
+    # <hash of the lockfiles and the toolchain pin>`, and the restore prefix it falls back
+    # to drops everything after the rustc pins. Nothing in either names the source tree.
+    # So a branch whose own files have stopped changing, and whose lockfile has not moved,
+    # keeps one key for its whole life; `actions/cache` never overwrites a key it already
+    # holds, so the entry saved when the merge base was older is also the entry that never
+    # refreshes — and a lane at a newer base restores a `target/` built from a tree nobody
+    # shipped. Measured on the day this landed: 14 of 23 landings touched `compiler/` and
+    # **none** touched `compiler/Cargo.lock`, which is why the key never moved.
+    #
+    # A sha in `key` cannot fix that on its own. `key` is hashed into the *exact* key only,
+    # while `restore-keys` still stops at the rustc pins, so a miss on the exact key
+    # restores the nearest older entry — the same stale tree under a longer name.
+    # `prefix-key` is the component the restore prefix itself is built from, so the tree
+    # identity goes there and no restore can cross it.
+    #
+    # The material is a digest over the compiler tree at the point this checkout and its
+    # base meet, not the base commit's sha: a sha would be a cold cache on a trunk that
+    # lands every few minutes, which is the cost this step exists to avoid. Two bases that
+    # hold the same compiler sources hold the same key, and only a base that really moved
+    # the sources the build reads starts a new one.
+    - name: Name the source tree in the cache key
+      id: cache-tree
+      shell: bash
+      run: |
+        set -uo pipefail
+        cd "${GITHUB_WORKSPACE:-$PWD}"
+        # A merge ref's first parent IS the base tip, and every job here checks out at
+        # least two commits, so the usual case costs no fetch and no network. A `push`,
+        # `schedule` or `workflow_dispatch` reads this head's own tree: there is no base
+        # it was merged with, and what it compiles is what it checked out.
+        base=""
+        case "${GITHUB_EVENT_NAME:-}" in
+          pull_request|merge_group)
+            base="$(git rev-parse --verify --quiet 'HEAD^1' || true)"
+            if [ -z "$base" ] && [ -n "${GITHUB_BASE_REF:-}" ]; then
+              git fetch --no-tags --quiet --depth=50 origin \
+                "+refs/heads/$GITHUB_BASE_REF:refs/remotes/origin/$GITHUB_BASE_REF" 2>/dev/null || true
+              base="$(git merge-base HEAD "origin/$GITHUB_BASE_REF" 2>/dev/null || true)"
+            fi
+            # Never fall through to nothing: an empty digest would leave the key exactly
+            # as it is today, which is the defect wearing a warning. This head's own tree
+            # is a name this run can stand behind, and the line says which one it used.
+            if [ -z "$base" ]; then
+              echo "::warning::no merge base for this checkout, so the cache is keyed on this head's own compiler sources and an entry saved from another tree may still be restored by the prefix it does not share"
+              base="HEAD"
+            fi
+            ;;
+          *) base="HEAD" ;;
+        esac
+        # Paths and blob ids, so the digest is the repository's own bytes and not a
+        # checkout's: a filter or a line ending cannot move it.
+        digest="$(git ls-tree -r "$base" -- compiler | git hash-object --stdin)"
+        if [ -z "$digest" ]; then
+          echo "::error::the compiler tree at $base hashed to nothing, so this cache key would name no tree and a stale entry could be restored as this run's build"
+          exit 2
+        fi
+        echo "cache tree: $(git rev-parse --short "$base") compiler sources ${digest:0:16}"
+        echo "prefix=v0-rust-${digest:0:16}" >> "$GITHUB_OUTPUT"
+
     - uses: Swatinem/rust-cache@v2
       if: runner.environment == 'github-hosted'
       with:
+        prefix-key: ${{ steps.cache-tree.outputs.prefix }}
         shared-key: ${{ inputs.shared-key }}
         workspaces: ${{ inputs.workspaces }}
         cache-targets: ${{ inputs.cache-targets }}

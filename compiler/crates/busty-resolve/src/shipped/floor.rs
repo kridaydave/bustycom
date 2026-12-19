@@ -171,6 +171,10 @@ const FLOOR_MIRRORS: &[(&str, &str, &[&str])] = &[
     // row is skipped when the text surface is not spliced, which is the same
     // condition under which the type does not exist.
     ("std::str", "core::num", &["ParseIntError"]),
+    // rustc re-exports `ParseIntError` at `std::num` as well — the spelling `csv`
+    // writes, `use std::num::ParseIntError` beside its `num` sibling — and the
+    // float error's two rows below were already both there.
+    ("std::str", "std::num", &["ParseIntError"]),
     // A float `parse`'s error is `core::num::ParseFloatError` in rustc and the
     // text surface's here, so both of rustc's spellings name it: a crate that
     // prints the reason writes `use std::num::ParseFloatError`, and one that
