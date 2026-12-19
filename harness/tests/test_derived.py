@@ -3592,6 +3592,32 @@ class LaneOrderTest(unittest.TestCase):
         self.assertIn("needs.build.result == 'success'", condition,
                       "`in-process` runs on a tree whose build failed")
 
+    def test_the_wall_is_ordered_behind_the_lanes_that_load_the_box(self):
+        """A wall lane cannot share a machine with the lanes whose load it refuses.
+
+        Since 19 Dec every lane of `busty.yml` is on `poopmachine`, so `wall`'s siblings are
+        on its own machine by construction rather than by luck. Measured on run 50476256557:
+        it probed while `selftest` and `in-process` were both in progress and answered
+        `1-minute load 4.83 is over the 2.0 this lane refuses a millisecond above`, exit 6 —
+        the instrument declining to claim a wall, which is right and which a re-run does not
+        fix, because the collision is in the routing and not in the run.
+
+        So the ordering is the instrument's precondition: `wall` waits for the lanes that put
+        load on the box, and its `if` keeps `always()` so that a skipped transitive need
+        (`settle` is push-only, `memory` skips on an inert change set) cannot turn a lane that
+        must run into a lane that silently did not.
+        """
+        job = self.jobs(self.read("busty.yml"))["wall"]
+        waiting_on = self.needs(job)
+        for lane in ("build", "selftest", "in-process"):
+            self.assertIn(lane, waiting_on,
+                          "`wall` no longer waits for `%s`, so it measures beside the lanes whose "
+                          "load makes it exit 6 — a wall lane on a shared box has to be a lane "
+                          "that runs alone" % lane)
+        self.assertIn("always()", self.condition(job) or "",
+                      "`wall` waits on lanes that skip by event, and without `always()` a skipped "
+                      "one skips the wall rather than delaying it")
+
     def test_the_stall_watch_is_not_ordered_behind_what_it_watches(self):
         job = self.jobs(self.read("busty.yml"))["preflight"]
         self.assertEqual(self.needs(job), [],

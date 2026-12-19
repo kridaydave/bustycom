@@ -3607,8 +3607,20 @@ jobs:
     # the same rung in the same session -- the quotient the host cancels out of. A rung
     # the session could not resolve (its own rep spread wider than the ratchet's band) is
     # exit 5 and a red job, not a pass: a lane that cannot decide has not decided.
+    #
+    # **It is ordered behind the lanes that load the box**, and since 19 Dec that is not
+    # politeness but the difference between a reading and an exit 6. Every lane of this file
+    # is on `poopmachine` while the hosted pool is mute, so this lane's siblings are now on
+    # its own machine by construction: measured on run 50476256557, it probed with
+    # `selftest` and `in-process` both in progress and was refused with `1-minute load 4.83
+    # is over the 2.0 this lane refuses a millisecond above` (exit 6, no row read, nothing
+    # written). A re-run would have been green once and red on the next push; the ordering is
+    # what makes it decision-grade every time. `always()` is load-bearing for the same reason
+    # it is on `selftest`: `settle` is push-only and `memory` skips on an inert change set, and
+    # a skipped transitive need would otherwise take this lane with it — a wall that never
+    # runs is not a wall that passed.
     if: always() && needs.build.result == 'success' && github.event_name == 'pull_request'
-    needs: build
+    needs: [build, selftest, in-process, memory]
     runs-on: *graded-runner
     timeout-minutes: 40
     steps:
