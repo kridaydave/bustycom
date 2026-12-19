@@ -8701,6 +8701,8 @@ fn meta_trait(
             markers: Vec::new(),
             whole: false,
             unsafety: false,
+            assoc_consts: Vec::new(),
+            private_supertraits: Vec::new(),
         };
     };
     busty_meta::MetaTrait {
@@ -8713,7 +8715,10 @@ fn meta_trait(
             .params(def)
             .iter()
             .skip(1)
-            .map(|param| param.default.and_then(|ty| ty_to_meta(ty, adt_name, store)))
+            .map(|param| busty_meta::MetaParam {
+                default: param.default.and_then(|ty| ty_to_meta(ty, adt_name, store)),
+                is_const: param.is_const,
+            })
             .collect(),
         methods: declaration.methods.iter().map(|method| method.name.clone()).collect(),
         provided: declaration
@@ -8728,6 +8733,43 @@ fn meta_trait(
         // image cannot spell makes the whole bound an unknown one — the supertrait
         // is stated, and the obligation is not asked on arguments this image
         // invented.
+        // The bounds whose path no dependent can name: the sealed idiom,
+        // `pub trait Widget: private::Sealed`. The bound itself cannot cross — its
+        // path names a module the dependent cannot resolve — but the *fact* that
+        // the declaration wrote one does, because nothing outside the crate can
+        // ever satisfy it, which is what an `impl` of the trait here is `E0277`
+        // for. A writer that dropped it instead accepted the `impl`.
+        private_supertraits: declaration
+            .supertraits
+            .iter()
+            .filter(|bound| bound_path(bound.def).is_none())
+            .map(|bound| res.trait_name(store, bound.def))
+            .collect(),
+        // The declaration's associated constants, with the scalar a *provided* one
+        // folded to: an `impl` in a dependent owes every required one (`E0046`) and
+        // reads a provided one by name. A provided constant whose initialiser is not
+        // a scalar this image carries crosses as provided with no value, which a
+        // read here refuses by name rather than answering with a number this image
+        // invented.
+        assoc_consts: declaration
+            .consts
+            .iter()
+            .map(|constant| busty_meta::MetaTraitConst {
+                name: constant.name.clone(),
+                ty: ty_to_meta(constant.ty, adt_name, store).unwrap_or(busty_meta::MetaTy::Opaque { size: 0, align: 1 }),
+                provided: constant.default.is_some(),
+                value: constant.default.as_ref().and_then(|default| {
+                    match busty_resolve::trait_const_value(store, res, res.module_of(def), default) {
+                        Some(busty_resolve::ConstVal::Int(value)) => Some(busty_meta::MetaConstVal::Int(value)),
+                        Some(busty_resolve::ConstVal::Bool(value)) => Some(busty_meta::MetaConstVal::Bool(value)),
+                        // A float, an aggregate, or a default that names `Self`:
+                        // provided with no value, which a dependent is told rather
+                        // than handed a number this image invented.
+                        _ => None,
+                    }
+                }),
+            })
+            .collect(),
         supertraits: declaration
             .supertraits
             .iter()
@@ -9098,6 +9140,26 @@ fn metadata_image(
         }
     }
     for (def, path) in fn_candidates {
+        // A function that declares type parameters of its own has no record this
+        // image can carry: the `fn` record has no field for them, so publishing it
+        // told a dependent the function takes none. Both positions of a call were
+        // then wrong in the same direction: `name_of::<T>()` — the spelling rustc
+        // accepts — was refused `E0107` in the *dependent*, and a bare `name_of()`
+        // was accepted where rustc wants an annotation and died at the link on a
+        // template symbol no object holds. Withheld by name, exactly as a method
+        // that declares its own parameters already is
+        // (`corpus/crate/withheld_method_refused`).
+        if !res.params(def).is_empty() {
+            index.opaque.push(busty_meta::MetaOpaque { path: path.clone(), shape: busty_meta::MetaShape::Generic });
+            diags.push(busty_diag::Diagnostic::warning(
+                None,
+                Span::DUMMY,
+                format!(
+                    "the public function `{path}` is not in this crate's metadata image: it declares its own type parameters, and this image carries no generics, so a dependent cannot call it"
+                ),
+            ));
+            continue;
+        }
         let Some(sig) = res.sig(def).cloned() else { continue };
         // A function that declares type parameters of its own publishes no body a
         // dependent could link: the symbol this crate emitted is one instantiation,
@@ -10000,7 +10062,10 @@ fn meta_struct_of<F: Fn(DefId) -> Option<String>>(
         params: res
             .params(def)
             .iter()
-            .map(|param| param.default.and_then(|ty| ty_to_meta(ty, adt_name, store)))
+            .map(|param| busty_meta::MetaParam {
+                default: param.default.and_then(|ty| ty_to_meta(ty, adt_name, store)),
+                is_const: param.is_const,
+            })
             .collect(),
         kind: match adt.kind {
             busty_store::AdtKind::Struct => busty_meta::MetaKind::Struct,
@@ -10019,6 +10084,7 @@ fn meta_struct_of<F: Fn(DefId) -> Option<String>>(
         // `#[repr(align(16))]` type was refused outright and a `#[repr(C)]` one
         // was reordered by its dependent.
         repr: busty_meta::MetaRepr { c_order: adt.c_order, transparent: adt.transparent, align: adt.align },
+        non_exhaustive: adt.non_exhaustive,
         variants: Vec::new(),
     };
     for variant in &adt.variants {
@@ -10230,6 +10296,11 @@ fn ty_to_meta(
             // A fixed array as an element is the array type the row names, so
             // `[[u8; 2]; 3]` is written as the nested array it is.
             ElemTy::Array(id) => ty_to_meta(*store.pointees.get(id as usize)?, adt_name, store),
+            // The image has no spelling for a box, and writing its pointee alone
+            // would record `Option<Box<T>>` as `Option<T>` — a dependent then
+            // handing the crate a value it never asked for. Kept out of the public
+            // surface for that reason, as `Vec` and `RefTo` above are.
+            ElemTy::Box(_) => None,
             // A reference whose pointee is not a struct: `Ty::PrimRef` and
             // `Ty::RefTo` have no spelling in this image either, and writing the
             // pointee alone would record `Vec<&u8>` as `Vec<u8>` — a dependent
@@ -10266,6 +10337,13 @@ fn ty_to_meta(
             Some(MetaTy::Slice { elem: Box::new(elem(element)?), mutable })
         }
         Ty::Array { elem: element, len } => Some(MetaTy::Array { elem: Box::new(elem(element)?), len }),
+        // `[T; N]` with `N` a const parameter of the declaration: there is no
+        // number to write down, and the parameter's position is what a dependent's
+        // instantiation fills. Written as such rather than as the layout the one
+        // instantiation this crate happened to monomorphise has.
+        Ty::ArrayParam { elem: element, param } => {
+            Some(MetaTy::ArrayParam { elem: Box::new(elem(element)?), param })
+        }
         Ty::Vec { elem: element } => Some(MetaTy::Vec { elem: Box::new(elem(element)?) }),
         Ty::Option { elem: element } => Some(MetaTy::Option { elem: Box::new(elem(element)?) }),
         // `*mut T` / `*const T`: carried because a pointer's representation is its
