@@ -11335,6 +11335,31 @@ self.is_place(base)
                     {
                         Some(Ty::RefTo { pointee: self.store.intern_pointee(value), mutable: *mutable })
                     }
+                    // `&T` where `T` is a parameter of this body instantiated at a
+                    // fat pointer: `T = &dyn Trait`, `T = &[u8]`. The value is two
+                    // words, so the reference to it is one — and this build's
+                    // argument list carries one spelling for both a fat-pointer
+                    // value and the unsized type it points at, so `referenced`
+                    // answers the pair here. That is a width rustc never gives
+                    // (`size_of::<&T>()` is 8 at `T = &[u8]`), so the shape is
+                    // refused by name rather than answered with a number.
+                    Some(value @ (Ty::Slice { raw: false, .. } | Ty::Dyn { owned: false, .. }))
+                        if matches!(
+                            of.as_ref(),
+                            TySrc::Named(name)
+                                if self.res.params(self.param_owner).iter().any(|param| &param.name == name)
+                        ) =>
+                    {
+                        refusal(
+                            self.diags,
+                            span,
+                            &format!(
+                                "a reference to `{}` through a generic parameter, whose instantiation this build cannot tell from the unsized type it points at (so the width of the reference would be a number rustc never gives)",
+                                self.shown(value)
+                            ),
+                        );
+                        None
+                    }
                     Some(reference) => Some(reference),
                     None => {
                         refusal(
