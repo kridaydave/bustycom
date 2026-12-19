@@ -1347,8 +1347,9 @@ fn an_item_the_image_withholds_is_refused_by_its_shape() {
 /// cannot spell, and it used to be a hard `BUSTY002` for the whole dependent: five
 /// such names in `proc-macro2` stopped `quote` at its import line. The item is
 /// withheld instead, the writer's own policy, so a dependent that never names it
-/// builds; and a dependent that *does* name it is refused by the shape that withheld
-/// it rather than bound to a symbol that is not there.
+/// builds — and since a carried record's path keeps the floor module it names, a
+/// dependent that *does* name it now binds the type and builds too, answering rustc's
+/// bytes.
 ///
 /// The third half is the proof that the fact is known and withheld rather than
 /// unknown: the same call compiles once the dependent itself writes the type, which
@@ -1368,12 +1369,18 @@ fn a_signature_the_dependent_does_not_demand_is_withheld_not_fatal() {
     let output = Command::new(dir.join("out").join("app")).output().expect("the program runs");
     assert_eq!(String::from_utf8_lossy(&output.stdout), "3\n");
 
-    let (code, stderr) = compile_dependent(&dir, "fn main() { let _ = dep::order(); }\n");
-    assert_ne!(code, Some(0), "a dependent that names it is refused:\n{stderr}");
-    assert!(
-        stderr.contains("`dep` exports `order`, which is of a shape this build's metadata image has no spelling for"),
-        "the refusal names the item, the crate and the shape:\n{stderr}"
+    // A dependent that names it now builds too: a carried record's path keeps the floor
+    // module it names, so `core::cmp::Ordering` is spellable in a crate that writes no
+    // `cmp` of its own — which is rustc's answer, and the bytes are the assertion rather
+    // than the exit code. A shape no crumb of the image can spell is still withheld by
+    // name; `an_item_the_image_withholds_is_refused_by_its_shape` pins that.
+    let (code, stderr) = compile_dependent(
+        &dir,
+        "fn main() { let a = dep::order(); println!(\"{:?} {}\", a, a == core::cmp::Ordering::Less); }\n",
     );
+    assert_eq!(code, Some(0), "the answer's own type is spellable and the call builds:\n{stderr}");
+    let output = Command::new(dir.join("out").join("app")).output().expect("the program runs");
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "Less true\n", "rustc's bytes");
 
     let (code, stderr) = compile_dependent(
         &dir,
