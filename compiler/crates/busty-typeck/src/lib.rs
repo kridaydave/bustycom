@@ -2018,8 +2018,6 @@ pub fn pattern_always(pattern: &TPat) -> bool {
 /// the two cannot disagree about which clauses are reachable, and `match` asks the
 /// same question through `uncovered_value`.
 pub fn covers_every_value(res: &busty_resolve::Resolution, store: &busty_store::Store, pattern: &TPat, ty: Ty) -> bool {
-    let mut covered = Vec::new();
-    note_cover(&mut covered, pattern);
     let ty = match ty {
         Ty::Ref { def, .. } => Ty::Adt(def),
         Ty::AppRef { app, .. } => Ty::App(app),
@@ -2029,7 +2027,47 @@ pub fn covers_every_value(res: &busty_resolve::Resolution, store: &busty_store::
         Some((def, _)) => Ty::Adt(def),
         None => ty,
     };
+    // An **enum** a dependency marked `#[non_exhaustive]` has values this crate
+    // cannot name — `Shape::Round` tomorrow, with the variants it carries today
+    // unchanged — so no variant pattern covers it, however few variants the record
+    // lists. `let helper::Shape::Round = s;` is `E0005` for the reason rustc gives
+    // it: the binding may be handed a variant this crate has never heard of.
+    //
+    // A *struct* is the other answer and stays out of this test: a pattern that
+    // writes `..` is irrefutable whatever the declaration may grow (and one that
+    // omits it is `E0638` at the pattern itself), so refusing here would be a
+    // false refusal of `let Config { width, .. } = c;`.
+    if let Ty::Adt(def) = ty {
+        if res.adt(def).is_some_and(|adt| adt.kind == AdtKind::Enum)
+            && non_exhaustive_from_an_image(res, def)
+            && !is_wildcard_pattern(pattern)
+        {
+            return false;
+        }
+    }
+    let mut covered = Vec::new();
+    note_cover(&mut covered, pattern);
     uncovered_value(res, store, &covered, ty, &[]).is_none()
+}
+
+/// Whether `def` is a type a **dependency** declared with `#[non_exhaustive]` — the
+/// one case where the attribute restricts anything, because the crate that wrote it
+/// may still build and match the type whole.
+fn non_exhaustive_from_an_image(res: &busty_resolve::Resolution, def: DefId) -> bool {
+    res.adt(def).is_some_and(|adt| adt.non_exhaustive) && res.extern_image_of(res.module_of(def)).is_some()
+}
+
+/// Whether a pattern matches whatever it is given, which is the one thing a
+/// `#[non_exhaustive]` type's dependent may write: `_`, a binding, or either of
+/// those behind `&` or `x @`. A variant pattern is *not* one, however few variants
+/// the type carries — the declaration may add one this crate cannot see, which is
+/// the whole of what the attribute promises.
+fn is_wildcard_pattern(pattern: &TPat) -> bool {
+    match pattern {
+        TPat::Wild | TPat::Bind(_) => true,
+        TPat::RefDeref { inner, .. } | TPat::At { inner, .. } => is_wildcard_pattern(inner),
+        _ => false,
+    }
 }
 
 /// The first value of `ty` these covers leave unmatched, if any: `None` when they
@@ -14835,16 +14873,6 @@ self.is_place(base)
     /// its last segment names. A path may start anywhere — `P`, `shapes::P`,
     /// `crate::shapes::P`, `shapes::E::V` — so the whole path is read as a type
     /// first and, failing that, its last segment as a variant of the type before.
-    /// Whether `def` is a type this crate's *dependencies* declared with
-    /// `#[non_exhaustive]`: the one case where the marker is a restriction, because
-    /// the crate that wrote the attribute may still build and match it whole.
-    fn non_exhaustive_from_an_image(&self, def: DefId) -> bool {
-        self.res
-            .adt(def)
-            .is_some_and(|adt| adt.non_exhaustive)
-            && self.res.extern_image_of(self.res.module_of(def)).is_some()
-    }
-
     fn struct_lit_target(&mut self, path: &[String], span: Span) -> Result<(DefId, u32), ()> {
         if let Some(def) = self.try_type_path(path, span) {
             return match self.res.adt(def).map(|adt| adt.kind) {
@@ -36926,6 +36954,9 @@ self.is_place(base)
         };
 
         let mut covered: Vec<Cover> = Vec::new();
+        // Whether some unguarded arm matches whatever it is given, which is the
+        // one shape a `#[non_exhaustive]` enum's dependent may write.
+        let mut wildcard_arm = false;
         let mut checked_arms = Vec::with_capacity(arms.len());
         let mut result_ty: Option<Ty> = None;
         let before_arms = self.move_flags();
@@ -36997,6 +37028,12 @@ self.is_place(base)
                 None => None,
             };
             if guard.is_none() {
+                // A guarded arm covers nothing (the value may reach another arm or
+                // none), and it cannot be the wildcard a `#[non_exhaustive]` enum
+                // asks for either: its condition may send the value elsewhere.
+                if is_wildcard_pattern(&pattern) {
+                    wildcard_arm = true;
+                }
                 note_cover(&mut covered, &pattern);
             }
             // The arm's body sees the scrutinee whether or not this pattern moved
@@ -37121,7 +37158,7 @@ self.is_place(base)
                 scrutinee.kind = TExprKind::Read { place };
             }
         }
-        self.check_exhaustive(&covered, scrutinee_ty, span)?;
+        self.check_exhaustive(&covered, wildcard_arm, scrutinee_ty, span)?;
         // A `match` whose arms all diverge is `!`, like an `if` whose arms do.
         let ty = match arm_moves.first() {
             Some(_) => result_ty.unwrap_or(Ty::Unit),
@@ -38820,6 +38857,22 @@ self.is_place(base)
                     );
                     return Err(());
                 }
+                // A type a dependency marked `#[non_exhaustive]` may grow a field
+                // this crate cannot name, so a pattern that names every field it
+                // knows is not the whole of the value: rustc requires the `..` that
+                // says so. Inside the crate that wrote the marker the field list is
+                // the declaration's own, which is why this is asked of an image only.
+                if !*rest && non_exhaustive_from_an_image(self.res, def) {
+                    self.diags.error(
+                        Code::NON_EXHAUSTIVE_PATTERN,
+                        *path_span,
+                        format!(
+                            "`..` required with struct marked as non-exhaustive: `{}` is `#[non_exhaustive]` in the crate that declares it",
+                            self.res.adt_name(def).unwrap_or("this type")
+                        ),
+                    );
+                    return Err(());
+                }
                 let declared = self.adt(def).and_then(|adt| adt.variants.get(variant as usize).cloned());
                 let Some(declared) = declared else {
                     refusal(self.diags, *path_span, "a struct pattern against a shape this build does not lay out");
@@ -39441,7 +39494,13 @@ self.is_place(base)
         }
     }
 
-    fn check_exhaustive(&mut self, covered: &[Cover], scrutinee_ty: Ty, span: Span) -> Result<(), ()> {
+    fn check_exhaustive(
+        &mut self,
+        covered: &[Cover],
+        wildcard_arm: bool,
+        scrutinee_ty: Ty,
+        span: Span,
+    ) -> Result<(), ()> {
         // The covers are read against the type the *patterns* name: an arm written
         // `&false` covers the `bool` behind the borrow, not the reference to it, so
         // `match &t { &false, &true }` is exhaustive. This is the type question
@@ -39464,12 +39523,19 @@ self.is_place(base)
         };
         // An enum a dependency marked `#[non_exhaustive]` may grow a variant this
         // crate has never seen, so no list of the variants it carries is
-        // exhaustive — rustc asks for the wildcard arm the marker exists to
+        // exhaustive — rustc asks for the **wildcard arm** the marker exists to
         // require. Inside the crate that wrote the marker the variants are the
         // declaration's whole list, which is why this is asked of an image only.
-        if covered.iter().all(|cover| !matches!(cover, Cover::All)) {
+        //
+        // The question is about the *arm*, not about the covers: a one-variant
+        // enum's variant pattern covers every value this crate knows and is noted as
+        // `Cover::All`, which is why asking the covers let a single-variant
+        // `#[non_exhaustive]` enum through with one arm and no wildcard. rustc's
+        // minimum is "at least one variant can be missing", and only a pattern that
+        // matches whatever it is given meets it.
+        if !wildcard_arm {
             if let Ty::Adt(def) = scrutinee_ty {
-                if self.non_exhaustive_from_an_image(def) {
+                if non_exhaustive_from_an_image(self.res, def) {
                     self.diags.error(Code::NON_EXHAUSTIVE_MATCH, span, "non-exhaustive patterns: `_` not covered");
                     return Err(());
                 }
@@ -45083,7 +45149,7 @@ self.function_item_of(segments)
                 // literal is the whole of it. The attribute decides nothing in the
                 // crate that wrote it, which is why the fact has to cross the image
                 // — and why only a type from an image is refused here.
-                if self.non_exhaustive_from_an_image(def) {
+                if non_exhaustive_from_an_image(self.res, def) {
                     let name = self.res.adt_name(def).unwrap_or("this type").to_owned();
                     self.diags.error(
                         Code::NON_EXHAUSTIVE_STRUCT,
