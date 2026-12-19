@@ -5042,6 +5042,14 @@ struct Checker<'a> {
     /// nothing, and `let x = Default::default(); x + 1u8;` is `E0790` there while
     /// it compiles if the operator's unification is read as the settlement.
     named_settles: Vec<u32>,
+    /// The variables an operator settled, and nothing else did. An operator's
+    /// unification is a width its operands are read at, so it settles a binding
+    /// that no position names — `let x = Default::default(); x + 1u8;` is rustc's
+    /// `E0790` — while a use that does name it later still answers (`let y = x +
+    /// 1u8; let z: u8 = x;` builds). A binding an operator never touched needs no
+    /// such name: `v.push(x); v.push(1u8)` settles it through the vector's element,
+    /// and rustc builds that.
+    operand_settled: Vec<u32>,
     /// The signature a call's `Fn(..)` bound gives the argument being checked.
     /// The parameter's own type is still an open variable at that point, so the
     /// bound is the only place a generic function named as the argument can read
@@ -5874,6 +5882,7 @@ impl<'a> Checker<'a> {
             deferred_lets: Vec::new(),
             deferred_just: None,
             named_settles: Vec::new(),
+            operand_settled: Vec::new(),
             fn_item_hint: None,
             param_reads: Vec::new(),
             suppress_borrow_note: false,
@@ -18052,6 +18061,27 @@ self.is_place(base)
         answer
     }
 
+    /// Run `body` as one operator's check: a binding whose variable it finds open
+    /// and leaves bound was settled by the operator, and is recorded so that a
+    /// statement naming it nowhere is refused. A comparison is an operator here
+    /// (`let x = Default::default(); x == x;` is rustc's `E0790`) though its
+    /// operands are read at no width, which is why the two regions are separate.
+    fn in_operator<R>(&mut self, body: impl FnOnce(&mut Self) -> R) -> R {
+        let open: Vec<u32> = self
+            .deferred_lets
+            .iter()
+            .map(|deferred| deferred.var)
+            .filter(|var| matches!(self.representative(Ty::GenVar(*var)), Ty::GenVar(_)))
+            .collect();
+        let answer = body(self);
+        for var in open {
+            if !matches!(self.representative(Ty::GenVar(var)), Ty::GenVar(_)) && !self.operand_settled.contains(&var) {
+                self.operand_settled.push(var);
+            }
+        }
+        answer
+    }
+
     /// Record that a position naming a type has met a variable a deferred `let`
     /// holds: [`Self::expect`] is that position — an annotation, an argument, a
     /// return, a field's value — and it is the only one whose unification names
@@ -18099,7 +18129,11 @@ self.is_place(base)
             // named it: either way there is no impl to call, which is rustc's
             // `E0790` — the code and the sentence it gives a trait's associated
             // function called with no `Self` anywhere.
-            if matches!(settled, Ty::GenVar(_)) || !self.named_settles.contains(&deferred.var) {
+            // Settled only by an operator and named nowhere: rustc refuses it. A
+            // position that names it anywhere in the block answers, before or
+            // after the operator did.
+            let unnamed = !self.named_settles.contains(&deferred.var) && self.operand_settled.contains(&deferred.var);
+            if matches!(settled, Ty::GenVar(_)) || unnamed {
                 self.diags.error(
                     Code::TRAIT_ASSOC_FN_BY_PATH,
                     deferred.span,
@@ -36254,6 +36288,7 @@ self.is_place(base)
             deferred_lets: Vec::new(),
             deferred_just: None,
             named_settles: Vec::new(),
+            operand_settled: Vec::new(),
             fn_item_hint: None,
             param_reads: self.param_reads.clone(),
             created_closures: Vec::new(),
@@ -36511,6 +36546,7 @@ self.is_place(base)
         // is a name this body's deferred `let` was given: `let f = || push(&mut x)`
         // settles `x` exactly as the same call written outside would.
         self.named_settles.extend_from_slice(&sub.named_settles);
+        self.operand_settled.extend_from_slice(&sub.operand_settled);
         self.deferred_parse.extend_from_slice(&sub.deferred_parse);
         self.deferred_none.extend_from_slice(&sub.deferred_none);
         self.deferred_vec.extend_from_slice(&sub.deferred_vec);
@@ -40732,6 +40768,25 @@ self.is_place(base)
                 // `let n = 3; match n { 0 => .. }` and a later `take(n)` taking an
                 // `i64` both hold. The range check waits for the type to resolve.
                 (ExprKind::Int { value, .. }, Ty::IntVar(_)) => Ok(TPat::Int { value: value.get(), span: literal.span }),
+                // A scrutinee that is still an open variable — a `let` whose type a
+                // later use names — is settled by the pattern's own type, which is
+                // rustc's rule: `let x = Default::default(); match x { 1u8 => .., _
+                // => .. }` builds and reads the arm. The pattern names the binding,
+                // so it is a settle that resolution accepts.
+                (ExprKind::Int { value, suffix: Some(suffix) }, Ty::GenVar(var)) => {
+                    self.unify(Ty::GenVar(var), Ty::Int(*suffix));
+                    self.named_settles.push(var);
+                    let value = value.get();
+                    if value < suffix.min() || value > suffix.max() {
+                        self.diags.error(
+                            Code::LITERAL_OUT_OF_RANGE,
+                            literal.span,
+                            format!("literal out of range for `{}`: {value}", suffix.name()),
+                        );
+                        return Err(());
+                    }
+                    Ok(TPat::Int { value, span: literal.span })
+                }
                 (ExprKind::Int { value, .. }, Ty::Int(int)) => {
                     let value = value.get();
                     if value < int.min() || value > int.max() {
@@ -48547,7 +48602,7 @@ self.function_item_of(segments)
                 (ty, TExprKind::Unary(*op, Box::new(inner)))
             }
             ExprKind::Binary(op, left, right) => {
-                self.check_binary(*op, left, right, span, expected)?
+                self.in_operator(|checker| checker.check_binary(*op, left, right, span, expected))?
             }
             ExprKind::Assign(payload) => {
                 let AssignExpr { place, value, compound } = &**payload;
