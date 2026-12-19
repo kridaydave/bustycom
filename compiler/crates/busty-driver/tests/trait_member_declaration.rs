@@ -98,18 +98,21 @@ fn main() {
 /// A generic `Option` in the return position of a trait method stops the
 /// declaration at that method, after one method has already been read.
 ///
-/// The payload is `Box<T>`, and it has moved twice for the same reason: this test
-/// needs a shape the build does *not* lay out, or the declaration is read whole and
-/// there is no `E0407` question to answer. `Option<T>` was the first (`Option<T>`
+/// The payload is `Box<[T]>`, and it has moved three times for the same reason: this
+/// test needs a shape the build does *not* lay out, or the declaration is read whole
+/// and there is no `E0407` question to answer. `Option<T>` was the first (`Option<T>`
 /// became a shape `#746` lays out), then `Option<&T>` (`Option<&mut T>` and its
-/// shared twin became one in the get-mut landing), and `Box<T>` is what the option
-/// still refuses by name.
+/// shared twin became one in the get-mut landing), then `Box<T>` (BUST-899 made a
+/// boxed payload of a sized type one word, which is what syn's `Punctuated<T, P>`
+/// keeps its `last` element in), and a boxed *slice* is what the option still
+/// refuses by name: it is two words, so the payload cannot be laid out in the slot
+/// the option sizes.
 #[test]
 fn an_unread_method_stops_the_declaration_at_that_method() {
     let stderr = refuse(
         r#"
 trait Seq {
-    fn next<T>(&mut self) -> Option<Box<T>>;
+    fn next<T>(&mut self) -> Option<Box<[T]>>;
     fn len(&self) -> u64;
 }
 
@@ -118,7 +121,7 @@ struct S {
 }
 
 impl Seq for S {
-    fn next<T>(&mut self) -> Option<Box<T>> {
+    fn next<T>(&mut self) -> Option<Box<[T]>> {
         None
     }
     fn len(&self) -> u64 {
