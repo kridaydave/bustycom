@@ -1,6 +1,5 @@
 // kind = "error"
 // code = "E0367"
-// phrase = "`Drop` impl requires `T: Clone` but the struct it is implemented for does not"
 //
 // A `Drop` impl's promises have to be the type declaration's, *exactly*. The
 // destructor runs at every instantiation the type admits, so an impl that asks
