@@ -50,13 +50,16 @@ mod prelude {
         if kinds.is_empty() {
             return None;
         }
-        let mut text = String::from("declare void @abort()\ndeclare void @exit(i32)\n@stderr = external global ptr\ndeclare i32 @fprintf(ptr, ...)\n");
-        // The wide clamp panic writes its pieces with `fputs`, which the writer
-        // declares here for the same reason: a second declaration of it in one
-        // module is a redefinition `clang` refuses.
-        if kinds.iter().any(|kind| *kind == "clamp_wide") {
-            text.push_str("declare i32 @fputs(ptr noundef, ptr noundef)\n");
-        }
+        // The same four declarations and the frame's own runtime the writer puts
+        // ahead of a checked body's helpers, in the same order: a helper that
+        // reports a place calls `busty_panic_frame`, and one that prints a number
+        // reaches `fprintf`, so a module carrying any of them carries both.
+        let mut text = String::from(
+            "declare void @abort()\ndeclare void @exit(i32)\n@stderr = external global ptr\n\
+             declare i32 @fprintf(ptr, ...)\ndeclare i32 @fputs(ptr noundef, ptr noundef)\n\
+             declare i32 @getpid()\n",
+        );
+        text.push_str(crate::PANIC_FRAME_RUNTIME);
         for kind in &kinds {
             text.push_str(&crate::panic_helper(kind));
         }
@@ -91,7 +94,7 @@ impl Temps {
 /// The module for `item`, or `None` when it names a construct this builder does
 /// not carry — the caller then writes and parses the text as it always did.
 pub(crate) fn module_for_item(item: &CodegenItem<'_>) -> Option<Module> {
-    let builder = Builder { item, module: Module { named: Default::default(), globals: Vec::new(), declares: Vec::new(), defines: Vec::new() }, temps: Temps { next: 0 }, blocks: Vec::new(), label: String::new(), cur: Vec::new(), scratch: Vec::new() };
+    let builder = Builder { item, module: Module { named: Default::default(), globals: Vec::new(), declares: Vec::new(), defines: Vec::new() }, temps: Temps { next: 0 }, blocks: Vec::new(), label: String::new(), cur: Vec::new(), scratch: Vec::new(), site: (0, 0) };
     builder.build()
 }
 
@@ -111,6 +114,10 @@ struct Builder<'a, 'b> {
     /// Slot names a statement needed allocated: spliced into the entry block
     /// after the locals, before the branch into `b0`.
     scratch: Vec<(String, IrTy)>,
+    /// The `(block, statement)` the instructions being built belong to: the key a
+    /// run-time check's place is recorded under, and the same pair
+    /// `crate::panic_place` resolves the text path's label from.
+    site: (u32, u32),
 }
 
 impl Builder<'_, '_> {
@@ -121,6 +128,7 @@ impl Builder<'_, '_> {
         self.named_types();
         let define = self.define().ok()?;
         self.statics()?;
+        self.literals();
         let mut module = self.module;
         // The runtime checks the body can reach, spliced in ahead of it in the
         // order the text writer emits them: the panic helper's own constants and
@@ -151,9 +159,11 @@ impl Builder<'_, '_> {
         if item.symbol == "main" {
             return Err("a `main` item");
         }
-        if !item.mir.literals.is_empty() {
-            return Err("a string literal");
-        }
+        // A literal is data this builder emits like any other constant, and the
+        // place a run-time check reports is one: `resolve_panic_sites` records
+        // `<file>:<line>:<col>` per site as a literal. Refusing every body with one
+        // kept every checked body off this path; what stays refused is a statement
+        // that *uses* a literal in a shape below, and that refusal names itself.
         // The record a panic finds this frame by. An entry the writer filters out
         // — a local that owns nothing, or a zero-sized one — contributes no slot
         // and no cleanup, so a body whose every entry is filtered carries no
@@ -298,6 +308,40 @@ impl Builder<'_, '_> {
             self.module.globals.push(Global { name: symbol, linkage: "linkonce_odr".to_owned(), kind: "global".to_owned(), ty, init });
         }
         Some(())
+    }
+
+    /// The bytes of every literal this body holds — a `"…"` it reads, and the place
+    /// each run-time check reports — as the read-only arrays the text writer emits:
+    /// `@{str.<digest>} = linkonce_odr unnamed_addr constant [N x i8] c"…"`. Two
+    /// entries with equal bytes share one label, so the link keeps one array.
+    fn literals(&mut self) {
+        for literal in &self.item.mir.literals {
+            let label = literal.label();
+            if self.module.globals.iter().any(|row| row.name == label) {
+                continue;
+            }
+            let emitted: Vec<u8> = literal.emitted().collect();
+            self.module.globals.push(Global {
+                name: label,
+                linkage: "linkonce_odr".to_owned(),
+                kind: "constant".to_owned(),
+                ty: IrTy::Array(emitted.len() as u64, Box::new(IrTy::I8)),
+                init: Init::Str(emitted),
+            });
+        }
+    }
+
+    /// The place the check in the statement being built reports: the label of the
+    /// array holding `<file>:<line>:<col>`, which is what the text path passes to
+    /// the same helper. A statement no check guards has none, and `null` is the
+    /// empty place the writer passes there too.
+    fn site_place(&self) -> Operand {
+        // `panic_place` answers the label as the writer spells it in text, `@str.…`;
+        // this module names a global without the sigil, as the parser stores one.
+        match crate::panic_place(self.item, self.site.0, self.site.1) {
+            Some(label) => Operand::Global(label.trim_start_matches('@').to_owned()),
+            None => Operand::Null,
+        }
     }
 
     /// One folded `static` value as the native module's own constant tree.
@@ -618,7 +662,8 @@ impl Builder<'_, '_> {
             irwrite::dec(&mut label, index as u64);
             self.label = label;
             self.cur.clear();
-            for statement in &block.statements {
+            for (position, statement) in block.statements.iter().enumerate() {
+                self.site = (index as u32, position as u32);
                 self.statement(statement)?;
             }
             self.terminator(block.terminator)?;
@@ -915,11 +960,12 @@ impl Builder<'_, '_> {
             f: Some(format!("{ok}.out")),
         });
         self.split(format!("{ok}.out"));
+        let place = self.site_place();
         self.emit(Instr::Call {
             dest: None,
             ret: IrTy::Void,
             callee: super::lower::Callee::Sym("busty_panic_index".to_string()),
-            args: vec![(IrTy::I64, len), (IrTy::I64, index_value.clone())],
+            args: vec![(IrTy::I64, len), (IrTy::I64, index_value.clone()), (IrTy::Ptr, place)],
             variadic: false,
         });
         self.emit(Instr::Unreachable);
@@ -1213,16 +1259,14 @@ impl Builder<'_, '_> {
             f: Some(format!("{zero}.ok")),
         });
         self.split(format!("{zero}.bad"));
+        let place = self.site_place();
         self.emit(Instr::Call {
             dest: None,
             ret: IrTy::Void,
             callee: super::lower::Callee::Sym(format!("busty_panic_{}", if remainder { "rem" } else { "div" })),
-            // The helper's place argument is a label the text writer resolves from
-            // a body's panic sites. A recorded site is a string literal in the
-            // body, and a body with any literal is outside this builder's family,
-            // so a guard reached here has no place to name: `null` is the empty
-            // one, as it is for a statement the writer has no site for.
-            args: vec![(IrTy::I64, Operand::Int(0)), (IrTy::I64, Operand::Int(0)), (IrTy::Ptr, Operand::Null)],
+            // The helper's last argument is the place the failure reports, which is
+            // the label the text path resolves from the same site.
+            args: vec![(IrTy::I64, Operand::Int(0)), (IrTy::I64, Operand::Int(0)), (IrTy::Ptr, place)],
             variadic: false,
         });
         self.emit(Instr::Unreachable);

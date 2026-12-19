@@ -16174,7 +16174,7 @@ again:
 /// The place a body's run-time check reports: the label of the read-only array
 /// holding `<file>:<line>:<col>`, which is the site `(block, statement)` names.
 /// A statement no check guards, or a body built without them, has none.
-fn panic_place(item: &CodegenItem<'_>, block: u32, stmt: u32) -> Option<String> {
+pub(crate) fn panic_place(item: &CodegenItem<'_>, block: u32, stmt: u32) -> Option<String> {
     if item.mir.panics.is_empty() {
         return None;
     }
