@@ -10538,12 +10538,19 @@ impl BuiltinExpansion {
                     None => made.extend(self.expand_item(&item, diags, depth + 1, item_dir.as_deref(), item_mod_dir.as_deref())),
                 },
                 ItemKind::Mod => {
-                    // An inline module a macro wrote is expanded like a written one.
                     // A `mod name;` names a *file*: normally the parse phase loads it,
                     // but a macro wrote this declaration after that phase ran, so it
                     // is read here — beside the invocation (`dir/name.rs` or
                     // `dir/name/mod.rs`), which is `serde`'s `crate_root!` emitting
                     // `mod de;`.
+                    //
+                    // The module's items are *not* walked here. This item is handed
+                    // back to the walk that spliced the expansion, and that walk
+                    // descends into a module's items once, in the module's own scope
+                    // — walking them here as well visited every one of them twice,
+                    // which registered a `#[macro_export]` macro written inside a
+                    // module a macro wrote against the crate root's slot twice and
+                    // refused it with `E0428` (serde_core's `private/doc.rs`).
                     if matches!(&item.data, ItemData::Mod(module) if module.items.is_none()) {
                         let (module_name, has_path) = match &item.data {
                             ItemData::Mod(module) => (module.name.clone(), module.attrs.has("path")),
@@ -10554,27 +10561,6 @@ impl BuiltinExpansion {
                                 module.file = Some(path.display().to_string());
                                 module.items = Some(loaded);
                             }
-                        }
-                    }
-                    if let ItemData::Mod(tree) = &mut item.data {
-                        if let Some(nested) = &mut tree.items {
-                            // Two directories for the same reason as `expand_items`: a
-                            // module file's `mod name;` children resolve in
-                            // `module_dir_of`, its relative `include!` beside the file
-                            // itself; an inline module's items keep the walk's both.
-                            let (child_include, child_mod) = match &tree.file {
-                                Some(file) => (
-                                    std::path::Path::new(file).parent().map(std::path::Path::to_path_buf),
-                                    module_dir_of(std::path::Path::new(file)),
-                                ),
-                                None => (item_dir.clone(), item_mod_dir.clone()),
-                            };
-                            self.module.push(tree.name.clone());
-                            let entry = self.position;
-                            self.module_entry.push(entry);
-                            self.expand_items(nested, diags, depth + 1, child_include.as_deref(), child_mod.as_deref());
-                            self.module_entry.pop();
-                            self.module.pop();
                         }
                     }
                     made.push(item);
