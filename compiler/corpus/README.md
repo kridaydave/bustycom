@@ -250,6 +250,7 @@ comparison. Neither is a discovery.
 | `p71_as_ptr_sequence` | `str::as_ptr` and `Vec::as_ptr` on `&str`, `Vec<T>` and `String`: the data word a slice's fat pointer holds — a subslice's pointer is the base plus the cut, a vector element sits at its width, and a byte read through the pointer is the text's or the buffer's own |
 | `p_generic_trait_bound_selects_impl` | One generic trait implemented twice on one type, and a method call in a body bounded by `C: Push<u8>`: the bound names the argument list and selects the impl, where `1` fits both impls and the receiver alone cannot decide |
 | `float_rounding` | a float's `floor`, `ceil` and `sqrt` at both widths — the rounding a sign separates from truncation, a root that squares back to `2.0000000000000004`, a `NaN` and an infinity passing through, `-0` kept by `ceil`, and a negative root that is a `NaN` |
+| `p72_deep_chain` | 300 `^` terms in one expression — the depth the front end now builds, past the 256 it used to refuse |
 
 <!-- /corpus:programs -->
 
