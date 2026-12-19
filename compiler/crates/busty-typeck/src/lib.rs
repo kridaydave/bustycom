@@ -17725,7 +17725,28 @@ self.is_place(base)
                     if let (Some(hint), true) = (hints.get(index).and_then(|hint| hint.as_ref()), self.names_generic_fn(arg)) {
                         self.fn_item_hint = Some(hint.clone());
                     }
+                    let mark = self.diags.checkpoint();
                     let answer = self.check_expr(arg, Some(param));
+                    // A **borrow** at a parameter is a deref-coercion site: `&b`
+                    // where `&A` is declared, with `b: B` and `impl Deref for B {
+                    // type Target = A }`, is rustc's `&*b`, and the chain is the
+                    // one the `let` site already walks. The retry is a borrow's
+                    // alone, so no other argument is checked twice, and an argument
+                    // no step of the chain answers keeps the refusal it had.
+                    let answer = match answer {
+                        Err(()) if matches!(arg.kind, ExprKind::Ref { .. }) => {
+                            let refused = self.diags.take_since(mark);
+                            match self.check_expr(arg, None).and_then(|found| self.coerce_argument(span, param, found)) {
+                                Ok(found) => Ok(found),
+                                Err(()) => {
+                                    let _ = self.diags.take_since(mark);
+                                    self.diags.replay(refused);
+                                    Err(())
+                                }
+                            }
+                        }
+                        answer => answer,
+                    };
                     self.fn_item_hint = saved_hint;
                     answer
                 }
@@ -17733,7 +17754,7 @@ self.is_place(base)
             self.temp_ref_ok = saved;
             self.reborrow_read = saved_reborrow;
             let found = found?;
-            let found = self.coerce(span, param, found)?;
+            let found = self.coerce_argument(span, param, found)?;
             self.bytes_view_param = saved_view;
             // A `Fn(..)` bound's signature is the expected signature of the value
             // passed to it, so a closure *named* as the argument — `let h = || 7;
@@ -18201,6 +18222,72 @@ self.is_place(base)
         match self.coerce(span, want, found.clone()) {
             Ok(converted) if self.settled(converted.ty) == self.settled(want) => Ok(converted),
             Ok(_) => {
+                self.diags.rewind(mark);
+                self.mismatch(span, want, found.ty)
+            }
+            Err(()) => {
+                if self.diags.checkpoint().1 == mark.1 {
+                    self.mismatch(span, want, found.ty)
+                } else {
+                    Err(())
+                }
+            }
+        }
+    }
+
+    /// rustc's deref coercion at an **argument**, which is the same rule a `let`
+    /// annotation gets: `takes(&b)` where `takes` declares `&A` and `b: B` with
+    /// `impl Deref for B { type Target = A }` is rustc's `&*b`, and the chain is
+    /// the one [`Self::deref_walk`] already walks for the `let`. Clap's
+    /// `ArgMatcher` is the shape: `self.get_used_global_args(&matcher, …)` passes
+    /// `&ArgMatcher` where `&ArgMatches` is declared.
+    ///
+    /// A position that needs no conversion answers the value as it is, which is
+    /// the common case and takes one comparison; anything else is the `let`'s
+    /// chain, and a chain that ends nowhere is `coerce`'s refusal.
+    fn coerce_argument(&mut self, span: Span, want: Ty, found: TExpr) -> Result<TExpr, ()> {
+        // A borrow of a binding a `let` deferred is a reference to that binding's
+        // variable, which is a spelling no coercion reads: `&global_arg_vec` at a
+        // `&[Id]` parameter has to be the reference to the vector the variable
+        // holds before the slice view can be built from it.
+        let found = match found.ty {
+            Ty::GenRef { var, mutable } => match self.representative(Ty::GenVar(var)) {
+                Ty::GenVar(_) => found,
+                settled => TExpr { ty: self.reference_of(settled, mutable), ..found },
+            },
+            _ => found,
+        };
+        if self.settled(found.ty) == self.settled(want) {
+            return Ok(found);
+        }
+        if let Some(converted) = self.coerce_step(span, want, found.clone()) {
+            return Ok(converted);
+        }
+        if let Some(converted) = self.deref_walk(span, want, found.clone(), 0) {
+            return Ok(converted);
+        }
+        // No step of the chain is the parameter's type: the coercion reports the
+        // refusal, and one that answers the value unchanged has made no conversion
+        // and is reported here as the type error it is. A `coerce` left to answer
+        // either way accepted `take(&v)` where `take` declares `&Vec<i32>` and `v`
+        // is a `Vec<u8>`, which is a program rustc refuses.
+        //
+        // The comparison is made *after* the coercion, because a parameter whose
+        // type is an open variable or an open reference is settled by it — `&mut
+        // {generic}` at `core::mem::take` is `&mut Counter` once the argument has
+        // been read — and one still open after it has settled nothing to compare.
+        let mark = self.diags.checkpoint();
+        match self.coerce(span, want, found.clone()) {
+            Ok(converted) => {
+                // What the coercion answered has to *be* the parameter's type: an
+                // open parameter is settled by it (`&Arc<{generic}>` reading `&Arc<
+                // Payload>`, `&mut {generic}` at `core::mem::take`), and a closed
+                // one is compared outright — `take(&v)` at `&Vec<i32>` with a
+                // `Vec<u8>` is still the mismatch rustc reports.
+                let want_now = self.settled(want);
+                if self.settled(converted.ty) == want_now || self.unify(converted.ty, want).is_some() {
+                    return Ok(converted);
+                }
                 self.diags.rewind(mark);
                 self.mismatch(span, want, found.ty)
             }
