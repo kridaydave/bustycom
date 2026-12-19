@@ -7214,7 +7214,9 @@ pub fn names_primitive_modules<'a>(texts: impl Iterator<Item = &'a str>) -> bool
 /// test, so `IntoIter` and `ExactSizeIterator` do not keep a module that declares
 /// neither. A crate that never writes it parses nothing of the module.
 pub fn names_slice_iter<'a>(texts: impl Iterator<Item = &'a str>) -> bool {
-    texts.into_iter().any(|text| code_names(text, "Iter"))
+    texts
+        .into_iter()
+        .any(|text| code_names(text, "Iter") || code_names(text, "IterMut"))
 }
 
 /// Whether the crate writes `Any`, the trait `core::any` is named for.
