@@ -2386,8 +2386,11 @@ impl Ty {
             // pointee: the element's own spelling is the reference's, and
             // `*const &dyn T` is a pointer to a reference, which is a type no
             // program writes.
-            Ty::RawPtr { elem: ElemTy::Dyn { .. }, mutable: false } => "*const dyn {trait}".to_owned(),
-            Ty::RawPtr { elem: ElemTy::Dyn { .. }, mutable: true } => "*mut dyn {trait}".to_owned(),
+            // The object *type* as the pointee is `*const dyn Trait`; the owning
+            // object is a sized value and the pointer is to it, so it keeps its
+            // own name — `*const Box<dyn Trait>`.
+            Ty::RawPtr { elem: ElemTy::Dyn { owned: false, .. }, mutable: false } => "*const dyn {trait}".to_owned(),
+            Ty::RawPtr { elem: ElemTy::Dyn { owned: false, .. }, mutable: true } => "*mut dyn {trait}".to_owned(),
             Ty::RawPtr { elem, mutable: false } => format!("*const {}", elem.name()),
             Ty::RawPtr { elem, mutable: true } => format!("*mut {}", elem.name()),
             Ty::OptRef { elem, mutable: false, raw: false } => format!("Option<&{}>", elem.name()),

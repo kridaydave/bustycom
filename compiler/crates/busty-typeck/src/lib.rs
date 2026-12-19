@@ -2684,11 +2684,11 @@ fn mentions_open(ty: Ty, store: &Store, depth: usize) -> bool {
 }
 
 /// Whether a type still names an *application* — a generic path whose arguments
-/// are written but nothing has materialised into an instance yet — one level into
-/// the shapes a settled instantiation is built from. It is the second kind of
+/// are written but which nothing has materialised into an instance yet — one level
+/// into the shapes a settled instantiation is built from. It is the second kind of
 /// "not settled": [`mentions_open`] answers for an inference variable, and an
-/// application is a type the checker has already named but not yet turned into
-/// the instance it denotes (see `Ty::App`'s own note).
+/// application is a type the checker has named but not yet turned into the
+/// instance it denotes.
 fn mentions_application(ty: Ty, store: &Store, depth: usize) -> bool {
     if depth > 16 {
         return false;
@@ -3734,17 +3734,20 @@ fn castable(from: Ty, to: Ty) -> bool {
         // change: it does not go to an integer (`*const dyn T as usize` is
         // E0606, the fat pointer has no one address), and it renames only to its
         // own object — `*const dyn A as *const dyn B` is E0606 because the table
-        // cannot be rewritten by a cast.
-        (Ty::RawPtr { elem: ElemTy::Dyn { .. }, .. }, Ty::Int(_)) => false,
+        // cannot be rewritten by a cast. Only the *borrowed* object spelling is
+        // that pointer: a pointer to an owning object (`addr_of!` of a
+        // `Box<dyn T>` place) points at a sized two-word value and is one word,
+        // so it casts like every other address.
+        (Ty::RawPtr { elem: ElemTy::Dyn { owned: false, .. }, .. }, Ty::Int(_)) => false,
         (
-            Ty::RawPtr { elem: ElemTy::Dyn { def: got, .. }, .. },
-            Ty::RawPtr { elem: ElemTy::Dyn { def: want, .. }, .. },
+            Ty::RawPtr { elem: ElemTy::Dyn { def: got, owned: false, .. }, .. },
+            Ty::RawPtr { elem: ElemTy::Dyn { def: want, owned: false, .. }, .. },
         ) => got == want,
         // An object value cast to an object pointer: `&dyn T as *const dyn T` is
         // one pair written twice, and it may shed mutability but never gain it.
         (
             Ty::Dyn { def: got, mutable: got_mut, owned: false, .. },
-            Ty::RawPtr { elem: ElemTy::Dyn { def: want, .. }, mutable: want_mut },
+            Ty::RawPtr { elem: ElemTy::Dyn { def: want, owned: false, .. }, mutable: want_mut },
         ) => got == want && (!want_mut || got_mut),
         (Ty::RawPtr { .. }, Ty::Int(_)) => true,
         (Ty::RawPtr { .. }, Ty::RawPtr { .. }) => true,
@@ -6800,14 +6803,16 @@ impl<'a> Checker<'a> {
                 // the pair was called two settled types and this refused a
                 // signature master answers.
                 let store = &*self.store;
-                // An argument that is still open or still an *application* is the
-                // argument that has to agree: `ErrorImpl<ManuallyDrop<$0>>` is the
+                // An argument that is still open, or still an *application*, is the
+                // argument that has to agree: `ErrorImpl<ManuallyDrop<E>>` is the
                 // instance a generic body's own substitution built and
                 // `ErrorImpl<ManuallyDrop<Box<dyn Error>>>` is the one the same
                 // application names once that argument materialises, and the two
                 // are one type. The walk below turns the second into the first
                 // through the `(Adt, App)` arm; the guard has to admit it to get
-                // there.
+                // there. An application is the second kind of unsettled for the
+                // same reason an inference variable is the first: nothing has
+                // materialised it yet.
                 let unsettled = left_args
                     .iter()
                     .chain(right_args.iter())
@@ -42701,7 +42706,7 @@ self.function_item_of(segments)
                         // A raw pointer to a trait object: an integer target
                         // loses the table, and another object's table is not
                         // something a cast can write. Both are E0606.
-                        (Ty::RawPtr { elem: ElemTy::Dyn { .. }, .. }, _) => (
+                        (Ty::RawPtr { elem: ElemTy::Dyn { owned: false, .. }, .. }, _) => (
                             Code::CAST_REF_TO_INT,
                             format!("casting `{}` as `{}` is invalid", self.shown(from), self.shown(to)),
                         ),

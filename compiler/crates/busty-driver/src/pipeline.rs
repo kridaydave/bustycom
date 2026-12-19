@@ -7081,7 +7081,18 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
         // at all, and the surface's demand is read from the crate's own words — so the
         // answer is taken against a floor without `core::str` and carried into both.
         let crate_files_now = s.crate_files.clone();
-        let named = crate::prelude::demand(&s.sources, &crate_files_now, &core_prelude(wants));
+        // A dependency's image spells paths of its own, and a module only an image
+        // names — `std::backtrace`, from `anyhow`'s `Error::backtrace` — is one this
+        // compile still has to resolve: the demand scan reads the crate's text, so the
+        // images' modules join the demand set beside its words.
+        let image_modules: Vec<String> = externs
+            .crates
+            .iter()
+            .chain(externs.reexported.iter())
+            .flat_map(|(_, image)| busty_resolve::shipped_modules(image))
+            .collect();
+        let image_words: Vec<&str> = image_modules.iter().map(String::as_str).collect();
+        let named = crate::prelude::demand(&s.sources, &crate_files_now, &core_prelude(wants), &image_words);
         // `core::{mem, cmp, ops}` are decided by the same demand set the `std`
         // re-exports are, and only after it is computed: a fragment this crate keeps
         // can name one (`ffi`'s `OsString::cmp` answers `core::cmp::Ordering`), and
@@ -14905,7 +14916,7 @@ mod tests {
     fn registered(s: &mut Session, source: &str) -> busty_resolve::Resolution {
         let file = s.sources.add("probe.rs".to_owned(), source.to_owned()).expect("one source");
         let mut parsed = s.frontend.parse_file(file, source, &mut s.diags).expect("the crate parses");
-        let demand = crate::prelude::close_text(crate::prelude::demand(&s.sources, &[file], CORE_PRELUDE), true);
+        let demand = crate::prelude::close_text(crate::prelude::demand(&s.sources, &[file], CORE_PRELUDE, &[]), true);
         let (_, demanded) =
             crate::prelude::splice(&mut s.sources, &*s.frontend, &mut s.diags, &mut parsed.items, demand, true, true, true)
                 .expect("the prelude splices");

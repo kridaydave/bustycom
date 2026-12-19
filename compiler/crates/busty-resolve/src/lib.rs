@@ -8985,6 +8985,67 @@ fn image_order(crates: &[(String, busty_meta::MetaIndex)]) -> Vec<usize> {
 /// the providing crate itself depended on, which is exactly the case the read
 /// order has to respect.
 fn named_images(krate: &busty_meta::MetaIndex, names: &[&str]) -> Vec<usize> {
+    let (paths, tys) = row_spellings(krate);
+    let mut out: Vec<usize> = Vec::new();
+    let mut note = |path: &str| {
+        let Some((first, _)) = path.split_once("::") else { return };
+        let Some(index) = names.iter().position(|name| *name == first) else { return };
+        if !out.contains(&index) {
+            out.push(index);
+        }
+    };
+    for path in paths {
+        note(path);
+    }
+    for ty in tys {
+        for path in shipped_paths_in(ty) {
+            note(&path);
+        }
+    }
+    drop(note);
+    out
+}
+
+/// The shipped `std`/`core` module names one image's rows spell a path into:
+/// `backtrace` from `&std::backtrace::Backtrace`, `cmp` from `core::cmp::Ordering`.
+///
+/// A dependent that only *calls* `Error::backtrace` never writes `Backtrace`, so the
+/// demand scan over its own text does not keep the fragment that declares
+/// `std::backtrace::Backtrace`; the path then resolves to a floor module with no
+/// items and the record is refused as a type this build cannot represent — on a
+/// method the dependent never wrote. The driver asks this before it splices the
+/// surface, so a dependency's own spelling demands the module that carries it.
+pub fn shipped_modules(krate: &busty_meta::MetaIndex) -> Vec<String> {
+    let (paths, tys) = row_spellings(krate);
+    let mut out: Vec<String> = Vec::new();
+    let mut note = |path: &str| {
+        let mut segments = path.split("::");
+        let Some(root) = segments.next() else { return };
+        if root != "std" && root != "core" {
+            return;
+        }
+        let Some(module) = segments.next() else { return };
+        if module.is_empty() || out.iter().any(|seen| seen == module) {
+            return;
+        }
+        out.push(module.to_owned());
+    };
+    for path in paths {
+        note(path);
+    }
+    for ty in tys {
+        for path in shipped_paths_in(ty) {
+            note(&path);
+        }
+    }
+    drop(note);
+    out
+}
+
+/// The paths and types one image's rows write, in the order the reader reads them.
+/// Two walks read them and they have to be one walk, or a row kind added to one is
+/// invisible to the other.
+fn row_spellings(krate: &busty_meta::MetaIndex) -> (Vec<&str>, Vec<&busty_meta::MetaTy>) {
     let mut paths: Vec<&str> = Vec::new();
     let mut tys: Vec<&busty_meta::MetaTy> = Vec::new();
     for function in &krate.fns {
@@ -9029,24 +9090,7 @@ fn named_images(krate: &busty_meta::MetaIndex, names: &[&str]) -> Vec<usize> {
     for item in &krate.opaque {
         paths.push(&item.path);
     }
-    let mut out: Vec<usize> = Vec::new();
-    let mut note = |path: &str| {
-        let Some((first, _)) = path.split_once("::") else { return };
-        let Some(index) = names.iter().position(|name| *name == first) else { return };
-        if !out.contains(&index) {
-            out.push(index);
-        }
-    };
-    for path in paths {
-        note(path);
-    }
-    for ty in tys {
-        for path in shipped_paths_in(ty) {
-            note(&path);
-        }
-    }
-    drop(note);
-    out
+    (paths, tys)
 }
 
 /// A signature the image published and this pass cannot spell — `proc-macro2`'s
@@ -9868,6 +9912,17 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
         // because `impl From<A> for B` must not answer `B: From<C>`, and the
         // bindings are part of it because a projection (`Item`, `Err`) reads them.
         let mut impl_defs: Vec<Option<DefId>> = Vec::with_capacity(krate.trait_impls.len());
+        // The impls this pass has already registered, with the header each carries.
+        // Two records can be *one* impl: anyhow writes `impl AsRef<dyn StdError> for
+        // Error` and `impl AsRef<dyn StdError + Send + Sync> for Error`, and a `dyn`
+        // argument is not a shape the image spells, so both records read
+        // `trait-impl AsRef Error` with no argument between them. Registering the
+        // second made coherence refuse the dependency with `E0119 conflicting
+        // implementations of trait AsRef for type Error` — a conflict inside a crate
+        // that compiles. A record the reader cannot tell from one it already
+        // registered is that impl, and the methods that hang off it are answerable
+        // from either index.
+        let mut carried: Vec<(DefId, Ty, Vec<Ty>, Vec<(String, Ty)>, DefId)> = Vec::new();
         for (at, item) in krate.trait_impls.iter().enumerate() {
             let resolved = (|| {
                 let self_ty = extern_self_ty(store, res, &item.self_ty, &adts)?;
@@ -9892,7 +9947,17 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
                 impl_defs.push(None);
                 continue;
             };
+            if let Some((_, _, _, _, def)) = carried
+                .iter()
+                .find(|(other_trait, other_self, other_args, other_bindings, _)| {
+                    *other_trait == trait_def && *other_self == self_ty && *other_args == trait_args && *other_bindings == assoc
+                })
+            {
+                impl_defs.push(Some(*def));
+                continue;
+            }
             let def = push_extern_def(store, &format!("{}#{}#{at}", item.trait_path, item.self_ty), def_kind::IMPL);
+            carried.push((trait_def, self_ty, trait_args.clone(), assoc.clone(), def));
             res.push_impl(ImplHeader {
                 def,
                 trait_def: Some(trait_def),
@@ -23427,6 +23492,37 @@ mod tests {
         assert_eq!(shipped_paths_in(&os()), one);
         assert!(shipped_paths_in(&MetaTy::String).is_empty());
         assert!(shipped_paths_in(&MetaTy::Opaque { size: 8, align: 8 }).is_empty());
+    }
+
+    /// A dependent that only *calls* a method never writes the type its signature
+    /// spells, so the module that type lives in can only be demanded from the image:
+    /// `anyhow`'s `Error::backtrace` answers `&std::backtrace::Backtrace`, and a
+    /// driver that never wrote `Backtrace` had the record refused as a type this
+    /// build cannot represent.
+    #[test]
+    fn a_shipped_module_an_image_spells_is_collected() {
+        use busty_meta::{MetaConst, MetaConstVal, MetaIndex, MetaMethod, MetaReceiver, MetaTy};
+        let backtrace = || MetaTy::Ref { path: "std::backtrace::Backtrace".to_owned(), mutable: false };
+        let mut image = MetaIndex::default();
+        image.name = "anyhow".to_owned();
+        image.methods.push(MetaMethod {
+            ty: "Error".to_owned(),
+            name: "backtrace".to_owned(),
+            symbol: "anyhow_backtrace".to_owned(),
+            receiver: MetaReceiver::Ref,
+            params: Vec::new(),
+            ret: backtrace(),
+            unsafety: false,
+        });
+        image.consts.push(MetaConst {
+            path: "anyhow::MAX".to_owned(),
+            ty: MetaTy::Adt("core::num::NonZeroU32".to_owned()),
+            value: MetaConstVal::Int(0),
+        });
+        // The modules the image spells, in row order, each named once — the second
+        // `backtrace` here is a path in a parameter.
+        image.methods[0].params.push(backtrace());
+        assert_eq!(shipped_modules(&image), vec!["backtrace".to_owned(), "num".to_owned()]);
     }
 
     /// A diagnostic names a trait object by the trait it carries, and the object

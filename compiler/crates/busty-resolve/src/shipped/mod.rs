@@ -528,7 +528,7 @@ mod tests {
     fn the_name_sets_are_what_the_tables_spelled() {
         for name in [
             "From", "Into", "TryFrom", "TryInto", "Default", "Clone", "Copy", "PartialEq", "Eq",
-            "PartialOrd", "Ord", "Hash", "Display", "Debug", "AsRef", "AsMut",
+            "PartialOrd", "Ord", "Hash", "Display", "Debug", "AsRef", "AsMut", "ExactSizeIterator",
         ] {
             assert!(builtin_trait(name), "{name} is a builtin trait");
         }

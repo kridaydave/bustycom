@@ -9213,10 +9213,17 @@ pub fn crate_words<'a>(
 /// the surface's answer to build the floor. A file whose text is no longer held keeps
 /// every fragment — a superset never refuses a program the crate's own words would have
 /// kept, and nothing drops a crate file's text before this point.
+///
+/// `image_words` is the other half of "a name this compile writes": the modules a
+/// dependency's image spells in a signature or a field (`backtrace`, from
+/// `&std::backtrace::Backtrace`). A crate that only *calls* that method never writes
+/// the word, and a fragment the scan did not keep leaves the floor's `std::backtrace`
+/// with no items in it, so the reader refuses the record it cannot resolve.
 pub fn demand(
     sources: &busty_span::SourceMap,
     crate_files: &[busty_span::FileId],
     floor: &str,
+    image_words: &[&str],
 ) -> Vec<&'static str> {
     match crate_words(sources, crate_files) {
         None => DEMANDED.to_vec(),
@@ -9224,7 +9231,10 @@ pub fn demand(
         // own text names are demanded by it: `crate::std::sync::atomic::{..}` is a
         // re-export the floor cannot do without, and a closure that ignored the floor
         // dropped `sync` and failed every case's resolution.
-        Some(words) => demanded_by(&words, floor),
+        Some(mut words) => {
+            words.extend(image_words.iter().copied());
+            demanded_by(&words, floor)
+        }
     }
 }
 
