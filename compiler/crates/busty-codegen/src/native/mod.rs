@@ -183,6 +183,7 @@ fn global_size(g: &Global, layouts: &Layouts) -> u64 {
         Init::Str(b) => b.len() as u64,
         Init::PtrList(l) => (l.len() * 8) as u64,
         Init::Arr(elem, elements) => layouts.size_align(elem, &mut Vec::new()).0 * elements.len() as u64,
+        Init::Bytes(bytes) => bytes.len() as u64,
         _ => { let mut s = Vec::new(); layouts.size_align(&g.ty, &mut s).0 }
     }
 }
@@ -238,6 +239,8 @@ fn init_bytes(ty: &lower::Ty, init: &Init, base: u64, relas: &mut Vec<Reloc>, la
             }
             Ok(out)
         }
+        // A table of bytes is written as it was read: no member to place.
+        Init::Bytes(bytes) => Ok(bytes.clone()),
         Init::Arr(elem, elements) => {
             let (element_size, _) = layouts.size_align(elem, &mut Vec::new());
             let mut out = Vec::new();

@@ -464,8 +464,7 @@ impl Builder<'_, '_> {
                 if bytes.len() as u64 != len {
                     return None;
                 }
-                let inits = bytes.iter().map(|byte| Init::Int(u128::from(*byte), IrTy::I8)).collect();
-                Some((ir_ty, Init::Arr(IrTy::I8, inits)))
+                Some((ir_ty, Init::Bytes(bytes.clone())))
             }
             // An empty `String` in a constant is the three words an allocation
             // would own with nothing in them — buffer, length, capacity — and no
@@ -1481,7 +1480,7 @@ impl Builder<'_, '_> {
             Ty::Float(busty_store::FloatTy::F64) => IrTy::Double,
             // `str` and `dyn Trait` are unsized: they are never values, so neither
             // has an LLVM type — a body carrying one is a refusal the checker owes.
-            Ty::Unit | Ty::Never | Ty::StrPointee | Ty::DynPointee { .. } => IrTy::Void,
+            Ty::Unit | Ty::Never | Ty::StrPointee | Ty::DynPointee { .. } | Ty::SlicePointee { .. } => IrTy::Void,
             // A reference to a value with no size is the pair `irwrite::ty` spells:
             // the data word beside the pointee's length.
             Ty::Ref { .. } | Ty::RawPtr { .. } if irwrite::fat_ref(self.item, ty) => IrTy::Struct(vec![IrTy::Ptr, IrTy::I64]),

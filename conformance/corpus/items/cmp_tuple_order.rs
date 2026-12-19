@@ -5,7 +5,10 @@
 // A tuple's order is rustc's `PartialOrd`: lexicographic over the fields in
 // declaration order, so the first field that differs decides and a tie on it
 // defers to the next one. The less-than-or-equal operator is that order plus
-// equality and greater-than is its negation. Each shape below carries three
+// equality, and greater-than asks the fields' own greater-than rather than
+// negating the other walk — the two are the same answer only where the fields are
+// totally ordered, which is what `cmp_tuple_partial_order_nan` pins for a float.
+// Each shape below carries three
 // tuples that differ in exactly one field — the third, the first, the second,
 // none — so an order that read the fields backwards, or compared only the last
 // one, prints a different answer.

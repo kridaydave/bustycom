@@ -37,11 +37,14 @@ harness() {
     python3 scripts/test_stub_body_audit.py -v &&
     python3 scripts/test_head_to_head.py -v &&
     python3 scripts/test_check_bar.py -v &&
+    python3 scripts/test_wall_time.py -v &&
     python3 scripts/test_settle_host.py -v &&
     python3 scripts/test_pr_memory_comment.py -v &&
     python3 scripts/test_refuse_freshness.py -v &&
     python3 scripts/test_lane_failure.py -v &&
-    python3 scripts/test_tree_distance.py -v
+    python3 scripts/test_tree_distance.py -v &&
+    python3 scripts/crate_census.py --mutate &&
+    python3 scripts/test_crate_census.py -v
 }
 
 # The allocator gate's tool, installed by the lane that runs it.

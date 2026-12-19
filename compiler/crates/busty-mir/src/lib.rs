@@ -914,6 +914,7 @@ pub fn build(store: &Store, res: &Resolution, checked: &CheckedBody, body: BodyI
             .map(|(index, _)| VecRelease { local: Local(index as u32), from: None })
             .collect(),
         temps: Vec::new(),
+        moved_fields: Vec::new(),
     };
     for index in 0..checked.params.len() {
         let local = Local(checked.params[index]);
@@ -966,10 +967,62 @@ pub fn build(store: &Store, res: &Resolution, checked: &CheckedBody, body: BodyI
     }
     // Read out of the builder before its MIR moves: the panic plan is built from
     // words the body has already written down, not from anything left to lower.
+    let moved_fields = builder.moved_fields.clone();
     let flags = builder.flags.clone();
     let temp_releases = builder.temp_releases.clone();
     let release_cursors = builder.release_cursors.clone();
     let mut mir = builder.mir;
+    // A moved-field flag says "this path took the field out", so it starts false
+    // wherever the parent starts holding a value. A binding is assigned one, and a
+    // parameter never is — its value arrives with the frame, so the entry block is
+    // where its flag starts. Both are the parent's *initialisation*: the flag its
+    // own drop reads is set on other occasions too (a temporary's, after the field
+    // has already left it), and those are not a fresh value.
+    if !moved_fields.is_empty() {
+        let params = mir.params as u32;
+        let entry: Vec<Statement> = moved_fields
+            .iter()
+            .filter(|(parent, _, _)| parent.0 < params)
+            .map(|(_, _, flag)| Statement::Assign(*flag, Rvalue::Use(Operand::Bool(false))))
+            .collect();
+        let spliced = entry.len() as u32;
+        for (offset, statement) in entry.into_iter().enumerate() {
+            mir.blocks[0].statements.insert(offset, statement);
+        }
+        if spliced > 0 {
+            for site in mir.panics.iter_mut().filter(|site| site.block == 0) {
+                site.stmt += spliced;
+            }
+        }
+        for index in 0..mir.blocks.len() {
+            let original = std::mem::take(&mut mir.blocks[index].statements);
+            let mut rebuilt = Vec::with_capacity(original.len() + 1);
+            // Where each statement the block had now sits, so a panic site keeps
+            // naming the statement that can panic rather than the one the reset
+            // pushed in front of it.
+            let mut moved_to = Vec::with_capacity(original.len());
+            for statement in original {
+                moved_to.push(rebuilt.len());
+                let written = match &statement {
+                    Statement::Assign(local, _) => Some(*local),
+                    _ => None,
+                };
+                rebuilt.push(statement);
+                let Some(written) = written else { continue };
+                for (parent, _, flag) in &moved_fields {
+                    if written == *parent {
+                        rebuilt.push(Statement::Assign(*flag, Rvalue::Use(Operand::Bool(false))));
+                    }
+                }
+            }
+            mir.blocks[index].statements = rebuilt;
+            for site in mir.panics.iter_mut().filter(|site| site.block as usize == index) {
+                if let Some(at) = moved_to.get(site.stmt as usize) {
+                    site.stmt = *at as u32;
+                }
+            }
+        }
+    }
     // A release cursor starts at "nothing has left this vector" on every path,
     // not only on the paths that reach the release: a panic before the release's
     // own store runs walks the frame, and a cursor read from whatever the frame
@@ -1186,7 +1239,15 @@ fn projected(place: &Place, projection: Projection) -> Place {
 fn option_owns(store: &Store, ty: Ty) -> bool {
     match ty {
         Ty::Option { elem } => {
-            let payload = elem.inline_ty().unwrap_or(Ty::Unit);
+            // A boxed payload carries its type in its row rather than inline, and
+            // it owns the block: `Some(b)` releases it where `None` releases
+            // nothing, which is the tag's business at the drop site below. Every
+            // other element is its own type inline, so this arm is the only one
+            // where the two questions differ.
+            let payload = match elem {
+                ElemTy::Box(_) => elem.ty(store),
+                other => other.inline_ty().unwrap_or(Ty::Unit),
+            };
             owns_something(store, payload) || owns_buffer(payload)
         }
         _ => false,
@@ -1378,6 +1439,15 @@ struct Builder<'a> {
     /// `if` branch or a block inside the initialiser opens a scope of its own, and
     /// a slot released with it would go before the binding is read.
     extended_into: Option<usize>,
+    /// Every field move this body lowered: the place the field left, the path to
+    /// it from that local, and a `bool` that says whether the move happened on
+    /// the path that reaches the drop. rustc releases a partially moved parent's
+    /// *remaining* fields and never the taken one — a field with a `Drop` of its
+    /// own cannot be emptied in place, and zeroing a `File`'s descriptor would
+    /// close descriptor 0 — so the release has to skip exactly the fields a move
+    /// took. A compile-time skip is wrong wherever the move is conditional, which
+    /// is why the answer is a runtime flag per moved path.
+    moved_fields: Vec<(Local, Vec<Projection>, Local)>,
 }
 
 /// What a `return`, or the end of a by-value `for`, does with one live vector: its
@@ -2725,6 +2795,20 @@ impl Builder<'_> {
         self.temps.push(local);
     }
 
+    /// A field this body took out of a place: the release that reaches the place
+    /// later must skip it, and a `bool` that starts false says whether this path
+    /// took it. Only a path of plain fields is recorded: a move through a box's
+    /// `Deref` leaves the box owning the pointee's storage, and the zeros that
+    /// move already writes are what makes the box's glue release nothing there.
+    fn note_moved_field(&mut self, place: &Place) {
+        if !place.projections.iter().all(|projection| matches!(projection, Projection::Field(_))) {
+            return;
+        }
+        let flag = self.temp(Ty::Bool);
+        self.assign(flag, Rvalue::Use(Operand::Bool(true)));
+        self.moved_fields.push((place.local, place.projections.clone(), flag));
+    }
+
     /// The end of a statement: every temporary it built and still owns goes,
     /// newest first, and the ones an enclosing statement built stay pending.
     fn flush_temps_since(&mut self, mark: usize) {
@@ -3310,7 +3394,112 @@ impl Builder<'_> {
             return;
         }
         let flag = self.flag_of(local);
-        self.drop_if_held(Place { local, projections: Vec::new() }, flag);
+        let moved: Vec<(Vec<Projection>, Local)> = self
+            .moved_fields
+            .iter()
+            .filter(|(at, _, _)| *at == local)
+            .map(|(_, path, flag)| (path.clone(), *flag))
+            .collect();
+        if moved.is_empty() {
+            self.drop_if_held(Place { local, projections: Vec::new() }, flag);
+        } else {
+            // A parent a move took a field out of: what is left is released field
+            // by field, and the fields a move took are skipped on the paths that
+            // took them.
+            self.drop_parts_if_held(Place { local, projections: Vec::new() }, ty, flag, &moved);
+        }
+    }
+
+    /// A partially moved value's release: the parent's own flag decides whether it
+    /// holds anything, and each field is released at its own place rather than
+    /// through the parent's glue, which would run the destructor of a field whose
+    /// value now belongs to whoever took it.
+    fn drop_parts_if_held(&mut self, place: Place, ty: Ty, flag: Local, moved: &[(Vec<Projection>, Local)]) {
+        if !self.open {
+            return;
+        }
+        let drop_bb = self.new_block();
+        let join_bb = self.new_block();
+        self.terminate(Terminator::Switch { cond: Operand::Copy(flag), then_bb: drop_bb, else_bb: join_bb });
+        self.switch_to(drop_bb);
+        self.assign(flag, Rvalue::Use(Operand::Bool(false)));
+        self.release_fields(place, ty, moved);
+        self.terminate(Terminator::Goto(join_bb));
+        self.switch_to(join_bb);
+    }
+
+    /// One place's release with the fields a move took left out of it. `moved`
+    /// carries the paths that left this place, relative to it; a place whose own
+    /// path is one of them is released only where that move's flag says it did not
+    /// happen, and a place with a moved field inside is walked down to that field.
+    fn release_fields(&mut self, place: Place, ty: Ty, moved: &[(Vec<Projection>, Local)]) {
+        if !self.open {
+            return;
+        }
+        if moved.is_empty() {
+            self.emit(Statement::Drop(place));
+            return;
+        }
+        // One flag per move site, and a path can be moved from more than one site —
+        // `if c { let a = h.f; } else { let b = h.f; }` takes the field on both
+        // paths — so every flag that names this path has to say "not taken" before
+        // the field is released here.
+        let flags: Vec<Local> = moved
+            .iter()
+            .filter(|(path, _)| path.is_empty())
+            .map(|(_, flag)| *flag)
+            .collect();
+        if !flags.is_empty() {
+            let mut guards = Vec::with_capacity(flags.len());
+            for flag in &flags {
+                let drop_bb = self.new_block();
+                let join_bb = self.new_block();
+                self.terminate(Terminator::Switch {
+                    cond: Operand::Copy(*flag),
+                    then_bb: join_bb,
+                    else_bb: drop_bb,
+                });
+                self.switch_to(drop_bb);
+                guards.push(join_bb);
+            }
+            self.emit(Statement::Drop(place));
+            for join_bb in guards.into_iter().rev() {
+                self.terminate(Terminator::Goto(join_bb));
+                self.switch_to(join_bb);
+            }
+            return;
+        }
+        // Every moved path below this place starts with a field of it, so the
+        // fields are the units: the ones nothing left are released whole.
+        let fields: Option<Vec<Ty>> = match ty {
+            Ty::Adt(def) => self
+                .res
+                .layout(def)
+                .filter(|layout| !layout.has_tag && !layout.union)
+                .and_then(|layout| layout.variants.first().map(|variant| variant.fields.clone())),
+            Ty::Tuple(row) => self.store.tuple_of(row).map(<[Ty]>::to_vec),
+            _ => None,
+        };
+        let Some(fields) = fields else {
+            // A place no field walk reaches: nothing it holds was recorded, and
+            // releasing the whole of it is what every other path already does.
+            self.emit(Statement::Drop(place));
+            return;
+        };
+        for (index, field) in fields.into_iter().enumerate() {
+            let inside: Vec<(Vec<Projection>, Local)> = moved
+                .iter()
+                .filter_map(|(path, flag)| match path.split_first() {
+                    Some((Projection::Field(slot), rest)) if *slot == index as u32 => {
+                        Some((rest.to_vec(), *flag))
+                    }
+                    _ => None,
+                })
+                .collect();
+            let mut at = place.clone();
+            at.projections.push(Projection::Field(index as u32));
+            self.release_fields(at, field, &inside);
+        }
     }
 
     /// Drop an `Option` binding's payload when its tag says there is one, and
@@ -4622,6 +4811,8 @@ impl Builder<'_> {
                 // fields around it the parent's, so only a whole place clears.
                 if place.projections.is_empty() {
                     self.set_flag(place.local, false);
+                } else {
+                    self.note_moved_field(&place);
                 }
                 self.emit(Statement::Inert(place));
                 Ok(Operand::Copy(temp))
@@ -4966,6 +5157,7 @@ impl Builder<'_> {
                 let source = Place { local: temp, projections };
                 let dest = self.temp(expr.ty);
                 self.assign(dest, Rvalue::Read(source.clone()));
+                self.note_moved_field(&source);
                 self.emit(Statement::Inert(source));
                 if owns_something(self.store, base.ty) {
                     self.defer_temp_drop(temp);

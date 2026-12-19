@@ -1,11 +1,12 @@
-// kind = "refuse"
-// code = "BUSTY002"
+// kind = "pass"
 // stdout = "drop 2\nout 1\ndrop 1\n"
 // exit = 0
 //
-// `H { n: .., m: .. }.n` moves a field out of a temporary. This build copies a field
-// out and has no per-field move state, so the copy and the base's glue would release
-// `n` twice: refused by name, exactly as the place form of the same read is.
+// `H { n: .., m: .. }.n` moves a field out of a temporary. This build used to copy
+// the field out with no per-field move state, so the copy and the base's glue would
+// release `n` twice, and the read was refused by name. The release now walks the
+// temporary's surviving fields — `m` prints once, here — and skips the field a move
+// took, which is why the file's name still says `refused` and its row says `pass`.
 // ---
 struct N {
     id: i64,

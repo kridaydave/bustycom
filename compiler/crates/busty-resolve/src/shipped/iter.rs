@@ -27,7 +27,14 @@ pub(super) const AREA: Area = Area {
         TraitRow::prelude_only("Extend"),
         TraitRow::members("DoubleEndedIterator")
             .provides(&["advance_back_by", "next_chunk_back", "nth_back", "rfind", "rfold", "try_rfold"]),
-        TraitRow::members("ExactSizeIterator"),
+        // `builtin` because this trait reaches a crate through another crate's
+        // image, where the declaration is not spliced: anyhow's `Chain::len` is a
+        // `trait-method … core::iter::ExactSizeIterator … len` row, and a
+        // dependent reading it has no `CORE_EXACT_SIZE_ITER` text to find the
+        // trait in. A crate that *writes* the name still gets the spliced
+        // declaration — `lookup_trait` answers a declaration of the same name
+        // first — so this flag only says the reader may synthesise the row.
+        TraitRow::builtin("ExactSizeIterator"),
     ],
     locate: Some(locate),
     signature: Some(signature),

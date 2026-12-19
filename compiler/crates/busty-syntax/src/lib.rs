@@ -926,8 +926,11 @@ pub struct ConstTree {
     pub name_span: Span,
     pub ty: TySrc,
     /// The initialiser: `None` for a declaration inside a `trait` that wrote no
-    /// default, `Some` for a constant and for a trait constant that did.
-    pub value: Option<ExprTree>,
+    /// default, `Some` for a constant and for a trait constant that did. Shared
+    /// rather than owned because the resolver keeps it too — one table written
+    /// once is one tree in memory — and a big literal array is a node per
+    /// element.
+    pub value: Option<std::rc::Rc<ExprTree>>,
     pub span: Span,
     /// `static K: T = …` rather than `const K: T = …`: one value with an
     /// address, which is what a lookup table is read through.
@@ -979,6 +982,10 @@ pub struct TraitTree {
     /// Macro items, counted and refused by name rather than dropped: a dropped
     /// one makes a use of it an unresolved name.
     pub other_items: usize,
+    /// Whether the declaration was written `unsafe trait`: every `impl` of it
+    /// must be an `unsafe impl`, a promise about a contract the compiler cannot
+    /// check — `bytemuck`'s `Pod` and `zerocopy`'s `FromBytes` are the shapes.
+    pub unsafety: bool,
     pub attrs: Attrs,
 }
 
@@ -4612,7 +4619,7 @@ pub fn rebase_body(body: &mut BodyTree, base: u32) {
         shift(&mut c.name_span, base);
         shift(&mut c.span, base);
         if let Some(value) = &mut c.value {
-            expr(value, base);
+            expr(std::rc::Rc::make_mut(value), base);
         }
     }
     fn fn_tree(f: &mut FnTree, base: u32) {
@@ -6890,7 +6897,7 @@ fn const_tree<S: SpanSource>(constant: &syn::ImplItemConst, attrs: Attrs, lines:
         attrs,
         name_span: lines.span_of(constant.ident.span(), file),
         ty: ty_src(&constant.ty, cfg),
-        value: Some(expr_tree(&constant.expr, lines, file)),
+        value: Some(std::rc::Rc::new(expr_tree(&constant.expr, lines, file))),
         span: lines.span_of(constant.span(), file),
         is_static: false,
         mutable: false,
@@ -6911,7 +6918,7 @@ fn item_const<S: SpanSource>(constant: &syn::ItemConst, attrs: Attrs, lines: &S,
         attrs,
         name_span: lines.span_of(constant.ident.span(), file),
         ty: ty_src(&constant.ty, cfg),
-        value: Some(expr_tree(&constant.expr, lines, file)),
+        value: Some(std::rc::Rc::new(expr_tree(&constant.expr, lines, file))),
         span: lines.span_of(constant.span(), file),
         is_static: false,
         mutable: false,
@@ -6929,7 +6936,7 @@ fn item_static<S: SpanSource>(constant: &syn::ItemStatic, attrs: Attrs, lines: &
         attrs,
         name_span: lines.span_of(constant.ident.span(), file),
         ty: ty_src(&constant.ty, cfg),
-        value: Some(expr_tree(&constant.expr, lines, file)),
+        value: Some(std::rc::Rc::new(expr_tree(&constant.expr, lines, file))),
         span: lines.span_of(constant.span(), file),
         is_static: true,
         mutable: matches!(constant.mutability, syn::StaticMutability::Mut(_)),
@@ -6973,7 +6980,7 @@ fn trait_tree<S: SpanSource>(
                     attrs: attrs_of(&constant.attrs, cfg).unwrap_or_default(),
                     name_span: lines.span_of(constant.ident.span(), file),
                     ty: ty_src(&constant.ty, Some(cfg)),
-                    value: constant.default.as_ref().map(|(_, expr)| expr_tree(expr, lines, file)),
+                    value: constant.default.as_ref().map(|(_, expr)| std::rc::Rc::new(expr_tree(expr, lines, file))),
                     span: lines.span_of(constant.span(), file),
                     is_static: false,
                     mutable: false,
@@ -7020,6 +7027,7 @@ fn trait_tree<S: SpanSource>(
         consts,
         assoc_types,
         other_items,
+        unsafety: item.unsafety.is_some(),
         attrs,
     }
 }
@@ -8005,9 +8013,10 @@ fn stmt_tree_inner<S: SpanSource>(s: &syn::Stmt, lines: &S, file: FileId) -> Stm
     match s {
         syn::Stmt::Local(local) => {
             // syn wraps an annotated binding in `Pat::Type`, so `let x: i32 = 1`
-            // arrives as a typed pattern around an identifier pattern. Only a
-            // single name may carry an annotation: a pattern with a type is a
-            // construct this build does not have, and it is refused by name.
+            // arrives as a typed pattern around an identifier pattern. The type is
+            // taken aside here and travels with whichever statement shape the
+            // pattern turns out to be: a bare name is a [`LetStmt`] with it, and a
+            // pattern is a [`LetPatStmt`] that checks the pattern against it.
             let (pat, annotated) = match &local.pat {
                 syn::Pat::Type(typed) => (typed.pat.as_ref(), Some(ty_src(&typed.ty, cfg))),
                 other => (other, None),
@@ -8045,17 +8054,13 @@ fn stmt_tree_inner<S: SpanSource>(s: &syn::Stmt, lines: &S, file: FileId) -> Stm
                     })),
                 },
                 // A pattern binding, or any binding with an `else` clause: the
-                // shape and the refutability are the checker's question, so both
-                // halves are carried rather than judged here.
-                (Some(_), _, Some(_)) => StmtTree {
-                    span,
-                    form: StmtForm::Unsupported(format!("a pattern with a type annotation (`{}`)", quote::quote!(#pat))),
-                },
-                (Some(init), _, None) => StmtTree {
+                // shape, the refutability and the written type are the checker's
+                // question, so all three are carried rather than judged here.
+                (Some(init), _, annotated) => StmtTree {
                     span,
                     form: StmtForm::LetPat(Box::new(LetPatStmt {
                         pattern: pat_tree(pat, lines, file),
-                        ty: None,
+                        ty: annotated,
                         init: expr_tree(&init.expr, lines, file),
                         otherwise: init.diverge.as_ref().map(|(_, block)| expr_tree(block, lines, file)),
                     })),
@@ -10103,6 +10108,74 @@ impl BuiltinExpansion {
         self.macro_in_module(&base, last, depth + 1)
     }
 
+    /// The macro a path like `dep::name!` names: the macro `dep` `#[macro_export]`ed
+    /// under `name`, which the metadata image carries as the crate's exported set.
+    ///
+    /// A path is how a dependent reaches an exported macro without a `use`, and how
+    /// a macro of another crate reaches its own sibling — an arm of the image's
+    /// macros writes `$crate::name!`, which this build renders `::dep::name!`, and
+    /// `anyhow`'s `bail!` is exactly that one level in (`$crate::__anyhow!`). The
+    /// crate is looked up through `crate_aliases` first, so `extern crate dep as
+    /// other;` and then `other::name!` is the same macro.
+    ///
+    /// Only the crate's exported root is addressable, so a longer path (`dep::m::n!`)
+    /// answers nothing here — rustc's `E0433` for a plain `macro_rules!`, and this
+    /// build's refusal for anything else.
+    fn exported_macro(&self, krate: &str, name: &str) -> Option<&macro_rules::Definition> {
+        if matches!(krate, "crate" | "self" | "super" | "::") {
+            return None;
+        }
+        let krate_name = self
+            .crate_aliases
+            .iter()
+            .find(|(bound, _)| bound == krate)
+            .map(|(_, krate)| krate.as_str())
+            .unwrap_or(krate);
+        let (_, macros) = self.foreign.iter().find(|(name, _)| name == krate_name)?;
+        macros.iter().find(|def| def.name == name)
+    }
+
+    /// The definition an item-position invocation written as a path names:
+    /// `name!` through textual scope, `crate::name!` through the crate root's
+    /// exported set, and `dep::name!` through a dependency's.
+    ///
+    /// An item-level call site carries its path as one string (`syn`'s segments
+    /// joined), because a `macro_rules!` definition shares the item kind with an
+    /// invocation and only a path keeps the two apart.
+    fn call_definition(&self, name: &str, at: Span) -> Option<macro_rules::Definition> {
+        let segments: Vec<&str> = name.split("::").filter(|segment| !segment.is_empty()).collect();
+        match segments.as_slice() {
+            [only] => self.definition(only, at).cloned(),
+            ["crate", last] => self.definition_at_root(last, at).cloned(),
+            [krate, last] => self.exported_macro(krate, last).cloned(),
+            _ => None,
+        }
+    }
+
+    /// The refusal for an item-position invocation written as a path: which of the
+    /// two things the path could name is missing, in the path's own words.
+    fn no_path_definition(&self, name: &str, span: Span, diags: &mut Diags) {
+        let segments: Vec<&str> = name.split("::").filter(|segment| !segment.is_empty()).collect();
+        let message = match segments.as_slice() {
+            [krate, last] if matches!(*krate, "crate" | "self" | "super") => format!(
+                "cannot find macro `{last}!` by the path `{name}!`: a path reaches a macro at a crate's root, this one names a module of this crate, and the macro it names is not one this module chain writes"
+            ),
+            [krate, last] => match self.foreign.iter().find(|(name, _)| name == krate) {
+                Some((_, macros)) => {
+                    let mut exported: Vec<&str> = macros.iter().map(|def| def.name.as_str()).collect();
+                    exported.sort_unstable();
+                    let carries = match exported.is_empty() {
+                        true => "it exports no macro at all".to_owned(),
+                        false => format!("the macros it exports are {}", exported.iter().map(|name| format!("`{name}!`")).collect::<Vec<_>>().join(", ")),
+                    };
+                    format!("crate `{krate}` exports no macro `{last}!` in the metadata image this build read, and {carries}")
+                }
+                None => format!("the path `{name}!` names no macro this build can expand: `{krate}` is not a crate this build was given with `--extern`, and only a path through one reaches a dependency's macro"),
+            },
+            _ => format!("the path `{name}!` names no macro this build can expand: an exported macro is reachable at its crate's root and nowhere below it"),
+        };
+        diags.error(busty_diag::Code::UNSUPPORTED, span, message);
+    }
 
     /// The macro named `name` that `#[macro_export]` put in the crate root, for a
     /// `crate::name!` path: a definition whose scope is the crate root (`modules`
@@ -10516,8 +10589,14 @@ impl BuiltinExpansion {
             );
             return made;
         };
-        let Some(definition) = self.definition(name, item.span).cloned() else {
-            self.no_definition(name, item.span, diags, "item");
+        let Some(definition) = self.call_definition(name, item.span) else {
+            // A path's refusal names the crate it went through: `dep::name!` is a
+            // question about that crate's exported set, not about this file's
+            // textual scope.
+            match name.contains("::") {
+                true => self.no_path_definition(name, item.span, diags),
+                false => self.no_definition(name, item.span, diags, "item"),
+            }
             return made;
         };
         let tokens = match syn::parse2::<syn::ItemMacro>(item.tokens.clone()) {
@@ -10599,12 +10678,21 @@ impl BuiltinExpansion {
                     None => made.extend(self.expand_item(&item, diags, depth + 1, item_dir.as_deref(), item_mod_dir.as_deref())),
                 },
                 ItemKind::Mod => {
-                    // An inline module a macro wrote is expanded like a written one.
-                    // A `mod name;` names a *file*: normally the parse phase loads it,
-                    // but a macro wrote this declaration after that phase ran, so it
-                    // is read here — beside the invocation (`dir/name.rs` or
+                    // A `mod name;` names a *file*: normally the parse phase loads
+                    // it, but a macro wrote this declaration after that phase ran, so
+                    // it is read here — beside the invocation (`dir/name.rs` or
                     // `dir/name/mod.rs`), which is `serde`'s `crate_root!` emitting
                     // `mod de;`.
+                    //
+                    // Its *items* are not expanded here: this arm runs inside
+                    // `expand_item` and the module is spliced back into the list the
+                    // caller walks, so `expand_items` reaches it once and expands it
+                    // there — with the module path, the module-entry mark and
+                    // `#[macro_use]` the walk carries. Expanding them here as well
+                    // walked every one of them twice and registered every macro the
+                    // module writes twice, which rustc refuses as `E0428` for an
+                    // exported one (`serde_core`'s `private::doc`, reached through
+                    // `crate_root!()`).
                     if matches!(&item.data, ItemData::Mod(module) if module.items.is_none()) {
                         let (module_name, has_path) = match &item.data {
                             ItemData::Mod(module) => (module.name.clone(), module.attrs.has("path")),
@@ -10615,27 +10703,6 @@ impl BuiltinExpansion {
                                 module.file = Some(path.display().to_string());
                                 module.items = Some(loaded);
                             }
-                        }
-                    }
-                    if let ItemData::Mod(tree) = &mut item.data {
-                        if let Some(nested) = &mut tree.items {
-                            // Two directories for the same reason as `expand_items`: a
-                            // module file's `mod name;` children resolve in
-                            // `module_dir_of`, its relative `include!` beside the file
-                            // itself; an inline module's items keep the walk's both.
-                            let (child_include, child_mod) = match &tree.file {
-                                Some(file) => (
-                                    std::path::Path::new(file).parent().map(std::path::Path::to_path_buf),
-                                    module_dir_of(std::path::Path::new(file)),
-                                ),
-                                None => (item_dir.clone(), item_mod_dir.clone()),
-                            };
-                            self.module.push(tree.name.clone());
-                            let entry = self.position;
-                            self.module_entry.push(entry);
-                            self.expand_items(nested, diags, depth + 1, child_include.as_deref(), child_mod.as_deref());
-                            self.module_entry.pop();
-                            self.module.pop();
                         }
                     }
                     made.push(item);
@@ -10678,11 +10745,15 @@ impl BuiltinExpansion {
             // exported macro of its own by bare name is written in the defining
             // crate, and so is the call this turn is expanding.
             let caller_origin = std::mem::replace(&mut self.origin, origin);
-            let Some(definition) = self.definition(&invocation.name, invocation.span).cloned() else {
+            let Some(definition) = self.call_definition(&invocation.name, invocation.span) else {
                 // The invocation's place in the walk decides which definitions it
                 // can see, so a macro defined below the block is not in scope —
-                // rustc's "cannot find macro" is the same rule.
-                self.no_definition(&invocation.name, invocation.span, diags, "item");
+                // rustc's "cannot find macro" is the same rule. A path names a
+                // crate's exported set instead, which no place in the walk governs.
+                match invocation.name.contains("::") {
+                    true => self.no_path_definition(&invocation.name, invocation.span, diags),
+                    false => self.no_definition(&invocation.name, invocation.span, diags, "item"),
+                }
                 continue;
             };
             let Some(expanded) = self.expand_tokens(&invocation.name, &definition, invocation.tokens, invocation.span, depth, diags)
@@ -11041,12 +11112,22 @@ impl BuiltinExpansion {
         match &expr.kind {
             ExprKind::Macro(payload) => {
                 let MacroExpr { path, leading_colon, format, first, args, tokens, arguments_error, from_expansion } = &**payload;
+                // The body parser writes a leading `::` as a segment of its own so a
+                // reader that only takes the segments cannot lose the difference
+                // between `m!` and `::m!`. It is the path's absoluteness rather than a
+                // name, and reading it as one made the refusal print `::::::dep::m!`
+                // — and made every path test below see a first segment that names no
+                // crate.
+                let (path, leading_colon): (&[String], bool) = match path.first().map(String::as_str) {
+                    Some("::") => (&path[1..], true),
+                    _ => (path.as_slice(), *leading_colon),
+                };
                 // `crate::name!` reaches the macro `#[macro_export]` put in the crate
                 // root; a path that does not name one is rustc's E0433, not a macro
                 // this build declines to read. `crate::a::b!` for a plain `macro_rules!`
                 // is E0433 in rustc too (only exported macros are path-addressable),
                 // so a middle segment never resolves here.
-                if !*leading_colon && path.len() >= 2 && path[0] == "crate" {
+                if !leading_colon && path.len() >= 2 && path[0] == "crate" {
                     let mname = path.last().cloned().unwrap_or_default();
                     let root = if path.len() == 2 { self.definition_at_root(&mname, expr.span).cloned() } else { None };
                     return match root {
@@ -11070,15 +11151,13 @@ impl BuiltinExpansion {
                 }
                 // `dep::name!` reaches a macro `dep` `#[macro_export]`ed without an
                 // import: an exported macro is at its crate's root, and rustc
-                // resolves a path there as readily as an imported name.
-                if !*leading_colon && path.len() == 2 {
-                    let foreign = self
-                        .foreign
-                        .iter()
-                        .find(|(krate, _)| *krate == path[0])
-                        .and_then(|(_, macros)| macros.iter().find(|def| def.name == path[1]))
-                        .cloned();
-                    if let Some(definition) = foreign {
+                // resolves a path there as readily as an imported name. The
+                // absolute spelling `::dep::name!` is the same path, and is the one
+                // that matters most: `$crate::name!` in an arm the image carried is
+                // written that way here, so `anyhow::bail!` — a `$crate::__anyhow!`
+                // one level in — is this arm.
+                if path.len() == 2 {
+                    if let Some(definition) = self.exported_macro(&path[0], &path[1]).cloned() {
                         return match self.expand_expression(&path[1], &definition, tokens.clone(), expr.span, diags, depth) {
                             Some(expanded) => expanded,
                             None => {
@@ -11088,7 +11167,7 @@ impl BuiltinExpansion {
                         };
                     }
                 }
-                if !*leading_colon && path.len() == 1 {
+                if !leading_colon && path.len() == 1 {
                     if let Some(definition) = self.definition(&path[0], expr.span).cloned() {
                         return match self.expand_expression(&path[0], &definition, tokens.clone(), expr.span, diags, depth) {
                             Some(expanded) => expanded,
@@ -11134,7 +11213,7 @@ impl BuiltinExpansion {
                 // `vec!` reads its own tokens (the `;` form is not an expression
                 // list) and so does `asm!` (`inout(reg) p` is not one either), so a
                 // failed generic parse is no refusal for either.
-                let reads_its_own_tokens = !*leading_colon
+                let reads_its_own_tokens = !leading_colon
                     && ((path.len() == 1 && path[0] == "vec")
                         // `stringify!` prints whatever tokens it is given, and its
                         // argument need not be an expression: `syn` writes
@@ -11170,7 +11249,7 @@ impl BuiltinExpansion {
                 // `panic!` is the exception: a message that is formatted rather than
                 // static falls through to the formatter below, whose arguments are
                 // the expanded ones.
-                if !*leading_colon && path.len() == 1 && PRELUDE_MACROS.contains(&path[0].as_str()) {
+                if !leading_colon && path.len() == 1 && PRELUDE_MACROS.contains(&path[0].as_str()) {
                     let debug_assertions = self.cfg.holds(&Cfg::Name("debug_assertions".to_owned()));
                     if let Some(kind) =
                         builtin_prelude_macro(&path[0], tokens, expr.span, *from_expansion, debug_assertions, diags)
@@ -11194,7 +11273,7 @@ impl BuiltinExpansion {
                 let args: Vec<ExprTree> = args.iter().map(|arg| self.expr(arg, diags, failed, depth)).collect();
                 match expand_macro(
                     path,
-                    *leading_colon,
+                    leading_colon,
                     format.as_deref(),
                     first.as_ref(),
                     &args,
@@ -12247,7 +12326,7 @@ fn module_dir_of(path: &std::path::Path) -> Option<std::path::PathBuf> {
 
 #[cfg(feature = "syn-frontend")]
 impl BuiltinExpansion {
-    /// A field written with a `macro_rules!` in a **type** position — `Token![#]`.
+    /// A type written with a `macro_rules!` where a type goes — `Token![#]`.
     ///
     /// The type grammar carries a macro invocation as the spelling it was written
     /// with (`TySrc::Unsupported("the type `Token ! [#]`")`): an item's types are
@@ -12255,6 +12334,9 @@ impl BuiltinExpansion {
     /// rustc expands the arm and this build refused the field by name. `syn` writes
     /// 158 field types this way and they all failed together, because one arm of its
     /// `Token!` definition had a matcher this build would not read.
+    ///
+    /// The invocation sits at any depth of the type, not only at its head:
+    /// [`BuiltinExpansion::expand_one_type`] descends to it.
     ///
     /// It runs **per item inside the walk**, where the item's own scope is current:
     /// a pass over the finished tree resolves a definition written in `mod token;`
@@ -12287,13 +12369,69 @@ impl BuiltinExpansion {
     /// One function's parameter and return types.
     fn expand_fn_types(&mut self, f: &mut FnTree, diags: &mut Diags) {
         for param in &mut f.params {
-            self.expand_one_type(&mut param.ty, param.span, diags);
+            self.expand_one_type(&mut param.ty, param.span, diags, 0);
         }
-        self.expand_one_type(&mut f.ret, f.name_span, diags);
+        self.expand_one_type(&mut f.ret, f.name_span, diags, 0);
     }
 
-    /// One written type, replaced by what the macro it names expands to.
-    fn expand_one_type(&mut self, ty: &mut TySrc, span: Span, diags: &mut Diags) {
+    /// One written type: the invocation is reached **wherever it sits** in it.
+    ///
+    /// `syn` writes `Token![…]` a level down as often as at the head —
+    /// `Option<(Token![=], Expr)>` for a variant's discriminant, `Punctuated<Field,
+    /// Token![,]>` for a struct's fields — so a walk that reads only the type's
+    /// head expands a bare `Token![#]` field and refuses every nested one. The
+    /// descent below is the positions a type can hold another type in: a generic
+    /// argument, a tuple element, an array's element, the pointee of a `&`, a bare
+    /// or reference slice, a pointer, a `fn`'s parameters and return, and a
+    /// qualified path's self type and trait arguments.
+    ///
+    /// What this widens is where an invocation is *found*, never what it accepts:
+    /// an expansion whose tokens are not a type — a *statement* or an *item* macro
+    /// invoked where a type goes — leaves the written type exactly as it was, so
+    /// the refusal that names it still fires.
+    fn expand_one_type(&mut self, ty: &mut TySrc, span: Span, diags: &mut Diags, depth: usize) {
+        if matches!(ty, TySrc::Unsupported(_)) {
+            self.expand_written_invocation(ty, span, diags, depth);
+            return;
+        }
+        match ty {
+            TySrc::App { args, .. } => {
+                for arg in args.iter_mut() {
+                    self.expand_one_type(arg, span, diags, depth);
+                }
+            }
+            TySrc::Tuple(elements) => {
+                for element in elements.iter_mut() {
+                    self.expand_one_type(element, span, diags, depth);
+                }
+            }
+            TySrc::Ref { of, .. } | TySrc::Slice { of, .. } | TySrc::Ptr { of, .. } => {
+                self.expand_one_type(of, span, diags, depth);
+            }
+            TySrc::Array { elem, .. } => self.expand_one_type(elem, span, diags, depth),
+            TySrc::Fn { params, ret, .. } => {
+                for param in params.iter_mut() {
+                    self.expand_one_type(param, span, diags, depth);
+                }
+                self.expand_one_type(ret, span, diags, depth);
+            }
+            TySrc::Qualified { self_ty, trait_args, .. } => {
+                self.expand_one_type(self_ty, span, diags, depth);
+                for arg in trait_args.iter_mut() {
+                    self.expand_one_type(arg, span, diags, depth);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// A type the grammar carried as a spelling, replaced by what the macro it
+    /// names expands to — and then read again, because an expansion may write
+    /// another invocation (`Token![,]`'s arm could write `Option<Token![,]>`).
+    /// `depth` is the expansion depth the same [`macro_rules::RECURSION_LIMIT`]
+    /// bounds for a body, so a type that expands to itself refuses instead of
+    /// growing without a bound.
+    fn expand_written_invocation(&mut self, ty: &mut TySrc, span: Span, diags: &mut Diags, depth: usize) {
         let TySrc::Unsupported(text) = ty else { return };
         // The grammar carries the refusal's own sentence, `the type `Token ! [#]``,
         // so the type is what the backticks hold.
@@ -12306,22 +12444,22 @@ impl BuiltinExpansion {
             return;
         };
         let Some(definition) = self.definition(&name, span).cloned() else { return };
-        let Some(expanded) = self.expand_tokens(&name, &definition, invocation.mac.tokens.clone(), span, 1, diags) else {
+        let Some(expanded) = self.expand_tokens(&name, &definition, invocation.mac.tokens.clone(), span, depth, diags) else {
             return;
         };
         let Ok(read_syn) = syn::parse2::<syn::Type>(expanded) else { return };
         let read = ty_src(&read_syn, Some(&self.cfg));
         if !matches!(read, TySrc::Unsupported(_)) {
             *ty = read;
+            self.expand_one_type(ty, span, diags, depth + 1);
         }
     }
 
     /// One field list: every field whose written type is a macro invocation is
     /// replaced by the type its expansion writes.
     fn expand_field_types(&mut self, fields: &mut [FieldTree], diags: &mut Diags, depth: usize) {
-        let _ = depth;
         for field in fields.iter_mut() {
-            self.expand_one_type(&mut field.ty, field.span, diags);
+            self.expand_one_type(&mut field.ty, field.span, diags, depth);
         }
     }
 }
@@ -14190,7 +14328,7 @@ mod tests {
             .items
             .iter()
             .filter_map(|item| match &item.data {
-                ItemData::Const(tree) => tree.value.as_ref(),
+                ItemData::Const(tree) => tree.value.as_deref(),
                 _ => None,
             })
             .collect();
@@ -15643,6 +15781,81 @@ mod tests {
         );
         assert!(!diags.has_errors(), "{:?}", diags.items());
         assert_eq!(body_of(&items, "main").stmts.len(), 1);
+    }
+
+    /// The struct an expansion test names, read out of the expanded items.
+    fn struct_fields<'a>(items: &'a [ItemTree], name: &str) -> &'a [FieldTree] {
+        let item = items
+            .iter()
+            .find(|item| item.kind == ItemKind::Struct && names(item, name))
+            .unwrap_or_else(|| panic!("the struct `{name}`: {:?}", items.iter().map(|i| i.kind).collect::<Vec<_>>()));
+        let ItemData::Struct(tree) = &item.data else { panic!("a struct's tree") };
+        &tree.fields
+    }
+
+    fn names(item: &ItemTree, name: &str) -> bool {
+        match &item.data {
+            ItemData::Struct(tree) => tree.name == name,
+            _ => false,
+        }
+    }
+
+    #[test]
+    fn a_type_position_invocation_inside_a_generic_argument_is_expanded() {
+        // `syn`'s `named: Punctuated<Field, Token![,]>`: the invocation is the
+        // applied type's *argument*, so a walk over the type's head never reaches it.
+        let (items, diags) = expand_all(
+            "macro_rules! token { [,] => { comma }; }\nstruct comma;\nstruct held { p: Option<token![,]> }\nfn main() { }\n",
+        );
+        assert!(!diags.has_errors(), "{:?}", diags.items());
+        assert_eq!(
+            struct_fields(&items, "held")[0].ty,
+            TySrc::App { name: "Option".to_owned(), args: vec![TySrc::Named("comma".to_owned())] }
+        );
+    }
+
+    #[test]
+    fn a_type_position_invocation_inside_a_tuple_type_is_expanded() {
+        // `syn`'s `discriminant: Option<(Token![=], Expr)>`: two levels down, the
+        // tuple's first element, itself inside a generic argument.
+        let (items, diags) = expand_all(
+            "macro_rules! token { [=] => { eq }; }\nstruct eq;\nstruct held { p: Option<(token![=], u8)> }\nfn main() { }\n",
+        );
+        assert!(!diags.has_errors(), "{:?}", diags.items());
+        assert_eq!(
+            struct_fields(&items, "held")[0].ty,
+            TySrc::App {
+                name: "Option".to_owned(),
+                args: vec![TySrc::Tuple(vec![TySrc::Named("eq".to_owned()), TySrc::Int(IntTy::U8)])],
+            }
+        );
+    }
+
+    #[test]
+    fn an_invocation_whose_expansion_is_not_a_type_still_refuses_in_type_position() {
+        // The widening is over the positions the walk *reads*, never over what it
+        // accepts: a macro that writes a statement expands to tokens that are not a
+        // type, and the field keeps the spelling that refuses it.
+        let (items, diags) = expand_all(
+            "macro_rules! statement { [] => { let x = 1; }; }\nstruct held { p: Option<statement![]> }\nfn main() { }\n",
+        );
+        assert!(!diags.has_errors(), "{:?}", diags.items());
+        assert!(
+            matches!(
+                &struct_fields(&items, "held")[0].ty,
+                TySrc::App { args, .. } if matches!(args.as_slice(), [TySrc::Unsupported(_)])
+            ),
+            "left as written: {:?}",
+            struct_fields(&items, "held")[0].ty
+        );
+    }
+
+    #[test]
+    fn an_invocation_no_rule_matches_still_refuses_inside_a_generic_argument() {
+        let (_, diags) = expand_all(
+            "macro_rules! token { [,] => { u8 }; }\nstruct held { p: Option<token![nosuch]> }\nfn main() { }\n",
+        );
+        assert!(diags.has_errors(), "an argument no rule matches is not an expansion");
     }
 
     #[test]

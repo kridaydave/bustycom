@@ -549,13 +549,9 @@ impl<'a> Parser<'a> {
                     form: StmtForm::Let(Box::new(LetStmt { name, name_span, mutable, ty: annotated, init: Some(init) })),
                 });
             }
-            // An annotated pattern that is not a single name.
-            if annotated.is_some() && single.is_none() {
-                return Ok(StmtTree {
-                    span,
-                    form: StmtForm::Unsupported("a pattern with a type annotation".to_owned()),
-                });
-            }
+            // A pattern keeps the type written after it: the annotation is the
+            // pattern's type as much as the initialiser's, and whether the two
+            // agree is the checker's question.
             Ok(StmtTree { span, form: StmtForm::LetPat(Box::new(LetPatStmt { pattern: pat, ty: annotated, init, otherwise })) })
         } else {
             if !self.eat_punct(";") {
@@ -2219,6 +2215,26 @@ impl<'a> Parser<'a> {
         Ok(PatTree::Or { alternatives, span: self.span_from(start) })
     }
 
+    /// Whether the pattern a binding mode at `at` fronts is a name it may bind:
+    /// `mut x`, `ref mut x`, and `mut x @ P` are, and `mut (a, b)`, `mut _`,
+    /// `mut S { x }` and `mut Some(x)` are the shapes rustc refuses. A name
+    /// followed by `{`, `(`, `::` or `!` is a struct, tuple-struct, path or macro
+    /// pattern rather than a binding, so the mode has no name to attach to.
+    fn mode_fronts_a_binding(&self, at: usize) -> bool {
+        let mut at = at;
+        if self.tokens.get(at).is_some_and(|t| t.kind == Kind::Ident && self.text(*t) == "mut") {
+            at += 1;
+        }
+        let Some(name) = self.tokens.get(at) else { return false };
+        if name.kind != Kind::Ident || self.text(*name) == "_" {
+            return false;
+        }
+        match self.tokens.get(at + 1) {
+            Some(after) => !matches!(self.text(*after), "{" | "(" | "::" | "!"),
+            None => true,
+        }
+    }
+
     /// The binding mode in front of a pattern's name: `mut`, `ref`, or `ref mut`,
     /// answering whether the binding is `mut` and — when it is `ref` — whether
     /// the reference it holds is mutable. A struct pattern's field writes it in
@@ -2290,6 +2306,19 @@ impl<'a> Parser<'a> {
         if self.cur().kind == Kind::Ident && self.cur_text() == "_" {
             self.bump();
             return Ok(PatTree::Wild);
+        }
+        // `mut` and `ref` are binding modes: rustc attaches them to the name a
+        // pattern binds, and a mode written in front of anything else is a
+        // program it refuses — "`mut` must be attached to each individual
+        // binding" — rather than a modifier it drops. Read before the mode is
+        // taken, because once taken the two are one binding.
+        if self.at_kw("mut") || self.at_kw("ref") {
+            if !self.mode_fronts_a_binding(self.pos) {
+                return Err(Refusal {
+                    span: self.tok_span(self.cur()),
+                    message: "`mut` or `ref` must be attached to each individual binding".to_owned(),
+                });
+            }
         }
         let (mutable, by_ref) = self.binding_mode();
         let literal_start = self.pos;

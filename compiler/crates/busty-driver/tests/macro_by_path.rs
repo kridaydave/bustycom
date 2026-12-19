@@ -1,0 +1,217 @@
+//! Another crate's `macro_rules!` macro invoked by *path*.
+//!
+//! An imported macro was reachable (`use dep::shout;` then `shout!()`), and a path
+//! was not: `dep::shout!()` at item position looked the whole string up as a
+//! textual name, and the absolute spelling — which is what an arm of the
+//! dependency's own macro writes for `$crate::name!` — was refused outright. That
+//! is `anyhow::bail!`, whose expansion is `$crate::__anyhow!` one level in; the
+//! type machinery around it already worked.
+//!
+//! These tests are the spellings a dependent writes and the ones a dependency's own
+//! arms write, plus the guard the other direction: a macro the image does not carry
+//! is refused by name rather than expanded to nothing.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+fn bustc() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_bustc"))
+}
+
+fn rustc() -> PathBuf {
+    std::env::var_os("RUSTC_REAL").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("rustc"))
+}
+
+fn scratch(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("bustc-macro-by-path-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("a scratch directory");
+    dir
+}
+
+/// Build `src` as the library `dep` into `dir`, answering this compiler's stderr.
+fn build_dep(compiler: &Path, dir: &Path, src: &str) -> (bool, String) {
+    let file = dir.join("dep.rs");
+    std::fs::write(&file, src).expect("the dependency");
+    let out = Command::new(compiler)
+        .args(["--edition=2021", "--crate-name", "dep", "--crate-type", "lib", "--emit=metadata,link"])
+        .arg("-o")
+        .arg(dir.join("libdep.rlib"))
+        .arg(&file)
+        .output()
+        .expect("the compiler runs");
+    (out.status.success(), String::from_utf8_lossy(&out.stderr).into_owned())
+}
+
+/// Build `src` as a binary against `libdep.rlib` in `dir`.
+fn build_user(compiler: &Path, dir: &Path, src: &str) -> std::process::Output {
+    let file = dir.join("probe.rs");
+    std::fs::write(&file, src).expect("the program");
+    Command::new(compiler)
+        .args(["--edition=2021", "--extern"])
+        .arg(format!("dep={}", dir.join("libdep.rlib").display()))
+        .arg("-L")
+        .arg(dir)
+        .arg("-o")
+        .arg(dir.join("probe"))
+        .arg(&file)
+        .output()
+        .expect("the compiler runs")
+}
+
+/// The dependent's stdout and exit code under both compilers, which must agree.
+fn agrees_with_rustc(dep: &str, user: &str, name: &str) {
+    let build = |compiler: &Path, dir: &Path| {
+        let (ok, stderr) = build_dep(compiler, dir, dep);
+        assert!(ok, "{name}: the dependency did not build:\n{stderr}");
+        let out = build_user(compiler, dir, user);
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(out.status.success(), "{name}: `{}` refused the dependent:\n{stderr}", compiler.display());
+        let ran = Command::new(dir.join("probe")).output().expect("the program runs");
+        (String::from_utf8_lossy(&ran.stdout).into_owned(), ran.status.code())
+    };
+    let theirs = build(&rustc(), &scratch(&format!("{name}-rustc")));
+    let dir = scratch(name);
+    let ours = build(&bustc(), &dir);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(ours.0, theirs.0, "{name}: this build's bytes differ from rustc's");
+    assert_eq!(ours.1, theirs.1, "{name}: exit codes differ");
+}
+
+const VOICE: &str = r#"
+pub fn helper() -> i64 {
+    41
+}
+
+#[macro_export]
+macro_rules! say {
+    () => {
+        7
+    };
+    ($e:expr) => {
+        $e + 1
+    };
+}
+
+#[macro_export]
+macro_rules! def_fn {
+    ($name:ident, $v:expr) => {
+        pub fn $name() -> i64 {
+            $v
+        }
+    };
+}
+
+#[macro_export]
+macro_rules! __inner {
+    ($e:expr) => {
+        $e * 2
+    };
+}
+
+// The `anyhow::bail!` shape: an exported macro reaching a sibling by `$crate`.
+#[macro_export]
+macro_rules! twice {
+    ($e:expr) => {
+        $crate::__inner!($e)
+    };
+}
+
+#[macro_export]
+macro_rules! def_method {
+    ($name:ident) => {
+        pub fn $name(&self) -> i64 {
+            12
+        }
+    };
+}
+
+#[macro_export]
+macro_rules! call_through {
+    ($t:ty, $f:path) => {
+        ($f as fn() -> $t)()
+    };
+}
+"#;
+
+/// `dep::name!()` in an expression, in a function's body, and at item position,
+/// with arguments that are a literal, a type and a path.
+#[test]
+fn a_dependencys_macro_is_reachable_by_path() {
+    agrees_with_rustc(
+        VOICE,
+        r#"
+dep::def_fn!(eight, 8);
+
+struct Tagged;
+
+impl Tagged {
+    dep::def_method!(one);
+}
+
+fn body() -> i64 {
+    dep::say!(2)
+}
+
+fn main() {
+    println!("{}", dep::say!(1));
+    println!("{}", body());
+    println!("{} {}", eight(), Tagged.one());
+}
+"#,
+        "path-shapes",
+    );
+}
+
+/// `$crate::name!` inside the dependency's own arm: what an expansion of
+/// `dep::name!` carries is an absolute path into the crate that wrote it, and that
+/// path has to resolve in the dependent.
+#[test]
+fn a_crates_own_macro_reaches_its_sibling_by_crate_path() {
+    agrees_with_rustc(
+        VOICE,
+        r#"
+fn main() {
+    println!("{}", dep::twice!(5));
+    println!("{}", dep::call_through!(i64, dep::helper));
+    println!("{} {}", eight(), Tagged.one());
+}
+
+dep::def_fn!(eight, 8);
+
+struct Tagged;
+
+impl Tagged {
+    dep::def_method!(one);
+}
+"#,
+        "crate-path",
+    );
+}
+
+/// The guard the other direction: a name the dependency's image does not carry is
+/// refused by name, never expanded to nothing. rustc refuses the same program
+/// (`E0433`), so a build that accepted it would print a different one.
+#[test]
+fn a_macro_the_image_does_not_carry_is_refused_by_name() {
+    let dep = VOICE;
+    let user = r#"
+fn main() {
+    println!("{}", dep::nope!(1));
+}
+"#;
+    let dir = scratch("not-carried");
+    let (ok, stderr) = build_dep(&bustc(), &dir, dep);
+    assert!(ok, "the dependency did not build:\n{stderr}");
+    let out = build_user(&bustc(), &dir, user);
+    let sentence = String::from_utf8_lossy(&out.stderr).into_owned();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(!out.status.success(), "a macro the image does not carry was accepted:\n{sentence}");
+    assert!(sentence.contains("BUSTY002"), "the refusal carries no code:\n{sentence}");
+    assert!(sentence.contains("nope"), "the refusal does not name the macro:\n{sentence}");
+    // rustc's own answer, so the refusal is not accepting a program it refuses.
+    let theirs = build_dep(&rustc(), &scratch("not-carried-rustc"), dep);
+    assert!(theirs.0, "rustc refused the dependency:\n{}", theirs.1);
+    let refused = build_user(&rustc(), &scratch("not-carried-rustc"), user);
+    assert!(!refused.status.success(), "rustc accepted a macro call this build refuses");
+}

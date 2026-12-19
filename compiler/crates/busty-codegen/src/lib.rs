@@ -6888,7 +6888,7 @@ fn size_answer_has_no_size(item: &CodegenItem<'_>, ty: Ty) -> bool {
         // is the `&str` pair, two words this build lays out at 16, so answering "no
         // size" for it refused `size_of::<&str>()` — a legal one-liner — while the
         // message named a type the program did not contain.
-        Ty::StrPointee => true,
+        Ty::StrPointee | Ty::SlicePointee { .. } => true,
         Ty::Adt(def) => item.layouts.get(def).is_some_and(|layout| layout.no_size),
         Ty::Array { elem: ElemTy::Adt(def), .. } => item.layouts.get(def).is_some_and(|layout| layout.no_size),
         Ty::Array { elem: ElemTy::Str | ElemTy::Bytes, .. } => true,
@@ -7090,6 +7090,11 @@ fn type_id_spelling(item: &CodegenItem<'_>, ty: Ty, out: &mut String) -> Result<
         Ty::Str => out.push_str("strref"),
         Ty::StrMut => out.push_str("strmut"),
         Ty::StrPointee => out.push_str("str"),
+        Ty::SlicePointee { elem } => {
+            out.push_str("slice(");
+            type_id_elem(item, elem, out)?;
+            out.push(')');
+        }
         Ty::Vec { elem } => {
             out.push_str("vec(");
             type_id_elem(item, elem, out)?;
@@ -7337,6 +7342,11 @@ fn type_name_text(item: &CodegenItem<'_>, ty: Ty, out: &mut String) -> Result<()
                 (true, false) => "*const [",
                 (true, true) => "*mut [",
             });
+            type_name_elem(item, elem, out)?;
+            out.push(']');
+        }
+        Ty::SlicePointee { elem } => {
+            out.push('[');
             type_name_elem(item, elem, out)?;
             out.push(']');
         }
@@ -8571,11 +8581,11 @@ fn elem_ty(item: &CodegenItem<'_>, elem: ElemTy) -> Ty {
         ElemTy::RefTo(pointee) | ElemTy::RawPtr { pointee, .. } => {
             item.pointees.get(pointee as usize).copied().unwrap_or(Ty::Unit)
         }
-        // A slice payload's row holds the slice type, and a box's holds its
-        // pointee — the row `Ty::Box` itself indexes — so the slot is the box
-        // written over that row. Answering `()` for either made the option of one
-        // an empty struct the payload was then stored past.
+        // A slice payload's row holds the slice type, so the slot is that type.
         ElemTy::Slice(row) => item.pointees.get(row as usize).copied().unwrap_or(Ty::Unit),
+        // A box's row is its pointee, so the slot's type is the `Box` over it —
+        // the one element whose type is a constructor of its row. Falling through
+        // to `Ty::Unit` spelled the slot `{}` and a `Some(b)` stored nothing.
         ElemTy::Box(pointee) => Ty::Box(pointee),
         other => other.inline_ty().unwrap_or(Ty::Unit),
     }
@@ -13438,18 +13448,18 @@ fn cast_value(
         // nothing, and a cast that *did* move something would be one of the two
         // words read as the other.
         (
-            Ty::Dyn { owned: false, .. } | Ty::RawPtr { elem: busty_store::ElemTy::Dyn { .. }, .. },
-            Ty::Dyn { owned: false, .. } | Ty::RawPtr { elem: busty_store::ElemTy::Dyn { .. }, .. },
+            Ty::Dyn { owned: false, .. } | Ty::RawPtr { elem: busty_store::ElemTy::Dyn { owned: false, .. }, .. },
+            Ty::Dyn { owned: false, .. } | Ty::RawPtr { elem: busty_store::ElemTy::Dyn { owned: false, .. }, .. },
         ) => return Ok(text.to_owned()),
         // A raw pointer to an object cast to an integer is rustc's E0606, and the
         // checker refuses it; what is left here is the fat pointer's *data* word,
         // which is what `p as *const u8` is and what `is_null` asks about.
-        (Ty::RawPtr { elem: busty_store::ElemTy::Dyn { .. }, .. }, Ty::RawPtr { .. } | Ty::PrimRef { .. }) => {
+        (Ty::RawPtr { elem: busty_store::ElemTy::Dyn { owned: false, .. }, .. }, Ty::RawPtr { .. } | Ty::PrimRef { .. }) => {
             let data = temps.next();
             ir.push_str(&format!("  %{data} = extractvalue {{ ptr, ptr }} {text}, 0\n"));
             return Ok(irwrite::ssa(&data));
         }
-        (Ty::RawPtr { elem: busty_store::ElemTy::Dyn { .. }, .. }, Ty::Bool) => {
+        (Ty::RawPtr { elem: busty_store::ElemTy::Dyn { owned: false, .. }, .. }, Ty::Bool) => {
             let data = temps.next();
             ir.push_str(&format!("  %{data} = extractvalue {{ ptr, ptr }} {text}, 0\n"));
             let temp = temps.next();

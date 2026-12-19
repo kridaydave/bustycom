@@ -1560,12 +1560,6 @@ pub enum ElemTy {
     /// reads as bytes, kept apart because a byte slice is compared by the text
     /// rules and `&[T]`'s are the element's own.
     Slice(u32),
-    /// `Box<T>` as a payload: one heap address owning a sized `T`
-    /// (`Option<Box<SubCommand>>`). The row named is the `Ty::Box` itself. Its
-    /// null is `None`, so the option of one is the box's single word, and giving
-    /// one up frees the allocation — which is why the option holding one is
-    /// move-only and not an element a released sequence may copy.
-    Box(u32),
     /// A tuple, by its row in [`Store::tuples`]: `Vec<(u128, u64)>` and
     /// `[(u128, u64); 2]` are elements this build lays out, because the row holds
     /// the element types their own layout is walked from.
@@ -1634,6 +1628,17 @@ pub enum ElemTy {
     /// bytes and pushes, indexes and walks like any other, and `[(); N]` is no
     /// bytes at all.
     Unit,
+    /// `Box<T>` as a payload: `Option<Box<T>>`, which is the `last` field of
+    /// syn's `Punctuated<T, P>` and the shape every parser's trailing-element
+    /// storage has. The row is the *pointee* in [`Store::pointees`], exactly as
+    /// [`Ty::Box`]'s own index and [`ElemTy::RawPtr`] are: an element is `Copy`
+    /// and a pointee need not be, and the width is the box's whatever it holds.
+    ///
+    /// Only a one-word box is this element. `Box<[T]>`, `Box<str>` and a box of a
+    /// type with no size are variants of their own ([`Ty::BoxSlice`],
+    /// [`Ty::BoxStr`], [`Ty::BoxUnsized`]) before an `Option` is built, so none of
+    /// them can arrive here — which is what makes the one-word slot safe.
+    Box(u32),
     /// A function pointer as an element: `[fn(i32) -> i32; 2]`, `Vec<fn(..)>`,
     /// `Option<fn(..)>`, by the row in [`Store::fn_ptrs`] that holds its
     /// [`FnSig`]. One word, exactly as [`Ty::FnPtr`] is, and `Copy` with no
@@ -1686,6 +1691,23 @@ impl ElemTy {
         }
     }
 
+    /// The element a *place's address* is taken at: what `ptr::addr_of!` reads.
+    ///
+    /// A place is a value in a slot, so its address is one word whatever the value
+    /// is — an owning object included. `Box<dyn Trait>` is two words and a pointer
+    /// to it is one, which is why this cannot be [`ElemTy::of`]: that answers the
+    /// bytes a *sequence* lays down, and an owning object has no element there
+    /// because a copy of one would be two owners. Nothing is copied through an
+    /// address, so the place rules accept it — `Ty::Dyn`'s `owned` word is what
+    /// says the value is sized, and [`size_of`] gives a raw pointer over it one
+    /// word for the same reason.
+    pub fn of_place(store: &mut Store, ty: Ty) -> Option<ElemTy> {
+        match ty {
+            Ty::Dyn { def, mutable, owned: true, markers } => Some(ElemTy::Dyn { def, mutable, owned: true, markers }),
+            other => ElemTy::of(store, other),
+        }
+    }
+
     /// The element a type is when its type is carried inline — every element but a
     /// container, whose row is the store's. A caller that answers a question about
     /// *shapes* (`is this a reference's pointee?`) needs only this; a caller that
@@ -1714,8 +1736,9 @@ impl ElemTy {
             // is two addresses and `v[0](3)` is a call through the one read out.
             Ty::FnPtr(id) => Some(ElemTy::FnPtr(id)),
             // `&mut str` has no element row: `Vec<&mut str>` is not a shape the
-            // corpus reaches, and an element list is a value list.
-            Ty::StrMut | Ty::StrPointee => None,
+            // corpus reaches, and an element list is a value list. Neither has a
+            // bare `[T]`, for the same reason: it is a type with no values.
+            Ty::StrMut | Ty::StrPointee | Ty::SlicePointee { .. } => None,
             // A `&[u8]` is an element; `*const [u8]` is not one, because a
             // sequence of raw fat pointers is a shape this element table does not
             // carry (`ElemTy::RawPtr` is the one-word pointer).
@@ -1815,9 +1838,11 @@ impl ElemTy {
                     pointees.get(pointee as usize).copied().unwrap_or(Ty::Unit)
                 }
                 // A slice payload's row holds the `Ty::Slice` it reads back out
-                // as. A box's row holds its pointee — the same row `Ty::Box`
-                // indexes — so the type it is is the box written over that row.
+                // as.
                 ElemTy::Slice(row) => pointees.get(row as usize).copied().unwrap_or(Ty::Unit),
+                // A box's row is its pointee, so the type is a `Box` over the row
+                // rather than the row itself — the one element whose type is a
+                // constructor of its row.
                 ElemTy::Box(pointee) => Ty::Box(pointee),
                 _ => unreachable!("only a container element is out of line"),
             },
@@ -1904,7 +1929,7 @@ impl ElemTy {
             // readable without the table.
             ElemTy::RefTo(_) => "{ref}".to_owned(),
             ElemTy::Slice(_) => "{slice}".to_owned(),
-            ElemTy::Box(_) => "{box}".to_owned(),
+            ElemTy::Box(_) => "Box<{struct}>".to_owned(),
             ElemTy::RawPtr { mutable: true, .. } => "*mut {pointee}".to_owned(),
             ElemTy::RawPtr { mutable: false, .. } => "*const {pointee}".to_owned(),
             other => other.ty_ignoring_store().name(),
@@ -2202,6 +2227,18 @@ pub enum Ty {
     /// [`Ty::StrMut`] name and as a generic argument (`need::<str>`, `T = str`),
     /// which is where a `&T` parameter takes it from.
     StrPointee,
+    /// `[T]`: the unsized slice type itself, with the `&` left off. Like
+    /// [`Ty::StrPointee`] it is never a value — no layout, no place, no field —
+    /// and it exists so that a slice and a reference to one are two types.
+    /// [`Ty::Slice`] *is* `&[T]`, a value of two words, and the reference to that
+    /// value is one thin word; spelling both as [`Ty::Slice`] made `&&[T]` and
+    /// `&[T]` one type, so `size_of::<&&[u8]>()` answered 16 where rustc answers
+    /// 8 and a field of the outer type was laid out at twice its width.
+    ///
+    /// It appears where rustc lets an unsized type be named by itself: an `impl`
+    /// header (`impl Num for [u8]`), a `type Target = [u8]` alias, and a
+    /// `?Sized` parameter's argument list.
+    SlicePointee { elem: ElemTy },
     /// `Vec<T>`: a heap buffer, the number of live elements in it, and how many it
     /// has room for — three words in that order. The buffer is the allocator's,
     /// so a `Vec` is not `Copy`: giving one to something else moves it, and the
@@ -2395,8 +2432,11 @@ impl Ty {
             // pointee: the element's own spelling is the reference's, and
             // `*const &dyn T` is a pointer to a reference, which is a type no
             // program writes.
-            Ty::RawPtr { elem: ElemTy::Dyn { .. }, mutable: false } => "*const dyn {trait}".to_owned(),
-            Ty::RawPtr { elem: ElemTy::Dyn { .. }, mutable: true } => "*mut dyn {trait}".to_owned(),
+            // The object *type* as the pointee is `*const dyn Trait`; the owning
+            // object is a sized value and the pointer is to it, so it keeps its
+            // own name — `*const Box<dyn Trait>`.
+            Ty::RawPtr { elem: ElemTy::Dyn { owned: false, .. }, mutable: false } => "*const dyn {trait}".to_owned(),
+            Ty::RawPtr { elem: ElemTy::Dyn { owned: false, .. }, mutable: true } => "*mut dyn {trait}".to_owned(),
             Ty::RawPtr { elem, mutable: false } => format!("*const {}", elem.name()),
             Ty::RawPtr { elem, mutable: true } => format!("*mut {}", elem.name()),
             Ty::OptRef { elem, mutable: false, raw: false } => format!("Option<&{}>", elem.name()),
@@ -2414,6 +2454,7 @@ impl Ty {
             Ty::Str => "&str".to_owned(),
             Ty::StrMut => "&mut str".to_owned(),
             Ty::StrPointee => "str".to_owned(),
+            Ty::SlicePointee { elem } => format!("[{}]", elem.name()),
             Ty::Vec { elem } => format!("Vec<{}>", elem.name()),
             Ty::String => "String".to_owned(),
             Ty::Option { elem } => format!("Option<{}>", elem.name()),
@@ -2580,11 +2621,15 @@ pub fn elem_size(elem: ElemTy, layouts: &[(DefId, AdtLayout)], tuples: &[Box<[Ty
                 None => 8,
             },
             // A slice reference is its row's own two words, on the same rule the
-            // reference row above follows; a box is one word whatever it owns.
+            // reference row above follows.
             ElemTy::Slice(row) => match pointees.get(row as usize) {
                 Some(ty) => size_of(*ty, layouts, tuples, pointees),
                 None => 8,
             },
+            // A box's width is the box's own, not its pointee's: one address, the
+            // same word a reference is. The `_ => 24` below is a container's
+            // width, and a box that fell through to it would be a payload three
+            // times its own size.
             ElemTy::Box(_) => 8,
             // A vector is three words whatever it holds.
             _ => 24,
@@ -2678,7 +2723,8 @@ pub fn elem_niche(elem: ElemTy) -> Option<Niche> {
         ElemTy::Ref { .. } | ElemTy::RefTo(_) => Some(Niche::NULL_WORD),
         // A slice payload is a data word beside its length and a box is one word
         // that owns what it addresses: both leave the null word unused, so
-        // rustc's `Option<&[T]>` and `Option<Box<T>>` widths are the payload's own.
+        // rustc's `Option<&[T]>` and `Option<Box<T>>` widths are the payload's own
+        // — `None` is the word no `Box` holds.
         ElemTy::Slice(_) | ElemTy::Box(_) => Some(Niche::NULL_WORD),
         ElemTy::Char => Some(Niche { at: 0, size: 4, value: 0x11_0000 }),
         _ => None,
@@ -2716,6 +2762,12 @@ pub fn size_of(ty: Ty, layouts: &[(DefId, AdtLayout)], tuples: &[Box<[Ty]>], poi
         // `*const dyn Trait` — an object as the pointee has no size either, so the
         // pointer is the fat pair its own type is.
         Ty::RawPtr { elem, .. } => match elem.inline() {
+            // `*const dyn Trait` points at a value with no size and is the pair.
+            // `*const Box<dyn Trait>` points at a *sized* two-word value, so it is
+            // the one word every address of a place is; the element's `owned` word
+            // is what tells the two apart (`ptr::addr_of!` of a `Box<dyn Trait>`
+            // field is what needs it).
+            Some(Ty::Dyn { owned: true, .. }) => 8,
             Some(Ty::Dyn { .. }) => 16,
             Some(pointee) if no_size(pointee, layouts) => 16,
             _ => 8,
@@ -2760,7 +2812,7 @@ pub fn size_of(ty: Ty, layouts: &[(DefId, AdtLayout)], tuples: &[Box<[Ty]>], poi
         // shape of nothing: the value's width is the vtable's, and an impl's self
         // type reaches no layout — only the receiver registration that turns its
         // `&self` into the two-word object.
-        Ty::StrPointee | Ty::DynPointee { .. } => 0,
+        Ty::StrPointee | Ty::DynPointee { .. } | Ty::SlicePointee { .. } => 0,
         Ty::Vec { .. } | Ty::ChainSeq { .. } | Ty::String => 24,
         Ty::Array { elem, len } => elem_size(elem, layouts, tuples, pointees).saturating_mul(len),
         // The builtin `Option<T>` is `T` when `T` leaves a bit pattern unused — a
@@ -2856,6 +2908,9 @@ pub fn align_of(ty: Ty, layouts: &[(DefId, AdtLayout)], tuples: &[Box<[Ty]>], po
         Ty::Float(FloatTy::F64) => 8,
         Ty::Array { elem, .. } => elem_align(elem, layouts, tuples, pointees).max(1),
         Ty::Option { elem } => elem_align(elem, layouts, tuples, pointees).max(1),
+        // A slice has no size of its own, but it has an alignment: its element's,
+        // exactly as `[T; N]` and `str` (`align 1`) do.
+        Ty::SlicePointee { elem } => elem_align(elem, layouts, tuples, pointees).max(1),
         Ty::Adt(def) => match layouts.iter().find(|(id, _)| *id == def).map(|(_, layout)| layout) {
             Some(layout) if layout.union => layout
                 .members(layouts, tuples, pointees)
@@ -2961,6 +3016,9 @@ fn elem_ty_inline(elem: ElemTy, pointees: &[Ty]) -> Ty {
         Some(ty) => ty,
         None => match elem {
             ElemTy::Option(id) => pointees.get(id as usize).copied().unwrap_or(Ty::Unit),
+            // A box's row is its pointee, so the type is a `Box` over the row —
+            // one address, and the walk above stops at it like any other.
+            ElemTy::Box(pointee) => Ty::Box(pointee),
             _ => Ty::Unit,
         },
     }
@@ -3163,7 +3221,10 @@ pub struct Global {
     /// names nothing: there is no source item, only a `&` on a constant value.
     pub def: DefId,
     pub ty: Ty,
-    pub value: ConstData,
+    /// The value the storage starts with. A `static`'s row shares the fold the
+    /// resolver already holds: one table written once is one copy in memory, and
+    /// every body that reads the name reads it through this handle.
+    pub value: std::rc::Rc<ConstData>,
     /// A **promoted** temporary: a constant value a `&` borrow put in read-only
     /// data rather than a frame, which is what makes that reference `'static`.
     /// It is the row's own index plus one, so two promotions of the same value
@@ -3227,6 +3288,11 @@ pub struct AdtDef {
     /// layout attribute this build already produced, and rustc's default
     /// representation — which reorders by alignment — must not touch it.
     pub c_order: bool,
+    /// Whether the declaration wrote `#[non_exhaustive]`: a type a *dependent* may
+    /// neither build with a struct literal (`E0639`) nor match without a wildcard
+    /// arm (`E0004`). The attribute says nothing inside the crate that wrote it,
+    /// which is why it is a fact about the declaration and not about the layout.
+    pub non_exhaustive: bool,
     /// The alignment `#[repr(align(N))]` asks for, or 0 for the natural one.
     ///
     /// rustc reads `align(N)` as a floor on the type's alignment: the value is
@@ -3980,6 +4046,8 @@ impl Footprint for Store {
                 })
                 .sum::<u64>()
             + busty_span::vec_capacity_bytes(&self.pointees)
+            + busty_span::vec_capacity_bytes(&self.vtables)
+            + self.vtables.iter().map(|row| busty_span::vec_capacity_bytes(&row.methods)).sum::<u64>()
             + busty_span::vec_capacity_bytes(&self.fn_ptrs)
             + self.fn_ptrs.iter().map(|sig| busty_span::vec_capacity_bytes(&sig.params)).sum::<u64>()
             + self.strings.bytes.capacity() as u64
@@ -4207,5 +4275,46 @@ mod tests {
                 assert_eq!(decoded.code(), code, "`from_code({code})` answers a variant whose own id is {}", decoded.code());
             }
         }
+    }
+
+    /// A resident-bytes row that omits a table is an instrument that reports the
+    /// table's cost as zero, and a budget quoted from it is a budget with a hole.
+    /// `vtables` was that row: 800 tables read +192 B against the direct arm,
+    /// only the dyn *types*, while 52.5 kB of tables sat in the store unread.
+    #[test]
+    fn the_vtable_rows_and_their_method_lists_are_in_the_footprint() {
+        let mut store = Store::new();
+        let file = store.add_file("a.rs", 10).unwrap();
+        let method = store.add_def(DefRow { file, ..DefRow::default() });
+        let tables = 64u32;
+        let methods = 8usize;
+        // One trait per table, because the pair is interned: a table is distinct
+        // when either side of it is, and reusing one trait for every row would
+        // measure one table sixty-four times.
+        let traits: Vec<DefId> =
+            (0..tables).map(|_| store.add_def(DefRow { file, ..DefRow::default() })).collect();
+        let row = std::mem::size_of::<VTableRow>() as u64;
+        let before = store.resident_bytes();
+
+        for (i, trait_def) in traits.iter().copied().enumerate() {
+            let id = store.intern_vtable(VTableRow {
+                trait_def,
+                concrete: Ty::Int(IntTy::I32),
+                methods: vec![method; methods],
+            });
+            assert_eq!(id, i as u32, "each row is a distinct (trait, type) pair");
+        }
+        let after = store.resident_bytes();
+
+        // The rows themselves, and each row's own method list: the nested vectors
+        // are a second allocation per table, and counting only the headers would
+        // make a wide vtable look like a narrow one.
+        let rows = tables as u64 * row;
+        let lists = tables as u64 * methods as u64 * std::mem::size_of::<DefId>() as u64;
+        assert!(
+            after - before >= rows + lists,
+            "vtables grew by {} B for {tables} tables of {methods} methods; the rows alone are {rows} B and their lists {lists} B",
+            after - before
+        );
     }
 }

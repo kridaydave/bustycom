@@ -54,8 +54,11 @@ def invocation(package, peak_kb):
 
 
 def arm(name, messages, invocations, timed_out=False, exit_code=0):
+    # `target` and `tmp` are what a real arm records about where it built; a census
+    # reads them to refuse a count taken off a directory the run did not create.
     return {"name": name, "compiler": name, "exit": exit_code, "timed_out": timed_out,
-            "wall_s": 1.0, "messages": messages, "invocations": invocations, "stderr_tail": ""}
+            "wall_s": 1.0, "messages": messages, "invocations": invocations, "stderr_tail": "",
+            "target": "/work/target-%s" % name, "tmp": "/work/tmp-%s" % name}
 
 
 ATTEMPT = arm("bustc", [artifact("id:bar", "bar"), artifact("id:foo", "foo")],
@@ -70,6 +73,7 @@ class Arguments:
     profile = "release"
     jobs = 1
     reps = 1
+    attempt_reps = 1
     timeout = 1800
 
 
@@ -227,6 +231,62 @@ class UnpinnedArtifact(Harness):
         result = self.measured(REFERENCE)
         result["summary"]["sha"] = "a" * 40
         self.assertEqual(self.exit_code(result), 0)
+
+
+class RerunThatDisagrees(Harness):
+    """Two attempts at one sha, and what the instrument publishes when they differ.
+
+    The whole determinism claim lives here: every attempt gets a fresh tree, a fresh
+    `CARGO_TARGET_DIR` and a fresh `TMPDIR`, so a crate that compiled in one attempt
+    and refused in the other is the instrument's defect and not the tree's -- and a
+    count from it would be a number nobody could defend.
+    """
+
+    REFERENCE = [artifact("id:foo", "foo"), artifact("id:bar", "bar")]
+    REFERENCE_INVOCATIONS = [invocation("foo 1.0.0", 62_000), invocation("bar 1.0.0", 60_000)]
+
+    def two_attempts(self, second_messages, second_invocations):
+        reference = arm("rustc", self.REFERENCE, self.REFERENCE_INVOCATIONS)
+        first = arm("bustc", self.REFERENCE, [invocation("foo 1.0.0", 6_000),
+                                              invocation("bar 1.0.0", 6_000)])
+        second = arm("bustc-r1", second_messages, second_invocations)
+        seen = {"rustc": reference, "bustc-r0": first, "bustc-r1": second}
+        tree_distance.build_arm = lambda tag, *a, **k: seen[
+            "rustc" if str(tag).startswith("rustc") else str(tag)]
+
+        class Two(Arguments):
+            attempt_reps = 2
+
+        return tree_distance.run(Two())
+
+    def test_two_attempts_that_disagree_publish_no_count(self):
+        result, code = self.two_attempts([artifact("id:foo", "foo")],
+                                         [invocation("foo 1.0.0", 6_000)])
+        self.assertEqual(code, 2)
+        self.assertEqual(result["determinism"]["counts"], [2, 1])
+        self.assertEqual([row["package"] for row in result["determinism"]["differing"]], ["bar 1.0.0"])
+        printed = tree_distance.text(result)
+        self.assertIn("THE INSTRUMENT DISAGREES WITH ITSELF", printed)
+        self.assertNotIn("compiled at", printed)
+
+    def test_two_attempts_that_agree_publish_the_count(self):
+        result, code = self.two_attempts(self.REFERENCE, [invocation("foo 1.0.0", 6_000),
+                                                          invocation("bar 1.0.0", 6_000)])
+        self.assertEqual(code, 0)
+        self.assertTrue(result["determinism"]["agree"])
+        self.assertEqual(result["determinism"]["counts"], [2, 2])
+        self.assertIn("2 of 2 compiled", tree_distance.text(result))
+
+    def test_one_attempt_cannot_disagree_with_itself(self):
+        seen = {"rustc": arm("rustc", self.REFERENCE, self.REFERENCE_INVOCATIONS),
+                "bustc": arm("bustc", self.REFERENCE, [invocation("foo 1.0.0", 6_000),
+                                                       invocation("bar 1.0.0", 6_000)])}
+        tree_distance.build_arm = lambda tag, *a, **k: seen[
+            "rustc" if str(tag).startswith("rustc") else "bustc"]
+        result, code = tree_distance.run(Arguments())
+        self.assertEqual(code, 0)
+        self.assertEqual(result["determinism"]["reps"], 1)
+        self.assertTrue(result["determinism"]["agree"])
 
 
 class SummaryLine(unittest.TestCase):

@@ -15,26 +15,27 @@ format to be useful: cargo hands the dependent the artifact the first invocation
 wrote, so this compiler writes its own image beside that artifact and reads it
 back.
 
-The image is `BUSTYMETA15`, line-oriented text. Text because a reader has to be
+The image is `BUSTYMETA18`, line-oriented text. Text because a reader has to be
 readable when it goes wrong: a build that cannot read a dependency names the
 record it stopped at, and a byte dump names nothing.
 
 ```
-BUSTYMETA15
+BUSTYMETA18
 crate	helper
 fn	poke	busty_helper_<hash>_1425		i64	unsafe
 method	Point	new	busty_helper_<hash>_1427	-	i64,i64	Point	safe
 method	Point	raw	busty_helper_<hash>_1428	&self	&Point	i64	unsafe
 trait-impl	Base	Point		
 trait-method	1	Named	Point	name	busty_helper_<hash>_1431	&self		str	safe
-struct	Point	busty_helper_<hash>_1421		c	Point=0{+x=i64|+y=i64}
-struct	Aligned	busty_helper_<hash>_1422		a16	Aligned=0{+n=u8}
-union	Bits	busty_helper_<hash>_1423		c	Bits=0{+whole=u64}
-enum	Code	busty_helper_<hash>_1424		-	Ok=200	Moved=301
+struct	Point	busty_helper_<hash>_1421		c	-	Point=0{+x=i64|+y=i64}
+struct	Aligned	busty_helper_<hash>_1422		a16	-	Aligned=0{+n=u8}
+struct	Arr	busty_helper_<hash>_1426		+-	-	Arr=0{+data=[u8;@0]}
+union	Bits	busty_helper_<hash>_1423		c	-	Bits=0{+whole=u64}
+enum	Code	busty_helper_<hash>_1424		-	x	Ok=200	Moved=301
 link	libleaf-1a2b3c4d.rlib
 mod	geo
-trait	Base					whole		
-trait	Named		name|title	title		whole	Base	
+trait	Base					whole		-		-		safe
+trait	Named		name|title	title		whole	Base	WIDTH:u64=i7|NAME:str=?	private::Sealed	safe
 reexport	Token	geo::Token
 macro	twice
 withheld	pair	unspellable
@@ -57,6 +58,21 @@ A field is `+name=type` for a public field and `-name=type` for a private one,
 joined by `|`: none of `+ - = |` occurs in the type grammar, so a field's type
 (`[i64; 4]`, `geo::Point`, `Vec<u8>`) can never be split inside itself.
 
+A `struct`, `enum` or `union` record carries one field a layout cannot: `x` for a
+declaration written `#[non_exhaustive]`, `-` for one that is not. The attribute
+decides nothing inside the crate that wrote it — that crate builds and matches the
+type whole — so the only place it is answerable is a dependent, where a struct
+expression is `E0639` and a `match` without a wildcard arm is `E0004`.
+
+A declaration parameter is `-` for one with no default, the default's own type
+otherwise, and `+` in front when the position stands for a **value** rather than a
+type (`struct Arr<const N: usize>`), so `+-` is a const parameter with no default.
+No type begins with `+`, so the marker can never be read as part of one. An array
+whose length is that parameter is spelled `[T;@N]`: `@` is not a digit, so it can
+never be read as a length that names a value. Without the marker a dependent's
+`helper::Arr<4>` was "a constant where a type was expected", which refused the
+whole shape.
+
 An `opaque:<size>/<align>` field type is a type the image could not name, carried
 as the layout it has. It appears **only** on a private field: a dependent may not
 read that field or construct one, so the field's name is nothing to it, while the
@@ -72,9 +88,18 @@ exported, the registered signature, and whether the declaration was written
 `unsafe` (`safe` or `unsafe`, last and never empty). The safety is the dependent's
 whole question at a call site: it is the bit the callee's def row carries and the
 one an `unsafe`-block check asks, so a dependency's `pub unsafe fn` used to be
-callable from a dependent with no block at all. `method` and `trait-method` records
-end in the same field. Types are one token each (`i64`, `str`,
-`[u8]`, `[mut u8]`, `Vec<T>`, `Option<T>`, `[T;N]`, `&a::B`, `a::B`). `struct` and
+callable from a dependent with no block at all. `method`, `trait-method` and
+`trait` records end in the same field — on a `trait` it is whether the declaration
+was written `unsafe trait`, which is the fact a dependent's own `impl` is held to
+(rustc's `E0200` for a plain `impl` of one, `E0199` for an `unsafe impl` of any
+other). Types are one token each (`i64`, `str`,
+`[u8]`, `[mut u8]`, `Vec<T>`, `Option<T>`, `[T;N]`, `&a::B`, `a::B`). A `fn` that
+declares type parameters of its own is **not** in the image: its signature names them
+(`param:0`), this build emits no body for an instantiation it never made, and a
+dependent that reads the record as a signature gets a type variable no argument can
+supply — `dep::id(3u8)` answered `expected {type parameter}, found u8` about a program
+rustc runs. It is recorded as `withheld … generic`, so a call is refused by shape.
+`struct` and
 `enum` records carry field names, types and visibility so a dependent can build a
 local def row, layout and field table, and — since `BUSTYMETA11` — the
 declaration's **parameters** between the symbol and the first variant: one field,
@@ -157,7 +182,15 @@ symbol, the receiver, the parameters written after the receiver, and the return.
   `dep::X` and the dependent resolves it through `dep`'s own image. That is why the
   images are read in dependency order rather than in cargo's alphabetical one —
   `quote`'s ten `impl`s for `proc_macro2`'s types are exactly this shape, and they
-  are what blocked `syn`.
+  are what blocked `syn`. The path may equally name **a type this compiler ships** —
+  `core::ffi::CStr` and `std::ffi::CString` are `quote`'s two `impl ToTokens` rows —
+  and the dependent resolves it through its own floor: the reader's rule that a path
+  rooted in a module with a `mod` item behind it is a local name excepts `core` and
+  `std`, which the driver splices beside the crate root so no crate can declare
+  either. When the dependent's own text never names the module such a path lives in,
+  the **images it reads** demand that surface fragment by the same rule the crate's
+  own words do (`std::ffi` for `std::ffi::CString`), so the row is carried rather
+  than withheld and warned about for a type the dependent could have named.
 
 - The parameters start *after* the receiver, because the receiver is the self type
   under a kind the record already carries and `&u32` / `&String` are references the
@@ -197,7 +230,24 @@ name (`Copy`). The two lists after `whole` are what hold a dependent's
 `T: DepTrait` imply them: a bound is spelled `path`, `path?` when its arguments
 were a shape the image could not spell, or `path(arg,Name=ty)` — `Self` written as
 the declaring trait's own `param:0`. Without them a program rustc refuses with
-`E0277` compiled, ran and printed the right answer. The shape is what an `impl` of the trait **in a dependent** is
+`E0277` compiled, ran and printed the right answer.
+
+A bound whose **path** no dependent can name — the sealed idiom,
+`pub trait Widget: private::Sealed` — cannot cross as a bound, because the path
+names a module the declaring crate keeps private. The fact that the declaration
+wrote one crosses instead, by the name the declaring crate gave the trait, in the
+field after the constants: nothing outside the crate can ever satisfy it, so
+`impl helper::Widget for S` here is `E0277` and never a promise kept. A writer that dropped the bound instead accepted the `impl`,
+which is the one direction of this class that is worse than a refusal.
+
+The field after the bounds is the declaration's **associated constants**, written
+`name:type` for a required one and `name:type=value` for a provided one, with `?`
+in place of the value when the initialiser is not a scalar this image folds (a
+`&'static str`, an aggregate, a default that names `Self`). An `impl` here owes
+every required one — leaving one out is `E0046`, rustc's missing-item code — and a
+read of `<S as Trait>::NAME` answers the provided value. A row without them
+accepted the incomplete impl and answered `E0599` for a constant the trait does
+declare. The shape is what an `impl` of the trait **in a dependent** is
 judged against — a method the declaration never wrote is `E0407`, one it requires
 and the block leaves out is `E0046` (a provided one may be left out), and a binding
 for an associated type is a member (`E0437`) rather than a name the declaration does
@@ -226,7 +276,8 @@ name and nothing else, because a macro's tokens are not a type or an item.
 A `withheld` record is the opposite of a carried item: a public name the crate
 **does** export and the image could not spell, with the shape that stopped it —
 `generic`, `unspellable` (a signature or a field names a type only its own crate
-can name), `alias` (a `type` alias), `static` (a place rather than a value),
+can name), `alias` (a `type` alias whose right-hand side this image cannot
+spell), `static` (a place rather than a value),
 `module` (a module a `pub use` reached through a private one) or `foreign` (an
 item another crate declares and this one re-exports). It exists so the
 dependent's diagnostic can name the shape. Silence here would read as "no such
@@ -234,6 +285,14 @@ item", which is the worst answer available: it claims the dependency does not
 export a name it does. Every walk that can skip a **public** name writes one of
 these; a name inside a private module is not part of the surface and is not
 recorded, because rustc gives `E0603` for it too.
+
+An `alias` record is the other half of that walk, and it is what a `use dep::Result;`
+binds. It carries the path, the parameters the declaration writes with the default
+each declares (`-` for none), and the right-hand side spelled like a type in a
+signature: `alias	Result	-|Error	Result<param:0,param:1>` is
+`pub type Result<T, E = Error> = core::result::Result<T, E>`. A parameter is
+`param:N` by its position, so a dependent expands the alias with the arguments it
+wrote and the defaults it left out.
 
 A `pub use` is also part of the surface: when the item it names sits in a private
 module of this crate, the re-export path is the only public path there is, so the
@@ -280,11 +339,22 @@ So a path a dependent wrote into a dependency is answered from what the image
 
 **A call to a method of a dependency's trait** resolves through the `trait-method`
 records: the impl the call runs is the dependency's own, and its symbol is the one
-the record names, so the call compiles to that body. Two shapes no record covers and
-the call is still refused **by name**, naming the trait and the crate instead of
+the record names, so the call compiles to that body. Three shapes no record covers
+and the call is still refused **by name**, naming the trait and the crate instead of
 rustc's `E0599`, which would claim no such method exists: a **generic** impl (a
-blanket `impl<T: ?Sized + ToSnakeCase> ToSnekCase for T`) and a signature naming an
-associated type the floor cannot answer.
+blanket `impl<T: ?Sized + ToSnakeCase> ToSnekCase for T`), a signature naming an
+associated type the floor cannot answer, and a **generic method of a carried impl** —
+`proc-macro2`'s `impl Extend<TokenTree> for TokenStream`, whose `extend` declares a
+type parameter of its own. The third is a `trait-impl` row the image *does* carry, so
+`s.extend(…)` has a satisfied obligation and no row to run, and the sentence names
+the method, the type, the trait as the record spelled it (`core::iter::Extend`) and
+the crate. A name the trait does not declare keeps rustc's `E0599`, because the
+refusal is only true about a member.
+
+A method of such an impl that stays out of the image writes a `withheld` record of
+its own — `withheld	TokenStream::extend	generic` — the same record an inherent method
+gets, so the *path* spelling (`TokenStream::extend(&mut ts, …)`) is refused by name
+too.
 
 **An `impl` of a shipped trait** crosses too, when its methods' signatures are shapes
 the image spells: a dependency's `#[derive(Clone)]` is carried as
@@ -411,6 +481,63 @@ than the name. Where rustc lints (`pub fn worse() -> Helper`), the dependent get
 hard "type is private" error; this image withholds the function and answers a
 dependent that names one with the shape that withheld it. That divergence is
 stated here rather than papered over.
+
+## What a generic item is not
+
+A dependency's **type** crosses with its parameters and instantiates in the
+dependent: `Wrap { v: 3u32 }` over `pub struct Wrap<T> { pub v: T }` builds, runs and
+prints. A dependency's **function** does not, because what a call needs is not a
+signature but a body, and this build has none to give.
+
+The reason is the pipeline, and three measurements pin it:
+
+- The dependency **emits nothing** for a generic item. A library whose only item is
+  `pub fn ident<T>(v: T) -> T` archives an **8-byte empty `.rlib`** — `ar t` lists no
+  member — while an older image named `fn ident busty_libra_<hash>_189 param:0
+  param:0 safe`, a symbol no object holds. The actor is not the writer and not the
+  linker: the driver's codegen seed list skips every body whose def declares
+  parameters (`!resolution.params(owner).is_empty()`), because there is nothing to
+  lower a template *for* until an instantiation names the arguments.
+- A generic body is **checked only at an instantiation**, never at its declaration.
+  `pub fn bad<T>(v: T) -> T { v + 1 }` compiles here where rustc answers `E0369`, and
+  `bad(3u32)` compiles and prints `4`. So there is no checked template body for an
+  image to carry; one would have to be built for every generic item of every crate
+  first, which is front-end work on every dependency build.
+- The instantiation would have to be produced **in the dependent**, as rustc does
+  without `-Zshare-generics` — no linking change and no ABI change, since the clone
+  def is the dependent's own — and that needs the body to cross with its **callees
+  spelled as paths**, because a `DefId` belongs to the dependency's compilation and
+  cannot be named in this one.
+
+So the record is withheld by shape (`withheld … generic`) and a call is refused
+naming the item, which is the honest answer while no body crosses.
+
+**The name still binds.** A withheld record is refused wherever it is written, and
+`use dep::ident;` is a program rustc runs — a crate that re-exports a dependency's
+generic function failed to compile for a reason unrelated to anything it does. So a
+withheld `generic` name whose module this image carries is bound in the value
+namespace, and the *value* is what is refused: a call, a turbofish instantiation, or
+the item taken as a function pointer, each naming the item and the crate it came
+from. A path whose head is a **type** rather than a module (`Wrap::make`) is left
+withheld, because a module created for it would shadow the type in the namespace the
+path walk reads — a wrong answer in place of a refusal.
+
+What remains untraded is arity: the image carries no parameter list for a function
+it withholds, so a call with the wrong number of arguments is told the item is
+generic rather than how many parameters it declares. Carrying the item's name and
+arity and refusing at the instantiation is measured in
+`handoffs/BUST-900-cross-crate-generic-bodies.md` (captain's drive), together with
+the design that would let a body cross.
+
+A diagnostic never quotes the placeholder. `Ty::Param` and `Ty::ParamRef` render as
+`{type parameter}` when nothing tells them a name, and that token reached a user's
+refusal once — `` a function that returns a reference (`&{type parameter}`) `` for
+`fn first<T>(v: &Vec<T>) -> &T`, where rustc spells the type `&T`. The sentence now
+reads the name off the declaration, and two checks hold the line from both sides:
+`scripts/check_diagnostics.py` refuses a refusal literal that *hard-codes* one, and
+`compiler/crates/busty-driver/tests/generic_parameter_is_named.rs` reads the sentence
+off the compiler, because a placeholder that arrives through a `format!` slot is
+invisible to a source scan.
 
 ## The rlib
 

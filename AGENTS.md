@@ -33,6 +33,12 @@ tool; humans read `results/report.md`, agents drive `./busty`.
   `fixtures/distance-tree` (21 crates from crates.io) built with `RUSTC` naming bustc, per crate
   compiled or refused with the first wall's `file:line`, and both arms' peak RSS. `docs/tree-distance.md`
   is the reading, the cargo contract it answers, and why an absent ratio is stated rather than guessed.
+- `./scripts/crate_census.py run --text` — how many of those 22 crates compile, as a **committed floor**:
+  `distance/floor.json` holds `compiled` and the crate names behind it, a crate leaving that list fails the
+  `census` lane by name, and only `--write --as-writer` raises it — which the derive writer does from the
+  landing's own census artifact, so a raise costs no thread and no second build. `consumable` (crates a compiled dependent
+  read the metadata of) is published beside it and is a smaller, different number. `--check` is the branch's
+  half and reads no compiler; `--mutate` proves each rule fires.
 - `./busty doctor` — host, toolchain, load, available profilers.
 - `./scripts/check_bar.py --text` — the 10x bar as an exit code, on the `own` (compiler-process)
   basis. `docs/memory-acceptance-set.md` is *which rows the claim is graded on*: rung, shape, host

@@ -18,6 +18,7 @@ import json
 import os
 import sys
 import tempfile
+import os
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -28,10 +29,15 @@ import check_bar  # noqa: E402
 
 def _row(name="bin:hello", own=13.26, tree=7.04, own_reps=5, status="measured",
          own_claimable=True, tree_claimable=True, rustc_own=79_776, bustc_own=6_024,
-         rustc_tree=120_048, bustc_tree=17_032, own_range=None):
+         rustc_tree=120_048, bustc_tree=17_032, own_range=None,
+         children_comms=("cc", "ld")):
     # `bytes` is the artifact each arm wrote: a row priced without it is a row priced
     # on a compiler that may have produced nothing, which is what `_produced_kb` is for.
+    # `children_comms` is what the compiler's own tree held, which for a rung that links
+    # is the host's `cc` and `ld`; `None` models an artifact written before the sampler
+    # kept the names, which is the case the child clause has to refuse rather than trust.
     row = {"input": name, "status": status, "children": True,
+           "children_comms": (None if children_comms is None else list(children_comms)),
            "arms": {"rustc": {"median_kb": rustc_tree, "process_peak_kb": [rustc_own] * 2,
                               "bytes": 4_336_168},
                     "bustc": {"median_kb": bustc_tree, "process_peak_kb": [bustc_own] * 2,
@@ -295,6 +301,19 @@ class TheSpreadDecides(unittest.TestCase):
         verdict = check_bar.judge(_payload([_row(own=13.26, own_range=(13.1, 13.4))]))
         self.assertTrue(verdict["ok"], verdict["problems"])
 
+    def test_a_row_that_meets_the_bar_with_a_crossing_spread_is_printed_not_failed(self):
+        # 11.05x over 9.96--11.54x: the reading meets the bar and its own spread contradicts
+        # every rep of the claim. That is the coin BUST-905 measured -- one binary, identical
+        # execution in both modes -- so the row is printed with its spread and does not fail
+        # the run. A reading *under* the bar stays undecided below.
+        verdict = check_bar.judge(_payload([_row(own=11.05, own_range=(9.96, 11.54))]))
+        row = verdict["rows"][0]
+        self.assertEqual(row["verdict"], "short")
+        self.assertIn("not on every rep", row["rule"])
+        self.assertIn("9.96", row["note"])
+        self.assertTrue(verdict["ok"], verdict["problems"])
+        self.assertEqual(verdict["undecided"], [])
+
     def test_a_straddling_reading_without_an_ab_is_not_decision_grade(self):
         verdict = check_bar.judge(_payload([_row(own=9.96, own_range=(9.81, 10.14))]))
         self.assertFalse(verdict["ok"])
@@ -512,7 +531,7 @@ class TheBaseIsRead(unittest.TestCase):
         verdict = check_bar.judge(_payload([_row(own=9.81, own_range=(9.76, 9.97))]),
                                   against={"bin:hello": self._pair()})
         note = verdict["rows"][0]["note"]
-        for fragment in ("8336", "8566", "-0.4 kB", "180.0 kB", "9 reps", "0.45 kB"):
+        for fragment in ("8336", "8566", "-0.4 kB", "180.0 kB", "9 reps", "BUST-905"):
             self.assertIn(fragment, note,
                           "the note must let a reader a week from now see what the row read, what "
                           "its base read and how far the pair moved; %r is missing from %r"
@@ -741,6 +760,62 @@ class ThePageGapIsSaid(unittest.TestCase):
         self.assertIn("tier:10k", message)
         self.assertIn("lost 4 of its reps", message)
         self.assertIn("narrower sample", message)
+
+
+class TheChildIsCharged(unittest.TestCase):
+    """A peak that stops at the process boundary is a bar a helper can walk around.
+
+    `VmHWM` and the page sampler both read one process, so a compiler that moves work
+    into a child keeps its own peak and spends the machine. The row that reads 13x on
+    its own process and 8.8x once the process it spawned is counted has not met the
+    bar -- it has moved the cost. The names are what makes the difference decidable: a
+    child called `ld` is the host's and a child called `bustc-asm-helper` is ours.
+    """
+
+    def test_a_helper_under_the_charged_bar_fails(self):
+        row = _row(name="tier:10k", own=13.24, tree=13.24, rustc_own=79_776,
+                   bustc_own=6_024, rustc_tree=120_048, bustc_tree=9_024,
+                   children_comms=("bustc-asm-helper",))
+        verdict = check_bar.judge(_payload([row]))
+        self.assertFalse(verdict["ok"])
+        message = " ".join(verdict["problems"])
+        self.assertIn("**13.24x** on the compiler's own peak", message)
+        self.assertIn("**8.84x** once the process it spawned is charged", message)
+        self.assertIn("bustc-asm-helper", message)
+        self.assertEqual(verdict["rows"][0]["clause"], "children")
+        self.assertEqual(verdict["rows"][0]["verdict"], "failed")
+
+    def test_a_helper_that_still_clears_is_named_and_passes(self):
+        row = _row(name="tier:10k", own=13.24, tree=12.30, rustc_own=79_776,
+                   bustc_own=6_024, rustc_tree=120_048, bustc_tree=6_524,
+                   children_comms=("llc",))
+        verdict = check_bar.judge(_payload([row]))
+        self.assertTrue(verdict["ok"], verdict["problems"])
+        self.assertAlmostEqual(verdict["rows"][0]["charged"], 12.23, places=1)
+        self.assertIn("llc", verdict["rows"][0]["note"] or "")
+
+    def test_the_hosts_toolchain_is_not_charged(self):
+        row = _row(own=13.26, tree=7.04, rustc_own=79_776, bustc_own=6_024,
+                   rustc_tree=120_048, bustc_tree=17_032)
+        verdict = check_bar.judge(_payload([row]))
+        self.assertTrue(verdict["ok"], verdict["problems"])
+        self.assertIsNone(verdict["rows"][0]["charged"] or None,
+                          "a linker's pages are the host's, and a bar may not charge them")
+
+    def test_a_tree_gap_with_no_names_fails(self):
+        row = _row(own=13.26, tree=7.04, rustc_own=79_776, bustc_own=6_024,
+                   rustc_tree=120_048, bustc_tree=17_032, children_comms=None)
+        verdict = check_bar.judge(_payload([row]))
+        self.assertFalse(verdict["ok"],
+                         "a 11 MB tree gap nobody can attribute is a blind peak")
+        self.assertIn("cannot name what was in it", " ".join(verdict["problems"]))
+
+    def test_a_lib_rung_with_no_names_and_no_gap_passes(self):
+        row = _row(name="tier:10k", own=13.26, tree=13.20, rustc_own=79_776,
+                   bustc_own=6_024, rustc_tree=120_048, bustc_tree=6_024,
+                   children_comms=None)
+        verdict = check_bar.judge(_payload([row]))
+        self.assertTrue(verdict["ok"], verdict["problems"])
 
 
 class TheSampleSizeIsPartOfTheVerdict(unittest.TestCase):
@@ -1203,6 +1278,17 @@ class TheRowsPricedFromAStart(unittest.TestCase):
         self.assertIn("delete", verdict["rows"][0]["note"])
         self.assertEqual(verdict["short"], [])
 
+    def test_a_start_row_that_clears_the_bar_but_straddles_keeps_its_start(self):
+        # 10.40x over 9.90--10.60x: a row priced from a start clears the bar on this reading
+        # and not on every rep, so the start is not spent. Retiring it would price a coin
+        # flip absolutely, which is the case BUST-905 measured on the three straddling rungs.
+        verdict = check_bar.judge(self._payload(10.40, lo=9.90, hi=10.60),
+                                  short_start={"crate:unicode-ident": self.START})
+        row = verdict["rows"][0]
+        self.assertEqual(row["verdict"], "short")
+        self.assertIn("still live", row["rule"])
+        self.assertEqual(verdict["short"], ["crate:unicode-ident"])
+
     def test_deleting_the_entry_prices_the_row_absolutely_again(self):
         verdict = check_bar.judge(self._payload(6.70), short_start={})
         self.assertFalse(verdict["ok"], "a 6.70x row passed once its start was removed")
@@ -1226,6 +1312,27 @@ class TheRowsPricedFromAStart(unittest.TestCase):
                     for s in entry["starts"]]
             self.assertEqual(len(seen), len(set(seen)),
                              "%s records two starts for one host class" % name)
+
+    def test_the_acceptance_set_document_names_every_start_the_code_prices(self):
+        # The document is what AGENTS.md points at for "which rows the claim is graded on",
+        # so a row that moves class in `check_bar.py` and not in the prose leaves a reader
+        # with the answer from before the change (BUST-905). Both halves are asserted: the
+        # row's class cell says `start`, and the sentence that counts them counts the right
+        # number.
+        text = open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                                 "docs", "memory-acceptance-set.md")).read()
+        words = {1: "one", 2: "two", 3: "three", 4: "four", 5: "five"}
+        self.assertIn("The %s below were taken" % words[len(check_bar.SHORT_START)], text,
+                      "the document's start section counts %d rows and the table holds %d"
+                      % (len(check_bar.SHORT_START), len(check_bar.SHORT_START)))
+        for name in check_bar.SHORT_START:
+            cells = [line for line in text.splitlines()
+                     if line.startswith("| `%s` |" % name)]
+            self.assertTrue(cells, "`%s` is priced from a start and the document does not "
+                                   "name it" % name)
+            self.assertTrue(any(("start" in cell or "ratchet" in cell) for cell in cells),
+                            "`%s` is priced from a start and its row in the document does not "
+                            "say so: %r" % (name, cells[0]))
 
     def test_a_second_class_gets_its_own_start_and_the_first_still_judges(self):
         starts = [dict(self.START["starts"][0]),

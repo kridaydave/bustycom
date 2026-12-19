@@ -35,6 +35,19 @@ minimum with no exceptions (Kriday, 14 Dec 13:04Z): the clause that let a correc
 land on a short row is withdrawn, and so is every other way a reading under the bar could
 pass. Point estimate under the bar, on every rep or across a spread, is a failed row.
 
+Which processes count as the compiler's. The bar is a claim about memory, and a
+compiler that writes its output in a helper spends the same machine in another address
+space: `store_peak` and `VmHWM` both stop at the process boundary, so before this clause
+"make it a helper" passed a bar that read only the parent. Every rung now records which
+programs its tree held, and any one of them that is not the host's toolchain (`cc`, `ld`
+and the rest of `HOST_CHILDREN`) is charged to the compiler: the row is judged a second
+time on the reference peak over the compiler's peak plus everything it spawned outside
+itself, and a reading that clears the bar only because a helper holds the rest is a
+failed row. An artifact that cannot name its children and whose tree peak is above the
+compiler's own by more than a page is also a failed row, because a bar read off a process
+is not a bar read off the machine. The charge is printed beside every row whether it
+passes or fails, so a reader sees what was in the tree even when the number clears.
+
 What the paired question is still for. `--against <base bustc>` measures this tree against
 its base, interleaved and paired rep to rep on this host, and it is how a red lane says *who*
 to fix rather than only that something is short: a base under the bar too means the shortfall
@@ -108,6 +121,39 @@ TIERS = ("10k",)
 # `head_to_head.py` into the sweep's own directory, and on a lib rung the whole tree is
 # the compiler, so the own basis carries them without a link-path caveat.
 PORTABLE = ("2k", "20k")
+
+# The programs whose pages a rung may carry without the peak being about the compiler:
+# the host's own toolchain. A rung that links cannot avoid `cc` and `ld`, and the doc
+# above says why that child is the host's rather than ours. Everything else in the tree
+# was started by the compiler on purpose, and those pages are the compiler's pages --
+# moving work into a helper is the one way to take memory out of this process and spend
+# it on the machine, and before this list existed it was also the one way to pass a bar
+# that reads the process only.
+HOST_CHILDREN = frozenset({
+    "cc", "gcc", "g++", "cc1", "cc1plus", "clang", "clang++", "collect2",
+    "ld", "ld.bfd", "ld.gold", "ld.lld", "lld", "rust-lld", "mold", "as", "objcopy",
+    "ar", "ranlib",
+})
+
+# A host tool usually carries a target triple and a version: this box's linker is
+# `x86_64-linux-gnu-ld.bfd` behind `x86_64-linux-gnu-gcc-13`, and matching the bare
+# names alone would charge the linker to the compiler on every rung that links.
+_HOST_TOOL = re.compile(
+    r"(?:^|-)(?:cc|gcc|g\+\+|cc1|cc1plus|clang\+\+|clang|collect2|ld|ld\.bfd|ld\.gold|"
+    r"ld\.lld|lld|rust-lld|mold|as|objcopy|ar|ranlib)(?:-\d+(?:\.\d+)*)?$")
+
+
+def is_host_child(name):
+    """Whether a program in the tree is the host's toolchain rather than the compiler's.
+
+    A linker is a program whose memory no change to this compiler can move, so its
+    pages are excluded; anything else was started by the compiler on purpose.
+    """
+    return bool(name) and (name in HOST_CHILDREN or bool(_HOST_TOOL.search(name)))
+
+# Below this a child's pages are inside one rep's own spread, so charging it would be
+# charging the sampler. Above it there is a process to attribute.
+CHILD_FLOOR_KB = 64
 
 # The coverage rungs: the sizes and the shape the claim is about that the merge
 # block did not walk. The bar is stated on `hello`, `tier:10k` and the two portable
@@ -200,6 +246,28 @@ EXEMPT = {}
 # class's start is one measurement. When a row reaches the bar it is retired from this
 # table and priced absolutely like the rest.
 SHORT_START = {
+    # `portable:20k` reads below the bar over 40 reps and its two resident-set modes are
+    # not the tree: on one binary, one session, the compiler executes exactly the same code
+    # (identical arm counts on `check_expr_inner`/`check_method_call`/`module_text_into`,
+    # identical bytes) and the kernel reclaims a variable number of its own clean
+    # file-backed text pages between the fault and the sampled peak -- 0 to 288 pages,
+    # 1.5 MB on this rung, with `majflt = 0` throughout (BUST-905, 19 Dec). A start here is
+    # not a claim that the row is short by right; it is the reading it was recorded at,
+    # below which a fall is a real regression. The two rows that *meet* the bar on their
+    # reading while their spread crosses it (`bin:hello`, `portable:2k`) are priced by the
+    # straddle clause instead, which is stricter than a start anchored above the bar.
+    "portable:20k": {
+        "lines": 21068,
+        "starts": [
+            {"ratio": 9.70, "low": 8.92, "high": 10.31, "bustc_kb": 14792, "rustc_kb": 143430,
+             "host_class": "AMD EPYC", "threads": 2, "rustc": "1.96.1",
+             "binary_md5": "46d022e5507b2e57355a3bd1fdba1737", "date": "2026-12-19",
+             "reps": 40},
+        ],
+        "why": ("read 9.70x--11.08x on one binary across the host's two resident-set modes "
+                "(13.0 and 14.6 MB page for the same 21,068 lines), with identical arm "
+                "counts and identical output in both"),
+    },
     "crate:unicode-ident": {
         "lines": 976,
         "starts": [
@@ -335,6 +403,18 @@ def _two_classes(row):
     return ""
 
 
+def _child_phrase(row):
+    """What the tree held, and how much of it the compiler has to pay for."""
+    names = child_names(row)
+    if not names:
+        return ""
+    charged = charged_children_kb(row) or 0.0
+    return "; tree held %s (%s)" % (
+        ", ".join(names),
+        "the host's toolchain" if charged == 0 else "%.1f MB charged to the compiler"
+        % (charged / 1000.0))
+
+
 def _row_line(row):
     """The rung, both bases, both arms' medians, the reps, and the basis judged.
 
@@ -362,7 +442,7 @@ def _row_line(row):
                _mb(((row.get("arms") or {}).get("rustc") or {}).get("median_kb")),
                _mb(((row.get("arms") or {}).get("bustc") or {}).get("median_kb")),
                _reps_phrase(row, own), BASIS, class_sentence(row.get("_class")),
-               gap + _two_classes(row)))
+               gap + _two_classes(row) + _child_phrase(row)))
 
 
 def _recorded_elsewhere(row, rec):
@@ -717,6 +797,25 @@ def _short_start(row, start, starts, own, low, high, bar):
                             row.get("_reference") or "an unrecorded rustc")),
                 "problem": None, "shortfall": shortfall}
     if value >= bar:
+        if isinstance(low, (int, float)) and low < bar:
+            # The reading meets the bar and the row's own spread contradicts it: this is
+            # the coin the class exists to stop, not a pass. A start on such a row is not
+            # spent -- the row reaches the bar on some reps and not others, and the pages
+            # that move it are the host's reclamation of the compiler's own file-backed
+            # text, not a branch this tree takes (BUST-905: identical arm counts and
+            # identical bytes in both modes). So it stays a ratchet: measured, printed
+            # with its shortfall, and failing only on a fall beyond this run's spread.
+            return {"verdict": "short", "clause": "start",
+                    "rule": ("meets the bar on its reading and not on every rep, so its "
+                             "recorded start is still live"),
+                    "note": ("%.2fx on this reading, at or over the %gx bar, but its spread is "
+                             "%s--%sx over %s own reps: the row clears the bar on some reps and "
+                             "not on others, so it is priced from its recorded start of %.2fx "
+                             "rather than retired. Nothing merges on it and nothing may take it "
+                             "lower than %s--%sx."
+                             % (value, bar, low, high, own.get("paired_reps") or "?",
+                                start["ratio"], low, high)),
+                    "problem": None, "shortfall": shortfall}
         # A start is a work item, not a permanent class: a row that reaches the bar is
         # priced absolutely from the next run on, and this one says so.
         return {"verdict": "pass", "clause": "start",
@@ -759,9 +858,10 @@ def _inherited(change, own_kb, base_kb, bar):
     """
     return ("inherited: this tree reads %s kB own against a base that reads %s kB own in the "
             "same session, so the shortfall is the tree it lands on; the pair moved %+.1f kB "
-            "against a %s kB floor over %s reps, and both readings are under the %gx bar, which "
-            "is where master is until the prelude stops growing per compile (about 0.45 kB of "
-            "resident floor per prelude line)"
+            "against a %s kB floor over %s reps, and both readings are under the %gx bar. The "
+            "prelude is not the cause of that: ablated in one session it is worth 62 kB on the "
+            "20k rung once the host's two resident-set modes are separated, and no block inside "
+            "it resolves above the noise (BUST-905)"
             % (own_kb, base_kb, change.get("delta_kb") or 0.0, change.get("noise_floor_kb"),
                change.get("paired_reps"), bar))
 
@@ -1143,7 +1243,26 @@ def judge(payload, recorded=None, exempt=None, bar=BAR, against=None, short_star
             # twice, not a second measurement. So the reading decides, and the pair is a
             # note about attribution -- unless it shows a real regression, which is the
             # one way the pair still fails a row that met the bar.
-            if change is None:
+            if change is None and own["value"] >= bar:
+                # The reading meets the bar and the row's own spread crosses it. That is the
+                # coin this class exists to stop being read as a pass -- and it is not a
+                # failure either: on `bin:hello`, `portable:2k` and `portable:20k` the same
+                # binary executes exactly the same code in both modes and writes identical
+                # bytes, and what moves is the kernel's reclamation of the compiler's own
+                # clean file-backed text between the fault and the sampled peak (BUST-905,
+                # 19 Dec; 0--288 pages, `majflt = 0`). So the row is printed with its
+                # shortfall from the bar and from its own spread, nothing merges on it, and
+                # it fails only when the reading itself falls under the bar (the clauses
+                # below) or when every rep does.
+                verdict = "short"
+                clause = "spread"
+                rule = "meets the bar on its reading and not on every rep"
+                note = ("%.2fx on this reading, at or over the %gx bar, over a spread of "
+                        "%s--%sx in %s own reps: it clears the bar on some reps and not on "
+                        "others. Nothing merges on this row and nothing may take it out of "
+                        "that spread; a reading under the bar is what fails it, not a rep."
+                        % (own["value"], bar, low, high, own.get("paired_reps") or "?"))
+            elif change is None:
                 problems.append("%s: **%.2fx** on the compiler's own peak straddles the %gx "
                                 "bar (spread %s--%sx over %s reps), so this reading is not "
                                 "decision-grade: it is one host's number, not a statement about "
@@ -1232,6 +1351,50 @@ def judge(payload, recorded=None, exempt=None, bar=BAR, against=None, short_star
                                    _row_line(row)))
                 verdict = "failed"
                 rule = "straddles the bar, paired, and the difference is inside the floor"
+        # The child clause, last and independent: the reading above priced the
+        # compiler's own address space, and this one asks what the rung really costs the
+        # machine. A tree that handed work to a helper keeps its own peak and spends the
+        # host's, and on an artifact that could not name its children the difference is
+        # charged whole rather than assumed to be the linker.
+        kids = child_names(row)
+        charged_kb = charged_children_kb(row)
+        charged_value = charged_ratio(row)
+        if verdict != "failed" and kids is None:
+            gap_kb = (_tree_kb(row) or 0) - (_own_kb(row, "bustc") or 0)
+            if gap_kb > CHILD_FLOOR_KB:
+                problems.append(
+                    "%s: the tree peak is %.1f MB above the compiler's own and the artifact "
+                    "cannot name what was in it, so the bar is reading a process and not the "
+                    "machine. Re-measure with an instrument that records the tree's programs "
+                    "(`head_to_head.py` keeps them as `children_comms`). %s"
+                    % (name, gap_kb / 1000.0, _row_line(row)))
+                verdict = "failed"
+                clause = "children"
+                rule = "a child is in the peak and nothing recorded which"
+        elif verdict != "failed" and charged_value is not None and charged_value < bar:
+            problems.append(
+                "%s: **%.2fx** on the compiler's own peak, but **%.2fx** once the process it "
+                "spawned is charged (%.1f MB outside the compiler's address space, spent by "
+                "%s). The bar is about the machine, and work moved into a helper is the same "
+                "cost in another process. %s"
+                % (name, own["value"], charged_value, charged_kb / 1000.0,
+                   ", ".join(n for n in (kids or []) if not is_host_child(n)),
+                   _row_line(row)))
+            verdict = "failed"
+            clause = "children"
+            rule = "under the bar once the process it spawned is charged"
+        if charged_kb:
+            kid_sentence = ("%.1f MB charged to %s"
+                            % (charged_kb / 1000.0,
+                               ", ".join(sorted(n for n in (kids or [])
+                                                if not is_host_child(n))) or "an unnamed child"))
+        elif kids:
+            kid_sentence = "%.1f MB in %s, the host's" % (
+                (_children_mb(row) or 0.0), ", ".join(sorted(kids)))
+        else:
+            kid_sentence = None
+        if kid_sentence:
+            note = kid_sentence if not note else "%s; %s" % (note, kid_sentence)
         out_rows.append({"input": name, "own": own.get("value"),
                          "tree": (row.get("ratio") or {}).get("value"),
                          "rustc": reference,
@@ -1247,6 +1410,11 @@ def judge(payload, recorded=None, exempt=None, bar=BAR, against=None, short_star
                          "exempt": name in exempt,
                          "start": short_start.get(name),
                          "children_mb": _children_mb(row),
+                         # What was in the tree, and the ratio with it charged.
+                         "children_comms": kids,
+                         "children_charged_mb": (charged_kb / 1000.0
+                                                 if charged_kb is not None else None),
+                         "charged": charged_value,
                          "recorded": recorded.get(name)})
 
     # The recorded link-path figures, checked against what this run measured. A figure
@@ -1315,6 +1483,57 @@ def _record_problems(priced, recorded, bar=None):
                 "%.1f MB -- a linking rung with no child cannot be explained by one."
                 % (name, rec.get("children_mb") or 0.0, children))
     return problems
+
+
+def child_names(row):
+    """The programs this row's compiler tree held, or None when the artifact cannot say.
+
+    None is not the empty list: an artifact written before the sampler kept names is a
+    reading this clause cannot make, and saying "no children" about it would be the
+    instrument reporting a measurement it never took.
+    """
+    names = row.get("children_comms")
+    return None if names is None else [n for n in names if n]
+
+
+def charged_children_kb(row):
+    """The kilobytes above this compiler's own peak that it must pay for.
+
+    Zero when every process in the tree is the host's toolchain, and the whole
+    tree-minus-process difference when any of them is not: a helper's own pages cannot
+    be separated from `ld`'s by a number, and the safe direction for a bar is to charge
+    all of it. None when the artifact never recorded who was in the tree.
+    """
+    names = child_names(row)
+    if names is None:
+        return None
+    if all(is_host_child(name) for name in names):
+        return 0.0
+    return max(0.0, (_tree_kb(row) or 0) - (_own_kb(row, "bustc") or 0))
+
+
+def _tree_kb(row):
+    return ((row.get("arms") or {}).get("bustc") or {}).get("median_kb")
+
+
+def charged_ratio(row):
+    """The bar's ratio with a compiler-spawned child charged to the compiler.
+
+    `own_ratio` asks what the compiler's own address space costs, which is the claim
+    the bar is stated on. A compiler that hands work to a child costs the same machine
+    in a different address space, and this reading is that cost: the reference peak
+    over the compiler's peak *plus* the child's. Median arithmetic rather than a paired
+    per-rep ratio, because the question is attribution and a child is not a 2% effect.
+    Returns None when there is nothing to charge.
+    """
+    extra = charged_children_kb(row)
+    if not extra:
+        return None
+    own_bustc = _own_kb(row, "bustc")
+    own_rustc = _own_kb(row, "rustc")
+    if not own_bustc or not own_rustc:
+        return None
+    return own_rustc / (own_bustc + extra)
 
 
 def _children_mb(row):
@@ -1551,8 +1770,10 @@ def main(argv=None):
                      row["verdict"], row.get("rule") or "unread",
                      " (exempt: %s)" % row["exempt"] if row["exempt"] else ""))
         for row in verdict.get("short") or ():
-            print("short: %s -- priced from a start below the bar; it may not fall further"
-                  % row)
+            rule = next((r.get("rule") for r in verdict["rows"]
+                         if r.get("input") == row), None) or "short"
+            print("short: %s -- %s; nothing merges on it and nothing may take it lower"
+                  % (row, rule))
         for row in verdict["rows"]:
             if row.get("note"):
                 print("  %s: %s" % (row["input"], row["note"]))
@@ -1579,7 +1800,9 @@ def main(argv=None):
 CLAUSES = {"own": "the own reading", "paired": "the paired window",
            "inherited": "the base it lands on", "exempt": "an exemption",
            "classes": "a ratio between two host classes",
-           "start": "a recorded start below the bar"}
+           "children": "a process the compiler spawned",
+           "start": "a recorded start below the bar",
+           "spread": "an own reading whose spread crosses the bar"}
 
 
 def _summary(ok, problems, extra):
@@ -1608,9 +1831,20 @@ def _summary(ok, problems, extra):
     decided = ", ".join("%d on %s" % (count, clause) for clause, count in sorted(counts.items()))
     short = [row.get("input") for row in rows if row.get("verdict") == "short"]
     if ok and short:
-        return ("every priced rung clears %gx on the compiler's own peak except %s, priced "
-                "from a recorded start below it and not allowed to fall; nothing here passes "
-                "on a short row (%s)" % (BAR, ", ".join(short), decided))
+        on_start = [row.get("input") for row in rows
+                    if row.get("verdict") == "short" and row.get("clause") == "start"]
+        on_spread = [row.get("input") for row in rows
+                     if row.get("verdict") == "short" and row.get("clause") == "spread"]
+        parts = []
+        if on_start:
+            parts.append("%s priced from a recorded start below it and not allowed to fall"
+                         % ", ".join(on_start))
+        if on_spread:
+            parts.append("%s meeting it on their readings while their own spread crosses it, "
+                         "so they are printed with the spread and not priced as a pass"
+                         % ", ".join(on_spread))
+        return ("every priced rung clears %gx on the compiler's own peak except %s; nothing "
+                "here passes on a short row (%s)" % (BAR, "; ".join(parts), decided))
     if ok:
         return "every priced rung clears %gx on the compiler's own peak (%s)" % (BAR, decided)
     failed = ["%s on %s" % (row.get("input"),

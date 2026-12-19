@@ -1,0 +1,13 @@
+[package]
+name = "non_exhaustive_struct_pattern_across_crates_refused"
+version = "0.0.0"
+edition = "2024"
+
+[[bin]]
+name = "non_exhaustive_struct_pattern_across_crates_refused"
+path = "main.rs"
+
+[dependencies]
+helper = { path = "helper" }
+
+[workspace]
