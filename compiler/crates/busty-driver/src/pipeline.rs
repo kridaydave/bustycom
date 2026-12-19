@@ -4805,6 +4805,31 @@ Less,
 Equal,
 Greater,
 }
+// rustc's six predicates, each of which is the comparison its name asks for:
+// `is_le` is `!= Greater` rather than `Less || Equal` because that is the
+// comparison rustc's own body makes, and a program can tell the two apart only
+// through a type whose `PartialEq` disagrees with its orderings — which is
+// rustc's problem, not a shape this build answers differently.
+impl Ordering {
+pub fn is_eq(&self) -> bool {
+*self == Ordering::Equal
+}
+pub fn is_ne(&self) -> bool {
+*self != Ordering::Equal
+}
+pub fn is_lt(&self) -> bool {
+*self == Ordering::Less
+}
+pub fn is_le(&self) -> bool {
+*self != Ordering::Greater
+}
+pub fn is_gt(&self) -> bool {
+*self == Ordering::Greater
+}
+pub fn is_ge(&self) -> bool {
+*self != Ordering::Less
+}
+}
 /// rustc's `Reverse<T>`: a transparent newtype whose ordering is the
 /// **opposite** of its payload's, which is the whole of what it is for —
 /// `max_by_key(|x| Reverse(x.n))` is a minimum. Its comparisons are
