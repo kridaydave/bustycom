@@ -48,6 +48,14 @@ pub const RUSTC_META_VERSION: &str = "1.99.0";
 /// Our image's magic, version included: a v1 image and a v2 image are different
 /// formats, and a reader that guessed would decode one as the other.
 ///
+/// `BUSTYMETA15` is the first that can spell the floor's `Result<A, B>` in a
+/// signature (`Result<ok,err>`). `BUSTYMETA12` had no spelling for it, and a
+/// signature the writer cannot spell is a row the image does not carry: a
+/// dependency's `impl FromStr` reached a dependent as **no impl at all**, so
+/// `"4".parse()` silently resolved to the integer parse — a wrong answer, not a
+/// refusal. A v14 reader meets `Result<` in a type and answers
+/// [`MetaError::Record`], so the number is the difference between a version
+/// refusal and a rebuild, as every number before it.
 /// `BUSTYMETA14` adds a record kind — `reexport-crate`, the crate a `pub use
 /// quote;` or an `extern crate self as name;` binds — and that kind is why the
 /// version moved rather than the format growing quietly. The reader's dispatch
@@ -168,7 +176,7 @@ pub const RUSTC_META_VERSION: &str = "1.99.0";
 /// not what that image says. So a v3 image is refused by name ([`MetaError::Version`])
 /// and the driver turns that into "rebuild the dependency": the dependency is
 /// recompiled, and its new image carries the bodies.
-pub const MAGIC: &str = "BUSTYMETA14";
+pub const MAGIC: &str = "BUSTYMETA15";
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum MetaError {
@@ -202,6 +210,18 @@ pub enum MetaTy {
     Array { elem: Box<MetaTy>, len: u64 },
     Vec { elem: Box<MetaTy> },
     Option { elem: Box<MetaTy> },
+    /// `Result<T, E>`: the floor's enum, by its two arguments.
+    ///
+    /// It cannot be spelled as an [`MetaTy::Adt`] path, because a path carries no
+    /// arguments and a bare `Result` is a type that takes two — a dependent
+    /// reading one would either refuse it as missing generics or build the
+    /// template, whose layout is nothing like the instantiation's. It is the one
+    /// generic application this image names, and the reason is that a signature
+    /// cannot avoid it: `FromStr::from_str` returns `Result<Self, Self::Err>`, so
+    /// without this spelling every dependency's `impl FromStr` reaches a
+    /// dependent as no impl at all — and `"4".parse()` then silently resolved to
+    /// the *integer* parse, which is the wrong answer rather than a refusal.
+    Result { ok: Box<MetaTy>, err: Box<MetaTy> },
     /// A struct or enum of the crate that wrote the image, by its public path.
     Adt(String),
     /// A type the image cannot name, carried as the layout it has.
@@ -258,6 +278,7 @@ impl MetaTy {
             MetaTy::Array { elem, len } => format!("[{};{len}]", elem.encode()),
             MetaTy::Vec { elem } => format!("Vec<{}>", elem.encode()),
             MetaTy::Option { elem } => format!("Option<{}>", elem.encode()),
+            MetaTy::Result { ok, err } => format!("Result<{},{}>", ok.encode(), err.encode()),
             MetaTy::Adt(path) => path.clone(),
             MetaTy::Opaque { size, align } => format!("opaque:{size}/{align}"),
             MetaTy::Param(at) => format!("param:{at}"),
@@ -273,6 +294,53 @@ impl MetaTy {
     pub fn decode(text: &str) -> Option<MetaTy> {
         decode_ty(text.trim())
     }
+}
+
+/// One record's comma-separated type list, split at the **top level**: a
+/// `Result<A,B>` in a parameter list writes a comma of its own, and splitting on
+/// every comma turned `Result<u8,String>` into two types neither of which exists.
+fn decode_ty_list(text: &str) -> Option<Vec<MetaTy>> {
+    let mut out = Vec::new();
+    for piece in split_top_level(text, ',')? {
+        out.push(decode_ty(piece)?);
+    }
+    Some(out)
+}
+
+/// The two arguments of a `Result<A,B>`, split at the one comma between them.
+fn split_ty_pair(text: &str) -> Option<(&str, &str)> {
+    let pieces = split_top_level(text, ',')?;
+    match pieces.as_slice() {
+        [ok, err] => Some((ok, err)),
+        _ => None,
+    }
+}
+
+/// Split `text` on `separator` wherever the brackets are balanced. `None` is a
+/// text whose brackets do not close, which no spelling of ours writes.
+fn split_top_level(text: &str, separator: char) -> Option<Vec<&str>> {
+    let mut out = Vec::new();
+    let mut depth = 0i32;
+    let mut start = 0;
+    for (at, ch) in text.char_indices() {
+        match ch {
+            '<' | '[' | '(' => depth += 1,
+            '>' | ']' | ')' => depth -= 1,
+            _ if ch == separator && depth == 0 => {
+                out.push(&text[start..at]);
+                start = at + ch.len_utf8();
+            }
+            _ => {}
+        }
+        if depth < 0 {
+            return None;
+        }
+    }
+    if depth != 0 {
+        return None;
+    }
+    out.push(&text[start..]);
+    Some(out)
 }
 
 fn decode_ty(text: &str) -> Option<MetaTy> {
@@ -318,6 +386,10 @@ fn decode_ty(text: &str) -> Option<MetaTy> {
             }
             if let Some(inner) = text.strip_prefix("Option<").and_then(|t| t.strip_suffix('>')) {
                 return Some(MetaTy::Option { elem: Box::new(decode_ty(inner)?) });
+            }
+            if let Some(inner) = text.strip_prefix("Result<").and_then(|t| t.strip_suffix('>')) {
+                let (ok, err) = split_ty_pair(inner)?;
+                return Some(MetaTy::Result { ok: Box::new(decode_ty(ok)?), err: Box::new(decode_ty(err)?) });
             }
             // An ADT path: `a::B` or a bare `B` for a crate-root type. A token
             // with no `::` and no shape above is still a path — the writer only
@@ -1422,10 +1494,7 @@ pub fn read_meta(bytes: &[u8]) -> Result<MetaIndex, MetaError> {
                 let ret = parts.next().ok_or_else(|| MetaError::Record(line.to_owned()))?;
                 let params = match params.is_empty() {
                     true => Vec::new(),
-                    false => params
-                        .split(',')
-                        .map(|param| MetaTy::decode(param).ok_or_else(|| MetaError::Record(line.to_owned())))
-                        .collect::<Result<Vec<_>, _>>()?,
+                    false => decode_ty_list(params).ok_or_else(|| MetaError::Record(line.to_owned()))?,
                 };
                 index.fns.push(MetaFn {
                     path: path.to_owned(),
@@ -1444,10 +1513,7 @@ pub fn read_meta(bytes: &[u8]) -> Result<MetaIndex, MetaError> {
                 let ret = parts.next().ok_or_else(|| MetaError::Record(line.to_owned()))?;
                 let params = match params.is_empty() {
                     true => Vec::new(),
-                    false => params
-                        .split(',')
-                        .map(|param| MetaTy::decode(param).ok_or_else(|| MetaError::Record(line.to_owned())))
-                        .collect::<Result<Vec<_>, _>>()?,
+                    false => decode_ty_list(params).ok_or_else(|| MetaError::Record(line.to_owned()))?,
                 };
                 index.methods.push(MetaMethod {
                     ty: ty.to_owned(),
@@ -1514,10 +1580,7 @@ pub fn read_meta(bytes: &[u8]) -> Result<MetaIndex, MetaError> {
                 let ret = parts.next().ok_or_else(|| MetaError::Record(line.to_owned()))?;
                 let params = match params.is_empty() {
                     true => Vec::new(),
-                    false => params
-                        .split(',')
-                        .map(|param| MetaTy::decode(param).ok_or_else(|| MetaError::Record(line.to_owned())))
-                        .collect::<Result<Vec<_>, _>>()?,
+                    false => decode_ty_list(params).ok_or_else(|| MetaError::Record(line.to_owned()))?,
                 };
                 index.trait_methods.push(MetaTraitMethod {
                     impl_ix,

@@ -16,7 +16,7 @@ repository's own plans compile a tier this way already (`costs-10x`'s `10k/rlib`
 case is this argv), so the peak measured here is of the same work the published
 rustc peaks describe.
 
-Inputs come in three classes:
+Inputs come in four classes:
 
   bin       a tiny `fn main()` compiled as `--crate-type bin`, so the link path
             is measured: both arms spawn the system linker (`cc`), and the row
@@ -33,6 +33,14 @@ Inputs come in three classes:
             arithmetic. It exists because a compiler that refuses an input has
             no peak to report, and the ratio has to be shown to hold or move with
             scale on inputs both compilers actually accept.
+  crate     a real crate from crates.io at its own size, compiled as a library
+            with the argv its own manifest names. It exists because the claim is
+            about real crates, and no generated rung is one: a crate is what a
+            reader builds, and a crate's peak includes whatever its source does
+            that a fixture's does not (one enormous const table, in the case this
+            class was added for). The sources are copied out of the corpus tree
+            into the sweep's own directory, so a compile can never leave an
+            object beside a pinned case.
 
 Per arm and rep:
 
@@ -82,6 +90,18 @@ is what the compiler costs. `ten_x` reads the own basis, because the bar this re
 stands on is a compiler bar; `tree_ten_x` carries the whole-tree verdict beside it, so a
 `bin` rung's link-path floor is stated rather than folded into a number it does not
 belong in. On a lib rung the two agree by construction: nothing is spawned.
+
+A ratio has two members and this file names both. The denominator is the reference
+compiler, and two of them matter: `rustc 1.96.1`, the graded class's pin, is the bar's
+canonical denominator and is what `ratio` and `own_ratio` are taken against; the
+toolchain `--gate` runs is published beside it as `alt` on every row (`--rustc` and
+`--rustc-alt`, both resolved to an absolute path, both recorded with their `-vV` and
+their md5). The two are worth up to 15% of a ratio at the larger rungs, so a row that
+names one number has not said which compiler it beat. The alt arm is a second
+*reference*, measured in the same rounds as the canonical arms and paired against the
+same `bustc` series: it never replaces the canonical reading, and when it does not
+resolve or does not measure the row says `refused` there and stands on its own. It
+costs one extra rustc run per rep -- `bustc` is unchanged.
 
 A ratio is only reported when it clears the instrument's noise. The floor is the
 larger of the two arms' run-to-run spread (1.4826 x MAD, the statistic
@@ -150,6 +170,7 @@ is missing -- nothing measured.
   ./scripts/head_to_head.py --bustc compiler/target/release/bustc --tiers 10k,100k --text
   ./scripts/head_to_head.py --bustc compiler/target/release/bustc --portable 2k,20k --reps 5
   ./scripts/head_to_head.py --bustc compiler/target/release/bustc --bins hello --tiers 10k
+  ./scripts/head_to_head.py --bustc compiler/target/release/bustc --crates unicode-ident --text
   ./scripts/head_to_head.py --bustc compiler/target/debug/bustc --tiers 10k
 
 `--bustc` is required and there is no default. It used to default to the debug build,
@@ -160,10 +181,12 @@ says `pass --bustc` cannot.
 """
 
 import argparse
+import glob
 import hashlib
 import json
 import os
 import re
+import shutil
 import signal
 import statistics
 import sys
@@ -187,6 +210,25 @@ COMPILER_DIR = os.path.join(ROOT, "compiler")
 DEFAULT_TIERS = "10k,100k"
 DEFAULT_PORTABLE = "2k,20k"
 DEFAULT_BINS = ""
+# The crate rungs: a real crate, at its own size, in the subset it was published
+# in. `unicode-ident` is the smallest crate in `fixtures/distance-tree` that both
+# compilers build today, and it is 976 lines of real code with one enormous const
+# table -- the shape no generated rung has, and the one a real crate's peak is
+# made of. Its sources are the corpus case's own copy
+# (`conformance/corpus/crate/real_crate_dependency`), pinned byte for byte from
+# crates.io; a rung compiled from a different copy would be a different crate.
+DEFAULT_CRATES = "unicode-ident"
+CRATE_SOURCES = {
+    "unicode-ident": {
+        "dir": os.path.join(ROOT, "conformance", "corpus", "crate",
+                            "real_crate_dependency", "unicode-ident"),
+        "version": "1.0.27",
+        # The crate's own manifest: `[package] edition = "2021"`, `[lib] name =
+        # "unicode_ident"`, `path = "src/lib.rs"`.
+        "edition": "2021",
+        "crate_name": "unicode_ident",
+    },
+}
 # The binary rungs this script knows by name. `hello` is the smallest program the
 # link path can be measured on: one call, one relocatable, one linker run.
 # `workload` is the other entry point in `bench/`: a hot loop and a `println!`, so
@@ -198,6 +240,17 @@ BIN_SOURCES = {
 }
 # The bar: bustc at a tenth of rustc's peak on the same input.
 BAR = 10.0
+# The bar's denominator, and the one published beside it. `rustc 1.96.1` is the graded
+# class's pin (`compiler/rust-toolchain.toml`), and it is the compiler the record's
+# published rows were taken on; `rustc 1.100.1` is what `--gate` requires first on
+# `PATH`. At 444k lines the same physical row reads 9.209x on the first and 8.977x on
+# the second (BUST-857), so which one a ratio is a multiple of is not a footnote: a
+# row that names one number has not said which compiler it beat.
+DEFAULT_RUSTC = "1.96.1"
+DEFAULT_RUSTC_ALT = "1.100.1"
+# A rustup channel name: `1.96.1`, `1.96.1-x86_64-unknown-linux-gnu`, `nightly-2026-01-01`.
+RUSTC_SPEC = re.compile(r"^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z._\-]+)?$")
+RUSTC_VERSION = re.compile(r"^rustc (\d+\.\d+\.\d+)", re.MULTILINE)
 # 10 ms, the interval every tree series in this repository is sampled at.
 # 1 ms, because the page basis depends on catching the resident peak: at 2 ms the
 # frozen read still misses rustc's top ~7 MB (69-74 MB sampled against a `VmHWM` of 78-80)
@@ -306,6 +359,22 @@ pub fn run{n}(x: u64) -> u64 {{
 # crate on its rung by choosing how many items to write.
 ITEM_LINES = PORTABLE_ITEM.count("\n") - 2
 MODULE_ITEMS = 8
+# The crate root joins its modules with `^` in one expression, so the join's depth
+# is the module count -- and `compiler/crates/busty-syntax/src/lib.rs` refuses an
+# expression nested past `MAX_EXPR_DEPTH` (256) with `BUSTY002`. A 100k rung is 321
+# modules and was refused for exactly that reason, which is why nothing above 20k
+# had ever been measured. Above this many modules the same join is written as one
+# statement per module: same arithmetic, same order, same items, no nesting.
+#
+# The two forms are not the same shape and the difference is measured, so a row
+# records which one it was taken on (`join`). On the release build, bustc's own
+# page peak: 64 modules 13,088 vs 12,268 kB, 129 modules 19,856 vs 18,588, 225
+# modules 30,092 vs 28,356 -- about 5.7 kB of stack per joined module plus a fixed
+# ~0.5 MB. That is also the reason the cap exists and cannot simply be raised: the
+# recursion the chain costs is the stack the compiler would overflow. The two rungs
+# the bar is stated on (2k, 20k) are far under the cap and keep the chain byte for
+# byte.
+CHAIN_MAX_TERMS = 256
 
 
 def portable_crate(dest, lines, seed=20261209):
@@ -313,7 +382,9 @@ def portable_crate(dest, lines, seed=20261209):
 
     Every item is a distinct body at a distinct constant, so the count is work
     the compiler must lower, type-check and emit rather than repetition it can
-    fold; the bytes are the same on every run.
+    fold; the bytes are the same on every run. The result carries `join`, the form
+    the crate root uses to reach every module, because that form is a property of
+    the rung (see `CHAIN_MAX_TERMS`).
     """
     items = max(1, int(lines) // ITEM_LINES)
     modules = max(1, (items + MODULE_ITEMS - 1) // MODULE_ITEMS)
@@ -334,7 +405,15 @@ def portable_crate(dest, lines, seed=20261209):
     # One root function reaching into every module, so the crate root is not a
     # file with nothing to compile.
     calls = " ^ ".join("m%d::run%d(%du64)" % (m, m * MODULE_ITEMS, m + 1) for m in range(modules))
-    root += ["", "pub fn entry() -> u64 {", "    %s" % calls, "}"]
+    if modules <= CHAIN_MAX_TERMS:
+        root += ["", "pub fn entry() -> u64 {", "    %s" % calls, "}"]
+        join = "chain"
+    else:
+        body = ["    let mut acc = 0u64;"]
+        body += ["    acc = acc ^ m%d::run%d(%du64);" % (m, m * MODULE_ITEMS, m + 1)
+                 for m in range(modules)]
+        root += ["", "pub fn entry() -> u64 {"] + body + ["    acc", "}"]
+        join = "statements"
     with open(os.path.join(dest, "src", "lib.rs"), "w") as f:
         f.write("\n".join(root) + "\n")
     total = 0
@@ -343,7 +422,7 @@ def portable_crate(dest, lines, seed=20261209):
             if fn.endswith(".rs"):
                 with open(os.path.join(dp, fn)) as f:
                     total += len(f.readlines())
-    return {"dir": dest, "lines": total, "items": items, "modules": modules}
+    return {"dir": dest, "lines": total, "items": items, "modules": modules, "join": join}
 
 
 def _source_files(directory):
@@ -442,8 +521,183 @@ def portable_inputs(specs, out_dir):
         out.append({"name": "portable:%s" % spec, "kind": "portable", "label": spec,
                     "lines": gen["lines"], "files": len(_source_files(dest)), "dir": dest,
                     "path": os.path.join(dest, "src", "lib.rs"),
-                    "sha256": _fingerprint(dest), "edition": "2024"})
+                    "sha256": _fingerprint(dest), "edition": "2024", "join": gen["join"]})
     return out
+
+
+def crate_inputs(specs, out_dir):
+    """A real crate at its own size, compiled from a copy of its pinned sources.
+
+    The copy is not a formality: `bustc` compiling a source beside a corpus case
+    leaves a `busty_out.objN/` directory there, which is gitignored (so the tree
+    looks clean) and which the next `conformance.py --gate` refuses the whole run
+    over with `cannot be read as UTF-8 source`. A graded rung must not be able to
+    poison the corpus it was cut from, so the rung compiles a copy inside the
+    sweep's own directory and the pinned sources are only ever read.
+    """
+    out = []
+    for spec in specs:
+        known = CRATE_SOURCES.get(spec)
+        if not known:
+            raise SystemExit("busty: no known crate %r (known: %s)"
+                             % (spec, ", ".join(sorted(CRATE_SOURCES))))
+        source = os.path.join(known["dir"], "src")
+        files = _source_files(source)
+        if not files:
+            raise SystemExit("busty: %s holds no source at %s" % (spec, source))
+        dest = os.path.join(out_dir, "crates", spec)
+        if os.path.isdir(dest):
+            shutil.rmtree(dest)
+        shutil.copytree(source, os.path.join(dest, "src"))
+        lines = 0
+        for path in files:
+            with open(path) as f:
+                lines += len(f.readlines())
+        out.append({"name": "crate:%s" % spec, "kind": "crate", "label": spec,
+                    "version": known["version"], "lines": lines,
+                    "files": len(files), "dir": dest,
+                    "path": os.path.join(dest, "src", "lib.rs"),
+                    "sha256": _fingerprint(source), "edition": known["edition"],
+                    "crate_name": known["crate_name"]})
+    return out
+
+
+# --- the reference compilers -------------------------------------------------
+
+
+def _toolchain_dirs():
+    """Every directory rustup may have put a toolchain in, most specific first."""
+    roots = []
+    for env in ("RUSTUP_HOME",):
+        value = os.environ.get(env)
+        if value:
+            roots.append(os.path.join(value, "toolchains"))
+    roots.append(os.path.expanduser("~/.rustup/toolchains"))
+    cargo = os.environ.get("CARGO_HOME") or os.path.expanduser("~/.cargo")
+    roots.append(os.path.join(os.path.dirname(cargo), "rustup", "toolchains"))
+    roots.append("/usr/local/rustup/toolchains")
+    return roots
+
+
+def _toolchain_binary(spec):
+    """`<toolchain>/bin/rustc` for an installed toolchain `spec`, or None."""
+    for root in _toolchain_dirs():
+        for candidate in sorted(glob.glob(os.path.join(root, spec + "*", "bin", "rustc"))):
+            if os.path.isfile(candidate):
+                return candidate
+    return None
+
+
+def _rustc_identity(path, cwd=None):
+    """What the binary at `path` says it is: `-vV`, its version, its sysroot, its md5."""
+    cwd = cwd or (COMPILER_DIR if os.path.isdir(COMPILER_DIR) else ROOT)
+    rec = ex.run([path, "-vV"], cwd=cwd, timeout=60, capture_head=4096)
+    vV = (rec.get("stdout_head") or "").strip()
+    match = RUSTC_VERSION.search(vV)
+    sysroot = ex.run([path, "--print", "sysroot"], cwd=cwd, timeout=60, capture_head=4096)
+    return {"exit": rec.get("exit"),
+            "vV": vV or None,
+            "version": match.group(1) if match else None,
+            "sysroot": ((sysroot.get("stdout_head") or "").strip()
+                        if sysroot.get("exit") == 0 else None),
+            "md5": _md5_file(path)}
+
+
+def resolve_rustc(spec, cwd=None):
+    """The one binary `spec` names, by absolute path, with the identity it reports.
+
+    `spec` is a path, a rustup channel (`1.96.1`), or a name on `PATH` (`rustc`). A
+    channel is resolved through rustup first and then through the toolchain
+    directories, and the first two words of the rule are that **nothing is ever
+    substituted**: a channel that is not installed, or a path whose `-vV` gives a
+    different version than the one asked for, comes back with `resolved: False` and
+    the sentence saying so. A ratio is a claim about one binary, and a resolver that
+    quietly handed back the default toolchain would make every row's denominator a
+    guess.
+
+    The arms run with `cwd=compiler/`, where `rust-toolchain.toml` pins the rustc the
+    proc-macro host speaks, so a bare `rustc` is resolved through rustup in that
+    directory -- the same toolchain the arm will run, not one a caller's directory
+    happens to select.
+    """
+    cwd = cwd or (COMPILER_DIR if os.path.isdir(COMPILER_DIR) else ROOT)
+    out = {"spec": spec, "path": None, "resolved": False, "vV": None, "version": None,
+           "md5": None, "sysroot": None, "refused": None}
+    if not spec:
+        out["refused"] = "no compiler named"
+        return out
+    expanded = os.path.expanduser(spec)
+    path = None
+    if os.sep in expanded or os.path.isfile(expanded):
+        candidate = os.path.abspath(expanded)
+        if os.path.isfile(candidate):
+            path = candidate
+        else:
+            out["refused"] = "no file at `%s`" % candidate
+            return out
+    elif RUSTC_SPEC.match(spec):
+        rec = ex.run(["rustup", "which", "rustc", "--toolchain", spec], cwd=cwd,
+                     timeout=120, capture_head=4096)
+        got = (rec.get("stdout_head") or "").strip()
+        if rec.get("exit") == 0 and got and os.path.isfile(got):
+            path = got
+        else:
+            path = _toolchain_binary(spec)
+        if not path:
+            # Last, and still not a substitution: a `rustc` on `PATH` is offered, and the
+            # check below refuses it if its own `-vV` names another version. A runner whose
+            # record toolchain is the ambient one (what `--gate` needs first on `PATH`) is
+            # resolved here; a rustup shim is resolved to the binary it dispatches to.
+            found = shutil.which("rustc")
+            if found:
+                rec = ex.run(["rustup", "which", "rustc"], cwd=cwd, timeout=120,
+                             capture_head=4096)
+                got = (rec.get("stdout_head") or "").strip()
+                path = got if rec.get("exit") == 0 and got and os.path.isfile(got) \
+                    else os.path.abspath(found)
+    else:
+        found = shutil.which(spec)
+        if found:
+            rec = ex.run(["rustup", "which", "rustc"], cwd=cwd, timeout=120, capture_head=4096)
+            got = (rec.get("stdout_head") or "").strip()
+            path = got if rec.get("exit") == 0 and got and os.path.isfile(got) \
+                else os.path.abspath(found)
+    if not path:
+        out["refused"] = ("`rustc %s` is not installed: no rustup toolchain answers to it and "
+                          "no `bin/rustc` is on this host under that name. Install it "
+                          "(`rustup toolchain install %s`) or name a path with the flag"
+                          % (spec, spec)) if RUSTC_SPEC.match(spec) else \
+            "`%s` is not a path and no program by that name is on `PATH`" % spec
+        return out
+    ident = _rustc_identity(path, cwd)
+    out.update({k: ident[k] for k in ("vV", "version", "md5", "sysroot")})
+    out["path"] = path
+    if not ident["vV"]:
+        out["refused"] = "`%s -vV` printed nothing, so it is not a compiler" % path
+    elif RUSTC_SPEC.match(spec) and ident["version"] and not spec.startswith(ident["version"]):
+        out["refused"] = ("`%s` is rustc %s, not the %s it was asked for"
+                          % (path, ident["version"], spec))
+    if out["refused"]:
+        # A refused reference carries no identity: a reader who saw an md5 here could take
+        # the wrong binary for the row's denominator. The sentence names what was found.
+        out.update({"path": None, "vV": None, "version": None, "md5": None, "sysroot": None})
+        return out
+    out["resolved"] = True
+    return out
+
+
+def reference_name(ref):
+    """`rustc 1.96.1` for a resolved reference, and None when it named nothing."""
+    if not ref:
+        return None
+    version = ref.get("version") or None
+    if not version:
+        match = RUSTC_VERSION.search(ref.get("vV") or "")
+        version = match.group(1) if match else None
+    if version:
+        return "rustc %s" % version
+    first = (ref.get("vV") or "").strip().splitlines()
+    return first[0].strip() if first else None
 
 
 # --- measurement ------------------------------------------------------------
@@ -452,7 +706,7 @@ def portable_inputs(specs, out_dir):
 def argv_for(compiler, entry, out_path):
     """The one command line both arms are given, and the one `costs-10x` uses."""
     return [compiler, "--edition", entry["edition"], "--crate-name",
-            entry["name"].replace(":", "_"),
+            entry.get("crate_name") or entry["name"].replace(":", "_"),
             "--crate-type", entry.get("crate_type", "lib"),
             entry["path"], "-o", out_path]
 
@@ -573,40 +827,59 @@ def _run_arm(compiler, entry, index, out_dir, timeout):
     }
 
 
-def sweep(entry, rustc, bustc, reps, warmup, out_dir, timeout, budget, deadline):
+def sweep(entry, rustc, bustc, reps, warmup, out_dir, timeout, budget, deadline, alt=None):
     """Interleave the two arms over `warmup + reps` rounds, order alternating.
 
-    Returns (rustc_runs, bustc_runs, outcome) where outcome is "measured",
+    Returns (rustc_runs, bustc_runs, alt_runs, outcome) where outcome is "measured",
     "refused", "timeout", "failed" or "budget". A wall this harness imposed is
     "timeout" and never "refused": the compiler said nothing because it was still
     compiling, which is the opposite of having refused the input.
+
+    `alt` is a second reference compiler, and it is measured in the **same rounds** as
+    the two canonical arms, so its series is paired rep i to rep i with the `bustc`
+    series the canonical ratio already reads -- one interleaving, one rep count, one
+    session. It is a second *reference* and not a second `bustc` sweep: `bustc` runs
+    once per round as it always did, and the added cost is one more reference run per
+    rep. A reference that stops is recorded and never stops the sweep: it answers a
+    second question about the row, and a compiler that would not start cannot unsay
+    the first answer.
     """
     os.makedirs(os.path.join(out_dir, "rustc"), exist_ok=True)
     os.makedirs(os.path.join(out_dir, "bustc"), exist_ok=True)
-    r_runs, b_runs = [], []
+    if alt:
+        os.makedirs(os.path.join(out_dir, "alt"), exist_ok=True)
+    r_runs, b_runs, a_runs = [], [], []
+    alt_stopped = False
     for i in range(warmup + reps):
         if budget and time.time() > deadline:
-            return r_runs, b_runs, "budget"
+            return r_runs, b_runs, a_runs, "budget"
         order = [(rustc, r_runs, "rustc"), (bustc, b_runs, "bustc")]
+        if alt and not alt_stopped:
+            order.append((alt, a_runs, "alt"))
         if i % 2:
             order.reverse()
         for compiler, runs, name in order:
             rec = _run_arm(compiler, entry, i, os.path.join(out_dir, name), timeout)
             rec["warm"] = i < warmup
             runs.append(rec)
+            if name == "alt":
+                # Kept out of the canonical arms' failure path on purpose: a second
+                # reference that would not run says so on the row and leaves it alone.
+                alt_stopped = bool(rec["timed_out"] or rec["exit"] != 0)
+                continue
             if rec["timed_out"]:
                 # This harness killed it at the input wall. The row says so, with
                 # the wall and the peak it had reached; calling that "refused"
                 # made a compiler that was still working look like one that died
                 # silently, which is the reading the 100k tier once produced.
-                return r_runs, b_runs, ("failed" if name == "rustc" else "timeout")
+                return r_runs, b_runs, a_runs, ("failed" if name == "rustc" else "timeout")
             if rec["exit"] != 0:
                 # An input rustc refuses is a broken fixture, not a measurement.
                 # A bustc refusal is the answer for this rung: keep going to the
                 # next input rather than spending more reps on a compiler that
                 # has already said no.
-                return r_runs, b_runs, ("failed" if name == "rustc" else "refused")
-    return r_runs, b_runs, "measured"
+                return r_runs, b_runs, a_runs, ("failed" if name == "rustc" else "refused")
+    return r_runs, b_runs, a_runs, "measured"
 
 
 def status_of(outcome):
@@ -989,17 +1262,23 @@ def _aa_affordable(row):
 
 
 def measure(entries, bustc, reps, warmup, out_dir, timeout, budget, deadline,
-            attribute=False, rustc="rustc", aa=False):
+            attribute=False, rustc="rustc", aa=False, alt=None):
     rows = []
     for entry in entries:
         sub = os.path.join(out_dir, "runs", entry["name"].replace(":", "-"))
-        r_runs, b_runs, outcome = sweep(entry, rustc, bustc, reps, warmup, sub, timeout,
-                                       budget, deadline)
+        r_runs, b_runs, a_runs, outcome = sweep(entry, rustc, bustc, reps, warmup, sub, timeout,
+                                               budget, deadline,
+                                               alt=(alt or {}).get("path"))
         row = {
             "input": entry["name"], "kind": entry["kind"], "label": entry["label"],
             "lines": entry["lines"], "files": entry["files"], "source_sha256": entry["sha256"],
             "crate_type": entry.get("crate_type", "lib"),
             "children": bool(entry.get("children")),
+            # How the crate root reaches its modules (`chain` / `statements`), and the
+            # published version of a real crate. Both are properties of the rung, not
+            # of the measurement, and a row that omits them is a row two shapes could
+            # be read out of.
+            "join": entry.get("join"), "version": entry.get("version"),
             "dir": entry["dir"],
             "argv": argv_for("<compiler>", entry, "<out>" + _out_suffix(entry)),
             "status": status_of(outcome),
@@ -1059,6 +1338,8 @@ def measure(entries, bustc, reps, warmup, out_dir, timeout, budget, deadline,
         else:
             row["ratio"] = None
             row["ten_x"] = "unmeasurable"
+        if alt is not None:
+            row["alt"] = alt_reading(a_runs, row, alt)
         rows.append(row)
         if aa and row["status"] == "measured" and _aa_affordable(row):
             row["aa"] = self_control(entry, bustc, reps, warmup,
@@ -1066,6 +1347,65 @@ def measure(entries, bustc, reps, warmup, out_dir, timeout, budget, deadline,
         if outcome == "budget":
             break
     return rows
+
+
+def alt_reading(runs, row, reference):
+    """The same rung against the second reference compiler, named and never substituted.
+
+    The canonical `ratio` and `own_ratio` stay exactly where they were -- every reader
+    of a row (`check_bar`, `pr_memory_comment`, the scaling fit, the verdict) keeps its
+    meaning -- and this block rides beside them so a reader can see what the denominator
+    is worth. It records the reference's own `-vV` and md5, its arm, and the two ratios
+    paired against the **canonical** `bustc` series, which is what makes them
+    comparable with the canonical figures.
+
+    Three ways it has no number, and each says which: the reference did not resolve, the
+    row did not measure against the canonical one (so there is no `bustc` series to pair
+    with), or the alt arm ran and did not produce two measured reps. None of them touch
+    the row: a second reference that would not start cannot unsay a measurement taken
+    against the first.
+    """
+    ref = {k: reference.get(k) for k in ("spec", "path", "version", "vV", "md5", "sysroot")}
+    out = {"reference": ref, "ratio": None, "own_ratio": None}
+    if not reference.get("resolved") or not reference.get("path"):
+        out["refused"] = (reference.get("refused")
+                          or "the second reference compiler did not resolve")
+        return out
+    if row.get("status") != "measured":
+        out["refused"] = ("the row did not measure against the canonical reference, so there "
+                          "is no `bustc` series to pair this one with")
+        return out
+    stopped = [r for r in runs if r.get("timed_out") or r.get("exit") not in (0, None)]
+    measured = [r for r in runs if not r.get("warm")]
+    if stopped or len(measured) < 2:
+        stop = refusal_of(runs) if stopped else {}
+        out["refused"] = (stop.get("first_error") or stop.get("signal")
+                          or "%s produced %d measured rep(s); a paired ratio needs two"
+                          % (reference_name(reference) or "the alt reference", len(measured)))
+        out["exit"] = stop.get("exit")
+        return out
+    arm = _arm_summary(runs)
+    out["arms"] = {"rustc": arm}
+    arms = {"rustc": arm, "bustc": row["arms"]["bustc"]}
+    out["ratio"] = _ratio_if_measured(arms, row.get("basis") or "tree")
+    out["own_ratio"] = _ratio_if_measured(arms, "page")
+    out["own_ratio_hwm"] = _ratio_if_measured(arms, "process")
+    out["ten_x"] = _bar(out["own_ratio"])
+    return out
+
+
+def _ratio_if_measured(arms, basis):
+    """A ratio over one basis, or None when an arm has no series for it.
+
+    The two arms' summaries are built by the sweep and carry every basis; a row built by
+    hand (a test, a merged artifact) may carry one. A basis with no series is a reading
+    this row does not have, which is None and a missing column, never a KeyError.
+    """
+    key = {"tree": "tree_peak_kb", "process": "process_peak_kb",
+           "page": "process_rss_observed"}[basis]
+    if not all(arms[arm].get(key) for arm in ("rustc", "bustc")):
+        return None
+    return ratio_of(*_peaks(arms, basis))
 
 
 def _bar(ratio):
@@ -1163,6 +1503,11 @@ def _measured_rungs(rows):
     kept = []
     for row in rows:
         if row["status"] != "measured":
+            continue
+        if row.get("kind") == "crate":
+            # A real crate is one crate at its own size, not a point on a generated
+            # ladder: it carries whatever its own source does, and a fit through it and
+            # a fixture would be a slope between two shapes. It is a row, not a rung.
             continue
         arms = row["arms"]
         if not (arms["rustc"].get("median_kb") and arms["bustc"].get("median_kb")):
@@ -1589,16 +1934,31 @@ def render(payload):
                         ((payload.get("rustc") or {}).get("vV") or "an unrecorded rustc")
                         .splitlines()[0].strip() if (payload.get("rustc") or {}).get("vV")
                         else "an unrecorded rustc"))
+    # A ratio is a claim against one binary. The bar's denominator is the graded pin, and
+    # the gate toolchain's reading of the same row is worth up to 15% of it at the larger
+    # rungs -- so both are named here, with the versions on their faces.
+    reference = payload.get("reference") or {}
+    canon_ref, alt_ref = reference.get("canonical") or {}, reference.get("alt") or {}
+    canon_name = reference_name(canon_ref) or reference_name(payload.get("rustc")) or "rustc"
+    # Named from the binary that was resolved, never from the default: a sweep that ran
+    # another gate toolchain, or asked for none, must not be labelled with this one.
+    alt_name = reference_name(alt_ref) or "the gate toolchain"
+    if reference or alt_ref:
+        lines.append("the bar's denominator is **%s** (the graded pin); **%s** is published "
+                     "beside every ratio as the gate toolchain's reading of the same row, and "
+                     "measures one reference arm per rep more than the canonical sweep."
+                     % (canon_name, alt_name))
     lines.append("")
     # The cells a reader judges must be the quantity the ratio beside them was taken
     # from. This header used to say `rustc peak | bustc peak` while both cells carried
     # the whole-tree median, so an own ratio sat beside two tree numbers and a bystander
     # deciding whether a row straddled the bar read a range that did not bracket the
     # figure next to it. Both bases are printed now, each under its own name.
-    lines.append("| input | lines | rustc own (page, VmHWM) | bustc own (page, VmHWM) | ratio (own) "
-                 "| spread of paired ratios | bustc text blocks, faults | tree ratio "
-                 "| tree rustc, bustc | status |")
-    lines.append("|---|---:|---:|---:|---:|---|---:|---:|---:|---|")
+    lines.append("| input | lines | rustc own (page, VmHWM) | bustc own (page, VmHWM) "
+                 "| ratio (own), %s | spread of paired ratios | bustc text blocks, faults "
+                 "| tree ratio | tree rustc, bustc | status | ratio (own), %s |"
+                 % (canon_name, alt_name))
+    lines.append("|---|---:|---:|---:|---:|---|---:|---:|---:|---|---:|")
     for row in rows:
         own_basis = row.get("own_ratio") is not None
         rustc_arm, bustc_arm = row["arms"]["rustc"], row["arms"]["bustc"]
@@ -1626,7 +1986,7 @@ def render(payload):
         elif ratio is None:
             status = "unmeasured"
         tree_cells = "%s, %s" % ("-" if not rt else "%.1f MB" % rt, "-" if not bt else "%.1f MB" % bt)
-        lines.append("| %s | %d | %s | %s | %s | %s | %s | %s | %s | %s |"
+        lines.append("| %s | %d | %s | %s | %s | %s | %s | %s | %s | %s | %s |"
                      % (row["input"], row["lines"],
                         "-" if rr is None else (rr if isinstance(rr, str) else "%.1f MB" % rr),
                         "-" if bb is None else (bb if isinstance(bb, str) else "%.1f MB" % bb),
@@ -1635,7 +1995,8 @@ def render(payload):
                         _blocks_cell(bustc_arm) if not partial else "-",
                         "-" if not tree else "%.2fx" % tree,
                         tree_cells,
-                        status))
+                        status,
+                        _alt_cell(row)))
     lines.extend(_scaling_lines(payload))
     lines.extend(_aa_lines(payload))
     lines.append("")
@@ -1647,6 +2008,17 @@ def render(payload):
         lines.append("**error** %s" % payload["error"])
     lines.append("")
     return "\n".join(lines)
+
+
+def _alt_cell(row):
+    """The same row against the gate toolchain, or why that reading is not there."""
+    alt = row.get("alt")
+    if alt is None:
+        return "-"
+    ratio = (alt.get("own_ratio") or {}).get("value")
+    if ratio is None:
+        return "refused" if alt.get("refused") else "-"
+    return "**%.2fx**" % ratio if (alt.get("own_ratio") or {}).get("claimable") else "%.2fx" % ratio
 
 
 def _blocks_cell(arm):
@@ -1718,17 +2090,24 @@ def _text(payload):
         rr, bb = row["arms"]["rustc"], row["arms"]["bustc"]
         own = (row.get("own_ratio") or {}).get("value")
         tree = (row.get("ratio") or {}).get("value")
+        alt_ref = (row.get("alt") or {}).get("reference") or {}
+        alt_own = ((row.get("alt") or {}).get("own_ratio") or {}).get("value")
         bustc_cell = "-" if bb.get("partial") or not bb.get("median_mb") else "%.1f" % bb["median_mb"]
         cpu = (row.get("cpu_ratio") or {}).get("value")
         wall = (row.get("wall_ratio") or {}).get("value")
         out.append("%-14s %7d lines  rustc %8s MB  bustc %8s MB  own %s  tree %s  "
-                   "cpu %s  wall %s  %s  %s"
+                   "alt %s  cpu %s  wall %s  %s  %s"
                    % (row["input"], row["lines"],
                       "-" if not rr.get("median_mb") else "%.1f" % rr["median_mb"],
                       bustc_cell, "-" if not own else "%.2fx" % own,
                       "-" if not tree else "%.2fx" % tree,
+                      "-" if not alt_own else "%.2fx" % alt_own,
                       "-" if not cpu else "%.2fx" % cpu,
                       "-" if not wall else "%.2fx" % wall, _blocks_cell(bb), row["status"]))
+        alt = row.get("alt") or {}
+        if alt and alt.get("refused"):
+            out.append("               %s: %s"
+                       % (reference_name(alt_ref) or "alt reference", alt["refused"]))
         if row["status"] in ("refused", "timeout"):
             out.append("               %s: %s" % (row["status"], _stop_line(row)))
         elif (row.get("own_ratio") or {}).get("refused"):
@@ -1784,11 +2163,28 @@ def main(argv=None):
                          "empty to skip")
     ap.add_argument("--portable", default=DEFAULT_PORTABLE,
                     help="comma-separated line counts for portable crates; empty to skip")
+    ap.add_argument("--crates", default=DEFAULT_CRATES,
+                    help="comma-separated real crates, at their own size, from the pinned "
+                         "sources in CRATE_SOURCES (`unicode-ident`); empty to skip")
     ap.add_argument("--reps", type=int, default=3, help="measured reps per arm (default 3)")
     ap.add_argument("--warmup", type=int, default=1, help="warmup reps per arm (default 1)")
     ap.add_argument("--bustc", required=True,
                     help="the compiler under test, by absolute path: there is no default, "
                          "because a silent one published a debug build as the sweep")
+    ap.add_argument("--rustc", default=DEFAULT_RUSTC,
+                    help="the bar's denominator: the reference compiler every ratio is taken "
+                         "against, as a path, a rustup channel (default `%s`, the graded class's "
+                         "pin and the compiler the record's published rows were taken on), or a "
+                         "name on `PATH`. A channel that is not installed is an error, never a "
+                         "silent substitute" % DEFAULT_RUSTC)
+    ap.add_argument("--rustc-alt", default=DEFAULT_RUSTC_ALT,
+                    help="the second reference compiler, published beside the canonical one as "
+                         "`alt` on every row with its own `-vV` and md5 (default `%s`, the "
+                         "toolchain `--gate` runs). It is measured in the same rounds, so the "
+                         "sweep costs one more rustc run per rep and `bustc` is unchanged; a "
+                         "reference that will not resolve or measure is recorded as `refused` "
+                         "and never replaces the canonical reading. Empty string skips it"
+                         % DEFAULT_RUSTC_ALT)
     # Under `memory/`, which is gitignored: a local run never dirties the tree, and
     # it lands where the CI lane puts it.
     ap.add_argument("--out", default="memory/head-to-head")
@@ -1829,15 +2225,27 @@ def main(argv=None):
                                       "build -p busty-driver --bin bustc)" % args.bustc,
                 "measured": 0}, 4)
 
+    # Both denominators, resolved to one binary each, before anything is measured. The
+    # canonical one is the bar's: a sweep that cannot name the compiler its ratios are
+    # multiples of publishes nothing, which is the same rule `--bustc` already follows.
+    canonical = resolve_rustc(args.rustc)
+    if not canonical["resolved"]:
+        finish({"ok": False, "measured": 0, "reference": {"canonical": canonical},
+                "error": "no reference compiler: the bar's denominator is %s and %s"
+                         % (args.rustc, canonical.get("refused") or "it did not resolve")}, 2)
+    second = resolve_rustc(args.rustc_alt) if (args.rustc_alt or "").strip() else None
+
     deadline = time.time() + args.budget_s
     entries = []
     try:
         tiers = [t.strip() for t in (args.tiers or "").split(",") if t.strip()]
         portable = [p.strip() for p in (args.portable or "").split(",") if p.strip()]
         bins = [b.strip() for b in (args.bins or "").split(",") if b.strip()]
+        crates = [c.strip() for c in (args.crates or "").split(",") if c.strip()]
         entries += bin_inputs(bins)
         entries += tier_inputs(tiers)
         entries += portable_inputs(portable, out_dir)
+        entries += crate_inputs(crates, out_dir)
     except SystemExit as exc:
         if isinstance(exc.code, str):
             finish({"ok": False, "error": exc.code, "measured": 0}, 2)
@@ -1851,7 +2259,7 @@ def main(argv=None):
     input_timeout = max(60.0, args.input_timeout if args.input_timeout else args.budget_s)
     rows = measure(entries, os.path.abspath(args.bustc), args.reps, args.warmup, out_dir,
                    timeout=input_timeout, budget=args.budget_s, deadline=deadline,
-                   attribute=args.attribution, aa=args.aa)
+                   attribute=args.attribution, aa=args.aa, rustc=canonical["path"], alt=second)
     noise_after = host.noise()
     binary = identity.binary_identity(args.bustc, ROOT)
     problems = gate(rows)
@@ -1889,7 +2297,14 @@ def main(argv=None):
                        "md5": _md5_file(os.path.abspath(args.bustc)),
                        "profile": profile_of(args.bustc)},
                       **(binary or {})),
-        "rustc": _rustc_version(),
+        "rustc": _rustc_version(canonical["path"]),
+        # Both denominators, each named by the binary it resolved to, its `-vV` and its
+        # md5. `rustc` above is the canonical one, kept in the shape every older reader
+        # already reads; this block is what says which compiler the ratios are multiples
+        # of and what the other one reads.
+        "reference": {"canonical": canonical, "alt": second,
+                      "rule": "the bar's denominator is the canonical reference; the alt "
+                              "reading is published beside it and never replaces it"},
         "host": {"hostname": info.get("hostname"),
                  "cpu": info.get("cpu", {}).get("Model name"),
                  "threads": info.get("threads"),
@@ -1948,16 +2363,21 @@ def _md5_file(path):
     return digest.hexdigest()
 
 
-def _rustc_version():
-    """The toolchain the rustc arm resolves to, read from the directory it runs in.
+def _rustc_version(path=None):
+    """The toolchain the reference arm resolves to, read from the directory it runs in.
 
     The arm runs with `cwd=compiler/`, where `rust-toolchain.toml` pins the rustc
     whose `proc_macro` bridge the host speaks, so the version is read there too:
     a version read from another directory would name a toolchain the arm never used.
+
+    `path` is the binary the sweep resolved, and it is read directly when given: with
+    two references in play, a version read from whatever `rustc` a directory happened
+    to select could name the other one.
     """
     cwd = COMPILER_DIR if os.path.isdir(COMPILER_DIR) else ROOT
-    rec = ex.run(["rustc", "-vV"], cwd=cwd, timeout=20, capture_head=4096)
-    sysroot = ex.run(["rustc", "--print", "sysroot"], cwd=cwd, timeout=20, capture_head=4096)
+    binary = path or "rustc"
+    rec = ex.run([binary, "-vV"], cwd=cwd, timeout=60, capture_head=4096)
+    sysroot = ex.run([binary, "--print", "sysroot"], cwd=cwd, timeout=60, capture_head=4096)
     return {"exit": rec.get("exit"),
             "vV": (rec.get("stdout_head") or "").strip(),
             "sysroot": (sysroot.get("stdout_head") or "").strip(),

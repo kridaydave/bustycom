@@ -34,6 +34,17 @@ landed on and re-read here against the committed artifacts; §13 is #59's slice.
   sides** (decimal MB ÷ 1.048576 is MiB), and each ratio row says so: mixing the bases makes a ratio
   4.86% low, which is larger than the noise the harness refuses to claim.
 - **Claims are quoted as worded** so a reader can grep for them.
+- **A memory ratio names two compilers.** `rustc 1.96.1` — the graded class's pin in
+  `compiler/rust-toolchain.toml`, and the toolchain the record's published rows were taken
+  on — is the bar's canonical denominator: every memory ratio is a multiple of its peak.
+  `rustc 1.100.1` is what the `--gate` lane runs, and its reading of the same row is
+  published **beside** the ratio rather than instead of it. The two are worth up to 15% of
+  a ratio at the larger rungs (BUST-857: one binary, one 444k fixture, 9.209x against the
+  first and 8.977x against the second), so **a row that names one number has not said
+  which compiler it beat**. `scripts/head_to_head.py` measures both in the same rounds
+  (`--rustc`, `--rustc-alt`, each recorded with its `-vV` and md5) and
+  `scripts/pr_memory_comment.py` prints both with the version on the face of the table's
+  header and of every row.
 
 ## 1. Harness self-checks
 
@@ -79,7 +90,7 @@ longer carries them. All 27 were re-read against `results/` at `1b726a9d`; the f
 | RD-17 | "778 type layouts" | `results/type-sizes-summary.json@e57ad07`, `type_lines` 778, `file_bytes` 220,897 (= 220.90 KB) | measured | `cat results/type-sizes-summary.json` |
 | RD-18 | "354 raw samples" | `results/raw.csv@e57ad07` rows = 354; `results/run-meta.json` `rows` 354 | measured | `wc -l < results/raw.csv` (minus header) |
 | RD-19 | Measured on i3-1005G1 (2 cores/4 threads, powersave), rustc 1.97.1, LLVM 22.1.6, Linux 7.2.15 | `results/inventory.json@e57ad07` (`cpu`, `governor`, `toolchain`, `kernel`) | measured | `python3 -c "import json;d=json.load(open('results/inventory.json'));print(d['cpu']['Model name'],d['governor'],d['kernel'])"` |
-| RD-20 | `fixtures/tiers.json` names 10k, 100k, 500k, 1m | `fixtures/tiers.json` (seed 20261203, fanout 8, `ceiling_mb` 5500) | measured | `cat fixtures/tiers.json` |
+| RD-20 | `fixtures/tiers.json` names 10k, 100k, 200k, 500k, 1m | `fixtures/tiers.json` (seed 20261203, fanout 8, `ceiling_mb` 5500) | measured | `cat fixtures/tiers.json` |
 | RD-21 | "a tenth of every hello and mid peak we have measured (**67.7-206.6 MB**)" | `summary.csv`: min peak over `hello_compile`∪`mid_compile` = **51.695** (`hello_compile/emit_dep_info`), max 206.559 (`mid_compile/debug2`) | measured — **number was wrong; corrected to 51.7-206.6 in this change** | `python3 -c "import csv;print(min(float(x['rss_med_mb']) for x in csv.DictReader(open('results/summary.csv')) if x['stage'] in ('hello_compile','mid_compile')))"` |
 | RD-22 | process floor "30.4 MB for `rustc --version`" | `driver_startup/rustc_version`, `rss_med_mb` 30.367 | measured | same command, column `rss_med_mb` |
 | RD-23 | floor is "36% of the default hello peak" | 30.367 / 83.492 = 36.4% | measured | arithmetic on RD-3, RD-22 |

@@ -84,6 +84,15 @@ def _payload(rows):
                   "profile": "debug"},
         "rustc": {"vV": "rustc 1.96.1 (31fca3adb 2026-06-26)\nbinary: rustc\n"
                         "host: x86_64-unknown-linux-gnu\nLLVM version: 21.1.2\n"},
+        # Both denominators as `head_to_head.py` now writes them.
+        "reference": {
+            "canonical": {"spec": "1.96.1", "path": "/rustup/1.96.1/bin/rustc",
+                          "version": "1.96.1", "md5": "c5b5313714a8083f5a3869563da030e5",
+                          "vV": "rustc 1.96.1 (31fca3adb 2026-06-26)\n"},
+            "alt": {"spec": "1.100.1", "path": "/rustup/1.100.1/bin/rustc",
+                    "version": "1.100.1", "md5": "c16d69195520f8b92c6d3d663f5f6d3c",
+                    "vV": "rustc 1.100.1 (20ddd0171 2026-11-25)\n"},
+        },
         "host": {"noise": {"level": "quiet", "before": {"level": "quiet",
                                                         "load": {"load1": 0.32, "threads": 2}}}},
         "inputs": [{"name": "tier:10k", "kind": "tier", "label": "10k",
@@ -287,6 +296,87 @@ class Rendering(unittest.TestCase):
         self.assertIn("could not measure", body)
         self.assertIn("BUSTY002", body)
         self.assertNotIn("0.00x", body)
+
+
+class BothDenominatorsInTheTable(unittest.TestCase):
+    """The published table names both compilers, each on the face of a cell.
+
+    A ratio is a multiple of one compiler's peak, and the record's published 9.19x at
+    444k lines is 9.209x against `rustc 1.96.1` and 8.977x against `rustc 1.100.1` --
+    one binary, one fixture, one session (BUST-857). A prose sentence above a table is
+    how a reader missed which one a row had beaten, so the canonical version is a
+    column and the gate toolchain's reading is its own named figure beside the ratio.
+    """
+
+    def render(self, payload, **kw):
+        facts = pmc._facts(payload or {}, pmc.COMMAND)
+        facts["reason"] = kw.pop("reason", "")
+        return pmc.render(payload, facts, **kw)
+
+    def _row_with_alt(self, alt_value=8.98, claimable=True, version="1.100.1"):
+        row = _row(ratio=9.21)
+        row["alt"] = {"reference": {"spec": version, "version": version,
+                                    "md5": "c16d69195520f8b92c6d3d663f5f6d3c",
+                                    "vV": "rustc %s (20ddd0171 2026-11-25)\n" % version},
+                      "arms": {"rustc": {}},
+                      "own_ratio": {"value": alt_value, "range": [alt_value - 0.05, alt_value],
+                                    "claimable": claimable, "resolved": True,
+                                    "refused": None if claimable else "inside the floor"},
+                      "ratio": {"value": alt_value - 0.3, "claimable": claimable,
+                                "resolved": True}}
+        return row
+
+    def test_the_header_and_every_row_name_the_canonical_reference(self):
+        body = self.render(_payload([self._row_with_alt()]))
+        header = [line for line in body.splitlines() if line.startswith("| rung")][0]
+        self.assertIn("reference", header)
+        self.assertIn("ratio (own), rustc 1.96.1", header)
+        row = [line for line in body.splitlines() if line.startswith("| `tier:10k`")][0]
+        self.assertIn("| rustc 1.96.1 |", row, "the row does not name its reference compiler")
+
+    def test_the_gate_toolchains_reading_rides_beside_the_ratio_with_its_version(self):
+        body = self.render(_payload([self._row_with_alt()]))
+        header = [line for line in body.splitlines() if line.startswith("| rung")][0]
+        self.assertIn("ratio (own), rustc 1.100.1", header)
+        self.assertIn("gate toolchain", header)
+        row = [line for line in body.splitlines() if line.startswith("| `tier:10k`")][0]
+        cells = [cell.strip() for cell in row.strip("|").split("|")]
+        self.assertEqual(cells[5], "**9.21x**", "the canonical ratio is the headline")
+        self.assertEqual(cells[7], "8.98x", "the gate toolchain's reading is beside it")
+        self.assertIn("Which compiler the ratio beats", body)
+        self.assertIn("**rustc 1.96.1**", body)
+        self.assertIn("**rustc 1.100.1**", body)
+
+    def test_one_number_is_never_published_alone_and_both_versions_are_spelled(self):
+        body = self.render(_payload([self._row_with_alt()]))
+        self.assertIn("9.21x", body)
+        self.assertIn("8.98x", body)
+        self.assertIn("the graded class's pin", body)
+        self.assertIn("the toolchain the `--gate` lane runs", body)
+
+    def test_an_alt_that_did_not_measure_is_an_em_dash_and_says_why(self):
+        row = _row(ratio=9.21)
+        row["alt"] = {"reference": {"version": "1.100.1", "vV": "rustc 1.100.1\n"},
+                      "ratio": None, "own_ratio": None,
+                      "refused": "error: unknown option `--edition 2024`"}
+        body = self.render(_payload([row]))
+        self.assertIn("— (not measured)", body)
+        self.assertIn("the gate toolchain's arm did not measure", body)
+        self.assertNotIn("0.00x", body)
+
+    def test_an_artifact_from_before_the_field_still_names_the_one_it_has(self):
+        """An older artifact has no `reference` block: its `rustc.vV` is the canonical one."""
+        payload = _payload([_row()])
+        del payload["reference"]
+        body = self.render(payload)
+        header = [line for line in body.splitlines() if line.startswith("| rung")][0]
+        self.assertIn("ratio (own), rustc 1.96.1", header)
+        self.assertIn("No second reference compiler was recorded", body)
+
+    def test_both_denominators_are_in_the_dependencies_block_with_their_md5s(self):
+        body = self.render(_payload([self._row_with_alt()]))
+        self.assertIn("the bar's denominator: `rustc 1.96.1`, md5 `c5b5313714a8083f5a3869563da030e5`", body)
+        self.assertIn("the gate toolchain: `rustc 1.100.1`, md5 `c16d69195520f8b92c6d3d663f5f6d3c`", body)
 
     def test_no_artifact_says_why_and_quotes_no_number(self):
         body = self.render(None, reason="head_to_head exited 4: no bustc")

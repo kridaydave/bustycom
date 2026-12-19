@@ -58,6 +58,22 @@ def _python(directory, name, body):
     return _write(directory, name, body, interpreter="/usr/bin/env python3")
 
 
+def _fake_rustc(directory, name, version, body="sleep 0.2\n"):
+    """A fake compiler that answers `-vV` like a rustc, so the resolver can name it.
+
+    `resolve_rustc` refuses a binary whose `-vV` prints nothing -- that is how it says
+    "this is not the compiler you asked for" -- so a reference stand-in has to speak
+    that one flag and then behave like the arm it stands in for.
+    """
+    return _write(directory, name,
+                  'if [ "$1" = "-vV" ]; then\n'
+                  '  printf "rustc %s (deadbeef 2026-01-01)\\nbinary: rustc\\n'
+                  'host: x86_64-unknown-linux-gnu\\n"\n'
+                  '  exit 0\n'
+                  'fi\n'
+                  '%s' % (version, body), interpreter="/bin/bash")
+
+
 def _case(directory, tag):
     """The minimum an entry needs for `measure` to run it twice through both arms."""
     src = os.path.join(directory, tag)
@@ -434,6 +450,155 @@ class BinRungLabels(unittest.TestCase):
         self.assertEqual(len(entries), len(h2h.BIN_SOURCES))
 
 
+class BothDenominators(unittest.TestCase):
+    """A memory ratio has two members, and the row now carries both, each named.
+
+    The record's 9.19x at 444k lines is 9.209x against `rustc 1.96.1` and 8.977x against
+    `rustc 1.100.1` -- one binary, one fixture, one session (BUST-857). The canonical
+    reference is the bar's denominator and drives every ratio a reader already reads;
+    the gate toolchain's reading of the same row rides beside it. Neither may overwrite
+    the other, and a second reference that would not start cannot unsay the first.
+    """
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.tmp = self._tmp.name
+        self.out = os.path.join(self.tmp, "out")
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def _row(self):
+        return {"status": "measured", "basis": "page",
+                "arms": {"rustc": {"process_rss_observed": [80_000, 80_200]},
+                         "bustc": {"process_rss_observed": [8_000, 8_100]}}}, None
+
+    def test_both_references_are_recorded_and_the_canonical_one_drives_the_ratio(self):
+        canonical = _fake_rustc(self.tmp, "ref-canonical", "1.96.1", "sleep 0.15\n")
+        alt = _fake_rustc(self.tmp, "ref-alt", "1.100.1", "sleep 0.35\n")
+        bustc = _write(self.tmp, "bustc-own", "sleep 0.05\n", interpreter="/bin/bash")
+        rows = h2h.measure([_case(self.tmp, "both")], bustc, 2, 0, self.out, 30, 0, None,
+                           rustc=canonical, alt=h2h.resolve_rustc(alt))
+        row = rows[0]
+        self.assertEqual(row["status"], "measured")
+        # The canonical ratio is the one the canonical arms make, and the alt block
+        # carries its own reference identity: two each, and neither borrowed.
+        self.assertEqual(row["own_ratio"]["value"],
+                         h2h.ratio_of(*h2h._peaks(row["arms"], "page"))["value"])
+        self.assertEqual(row["alt"]["reference"]["version"], "1.100.1")
+        self.assertEqual(row["alt"]["reference"]["md5"], h2h._md5_file(alt))
+        self.assertIn("rustc 1.100.1", row["alt"]["reference"]["vV"])
+        alt_arm = row["alt"]["arms"]["rustc"]
+        self.assertEqual(alt_arm["reps"], 2)
+        self.assertEqual(row["alt"]["own_ratio"]["value"],
+                         h2h.ratio_of(alt_arm["process_rss_observed"],
+                                      row["arms"]["bustc"]["process_rss_observed"])["value"])
+
+    def test_the_alt_reading_is_its_own_number_and_never_writes_onto_the_row(self):
+        row = {"status": "measured", "basis": "page",
+               "arms": {"rustc": {"process_rss_observed": [80_000, 80_200]},
+                        "bustc": {"process_rss_observed": [8_000, 8_100]}}}
+        before = json.loads(json.dumps(row))
+        runs = [{"exit": 0, "warm": False, "process_rss_kb": 20_000, "process_peak_kb": 20_000,
+                 "tree_peak_kb": 20_000},
+                {"exit": 0, "warm": False, "process_rss_kb": 20_100, "process_peak_kb": 20_100,
+                 "tree_peak_kb": 20_100}]
+        alt = h2h.alt_reading(runs, row, {"resolved": True, "path": "/x/rustc",
+                                          "version": "1.100.1", "vV": "rustc 1.100.1"})
+        self.assertEqual(row, before, "the alt reading wrote onto the canonical row")
+        self.assertEqual(alt["own_ratio"]["value"],
+                         h2h.ratio_of([20_000, 20_100], [8_000, 8_100])["value"])
+        self.assertNotEqual(alt["own_ratio"]["value"], 10.0,
+                            "the alt arm's own counts, not the canonical rustc's")
+        self.assertEqual(alt["own_ratio"]["paired_reps"], 2)
+
+    def test_an_alt_arm_that_did_not_measure_is_refused_without_invalidating_the_row(self):
+        row, _ = self._row()
+        before = json.loads(json.dumps(row))
+        runs = [{"exit": 1, "warm": False, "timed_out": False,
+                 "stderr": "error: unknown option `--edition 2024`\n",
+                 "process_rss_kb": 4_000, "process_peak_kb": 4_000}]
+        alt = h2h.alt_reading(runs, row, {"resolved": True, "path": "/x/rustc",
+                                          "version": "1.100.1", "vV": "rustc 1.100.1"})
+        self.assertIsNone(alt["own_ratio"])
+        self.assertIsNone(alt["ratio"])
+        self.assertIn("unknown option", alt["refused"])
+        self.assertEqual(row, before, "a reference that did not measure wrote onto the row")
+
+    def test_an_unresolved_reference_is_named_and_never_substituted(self):
+        rec = h2h.resolve_rustc("0.0.0")
+        self.assertFalse(rec["resolved"])
+        self.assertIsNone(rec["path"])
+        self.assertIn("0.0.0", rec["refused"],
+                      "a channel nobody has must be named, and never quietly swapped for "
+                      "the rustc that happens to be on PATH")
+        row, _ = self._row()
+        alt = h2h.alt_reading([], row, rec)
+        self.assertIn("0.0.0", alt["refused"])
+
+    def test_a_version_channel_resolves_to_the_binary_it_names(self):
+        rec = h2h.resolve_rustc(os.path.join(self.tmp, "no-such-rustc"))
+        self.assertFalse(rec["resolved"])
+        self.assertIn("no file at", rec["refused"])
+
+    def test_the_rendered_block_names_both_references(self):
+        row = {"input": "bin:hello", "lines": 3, "status": "measured",
+               "arms": {"rustc": {"median_mb": 120.0, "process_median_mb": 84.4,
+                                  "process_rss_median_mb": 83.9},
+                        "bustc": {"median_mb": 17.0, "process_median_mb": 7.1,
+                                  "process_rss_median_mb": 6.9}},
+               "own_ratio": {"value": 11.88, "range": [11.7, 12.0], "claimable": True,
+                             "resolved": True},
+               "ratio": {"value": 7.04, "claimable": True, "resolved": True},
+               "alt": {"reference": {"version": "1.100.1"},
+                       "arms": {"rustc": {}},
+                       "own_ratio": {"value": 11.2, "claimable": True, "resolved": True}}}
+        payload = {"rows": [row], "summary": h2h.summary_of([row]),
+                   "bustc": {"path": "/tmp/bustc", "md5": "443b"},
+                   "rustc": {"vV": "rustc 1.96.1 (31fca3adb 2026-06-26)\n"},
+                   "reference": {"canonical": {"version": "1.96.1"},
+                                 "alt": {"version": "1.100.1"}}}
+        text = h2h.render(payload)
+        header = [line for line in text.splitlines() if line.startswith("| input")][0]
+        self.assertIn("ratio (own), rustc 1.96.1", header)
+        self.assertIn("ratio (own), rustc 1.100.1", header)
+        self.assertIn("the bar's denominator is **rustc 1.96.1**", text)
+        line = [row for row in text.splitlines() if row.startswith("| bin:hello")][0]
+        self.assertTrue(line.rstrip().endswith("**11.20x** |"), line)
+        self.assertIn("alt 11.20x", h2h._text(payload))
+
+    def test_the_help_names_what_the_second_arm_costs(self):
+        """The lane's cost is raised, so the flag has to say so where it is read."""
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf), self.assertRaises(SystemExit):
+            h2h.main(["--help"])
+        help_text = " ".join(buf.getvalue().split())
+        self.assertIn("--rustc-alt", help_text)
+        self.assertIn("1.100.1", help_text)
+        self.assertIn("one more rustc run per rep", help_text)
+        self.assertIn("`bustc` is unchanged", help_text)
+
+    def test_the_artifact_names_both_denominators_and_the_rows_carry_the_second(self):
+        stub = _write(self.tmp, "stub-both", "sleep 0.08\n", interpreter="/bin/bash")
+        canon = _fake_rustc(self.tmp, "canon", "1.96.1", "sleep 0.08\n")
+        alt = _fake_rustc(self.tmp, "altref", "1.100.1", "sleep 0.08\n")
+        out = os.path.join(self.tmp, "artifact")
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            with self.assertRaises(SystemExit):
+                h2h.main(["--bustc", stub, "--bins", "hello", "--tiers", "", "--portable", "",
+                          "--reps", "2", "--warmup", "0", "--out", out,
+                          "--rustc", canon, "--rustc-alt", alt])
+        payload = json.loads(buf.getvalue())
+        self.assertEqual(payload["reference"]["canonical"]["version"], "1.96.1")
+        self.assertEqual(payload["reference"]["alt"]["version"], "1.100.1")
+        self.assertEqual(payload["reference"]["alt"]["md5"], h2h._md5_file(alt))
+        self.assertEqual(payload["rustc"]["vV"].splitlines()[0],
+                         "rustc 1.96.1 (deadbeef 2026-01-01)",
+                         "the payload's `rustc` is the canonical reference, not the other one")
+        self.assertEqual(payload["rows"][0]["alt"]["reference"]["version"], "1.100.1")
+
+
 class ScalingFromMeasuredRungs(unittest.TestCase):
     """A slope is one arm against size; a ratio is the arms against each other.
 
@@ -609,6 +774,22 @@ class TheCompilerIsNamed(unittest.TestCase):
         self.assertTrue(calls, "the workflow no longer runs the sweep")
         for call in calls:
             self.assertIn("--bustc", call, "a published sweep without a named compiler: %r" % call[:120])
+
+    def test_every_workflow_call_says_which_crate_rungs_it_walks(self):
+        # `--crates` has a default, and a default that picks silently is how a debug
+        # build was once published as the sweep. A crate row is not a point on a
+        # generated ladder either: it would enter the scaling fit as though it were a
+        # size in a series. The coverage sweep is the one place it is measured, so every
+        # call names what it wants -- empty everywhere else.
+        with open(os.path.join(ROOT, ".github", "workflows", "busty.yml")) as f:
+            lines = f.read().replace("\\\n", " ").splitlines()
+        calls = [line.strip() for line in lines if "./scripts/head_to_head.py" in line]
+        for call in calls:
+            self.assertIn("--crates", call,
+                          "a sweep does not say which crate rungs it walks: %r" % call[:140])
+            self.assertRegex(call, r"--crates\s+(\"\"|'')",
+                             "a lane that is not the coverage sweep walks a crate rung: %r"
+                             % call[:140])
 
 
 class TheArtifactNamesItsTree(unittest.TestCase):
@@ -907,6 +1088,97 @@ class TheBlocksBesideThePages(unittest.TestCase):
         ev = h2h._peak_evidence_at_median(kept)
         self.assertEqual(ev["image"]["own_text_blocks"], 60)
         self.assertEqual(ev["faults"]["minflt"], 600)
+
+
+class TheInputClasses(unittest.TestCase):
+    """A rung is a source, a shape, and the argv both arms are given.
+
+    Two of those were invisible before 18 Dec. A real crate at its own size was not an
+    input class at all, so `unicode-ident` -- 976 lines, one enormous const table, and
+    the crate a reader actually builds -- was priced by nothing while reading 6.76x.
+    And the flat shape's crate root joined every module with `^` in one expression,
+    which is a chain whose depth is the module count, so every rung above ~80k lines
+    was refused by the parser's nesting cap (`MAX_EXPR_DEPTH`, 256) and no ratio above
+    20k lines existed at all.
+    """
+
+    def test_a_real_crate_is_an_input_class(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            entry = h2h.crate_inputs(["unicode-ident"], tmp)[0]
+            self.assertEqual(entry["name"], "crate:unicode-ident")
+            self.assertEqual(entry["kind"], "crate")
+            self.assertEqual(entry["version"], "1.0.27")
+            self.assertEqual(entry["edition"], "2021")
+            self.assertEqual(entry["lines"], 976)
+            self.assertTrue(os.path.isfile(entry["path"]))
+            self.assertEqual(len(entry["sha256"]), 64)
+
+    def test_the_crate_is_compiled_from_a_copy_so_the_corpus_case_stays_clean(self):
+        # A compile beside a corpus case leaves `busty_out.objN/` there: gitignored, so
+        # the tree looks clean, and the next `conformance.py --gate` refuses the whole
+        # run over it. The pinned sources are read and never written to.
+        pinned = h2h.CRATE_SOURCES["unicode-ident"]["dir"]
+        before = sorted(h2h._source_files(os.path.join(pinned, "src")))
+        with tempfile.TemporaryDirectory() as tmp:
+            entry = h2h.crate_inputs(["unicode-ident"], tmp)[0]
+            self.assertFalse(entry["path"].startswith(pinned),
+                             "the rung compiles the pinned copy in place")
+            copy = os.path.join(tmp, "crates", "unicode-ident", "src")
+            self.assertTrue(os.path.isfile(os.path.join(copy, "lib.rs")))
+            self.assertTrue(os.path.isfile(os.path.join(copy, "tables.rs")))
+        self.assertEqual(before, sorted(h2h._source_files(os.path.join(pinned, "src"))))
+
+    def test_the_argv_names_the_crate_the_manifest_names(self):
+        entry = {"name": "crate:unicode-ident", "crate_name": "unicode_ident",
+                 "edition": "2021", "path": "/x/src/lib.rs"}
+        argv = h2h.argv_for("/bin/bustc", entry, "/tmp/out.rlib")
+        self.assertEqual(argv[argv.index("--crate-name") + 1], "unicode_ident")
+        self.assertEqual(argv[argv.index("--edition") + 1], "2021")
+        self.assertEqual(argv[argv.index("--crate-type") + 1], "lib")
+
+    def test_a_rung_with_no_crate_name_falls_back_to_its_rung_name(self):
+        entry = {"name": "portable:2k", "edition": "2024", "path": "/x/lib.rs"}
+        argv = h2h.argv_for("/bin/bustc", entry, "/tmp/out.rlib")
+        self.assertEqual(argv[argv.index("--crate-name") + 1], "portable_2k")
+
+    def test_an_unknown_crate_is_a_named_refusal(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(SystemExit) as caught:
+                h2h.crate_inputs(["serde_core"], tmp)
+            self.assertIn("no known crate", str(caught.exception.code))
+
+    def test_the_rungs_the_bar_is_stated_on_keep_the_chain(self):
+        # 2k and 20k are 7 and 64 modules: far under the cap, so their bytes -- and the
+        # readings the bar publishes -- must not move. Measured: the statement join is
+        # 0.82 MB cheaper at 64 modules, which would move `portable:20k` by about 0.8x.
+        with tempfile.TemporaryDirectory() as tmp:
+            for spec, modules in (("2k", 7), ("20k", 64)):
+                gen = h2h.portable_crate(os.path.join(tmp, spec), h2h.lines_of(spec))
+                self.assertEqual(gen["modules"], modules)
+                self.assertEqual(gen["join"], "chain")
+                source = open(os.path.join(tmp, spec, "src", "lib.rs")).read()
+                self.assertIn("pub fn entry() -> u64 {\n    m0::run0(", source)
+
+    def test_a_rung_above_the_cap_joins_its_modules_as_statements(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            gen = h2h.portable_crate(os.path.join(tmp, "100k"), 100000)
+            self.assertGreater(gen["modules"], h2h.CHAIN_MAX_TERMS)
+            self.assertEqual(gen["join"], "statements")
+            source = open(os.path.join(tmp, "100k", "src", "lib.rs")).read()
+            self.assertIn("let mut acc = 0u64;", source)
+            # The chain the parser refused is gone, and every module is still reached
+            # exactly once: the crate root is not a file with nothing to compile, and
+            # no module is dropped by the switch.
+            self.assertNotIn("^ m1::run8(2u64) ^ m2::", source)
+            self.assertEqual(source.count("acc = acc ^ m"), gen["modules"])
+            self.assertIn("acc = acc ^ m%d::run%d(%du64);" % (gen["modules"] - 1,
+                                                              (gen["modules"] - 1) * 8,
+                                                              gen["modules"]), source)
+
+    def test_the_join_a_rung_used_is_on_its_row(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            entries = h2h.portable_inputs(["2k", "100k"], tmp)
+        self.assertEqual([e["join"] for e in entries], ["chain", "statements"])
 
 
 if __name__ == "__main__":
