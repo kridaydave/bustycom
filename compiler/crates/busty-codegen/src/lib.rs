@@ -8567,6 +8567,10 @@ fn elem_ty(item: &CodegenItem<'_>, elem: ElemTy) -> Ty {
         ElemTy::RefTo(pointee) | ElemTy::RawPtr { pointee, .. } => {
             item.pointees.get(pointee as usize).copied().unwrap_or(Ty::Unit)
         }
+        // A box's row is its pointee, so the slot's type is the `Box` over it —
+        // the one element whose type is a constructor of its row. Falling through
+        // to `Ty::Unit` spelled the slot `{}` and a `Some(b)` stored nothing.
+        ElemTy::Box(pointee) => Ty::Box(pointee),
         other => other.inline_ty().unwrap_or(Ty::Unit),
     }
 }
