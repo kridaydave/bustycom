@@ -1553,6 +1553,16 @@ pub struct Resolution {
     /// the item is refused by name and by crate, with rustc's own answer for the
     /// shape that gets there.
     pub generic_fns: Vec<(DefId, String, String)>,
+    /// The bounds the parameters of the item whose body is being checked were
+    /// **declared** with: `(index, trait, arguments)`.
+    ///
+    /// A `Ty::Param(i)` is an index, not a type, so nothing in this table can say
+    /// which declaration it belongs to — the checker sets this from the item it is
+    /// checking and clears it after. It is what answers `T: Display` for a `T`
+    /// bounded that way, which until it existed fell through every shortcut in
+    /// [`Resolution::bound_holds_args`] into the impl walk, where a parameter has no
+    /// impl row and a bound its declaration wrote read as one nothing satisfies.
+    pub scope_param_bounds: Vec<(u32, DefId, Vec<Ty>)>,
     /// The impls a dependency's image carries with none of their methods, for the
     /// same reason: the only row that could name one is in the other crate.
     pub foreign_impl_heads: Vec<ForeignImplHead>,
@@ -6183,12 +6193,48 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
         }
     }
 
+    /// Record the bounds the parameters of `owner` were declared with, for the body
+    /// about to be checked. Empty for a def with no parameters.
+    pub fn set_scope_param_bounds(&mut self, owner: DefId) {
+        self.scope_param_bounds.clear();
+        let mut rows: Vec<(u32, DefId, Vec<Ty>)> = Vec::new();
+        for (index, param) in self.params(owner).iter().enumerate() {
+            let bounds = Self::bounds_written(&param.bounds, &param.applied);
+            for (bound, args) in bounds {
+                rows.push((index as u32, bound, args.to_vec()));
+            }
+        }
+        self.scope_param_bounds = rows;
+    }
+
+    /// Whether the item being checked declares `bound` on its parameter at `index`.
+    /// A declared bound is the argument's own promise, so the question is answered
+    /// without an impl: `fn f<T: Display>(v: T)` may format `v`.
+    ///
+    /// Argument lists are compared by count, and only where the question wrote one:
+    /// a declared `T: Carrier<K>` answering `T: Carrier<u8>` would be a bound the
+    /// declaration did not make, and those pairs are judged after the substitution
+    /// that settles `K`.
+    fn declared_param_bound(&self, index: u32, bound: DefId, bound_args: &[Ty]) -> bool {
+        self.scope_param_bounds.iter().any(|(at, declared, args)| {
+            *at == index && *declared == bound && (bound_args.is_empty() || args.len() == bound_args.len())
+        })
+    }
+
     fn bound_holds_args(&self, store: &Store, arg: Ty, bound: DefId, bound_args: &[Ty], subst: &[Ty]) -> bool {
         // The bound's own arguments are written in the item's parameter space: one
         // that is not a settled type here says nothing decidable, and judging it
         // would refuse `T: Into<U>` for a `U` the instantiation has not named yet.
         if bound_args.iter().any(|written| !self.closed_under(*written, subst)) {
             return true;
+        }
+        // A parameter's own declaration is the first answer: `fn f<T: Display>` may
+        // use `v` where a `Display` is asked, and the impl walk below can never
+        // answer that for a `Ty::Param`, because a parameter has no impl row.
+        if let Ty::Param(index) = arg {
+            if self.declared_param_bound(index, bound, bound_args) {
+                return true;
+            }
         }
         // `Send` and `Sync` are auto traits: rustc implements both for every type
         // whose fields are likewise, and an `unsafe impl` exists to *withdraw* that
@@ -13311,6 +13357,7 @@ pub fn register(
         reexport_roots: Vec::new(),
         foreign_methods: Vec::new(),
         generic_fns: Vec::new(),
+        scope_param_bounds: Vec::new(),
         foreign_impl_heads: Vec::new(),
         ambiguous: Vec::new(),
         glob_variants: Vec::new(),
@@ -23726,6 +23773,59 @@ mod tests {
             methods_read: false,
             foreign_members: None,
         }
+    }
+
+    /// A bound a **parameter declares** answers the question about that parameter.
+    ///
+    /// `fn f<T: Display>(v: T)` may format `v`, and the impl walk cannot answer that
+    /// for a `Ty::Param` — a parameter has no impl row — so before this rule the
+    /// bound fell through to `implements_args` and read as one nothing satisfies.
+    /// What a template body sees is exactly that question, which is why this is the
+    /// prerequisite for checking one at its declaration.
+    #[test]
+    fn a_declared_bound_answers_for_its_own_parameter() {
+        let mut store = Store::default();
+        let mut res = Resolution::default();
+        let display_name = store.intern_str("Display");
+        let iterator_name = store.intern_str("Iterator");
+        let fn_name = store.intern_str("f");
+        let display = store.add_def(DefRow { span_lo: 0, file: busty_span::FileId::DUMMY, name: display_name, kind: def_kind::TRAIT, sig: 0, parent: 0 });
+        let iterator = store.add_def(DefRow { span_lo: 0, file: busty_span::FileId::DUMMY, name: iterator_name, kind: def_kind::TRAIT, sig: 0, parent: 0 });
+        res.traits.push(a_trait(display, "Display"));
+        res.traits.push(a_trait(iterator, "Iterator"));
+        let owner = store.add_def(DefRow { span_lo: 0, file: busty_span::FileId::DUMMY, name: fn_name, kind: def_kind::FN, sig: 0, parent: 0 });
+        let bound = |at: usize| GenericParam {
+            name: format!("P{at}"),
+            bounds: Vec::new(),
+            markers: Vec::new(),
+            call: None,
+            assoc: Vec::new(),
+            applied: Vec::new(),
+            higher_ranked: Vec::new(),
+            subject: Vec::new(),
+            is_const: false,
+            const_ty: None,
+            default: None,
+            span: Span::DUMMY,
+        };
+        let mut first = bound(0);
+        first.bounds.push(display);
+        let mut second = bound(1);
+        second.bounds.push(iterator);
+        res.push_params(owner, vec![first, second]);
+
+        // No scope: the parameter satisfies nothing, which is what the impl walk
+        // answers and what the template check met as a wall.
+        assert_eq!(res.bound_answer(&store, Ty::Param(0), display, &[], &[]), BoundAnswer::No);
+        res.set_scope_param_bounds(owner);
+        assert_eq!(res.bound_answer(&store, Ty::Param(0), display, &[], &[]), BoundAnswer::Holds);
+        assert_eq!(res.bound_answer(&store, Ty::Param(1), iterator, &[], &[]), BoundAnswer::Holds);
+        // The declaration is each parameter's own: parameter 0 does not borrow
+        // parameter 1's promise, which is the direction that would accept a program
+        // rustc refuses.
+        assert_eq!(res.bound_answer(&store, Ty::Param(0), iterator, &[], &[]), BoundAnswer::No);
+        // A concrete type is still answered by the impl walk, not by the scope.
+        assert_eq!(res.bound_answer(&store, Ty::Int(IntTy::I64), iterator, &[], &[]), BoundAnswer::No);
     }
 
     /// A shipped type inside a container is a path the reader has to resolve

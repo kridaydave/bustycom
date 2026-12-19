@@ -5463,6 +5463,10 @@ impl<'a> Checker<'a> {
         // A body checked at an instantiation reads its parameter names off the
         // template: the instance row carries the arguments, not the names.
         let param_owner = res.instantiation_of(owner).unwrap_or(owner);
+        // The bounds this body's parameters were declared with are in scope while it
+        // is checked: `fn f<T: Display>(v: T)` may format `v`, and the impl walk
+        // cannot answer a bound about a `Ty::Param` because a parameter has no impl.
+        res.set_scope_param_bounds(param_owner);
         Checker {
             store,
             res,
