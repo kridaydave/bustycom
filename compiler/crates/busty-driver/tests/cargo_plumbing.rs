@@ -1523,12 +1523,12 @@ fn a_withheld_method_of_a_dependency_is_refused_by_name() {
         (
             "a method call to a generic method",
             "fn main() { let mut b = dep::Buffer::new(); let _ = b.format(1.0f64); }\n",
-            "which is generic, and this build's metadata carries no generic items",
+            "which is a generic item whose side body file carries no body for it",
         ),
         (
             "a path call to a generic method",
             "fn main() { let mut b = dep::Buffer::new(); let _ = dep::Buffer::format(&mut b, 1.0f64); }\n",
-            "which is generic, and this build's metadata carries no generic items",
+            "which is a generic item whose side body file carries no body for it",
         ),
         (
             "a path call to a method whose return type is unspellable",
@@ -1579,10 +1579,12 @@ fn a_generic_trait_method_of_a_dependency_is_refused_by_name() {
          }\n\
          impl S { pub fn count(&self) -> u8 { self.0 } }\n",
     );
-    let sentence = "a call to `extend` on struct `S`, which `dep` gives an `impl` of \
-                    the trait `core::iter::Extend`: that impl's body is the crate's own \
-                    and this build's metadata carries no row for its methods, so the \
-                    call across this crate boundary is not implemented in this build";
+    // The sentence moved one layer down when a generic method's **own** type
+    // parameters began to cross: the row exists now, and what is missing is the
+    // body — so the refusal says so, and quotes the statement that stopped it
+    // (`a `for` loop over `{type parameter}`, or the ambiguity below). Asserting the
+    // prefix rather than one body's reason keeps this about the mechanism.
+    let sentence = "exports `S::extend`, which is a generic item whose side body file carries no body for it: ";
     for (what, source) in [
         ("a method call", "fn main() { let mut s = dep::S(1); s.extend(vec![1u8, 2u8]); }\n"),
         ("a path call", "fn main() { let mut s = dep::S(1); dep::S::extend(&mut s, vec![1u8, 2u8]); }\n"),

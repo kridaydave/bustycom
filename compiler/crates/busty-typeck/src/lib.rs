@@ -20361,6 +20361,16 @@ self.is_place(base)
                 );
                 return Err(());
             }
+            // A **withheld** row is asked for first, at this position as at the
+            // method call: since a method's own type parameters cross, the image
+            // withholds `TokenStream::extend` for its *body*, and that sentence —
+            // which quotes the statement that stopped it — is the true one. The
+            // sentence below says the image carries no row for the impl's methods,
+            // which is a weaker claim and now the rarer one.
+            if let Some(reason) = self.res.extern_associated_reason(self.store, self_ty, item) {
+                self.diags.error(Code::UNSUPPORTED, callee_span, reason);
+                return Err(());
+            }
             if refuses_foreign_impl_method(self.diags, &self.res, self_ty, item, callee_span) {
                 return Err(());
             }
