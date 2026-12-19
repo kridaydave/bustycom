@@ -1415,13 +1415,27 @@ pub fn fill(&self) -> char {
 ' '
 }
 /// Whether the `#` flag was written, as a `Display`/`Debug` body reads
-/// it: `anstyle`'s `Style` picks its reset form under `{:#}`. Like
-/// `width`, `align` and `fill` above, this build does not carry a
-/// placeholder's flags down to the sink, so the flag an impl asks about
-/// here always reads `false` — the same named divergence, where a value's
-/// own `fmt` cannot see the spec it was written under.
+/// it: `anstyle`'s `Style` picks its reset form under `{:#}`, and a
+/// derived `Debug` breaks its fields onto indented lines. The flag is
+/// the argument's own: the printer sets it from the placeholder's spec
+/// before the argument's bytes, so the impl a value reaches sees the
+/// spec it was written under and nothing else.
 pub fn alternate(&self) -> bool {
-false
+loop {}
+}
+/// Record the flag the next argument was written under. A leaf, set by
+/// the format string's own lowering, never by source.
+pub fn set_alternate(&mut self, on: bool) {
+loop {}
+}
+/// One level in or out of the alternate form's indentation.
+pub fn pretty_indent(&mut self, delta: i64) {
+loop {}
+}
+/// The alternate form's line break: a newline, then the indentation the
+/// containers entered so far add up to.
+pub fn pretty_break(&mut self) {
+loop {}
 }
 /// Append one Unicode scalar, encoded as UTF-8.
 pub fn write_char(&mut self, c: char) -> Result {
@@ -1515,17 +1529,36 @@ has_fields: bool,
 impl<'a> DebugStruct<'a> {
 /// One `name: value` pair. The first writes the struct's name and
 /// the opening brace; every later one writes the separator.
+///
+/// Under `{:#?}` the shape is rustc's alternate one: a break and one
+/// level of indentation per field, and a comma after each — `S {\n    a:
+/// 1,\n}` — which is what a `PadAdapter` writes for rustc's builder.
 pub fn field<T: Debug>(&mut self, name: &str, value: &T) -> &mut DebugStruct<'a> {
+let pretty = self.f.alternate();
 if !self.has_fields {
 self.has_fields = true;
 self.f.write_str(self.name);
-self.f.write_str(" { ");
+self.f.write_str(" {");
+if pretty {
+self.f.pretty_indent(1);
+} else {
+self.f.write_str(" ");
+}
+} else if pretty {
+self.f.write_str(",");
 } else {
 self.f.write_str(", ");
 }
+if pretty {
+self.f.pretty_break();
+}
 self.f.write_str(name);
 self.f.write_str(": ");
+if pretty {
+write!(self.f, "{:#?}", value);
+} else {
 write!(self.f, "{:?}", value);
+}
 self
 }
 /// Close the struct: a ` }` after the last field, and the bare name
@@ -1533,7 +1566,14 @@ self
 /// struct's derived `Debug`.
 pub fn finish(&mut self) -> Result {
 if self.has_fields {
+if self.f.alternate() {
+self.f.write_str(",");
+self.f.pretty_indent(-1);
+self.f.pretty_break();
+self.f.write_str("}");
+} else {
 self.f.write_str(" }");
+}
 } else {
 self.f.write_str(self.name);
 }
@@ -1547,20 +1587,40 @@ name: &'a str,
 fields: usize,
 }
 impl<'a> DebugTuple<'a> {
+/// One payload. Under `{:#?}` each one is its own indented line with a
+/// trailing comma, rustc's `Some(\n    [\n        1,\n    ],\n)`.
 pub fn field<T: Debug>(&mut self, value: &T) -> &mut DebugTuple<'a> {
+let pretty = self.f.alternate();
 if self.fields == 0 {
 self.f.write_str(self.name);
 self.f.write_str("(");
+if pretty {
+self.f.pretty_indent(1);
+}
+} else if pretty {
+self.f.write_str(",");
 } else {
 self.f.write_str(", ");
 }
 self.fields = self.fields + 1;
+if pretty {
+self.f.pretty_break();
+}
+if pretty {
+write!(self.f, "{:#?}", value);
+} else {
 write!(self.f, "{:?}", value);
+}
 self
 }
 pub fn finish(&mut self) -> Result {
 if self.fields == 0 {
 self.f.write_str(self.name);
+} else if self.f.alternate() {
+self.f.write_str(",");
+self.f.pretty_indent(-1);
+self.f.pretty_break();
+self.f.write_str(")");
 } else {
 self.f.write_str(")");
 }
@@ -1574,13 +1634,26 @@ has_fields: bool,
 }
 impl<'a> DebugList<'a> {
 pub fn entry<T: Debug>(&mut self, value: &T) -> &mut DebugList<'a> {
+let pretty = self.f.alternate();
 if !self.has_fields {
 self.has_fields = true;
 self.f.write_str("[");
+if pretty {
+self.f.pretty_indent(1);
+}
+} else if pretty {
+self.f.write_str(",");
 } else {
 self.f.write_str(", ");
 }
+if pretty {
+self.f.pretty_break();
+}
+if pretty {
+write!(self.f, "{:#?}", value);
+} else {
 write!(self.f, "{:?}", value);
+}
 self
 }
 /// rustc's `DebugList::entries`: one entry per item of an iterator.
@@ -1601,6 +1674,11 @@ self
 }
 pub fn finish(&mut self) -> Result {
 if self.has_fields {
+if self.f.alternate() {
+self.f.write_str(",");
+self.f.pretty_indent(-1);
+self.f.pretty_break();
+}
 self.f.write_str("]");
 } else {
 self.f.write_str("[]");
@@ -9969,6 +10047,9 @@ fn ty_to_meta(
             // `Option<Option<T>>` in a signature is one a dependent has to
             // recognise, so it is written down rather than dropped.
             ElemTy::Option(id) => ty_to_meta(*store.pointees.get(id as usize)?, adt_name, store),
+            // A fixed array as an element is the array type the row names, so
+            // `[[u8; 2]; 3]` is written as the nested array it is.
+            ElemTy::Array(id) => ty_to_meta(*store.pointees.get(id as usize)?, adt_name, store),
             // A reference whose pointee is not a struct: `Ty::PrimRef` and
             // `Ty::RefTo` have no spelling in this image either, and writing the
             // pointee alone would record `Vec<&u8>` as `Vec<u8>` — a dependent

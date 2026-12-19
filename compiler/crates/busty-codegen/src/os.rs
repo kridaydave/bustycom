@@ -48,6 +48,10 @@ pub fn declarations(intrinsic: Intrinsic) -> &'static [&'static str] {
         | Intrinsic::Close
         | Intrinsic::Fail
         | Intrinsic::Failed
+        | Intrinsic::Alternate
+        | Intrinsic::SetAlternate
+        | Intrinsic::PrettyIndent
+        | Intrinsic::PrettyBreak
         | Intrinsic::WriteStr
         | Intrinsic::WriteInt
         | Intrinsic::WriteUint
@@ -298,6 +302,10 @@ pub fn emit(
         | Intrinsic::Close
         | Intrinsic::Fail
         | Intrinsic::Failed
+        | Intrinsic::Alternate
+        | Intrinsic::SetAlternate
+        | Intrinsic::PrettyIndent
+        | Intrinsic::PrettyBreak
         | Intrinsic::WriteStr
         | Intrinsic::WriteInt
         | Intrinsic::WriteUint
