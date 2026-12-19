@@ -5765,6 +5765,16 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
     /// were. `false` is a row whose binding names a different type than the one the
     /// parameter was already bound to — `S<Proj, u8>` where `Proj` yields `i64` —
     /// which is rustc's E0271 and must not become a pass.
+    ///
+    /// A call bound names a parameter the same way, from the other end:
+    /// `impl<F: Copy + FnOnce(TokenMarker) -> T, T: Token> Peek for F` writes `T`
+    /// nowhere but `F`'s output, so the self type settles `F`, leaves `T` empty,
+    /// and the row was read as refuted at `T`'s bounds. rustc accepts that shape
+    /// because a call bound's output is the one position a parameter may stand in
+    /// alone (E0207 allows the output and not the input: `impl<F: FnOnce(T) -> T,
+    /// T>` is `the type parameter T is not constrained`), so `T` is read out of the
+    /// signature — syn's `lookahead.rs:336` and the `E0277 F: Sealed` that a
+    /// supertrait of `Peek` was answered with.
     fn solve_assoc_slots(&self, params: &[GenericParam], own: &[GenericParam], binds: &mut [Option<Ty>]) -> bool {
         for index in 0..params.len() {
             let Some(arg) = binds.get(index).copied().flatten() else { continue };
@@ -5780,6 +5790,53 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
                     Some(held) if held == answer => {}
                     Some(_) => return false,
                 }
+            }
+            if let Some(call) = params[index].call.as_ref() {
+                if !self.call_signature_binds(&call.sig, arg, index, own, binds) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    /// Fill the slots a row's call bound names in its own signature, from the call
+    /// bound the argument carries — [`Resolution::assoc_slot_answer`]' one field over.
+    ///
+    /// Only an argument that is the *asking* impl's own parameter is read: the row
+    /// `impl<F: FnOnce(Marker) -> T, T: Token> Sealed for F` is asked of the asker's
+    /// `F`, and the asker's own bound — the same signature written in the asker's
+    /// parameter space — says what the output stands for. A closed callable is left
+    /// as it was, because its output is knowable here but not at the projection:
+    /// `<fn(u8) -> i64 as Ends>::Out` is read by `assoc_binding_for`, which binds no
+    /// slot from a signature, so reading the argument's registered signature in this
+    /// function alone would accept the obligation and print `()` where rustc prints
+    /// the output. `false` is an argument whose signature gives one slot two types,
+    /// which no substitution makes one row.
+    fn call_signature_binds(&self, written: &FnSig, arg: Ty, index: usize, own: &[GenericParam], binds: &mut [Option<Ty>]) -> bool {
+        let Ty::Param(open) = arg else { return true };
+        let Some(asker) = own.get(open as usize).and_then(|mine| mine.call.as_ref()) else { return true };
+        if asker.sig.params.len() != written.params.len() {
+            return true;
+        }
+        for (want, have) in written.params.iter().zip(asker.sig.params.iter()).chain(std::iter::once((&written.ret, &asker.sig.ret))) {
+            if let Ty::Param(slot) = *want {
+                let slot = slot as usize;
+                if slot == index || slot >= binds.len() {
+                    continue;
+                }
+                match binds[slot] {
+                    None => binds[slot] = Some(*have),
+                    Some(held) if held == *have => {}
+                    Some(_) => return false,
+                }
+                continue;
+            }
+            // A closed part of the row's signature whose counterpart differs is a
+            // pair the binder does not decide: the call site refutes it, and
+            // `call_bound_refutes` is where coherence reads the same field.
+            if want != have {
+                return true;
             }
         }
         true
