@@ -23315,6 +23315,41 @@ self.is_place(base)
                         }),
                     });
                 }
+                // `v.split_at_mut(k)`: the same deref rustc takes to `[T]::split_at`,
+                // with the two halves as exclusive views of the vector's own buffer.
+                // The vector is written through, so the receiver has to be writable —
+                // and `MakeSlice { mutable: true }` is the pair whose bytes the
+                // writes land in.
+                if let ("split_at_mut", 1) = (name, args.len()) {
+                    let Some(place) = crate::iter::sequence_place(&receiver_expr) else {
+                        refusal(
+                            self.diags,
+                            span,
+                            "`split_at_mut` on a vector that is not a place (bind it to a `let` first, because the halves borrow it)",
+                        );
+                        return Err(());
+                    };
+                    self.check_place_can_write(&place, span, false)?;
+                    let index = self.check_expr(&args[0], Some(Ty::Int(IntTy::Usize)))?;
+                    let index = self.coerce(span, Ty::Int(IntTy::Usize), index)?;
+                    let slice_ty = Ty::Slice { elem, mutable: true, raw: false };
+                    let local = self.mint(slice_ty, false, span);
+                    let split = self.split_at_slice_mut(TExpr { ty: slice_ty, span, kind: TExprKind::Local(local) }, index, span)?;
+                    let ty = split.ty;
+                    return Ok(TExpr {
+                        ty,
+                        span,
+                        kind: TExprKind::Block(TBlock {
+                            stmts: vec![TStmt::Let {
+                                local,
+                                init: Some(TExpr { ty: slice_ty, span, kind: TExprKind::MakeSlice { place, mutable: true, elem, len: 0 } }),
+                            }],
+                            tail: Some(Box::new(split)),
+                            ty,
+                            diverges: false,
+                        }),
+                    });
+                }
                 // `a.chain(b)`: `a`'s elements, then `b`'s. rustc's is an adapter
                 // over two iterators; here both sides are vectors and the answer is
                 // a third, so the method consumes both — and a temporary needs no
@@ -24146,6 +24181,14 @@ self.is_place(base)
                     // The one name that answers nothing here is `as_slice` on a
                     // slice: rustc's `[T]::as_slice` is unstable, so the lookup
                     // below refusing it is what rustc does too.
+                } else if let ("split_at_mut", 1) = (name, args.len()) {
+                    // `[T]::split_at_mut`: the same cut as `split_at`, of the same
+                    // receiver, but the two halves are **exclusive** views — rustc
+                    // hands out one mutable borrow cut in two, which is the whole
+                    // point of the method.
+                    let index = self.check_expr(&args[0], Some(Ty::Int(IntTy::Usize)))?;
+                    let index = self.coerce(span, Ty::Int(IntTy::Usize), index)?;
+                    return self.split_at_slice_mut(receiver_expr, index, span);
                 } else if let ("split_at", 1) = (name, args.len()) {
                     // `split_at` cuts a slice at an index and answers the two
                     // halves — two subslices of the receiver, of whatever element
@@ -29390,6 +29433,42 @@ self.is_place(base)
             span,
             kind: TExprKind::Tuple(vec![first, second]),
         })
+    }
+
+    /// `[T]::split_at_mut`: the exclusive spelling of [`Self::split_at_slice`]. The
+    /// cut is the same composition of the receiver's own start and the written index,
+    /// and the two halves are the same pair of views — with `mutable` in the type,
+    /// which is what makes each half writable and what rustc's `(&mut [T], &mut [T])`
+    /// says. The two halves are disjoint by construction, so indexing both is a
+    /// program: `let (a, b) = v.split_at_mut(1); a[0] = 1; b[0] = 2;`.
+    fn split_at_slice_mut(&mut self, receiver_expr: TExpr, index: TExpr, span: Span) -> Result<TExpr, ()> {
+        let Some((place, start, end, inclusive, elem)) = self.slice_parts_of(&receiver_expr) else {
+            refusal(self.diags, span, "`split_at_mut` on a slice this build cannot take apart");
+            return Err(());
+        };
+        // The method takes `&mut self`, so an immutable binding (or a field reached
+        // through a shared reference) is rustc's E0596 here, not a program.
+        self.check_place_can_write(&place, span, false)?;
+        // `[T; N]::split_at_mut` reaches `[T]::split_at_mut` through the unsized
+        // coercion, so both halves are slices whichever container the receiver is.
+        let result_ty = Ty::Slice { elem, mutable: true, raw: false };
+        let usize_ty = Ty::Int(IntTy::Usize);
+        let cut = match start {
+            Some(start) => TExpr { ty: usize_ty, span, kind: TExprKind::Binary(BinOp::Add, start, Box::new(index.clone())) },
+            None => index,
+        };
+        let first = TExpr {
+            ty: result_ty,
+            span,
+            kind: TExprKind::SliceRange { base: place.clone(), start: None, end: Some(Box::new(cut.clone())), inclusive: false, elem },
+        };
+        let second = TExpr {
+            ty: result_ty,
+            span,
+            kind: TExprKind::SliceRange { base: place, start: Some(Box::new(cut)), end, inclusive, elem },
+        };
+        let tuple = self.store.intern_tuple(&[result_ty, result_ty]);
+        Ok(TExpr { ty: Ty::Tuple(tuple), span, kind: TExprKind::Tuple(vec![first, second]) })
     }
 
     /// `s.get(a..b)` — the checked range form: the subslice when the range is inside
