@@ -328,3 +328,82 @@ fn main() {
     assert!(!out.status.success(), "a program rustc refuses compiled");
     assert!(stderr.contains("E0382"), "the move is rustc's own code:\n{stderr}");
 }
+
+/// A dependency's `impl FromStr` answers `parse`, and not the integer parse
+/// beside it.
+///
+/// The impl's one method is `fn from_str(s: &str) -> Result<Self, Self::Err>`, so
+/// its `trait-method` row names `Result` — and `Result` was a spelling the image
+/// did not have. The row was dropped whole, the impl reached the dependent as no
+/// impl at all, and `"42".parse::<Num>()` silently resolved to the **integer**
+/// parse: `E0308 expected Num, found i32`, which is a wrong resolution rather
+/// than a refusal. This is the shape `proc-macro2`'s `TokenStream: FromStr` and
+/// every dependency's `impl FromStr` take.
+#[test]
+fn a_dependencys_from_str_answers_parse() {
+    agrees_with_rustc(
+        r#"
+pub struct Num(pub u8);
+
+impl core::str::FromStr for Num {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        if s == "x" {
+            return Err(String::from("bad"));
+        }
+        Ok(Num(7))
+    }
+}
+"#,
+        r#"
+use dep::Num;
+
+fn main() {
+    let n = "42".parse::<Num>().unwrap();
+    println!("{}", n.0);
+    match "x".parse::<Num>() {
+        Ok(v) => println!("ok {}", v.0),
+        Err(m) => println!("err {}", m),
+    }
+}
+"#,
+        "from-str",
+    );
+}
+
+/// A `Result` returned by a dependency is the type the dependency laid out.
+///
+/// The writer spells it `Result<A, B>` and the reader instantiates the floor's
+/// `Result` at those two arguments once the floor's own declaration has
+/// parameters. Instantiating it before that answers the **template**, whose
+/// layout is nothing like the instantiation's — the spelling that compiled a
+/// program and then segfaulted it (bustc exit 139 against rustc's `ok 4 / err
+/// 7`), which is a crash and not the refusal this build owes a shape it cannot
+/// do.
+#[test]
+fn a_result_crosses_a_crate_boundary() {
+    agrees_with_rustc(
+        r#"
+pub struct Num(pub u8);
+
+pub fn parse(s: &str) -> Result<Num, String> {
+    if s == "x" {
+        return Err(String::from("bad"));
+    }
+    Ok(Num(7))
+}
+"#,
+        r#"
+fn main() {
+    let n = dep::parse("42").unwrap();
+    println!("ok {}", n.0);
+    match dep::parse("x") {
+        Ok(n) => println!("ok {}", n.0),
+        Err(m) => println!("err {}", m),
+    }
+}
+"#,
+        "result-boundary",
+    );
+}
