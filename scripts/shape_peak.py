@@ -188,8 +188,13 @@ def measure_shape(shape, sizes, bustc, reps, warmup, out_dir, timeout, budget, d
     for size in sizes:
         entry = build(shape, size, out_dir)
         sub = os.path.join(out_dir, "runs", shape, size)
-        r_runs, b_runs, outcome = h2h.sweep(entry, "rustc", bustc, reps, warmup, sub,
-                                           timeout, budget, deadline)
+        # Four values since #1434: `sweep` also returns the `alt` arm's runs, which this
+        # instrument does not ask for. It took `alt` as a keyword with a default and
+        # changed its tuple at the same time, so every caller that unpacked three died
+        # with `ValueError` the first time the lane ran -- a signature change is not
+        # complete until the callers say so.
+        r_runs, b_runs, _alt_runs, outcome = h2h.sweep(entry, "rustc", bustc, reps, warmup,
+                                                      sub, timeout, budget, deadline)
         # One mapping, in `h2h`: a local default of `measured` here let a rung this
         # harness stopped at its wall enter the slope with a partial peak.
         status = h2h.status_of(outcome)

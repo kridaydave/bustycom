@@ -126,8 +126,10 @@ def run_shape(shape, sizes, a, b, reps, warmup, out_dir, timeout, budget, deadli
     for size in sizes:
         entry = shapes.build(shape, size, out_dir)
         sub = os.path.join(out_dir, "runs", shape, size)
-        a_runs, b_runs, outcome = h2h.sweep(entry, a, b, reps, warmup, sub,
-                                           timeout, budget, deadline)
+        # Four values since #1434 (`sweep` also returns the `alt` arm's runs, unused
+        # here); see the note in `shape_peak.py`.
+        a_runs, b_runs, _alt_runs, outcome = h2h.sweep(entry, a, b, reps, warmup, sub,
+                                                       timeout, budget, deadline)
         # One mapping, in `h2h`: a local default of `measured` here let a rung this
         # harness stopped at its wall enter the slope with a partial peak.
         status = h2h.status_of(outcome)
