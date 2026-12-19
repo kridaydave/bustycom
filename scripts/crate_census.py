@@ -392,6 +392,29 @@ def run(args):
     return 2 if found else 0
 
 
+def master_floor(asked="origin/master"):
+    """Master's floor as git holds it, and the revision it came from.
+
+    `(ref, None)` means the revision resolves and holds no floor: the floor's first
+    landing, where there is no committed claim for this branch to have lowered. Three
+    candidates when the caller named none, because a pull-request checkout fetches the
+    merge ref and not always the base branch: `HEAD^1` is the base tip of a merge ref,
+    which is the same tree `origin/master` names in a clone that never fetched it.
+    """
+    candidates = [asked] if asked != "origin/master" else ["origin/master", "master", "HEAD^1"]
+    for ref in candidates:
+        if subprocess.run(["git", "rev-parse", "--verify", "--quiet", ref], cwd=ROOT,
+                          capture_output=True).returncode != 0:
+            continue
+        shown = subprocess.run(["git", "show", "%s:%s" % (ref, FLOOR_PATH)], cwd=ROOT,
+                               capture_output=True, text=True)
+        if shown.returncode != 0:
+            return ref, None
+        return ref, floor_of(json.loads(shown.stdout), "%s:%s" % (ref, FLOOR_PATH))
+    raise NoBase("neither %s nor a parent commit can be read: the branch check reads master's floor, so this "
+                 "clone needs one of them fetched" % asked)
+
+
 def check(args):
     if args.artifact:
         floor = floor_of(load_json(FLOOR, "the floor"), FLOOR_PATH)
@@ -415,35 +438,19 @@ def check(args):
                                                     % FLOOR_PATH]}))
         return 2
     local = floor_of(load_json(FLOOR, "the floor"), FLOOR_PATH)
-    shown = subprocess.run(["git", "show", "%s:%s" % (args.master_ref, FLOOR_PATH)], cwd=ROOT,
-                           capture_output=True, text=True)
-    if shown.returncode != 0:
-        # Two different failures, and only one of them is this branch's. A ref this
-        # clone cannot resolve is a shallow clone and refuses with 4; a ref that
-        # resolves and simply does not hold the file is the floor's first landing,
-        # where there is no committed claim for this branch to have lowered.
-        known = subprocess.run(["git", "rev-parse", "--verify", "--quiet", args.master_ref], cwd=ROOT,
-                               capture_output=True, text=True)
-        if known.returncode != 0:
-            stderr = (shown.stderr or "").strip().splitlines()
-            raise NoBase("%s:%s cannot be read (%s): the branch check reads master's floor, so this clone needs "
-                         "`%s` fetched" % (args.master_ref, FLOOR_PATH, stderr[0] if stderr else "no such revision",
-                                           args.master_ref))
+    ref, master = master_floor(args.master_ref)
+    if master is None:
         print(json.dumps({"ok": True, "branch": local["compiled"], "master": None, "problems": [],
-                          "note": "%s holds no %s, so there is no committed floor this branch could have "
-                                  "lowered: the first one is written by `--write --as-writer` from a census"
-                                  % (args.master_ref, FLOOR_PATH)}))
+                          "note": "%s resolves and holds no %s, so there is no committed floor this branch "
+                                  "could have lowered: the first one is written by `--write --as-writer` from a "
+                                  "census" % (ref, FLOOR_PATH)}))
         return 0
-    try:
-        master = floor_of(json.loads(shown.stdout), "%s:%s" % (args.master_ref, FLOOR_PATH))
-    except SystemExit as error:
-        raise NoBase("%s:%s is not a floor (%s)" % (args.master_ref, FLOOR_PATH, error))
     found = branch_problems(local, master)
     print(json.dumps({"ok": not found, "branch": local["compiled"], "master": master["compiled"],
                       "branch_names": len(local["crates"]), "master_names": len(master["crates"]),
                       "problems": found}, indent=2) if not args.text else
           "\n".join(["floor: %d compiled on this branch, %d on %s (%d of %d names unchanged)"
-                     % (local["compiled"], master["compiled"], args.master_ref,
+                     % (local["compiled"], master["compiled"], ref,
                         len(set(local["crates"]) & set(master["crates"])), len(master["crates"]))]
                     + ["  - " + problem for problem in found]))
     return 2 if found else 0

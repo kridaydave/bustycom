@@ -3676,11 +3676,32 @@ jobs:
     # sha with a fresh tree, `CARGO_TARGET_DIR` and `TMPDIR` apiece; two attempts that
     # disagree have no number to offer and the lane says so.
     #
-    # **Master and on demand only.** A census builds 22 crates twice and it gates no
-    # merge, so it never takes a runner from the pull-request lanes that do: the
-    # branch half of the floor (`--check`, which refuses a lowered floor and reads no
-    # compiler) runs in `selftest` instead, where it costs a `git show`.
-    if: (github.event_name == 'push' && github.ref == 'refs/heads/master') || github.event_name == 'workflow_dispatch'
+    # **Master and on demand only, and what a landing pays for it.** A census builds 22
+    # crates twice and gates no merge, so it never takes a runner from the pull-request
+    # lanes that do: the branch half of the floor (`--check`, which refuses a lowered
+    # floor and reads no compiler) runs in `selftest` instead, where it costs a `git
+    # show`. On a landing it is one hosted runner: `build`'s ~2 minutes for the release
+    # binary and 42-67 s for the census itself. What that buys is the sentence the
+    # number has never had -- a count that falls is red **on the landing that caused
+    # it**, by crate name, instead of in a hand-run census three hours later that nobody
+    # can compare with the last one.
+    # `on.push` above is already scoped to `master`, so `push` here means a landing and
+    # nothing else -- written without the `github.ref` clause so that
+    # `harness/tests/test_derived.py` can read the condition and hold this job's cost
+    # against the landing's pinned set.
+    #
+    # `needs: [settle]` and the settle clause are the landing's own rule, the same one
+    # `build` takes: a landing a newer push superseded measures nothing, so a tip that
+    # moved costs one short gate and no census. `always()` because `settle` is skipped on
+    # every event that is not a push, and a job that needs a skipped job is skipped
+    # whatever its own `if` says -- fail open, so a settle that produced no output cannot
+    # turn a dispatch into an empty green run.
+    # The two events are named rather than excluded, because a `merge_group` entry is
+    # held to a pull request's shape everywhere in this file and this lane must not join
+    # it: a batch entry proves what the merge is gated on, and nothing is gated on a
+    # census.
+    needs: [settle]
+    if: always() && (github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && needs.settle.outputs.verify != 'no'))
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:

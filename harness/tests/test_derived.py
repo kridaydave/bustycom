@@ -3432,17 +3432,32 @@ class MergeQueueTest(unittest.TestCase):
         that only report (`memory`'s row) buy nothing there, and the nightly measures
         them. So the set is pinned: a new job that runs on `push` has to be argued for
         here, in runner slots, and not added in passing.
+
+        `census` is the first job admitted since this rule was written, and the argument
+        is the one a number needs rather than the one a lane would like: how many of
+        `fixtures/distance-tree`'s 22 crates compile was quoted as 11, 10 and 11 again
+        inside one night, and no artifact in hand could say which of the three was a
+        regression, because each was a hand-run over a different trunk. A committed floor
+        needs a measurer, and a measurer on the nightly alone reports a crate that left
+        the set up to a day after the landing that removed it -- which is precisely the
+        failure being fixed. So it runs on a landing: one hosted runner, `build`'s ~2
+        minutes for the release binary plus 42-67 s for the census itself, and no pull
+        request pays any of it (the branch half of the floor is `--check` in `selftest`,
+        which reads two files and no compiler). `distance`, whose subject is the same
+        tree, stays off `push` because its row is a series no merge waits on; this one is
+        a gate over a committed minimum, which is the difference.
         """
         jobs = self.jobs(self.read("busty.yml"))
         # The landing that owns the tip: `settle` verified and let `build` through.
         ran = sorted(name for name, job in jobs.items()
                      if self.runs(self.condition(job, name), "push",
                                   needs={"settle": {"verify": "yes"}}))
-        self.assertEqual(ran, ["build", "llvm-cache", "selftest", "settle", "verdict"],
+        self.assertEqual(ran, ["build", "census", "llvm-cache", "selftest", "settle", "verdict"],
                          "a landing runs %s: a push is the gate (`settle`), the two lanes it lets "
-                         "through (`build` and the corpus gate `selftest`), and `verdict`, which is "
-                         "what turns a silent skip into a red run; everything else waits for the "
-                         "nightly" % ", ".join(ran))
+                         "through (`build` and the corpus gate `selftest`), the census that holds a "
+                         "committed floor and so must read the landing that moved it, and `verdict`, "
+                         "which is what turns a silent skip into a red run; everything else waits "
+                         "for the nightly" % ", ".join(ran))
         # The landing a newer push superseded: the gate stands it down, and `selftest` cannot
         # outlive the build it reads (a job whose `needs` was skipped is skipped), so the
         # whole landing costs one short job.
