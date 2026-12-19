@@ -979,6 +979,10 @@ pub struct TraitTree {
     /// Macro items, counted and refused by name rather than dropped: a dropped
     /// one makes a use of it an unresolved name.
     pub other_items: usize,
+    /// Whether the declaration was written `unsafe trait`: every `impl` of it
+    /// must be an `unsafe impl`, a promise about a contract the compiler cannot
+    /// check — `bytemuck`'s `Pod` and `zerocopy`'s `FromBytes` are the shapes.
+    pub unsafety: bool,
     pub attrs: Attrs,
 }
 
@@ -6985,6 +6989,7 @@ fn trait_tree<S: SpanSource>(
         consts,
         assoc_types,
         other_items,
+        unsafety: item.unsafety.is_some(),
         attrs,
     }
 }

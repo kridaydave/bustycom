@@ -8607,6 +8607,7 @@ fn meta_trait(
             supertraits: Vec::new(),
             markers: Vec::new(),
             whole: false,
+            unsafety: false,
         };
     };
     busty_meta::MetaTrait {
@@ -8656,6 +8657,10 @@ fn meta_trait(
             .collect(),
         markers: declaration.markers.clone(),
         whole: declaration.methods_read,
+        // The declaration's `unsafe`: what holds a dependent's `impl` to an
+        // `unsafe impl` of a trait the compiler cannot verify, bytemuck's `Pod`
+        // being the shape that reaches a real build.
+        unsafety: declaration.unsafety,
     }
 }
 
