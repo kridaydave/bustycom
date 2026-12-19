@@ -551,6 +551,78 @@ reads the name off the declaration, and two checks hold the line from both sides
 off the compiler, because a placeholder that arrives through a `format!` slot is
 invisible to a source scan.
 
+## What a generic item's body is: the side `.bmeta`
+
+A generic item's body crosses in a **file of its own**, `lib<stem>.bmeta`, written
+beside `lib<stem>.rmeta` by the crate that declares the item (`BUSTYBODY1`,
+`busty_meta::BODY_MAGIC`). It is not in the image, and the reason is the 10x
+peak-memory block: an image is read by **every** dependent that links the crate,
+while a body is read only by one that instantiates the template it belongs to.
+Bodies in the image would spend a dependent's peak on generic code it never calls;
+a side file costs nothing until it is used.
+
+**What the declaring crate does.** After the item pass, and before the source text
+and the bodies are freed, every **public generic function** this crate declares is
+checked once with its own parameters in place of the arguments (`Ty::Param(pos)`),
+borrow-checked, lowered to MIR, and encoded — all in a scratch diagnostic bag. Three
+outcomes, and the third is why this is safe to land on a tree that compiles crates:
+
+- the body fits the format's vocabulary, and is carried;
+- it does not check, does not borrow-check, or uses a shape the format does not
+  spell, and is **withheld by name and reason** in the same file;
+- and in both cases the *library* builds exactly as it did before.
+
+The check is the one thing a body needs before it can be carried at all: a template
+is checked once per instantiation today and never as a declaration, so a body that
+nobody instantiated had no checked form to send. Running it here, on the public
+generic surface only, is what makes the file exist; a body that fails it stays a
+refusal at the dependent's call, with the same sentence the withheld path gives.
+
+**What the format spells.** `BUSTYBODY1` is a symbolic body: types are the image's
+own spellings (`param:<pos>` for one the declaration's parameters fill), places are
+local indices, and the statements are one vocabulary:
+
+```
+body    <path> <value-parameter count> <return ty>
+local   <ty>                      # one per local, parameters first
+copy    <to> <from>               # a whole-local assignment
+return  copy <from> | -           # what the body returns
+withheld <path> <reason>
+```
+
+Everything else — a call, an arithmetic step, a field or an index, a borrow, a drop,
+a second block, a closure — is **withheld**, never dropped: a body that lost a
+statement would compile a shorter function than the library wrote and a program
+built from it would print something rustc does not. Two caps keep the worst case
+stated rather than open-ended: 64 KiB of encoded body per item and 4096 items per
+crate, both refused **by name** above the bound.
+
+**What the dependent does.** Registration reads the side file for every `--extern`
+that has one, resolves the body's types against the parameter list its signature is
+registered under, and allows the template to be instantiated. The instance's
+arguments are substituted into the locals and the return type
+(`Resolution::subst_ty`), the statements are copied as they were carried, and the
+object is emitted under **this crate's** symbol — the clone def is the dependent's
+own, so nothing about linking or the ABI changes. The checker and the borrow checker
+are not re-run: the declaring crate ran both, and the dependent is substituting into
+a body it cannot see the source of.
+
+**One rule the format cannot express, and refuses instead.** There is no release in
+this vocabulary, so a carried body may only leave a value behind if that value owns
+no storage. An instantiation at an argument type that *does* own — `dep::keep(…)` at
+`String` over `pub fn keep<T>(v: T)` — is refused at the instantiation
+(`BUSTY002`, naming the item), where the concrete type is known. The alternative is a
+frame that leaks the library's buffer, which is a wrong answer where rustc runs.
+
+**What is measured by it.** `compiler/crates/busty-driver/tests/carried_body.rs`
+builds a dependency the way cargo does and asserts, in five programs: a call prints
+what rustc prints (`3 7` and `hello`); a body the format cannot spell is refused by
+name; an instantiation that would leak is refused; the same item at an inert type
+runs; and the side file carries what the image withholds. `quote`'s
+`TokenStream::extend` — a `match` whose arms delegate to another generic `extend`
+through an adapter closure — is *not* reachable by this rung, and the reason is
+recorded in the handoff named below.
+
 ## The rlib
 
 `--emit=link` on a library writes an `ar` archive of the crate's objects, which is

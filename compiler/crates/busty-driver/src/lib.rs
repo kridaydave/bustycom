@@ -21,6 +21,7 @@
 //! only something the document claims.
 
 pub mod accounting;
+pub mod carry;
 pub mod cli;
 pub mod derive;
 pub mod doctest;
