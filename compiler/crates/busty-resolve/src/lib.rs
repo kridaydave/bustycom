@@ -4913,6 +4913,11 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
     /// The template a def's head is: a clone's template, or the def itself.
     fn head(&self, ty: Ty) -> Ty {
         match ty {
+            // An impl written **on the object** — `impl Display for dyn Expected` — is
+            // filed under the object type, and a call's receiver names the reference to
+            // it: rustc autoderefs the receiver to the object before it looks a method
+            // up, and the two meet here.
+            Ty::Dyn { def, markers, .. } => Ty::DynPointee { def, markers },
             Ty::Adt(def) => match self.instance(def) {
                 Some(row) => Ty::Adt(row.template),
                 None => ty,
@@ -7056,13 +7061,22 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
         }
         seen.push(def);
         let Some(declared) = self.trait_of(def) else { return };
-        for index in 0..declared.methods.len() as u32 {
+        // A trait this crate declares walks its own list; one that came from an image
+        // walks the rows the image wrote for the declaration, which is the same order
+        // the declaring crate laid its objects out in. Two different lists would put
+        // two different methods in one slot, and a dispatch through the object would
+        // call the wrong body.
+        let methods: &[TraitMethod] = match declared.methods.is_empty() {
+            true => &declared.declared_methods,
+            false => &declared.methods,
+        };
+        for index in 0..methods.len() as u32 {
             // A method the declaration restricted with `where Self: Sized` is not
             // one a trait object carries: it holds for every type an impl can be
             // written for and for none that `dyn` stands for, so it takes no slot.
             // The trait stays object-safe on its other methods, which is what
             // makes the restriction useful rather than fatal.
-            if declared.methods[index as usize].sized_self {
+            if methods[index as usize].sized_self {
                 continue;
             }
             out.push((def, index));
@@ -7075,7 +7089,12 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
     /// One method a trait declares, by the trait and its position in that
     /// trait's declaration.
     pub fn trait_method(&self, def: DefId, index: u32) -> Option<&TraitMethod> {
-        self.trait_of(def)?.methods.get(index as usize)
+        let declared = self.trait_of(def)?;
+        // An **imported** declaration's methods are the rows the image carried, in the
+        // declaration's own order ([`TraitDef::declared_methods`]): `methods` is empty
+        // for a trait that came from an image, and those rows are what a `dyn` call is
+        // typed from and what a trait object's table is laid out by.
+        declared.methods.get(index as usize).or_else(|| declared.declared_methods.get(index as usize))
     }
 
     /// The slot of one trait's method in `dyn Trait`'s table: the question
@@ -10107,6 +10126,10 @@ fn extern_receiver_ty(store: &mut Store, self_ty: Ty, kind: ReceiverKind) -> Opt
     match (self_ty, kind) {
         (ty, ReceiverKind::Value) => Some(ty),
         (Ty::Adt(def), _) => Some(Ty::Ref { def, mutable }),
+        // `&self` on an object type is the reference to it: `impl Display for dyn
+        // Expected` writes `fn fmt(&self, …)`, and the receiver a dependent's call
+        // hands over is the `&dyn Expected` value — the same two words.
+        (Ty::DynPointee { def, markers }, _) => Some(Ty::Dyn { def, mutable, owned: false, markers }),
         (Ty::StrPointee, ReceiverKind::Ref) => Some(Ty::Str),
         (Ty::StrPointee, _) => Some(Ty::StrMut),
         (ty, _) => ElemTy::of(store, ty)
@@ -11255,7 +11278,7 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
         // a length, a pattern — so the def is registered on the type (or on the
         // trait's impl of it) exactly where this crate's own `impl` would put it.
         for constant in &krate.assoc_consts {
-            let Some(self_ty) = extern_self_ty(store, res, &constant.ty, &adts) else {
+            let Some(self_ty) = extern_self_ty(store, res, root, &constant.ty, &adts) else {
                 withhold_unspellable(
                     diags,
                     &mut unspellable,
@@ -11345,7 +11368,7 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
         let mut carried: Vec<(DefId, Ty, Vec<Ty>, Vec<(String, Ty)>, DefId)> = Vec::new();
         for (at, item) in krate.trait_impls.iter().enumerate() {
             let resolved = (|| {
-                let self_ty = extern_self_ty(store, res, &item.self_ty, &adts)?;
+                let self_ty = extern_self_ty(store, res, root, &item.self_ty, &adts)?;
                 let (_, trait_def) = extern_trait_def(store, res, root, &item.trait_path)?;
                 let mut trait_args = Vec::with_capacity(item.trait_args.len());
                 for arg in &item.trait_args {
@@ -11439,7 +11462,7 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
                 }
                 continue;
             }
-            let Some(self_ty) = extern_self_ty(store, res, &method.self_ty, &adts) else {
+            let Some(self_ty) = extern_self_ty(store, res, root, &method.self_ty, &adts) else {
                 withhold_unspellable(
                     diags,
                     &mut unspellable,
@@ -11784,11 +11807,27 @@ fn bind_extern_reexports(store: &mut Store, res: &mut Resolution, root: ModuleId
 /// caller reports: a row whose self type does not exist says so rather than
 /// attaching itself to nothing.
 fn extern_self_ty(
-    store: &Store,
-    res: &Resolution,
+    store: &mut Store,
+    res: &mut Resolution,
+    root: ModuleId,
     token: &str,
     adts: &std::collections::HashMap<String, DefId>,
 ) -> Option<Ty> {
+    // An impl written on a **trait object**, spelled `dyn <trait path>` with the
+    // `+ Send`/`+ Sync` markers the header wrote: `impl Display for dyn Expected +
+    // '_` in a dependency is what makes a dependent's `format!("{}", e)` answerable
+    // for its own `&dyn Expected`. The object is the whole type rustc keys the impl
+    // on, so the markers are part of it.
+    if let Some(rest) = token.strip_prefix("dyn ") {
+        let mut parts = rest.split(" + ");
+        let head = parts.next()?;
+        let (_, def) = extern_trait_def(store, res, root, head)?;
+        let mut markers = busty_store::AutoTraits::default();
+        for marker in parts {
+            markers = markers.union(busty_store::AutoTraits::named(marker)?);
+        }
+        return Some(Ty::DynPointee { def, markers });
+    }
     match token {
         "str" => Some(Ty::StrPointee),
         "String" => Some(Ty::String),

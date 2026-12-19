@@ -15,12 +15,12 @@ format to be useful: cargo hands the dependent the artifact the first invocation
 wrote, so this compiler writes its own image beside that artifact and reads it
 back.
 
-The image is `BUSTYMETA22`, line-oriented text. Text because a reader has to be
+The image is `BUSTYMETA23`, line-oriented text. Text because a reader has to be
 readable when it goes wrong: a build that cannot read a dependency names the
 record it stopped at, and a byte dump names nothing.
 
 ```
-BUSTYMETA22
+BUSTYMETA23
 crate	helper
 fn	poke	busty_helper_<hash>_1425		i64	unsafe
 method	Point	new	busty_helper_<hash>_1427	-		i64,i64	Point	safe
@@ -200,7 +200,9 @@ shift every slot after the restricted one. Two differences from a `method` recor
 are deliberate:
 
 - The self type is a token, not a type: `str`, a primitive's own name, `String`,
-  `bool`, `char`, or a path the image's `struct` records carry. A `MetaTy` never
+  `bool`, `char`, a path the image's `struct` records carry, or — since `BUSTYMETA23` —
+  a **trait object** written `dyn <trait path>` with its `+ Send`/`+ Sync` markers, which
+  is the type an `impl Display for dyn Expected` is keyed on. A `MetaTy` never
   spells the bare unsized `str` an `impl … for str` names. The path may name
   **another image's** type: a crate that writes `impl ItsTrait for dep::X` is the
   authority for the method it defines and `dep` for the type, so the record carries

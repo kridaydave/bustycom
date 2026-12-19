@@ -48,6 +48,13 @@ pub const RUSTC_META_VERSION: &str = "1.99.0";
 /// Our image's magic, version included: a v1 image and a v2 image are different
 /// formats, and a reader that guessed would decode one as the other.
 ///
+/// `BUSTYMETA23` widens what a `trait-impl` and a `trait-method` record's **self type**
+/// may spell: an impl written on a **trait object** crosses as `dyn <trait path>` with
+/// the `+ Send`/`+ Sync` markers the header wrote (`impl Display for dyn Expected +
+/// '_`). A `BUSTYMETA22` reader answers such a row as a self type it cannot spell and
+/// withholds it, which is a refusal and not a wrong answer — the bump is what says the
+/// vocabulary changed rather than that the image is corrupt.
+///
 /// `BUSTYMETA22` adds the `sized`/`any` token to the `trait-method` record, and
 /// with it the first rows a **declaration** writes: one per method it declares, with
 /// `impl_ix` `-` and the self type written `Self`. A `trait` record has always
@@ -258,7 +265,7 @@ pub const RUSTC_META_VERSION: &str = "1.99.0";
 /// not what that image says. So a v3 image is refused by name ([`MetaError::Version`])
 /// and the driver turns that into "rebuild the dependency": the dependency is
 /// recompiled, and its new image carries the bodies.
-pub const MAGIC: &str = "BUSTYMETA22";
+pub const MAGIC: &str = "BUSTYMETA23";
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum MetaError {
