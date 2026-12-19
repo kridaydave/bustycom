@@ -2018,8 +2018,6 @@ pub fn pattern_always(pattern: &TPat) -> bool {
 /// the two cannot disagree about which clauses are reachable, and `match` asks the
 /// same question through `uncovered_value`.
 pub fn covers_every_value(res: &busty_resolve::Resolution, store: &busty_store::Store, pattern: &TPat, ty: Ty) -> bool {
-    let mut covered = Vec::new();
-    note_cover(&mut covered, pattern);
     let ty = match ty {
         Ty::Ref { def, .. } => Ty::Adt(def),
         Ty::AppRef { app, .. } => Ty::App(app),
@@ -2029,7 +2027,47 @@ pub fn covers_every_value(res: &busty_resolve::Resolution, store: &busty_store::
         Some((def, _)) => Ty::Adt(def),
         None => ty,
     };
+    // An **enum** a dependency marked `#[non_exhaustive]` has values this crate
+    // cannot name — `Shape::Round` tomorrow, with the variants it carries today
+    // unchanged — so no variant pattern covers it, however few variants the record
+    // lists. `let helper::Shape::Round = s;` is `E0005` for the reason rustc gives
+    // it: the binding may be handed a variant this crate has never heard of.
+    //
+    // A *struct* is the other answer and stays out of this test: a pattern that
+    // writes `..` is irrefutable whatever the declaration may grow (and one that
+    // omits it is `E0638` at the pattern itself), so refusing here would be a
+    // false refusal of `let Config { width, .. } = c;`.
+    if let Ty::Adt(def) = ty {
+        if res.adt(def).is_some_and(|adt| adt.kind == AdtKind::Enum)
+            && non_exhaustive_from_an_image(res, def)
+            && !is_wildcard_pattern(pattern)
+        {
+            return false;
+        }
+    }
+    let mut covered = Vec::new();
+    note_cover(&mut covered, pattern);
     uncovered_value(res, store, &covered, ty, &[]).is_none()
+}
+
+/// Whether `def` is a type a **dependency** declared with `#[non_exhaustive]` — the
+/// one case where the attribute restricts anything, because the crate that wrote it
+/// may still build and match the type whole.
+fn non_exhaustive_from_an_image(res: &busty_resolve::Resolution, def: DefId) -> bool {
+    res.adt(def).is_some_and(|adt| adt.non_exhaustive) && res.extern_image_of(res.module_of(def)).is_some()
+}
+
+/// Whether a pattern matches whatever it is given, which is the one thing a
+/// `#[non_exhaustive]` type's dependent may write: `_`, a binding, or either of
+/// those behind `&` or `x @`. A variant pattern is *not* one, however few variants
+/// the type carries — the declaration may add one this crate cannot see, which is
+/// the whole of what the attribute promises.
+fn is_wildcard_pattern(pattern: &TPat) -> bool {
+    match pattern {
+        TPat::Wild | TPat::Bind(_) => true,
+        TPat::RefDeref { inner, .. } | TPat::At { inner, .. } => is_wildcard_pattern(inner),
+        _ => false,
+    }
 }
 
 /// The first value of `ty` these covers leave unmatched, if any: `None` when they
@@ -6229,6 +6267,17 @@ impl<'a> Checker<'a> {
                 Some(elem) => Ty::Slice { elem, mutable, raw },
                 None => ty,
             },
+            // A bare `[T]` is the *unsized* type a reference to a slice points at,
+            // and every question about a slice's value — its length, an element, an
+            // index, its iterator — is written for the pair that reference is. So
+            // the unsized spelling reads as the value here, exactly as a chain reads
+            // as the vector it materialises: `self.len()` inside `impl Len for [u8]`
+            // is the length of the slice `self` points at. The distinction the two
+            // spellings carry is asked about the *type* (`&T` at `T = [u8]` is the
+            // pair, at `T = &[u8]` a word), never about a slice's value.
+            Ty::SlicePointee { elem } => {
+                Ty::Slice { elem: self.slot_now(elem).unwrap_or(elem), mutable: false, raw: false }
+            }
             Ty::Array { elem, len } => match self.slot_now(elem) {
                 Some(elem) => Ty::Array { elem, len },
                 None => ty,
@@ -6770,17 +6819,25 @@ impl<'a> Checker<'a> {
                     // `&T`, which is rustc's E0308.
                     Ty::Str if !mutable => Ty::StrPointee,
                     Ty::StrMut if admits(true) => Ty::StrPointee,
-                    // `&[T]` and `&dyn Trait` are the references to the unsized
-                    // `[T]` and `dyn Trait`, which this build names by that same fat
-                    // pair — binding `T` to it, and `&T` back through `referenced`,
-                    // is the identity `fn need<T: ?Sized>(x: &T)` needs to take a
-                    // slice or an object. A `&&str` and the like arrive as a
-                    // `RefTo`, whose pointee is the value above.
+                    // `&[T]` and `&dyn Trait` are references to the *unsized*
+                    // `[T]` and `dyn Trait`, so `T` binds to the unsized spelling —
+                    // as `&str` above binds it to `Ty::StrPointee` — and `&T` back
+                    // through `referenced` is the fat pair again. That is the
+                    // identity `fn need<T: ?Sized>(x: &T)` needs to take a slice or
+                    // an object.
+                    //
+                    // Binding the value spelling instead made the two readings of
+                    // `T` one type: a `&&[u8]` argument (where `T` is the reference
+                    // *value*) and a `&[u8]` argument (where `T` is the unsized
+                    // slice) bound the same `T`, so the reference to it was one width
+                    // for both and rustc's answers — 8 and 16 — could not both be
+                    // given. A `&&str` and the like arrive as a `RefTo`, whose
+                    // pointee is the value above.
                     Ty::Slice { elem, mutable: mutability, raw: false } if admits(mutability) => {
-                        Ty::Slice { elem, mutable: false, raw: false }
+                        Ty::SlicePointee { elem }
                     }
                     Ty::Dyn { def, mutable: mutability, owned: false, markers } if admits(mutability) => {
-                        Ty::Dyn { def, mutable: false, owned: false, markers }
+                        Ty::DynPointee { def, markers }
                     }
                     _ => return None,
                 };
@@ -7130,6 +7187,20 @@ impl<'a> Checker<'a> {
                     (false, true) => None,
                     _ => Some(Ty::Slice { elem, mutable: m, raw: xr }),
                 }
+            }
+            // Two unsized slices agree when their elements do: an impl written
+            // `for [A]` is one type for every `A`, so the receiver's `[u8]` meets
+            // its `[A]` here — the same question the arm above answers for the
+            // value spelling, which the receiver and the impl header each arrive
+            // as once `pointee_head` has normalised them.
+            (Ty::SlicePointee { elem: x }, Ty::SlicePointee { elem: y }) => {
+                self.unify_elem(x, y).map(|elem| Ty::SlicePointee { elem })
+            }
+            (Ty::SlicePointee { elem: x }, Ty::Slice { elem: y, raw: false, .. }) => {
+                self.unify_elem(x, y).map(|elem| Ty::SlicePointee { elem })
+            }
+            (Ty::Slice { elem: x, raw: false, .. }, Ty::SlicePointee { elem: y }) => {
+                self.unify_elem(x, y).map(|elem| Ty::SlicePointee { elem })
             }
             // Two boxed slices agree when their elements do: `Box::from(b)` read at
             // an annotation is the annotation's element with the argument's settled
@@ -9927,9 +9998,12 @@ self.is_place(base)
                 let _ = self.unify(elem.ty(self.store), settled.ty(self.store));
                 Some(Ty::PrimRef { elem: settled, mutable })
             }
-            // A slice and a trait object have no second reference spelling here,
-            // so `&&[T]` is refused rather than aliased to the value.
-            Some(reference) if matches!(reference, Ty::Slice { .. } | Ty::Dyn { owned: false, .. }) => None,
+            // A fat pointer is a value with a size, so the reference to it is one
+            // thin word: `&&[T]` and `&&dyn Trait` are the `RefTo` row a written
+            // one already resolves to, never the pair the value itself is.
+            Some(reference) if matches!(reference, Ty::Slice { raw: false, .. } | Ty::Dyn { owned: false, .. }) => {
+                Some(Ty::RefTo { pointee: self.store.intern_pointee(referent), mutable })
+            }
             other => other,
         }
     }
@@ -11418,6 +11492,43 @@ self.is_place(base)
                         true => Ty::StrMut,
                         false => Ty::Str,
                     }),
+                    // A written reference to a value that is itself a fat pointer:
+                    // `&&[T]` and `&&dyn Trait`. The value is a type with a size,
+                    // so the reference to it is one thin word — rustc answers 8 for
+                    // `size_of::<&&[u8]>()` and 8 for `size_of::<&&dyn Trait>()`.
+                    // The pointee's type is the spelling the *unsized* type has as
+                    // well, so only the written form can say which this `&` is
+                    // over; see `busty_resolve::spells_a_reference`.
+                    Some(value @ (Ty::Slice { raw: false, .. } | Ty::Dyn { owned: false, .. }))
+                        if busty_resolve::spells_a_reference(of.as_ref()) =>
+                    {
+                        Some(Ty::RefTo { pointee: self.store.intern_pointee(value), mutable: *mutable })
+                    }
+                    // `&T` where `T` is a parameter of this body instantiated at a
+                    // fat pointer: `T = &dyn Trait`, `T = &[u8]`. The value is two
+                    // words, so the reference to it is one — and this build's
+                    // argument list carries one spelling for both a fat-pointer
+                    // value and the unsized type it points at, so `referenced`
+                    // answers the pair here. That is a width rustc never gives
+                    // (`size_of::<&T>()` is 8 at `T = &[u8]`), so the shape is
+                    // refused by name rather than answered with a number.
+                    Some(value @ (Ty::Slice { raw: false, .. } | Ty::Dyn { owned: false, .. }))
+                        if matches!(
+                            of.as_ref(),
+                            TySrc::Named(name)
+                                if self.res.params(self.param_owner).iter().any(|param| &param.name == name)
+                        ) =>
+                    {
+                        refusal(
+                            self.diags,
+                            span,
+                            &format!(
+                                "a reference to `{}` through a generic parameter, whose instantiation this build cannot tell from the unsized type it points at (so the width of the reference would be a number rustc never gives)",
+                                self.shown(value)
+                            ),
+                        );
+                        None
+                    }
                     Some(reference) => Some(reference),
                     None => {
                         refusal(
@@ -20188,12 +20299,12 @@ self.is_place(base)
         // `impl` on the pointee is found by a `&str` receiver and by a `&mut str`
         // one alike. Both sides are compared at the pointee, which is the type the
         // impl is for.
-        let ty = self.str_pointee_of(ty);
+        let ty = self.pointee_head(ty);
         if method.impl_params().is_empty() {
             // An impl with no parameters is one type, and it applies to that type
             // and no other: `impl Show for Wrap<bool>` is not a candidate for a
             // `Wrap<i64>` receiver.
-            return self.unify(ty, self.str_pointee_of(method.self_ty)).is_some();
+            return self.unify(ty, self.pointee_head(method.self_ty)).is_some();
         }
         let vars: Vec<Ty> = method.impl_params().iter().map(|_| self.fresh_generic(span)).collect();
         let mut vars = vars;
@@ -20240,12 +20351,19 @@ self.is_place(base)
         false
     }
 
-    /// The `str` a receiver's reference points at: `&str` and `&mut str` are one
-    /// type to an impl written `for str`, which is how rustc's `impl str` block is
-    /// reached through either reference.
-    fn str_pointee_of(&self, ty: Ty) -> Ty {
+    /// The type with no size a receiver's reference points at: `&str` and `&mut str`
+    /// are one type to an impl written `for str`, `&[T]` to one written `for [T]`,
+    /// and `&dyn Trait` to one written for the object — which is how rustc reaches
+    /// each of those blocks through a reference to the type it is for.
+    fn pointee_head(&self, ty: Ty) -> Ty {
         match self.representative(ty) {
             Ty::Str | Ty::StrMut => Ty::StrPointee,
+            // A `[T]`, a `str` and a `dyn Trait` are the heads their references are
+            // found under, and each unsized type has its own spelling: the value
+            // spelling (`Ty::Slice`, `Ty::Dyn`) is what a *reference* to one is, so a
+            // receiver written either way meets an impl written with the other.
+            Ty::Slice { elem, raw: false, .. } => Ty::SlicePointee { elem },
+            Ty::Dyn { def, owned: false, markers, .. } => Ty::DynPointee { def, markers },
             other => other,
         }
     }
@@ -20278,8 +20396,8 @@ self.is_place(base)
             return elem_ok && len_ok;
         }
         let expected = self.res.subst_shape(&mut *self.store, self_ty, vars);
-        let expected = self.str_pointee_of(expected);
-        self.unify(self.str_pointee_of(receiver), expected).is_some()
+        let expected = self.pointee_head(expected);
+        self.unify(self.pointee_head(receiver), expected).is_some()
     }
     /// Whether this type is a template named without its arguments — `Outer` rather
     /// than `Outer<i64>`. A concrete struct is an `Adt` too, and must not be read as
@@ -28734,7 +28852,7 @@ self.is_place(base)
             );
             return Err(());
         }
-        if !self.cut_from_place(ty) {
+        if !self.cut_from_place(ty) && !self.parents_release_by_field(&place) {
             refusal(self.diags, span, &format!("moving a field out of a struct (`{written}`)"));
             return Err(());
         }
@@ -29859,7 +29977,7 @@ self.is_place(base)
             return Err(());
         }
         let owns = self.owns_a_read_value(receiver_expr.ty);
-        if owns && !self.cut_from_place(receiver_expr.ty) {
+        if owns && !self.cut_from_place(receiver_expr.ty) && !self.parents_release_by_field(&place) {
             refusal(self.diags, span, &format!("moving a field out of a struct (`{written}`)"));
             return Err(());
         }
@@ -35161,6 +35279,64 @@ self.is_place(base)
         }
     }
 
+    /// Whether a field move out of `place` can be lowered by releasing the
+    /// parent's **surviving** fields instead of emptying the field in place.
+    ///
+    /// rustc allows taking a field out of any value that does not implement
+    /// `Drop` itself, whatever the field's own type is: the parent's destructor
+    /// runs over the fields the move did not take, and the taken field's glue
+    /// belongs to its new owner. The zeros [`Self::cut_from_place`] writes cannot
+    /// express that for a field with a `Drop` of its own — a zeroed `File` closes
+    /// descriptor 0 — so the lowering releases the siblings one place at a time
+    /// and skips the moved field, which needs every step of the place to be a
+    /// field of a struct this build lays out and drops field by field.
+    fn parents_release_by_field(&self, place: &TPlace) -> bool {
+        let Some(decl) = self.locals.get(place.local as usize) else { return false };
+        if place.projections.is_empty() {
+            return false;
+        }
+        let mut ty = decl.ty;
+        for projection in &place.projections {
+            let fields = match self.representative(ty) {
+                Ty::Adt(def) => match self.res.layout(def) {
+                    Some(layout) if !layout.has_tag && !layout.union => {
+                        layout.variants.first().map(|variant| variant.fields.clone())
+                    }
+                    _ => None,
+                },
+                Ty::Tuple(index) => self.store.tuple_of(index).map(<[Ty]>::to_vec),
+                _ => None,
+            };
+            let Some(fields) = fields else { return false };
+            let TProjection::Field(slot) = projection else { return false };
+            let Some(field) = fields.get(*slot as usize).copied() else { return false };
+            ty = field;
+        }
+        // The immediate parent carries no `Drop` of its own: `parent_with_drop`
+        // refuses that shape as rustc's `E0509` before this is asked.
+        true
+    }
+
+    /// The parent type of a field the program read out of a value it built and
+    /// handed to nothing: `Holder { .. }.file` releases the parent's remaining
+    /// fields at the end of the statement, which is the same walk over a
+    /// temporary the place form takes over a binding.
+    fn parent_releases_by_field(&self, parent: Ty) -> bool {
+        match self.representative(parent) {
+            // A parent with a `Drop` of its own is rustc's `E0509` whatever the
+            // field was read from, so the destructor it would run over the hole is
+            // the refusal rather than a release this walk can make.
+            Ty::Adt(def) => match self.res.layout(def) {
+                Some(layout) if !layout.has_tag && !layout.union => {
+                    self.res.drop_method(Ty::Adt(def)).is_none() && layout.variants.first().is_some()
+                }
+                _ => false,
+            },
+            Ty::Tuple(index) => self.store.tuple_of(index).is_some(),
+            _ => false,
+        }
+    }
+
     fn adt_cut_from_place(&self, def: DefId) -> bool {
         if self.res.drop_method(Ty::Adt(def)).is_some() {
             return false;
@@ -37249,6 +37425,9 @@ self.is_place(base)
         };
 
         let mut covered: Vec<Cover> = Vec::new();
+        // Whether some unguarded arm matches whatever it is given, which is the
+        // one shape a `#[non_exhaustive]` enum's dependent may write.
+        let mut wildcard_arm = false;
         let mut checked_arms = Vec::with_capacity(arms.len());
         let mut result_ty: Option<Ty> = None;
         let before_arms = self.move_flags();
@@ -37320,6 +37499,12 @@ self.is_place(base)
                 None => None,
             };
             if guard.is_none() {
+                // A guarded arm covers nothing (the value may reach another arm or
+                // none), and it cannot be the wildcard a `#[non_exhaustive]` enum
+                // asks for either: its condition may send the value elsewhere.
+                if is_wildcard_pattern(&pattern) {
+                    wildcard_arm = true;
+                }
                 note_cover(&mut covered, &pattern);
             }
             // The arm's body sees the scrutinee whether or not this pattern moved
@@ -37444,7 +37629,7 @@ self.is_place(base)
                 scrutinee.kind = TExprKind::Read { place };
             }
         }
-        self.check_exhaustive(&covered, scrutinee_ty, span)?;
+        self.check_exhaustive(&covered, wildcard_arm, scrutinee_ty, span)?;
         // A `match` whose arms all diverge is `!`, like an `if` whose arms do.
         let ty = match arm_moves.first() {
             Some(_) => result_ty.unwrap_or(Ty::Unit),
@@ -39143,6 +39328,22 @@ self.is_place(base)
                     );
                     return Err(());
                 }
+                // A type a dependency marked `#[non_exhaustive]` may grow a field
+                // this crate cannot name, so a pattern that names every field it
+                // knows is not the whole of the value: rustc requires the `..` that
+                // says so. Inside the crate that wrote the marker the field list is
+                // the declaration's own, which is why this is asked of an image only.
+                if !*rest && non_exhaustive_from_an_image(self.res, def) {
+                    self.diags.error(
+                        Code::NON_EXHAUSTIVE_PATTERN,
+                        *path_span,
+                        format!(
+                            "`..` required with struct marked as non-exhaustive: `{}` is `#[non_exhaustive]` in the crate that declares it",
+                            self.res.adt_name(def).unwrap_or("this type")
+                        ),
+                    );
+                    return Err(());
+                }
                 let declared = self.adt(def).and_then(|adt| adt.variants.get(variant as usize).cloned());
                 let Some(declared) = declared else {
                     refusal(self.diags, *path_span, "a struct pattern against a shape this build does not lay out");
@@ -39764,7 +39965,13 @@ self.is_place(base)
         }
     }
 
-    fn check_exhaustive(&mut self, covered: &[Cover], scrutinee_ty: Ty, span: Span) -> Result<(), ()> {
+    fn check_exhaustive(
+        &mut self,
+        covered: &[Cover],
+        wildcard_arm: bool,
+        scrutinee_ty: Ty,
+        span: Span,
+    ) -> Result<(), ()> {
         // The covers are read against the type the *patterns* name: an arm written
         // `&false` covers the `bool` behind the borrow, not the reference to it, so
         // `match &t { &false, &true }` is exhaustive. This is the type question
@@ -39787,12 +39994,19 @@ self.is_place(base)
         };
         // An enum a dependency marked `#[non_exhaustive]` may grow a variant this
         // crate has never seen, so no list of the variants it carries is
-        // exhaustive — rustc asks for the wildcard arm the marker exists to
+        // exhaustive — rustc asks for the **wildcard arm** the marker exists to
         // require. Inside the crate that wrote the marker the variants are the
         // declaration's whole list, which is why this is asked of an image only.
-        if covered.iter().all(|cover| !matches!(cover, Cover::All)) {
+        //
+        // The question is about the *arm*, not about the covers: a one-variant
+        // enum's variant pattern covers every value this crate knows and is noted as
+        // `Cover::All`, which is why asking the covers let a single-variant
+        // `#[non_exhaustive]` enum through with one arm and no wildcard. rustc's
+        // minimum is "at least one variant can be missing", and only a pattern that
+        // matches whatever it is given meets it.
+        if !wildcard_arm {
             if let Ty::Adt(def) = scrutinee_ty {
-                if self.non_exhaustive_from_an_image(def) {
+                if non_exhaustive_from_an_image(self.res, def) {
                     self.diags.error(Code::NON_EXHAUSTIVE_MATCH, span, "non-exhaustive patterns: `_` not covered");
                     return Err(());
                 }
@@ -44166,7 +44380,7 @@ self.function_item_of(segments)
                             );
                             return Err(());
                         }
-                        if !self.cut_from_place(ty) {
+                        if !self.cut_from_place(ty) && !self.parents_release_by_field(&place) {
                             refusal(
                                 self.diags,
                                 span,
@@ -44259,7 +44473,25 @@ self.function_item_of(segments)
                         // here when the slot it leaves can be emptied, which is what
                         // promises the temporary's own glue that the field is no
                         // longer its to release.
-                        if self.cut_from_place(ty) {
+                        //
+                        // The `Drop` rule is the same one a named place meets: a
+                        // temporary whose type implements `Drop` runs its
+                        // destructor over the hole the move leaves, which is why
+                        // `P { v: … }.v` is rustc's E0509 and not a move.
+                        if let Ty::Adt(def) = self.representative(base_ty) {
+                            if self.res.drop_method(Ty::Adt(def)).is_some() {
+                                self.diags.error(
+                                    Code::MOVE_OUT_OF_DROP,
+                                    span,
+                                    format!(
+                                        "cannot move out of type `{}`, which implements the `Drop` trait",
+                                        self.shown(Ty::Adt(def))
+                                    ),
+                                );
+                                return Err(());
+                            }
+                        }
+                        if self.cut_from_place(ty) || self.parent_releases_by_field(base_ty) {
                             return Ok(TExpr { ty, span, kind: TExprKind::FieldMove { base: Box::new(base), deref, index } });
                         }
                         refusal(
@@ -44401,17 +44633,13 @@ self.function_item_of(segments)
                                     let _ = self.unify(elem.ty(self.store), settled.ty(self.store));
                                     Ty::PrimRef { elem: settled, mutable }
                                 }
-                                // `referenced` answered the element itself — a slice
-                                // or a trait object, whose reference and pointee are
-                                // one type here — so `&&[T]` has no distinct type and
-                                // is refused rather than aliased.
-                                Some(reference) if matches!(reference, Ty::Slice { .. } | Ty::Dyn { owned: false, .. }) => {
-                                    refusal(
-                                        self.diags,
-                                        span,
-                                        &format!("a reference to `{}` (this build names a slice and a trait object only as their own reference)", self.shown(other)),
-                                    );
-                                    return Err(());
+                                // A place whose element is a fat pointer — `&v[0]`
+                                // over a `Vec<&[u8]>` — is one thin word naming that
+                                // value: `referenced` answers the value's own spelling
+                                // for a slice, so the borrow is the `RefTo` row a
+                                // written `&&[T]` already resolves to.
+                                Some(reference) if matches!(reference, Ty::Slice { raw: false, .. } | Ty::Dyn { owned: false, .. }) => {
+                                    Ty::RefTo { pointee: self.store.intern_pointee(other), mutable: *mutable }
                                 }
                                 Some(reference) => reference,
                                 None => {
@@ -45035,17 +45263,15 @@ self.function_item_of(segments)
                         // body, which finalisation already applies to an element
                         // nothing settled (`let y = 2; let r = &y;` is `&i32`).
                         Some(Ty::PrimRef { elem, mutable }) => Ty::PrimRef { elem, mutable },
-                        // `referenced` answered the pointee itself — a slice or a
-                        // trait object, whose reference and pointee are one type in
-                        // this build. `&&[T]` has no distinct type to be, so it is
-                        // refused rather than aliased to the value it borrows.
-                        Some(reference) if matches!(reference, Ty::Slice { .. } | Ty::Dyn { owned: false, .. }) => {
-                            refusal(
-                                self.diags,
-                                span,
-                                &format!("a reference to `{}` (this build names a slice and a trait object only as their own reference)", self.shown(other)),
-                            );
-                            return Err(());
+                        // A place whose own type is a fat pointer — `&slice`, `&d`
+                        // for a `&[u8]` and a `&dyn Trait` — is the same value kind
+                        // as `&self.sym` over a `&str`: one thin word naming the
+                        // two-word value, never the pair again. `referenced` answers
+                        // the value's spelling for a slice (the unsized one is what
+                        // a `?Sized` parameter's argument carries), so the row is
+                        // built here.
+                        Some(reference) if matches!(reference, Ty::Slice { raw: false, .. } | Ty::Dyn { owned: false, .. }) => {
+                            Ty::RefTo { pointee: self.store.intern_pointee(self.representative(other)), mutable: *mutable }
                         }
                         Some(reference) => reference,
                         None => {
@@ -45420,7 +45646,7 @@ self.function_item_of(segments)
                 // literal is the whole of it. The attribute decides nothing in the
                 // crate that wrote it, which is why the fact has to cross the image
                 // — and why only a type from an image is refused here.
-                if self.non_exhaustive_from_an_image(def) {
+                if non_exhaustive_from_an_image(self.res, def) {
                     let name = self.res.adt_name(def).unwrap_or("this type").to_owned();
                     self.diags.error(
                         Code::NON_EXHAUSTIVE_STRUCT,

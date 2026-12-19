@@ -1,17 +1,19 @@
-// kind = "refuse"
+// kind = "pass"
 // stdout = "ok\n"
 // exit = 0
-// code = "BUSTY002"
 //
 // Moving a field whose type has a `Drop` out of a struct that does not is legal in
-// rustc and refused here: `cut_from_place` asks `adt_cut_from_place` of the
-// *field's* type, and that answers false for every type with a `Drop`, because a
-// moved field is emptied and its glue must then release nothing.
+// rustc. This build used to refuse it: `cut_from_place` asked `adt_cut_from_place`
+// of the *field's* type, and that answers false for every type with a `Drop`,
+// because a moved field was emptied and its glue had to release nothing from the
+// zeros.
 //
 // This is the wall behind `BufReader::into_inner`, whose body is `self.inner`: it
-// compiles for a reader with no `Drop` and refuses for `File`, which is the reader
-// every caller has. Pinned here so the reduction travels with the wall — clearing
-// it needs per-field drop flags, not a patch to that body.
+// compiled for a reader with no `Drop` and refused for `File`, which is the reader
+// every caller has. The pin was written to travel with the wall, and the repair it
+// named is the repair it got — a moved field now carries its own runtime flag, so
+// the parent's release walks the fields the move did not take and skips the one it
+// did, instead of needing the zeros to be inert.
 // ---
 use std::fs::File;
 

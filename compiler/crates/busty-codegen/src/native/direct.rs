@@ -1472,7 +1472,7 @@ impl Builder<'_, '_> {
             Ty::Float(busty_store::FloatTy::F64) => IrTy::Double,
             // `str` and `dyn Trait` are unsized: they are never values, so neither
             // has an LLVM type — a body carrying one is a refusal the checker owes.
-            Ty::Unit | Ty::Never | Ty::StrPointee | Ty::DynPointee { .. } => IrTy::Void,
+            Ty::Unit | Ty::Never | Ty::StrPointee | Ty::DynPointee { .. } | Ty::SlicePointee { .. } => IrTy::Void,
             // A reference to a value with no size is the pair `irwrite::ty` spells:
             // the data word beside the pointee's length.
             Ty::Ref { .. } | Ty::RawPtr { .. } if irwrite::fat_ref(self.item, ty) => IrTy::Struct(vec![IrTy::Ptr, IrTy::I64]),

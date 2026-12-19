@@ -1727,8 +1727,9 @@ impl ElemTy {
             // is two addresses and `v[0](3)` is a call through the one read out.
             Ty::FnPtr(id) => Some(ElemTy::FnPtr(id)),
             // `&mut str` has no element row: `Vec<&mut str>` is not a shape the
-            // corpus reaches, and an element list is a value list.
-            Ty::StrMut | Ty::StrPointee => None,
+            // corpus reaches, and an element list is a value list. Neither has a
+            // bare `[T]`, for the same reason: it is a type with no values.
+            Ty::StrMut | Ty::StrPointee | Ty::SlicePointee { .. } => None,
             // A `&[u8]` is an element; `*const [u8]` is not one, because a
             // sequence of raw fat pointers is a shape this element table does not
             // carry (`ElemTy::RawPtr` is the one-word pointer).
@@ -2212,6 +2213,18 @@ pub enum Ty {
     /// [`Ty::StrMut`] name and as a generic argument (`need::<str>`, `T = str`),
     /// which is where a `&T` parameter takes it from.
     StrPointee,
+    /// `[T]`: the unsized slice type itself, with the `&` left off. Like
+    /// [`Ty::StrPointee`] it is never a value — no layout, no place, no field —
+    /// and it exists so that a slice and a reference to one are two types.
+    /// [`Ty::Slice`] *is* `&[T]`, a value of two words, and the reference to that
+    /// value is one thin word; spelling both as [`Ty::Slice`] made `&&[T]` and
+    /// `&[T]` one type, so `size_of::<&&[u8]>()` answered 16 where rustc answers
+    /// 8 and a field of the outer type was laid out at twice its width.
+    ///
+    /// It appears where rustc lets an unsized type be named by itself: an `impl`
+    /// header (`impl Num for [u8]`), a `type Target = [u8]` alias, and a
+    /// `?Sized` parameter's argument list.
+    SlicePointee { elem: ElemTy },
     /// `Vec<T>`: a heap buffer, the number of live elements in it, and how many it
     /// has room for — three words in that order. The buffer is the allocator's,
     /// so a `Vec` is not `Copy`: giving one to something else moves it, and the
@@ -2427,6 +2440,7 @@ impl Ty {
             Ty::Str => "&str".to_owned(),
             Ty::StrMut => "&mut str".to_owned(),
             Ty::StrPointee => "str".to_owned(),
+            Ty::SlicePointee { elem } => format!("[{}]", elem.name()),
             Ty::Vec { elem } => format!("Vec<{}>", elem.name()),
             Ty::String => "String".to_owned(),
             Ty::Option { elem } => format!("Option<{}>", elem.name()),
@@ -2772,7 +2786,7 @@ pub fn size_of(ty: Ty, layouts: &[(DefId, AdtLayout)], tuples: &[Box<[Ty]>], poi
         // shape of nothing: the value's width is the vtable's, and an impl's self
         // type reaches no layout — only the receiver registration that turns its
         // `&self` into the two-word object.
-        Ty::StrPointee | Ty::DynPointee { .. } => 0,
+        Ty::StrPointee | Ty::DynPointee { .. } | Ty::SlicePointee { .. } => 0,
         Ty::Vec { .. } | Ty::ChainSeq { .. } | Ty::String => 24,
         Ty::Array { elem, len } => elem_size(elem, layouts, tuples, pointees).saturating_mul(len),
         // The builtin `Option<T>` is `T` when `T` leaves a bit pattern unused — a
@@ -2868,6 +2882,9 @@ pub fn align_of(ty: Ty, layouts: &[(DefId, AdtLayout)], tuples: &[Box<[Ty]>], po
         Ty::Float(FloatTy::F64) => 8,
         Ty::Array { elem, .. } => elem_align(elem, layouts, tuples, pointees).max(1),
         Ty::Option { elem } => elem_align(elem, layouts, tuples, pointees).max(1),
+        // A slice has no size of its own, but it has an alignment: its element's,
+        // exactly as `[T; N]` and `str` (`align 1`) do.
+        Ty::SlicePointee { elem } => elem_align(elem, layouts, tuples, pointees).max(1),
         Ty::Adt(def) => match layouts.iter().find(|(id, _)| *id == def).map(|(_, layout)| layout) {
             Some(layout) if layout.union => layout
                 .members(layouts, tuples, pointees)
