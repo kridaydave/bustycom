@@ -93,7 +93,7 @@ pub mod tools {
     pub use core::result::Result;
 }
 
-pub use alloc::format_args;
+pub use core::format_args;
 ";
 
 /// `pub use alloc::format;` inside a module is a path a dependent expands — the
