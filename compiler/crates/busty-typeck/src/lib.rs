@@ -1191,6 +1191,13 @@ pub enum TExprKind {
     /// the terminator — the pair a `Box<CStr>` is — moved out of the `CString`,
     /// whose own words are emptied in the same step so one block has one owner.
     CStrBox { place: TPlace },
+    /// `&CString` where a `&CStr` is wanted: rustc's `Deref`, whose target this
+    /// build cannot declare a body for — the payload is a `Vec<u8>` field and no
+    /// signature here views one as a `CStr`. The pair a `&CStr` is — the payload's
+    /// block beside its length **including the terminator** the vector keeps in its
+    /// spare capacity — is read off the receiver's own place, which is the same
+    /// pair `CString::into_boxed_c_str` builds without the vector being emptied.
+    CStrRef { place: TPlace },
     /// `CStr::to_bytes(&self)`: the pair's address beside its length less the
     /// terminator, as the `&[u8]` a serialiser reads.
     CStrBytes { place: TPlace },
@@ -2715,6 +2722,7 @@ fn shift_expr(expr: &mut TExpr) {
         | TExprKind::Move { place }
         | TExprKind::Borrow { place, .. }
         | TExprKind::CStrBox { place }
+        | TExprKind::CStrRef { place }
         | TExprKind::CStrBytes { place } => shift_place(place),
         TExprKind::Assign { place, value } => {
             shift_place(place);
@@ -10593,6 +10601,26 @@ self.is_place(base)
         Some(target)
     }
 
+    /// The type a name in the type namespace denotes, with a `type` alias's chain
+    /// followed to the type it names.
+    ///
+    /// `pub type TokenStream = proc_macro2::TokenStream;` then `TokenStream::new()`
+    /// is the foreign type's own associated function: rustc resolves an associated
+    /// item through the alias, and a path walk that stops on the alias's def lands
+    /// on a name with no associated items at all — `no function or associated item
+    /// named `new` found for type`. The read is the one `struct_lit_type` already
+    /// takes for `type P = S; P { .. }`.
+    ///
+    /// Only a parameterless alias is followed: with parameters, the written list
+    /// (or its absence) is the alias's own question and `alias_target` cannot
+    /// answer it, so the def is handed back and the written arguments settle it.
+    fn alias_denoted(&self, def: DefId) -> Ty {
+        if !self.res.params(def).is_empty() {
+            return Ty::Adt(def);
+        }
+        self.alias_target(def).unwrap_or(Ty::Adt(def))
+    }
+
     /// The written call type-argument that names a type with **no size at all**,
     /// as rustc spells it, when the parameter it binds kept the implicit `Sized`.
     ///
@@ -15309,6 +15337,13 @@ self.is_place(base)
                 }
             }
             if let Some(def) = self.try_type_path(qualifier, callee_span) {
+                // A `type` alias names the type it stands for, and that type's
+                // associated items are the ones a path through the alias reaches:
+                // `TokenStream::new()` is `proc_macro2::TokenStream::new()`.
+                let def = match self.alias_denoted(def) {
+                    Ty::Adt(inner) => inner,
+                    _ => def,
+                };
                 if let Some(variant) = self.variant_of(def, item) {
                     // A written list on the enum's path is the enum's own:
                     // `E::<u8>::V(1)` is `<E<u8>>::V`, a program rustc accepts and
@@ -15944,6 +15979,28 @@ self.is_place(base)
                         );
                         return Err(());
                     }
+                    return Ok(());
+                }
+            }
+        }
+        // A unit struct is a value *and* a type name, and rustc allows a written
+        // argument list on it: `Flag::<false>` is the one value of
+        // `struct Flag<const B: bool>;`, and `HasIterator::<false>` is quote
+        // 1.0.47's four `BitOr` bodies. The value arm settles the list as the
+        // instantiation, so this is not a name to refuse here. Only a struct whose
+        // parameters are **all constants** is let through: a written type argument
+        // on a unit struct is `Unit::<u8>`, whose declared parameter is the `E0392`
+        // rustc refuses before any value exists — a rule this build does not
+        // implement, so accepting it there would be the one direction nothing can
+        // see. Every other shape a path can name keeps the refusal below.
+        if segments.len() == 1 {
+            if let Some(def) = self.lookup_type(&name) {
+                let unit_struct = self.res.adt(def).is_some_and(|adt| {
+                    adt.kind == AdtKind::Struct
+                        && adt.variants.first().is_some_and(|variant| variant.fields.is_empty() && !variant.tuple)
+                });
+                let params = self.res.params(def);
+                if unit_struct && params.iter().all(|param| param.is_const) {
                     return Ok(());
                 }
             }
@@ -16887,6 +16944,41 @@ self.is_place(base)
         // stays one and the mismatch below still names it — never an acceptance.
         let expected = self.projection(self.representative(expected));
         let found = TExpr { ty: self.projection(self.representative(found.ty)), ..found };
+
+        // `&CString` where `&CStr` is wanted is rustc's `Deref`, and it is the
+        // shape quote 1.0.47 writes: `impl ToTokens for CString { fn to_tokens(&self,
+        // tokens) { tokens.append(Literal::c_string(self)); } }` passes a `&CString`
+        // to a parameter declared `&CStr`. There is no impl to declare here — the
+        // payload is a `Vec<u8>` field and no signature views one as a `CStr` — so
+        // the pair is built where the coercion is asked: the block and its length
+        // including the terminator, read off the receiver's own place, which is the
+        // pair `into_boxed_c_str` builds. A receiver with no place is refused by
+        // name: a pair taken of a temporary would outlive it.
+        if let (Some(prelude), Some(cstr)) = (self.store.prelude, busty_resolve::shipped_cstr(self.store, self.res)) {
+            let wants_pair = matches!(expected, Ty::Ref { def, mutable: false } if def == cstr);
+            let have_buffer = prelude.cstring != 0
+                && matches!(found.ty, Ty::Ref { def, mutable: false } if def == prelude.cstring);
+            if wants_pair && have_buffer {
+                let mut place = match &found.kind {
+                    TExprKind::Local(local) => Some(TPlace { local: *local, projections: Vec::new() }),
+                    TExprKind::Read { place } => Some(place.clone()),
+                    _ => None,
+                };
+                if let Some(place) = place.as_mut() {
+                    // The value is a `&CString`, so the payload is the field behind
+                    // its own dereference.
+                    place.projections.push(TProjection::Deref);
+                    place.projections.push(TProjection::Field(0));
+                    return Ok(TExpr { ty: expected, span, kind: TExprKind::CStrRef { place: place.clone() } });
+                }
+                refusal(
+                    self.diags,
+                    span,
+                    "a `&CString` passed where a `&CStr` is wanted, from a value that is not a place (the pair would outlive it)",
+                );
+                return Err(());
+            }
+        }
 
         // Where rustc writes `impl AsRef<OsStr>` or `impl AsRef<Path>`, this build
         // writes a `&str`: an `OsString`, an `OsStr`, a `Path`, a `PathBuf` or a
@@ -42647,14 +42739,17 @@ self.function_item_of(segments)
                     } else if qualifier.len() == 1 {
                         self.param_ty(&qualifier[0])
                             .or_else(|| primitive_ty(&qualifier[0]))
-                            .or_else(|| self.try_type_path(qualifier, span).map(Ty::Adt))
+                            .or_else(|| self.try_type_path(qualifier, span).map(|def| self.alias_denoted(def)))
                     } else if let Some(head) = self.assoc_path_head(&qualifier[0]) {
                         match self.assoc_type_below(head, &qualifier[1..], span) {
                             Some(ty) => Some(ty),
                             None => return Err(()),
                         }
                     } else {
-                        self.try_type_path(qualifier, span).map(Ty::Adt)
+                        // A `type` alias names the type it stands for, so the
+                        // items under it are that type's: `TokenStream::new` and
+                        // `Span::call_site` read from `proc_macro2`'s own defs.
+                        self.try_type_path(qualifier, span).map(|def| self.alias_denoted(def))
                     };
                     if path_ty.is_none() {
                         let written = segments.join("::");
@@ -42974,9 +43069,37 @@ self.function_item_of(segments)
                         // type fill them in. A bare `PhantomData` where the context
                         // asks for something else still fails to unify, as rustc's
                         // missing-generic-arguments case does.
-                        let inst: Vec<Ty> = (0..self.res.params(adt_def).len())
-                            .map(|_| self.fresh_generic(span))
-                            .collect();
+                        // A list written on the name is the instantiation:
+                        // `Flag::<false>` is the one value of a
+                        // `struct Flag<const B: bool>;`, settled here rather than
+                        // left open, which is what makes it the `HasIterator<false>`
+                        // quote's `BitOr` bodies return.
+                        let params = self.res.params(adt_def).to_vec();
+                        let inst: Vec<Ty> = match type_args.is_empty() {
+                            true => (0..params.len()).map(|_| self.fresh_generic(span)).collect(),
+                            false => {
+                                if type_args.len() != params.len() {
+                                    self.diags.error(
+                                        Code::GENERIC_ARGS,
+                                        span,
+                                        format!(
+                                            "wrong number of type arguments for `{name}`: expected {}, found {}",
+                                            params.len(),
+                                            type_args.len()
+                                        ),
+                                    );
+                                    return Err(());
+                                }
+                                let mut inst = Vec::with_capacity(params.len());
+                                for (written, slot) in type_args.iter().zip(params.iter()) {
+                                    match self.arg_of(written, slot, &name, span) {
+                                        Some(ty) => inst.push(ty),
+                                        None => return Err(()),
+                                    }
+                                }
+                                inst
+                            }
+                        };
                         let ty = if inst.is_empty() {
                             Ty::Adt(adt_def)
                         } else {
@@ -43922,6 +44045,31 @@ self.function_item_of(segments)
                             span,
                             kind: TExprKind::Borrow { place, mutable: *mutable },
                         });
+                    }
+                }
+                // `&cstring` where a `&CStr` is wanted is rustc's `Deref`
+                // (`impl Deref for CString { type Target = CStr; }`), and it is the
+                // shape quote 1.0.47 writes: `tokens.append(Literal::c_string(self))`
+                // over its own `impl ToTokens for CString`. The parameter is declared
+                // `&CStr`, and the reference is built here as the pair a `CStr` is —
+                // the payload's block beside its length including the terminator —
+                // exactly as `CString::into_boxed_c_str` builds it without emptying
+                // the vector. A `&mut CString` is not this: rustc's `DerefMut` target
+                // is `CStr` too, and this build has no way to write through the pair.
+                if !*mutable {
+                    if let (Some(prelude), Some(cstr)) = (self.store.prelude, busty_resolve::shipped_cstr(self.store, self.res)) {
+                        let wants_pair = expected
+                            .map(|want| self.representative(want))
+                            .is_some_and(|want| matches!(want, Ty::Ref { def, mutable: false } if def == cstr));
+                        if wants_pair && prelude.cstring != 0 && matches!(referent, Ty::Adt(def) if def == prelude.cstring) {
+                            let mut payload = place.clone();
+                            payload.projections.push(TProjection::Field(0));
+                            return Ok(TExpr {
+                                ty: Ty::Ref { def: cstr, mutable: false },
+                                span,
+                                kind: TExprKind::CStrRef { place: payload },
+                            });
+                        }
                     }
                 }
                 let borrowed = match referent {
@@ -45659,7 +45807,23 @@ self.function_item_of(segments)
         // carries is keyed by the borrow's pointee (`&mut String` is the spelling
         // every crate builds text with). Every other position keeps the one
         // unification `expect` performs.
-        if let Some(want) = expected.filter(|want| matches!(self.representative(*want), Ty::Dyn { .. })) {
+        // `&CString` where a `&CStr` is wanted is rustc's `Deref`, and a
+        // dereference is a coercion of the *value* rather than a unification of
+        // its type — the pair `coerce` builds cannot be made by retyping. The
+        // shape quote 1.0.47 writes (`Literal::c_string(self)` in its
+        // `impl ToTokens for CString`) reaches the coercion here, where the
+        // value is whole: an argument's own expression is checked against the
+        // parameter's type before the call's coercion runs.
+        let cstr = busty_resolve::shipped_cstr(self.store, self.res);
+        let cstring = self.store.prelude.filter(|prelude| prelude.cstring != 0).map(|prelude| prelude.cstring);
+        let into_a_cstr = cstring.is_some_and(|cstring| {
+            matches!(self.representative(ty), Ty::Ref { def, mutable: false } if def == cstring)
+        });
+        if let Some(want) = expected.filter(|want| {
+            let want = self.representative(*want);
+            matches!(want, Ty::Dyn { .. })
+                || (into_a_cstr && matches!(want, Ty::Ref { def, mutable: false } if Some(def) == cstr))
+        }) {
             return self.coerce(span, want, value);
         }
         let ty = self.expect(span, ty, expected)?;
@@ -47085,6 +47249,7 @@ impl Finalize<'_> {
             | TExprKind::VecClear(_)
             | TExprKind::Char(_)
             | TExprKind::CStrBox { .. }
+            | TExprKind::CStrRef { .. }
             | TExprKind::CStrBytes { .. } => {}
             TExprKind::IndexTemporary { base, index, .. } => {
                 self.expr(base, false);

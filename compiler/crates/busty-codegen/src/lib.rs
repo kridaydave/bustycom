@@ -411,7 +411,7 @@ impl<'a> CodegenItem<'a> {
                     | Rvalue::BoxUnsize { value: operand, .. }
                     | Rvalue::VecFromSlice(operand)
                     | Rvalue::MakeDyn { value: operand, .. } => vec![operand],
-                    Rvalue::CStrBox(_) | Rvalue::CStrBytes(_) => Vec::new(),
+                    Rvalue::CStrBox(_) | Rvalue::CStrRef(_) | Rvalue::CStrBytes(_) => Vec::new(),
                     Rvalue::Binary(_, left, right) => vec![left, right],
                     // An address can also be a call's argument, which is how a
                     // function item is passed to a `fn(..)` parameter.
@@ -3562,6 +3562,30 @@ impl LlvmBackend {
                         let length = temps.next();
                         irwrite::load_ty(&mut ir, &length, "i64", &irwrite::ssa(&length_at));
                         ir.push_str(&format!("  store {{ ptr, i64, i64 }} zeroinitializer, ptr {pointer}\n"));
+                        let total = temps.next();
+                        ir.push_str(&format!("  %{total} = add i64 %{length}, 1\n"));
+                        let first = temps.next();
+                        ir.push_str(&format!("  %{first} = insertvalue {{ ptr, i64 }} zeroinitializer, ptr %{data}, 0\n"));
+                        let pair = temps.next();
+                        ir.push_str(&format!("  %{pair} = insertvalue {{ ptr, i64 }} %{first}, i64 %{total}, 1\n"));
+                        ir.push_str(&format!("  store {{ ptr, i64 }} %{pair}, ptr %l{}\n", dest.0));
+                    }
+                    // `&CString` where a `&CStr` is wanted: the payload's block
+                    // beside its length plus the terminator, which this build's
+                    // `CString` keeps in its vector's spare capacity. Nothing is
+                    // moved and nothing is emptied — the `CString` keeps owning its
+                    // block, and the pair only borrows it.
+                    Rvalue::CStrRef(place) => {
+                        let (pointer, ty) = place_address(item, place, &mut temps, &mut ir)?;
+                        if ty != Ty::String && !matches!(ty, Ty::Vec { .. }) {
+                            return Err(format!("a `&CStr` from a `{}`, which holds no buffer", ty.name()));
+                        }
+                        let data = temps.next();
+                        ir.push_str(&format!("  %{data} = load ptr, ptr {pointer}\n"));
+                        let length_at = temps.next();
+                        ir.push_str(&format!("  %{length_at} = getelementptr inbounds {{ ptr, i64, i64 }}, ptr {pointer}, i32 0, i32 1\n"));
+                        let length = temps.next();
+                        irwrite::load_ty(&mut ir, &length, "i64", &irwrite::ssa(&length_at));
                         let total = temps.next();
                         ir.push_str(&format!("  %{total} = add i64 %{length}, 1\n"));
                         let first = temps.next();
