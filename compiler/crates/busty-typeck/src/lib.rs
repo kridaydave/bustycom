@@ -4608,6 +4608,38 @@ struct VarCell {
     operand_of: Option<Span>,
 }
 
+/// A `let` with no annotation whose initialiser is an associated function of a
+/// trait and nothing settles `Self` at the statement: `let mut v =
+/// Default::default();` whose type the *next* statement's `&mut Vec<Id>` names.
+///
+/// rustc gives the call a body-scoped inference variable and settles it from any
+/// later use in the body; this build settles a statement at its own statement, so
+/// the binding is declared over a fresh variable here and the initialiser is
+/// checked again once the block that holds it has been walked — see
+/// [`Checker::resolve_deferred_lets`]. What is recorded is the *syntax* of the
+/// initialiser, because the second check is the first one: the statement check
+/// never walked it, so nothing it builds is built twice.
+#[derive(Clone, Debug)]
+struct DeferredLet {
+    local: LocalId,
+    /// The variable the binding holds, as an index into the body's `generic`
+    /// table — the same table a call's open type argument lives in, so
+    /// finalisation refuses one nothing settled exactly as it refuses that.
+    var: u32,
+    /// The initialiser as written: checked once, at the block's end.
+    init: ExprTree,
+    /// The call as written — `Default::default` — which is what the refusal
+    /// names when nothing settles the binding.
+    callee: String,
+    /// The statement's span and the callee's, which is where an unresolved
+    /// binding is named.
+    span: Span,
+    /// The block this statement belongs to, and its position in that block's
+    /// statement list. Both are filled in as the block is built.
+    depth: usize,
+    at: Option<usize>,
+}
+
 struct LoopInfo {
     /// The name `'a:` wrote, if this loop has one. A `break 'a` reaches the
     /// nearest loop carrying it.
@@ -4996,6 +5028,20 @@ struct Checker<'a> {
     /// a span of its own, so this never loosens a position inside the
     /// initialiser.
     let_init_span: Option<Span>,
+    /// The `let`s whose initialiser is a call that names no receiver type, with
+    /// the block each was written in. A block settles its own when it closes;
+    /// see [`DeferredLet`].
+    deferred_lets: Vec<DeferredLet>,
+    /// The record the statement just checked created, when it created one: the
+    /// block around it is what knows the statement's position.
+    deferred_just: Option<usize>,
+    /// The variables a deferred `let` holds that a *type position* has settled —
+    /// an annotation, an argument, a return, a field's value. rustc settles the
+    /// `Self` of a receiver-less associated function that way and no other: an
+    /// operator that consumes the binding unifies its operand types and names
+    /// nothing, and `let x = Default::default(); x + 1u8;` is `E0790` there while
+    /// it compiles if the operator's unification is read as the settlement.
+    named_settles: Vec<u32>,
     /// The signature a call's `Fn(..)` bound gives the argument being checked.
     /// The parameter's own type is still an open variable at that point, so the
     /// bound is the only place a generic function named as the argument can read
@@ -5825,6 +5871,9 @@ impl<'a> Checker<'a> {
             no_move: false,
             reborrow_read: false,
             let_init_span: None,
+            deferred_lets: Vec::new(),
+            deferred_just: None,
+            named_settles: Vec::new(),
             fn_item_hint: None,
             param_reads: Vec::new(),
             suppress_borrow_note: false,
@@ -8015,6 +8064,7 @@ impl<'a> Checker<'a> {
                 if self.pointer_coerces_to(expected, ty) {
                     return Ok(self.representative(expected));
                 }
+                self.note_named_settle(ty, expected);
                 match self.unify(ty, expected) {
                     Some(_) if diverges && open => Ok(Ty::Never),
                     // The caller's view of a callee's `-> impl Trait` is the
@@ -10705,6 +10755,13 @@ self.is_place(base)
                 diverged = true;
             }
             stmts.push(checked);
+            // The statement that deferred its initialiser is this one, and this is
+            // where it sits in the block that will settle it.
+            if let Some(index) = self.deferred_just.take() {
+                if let Some(deferred) = self.deferred_lets.get_mut(index) {
+                    deferred.at = Some(stmts.len() - 1);
+                }
+            }
         }
         // A block's tail is its own statement: the borrows the last statement took
         // are not alive in it.
@@ -10738,6 +10795,15 @@ self.is_place(base)
                 Some(Box::new(checked))
             }
         };
+        // The block is walked: a `let` here that deferred its initialiser has now
+        // seen every use that could name its type, and this is where it is read.
+        let depth = self.block_scopes.len();
+        if !self.resolve_deferred_lets(depth, &mut stmts) {
+            self.use_scopes.pop();
+            self.scopes.pop();
+            self.block_scopes.pop();
+            return Err(());
+        }
         self.use_scopes.pop();
         self.scopes.pop();
         self.block_scopes.pop();
@@ -10972,6 +11038,41 @@ self.is_place(base)
                     return Ok(TStmt::Let { local: (self.locals.len() - 1) as LocalId, init: None });
                 };
                 let init_expr: &ExprTree = init;
+                // `let mut v = Default::default();` with nothing here naming the
+                // type: the call names no receiver, so its `Self` is the later use's
+                // to give — rustc settles it after the body is walked. The binding
+                // holds a fresh variable and the initialiser is checked at the
+                // block's end, where that use has been read.
+                if declared.is_none() {
+                    if let Some((callee, callee_span)) = self.deferrable_self_call(init_expr) {
+                        let Ty::GenVar(var) = self.fresh_generic(callee_span) else { unreachable!() };
+                        let local = self.locals.len() as LocalId;
+                        self.locals.push(LocalDecl {
+                            name: name.clone(),
+                            ty: Ty::GenVar(var),
+                            mutable: *mutable,
+                            param: false,
+                            span: stmt.span,
+                            scope: *self.scopes.last().unwrap_or(&0),
+                            moved: false,
+                            moved_paths: Vec::new(),
+                            init: true,
+                            assigned: true,
+                            untyped: false,
+                        });
+                        self.deferred_lets.push(DeferredLet {
+                            local,
+                            var,
+                            callee,
+                            init: init_expr.clone(),
+                            span: callee_span,
+                            depth: self.block_scopes.len(),
+                            at: None,
+                        });
+                        self.deferred_just = Some(self.deferred_lets.len() - 1);
+                        return Ok(TStmt::Let { local, init: None });
+                    }
+                }
                 self.materialised = None;
                 // A borrow of a temporary in the initialiser keeps the temporary
                 // alive as long as the binding — rustc's temporary-lifetime
@@ -15082,7 +15183,12 @@ self.is_place(base)
             }
             _ => None,
         };
-        let left = self.check_borrowed(left, hint)?;
+        // A hint an arithmetic operator hands its operand is a width it reads, not
+        // a position that names the binding: `1u8 + x` is rustc's `E0790`.
+        let left = match hint {
+            Some(_) if !op.is_comparison() => self.without_naming(|checker| checker.check_borrowed(left, hint)),
+            _ => self.check_borrowed(left, hint),
+        }?;
         let left_ty = self.representative(left.ty);
         // An operator on a type whose impl the crate wrote is that impl's method,
         // and the right operand is its argument: it is checked against the
@@ -15116,7 +15222,12 @@ self.is_place(base)
                     && !matches!(right.kind, busty_syntax::ExprKind::Ref { .. })
                     && !self.names_a_reference(right) =>
             {
-                self.check_expr(right, Some(left_ty))?
+                // The right operand is read at the left's width, which is not a
+                // name for a binding still open: `1u8 + x` is rustc's `E0790`.
+                match op.is_comparison() {
+                    true => self.check_expr(right, Some(left_ty))?,
+                    false => self.without_naming(|checker| checker.check_expr(right, Some(left_ty)))?,
+                }
             }
             _ => self.check_expr(right, None)?,
         };
@@ -17903,6 +18014,115 @@ self.is_place(base)
                 Ok(None)
             }
         }
+    }
+
+    /// The call a `let` with no annotation can defer: an associated function of a
+    /// trait that names no receiver — `Default::default()`, `From::from(x)` — as
+    /// the *whole* initialiser. Nothing at the statement settles `Self`, so the
+    /// binding's type is the later use's to name; see [`DeferredLet`].
+    ///
+    /// A call inside a bigger initialiser (`Default::default().len()`) is not one
+    /// of these: the binding it would wait for is nobody's, and the statement
+    /// check refuses it exactly as it refused this one before.
+    fn deferrable_self_call(&mut self, init: &ExprTree) -> Option<(String, Span)> {
+        let ExprKind::Call(payload) = &init.kind else { return None };
+        let CallExpr { callee, callee_span, type_args, .. } = &**payload;
+        if !type_args.is_empty() || callee.len() != 2 {
+            return None;
+        }
+        let trait_def = self.res.prelude_trait_def(self.store, &callee[0])?;
+        match self.res.trait_member_receiver(self.store, trait_def, &callee[1]) {
+            Some(None) => {
+                let trait_name = self.res.trait_name(self.store, trait_def).to_owned();
+                Some((format!("{trait_name}::{}", callee[1]), *callee_span))
+            }
+            _ => None,
+        }
+    }
+
+    /// Run `body` where a name it records is not a type position's, and take it
+    /// back: an operator's operand types and a compound assignment's value are
+    /// widths the operator reads, not positions that name the binding. rustc
+    /// refuses `let x = Default::default(); x + 1u8;` with `E0790` and accepts
+    /// `takes_u8(&mut x)`, and this is the difference between them.
+    fn without_naming<R>(&mut self, body: impl FnOnce(&mut Self) -> R) -> R {
+        let before = self.named_settles.len();
+        let answer = body(self);
+        self.named_settles.truncate(before);
+        answer
+    }
+
+    /// Record that a position naming a type has met a variable a deferred `let`
+    /// holds: [`Self::expect`] is that position — an annotation, an argument, a
+    /// return, a field's value — and it is the only one whose unification names
+    /// the binding's type. An operator's operand unification does not, which is
+    /// why `let x = Default::default(); x + 1u8;` is refused rather than compiled.
+    fn note_named_settle(&mut self, ty: Ty, expected: Ty) {
+        // The written type, not what the variables have followed: a variable an
+        // operator already bound reads as its bound type here, and the binding is
+        // what has to be recorded — a later annotation that agrees with it is a
+        // use that names the type, which is exactly what rustc asks for.
+        for side in [ty, expected] {
+            match side {
+                Ty::GenVar(var) => self.named_settles.push(var),
+                Ty::GenRef { var, mutable: _ } => self.named_settles.push(var),
+                _ => {}
+            }
+        }
+    }
+
+    /// The `let`s this block deferred, checked now that every statement that
+    /// could name their type has been read: a binding a later use settled is
+    /// checked against that type — the check its own line could not make — and
+    /// its statement takes the value it builds. A binding nothing settled is
+    /// `E0283` at the call, which is what the statement check says to the same
+    /// program written where no binding can carry the variable.
+    ///
+    /// A use of the binding is necessarily written inside this block or a block
+    /// nested in it, and both are walked before this runs, so this is the last
+    /// place a later use could have settled it: rustc's whole-body inference, at
+    /// the point where the body has nothing left to add.
+    fn resolve_deferred_lets(&mut self, depth: usize, stmts: &mut [TStmt]) -> bool {
+        let mut mine = Vec::new();
+        for index in (0..self.deferred_lets.len()).rev() {
+            if self.deferred_lets[index].depth == depth && self.deferred_lets[index].at.is_some() {
+                mine.push(self.deferred_lets.remove(index));
+            }
+        }
+        mine.reverse();
+        let borrows = self.stmt_borrows.len();
+        let shared = self.shared_borrows.len();
+        for deferred in mine {
+            let Some(at) = deferred.at else { continue };
+            let settled = self.representative(Ty::GenVar(deferred.var));
+            // Nothing named the binding, or an operator settled it and nothing
+            // named it: either way there is no impl to call, which is rustc's
+            // `E0790` — the code and the sentence it gives a trait's associated
+            // function called with no `Self` anywhere.
+            if matches!(settled, Ty::GenVar(_)) || !self.named_settles.contains(&deferred.var) {
+                self.diags.error(
+                    Code::TRAIT_ASSOC_FN_BY_PATH,
+                    deferred.span,
+                    "cannot call associated function on trait without specifying the corresponding `impl` type".to_owned(),
+                );
+                return false;
+            }
+            // The initialiser is checked here for the first and only time, so the
+            // borrows it takes are its statement's: the lists are put back to what
+            // the block's last statement left.
+            self.materialised = None;
+            let checked = match self.check_let_initializer(&deferred.init, Some(settled)) {
+                Ok(checked) => checked,
+                Err(()) => return false,
+            };
+            self.stmt_borrows.truncate(borrows);
+            self.shared_borrows.truncate(shared);
+            if let Some(local) = self.locals.get_mut(deferred.local as usize) {
+                local.ty = checked.ty;
+            }
+            stmts[at] = TStmt::Let { local: deferred.local, init: Some(checked) };
+        }
+        true
     }
 
     /// The initialiser of a `let` whose annotation is the position being checked:
@@ -36029,6 +36249,11 @@ self.is_place(base)
             // A closure body is written in the body that holds it, and the node a
             // `let`'s annotation is checking is not one of its sub-expressions.
             let_init_span: None,
+            // A closure body is a body of its own: the block that holds its
+            // `let`s is one of its own, and it settles them.
+            deferred_lets: Vec::new(),
+            deferred_just: None,
+            named_settles: Vec::new(),
             fn_item_hint: None,
             param_reads: self.param_reads.clone(),
             created_closures: Vec::new(),
@@ -36282,6 +36507,10 @@ self.is_place(base)
         let generic = std::mem::take(&mut sub.generic);
         // A `None` the closure's body opened is one the creating body finalises:
         // one index space, and one body's E0282 text.
+        // A closure body shares the variable space, so a name its `expect` records
+        // is a name this body's deferred `let` was given: `let f = || push(&mut x)`
+        // settles `x` exactly as the same call written outside would.
+        self.named_settles.extend_from_slice(&sub.named_settles);
         self.deferred_parse.extend_from_slice(&sub.deferred_parse);
         self.deferred_none.extend_from_slice(&sub.deferred_none);
         self.deferred_vec.extend_from_slice(&sub.deferred_vec);
@@ -47202,7 +47431,16 @@ self.function_item_of(segments)
                 // `&C` for a `const` item: the borrow names the value's promoted
                 // storage, not the frame slot this build materialised for it.
                 let place = self.promoted_const_place(&place, ty, *mutable, span).unwrap_or(place);
-                let referent = self.representative(ty);
+                // A place whose written type is an open variable is borrowed as a
+                // reference *to that variable*, `GenVar` arm below included: reading
+                // the representative here gave the settled shape instead, so a
+                // borrow written after an operator had settled the binding answered
+                // `PrimRef` and lost the variable the position that names it needs to
+                // see (`let x = Default::default(); x += 1u8; take(&mut x);`).
+                let referent = match ty {
+                    Ty::GenVar(var) if self.deferred_lets.iter().any(|deferred| deferred.var == var) => ty,
+                    _ => self.representative(ty),
+                };
 
                 // A borrow where a raw pointer to the referent is wanted
                 // (`read_at(&x)` for `p: *const u8`, `&buf[0]` for `*mut T`):
@@ -47352,6 +47590,15 @@ self.function_item_of(segments)
                     // star names has no size to point at. Anyhow's
                     // `Indented(&mut *boxed)` is this shape.
                     Ty::DynPointee { def, markers } => Ty::Dyn { def, mutable: *mutable, owned: false, markers },
+                    // A place whose own type is an open generic argument: a binding
+                    // a `let` with no annotation holds before the use that settles
+                    // it. The borrow is a reference *to that argument* — the same
+                    // answer an index into an open element gives above — because
+                    // `PrimRef` names a settled width, and the pointee here is
+                    // whatever the use says. Left as a `PrimRef` with an open
+                    // element, `&mut b` at a `&mut Vec<Id>` argument was `E0308`
+                    // with `{generic}` in the sentence.
+                    Ty::GenVar(var) => Ty::GenRef { var, mutable: *mutable },
                     // Every other place is the reference `referenced` names — the
                     // one recursive answer a written `&T`, a `&T` substitution and
                     // this borrow share. A place whose own type is a reference
@@ -49031,7 +49278,15 @@ self.function_item_of(segments)
         }) {
             return self.coerce(span, want, value);
         }
-        let ty = self.expect(span, ty, expected)?;
+        // An arithmetic result meets the position's type, and that is not a use
+        // that names a binding's type: `let x = Default::default(); x = x + 1u8;`
+        // is rustc's `E0790` however the assignment is written. A comparison's
+        // result is a `bool` and names neither side, so it keeps the unification.
+        let arithmetic = matches!(&expr.kind, ExprKind::Binary(op, ..) if !op.is_comparison());
+        let ty = match arithmetic {
+            true => self.without_naming(|checker| checker.expect(span, ty, expected))?,
+            false => self.expect(span, ty, expected)?,
+        };
         Ok(TExpr { ty, ..value })
     }
 }
