@@ -408,7 +408,7 @@ because they are runtime behaviour this layer deliberately does not implement:
   build cannot fold traps at run time instead of panicking. The three are also
   lints under rustc's names, so `-A arithmetic_overflow` (or
   `-A overflowing_literals`, `-A unconditional_panic`) builds and `-W` warns.
-- **Depth.** An expression nested more than 256 levels deep is refused (`BUSTY002`,
+- **Depth.** An expression nested more than 2,048 levels deep is refused (`BUSTY002`,
   `refusals/deep_expression.rs`, `refusals/deep_parens.rs`), a block nested more
   than 12 levels deep is refused the same way (`refusals/deep_blocks.rs`), a source
   nested deeper than `MAX_SOURCE_NESTING` is refused before the parser recurses
@@ -425,6 +425,14 @@ because they are runtime behaviour this layer deliberately does not implement:
   blocks, so both bounds are real divergences, named here rather than discovered by
   a user; the driver also runs its work on a worker thread whose stack it sizes for
   the recursion, which is the margin behind the expression budget.
+  **The expression bound is measured, not copied.** On the driver's 64 MiB stack a
+  chain of 3,328 terms builds and 3,584 aborts with exit 134, so the walk's ceiling
+  is about 3.45k; 2,048 sits 1.6x under it, and its last raise was to reach the
+  1,423-term `entry()` a generated 444k-line portable crate builds, which 256 could
+  never reach. `p72_deep_chain` is the other side of that: 300 terms compile and
+  print rustc's bytes, where the same program was a refusal until this bound moved.
+  The abort is not free even below the ceiling — 3,072 terms peak at 79 MB against
+  55 MB at 2,048, because the frames are stack the process touches.
 - **`macro_rules!` expansion, and where it stops.** Definitions are real
   (`crates/busty-syntax/src/macro_rules.rs`): matchers and transcribers, the
   `expr`, `ty`, `ident`, `pat`, `literal`, `tt`, `path` and `lifetime` fragments,
