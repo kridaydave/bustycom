@@ -246,6 +246,28 @@ EXEMPT = {}
 # class's start is one measurement. When a row reaches the bar it is retired from this
 # table and priced absolutely like the rest.
 SHORT_START = {
+    # `portable:20k` reads below the bar over 40 reps and its two resident-set modes are
+    # not the tree: on one binary, one session, the compiler executes exactly the same code
+    # (identical arm counts on `check_expr_inner`/`check_method_call`/`module_text_into`,
+    # identical bytes) and the kernel reclaims a variable number of its own clean
+    # file-backed text pages between the fault and the sampled peak -- 0 to 288 pages,
+    # 1.5 MB on this rung, with `majflt = 0` throughout (BUST-905, 19 Dec). A start here is
+    # not a claim that the row is short by right; it is the reading it was recorded at,
+    # below which a fall is a real regression. The two rows that *meet* the bar on their
+    # reading while their spread crosses it (`bin:hello`, `portable:2k`) are priced by the
+    # straddle clause instead, which is stricter than a start anchored above the bar.
+    "portable:20k": {
+        "lines": 21068,
+        "starts": [
+            {"ratio": 9.70, "low": 8.92, "high": 10.31, "bustc_kb": 14792, "rustc_kb": 143430,
+             "host_class": "AMD EPYC", "threads": 2, "rustc": "1.96.1",
+             "binary_md5": "46d022e5507b2e57355a3bd1fdba1737", "date": "2026-12-19",
+             "reps": 40},
+        ],
+        "why": ("read 9.70x--11.08x on one binary across the host's two resident-set modes "
+                "(13.0 and 14.6 MB page for the same 21,068 lines), with identical arm "
+                "counts and identical output in both"),
+    },
     "crate:unicode-ident": {
         "lines": 976,
         "starts": [
@@ -775,6 +797,25 @@ def _short_start(row, start, starts, own, low, high, bar):
                             row.get("_reference") or "an unrecorded rustc")),
                 "problem": None, "shortfall": shortfall}
     if value >= bar:
+        if isinstance(low, (int, float)) and low < bar:
+            # The reading meets the bar and the row's own spread contradicts it: this is
+            # the coin the class exists to stop, not a pass. A start on such a row is not
+            # spent -- the row reaches the bar on some reps and not others, and the pages
+            # that move it are the host's reclamation of the compiler's own file-backed
+            # text, not a branch this tree takes (BUST-905: identical arm counts and
+            # identical bytes in both modes). So it stays a ratchet: measured, printed
+            # with its shortfall, and failing only on a fall beyond this run's spread.
+            return {"verdict": "short", "clause": "start",
+                    "rule": ("meets the bar on its reading and not on every rep, so its "
+                             "recorded start is still live"),
+                    "note": ("%.2fx on this reading, at or over the %gx bar, but its spread is "
+                             "%s--%sx over %s own reps: the row clears the bar on some reps and "
+                             "not on others, so it is priced from its recorded start of %.2fx "
+                             "rather than retired. Nothing merges on it and nothing may take it "
+                             "lower than %s--%sx."
+                             % (value, bar, low, high, own.get("paired_reps") or "?",
+                                start["ratio"], low, high)),
+                    "problem": None, "shortfall": shortfall}
         # A start is a work item, not a permanent class: a row that reaches the bar is
         # priced absolutely from the next run on, and this one says so.
         return {"verdict": "pass", "clause": "start",
@@ -817,9 +858,10 @@ def _inherited(change, own_kb, base_kb, bar):
     """
     return ("inherited: this tree reads %s kB own against a base that reads %s kB own in the "
             "same session, so the shortfall is the tree it lands on; the pair moved %+.1f kB "
-            "against a %s kB floor over %s reps, and both readings are under the %gx bar, which "
-            "is where master is until the prelude stops growing per compile (about 0.45 kB of "
-            "resident floor per prelude line)"
+            "against a %s kB floor over %s reps, and both readings are under the %gx bar. The "
+            "prelude is not the cause of that: ablated in one session it is worth 62 kB on the "
+            "20k rung once the host's two resident-set modes are separated, and no block inside "
+            "it resolves above the noise (BUST-905)"
             % (own_kb, base_kb, change.get("delta_kb") or 0.0, change.get("noise_floor_kb"),
                change.get("paired_reps"), bar))
 
@@ -1201,7 +1243,26 @@ def judge(payload, recorded=None, exempt=None, bar=BAR, against=None, short_star
             # twice, not a second measurement. So the reading decides, and the pair is a
             # note about attribution -- unless it shows a real regression, which is the
             # one way the pair still fails a row that met the bar.
-            if change is None:
+            if change is None and own["value"] >= bar:
+                # The reading meets the bar and the row's own spread crosses it. That is the
+                # coin this class exists to stop being read as a pass -- and it is not a
+                # failure either: on `bin:hello`, `portable:2k` and `portable:20k` the same
+                # binary executes exactly the same code in both modes and writes identical
+                # bytes, and what moves is the kernel's reclamation of the compiler's own
+                # clean file-backed text between the fault and the sampled peak (BUST-905,
+                # 19 Dec; 0--288 pages, `majflt = 0`). So the row is printed with its
+                # shortfall from the bar and from its own spread, nothing merges on it, and
+                # it fails only when the reading itself falls under the bar (the clauses
+                # below) or when every rep does.
+                verdict = "short"
+                clause = "spread"
+                rule = "meets the bar on its reading and not on every rep"
+                note = ("%.2fx on this reading, at or over the %gx bar, over a spread of "
+                        "%s--%sx in %s own reps: it clears the bar on some reps and not on "
+                        "others. Nothing merges on this row and nothing may take it out of "
+                        "that spread; a reading under the bar is what fails it, not a rep."
+                        % (own["value"], bar, low, high, own.get("paired_reps") or "?"))
+            elif change is None:
                 problems.append("%s: **%.2fx** on the compiler's own peak straddles the %gx "
                                 "bar (spread %s--%sx over %s reps), so this reading is not "
                                 "decision-grade: it is one host's number, not a statement about "
@@ -1709,8 +1770,10 @@ def main(argv=None):
                      row["verdict"], row.get("rule") or "unread",
                      " (exempt: %s)" % row["exempt"] if row["exempt"] else ""))
         for row in verdict.get("short") or ():
-            print("short: %s -- priced from a start below the bar; it may not fall further"
-                  % row)
+            rule = next((r.get("rule") for r in verdict["rows"]
+                         if r.get("input") == row), None) or "short"
+            print("short: %s -- %s; nothing merges on it and nothing may take it lower"
+                  % (row, rule))
         for row in verdict["rows"]:
             if row.get("note"):
                 print("  %s: %s" % (row["input"], row["note"]))
@@ -1738,7 +1801,8 @@ CLAUSES = {"own": "the own reading", "paired": "the paired window",
            "inherited": "the base it lands on", "exempt": "an exemption",
            "classes": "a ratio between two host classes",
            "children": "a process the compiler spawned",
-           "start": "a recorded start below the bar"}
+           "start": "a recorded start below the bar",
+           "spread": "an own reading whose spread crosses the bar"}
 
 
 def _summary(ok, problems, extra):
@@ -1767,9 +1831,20 @@ def _summary(ok, problems, extra):
     decided = ", ".join("%d on %s" % (count, clause) for clause, count in sorted(counts.items()))
     short = [row.get("input") for row in rows if row.get("verdict") == "short"]
     if ok and short:
-        return ("every priced rung clears %gx on the compiler's own peak except %s, priced "
-                "from a recorded start below it and not allowed to fall; nothing here passes "
-                "on a short row (%s)" % (BAR, ", ".join(short), decided))
+        on_start = [row.get("input") for row in rows
+                    if row.get("verdict") == "short" and row.get("clause") == "start"]
+        on_spread = [row.get("input") for row in rows
+                     if row.get("verdict") == "short" and row.get("clause") == "spread"]
+        parts = []
+        if on_start:
+            parts.append("%s priced from a recorded start below it and not allowed to fall"
+                         % ", ".join(on_start))
+        if on_spread:
+            parts.append("%s meeting it on their readings while their own spread crosses it, "
+                         "so they are printed with the spread and not priced as a pass"
+                         % ", ".join(on_spread))
+        return ("every priced rung clears %gx on the compiler's own peak except %s; nothing "
+                "here passes on a short row (%s)" % (BAR, "; ".join(parts), decided))
     if ok:
         return "every priced rung clears %gx on the compiler's own peak (%s)" % (BAR, decided)
     failed = ["%s on %s" % (row.get("input"),

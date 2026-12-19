@@ -300,6 +300,19 @@ class TheSpreadDecides(unittest.TestCase):
         verdict = check_bar.judge(_payload([_row(own=13.26, own_range=(13.1, 13.4))]))
         self.assertTrue(verdict["ok"], verdict["problems"])
 
+    def test_a_row_that_meets_the_bar_with_a_crossing_spread_is_printed_not_failed(self):
+        # 11.05x over 9.96--11.54x: the reading meets the bar and its own spread contradicts
+        # every rep of the claim. That is the coin BUST-905 measured -- one binary, identical
+        # execution in both modes -- so the row is printed with its spread and does not fail
+        # the run. A reading *under* the bar stays undecided below.
+        verdict = check_bar.judge(_payload([_row(own=11.05, own_range=(9.96, 11.54))]))
+        row = verdict["rows"][0]
+        self.assertEqual(row["verdict"], "short")
+        self.assertIn("not on every rep", row["rule"])
+        self.assertIn("9.96", row["note"])
+        self.assertTrue(verdict["ok"], verdict["problems"])
+        self.assertEqual(verdict["undecided"], [])
+
     def test_a_straddling_reading_without_an_ab_is_not_decision_grade(self):
         verdict = check_bar.judge(_payload([_row(own=9.96, own_range=(9.81, 10.14))]))
         self.assertFalse(verdict["ok"])
@@ -517,7 +530,7 @@ class TheBaseIsRead(unittest.TestCase):
         verdict = check_bar.judge(_payload([_row(own=9.81, own_range=(9.76, 9.97))]),
                                   against={"bin:hello": self._pair()})
         note = verdict["rows"][0]["note"]
-        for fragment in ("8336", "8566", "-0.4 kB", "180.0 kB", "9 reps", "0.45 kB"):
+        for fragment in ("8336", "8566", "-0.4 kB", "180.0 kB", "9 reps", "BUST-905"):
             self.assertIn(fragment, note,
                           "the note must let a reader a week from now see what the row read, what "
                           "its base read and how far the pair moved; %r is missing from %r"
@@ -1263,6 +1276,17 @@ class TheRowsPricedFromAStart(unittest.TestCase):
         self.assertIn("reached the bar", verdict["rows"][0]["rule"])
         self.assertIn("delete", verdict["rows"][0]["note"])
         self.assertEqual(verdict["short"], [])
+
+    def test_a_start_row_that_clears_the_bar_but_straddles_keeps_its_start(self):
+        # 10.40x over 9.90--10.60x: a row priced from a start clears the bar on this reading
+        # and not on every rep, so the start is not spent. Retiring it would price a coin
+        # flip absolutely, which is the case BUST-905 measured on the three straddling rungs.
+        verdict = check_bar.judge(self._payload(10.40, lo=9.90, hi=10.60),
+                                  short_start={"crate:unicode-ident": self.START})
+        row = verdict["rows"][0]
+        self.assertEqual(row["verdict"], "short")
+        self.assertIn("still live", row["rule"])
+        self.assertEqual(verdict["short"], ["crate:unicode-ident"])
 
     def test_deleting_the_entry_prices_the_row_absolutely_again(self):
         verdict = check_bar.judge(self._payload(6.70), short_start={})
