@@ -1,12 +1,18 @@
 //! A refusal names the declaration's **parameter**, never the placeholder this
 //! compiler renders a `Ty::Param`/`Ty::ParamRef` with when nothing tells it a name.
 //!
-//! `fn first<T>(v: &Vec<T>) -> &T` is refused here — a returned borrow with no `&`
-//! receiver or `&` parameter to take its lifetime from — and the sentence read
-//! `a function that returns a reference (`&{type parameter}`) with no `&` parameter
-//! or receiver to borrow from`. `{type parameter}` is this compiler's internal token
-//! for "a parameter whose name I was not given", and a user reading it is looking at
-//! a word no program contains and no manual documents. rustc spells that type `&T`.
+//! `fn empty<T>() -> &[T]` is refused here — a returned reference whose lifetime
+//! elision has no input to take it from, rustc's E0106 — and the sentence read
+//! `a function that returns a reference (`&[{type parameter}]`) ...`. `{type parameter}`
+//! is this compiler's internal token for "a parameter whose name I was not given", and
+//! a user reading it is looking at a word no program contains and no manual documents.
+//! rustc spells that type `&[T]`.
+//!
+//! The witness here was `fn first<T>(v: &Vec<T>) -> &T`, refused while a returned
+//! reference was a claim the *signature* had to make. A body that proves its source
+//! compiles that shape now — rustc compiles it too — so the rule moved to the one
+//! signature rule left on this surface, and the placeholder was still reaching the
+//! user there when this witness moved.
 //!
 //! `scripts/check_diagnostics.py` cannot catch this one: the placeholder arrives as
 //! the *value* of a `format!` slot, so the source holds `` `&{}` `` and looks clean.
@@ -54,14 +60,14 @@ fn refused(src: &str, name: &str) -> String {
 fn a_returned_parameter_names_the_parameter() {
     let stderr = refused(
         r#"
-pub fn first<T>(v: &Vec<T>) -> &T {
-    &v[0]
+pub fn empty<T>() -> &[T] {
+    &[]
 }
 "#,
         "named",
     );
     assert!(
-        stderr.contains("`&T`"),
+        stderr.contains("`&[T]`"),
         "the refusal does not name the parameter it is about:\n{stderr}"
     );
     assert!(
@@ -76,12 +82,12 @@ pub fn first<T>(v: &Vec<T>) -> &T {
 fn a_parameter_that_is_not_the_first_is_named_too() {
     let stderr = refused(
         r#"
-pub fn pick<E, T>(v: &Vec<T>, _e: E) -> &T {
-    &v[0]
+pub fn pick<E, T>() -> &[T] {
+    &[]
 }
 "#,
         "not-first",
     );
-    assert!(stderr.contains("`&T`"), "the refusal names the wrong parameter:\n{stderr}");
+    assert!(stderr.contains("`&[T]`"), "the refusal names the wrong parameter:\n{stderr}");
     assert!(!stderr.contains("{type parameter}"), "the internal placeholder reached a diagnostic:\n{stderr}");
 }

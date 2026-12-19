@@ -20988,12 +20988,33 @@ fn signature_of(
     let elided_ref_return = matches!(f.ret, TySrc::Ref { .. } | TySrc::Slice { bare: false, .. });
     let input_time = receiver.is_some() || f.params.iter().any(|param| matches!(param.ty, TySrc::Ref { .. } | TySrc::Slice { bare: false, .. }));
     if elided_ref_return && !f.ret_written_lifetime && !input_time {
+        // The type is spelled with the declaration's own parameter names, never
+        // with the placeholder this build renders an unnamed parameter with:
+        // `fn empty<T>() -> &[T]` is refused as `&[T]`, and `{type parameter}` in
+        // a user's diagnostic names nothing they can look up.
+        // The parameter is read off the *type*, not off the order names appear in
+        // a rendered string: `fn pick<E, T>() -> &[T]` names `T`, and reading the
+        // placeholders left to right named `E` — the wrong parameter, silently.
+        let named = {
+            let param = |index: u32| {
+                res.params(owner).get(index as usize).map(|param| param.name.clone()).unwrap_or_else(|| format!("T{index}"))
+            };
+            let spelled = |mutable: bool, name: String| format!("&{}{name}", if mutable { "mut " } else { "" });
+            match ret {
+                Ty::ParamRef { index, mutable } => spelled(mutable, param(index)),
+                Ty::Slice { elem, mutable, .. } => match elem.ty(store) {
+                    Ty::Param(index) => spelled(mutable, format!("[{}]", param(index))),
+                    Ty::ParamRef { index, .. } => spelled(mutable, format!("[{}]", param(index))),
+                    _ => res.ty_name(ret),
+                },
+                other => res.ty_name(other),
+            }
+        };
         refusal(
             diags,
             f.name_span,
             &format!(
-                "a function that returns a reference (`{}`) with no `&` parameter, receiver or lifetime to borrow from (rustc's E0106)",
-                res.ty_name(ret)
+                "a function that returns a reference (`{named}`) with no `&` parameter, receiver or lifetime to borrow from (rustc's E0106)"
             ),
         );
         return None;
