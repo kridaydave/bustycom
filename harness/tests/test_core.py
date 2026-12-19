@@ -196,39 +196,46 @@ class PeaksTest(unittest.TestCase):
         the difference between a cost no change can move and a cost this tree moved out
         of its own address space, so the sampler keeps the names beside the number.
 
+        The fixture is a **pipeline**, and that is the point of this test rather than a
+        detail of it. `sh -c 'sleep 0.25'` is one command, and a shell that can is
+        entitled to `exec` it in place: `dash` forks a child for it, `bash` does not.
+        This assertion passed for weeks on GitHub's image, whose `/bin/sh` is `dash`,
+        and failed 40 of 40 on the self-hosted box, whose `/bin/sh` is `bash` — where
+        the tree genuinely held no second process, so the sampler was right and the
+        fixture was wrong. A pipeline has two processes on every shell, because the
+        shell cannot become either end of it.
+
         The claim is about *classification*, not about which reading wins a race. The
-        sampler names a pid once `execve` has given it an image and an argv of its own
-        (`sampler.TreeSampler._name_members`); a process caught inside its exec window
-        -- no argv yet, or the root's own image and argv -- is left unnamed and retried
-        on the next poll. So the root's dash forks its child, the child is `sleep` within
-        a few ms, and `sh` is never a *program* the tree held: naming it would charge a
-        rung for the `cc` it had not become yet.
+        sampler names a pid once `execve` has given it an argv of its own
+        (`sampler.TreeSampler._name_members`); a process caught inside its exec window --
+        no argv yet, or the root's own image and argv -- is left unnamed and retried on
+        the next poll. So the fork bash makes for `cat` is never named, and the root's
+        own image is not a program the tree held: naming either would charge a rung for
+        the `cc` it had not become yet.
 
         Read on both sides: the harness's fork of the root inherits the harness's pages,
         so the tree's first high-water mark is usually the instant *before* the root's
         exec, after which the sum is smaller. Naming that was tied to a new mark, not to
-        the sample, which is why `sleep` went missing on an idle box while a loaded one
-        passed.
+        the sample, which is why `sleep` could go missing on an idle box while a loaded
+        one passed.
         """
-        rec = ex.run(["/bin/sh", "-c", "sleep 0.25"], monitor_tree=True)
+        rec = ex.run(["/bin/sh", "-c", "sleep 0.25 | cat"], monitor_tree=True)
         self.assertEqual(rec["exit"], 0)
         if not rec.get("tree_samples"):
             why = host.empty_reading("the sampler read no sample of a 250 ms tree")
             if why:
                 self.skipTest(why)
-        names = rec.get("tree_child_names") or []
-        self.assertIn("sleep", names, "the child the tree held is named, not just counted")
-        self.assertNotIn("sh", names,
-                         "a fork matching the root's image and argv is the root's own exec window")
+        self.assertEqual(rec.get("tree_child_names") or [], ["cat", "sleep"],
+                         "both ends of the pipeline are named, and neither the shell "
+                         "itself nor a fork still holding its image and argv is")
 
     def test_a_fork_before_its_exec_is_not_named_and_the_program_it_becomes_is(self):
         """The exec window, widened until catching it is a property of the experiment.
 
-        `sh -c 'sleep 0.25'` crosses its fork-to-exec window in a few milliseconds, so
-        "sh was never named" over a 250 ms sample is a statement about a race that a
-        loaded host moves -- which is how this pair of assertions turned into a routine
-        CI failure. A child that forks and then *waits* before `exec` makes the same
-        window 150 ms wide: the sampler cannot miss it, it must not name it, and the
+        A shell's own fork crosses the fork-to-exec window in a few milliseconds, so
+        "the shell was never named" over a 250 ms sample is a statement about a race that
+        a loaded host moves. A child that forks and then *waits* before `exec` makes the
+        same window 150 ms wide: the sampler cannot miss it, it must not name it, and the
         program the child becomes afterwards must be there.
 
         Asserted as the whole list, not against `basename(sys.executable)`: the
