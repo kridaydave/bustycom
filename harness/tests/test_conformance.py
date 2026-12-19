@@ -1344,9 +1344,49 @@ class GateTest(unittest.TestCase):
         self.assertIn("This is the record's red and not this change set's", joined, with_pr)
         self.assertIn("reads them as `unrecorded`, which no rule here fails", joined, with_pr)
         self.assertIn("open at #1390 on `f0074ce6a`", joined, with_pr)
-        without = "\n".join(conformance.gate(live, committed, floor, fresh=False, on_master=True))
+        without = "\n".join(conformance.gate(live, committed, floor, fresh=False, on_master=True,
+                                             writer=""))
         self.assertIn("No record pull request is open", without)
         self.assertIn("gh pr list --head capy/derive --state open", without)
+
+    def test_a_lane_that_could_not_ask_does_not_say_no_record_is_open(self):
+        """`""` is GitHub's answer and `None` is no answer, and the sentence tells them apart.
+
+        The `selftest` lane runs with `contents: read` and no `pull-requests` scope, so
+        `gh pr list --head capy/derive` is refused on every master push. On 19 Dec the
+        trunk read "No record pull request is open" while `capy/derive` sat open at
+        #1453, and two threads went back to re-derive a record that already had a repair
+        in flight. The absence matters as much as the sentence: a test that only checks
+        the new wording passes while the old one is still reachable.
+        """
+        live = self.artifact([self.row("a"), self.row("b"), self.row("c")])
+        committed = self.artifact([self.row("a")])
+        floor = self.floor(committed)
+        unasked = "\n".join(conformance.gate(live, committed, floor, fresh=False, on_master=True))
+        self.assertIn("could not ask GitHub whether a record pull request is open", unasked)
+        self.assertIn("`gh pr list --head capy/derive --state open`", unasked)
+        self.assertNotIn("No record pull request is open", unasked)
+        asked_none = "\n".join(conformance.gate(live, committed, floor, fresh=False, on_master=True,
+                                                writer=""))
+        self.assertNotIn("could not ask GitHub", asked_none)
+
+    def test_the_record_lookup_answers_none_when_it_cannot_read_github(self):
+        """The reader under it: a refused `gh` is `None`, an empty answer is `""`."""
+        class Done:
+            def __init__(self, rc, out):
+                self.returncode, self.stdout = rc, out
+
+        real = conformance.subprocess.run
+        try:
+            for rc, out in ((1, ""), (0, "not json"), (0, '{"a": 1}'), (0, '[{"number": ""}]')):
+                conformance.subprocess.run = lambda *a, **k: Done(rc, out)
+                self.assertIsNone(conformance.writer_pull_request(), (rc, out))
+            conformance.subprocess.run = lambda *a, **k: Done(0, "[]")
+            self.assertEqual(conformance.writer_pull_request(), "")
+            conformance.subprocess.run = lambda *a, **k: Done(0, '[{"number": 1453, "headRefOid": "14d833c0aa"}]')
+            self.assertEqual(conformance.writer_pull_request(), "#1453 on `14d833c0a`")
+        finally:
+            conformance.subprocess.run = real
 
     def test_a_record_that_names_a_case_the_corpus_lost_fails_the_gate(self):
         live = self.artifact([self.row("a")])
