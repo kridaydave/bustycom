@@ -148,7 +148,6 @@ hashmap_owned_value.rs	BUSTY002	a value that owns a buffer
 iter_map_vec_annotation.rs	E0308	expected `Vec<String>`, found `Map<IntoIter<String, 1>, {closure@...}>`
 next_not_mut.rs	E0596	cannot borrow `over` as mutable
 cfg_unreadable_predicate.rs	BUSTY002	is a predicate this build cannot evaluate
-mem_take_of_struct.rs	BUSTY002	`core::mem::take` of `Counter`
 dyn_by_value.rs	E0277	the size for values of type `dyn Shape` cannot be known at compilation time
 dyn_missing_impl.rs	E0277	the trait bound `Other: Shape` is not satisfied
 dyn_not_object_safe.rs	E0038	cannot be made into an object
@@ -274,3 +273,4 @@ scalar_ref_as_ptr.rs	E0599	no method named `as_ptr` found
 trait_assoc_fn_by_path.rs	E0790	cannot call associated function on trait without specifying
 write_through_a_live_borrow.rs	E0502	cannot borrow `v` as mutable because it is also borrowed as immutable
 as_ref_os_str_view.rs	BUSTY002	this build's `OsStr` owns its text
+mem_take_of_struct.rs	E0277	`Counter: Default` is not satisfied

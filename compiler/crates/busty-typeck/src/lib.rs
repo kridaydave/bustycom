@@ -17440,26 +17440,14 @@ self.is_place(base)
         // function, and one generic parameter says it is the `mem` one. Judged here
         // rather than at the intrinsic it expands to, because this is the call the
         // program wrote and the span that names it.
-        let in_prelude = self.store.defs.get(def as usize).is_some_and(|row| self.prelude.contains(&row.file));
-        if name != "take" || !in_prelude || self.res.params(def).len() != 1 {
-            return true;
-        }
-        let Some(first) = shape.params.first().copied() else { return true };
-        // A `&mut T` this build spells another way stays open here: the call is
-        // then refused (or settled) elsewhere, and `take` has nothing to say.
-        let Some(pointee) = self.reference_pointee(first) else { return true };
-        if zero_is_default(pointee) {
-            return true;
-        }
-        let shown = self.shown(pointee);
-        self.diags.error(
-            Code::UNSUPPORTED,
-            span,
-            format!(
-                "`core::mem::take` of `{shown}`: this build fills the destination with zeros rather than calling `T::default()`, and a number, a `bool`, a `char`, a `String` and a `Vec` are the types whose all-zero bytes are their default — an array place is read here as a slice of its elements, which has none, and `core::mem::replace` writes the value you choose instead"
-            ),
-        );
-        false
+        // `core::mem::take` needs no rule of its own any more: its prelude body is
+        // rustc's `replace(dest, T::default())`, so the value written back is the
+        // type's own `Default` and a type that declares none is the missing bound
+        // the checker reports. The zero-fill intrinsic it used to call is the same
+        // value only for a number, a `bool`, a `char`, a `String` and a `Vec`,
+        // which is why the call was refused for every other type.
+        let _ = (def, shape, span, name);
+        true
     }
 
     /// `size_of_val`/`align_of_val` over a trait object.
