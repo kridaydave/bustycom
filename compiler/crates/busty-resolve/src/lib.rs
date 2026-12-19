@@ -479,6 +479,14 @@ pub struct AssocTyDecl {
     /// Whether the declaration wrote `: 'static`. Nothing is checked for it: a
     /// binding this build can name holds no borrowed reference, so the bound holds.
     pub static_bound: bool,
+    /// Whether the declaration wrote `: ?Sized`, the one bound that *removes* a
+    /// promise. Every associated type is `Sized` unless the declaration says
+    /// otherwise, and `Index`'s `Output` is the shape that needs the relaxation:
+    /// `type Output = str` names an unsized type as the binding's value, and the
+    /// trait's method hands `&Self::Output` — the binding is a type, not a slot
+    /// with a size. Without the relaxation the same binding is rustc's `E0277`,
+    /// so the flag is what tells the two apart.
+    pub relaxed_sized: bool,
     pub span: Span,
 }
 
@@ -9539,6 +9547,7 @@ fn register_items<'a>(
                             name: assoc.name.clone(),
                             bounds: Vec::new(),
                             static_bound: false,
+                            relaxed_sized: false,
                             span: assoc.name_span,
                         })
                         .collect();
@@ -10724,6 +10733,7 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
                     name: assoc.clone(),
                     bounds: Vec::new(),
                     static_bound: false,
+                    relaxed_sized: false,
                     span: Span::DUMMY,
                 })
                 .collect();
@@ -12421,6 +12431,7 @@ fn ensure_builtin_trait(store: &mut Store, res: &mut Resolution, name: &str) -> 
             name: "Error".to_owned(),
             bounds: Vec::new(),
             static_bound: false,
+            relaxed_sized: false,
             span: Span::DUMMY,
         }],
         _ => Vec::new(),
@@ -21445,6 +21456,7 @@ fn operator_trait(store: &mut Store, res: &mut Resolution, name: &str) -> Option
             name: "Output".to_owned(),
             bounds: Vec::new(),
             static_bound: false,
+            relaxed_sized: false,
             span: Span::DUMMY,
         }],
     };
@@ -21661,10 +21673,12 @@ fn register_trait(
         seen_assoc.push(&assoc.name);
         let mut bounds = Vec::new();
         let mut static_bound = false;
+        let mut relaxed_sized = false;
         for bound in &assoc.bounds {
             match bound {
                 BoundTree::Static => static_bound = true,
-                BoundTree::Lifetime(_) | BoundTree::Maybe(_) => {}
+                BoundTree::Maybe(name) => relaxed_sized |= name == "Sized",
+                BoundTree::Lifetime(_) => {}
                 // `type Buffer: Encode<Item = u8>`, `type Out: Carrier<u8>` and
                 // `type Seq: SerializeSeq<Ok = Self::Ok>`: the trait, the arguments
                 // it was written at, and what it asks of the instantiation's own
@@ -21760,7 +21774,7 @@ fn register_trait(
                 }
             }
         }
-        assoc_types.push(AssocTyDecl { name: assoc.name.clone(), bounds, static_bound, span: assoc.name_span });
+        assoc_types.push(AssocTyDecl { name: assoc.name.clone(), bounds, static_bound, relaxed_sized, span: assoc.name_span });
     }
     // The bounds this declaration puts on its associated types, keyed by the name a
     // projection row carries: `trait SeqAccess<'de> { type Error: Error; }` is what
@@ -22849,19 +22863,32 @@ fn register_impl(
                 ) {
                     Ok(Some(ty)) => ty,
                     Ok(None) => {
-                        let Some(ty) = ty_of(
-                            store,
-                            res,
-                            module,
-                            &assoc.ty,
-                            &scope,
-                            &format!("the type `{}` binds", assoc.name),
-                            assoc.span,
-                            diags,
-                        ) else {
-                            return;
-                        };
-                        ty
+                        // `type Output = str;` under a declaration that wrote
+                        // `?Sized`: the binding names a type, and a type is not a
+                        // slot with a size. `str` is the one spelling with no other
+                        // way in — a bare `[T]` and a `dyn Trait` are already read
+                        // as their two-word and fat-pointer values — so it is
+                        // admitted here and nowhere else `ty_of` is asked about a
+                        // place. Without the relaxation the same line stays the
+                        // size refusal, which is rustc's `E0277` in the other
+                        // direction.
+                        if declared.relaxed_sized && matches!(&assoc.ty, TySrc::Str) {
+                            Ty::Str
+                        } else {
+                            let Some(ty) = ty_of(
+                                store,
+                                res,
+                                module,
+                                &assoc.ty,
+                                &scope,
+                                &format!("the type `{}` binds", assoc.name),
+                                assoc.span,
+                                diags,
+                            ) else {
+                                return;
+                            };
+                            ty
+                        }
                     }
                     Err(()) => return,
                 };

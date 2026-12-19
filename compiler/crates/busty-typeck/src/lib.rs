@@ -21438,7 +21438,32 @@ self.is_place(base)
         let outer = std::mem::replace(&mut self.in_format_arg, true);
         let checked = self.check_format_arg_inner(expr);
         self.in_format_arg = outer;
-        checked
+        let checked = checked?;
+        // The argument is borrowed as a *value*: `println!("{}", v[0])` asks for a
+        // temporary of the output's type, and an output with no size has none —
+        // rustc's `E0277`, while `println!("{}", &v[0])` is a reference and
+        // formats. Only the argument that *is* the index read is asked: the
+        // operands inside one (`println!("{}", v[0] == v[1])`) are borrows of the
+        // place, which is what the `Index` call already answered with.
+        if let (ExprKind::Index { .. }, TExprKind::MethodCall { callee, .. }) = (&expr.kind, &checked.kind) {
+            let indexed = self.res.methods.iter().find(|method| method.def == *callee).and_then(|method| method.trait_def);
+            let output = self.fmt_subject(checked.ty);
+            if indexed.is_some_and(|def| self.indexing_trait(def)) && self.output_has_no_size(output) {
+                let shown = match output {
+                    Ty::Str | Ty::StrPointee => "str".to_owned(),
+                    other => self.res.ty_name_with(self.store, other),
+                };
+                self.diags.error(
+                    Code::TRAIT_NOT_IMPLEMENTED,
+                    expr.span,
+                    format!(
+                        "the size for values of type `{shown}` cannot be known at compilation time: a formatting argument is borrowed as a value, and an index whose output is `{shown}` is only readable through `&`"
+                    ),
+                );
+                return Err(());
+            }
+        }
+        Ok(checked)
     }
 
     fn check_format_arg_inner(&mut self, expr: &ExprTree) -> Result<TExpr, ()> {
@@ -28707,12 +28732,47 @@ self.is_place(base)
         }
     }
 
+    /// An `Index` output with no size of its own: `type Output = str`, `[T]`,
+    /// `dyn Trait`. The read is the `&Self::Output` the impl hands back, and a
+    /// position that asks for the value has nothing to hold.
+    fn output_has_no_size(&self, ty: Ty) -> bool {
+        matches!(
+            ty,
+            Ty::Str | Ty::StrPointee | Ty::Slice { .. } | Ty::SlicePointee { .. } | Ty::Dyn { owned: true, .. } | Ty::DynPointee { .. }
+        )
+    }
+
     /// `base[index]` read as a value through a crate's `Index` impl: `*index(..)`,
     /// the element the reference points at. An output that owns a buffer is
     /// refused by name — rustc's answer there is E0507, and this build's copy out
     /// of a reference would be a second owner of the buffer.
     fn read_user_index(&mut self, call: TExpr, span: Span) -> Result<TExpr, ()> {
         let output = self.fmt_subject(call.ty);
+        // An output with no size of its own — `type Output = str`, `[T]` or
+        // `dyn Trait` — has no value to copy out of the reference: the read *is*
+        // the `&Self::Output` the call hands back, which is what a borrow
+        // context (`&v[0]`, `v[0].len()`, a formatting argument) takes. A
+        // position that asks for the value itself is rustc's `E0277`, and
+        // lowering it to a dereference read the pair out of the wrong shape.
+        if self.output_has_no_size(output) {
+            if self.place_base == 0 && std::mem::take(&mut self.borrow_element) {
+                return Ok(call);
+            }
+            // The pair `Ty::Str` names is spelled `&str`, and the type that has
+            // no size here is the `str` it points at.
+            let shown = match output {
+                Ty::Str | Ty::StrPointee => "str".to_owned(),
+                other => self.res.ty_name_with(self.store, other),
+            };
+            self.diags.error(
+                Code::TRAIT_NOT_IMPLEMENTED,
+                span,
+                format!(
+                    "the size for values of type `{shown}` cannot be known at compilation time: an index whose output is `{shown}` is read through the `&` the `Index` impl hands back, and this position asks for the value"
+                ),
+            );
+            return Err(());
+        }
         // A read *context* — a formatting argument, a method's receiver — borrows
         // where the element sits, and an `Index` call's `&Self::Output` is already
         // that borrow: `s[0].len()` and `format!("{}", s[0])` are rustc's reads,
