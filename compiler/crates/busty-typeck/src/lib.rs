@@ -201,8 +201,7 @@ const UNIMPLEMENTED_OPTION_METHODS: [&str; 11] = [
     "inspect",
 ];
 
-const UNIMPLEMENTED_VEC_METHODS: [&str; 9] = [
-    "resize",
+const UNIMPLEMENTED_VEC_METHODS: [&str; 8] = [
     "split_off",
     "get_mut",
     "as_mut_slice",
@@ -4590,7 +4589,7 @@ fn container_method(name: &str, item: &str) -> Option<ContainerReceiver> {
         "Vec" => match item {
             "len" | "is_empty" | "capacity" | "as_slice" | "clone" => Some(Shared),
             "push" | "pop" | "clear" | "reserve" | "truncate" | "insert" | "remove" | "retain"
-            | "dedup" | "drain" => Some(Exclusive),
+            | "dedup" | "drain" | "resize" => Some(Exclusive),
             _ => None,
         },
         "String" => match item {
@@ -24005,7 +24004,7 @@ self.is_place(base)
                     "push" => 1,
                     "len" | "capacity" | "pop" | "next_back" | "clear" | "is_empty" | "dedup" => 0,
                     "reserve" | "truncate" | "remove" | "retain" | "drain" => 1,
-                    "swap" | "insert" => 2,
+                    "swap" | "insert" | "resize" => 2,
                     _ => usize::MAX,
                 };
                 if arity != usize::MAX && arity != args.len() {
@@ -24470,6 +24469,106 @@ self.is_place(base)
                         }
                         let view = self.sequence_view(place, receiver_expr.ty, elem, None, None, false, span);
                         return self.copied_sequence(elem, view, span);
+                    }
+                    // `v.resize(new_len, value)`: rustc's body asks the length it
+                    // is handed against the length it has, drops the tail past it
+                    // and clones the value into the slots past the end. Both halves
+                    // are shapes this build already lowers — `truncate`, whose own
+                    // kernel keeps the shorter of the two lengths so an `n` at or
+                    // past the end changes nothing, and `push` — so the method is
+                    // written as those two:
+                    //
+                    //     v.truncate(new_len);
+                    //     while v.len() < new_len { v.push(value.clone()); }
+                    //
+                    // The `clone` is the **element's own**, asked the way the direct
+                    // call asks it (an impl row, a carried body, or a parameter's
+                    // declared bound), so an element whose `Clone` this build cannot
+                    // run refuses here rather than the value being byte-copied into
+                    // two owners of one buffer. The length and the value are each
+                    // bound once, because rustc evaluates the arguments once and the
+                    // body writes each of them more than once.
+                    "resize" => {
+                        let length = "<the length this resize asks for>";
+                        let filled = "<the value this resize fills with>";
+                        let at = |name: &str| ExprTree {
+                            span,
+                            kind: ExprKind::Path(Box::new(PathExpr { segments: vec![name.to_owned()], span, type_args: Vec::new() })),
+                        };
+                        let called = |on: ExprTree, name: &str, args: Vec<ExprTree>| ExprTree {
+                            span,
+                            kind: ExprKind::MethodCall(Box::new(MethodCallExpr {
+                                receiver: Box::new(on),
+                                name: name.to_owned(),
+                                name_span: span,
+                                type_args: Vec::new(),
+                                args,
+                            })),
+                        };
+                        let bind = |name: &str, init: ExprTree| StmtTree {
+                            span,
+                            form: StmtForm::Let(Box::new(LetStmt {
+                                name: name.to_owned(),
+                                name_span: span,
+                                mutable: false,
+                                ty: None,
+                                init: Some(init),
+                            })),
+                        };
+                        let shortened = called(receiver.clone(), "truncate", vec![at(length)]);
+                        let covered = ExprTree {
+                            span,
+                            kind: ExprKind::Binary(BinOp::Lt, Box::new(called(receiver.clone(), "len", Vec::new())), Box::new(at(length))),
+                        };
+                        let grow = ExprTree {
+                            span,
+                            kind: ExprKind::While(Box::new(WhileExpr {
+                                label: None,
+                                cond: Box::new(covered),
+                                body: BodyTree {
+                                    stmts: vec![StmtTree {
+                                        span,
+                                        form: StmtForm::Expr(called(receiver.clone(), "push", vec![called(at(filled), "clone", Vec::new())])),
+                                    }],
+                                    tail: None,
+                                },
+                            })),
+                        };
+                        let block = ExprTree {
+                            span,
+                            kind: ExprKind::Block(Box::new(BodyTree {
+                                stmts: vec![
+                                    bind(length, args[0].clone()),
+                                    bind(filled, args[1].clone()),
+                                    StmtTree { span, form: StmtForm::Expr(shortened) },
+                                    StmtTree { span, form: StmtForm::Expr(grow) },
+                                ],
+                                tail: None,
+                            })),
+                        };
+                        // The value's own `Clone` is asked before the body runs, so an
+                        // element with no reachable `Clone` is refused by name at this
+                        // call rather than by the inner sentence at a span that is not
+                        // where the reader wrote anything.
+                        let cloned = ExprTree {
+                            span,
+                            kind: ExprKind::Block(Box::new(BodyTree {
+                                stmts: vec![
+                                    bind(filled, args[1].clone()),
+                                    StmtTree { span, form: StmtForm::Expr(called(at(filled), "clone", Vec::new())) },
+                                ],
+                                tail: None,
+                            })),
+                        };
+                        if !self.probe_rolled_back(|checked| checked.check_expr(&cloned, None).is_ok()) {
+                            refusal(
+                                self.diags,
+                                span,
+                                &format!("a `resize` on a `Vec` of `{}` whose `Clone` is not reachable from here", self.shown(elem.ty(self.store))),
+                            );
+                            return Err(());
+                        }
+                        return self.check_expr(&block, None);
                     }
                     name if UNIMPLEMENTED_VEC_METHODS.contains(&name) => {
                         refusal(self.diags, span, &format!("a `Vec` method this build does not implement (`{name}`)"));
