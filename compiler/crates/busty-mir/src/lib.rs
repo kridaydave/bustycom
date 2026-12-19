@@ -1118,6 +1118,18 @@ impl<'a> Builder<'a> {
     }
 }
 
+/// Whether `ty` is a trait object's two words as a *value*: the pair `&dyn T`
+/// and `*const dyn T` both are. A place of the object type itself
+/// (`Ty::DynPointee`) is not one — it has no size — and an owning object is a
+/// box, not a pair a dereference of it is.
+fn is_object_pair(ty: Ty) -> bool {
+    match ty {
+        Ty::Dyn { owned: false, .. } => true,
+        Ty::RawPtr { elem: busty_store::ElemTy::Dyn { owned: false, .. }, .. } => true,
+        _ => false,
+    }
+}
+
 fn owns_something(store: &Store, ty: Ty) -> bool {
     match ty {
         Ty::Box(_) | Ty::BoxUnsized(_) | Ty::BoxSlice { .. } | Ty::Adt(_) | Ty::Array { .. } | Ty::Dyn { owned: true, .. } => true,
@@ -2735,6 +2747,17 @@ impl Builder<'_> {
     fn lower_dyn_receiver(&mut self, expr: &TExpr) -> Result<(Operand, Option<Local>), ()> {
         match expr.kind {
             TExprKind::Local(local) => Ok((Operand::Copy(Local(local)), None)),
+            // A receiver that names an object — `(*p).get()` through a `&dyn T`,
+            // a `*const dyn T` or a `Box<dyn T>`, `s.p.get()` on a field holding
+            // one, and the `&&dyn T` a `for` binding over a sequence gives — is
+            // not a word to read: the two words the dispatch is handed are the
+            // *pointer's*, and a read at the data address takes the object's
+            // first word for the pair, so the call lands on whatever the value's
+            // first word says.
+            TExprKind::Read { .. } if matches!(expr.ty, Ty::DynPointee { .. }) || is_object_pair(expr.ty) => {
+                self.lower_object_pair(expr)
+            }
+            TExprKind::Deref(_) if matches!(expr.ty, Ty::DynPointee { .. }) => self.lower_object_pair(expr),
             // A field read or a capture is a place the value already lives in: the
             // value is copied out of it without moving, so the owner behind the
             // place drops it and the dispatch here must not.
@@ -2764,10 +2787,20 @@ impl Builder<'_> {
                     value = Operand::Copy(temp);
                     owned = Some(temp);
                 }
+                let mut current = node.ty;
                 for step in nodes {
+                    // A dereference of a trait object's pair is that pair: the
+                    // object `(*q)` names is the two words `q` holds, and a read
+                    // at the data address would take the object's first word for
+                    // the pair — a vtable read out of the value, called through.
+                    if is_object_pair(step.ty) && is_object_pair(current) {
+                        current = step.ty;
+                        continue;
+                    }
                     let temp = self.temp(step.ty);
                     self.assign(temp, Rvalue::Deref(value));
                     value = Operand::Copy(temp);
+                    current = step.ty;
                 }
                 Ok((value, owned))
             }
@@ -3059,6 +3092,78 @@ impl Builder<'_> {
     /// built, which is what decides whether a use of it has to release it.
     fn is_place_expr(&self, expr: &TExpr) -> bool {
         matches!(expr.kind, TExprKind::Local(_) | TExprKind::Read { .. })
+    }
+
+    /// The pair an unsized object receiver names: the place the dereference
+    /// reads is one dereference out — the pointer's own two words — or the value
+    /// the dereference names, for `*expr` over a value.
+    fn lower_object_pair(&mut self, expr: &TExpr) -> Result<(Operand, Option<Local>), ()> {
+        let pair = match expr.ty {
+            Ty::DynPointee { def, markers } => Ty::Dyn { def, mutable: false, owned: false, markers },
+            other => other,
+        };
+        let temp = self.temp(pair);
+        match &expr.kind {
+            TExprKind::Read { place } => {
+                let mut place = self.place(place);
+                // The dereference is virtual — the object is the pointer's own
+                // two words — exactly when what the dereference names *is* the
+                // pair: a `&dyn T`, a `*const dyn T`, a `Box<dyn T>`. When it
+                // names a slot holding one (`step: &&dyn T`, whose `(*step)` is
+                // the pair at that address) the dereference is a read of sixteen
+                // bytes and stays.
+                let virtual_deref = matches!(place.projections.last(), Some(Projection::Deref))
+                    && self.word_before_last_is_the_pair(&place);
+                if virtual_deref {
+                    place.projections.pop();
+                }
+                self.assign(temp, Rvalue::Read(place));
+            }
+            // `*expr` over a value: the pair is the value itself when that value
+            // is one (`&dyn T`, `*const dyn T`), and when it is not — a
+            // `Box<dyn T>` is one word whose object lives behind it — the
+            // dereference stays the dereference it always was.
+            TExprKind::Deref(base) if is_object_pair(base.ty) => {
+                let value = self.lower_expr(base)?;
+                self.assign(temp, Rvalue::Use(value));
+            }
+            _ => return self.lower_expr(expr).map(|value| (value, None)),
+        }
+        Ok((Operand::Copy(temp), None))
+    }
+
+    /// Whether the place a projection list names, one projection short of its
+    /// last `Deref`, is where the object's two words actually sit: the pair
+    /// itself (`Ty::Dyn`, `*const dyn T`) rather than a pointer to a slot that
+    /// holds one. `false` for a walk this cannot read — an indexed or
+    /// generic-instantiated field — so the dereference stays a read, which is
+    /// what every one of them was before the pair existed.
+    fn word_before_last_is_the_pair(&self, place: &Place) -> bool {
+        let Some((_, prefix)) = place.projections.split_last() else { return false };
+        let Some(mut ty) = self.mir.locals.get(place.local.0 as usize).copied() else { return false };
+        for projection in prefix {
+            match projection {
+                Projection::Deref => {
+                    ty = match ty {
+                        Ty::Dyn { def, markers, .. } => Ty::DynPointee { def, markers },
+                        Ty::RefTo { pointee, .. } | Ty::Ptr(pointee) => match self.store.pointee_of(pointee) {
+                            Some(inner) => inner,
+                            None => return false,
+                        },
+                        _ => return false,
+                    }
+                }
+                Projection::Field(index) => {
+                    let Ty::Adt(def) = ty else { return false };
+                    let Some(adt) = self.res.adt(def) else { return false };
+                    let Some(field) = adt.variants.first().and_then(|variant| variant.fields.get(*index as usize)) else {
+                        return false;
+                    };
+                    ty = field.ty;
+                }
+            }
+        }
+        is_object_pair(ty)
     }
 
     fn receiver_place(&mut self, expr: &TExpr) -> Result<(Place, Option<Local>), ()> {
@@ -4099,6 +4204,22 @@ impl Builder<'_> {
                 self.lower_for_read_dir(*var, iter, *result, *ok, *err, label.clone(), body)
             }
             TExprKind::Read { place } => {
+                // A read of a *one-dereference* place whose own value is the
+                // pair — `(*q)` where `q: &dyn T`, `*const dyn T` or `Box<dyn T>`
+                // — is that pair: the object lives in the pointer's two words and
+                // not at the address they name, so the dereference is what the
+                // pointer already did. A place one level further in (`(*x)` where
+                // `x: &&dyn T`) reads the *slot*, which really does hold the pair
+                // at that address, and a read of that is a read.
+                if is_object_pair(expr.ty)
+                    && place.projections.len() == 1
+                    && matches!(place.projections[0], TProjection::Deref)
+                    && is_object_pair(self.mir.locals[place.local as usize])
+                {
+                    let temp = self.temp(expr.ty);
+                    self.assign(temp, Rvalue::Read(Place { local: Local(place.local), projections: Vec::new() }));
+                    return Ok(Operand::Copy(temp));
+                }
                 let temp = self.temp(expr.ty);
                 self.assign(temp, Rvalue::Read(self.place(place)));
                 Ok(Operand::Copy(temp))
@@ -4126,6 +4247,12 @@ impl Builder<'_> {
                 Ok(Operand::Copy(temp))
             }
             TExprKind::Deref(inner) => {
+                // `*q` where `q` is a trait object's pair is that pair: the
+                // object is the pointer's two words, and reading them at the data
+                // address takes the value's first word for a table.
+                if is_object_pair(expr.ty) && is_object_pair(inner.ty) {
+                    return self.lower_expr(inner);
+                }
                 let pointer = self.lower_expr(inner)?;
                 let temp = self.temp(expr.ty);
                 self.assign(temp, Rvalue::Deref(pointer));
@@ -5284,6 +5411,33 @@ impl Builder<'_> {
                         let temp = self.temp(receiver.ty);
                         self.assign(temp, Rvalue::Use(value));
                         Operand::Copy(temp)
+                    }
+                    // An unsized object place — `(*p).get()` through a
+                    // `&dyn Trait`, a `*const dyn Trait` or a `Box<dyn Trait>`.
+                    // The object's two words are the *pointer's*, and they are
+                    // not at the data address: borrowing the dereference would
+                    // hand the callee the object's first word where the pair
+                    // belongs, so a table read out of the value itself is called
+                    // through. The pair is the place the dereference reads, or
+                    // the value the dereference names.
+                    Some(_) if matches!(receiver.ty, Ty::DynPointee { .. }) => {
+                        match &receiver.kind {
+                        TExprKind::Read { place } => {
+                            let mut place = self.place(place);
+                            if matches!(place.projections.last(), Some(Projection::Deref)) {
+                                place.projections.pop();
+                            }
+                            // The pair the pointer holds, read as a value of the
+                            // two-word shape the object is.
+                            let Ty::DynPointee { def, markers } = receiver.ty else { return Err(()) };
+                            let pair = Ty::Dyn { def, mutable: autoref.unwrap_or(false), owned: false, markers };
+                            let temp = self.temp(pair);
+                            self.assign(temp, Rvalue::Read(place));
+                            Operand::Copy(temp)
+                        }
+                        TExprKind::Deref(base) => self.lower_expr(base)?,
+                        _ => return Err(()),
+                        }
                     }
                     Some(_) => {
                         let (mut place, owned) = self.receiver_place(receiver)?;

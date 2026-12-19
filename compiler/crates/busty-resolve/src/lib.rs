@@ -2520,6 +2520,19 @@ impl Resolution {
             // arm the sentence fell through to `Ty::name`, which has no store and
             // can only spell `dyn {trait}`.
             Ty::DynPointee { def, markers } => format!("dyn {}{}", self.trait_name_of(def), markers.suffix()),
+            // A raw pointer to a trait object is spelled by its pointee, and the
+            // pointee is the object type: the element's own name would read
+            // `*const &dyn T`, which is a pointer to a *reference* — a type no
+            // program writes — and that sentence sent a reader looking for a bug
+            // in their own program where the build had none to show.
+            Ty::RawPtr { elem: ElemTy::Dyn { def, markers, .. }, mutable } => {
+                format!("*{} dyn {}{}", if mutable { "mut" } else { "const" }, self.trait_name_of(def), markers.suffix())
+            }
+            // Every other pointee is named by its own element row: `*const u8`,
+            // `*const [u8]`, `*const &Thing`.
+            Ty::RawPtr { elem, mutable } => {
+                format!("*{} {}", if mutable { "mut" } else { "const" }, self.ty_name_in(elem))
+            }
             // A container is named by its element under this module's own spelling,
             // so a diagnostic that ends at a field's type reads `[MaybeUninit<u8>; 40]`
             // rather than `[{struct}; 40]`: `Ty::name` renders an element it cannot
@@ -17607,13 +17620,20 @@ fn ty_of(
             },
             None => None,
         },
-        // `*const dyn Trait` / `*mut dyn Trait`: a pointer to an unsized object is
-        // the object's own two words, exactly as `&dyn Trait` is, and for the same
-        // reason — the pointee has no size for a thin word to address.
+        // `*const dyn Trait` / `*mut dyn Trait`: a raw pointer to a trait object
+        // is the object's own two words — the value's address beside its table —
+        // and it is a *raw pointer* rather than the reference `&dyn Trait` is,
+        // because the two differ in what may be done with them: a reference
+        // borrows, a raw pointer is read through `unsafe`. The element carries
+        // the pair, so the width is the element's and the pointer's mood is
+        // part of what a dereference through it is allowed to write.
         TySrc::Ptr { mutable, of } if matches!(of.as_ref(), TySrc::Dyn { .. }) => {
             let TySrc::Dyn { path, bounds } = of.as_ref() else { unreachable!("guarded above") };
             let (def, markers) = dyn_object(store, res, module, path, bounds, what, span, diags)?;
-            Some(Ty::Dyn { def, mutable: *mutable, owned: false, markers })
+            Some(Ty::RawPtr {
+                elem: ElemTy::Dyn { def, mutable: *mutable, owned: false, markers },
+                mutable: *mutable,
+            })
         }
         TySrc::Ptr { mutable, of } => match ty_of(store, res, module, of, scope, what, span, diags) {
             // A fat pointer: `*const [T]` is the slice's own pair of words and

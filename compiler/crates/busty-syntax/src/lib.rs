@@ -8452,6 +8452,14 @@ fn expr_tree_at<S: SpanSource>(expr: &syn::Expr, lines: &S, file: FileId) -> Exp
             mutable: reference.mutability.is_some(),
             inner: Box::new(expr_tree(&reference.expr, lines, file)),
         },
+        // `&raw const place` / `&raw mut place`: rustc's raw borrow — a place's
+        // address without a reference in between — is the same tree
+        // `ptr::addr_of!` builds, so the two spellings are one expression and
+        // one lowering.
+        syn::Expr::RawAddr(raw) => ExprKind::AddrOfRaw {
+            mutable: matches!(raw.mutability, syn::PointerMutability::Mut(_)),
+            inner: Box::new(expr_tree(&raw.expr, lines, file)),
+        },
         syn::Expr::MethodCall(call) => {
             // `x.format::<u8>(…)` names the method's own parameters: a turbofish
             // that is anything but types — a lifetime, an associated-type binding —
@@ -15047,7 +15055,11 @@ mod tests {
             // `*p` parses now: the checker lowers a dereference as a place read,
             // so the tree carries the operator rather than a named refusal.
             ("fn main() { let x = *p; }", "Unary(Deref"),
-            ("fn main() { let p = 1; let y = &raw const p; }", "a raw borrow (`&raw"),
+            // `&raw const p` / `&raw mut p` parse now, as the tree
+            // `ptr::addr_of!` already built: rustc's raw borrow is the address
+            // of a place without a reference in between, so the tree carries
+            // the operator rather than a named refusal.
+            ("fn main() { let p = 1; let y = &raw const p; }", "AddrOfRaw"),
             // `for (k, v) in …` and `for (a, b, c) in …` both parse now: a `for`
             // head is a pattern and the checker is what holds it to the item.
             ("fn main() { let x = -1i8; }", ""),

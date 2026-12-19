@@ -2323,6 +2323,12 @@ impl Ty {
             Ty::Ref { mutable: true, .. } => "&mut {struct}".to_owned(),
             Ty::PrimRef { elem, mutable: false } => format!("&{}", elem.name()),
             Ty::PrimRef { elem, mutable: true } => format!("&mut {}", elem.name()),
+            // A raw pointer to a trait object names the *object* type as its
+            // pointee: the element's own spelling is the reference's, and
+            // `*const &dyn T` is a pointer to a reference, which is a type no
+            // program writes.
+            Ty::RawPtr { elem: ElemTy::Dyn { .. }, mutable: false } => "*const dyn {trait}".to_owned(),
+            Ty::RawPtr { elem: ElemTy::Dyn { .. }, mutable: true } => "*mut dyn {trait}".to_owned(),
             Ty::RawPtr { elem, mutable: false } => format!("*const {}", elem.name()),
             Ty::RawPtr { elem, mutable: true } => format!("*mut {}", elem.name()),
             Ty::OptRef { elem, mutable: false, raw: false } => format!("Option<&{}>", elem.name()),
@@ -3972,6 +3978,12 @@ mod tests {
         assert_eq!(Ty::Dyn { def, mutable: false, owned: false, markers }.name(), "&dyn {trait}");
         assert_eq!(Ty::Dyn { def, mutable: true, owned: false, markers }.name(), "&mut dyn {trait}");
         assert_eq!(Ty::Dyn { def, mutable: false, owned: true, markers }.name(), "Box<dyn {trait}>");
+        // A raw pointer to one names the object as its pointee, never the
+        // reference the element's own spelling would give: `*const &dyn T` is a
+        // pointer to a reference and a type no program writes.
+        let object = ElemTy::Dyn { def, mutable: false, owned: false, markers };
+        assert_eq!(Ty::RawPtr { elem: object, mutable: false }.name(), "*const dyn {trait}");
+        assert_eq!(Ty::RawPtr { elem: object, mutable: true }.name(), "*mut dyn {trait}");
     }
 
     #[test]
