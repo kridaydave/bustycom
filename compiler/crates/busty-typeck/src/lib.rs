@@ -4134,6 +4134,36 @@ fn comparison_chain(op: BinOp, span: Span, pairs: &[(TExpr, Option<TExpr>)]) -> 
     }
 }
 
+/// The sentence a call into a dependency's `impl` that its image carries no row for
+/// is refused with, at both positions a call is written (a method call and a path
+/// call). `proc-macro2`'s `impl Extend<TokenTree> for TokenStream` is the shape: the
+/// obligation holds, so the name exists, and the body the call would run is that
+/// crate's own. `E0599` would say even the name does not exist, which is the one
+/// thing that is not true.
+fn refuses_foreign_impl_method(
+    diags: &mut Diags,
+    res: &busty_resolve::Resolution,
+    ty: Ty,
+    name: &str,
+    span: Span,
+) -> bool {
+    let Some((traits, krate)) = res.foreign_impl_method(ty, name) else { return false };
+    let list: Vec<String> = traits.iter().map(|path| format!("`{path}`")).collect();
+    let one = match list.len() {
+        1 => format!("the trait {}", list[0]),
+        _ => format!("the traits {}", list.join(", ")),
+    };
+    refusal(
+        diags,
+        span,
+        &format!(
+            "a call to `{name}` on {}, which `{krate}` gives an `impl` of {one}: that impl's body is the crate's own and this build's metadata carries no row for its methods, so the call across this crate boundary",
+            res.type_kind_name(ty)
+        ),
+    );
+    true
+}
+
 fn refusal(diags: &mut Diags, span: Span, what: &str) {
     diags.error(Code::UNSUPPORTED, span, format!("{what} is not implemented in this build"));
 }
@@ -19498,6 +19528,9 @@ self.is_place(base)
                 );
                 return Err(());
             }
+            if refuses_foreign_impl_method(self.diags, &self.res, self_ty, item, callee_span) {
+                return Err(());
+            }
             if let Some(reason) = self.res.extern_associated_reason(self.store, self_ty, item) {
                 self.diags.error(Code::UNSUPPORTED, callee_span, reason);
                 return Err(());
@@ -25490,6 +25523,15 @@ self.is_place(base)
                             return Err(());
                         }
                         refusal(self.diags, name_span, &format!("a float method this build does not implement (`{name}`)"));
+                        return Err(());
+                    }
+                    // A method of an impl a dependency's image carries and answers
+                    // none of — `proc-macro2`'s `impl Extend<TokenTree> for
+                    // TokenStream`, whose `extend` declares a type parameter of its
+                    // own, so no `trait-method` row could name its body. The impl
+                    // is that crate's and this build's metadata has no row to reach
+                    // it with; `E0599` would say even the name does not exist.
+                    if refuses_foreign_impl_method(self.diags, &self.res, base_ty, name, name_span) {
                         return Err(());
                     }
                     // A method a dependency's image *withheld* — `zmij`'s

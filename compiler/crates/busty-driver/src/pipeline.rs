@@ -8620,6 +8620,40 @@ fn withheld_shape(res: &busty_resolve::Resolution, def: DefId) -> busty_meta::Me
     }
 }
 
+/// Record that a method of a carried trait `impl` stayed out of the image, under
+/// the path a dependent names it by.
+///
+/// An inherent method that cannot be written owes the same record, and a trait
+/// method owed it too: without one, `TokenStream::extend(…)` written as a path was
+/// `E0599 no function or associated item named`, which claims the name does not
+/// exist about one the crate's `impl` declares. One record per name, because six
+/// `impl Extend<…> for TokenStream` blocks drop one `extend` between them.
+fn withhold_trait_method(
+    index: &mut busty_meta::MetaIndex,
+    diags: &mut Diags,
+    method: &busty_resolve::Method,
+    self_name: &str,
+    res: &busty_resolve::Resolution,
+) {
+    let path = format!("{self_name}::{}", method.name);
+    let shape = withheld_shape(res, method.def);
+    if index.opaque.iter().any(|item| item.path == path) {
+        return;
+    }
+    diags.push(busty_diag::Diagnostic::warning(
+        None,
+        Span::DUMMY,
+        format!(
+            "the public method `{path}` is not in this crate's metadata image: {}, so a dependent cannot call it",
+            match shape {
+                busty_meta::MetaShape::Generic => "it or its `impl` declares type parameters, and this image carries no generics",
+                _ => "its signature names a type this image cannot spell",
+            }
+        ),
+    ));
+    index.opaque.push(busty_meta::MetaOpaque { path, shape });
+}
+
 /// Whether a def was declared `unsafe fn`, from the bit its own def row carries.
 ///
 /// It is the same bit a call site asks for — `require_unsafe_callee` reads
@@ -9065,6 +9099,24 @@ fn metadata_image(
     }
     for (def, path) in fn_candidates {
         let Some(sig) = res.sig(def).cloned() else { continue };
+        // A function that declares type parameters of its own publishes no body a
+        // dependent could link: the symbol this crate emitted is one instantiation,
+        // and nothing here produces another. Its signature names those parameters
+        // (`param:0`), which a dependent read as a type variable and answered a call
+        // to with `expected {type parameter}, found u8` about a program rustc runs.
+        // So it is `withheld` like a generic method, and a dependent that names it is
+        // refused by the shape instead of being told a type it wrote is wrong.
+        if !res.params(def).is_empty() {
+            index.opaque.push(busty_meta::MetaOpaque { path: path.clone(), shape: busty_meta::MetaShape::Generic });
+            diags.push(busty_diag::Diagnostic::warning(
+                None,
+                Span::DUMMY,
+                format!(
+                    "the public function `{path}` is not in this crate's metadata image: it declares type parameters, and this image carries no generics, so a dependent cannot call it"
+                ),
+            ));
+            continue;
+        }
         // A declaration in an `extern "C"` block names the symbol another object
         // provides, and this crate defines nothing under its own name for one: an
         // image that published the mangled symbol would name a function no object
@@ -9375,6 +9427,7 @@ fn metadata_image(
             .collect();
         for method in rows {
             if !res.params(method.def).is_empty() {
+                withhold_trait_method(&mut index, diags, &method, self_name, res);
                 continue;
             }
             // The receiver's own type is not written: `&self` on `u32` is a
@@ -9395,7 +9448,10 @@ fn metadata_image(
                 }
             }
             let ret = signature_ty(res, store, sig_ret, &published_name);
-            let Some(ret) = ret.filter(|_| spelled) else { continue };
+            let Some(ret) = ret.filter(|_| spelled) else {
+                withhold_trait_method(&mut index, diags, &method, self_name, res);
+                continue;
+            };
             index.trait_methods.push(busty_meta::MetaTraitMethod {
                 impl_ix: *record,
                 trait_path: trait_path.clone(),

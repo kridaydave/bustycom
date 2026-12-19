@@ -77,7 +77,13 @@ callable from a dependent with no block at all. `method`, `trait-method` and
 was written `unsafe trait`, which is the fact a dependent's own `impl` is held to
 (rustc's `E0200` for a plain `impl` of one, `E0199` for an `unsafe impl` of any
 other). Types are one token each (`i64`, `str`,
-`[u8]`, `[mut u8]`, `Vec<T>`, `Option<T>`, `[T;N]`, `&a::B`, `a::B`). `struct` and
+`[u8]`, `[mut u8]`, `Vec<T>`, `Option<T>`, `[T;N]`, `&a::B`, `a::B`). A `fn` that
+declares type parameters of its own is **not** in the image: its signature names them
+(`param:0`), this build emits no body for an instantiation it never made, and a
+dependent that reads the record as a signature gets a type variable no argument can
+supply — `dep::id(3u8)` answered `expected {type parameter}, found u8` about a program
+rustc runs. It is recorded as `withheld … generic`, so a call is refused by shape.
+`struct` and
 `enum` records carry field names, types and visibility so a dependent can build a
 local def row, layout and field table, and — since `BUSTYMETA11` — the
 declaration's **parameters** between the symbol and the first variant: one field,
@@ -291,11 +297,22 @@ So a path a dependent wrote into a dependency is answered from what the image
 
 **A call to a method of a dependency's trait** resolves through the `trait-method`
 records: the impl the call runs is the dependency's own, and its symbol is the one
-the record names, so the call compiles to that body. Two shapes no record covers and
-the call is still refused **by name**, naming the trait and the crate instead of
+the record names, so the call compiles to that body. Three shapes no record covers
+and the call is still refused **by name**, naming the trait and the crate instead of
 rustc's `E0599`, which would claim no such method exists: a **generic** impl (a
-blanket `impl<T: ?Sized + ToSnakeCase> ToSnekCase for T`) and a signature naming an
-associated type the floor cannot answer.
+blanket `impl<T: ?Sized + ToSnakeCase> ToSnekCase for T`), a signature naming an
+associated type the floor cannot answer, and a **generic method of a carried impl** —
+`proc-macro2`'s `impl Extend<TokenTree> for TokenStream`, whose `extend` declares a
+type parameter of its own. The third is a `trait-impl` row the image *does* carry, so
+`s.extend(…)` has a satisfied obligation and no row to run, and the sentence names
+the method, the type, the trait as the record spelled it (`core::iter::Extend`) and
+the crate. A name the trait does not declare keeps rustc's `E0599`, because the
+refusal is only true about a member.
+
+A method of such an impl that stays out of the image writes a `withheld` record of
+its own — `withheld	TokenStream::extend	generic` — the same record an inherent method
+gets, so the *path* spelling (`TokenStream::extend(&mut ts, …)`) is refused by name
+too.
 
 **An `impl` of a shipped trait** crosses too, when its methods' signatures are shapes
 the image spells: a dependency's `#[derive(Clone)]` is carried as

@@ -1365,6 +1365,22 @@ pub struct ExternImage {
     pub macros: Vec<(String, bool)>,
 }
 
+/// An `impl` a dependency's image carries and answers none of: the record names
+/// the trait, the type and the crate, and no `trait-method` row hangs off it.
+///
+/// A method of such an impl is a body that crate compiled, and this image has no
+/// row that reaches it — `proc-macro2`'s `impl Extend<TokenTree> for TokenStream`
+/// is the shape, whose `extend` declares a type parameter of its own.
+#[derive(Clone, Debug)]
+pub struct ForeignImplHead {
+    pub self_ty: Ty,
+    pub trait_def: DefId,
+    /// The trait as the image spelled it, which is the path a dependent resolves
+    /// it by and the one a refusal quotes.
+    pub trait_path: String,
+    pub krate: String,
+}
+
 /// One record an image wrote whose signature names the floor's `Result`, kept
 /// until that type can be instantiated.
 ///
@@ -1525,6 +1541,9 @@ pub struct Resolution {
     /// crate: a call to one is refused by name, because the method it would run
     /// belongs to an impl in the crate that wrote it.
     pub foreign_methods: Vec<(DefId, String, String)>,
+    /// The impls a dependency's image carries with none of their methods, for the
+    /// same reason: the only row that could name one is in the other crate.
+    pub foreign_impl_heads: Vec<ForeignImplHead>,
     /// The items of the shipped `core::fmt` floor, for the formatting dispatch.
     pub builtins: Builtins,
     /// The crate's `fn main`, when it has one.
@@ -1995,6 +2014,45 @@ impl Resolution {
         }
         let root = self.child(store, CRATE_ROOT, name)?.module;
         self.extern_images.iter().any(|image| image.root == root).then_some(root)
+    }
+
+    /// The traits a dependency's image gives `ty` an `impl` of that declare
+    /// `name` and carry no row for it, with the crate the impl belongs to.
+    ///
+    /// `proc-macro2`'s `impl Extend<TokenTree> for TokenStream` is the shape:
+    /// `extend` declares a type parameter of its own, so the image could write no
+    /// `trait-method` row for it, and the body the call would run is that crate's.
+    /// The obligation still holds — `TokenStream: Extend` is answered from the impl
+    /// row — so the name exists, and `E0599` would say it does not. A name the
+    /// trait does not declare gets `None`, which keeps rustc's `E0599`.
+    pub fn foreign_impl_method(&self, ty: Ty, name: &str) -> Option<(Vec<&str>, &str)> {
+        let mut traits: Vec<&str> = Vec::new();
+        let mut krate: Option<&str> = None;
+        for head in self.foreign_impl_heads.iter().filter(|head| head.self_ty == ty) {
+            if !self.trait_declares(head.trait_def, name) {
+                continue;
+            }
+            match krate {
+                Some(first) if first != head.krate => continue,
+                Some(_) => {}
+                None => krate = Some(head.krate.as_str()),
+            }
+            if !traits.contains(&head.trait_path.as_str()) {
+                traits.push(head.trait_path.as_str());
+            }
+        }
+        (!traits.is_empty()).then(|| (traits, krate.unwrap_or_default()))
+    }
+
+    /// Whether a trait declares a method `name`: the members its own declaration
+    /// writes, or, for a declaration whose methods a dependency's image carries
+    /// instead, the names its `trait` record holds.
+    fn trait_declares(&self, trait_def: DefId, name: &str) -> bool {
+        let Some(declared) = self.trait_of(trait_def) else { return false };
+        if declared.methods.iter().any(|method| method.name == name) {
+            return true;
+        }
+        declared.foreign_members.as_ref().is_some_and(|members| members.methods.iter().any(|member| member == name))
     }
 
     /// Why a name inside a dependency's image is not one this crate can spell,
@@ -8855,6 +8913,26 @@ fn names_a_result_in(ty: &busty_meta::MetaTy) -> bool {
     }
 }
 
+/// Whether a record's written types name one of the declaration's own parameters,
+/// which is how a generic item's signature is spelled: a function that declares
+/// `T` writes `param:0`, and no dependent can supply it.
+fn names_a_param(params: &[busty_meta::MetaTy], ret: &busty_meta::MetaTy) -> bool {
+    params.iter().any(names_a_param_in) || names_a_param_in(ret)
+}
+
+fn names_a_param_in(ty: &busty_meta::MetaTy) -> bool {
+    match ty {
+        busty_meta::MetaTy::Param(_) => true,
+        busty_meta::MetaTy::Result { ok, err } => names_a_param_in(ok) || names_a_param_in(err),
+        busty_meta::MetaTy::Slice { elem, .. }
+        | busty_meta::MetaTy::Array { elem, .. }
+        | busty_meta::MetaTy::Vec { elem }
+        | busty_meta::MetaTy::Option { elem } => names_a_param_in(elem),
+        busty_meta::MetaTy::Ptr { pointee, .. } => names_a_param_in(pointee),
+        _ => false,
+    }
+}
+
 /// One image record's written types, as this crate's signature: `Err` is the
 /// spelling that stopped it, quoted by the caller.
 fn extern_sig(
@@ -9468,6 +9546,24 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
             // dependent that *names* the item is refused by name through the
             // withheld table instead.
             let deferred = names_a_result(&function.params, &function.ret);
+            // A signature that names the record's own type parameter is a function
+            // declaring one. This build emits no body for an instantiation it never
+            // made, so a call has no symbol to reach; binding the record anyway gave
+            // the parameter a type variable no argument can supply, and a call to
+            // `dep::id(3u8)` answered `expected {type parameter}, found u8` about a
+            // program rustc runs. Withheld, so it is refused by shape instead.
+            if names_a_param(&function.params, &function.ret) {
+                diags.push(busty_diag::Diagnostic::warning(
+                    Some(Code::UNSUPPORTED),
+                    Span::DUMMY,
+                    format!(
+                        "`{}` exports `{}`, whose signature names one of its own type parameters: this build's metadata carries no generics, so a dependent cannot call it",
+                        krate.name, function.path
+                    ),
+                ));
+                unspellable.push((function.path.clone(), busty_meta::MetaShape::Generic));
+                continue;
+            }
             let resolved = match deferred {
                 true => None,
                 false => Some(extern_sig(store, res, &adts, &mut opaques, &function.params, &function.ret)),
@@ -9944,6 +10040,17 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
                 derived: false,
             });
             impl_defs.push(Some(def));
+            // An impl record with no method row hanging off it: this crate answers
+            // the obligation from it and answers no call through it, because the row
+            // that would name the body is one the image could not write.
+            if !krate.trait_methods.iter().any(|method| method.impl_ix == Some(at)) {
+                res.foreign_impl_heads.push(ForeignImplHead {
+                    self_ty,
+                    trait_def,
+                    trait_path: item.trait_path.clone(),
+                    krate: krate.name.clone(),
+                });
+            }
         }
         for method in &krate.trait_methods {
             let Some(self_ty) = extern_self_ty(store, res, &method.self_ty, &adts) else {
@@ -13140,6 +13247,7 @@ pub fn register(
         self_aliases: Vec::new(),
         reexport_roots: Vec::new(),
         foreign_methods: Vec::new(),
+        foreign_impl_heads: Vec::new(),
         ambiguous: Vec::new(),
         glob_variants: Vec::new(),
         variant_imports: Vec::new(),
