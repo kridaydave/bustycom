@@ -1,5 +1,5 @@
 // kind = "error"
-// code = "E0283"
+// code = "E0790"
 //
 // An arithmetic operator does not name a binding's type, so `Default::default()`
 // settled by nothing but `x + 1u8` is refused. rustc refuses it too (`E0790`, "cannot
@@ -14,8 +14,8 @@
 // settlement, the operator's unification compiles this program, prints `1`, and every
 // argument the `+` makes about a type the program never wrote goes unchecked.
 //
-// The sentence is the one this build gives the call with nothing to settle it; the
-// code is its table's for "no receiver type and no expected type".
+// The code and the sentence are rustc's: an operator settles no `Self` at all, so the
+// call is `E0790` there and here.
 // ---
 fn main() {
     let x = Default::default();

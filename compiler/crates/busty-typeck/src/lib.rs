@@ -17873,17 +17873,15 @@ self.is_place(base)
         for deferred in mine {
             let Some(at) = deferred.at else { continue };
             let settled = self.representative(Ty::GenVar(deferred.var));
-            // Settled by an operator and never named: rustc's `E0790`, reported
-            // here as the sentence this build gives the same call with nothing to
-            // settle it.
+            // Nothing named the binding, or an operator settled it and nothing
+            // named it: either way there is no impl to call, which is rustc's
+            // `E0790` — the code and the sentence it gives a trait's associated
+            // function called with no `Self` anywhere.
             if matches!(settled, Ty::GenVar(_)) || !self.named_settles.contains(&deferred.var) {
                 self.diags.error(
-                    Code::AMBIGUOUS_SELF_TYPE,
+                    Code::TRAIT_ASSOC_FN_BY_PATH,
                     deferred.span,
-                    format!(
-                        "type annotations needed: `{}(…)` names no receiver type and the expected type does not settle `Self`",
-                        deferred.callee
-                    ),
+                    "cannot call associated function on trait without specifying the corresponding `impl` type".to_owned(),
                 );
                 return false;
             }
