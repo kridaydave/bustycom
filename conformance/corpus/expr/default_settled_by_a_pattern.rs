@@ -2,9 +2,9 @@
 // stdout = "0\n"
 // exit = 0
 //
-// TLDR: a literal pattern settles a scrutinee whose type is still open. `match x { 1u8
-// => … }` against `let x = Default::default();` names `x` as `u8`, rustc builds it and
-// takes the `_` arm, and so does this build.
+// TLDR: a literal pattern settles a scrutinee whose type is still open. A `match` whose
+// first arm is `1u8`, read against `let x = Default::default();`, names `x` as `u8`:
+// rustc builds it, takes the `_` arm and prints `0`, and so does this build.
 //
 // The pattern is a type position: it writes the type it matches, so it is the same
 // question an annotation asks. A deferred binding read as a scrutinee was refused
