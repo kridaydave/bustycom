@@ -2258,6 +2258,7 @@ pub fn eq(&self, other: &ErrorKind) -> bool {
 self.code() == other.code()
 }
 }
+impl Eq for ErrorKind {}
 impl ErrorKind {
 /// The variant's own tag, which is what equality and the `error` code
 /// in an [`Error`] both carry.
@@ -2325,10 +2326,6 @@ false => Some(self.raw),
 }
 }
 }
-/// rustc's rendering: the C library's text for the `errno`, then the
-/// number — `No such file or directory (os error 2)`. An error this build
-/// synthesised has no `errno` (a failed `parse`), and prints the kind's
-/// name where rustc prints that operation's own message.
 /// rustc derives `Debug` for `ErrorKind`, and a program that prints a kind —
 /// `assert_eq!(err.kind(), ErrorKind::InvalidData)`'s message, a
 /// `Debug`-formatted error — needs the variant's own name.
@@ -2390,6 +2387,10 @@ fn source(&self) -> Option<&dyn crate::core::error::Error> {
 None
 }
 }
+/// rustc's rendering: the C library's text for the `errno`, then the
+/// number — `No such file or directory (os error 2)`. An error this build
+/// synthesised has no `errno` (a failed `parse`), and prints the kind's
+/// name where rustc prints that operation's own message.
 impl Display for Error {
 pub fn fmt(&self, f: &mut crate::core::fmt::Formatter) -> crate::core::fmt::Result {
 match self.raw == 0 {
