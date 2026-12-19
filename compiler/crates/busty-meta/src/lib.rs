@@ -48,6 +48,16 @@ pub const RUSTC_META_VERSION: &str = "1.99.0";
 /// Our image's magic, version included: a v1 image and a v2 image are different
 /// formats, and a reader that guessed would decode one as the other.
 ///
+/// `BUSTYMETA22` adds the `sized`/`any` token to the `trait-method` record, and
+/// with it the first rows a **declaration** writes: one per method it declares, with
+/// `impl_ix` `-` and the self type written `Self`. A `trait` record has always
+/// carried its methods' *names* and which are provided; a name is not a signature,
+/// so a dependent could not type a call through a `dyn` of an imported trait, and
+/// the declaration's order (which is a trait object's vtable order) could not say
+/// which of them take a slot — `where Self: Sized` takes none. The token is what
+/// says. A `BUSTYMETA21` reader meets the extra field at the end of the row, which
+/// is a version refusal here and not a mangled signature.
+///
 /// `BUSTYMETA20` is the first whose `fn` record carries the declaration's
 /// **type parameters** — one entry per parameter, in the order written — so a
 /// dependent can tell a generic function from a concrete one and check arity as
@@ -248,7 +258,7 @@ pub const RUSTC_META_VERSION: &str = "1.99.0";
 /// not what that image says. So a v3 image is refused by name ([`MetaError::Version`])
 /// and the driver turns that into "rebuild the dependency": the dependency is
 /// recompiled, and its new image carries the bodies.
-pub const MAGIC: &str = "BUSTYMETA21";
+pub const MAGIC: &str = "BUSTYMETA22";
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum MetaError {
@@ -706,6 +716,14 @@ pub struct MetaTraitMethod {
     pub impl_ix: Option<usize>,
     /// Whether the method's body was written `unsafe fn`.
     pub unsafety: bool,
+    /// Whether the declaration wrote `where Self: Sized` on this method.
+    ///
+    /// rustc's rule: such a method holds for every type an impl can be written for
+    /// and for none that `dyn` stands for, so it takes **no vtable slot**. A
+    /// dependent that rebuilt a trait's slot order from the declaration's method
+    /// list without this flag would shift every slot after the restricted one and
+    /// dispatch through the object to the wrong body, so the flag crosses.
+    pub sized_self: bool,
 }
 
 /// One trait impl the image carries: the trait, the arguments its header wrote
@@ -1651,6 +1669,8 @@ pub fn write_meta(index: &MetaIndex) -> Vec<u8> {
         out.push_str(&method.ret.encode());
         out.push('\t');
         out.push_str(if method.unsafety { "unsafe" } else { "safe" });
+        out.push('\t');
+        out.push_str(if method.sized_self { "sized" } else { "any" });
         out.push('\n');
     }
     for constant in &index.assoc_consts {
@@ -2022,6 +2042,14 @@ pub fn read_meta(bytes: &[u8]) -> Result<MetaIndex, MetaError> {
                     params,
                     ret: MetaTy::decode(ret).ok_or_else(|| MetaError::Record(line.to_owned()))?,
                     unsafety: read_safety(parts.next(), line)?,
+                    // The last token: `sized` for a `where Self: Sized` method, `any`
+                    // otherwise. A row written before this token existed reads as
+                    // `any`, which is what every method a `dyn` value carries is.
+                    sized_self: match parts.next() {
+                        Some("sized") => true,
+                        Some("any") | None => false,
+                        Some(_) => return Err(MetaError::Record(line.to_owned())),
+                    },
                 });
             }
             Some("const") => {
@@ -2582,6 +2610,7 @@ mod tests {
             params: vec![MetaTy::Param(0)],
             ret: MetaTy::Unit,
             unsafety: false,
+            sized_self: false,
         });
         index.methods.push(MetaMethod {
             ty: "Tag".to_owned(),
@@ -2623,6 +2652,7 @@ mod tests {
             params: vec![MetaTy::Str],
             ret: MetaTy::String,
             unsafety: false,
+            sized_self: false,
         });
         index.trait_methods.push(MetaTraitMethod {
             impl_ix: None,
@@ -2635,11 +2665,37 @@ mod tests {
             params: vec![MetaTy::Str],
             ret: MetaTy::Primitive("u32".to_owned()),
             unsafety: false,
+            sized_self: false,
+        });
+        // A **declaration's** own method: no impl, the self type written `Self`, and
+        // the `where Self: Sized` flag that keeps it out of a trait object's table. The
+        // row is what a dependent types a `dyn` call from, so the flag has to survive
+        // the line — a reader that lost it would place the next method in a slot the
+        // declaring crate never wrote.
+        index.trait_methods.push(MetaTraitMethod {
+            impl_ix: None,
+            trait_path: "Doubling".to_owned(),
+            self_ty: "Self".to_owned(),
+            name: "sized_only".to_owned(),
+            symbol: "-".to_owned(),
+            type_params: Vec::new(),
+            receiver: MetaReceiver::Ref,
+            params: Vec::new(),
+            ret: MetaTy::Unit,
+            unsafety: false,
+            sized_self: true,
         });
         let bytes = write_meta(&index);
         let read = read_meta(&bytes).unwrap();
         assert_eq!(read, index);
         assert_eq!(read.trait_methods_of("str").map(|row| row.name.as_str()).collect::<Vec<_>>(), ["to_kebab_case"]);
+        let declared = read
+            .trait_methods
+            .iter()
+            .find(|row| row.self_ty == "Self")
+            .expect("the declaration's own row");
+        assert!(declared.sized_self, "a `where Self: Sized` method must cross as one");
+        assert_eq!(declared.impl_ix, None);
     }
 
     /// A trait impl crosses as a row of its own: the trait, the arguments the
@@ -3251,6 +3307,7 @@ mod tests {
             params: vec![MetaTy::Ref { path: "Point".to_owned(), mutable: false }],
             ret: MetaTy::Primitive("i64".to_owned()),
             unsafety: true,
+            sized_self: false,
         });
         index.traits.push(MetaTrait {
             path: "Pod".to_owned(),

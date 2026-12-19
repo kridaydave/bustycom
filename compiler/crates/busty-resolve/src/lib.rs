@@ -595,6 +595,16 @@ pub struct TraitDef {
     pub def: DefId,
     pub name: String,
     pub methods: Vec<TraitMethod>,
+    /// The methods an **image** says this trait declares, in the declaration's own
+    /// order — the order a trait object's vtable puts them in — with the signatures a
+    /// call through such an object is typed from.
+    ///
+    /// Separate from [`TraitDef::methods`] on purpose: that list is what a *call* and a
+    /// `dyn` dispatch read today, and filling it for an imported trait is a behaviour
+    /// change of its own (the vtable unit). This is the record a dependent now has,
+    /// read and round-tripped, which that unit consumes; nothing reads it here yet,
+    /// and a row the image did not carry leaves it empty.
+    pub declared_methods: Vec<TraitMethod>,
     /// The associated constants the declaration names, in the order written. An
     /// impl owes a value for each one that carries no default.
     pub consts: Vec<TraitConst>,
@@ -9783,6 +9793,7 @@ fn register_items<'a>(
                         def: def,
                         name: t.name.clone(),
                         methods: Vec::new(),
+                        declared_methods: Vec::new(),
                         consts: Vec::new(),
                         assoc_types,
                         supertraits: Vec::new(),
@@ -11053,6 +11064,7 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
                 def,
                 name: name.to_owned(),
                 methods: Vec::new(),
+                declared_methods: Vec::new(),
                 consts: Vec::new(),
                 assoc_types,
                 // Filled in below, once every trait the image carries has a def:
@@ -11334,6 +11346,43 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
             }
         }
         for method in &krate.trait_methods {
+            // A **declaration's own** method: `impl_ix` `-` and the self type written
+            // `Self`. The image writes these in the declaration's order, which is the
+            // order a trait object's table follows, and `sized_self` is what says a
+            // method takes no slot — so this is the list a `dyn` call's signature and a
+            // table's layout are read from. It lands on `declared_methods` rather than
+            // on `methods`: what a call through an object *does* with it is a change of
+            // its own, and this record only has to cross and round-trip.
+            if method.impl_ix.is_none() && method.self_ty == "Self" {
+                let ret = resolve_meta_ty(store, res, &method.ret, &adts, &mut opaques);
+                let params = method
+                    .params
+                    .iter()
+                    .map(|param| resolve_meta_ty(store, res, param, &adts, &mut opaques))
+                    .collect::<Option<Vec<_>>>();
+                let receiver = match method.receiver {
+                    busty_meta::MetaReceiver::Value => Some(ReceiverKind::Value),
+                    busty_meta::MetaReceiver::Ref => Some(ReceiverKind::Ref),
+                    busty_meta::MetaReceiver::MutRef => Some(ReceiverKind::MutRef),
+                    busty_meta::MetaReceiver::None => None,
+                };
+                if let (Some(params), Some(ret)) = (params, ret)
+                    && let Some((_, trait_def)) = extern_trait_def(store, res, root, &method.trait_path)
+                    && let Some(declared) = res.traits.iter_mut().find(|declared| declared.def == trait_def)
+                {
+                    declared.declared_methods.push(TraitMethod {
+                        name: method.name.clone(),
+                        receiver,
+                        params,
+                        ret,
+                        own_params: Vec::new(),
+                        sized_self: method.sized_self,
+                        default: None,
+                        span: Span::DUMMY,
+                    });
+                }
+                continue;
+            }
             let Some(self_ty) = extern_self_ty(store, res, &method.self_ty, &adts) else {
                 withhold_unspellable(
                     diags,
@@ -12837,6 +12886,7 @@ fn ensure_builtin_trait(store: &mut Store, res: &mut Resolution, name: &str) -> 
         def,
         name: name.to_owned(),
         methods,
+        declared_methods: Vec::new(),
         consts: Vec::new(),
         supertraits,
         markers: Vec::new(),
@@ -21910,6 +21960,7 @@ fn operator_trait(store: &mut Store, res: &mut Resolution, name: &str) -> Option
     res.traits.push(TraitDef {
         def,
         name: name.to_owned(),
+        declared_methods: Vec::new(),
         methods: vec![TraitMethod {
             name: method,
             receiver: Some(receiver),
@@ -22036,6 +22087,7 @@ fn prelude_trait(store: &mut Store, res: &mut Resolution, path: &str) -> Option<
     res.traits.push(TraitDef {
         def,
         name: name.to_owned(),
+        declared_methods: Vec::new(),
         methods: vec![TraitMethod {
             name: method.to_owned(),
             receiver: Some(receiver),
@@ -22251,6 +22303,7 @@ fn register_trait(
             def,
             name: tree.name.clone(),
             methods: Vec::new(),
+            declared_methods: Vec::new(),
             consts: Vec::new(),
             assoc_types,
             supertraits: Vec::new(),
@@ -22433,6 +22486,7 @@ fn register_trait(
             def,
             name: tree.name.clone(),
             methods,
+            declared_methods: Vec::new(),
             consts: Vec::new(),
             assoc_types: Vec::new(),
             supertraits: Vec::new(),
@@ -25574,6 +25628,7 @@ mod tests {
             def,
             name: name.to_owned(),
             methods: Vec::new(),
+            declared_methods: Vec::new(),
             consts: Vec::new(),
             assoc_types: Vec::new(),
             supertraits: Vec::new(),

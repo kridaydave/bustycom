@@ -10204,6 +10204,7 @@ mod tests {
                 params: Vec::new(),
                 ret: busty_meta::MetaTy::Primitive("usize".to_owned()),
                 unsafety: false,
+                sized_self: false,
             });
             busty_resolve::Externs { crates: vec![("dep".to_owned(), index)], reexported: Vec::new(), body_files: Default::default() }
         };

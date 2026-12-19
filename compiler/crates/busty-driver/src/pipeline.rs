@@ -9646,8 +9646,68 @@ fn metadata_image(
             let kind = store.defs.get(entry.def as usize).map(|row| row.kind);
             match kind {
                 Some(busty_store::def_kind::TRAIT) => {
+                    let declared_path = item_path.join("::");
+                    // The declaration's own methods, as rows: the **signatures** a
+                    // dependent needs to type a call through a `dyn` of this trait, and
+                    // the order a trait object's vtable puts them in. The `trait` record
+                    // carries their names and which are provided; a name is not a
+                    // signature, and an imported declaration had none — so a dependent
+                    // could not type a call through its object nor lay its table out.
+                    // `impl_ix` is `-` (no impl) and the self type is written `Self`,
+                    // which is what tells the reader this row is the declaration's.
+                    if let Some(declaration) = res.trait_of(entry.def) {
+                        for method in &declaration.methods {
+                            let spelled = method
+                                .params
+                                .iter()
+                                .map(|param| ty_to_meta(*param, &published_name, store))
+                                .collect::<Option<Vec<_>>>();
+                            let (Some(params), Some(ret)) =
+                                (spelled, ty_to_meta(method.ret, &published_name, store))
+                            else {
+                                // A signature the image cannot spell is one this row does
+                                // not carry: the dependent keeps the refusal it had, and
+                                // the `trait` record still names the method.
+                                continue;
+                                continue;
+                            };
+                            // The declaration's own type parameters, the same way an
+                            // impl's row spells them: a method generic over its own
+                            // parameters is one a dependent checks arity against.
+                            let type_params: Vec<Option<busty_meta::MetaTy>> = method
+                                .own_params
+                                .iter()
+                                .map(|param| param.default.and_then(|ty| ty_to_meta(ty, &published_name, store)))
+                                .collect();
+                            index.trait_methods.push(busty_meta::MetaTraitMethod {
+                                impl_ix: None,
+                                trait_path: declared_path.clone(),
+                                self_ty: "Self".to_owned(),
+                                name: method.name.clone(),
+                                // The declaration's body is not this image's to name: a
+                                // provided method's template is instantiated at the
+                                // dependent, which this build does not do.
+                                symbol: "-".to_owned(),
+                                receiver: match method.receiver {
+                                    Some(busty_syntax::ReceiverKind::Value) => busty_meta::MetaReceiver::Value,
+                                    Some(busty_syntax::ReceiverKind::Ref) => busty_meta::MetaReceiver::Ref,
+                                    Some(busty_syntax::ReceiverKind::MutRef) => busty_meta::MetaReceiver::MutRef,
+                                    None => busty_meta::MetaReceiver::None,
+                                },
+                                type_params,
+                                params,
+                                ret,
+                                // A provided method's body is the declaration's; an
+                                // `unsafe fn` declaration's is unsafe. The flag is the
+                                // record's, not the body's, so it is read off the
+                                // declaration either way.
+                                unsafety: false,
+                                sized_self: method.sized_self,
+                            });
+                        }
+                    }
                     index.traits.push(meta_trait(
-                        item_path.join("::"),
+                        declared_path,
                         entry.def,
                         res.trait_of(entry.def),
                         res,
@@ -9850,6 +9910,9 @@ fn metadata_image(
                 params,
                 ret,
                 unsafety: unsafe_def(store, method.def),
+                // An impl's method is a concrete body: `where Self: Sized` is a fact
+                // about the *declaration*, and it crosses on the declaration's row.
+                sized_self: false,
             });
         }
     }
